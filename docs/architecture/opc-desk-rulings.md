@@ -4,9 +4,10 @@
 writers, the Mail mirror, readers, and the Level-5 search cache derived from it), beside
 `opc-memory` ([memory stores](opc-memory.md), [Desk start & commands](opc-desk.md)),
 `opc-export` ([nexus-data lock](opc-export.md)), and `opc-desk-delivery`.
-**Drawn from:** `main` at `d1010077` (2026-12-10, post-D-4 cutover): Desk rulings live in
-the engine's one SQLite store (`engine.sqlite3`, module `desk`), and the retired Git ruling
-files are read-only history under `nexus-data/memory/archive/rulings-pre-db/` (with
+**Drawn from:** `erd/post-flip-train-s1` at `ef083cd7` (2026-12-10), carrying the `main`
+baseline at `d1010077` (post-D-4 cutover): Desk rulings live in the engine's one SQLite
+store (`engine.sqlite3`, module `desk`), and the retired Git ruling files are read-only
+history under `nexus-data/memory/archive/rulings-pre-db/` (with
 `desk-modes-pre-db.yaml`).
 **Scope:** where Desk rulings and card notices are written, queued, delivered, and read
 after D-4: the `desk_*` tables and their `engine.desk` API (`scripts/engine/desk/`), the
@@ -32,8 +33,9 @@ and the cleared design [ap:3TBSI8] rev 9.
   `desk_rulings.delivery_state` mirrors the Mail state; `MailWorker` is the only native sender.
 - **Invariants kept.** `Store.write(module)` single-module-per-transaction isolation and
   `Store.read_snapshot()`; Program Core (`meta_*`) strictly read-only; `ProgramCards` the
-  sole local card writer; no blind resend or post-supersession send across either route;
-  zero Desk I/O on the 5 s `Keeper.run_pass` or read-only `oc-engine-check.timer`.
+  sole local card writer; no blind resend, and a pending Mail row a fate supersedes is
+  withdrawn, never re-sent; zero Desk I/O on the 5 s `Keeper.run_pass` or read-only
+  `oc-engine-check.timer`.
 
 ### Store architecture (1 authority + 1 derived search cache)
 
@@ -41,12 +43,12 @@ and the cleared design [ap:3TBSI8] rev 9.
 flowchart TB
     subgraph WRITERS["Desk writers (zero nexus-data writer.lock, zero run-folder scans)"]
         RUN["oc_desk.cmd_run<br/>CAS offer claim -> desk_runs + desk_run_items + desk_counters"]
-        RULE["oc_desk.cmd_rule<br/>existing-ruling retry check first -> open_reader quote check -> confirm_offer latch -> ONE atomic (desk,msg) tx -> detached L5 kick"]
-        FIN["oc_desk.cmd_finish<br/>confirm_offer -> indexed run check -> card_notice msg_messages row -> enroll explain"]
+        RULE["oc_desk.cmd_rule<br/>existing-ruling retry check first -> open_reader quote check -> confirm_offer latch -> one atomic (desk, dk, msg) tx -> Mail row -> detached L5 kick"]
+        FIN["oc_desk.cmd_finish<br/>confirm_offer -> indexed run check -> card_notice Mail row in the same tx -> enroll explain"]
         FATE["oc_desk.cmd_fate (close/confirm/overrule/wipe)<br/>atomic desk_rulings + desk_ruling_fates (R6 actor/rev) +<br/>answered/overruled/wiped supersede unsent deliveries &amp; empty card_notice + desk_seq_log"]
         EXP["oc_desk.cmd_explain + _ExplainCard<br/>indexed desk_runs_explain_pending -> report_* update + desk_seq_log"]
         MODE["oc_desk.cmd_mode<br/>desk_modes primary-key write"]
-        SWEEP["oc-desk-sweep.timer (1 min, watched by oc-engine-check JOBS)<br/>fast indexed scan only -> offer-acceptance transfer + spawns detached units:<br/>oc-desk-deliver-&lt;key&gt; · oc-desk-explain · abandoned-run check"]
+        SWEEP["oc-desk-sweep.timer (1 min, watched by oc-engine-check JOBS)<br/>fast indexed scan only -> offer-acceptance transfer + spawns detached units:<br/>oc-desk-explain · abandoned-run check"]
     end
 
     subgraph SHARED["Engine Room shared SQLite DB (WSL ext4, WAL, synchronous=FULL, Group A online backup)"]
@@ -55,7 +57,7 @@ flowchart TB
             HOT[("Hot operational tables<br/>desk_rulings (PK ruling_id, partial UNIQUE live_item(run_id,item_ref),<br/>partial idx open_cards & settled, UNIQUE updated_seq,<br/>nullable FK decision_id -> future Docket)<br/>desk_seq_log (immutable PK seq -> chain_hash witness)<br/>desk_runs (offer_accepted_at_ms, partial idx pending_acceptance) · desk_run_items<br/>desk_deliveries DROPPED at W2-C (its Mail rows are msg_messages)<br/>desk_modes · desk_counters (cutover_state) · desk_import_errors")]
             COLD[("Cold payload & audit tables (same DB, same tx)<br/>desk_ruling_bodies · desk_ruling_notes<br/>desk_ruling_evidence · desk_ruling_fates")]
         end
-        META[("meta_* (Program Core: strictly read-only)<br/>docket_* (future T10QLX: reads desk_rulings via decision_id)")]
+        META[("meta_* (Program Core: strictly read-only)<br/>dk_* (W3-A Docket: desk_run_items.decision_id and desk_rulings.decision_id)")]
     end
 
     subgraph DERIVED["Derived search & vector cache (~/.cache/.../memory/, ext4)"]
@@ -92,7 +94,7 @@ flowchart TB
     FATE --> COLD
     EXP --> HOT
     MODE --> HOT
-    SWEEP -->|"reconcile / spawn detached"| MAIL
+    SWEEP -->|"spawn detached explain"| EXP
     SWEEP -.->|"partial index read + offer transfer"| HOT
     SWEEP -.->|"read-only seats_batches check"| SEATS
 
@@ -142,20 +144,20 @@ sequenceDiagram
 
 ## The curated slice (`opc-desk-rulings`)
 
-Forty symbols carry `opc-desk-rulings` (37 production entry points plus 3 acceptance-test
+Forty-four symbols carry `opc-desk-rulings` (41 production entry points plus 3 acceptance-test
 entry points), kept alongside `opc-memory` / `opc-export` / `opc-desk-delivery` /
 `opc-engine` where already present.
 
 | File | Symbols |
 |---|---|
-| `scripts/engine/desk/store.py` | `Desk`, `ruling_to_dict` |
+| `scripts/engine/desk/store.py` | `Desk`, `ruling_to_dict`, `message_key`, `delivery_valid`, `project_delivery_state`, `mirror_mail` |
 | `scripts/engine/desk/schema.py` | `ensure` |
 | `scripts/engine/desk/sweep.py` | `sweep` |
 | `scripts/oc_desk.py` | `cmd_run`, `cmd_rule`, `cmd_finish`, `cmd_cards`, `cmd_settled`, `cmd_history`, `_report_view`, `_ExplainCard`, `cmd_explain`, `cmd_mode`, `cmd_fate`, `ingest_level5`, `proxy_context`, `main` |
 | `scripts/memory/l45_files.py` | `ruling_document`, `_rebuild_rulings`, `ingest_rulings` |
 | `scripts/memory/formats.py` | `render_ruling`, `parse_ruling_file` |
 | `scripts/memory/retention.py` | `prune`, `trim_desk_runs` |
-| `scripts/memory/store.py` | `open_index`, `open_reader` |
+| `scripts/memory/store.py` | `open_index`, `open_reader`, `Index.commit` |
 | `scripts/memory/claims.py` | `read_topics`, `cmd_claim_add` |
 | `scripts/oc_mem.py` | `status_data`, `main` |
 | `scripts/oc_engine.py` | `desk_health_reading` |

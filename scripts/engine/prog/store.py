@@ -229,7 +229,7 @@ class _StoreOrSelfMethod:
 
 # @beacon[
 #   id=prog@ProgRecords,
-#   slice_labels=opc-program-core,opc-engine,
+#   slice_labels=opc-program-core,opc-engine,opc-data-map,
 #   kind=ast,
 #   comment=The sole writer of prog_meta and prog_records: the fail-closed records_migrated_at gate on every writer and every reader, static read helpers that work on Store or Store.reader, card-local and seal writers under compare-and-set version, the atomic four-module seal and the Seal Queue read-modify-write, with every cross-module effect delegated to Mail, tenures.end and Docket.close_for_seal.,
 # ]

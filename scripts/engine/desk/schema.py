@@ -1,4 +1,4 @@
-"""Desk tables in the shared engine store; step 2 rebuilds desk_rulings in place. No live Desk path enters them before D-4."""
+"""Desk tables in the shared engine store; step 2 rebuilds desk_rulings in place. The Desk's live command paths enter them since D-4."""
 from __future__ import annotations
 
 import time

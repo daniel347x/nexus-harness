@@ -7,11 +7,13 @@ Core records about a session (its lifetime class, its claims, its close and its
 forgetting). Native execution and reaping remain separate: see
 [seat lifecycle](opc-seat-lifecycle.md) and [durable conversation rows](opc-rows.md).
 
-Grounded against committed companion `origin/main` `a0cbe1d4` (including the lifecycle
-projection, orthogonal assessment, fail-closed `Room.holds`, read-only `Room` facade,
-`opc-room-api` caller migrations, and NEXUS birth metadata). These are source facts, not
+Grounded against committed companion `erd/post-flip-train-s1` at `ef083cd7` (2026-12-10): the
+`origin/main` `a0cbe1d4` baseline plus the W3-A, W4-A, W4-B and W4-C train, including the
+lifecycle projection, orthogonal assessment, fail-closed `Room.holds`, read-only `Room` facade,
+`opc-room-api` caller migrations, NEXUS birth metadata, `seats_tenures` as the one tenure
+authority, and the landed W1-F3 policy and launch-blocker readers. These are source facts, not
 an attestation of the code loaded by resident services. The [data map](opc-data-map.md)
-reflects the same `a0cbe1d4` baseline.
+reflects the same `ef083cd7` baseline.
 
 ## The independent facts
 
@@ -337,7 +339,9 @@ when `seat.ended` already fires in the same transaction while committing `facts[
 `AGY_FACTS['context']` is deleted. `rules.conductor_now` carries the four typed `unknown_reason` values
 (`backend_unreadable`, `session_not_indexed`, `card_missing`, `lifecycle_unknown`), and `Room._session_data`
 promotes `generation`, `account`, `manager_session`, `display`, `prompt_drift` and `context` beside the W1-F2b
-Conductor tenure fields.
+Conductor tenure fields. A primary-role tenure is the authority for `manager_session`: its title's
+`Manager-Session-N` (else its `number`, with the tenure's `sub_ordinal`) wins over a card label, and the tenures
+of an index-only or cold program read come from `seats_tenures` (`index.tenures_for`) rather than an empty list.
 
 The watch intake follows each commit in a short `seats` transaction, using
 `index.session_changes` and a cursor in the role's existing findings. Its cursor,
@@ -680,26 +684,30 @@ waiter's `oc_seat.wait_phase` shares) and stored as the row's `facts.card1`. Eve
 fresh starts, dispatches and forks keep it with their first-input record, and a
 follow-up stamps its own input; a Result carrying its line is attributed `named`.
 
-Built and committed on `a0cbe1d4`:
+Built and committed at `ef083cd7`:
 
 - **Host holds and typed deciders:** Both the Claude host (`scripts/claude_headless/host.py`:
   `hold`, `release`, `close_input`) and Neon (`scripts/claude_headless/antigravity.py`:
-  `hold`, `release`, `close`) now implement and advertise `hold`/`release` and write typed
+  `hold`, `release`, `close`) implement and advertise `hold`/`release` and write typed
   `decider` objects onto closes and cards (`card_writer.py`).
 - **Read-only Room and change-following callers:** `Room` (`scripts/engine/room.py`, 13
   read-only verbs over `Store.reader()`), `oc.sh room`, `ClaudeList.follow` (draining
   `Room.changes`), and `seat_turn.follow` (following `card/1` versions) are landed.
 - **Host items:** Built on the host and projected through `engine/meta/items.py` into the
   watch queue.
+- **`Room.health` close, release and durability slots:** answered, not reserved: `Room.health`
+  reads `Meta.close_health` (per-generation `close_stuck` and `release_stuck`, the host
+  durability status) beside the keeper heartbeat, role coverage and the watch backlog,
+  strictly read-only.
+- **`Room.policy` and `Room.active_conductor_blocker`:** landed. `Room.policy(P)` is the one
+  policy reader (indexed cache, read-only fresh fallback, fail-closed `unknown`) and
+  `Room.active_conductor_blocker` is the one active-Conductor launch guard, fail-closed
+  `None` while coverage or holder authority is unknown and with retired tenures drained;
+  `oc_launch`/`oc_preflight` ask both and run no private native busy or occupancy probe.
+- **`proc_witness` adoption:** `proc_witness` is the shared stdlib `/proc/<pid>/stat` witness
+  the W1-F2 consumers use; `host.witness` delegates to it too.
 
-Not built yet on `a0cbe1d4`, and so not drawn above as behaviour:
-
-- **Reserved `Room.health` close/release/durability slots:** still `None` pending close-loop
-  and durability wiring.
-- **Unified `Room.policy` and `Room.active_conductor_blocker`:** program policy reads and
-  launch/preflight busy checks still live with their callers rather than on `Room`.
-- **`proc_witness` caller adoption:** `scripts/proc_witness.py` is committed, not yet wired
-  into launch/preflight consumers.
+Not built at `ef083cd7`, and so not drawn above as behaviour:
 - **Joint per-session completion receipt:** the existing source still does not join exact
   native completion, a complete socket Result revision, Program Core ingestion and
   conversation archive / row durability into one per-session receipt. A socket kind proves

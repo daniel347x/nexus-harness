@@ -2930,6 +2930,12 @@ class Meta:
 
     # ------------------------------------------------------------------ views from rows
 
+    # @beacon[
+    #   id=engine-meta@_session_view,
+    #   slice_labels=opc-program-core,opc-engine,
+    #   kind=ast,
+    #   comment=Project one index or cold-read row into the canonical SessionView every listing and card reads: birth class and accounting owner, orthogonal assessment, card phase, Conductor tenure from seats_tenures (a primary-role tenure's title then number naming manager_session, ahead of a card label) and the kept legacy Reading beside it, with the batch's grouped legs, closes and tenures reused so a page is never one query per session.,
+    # ]
     def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None, *,
                       legs: dict | None = None, closes: dict | None = None,
                       primary_tenures: Mapping[str, dict] | None = None) -> SessionView:

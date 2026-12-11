@@ -1,18 +1,19 @@
 # The Desk: its start from the engine, its ruling, fate and finish paths
 
 **Beacon tags:** `opc-desk-delivery` (the engine's side: the inbox batch, its offer to the Desk, the keeper's pass),
-`opc-memory` (the Desk's commands in `scripts/oc_desk.py`), with `opc-engine` for the keeper and its store,
-`opc-mail` for the mailbox every ruling is committed to, and `opc-export` for the writer lock every Desk write takes a
-turn on ([diagram](opc-export.md)). The memory's stores: [opc-memory](opc-memory.md).
-**Drawn from:** `main` after P4 S10 (S10.1–S10.6 landed, before M1; live move via `oc.sh export relocate --apply`),
-plus W2-B's Desk cutover: `Desk.commit_ruling`/`Desk.finish_run` write their Desk rows and the ruling's `msg_messages`
-row in ONE `("desk", "msg")` transaction, and every migrated sender stays fail-closed (`exit 75`) behind
+`opc-memory` (the Desk's commands in `scripts/oc_desk.py`), with `opc-engine` for the keeper and its store, and
+`opc-mail` for the mailbox every ruling is committed to (the Desk itself takes no `writer.lock` since the D-4 cutover;
+the exporter's own turn on it: [opc-export](opc-export.md)). The memory's stores: [opc-memory](opc-memory.md).
+**Drawn from:** committed `erd/post-flip-train-s1` at `ef083cd7` (2026-12-10), carrying the `main` baseline at
+`d1010077` (post-D-4 cutover, M1's read-only index open included), plus W2-B's Desk cutover:
+`Desk.commit_ruling`/`Desk.finish_run` write their Desk rows and the ruling's `msg_messages` row in ONE
+`("desk", "msg")` transaction, and every migrated sender stays fail-closed (`exit 75`) behind
 `msg_counters.cutover_state` until W2-C.
 This is the architecture as it is, faults included; it draws no planned fix.
 **Scope:** how a batch of inbox items reaches a Desk seat (the engine's Desk start), what the Desk's commands write
-and read (`desk rule`, `desk close` and the other fates, `desk finish`, `desk cards --open`, `desk resolve-delivery`),
-where their writes queue, and the engine's retention, which runs in the same keeper pass. How the Desk rules:
-`docs/memory.md`, *The Desk acts as the Manager*.
+and read (`desk rule`, `desk close` and the other fates, `desk finish`, `desk cards --open`, `desk settled`,
+`desk history`, `desk wake`, `desk explain`), where their writes queue, and the engine's retention, which runs in the
+same keeper pass. How the Desk rules: `docs/memory.md`, *The Desk acts as the Manager*.
 
 ## The engine's Desk start: detached child, reconciled across passes (P3 E3.1)
 
@@ -42,20 +43,20 @@ sequenceDiagram
     R->>Q: CAS offering(T) to claimed(T) with run, eid, first_input_uuid and items
     R->>R: start_seat(message_uuid=first_input_uuid), only if the claim held
     R->>Q: CAS claimed(T) to accepted(T) on launch success, or released(T) on SeatError
-    R->>F: its reply, for the pass to read
+    U->>F: stdout and stderr, for the pass to read
     U->>F: exit, written whole
-    Note over B,Q: confirm_offer (accepted, or atomic claimed to accepted) and withdrawal (claimed to withdrawn) serialize in one queue.edit transaction, enforced by desk rule, S10 gitwriter.drain before commit, and desk finish
+    Note over B,Q: confirm_offer (accepted, or atomic claimed to accepted) and withdrawal (claimed to withdrawn) serialize in one queue.edit transaction, enforced by desk rule and desk finish
 ```
 
 - **Monotonic ownership (CAS on `seats_batches`):** `offer_to_desk` commits `offering` with a UUID `token`, folder
   (`engine/desk-offers/<token>/`, beside the store on WSL ext4) and unit name (`oc-desk-offer-<token>`) before
   spawning `offer_wrapper.py`. `oc_desk.cmd_run` preallocates `eid` and `first_input_uuid`, records `offer: {role,
-  batch, token, run}` in `run.json`, executes `offering(T) → claimed(T)` inside `queue.edit` before calling
+  batch, token, run}` on the run's `desk_runs` row, executes `offering(T) → claimed(T)` inside `queue.edit` before calling
   `start_seat(..., message_uuid=first_input_uuid)`, and promotes `claimed(T) → accepted(T)` on launch success or
-  `released(T)` on `SeatError`. If the claim loses, no seat starts, `run.json` is marked `withdrawn`, and it exits 1.
+  `released(T)` on `SeatError`. If the claim loses, no seat starts, the run row is marked `withdrawn`, and it exits 1.
   `batch.confirm_offer` is the single shared linearization point (`accepted` → `"ok"`, `claimed` → atomically
-  promoted to `accepted` and `"ok"`, else `"withdrawn"`) enforced by `oc_desk.cmd_rule`, `gitwriter.drain` before
-  committing any offered rule request, and `oc_desk.cmd_finish`. Hand-started runs record `offer: null` and skip offer
+  promoted to `accepted` and `"ok"`, else `"withdrawn"`) enforced by `oc_desk.cmd_rule` and
+  `oc_desk.cmd_finish`. Hand-started runs record `offer: null` and skip offer
   checks.
 - **Reconciliation and timeouts (`batch.reconcile_offers`):** runs first on every pass before composing or sending.
   `accepted` settles Desk items while preserving `desk["state"] == "accepted"`, `token` and `run` so later
@@ -73,8 +74,7 @@ sequenceDiagram
   follows on the sent batch (`_copy_first`, `_owe_note`, `_desk_note`). `OC_ENGINE_SENDS=off` starts no child. An
   `offering` batch never blocks an urgent batch, reply reads, or composing new work.
 - **No `writer.lock` or run-folder scan at Desk start:** `oc_desk.main` runs zero repair preamble; `cmd_run` never
-  reads older run folders and never touches `writer.lock`. Any pre-S10 unsynced runs are migrated once into durable
-  `receipts` requests by `oc_export.cmd_run` (`migrate_unsynced_runs_once`).
+  reads older run folders and never touches `writer.lock`.
 
 ## The engine's retention, in the same pass
 
@@ -89,43 +89,51 @@ flowchart TB
     FATE["desk close, confirm, overrule, wipe<br/>cmd_fate"]
     FIN["desk finish"]
     PROXY["desk ask-proxy, Grill Me"]
-    EV["desk_records.evaluate<br/>opens index.sqlite3 (read-only after M1)"]
-    ID["the DR id, allocated once per run and item,<br/>recorded in run.json before any wait"]
-    REQ["MemoryWriter.submit: the request,<br/>persisted before any wait"]
-    TURN["Repo.foreground: at most one export apply ahead"]
-    DRAIN["gitwriter.drain: confirm_offer for offered rules; commit with Request trailer;<br/>non-delivering to requests/done/; delivering rules claim exclusively under requests.lock,<br/>bind target+message_id via on_dispatch, reconcile via Door adapters (or retain uncertain)"]
-    L5["level-5 ingest: a detached child, never awaited"]
-    ONE["read_rulings by ruling id: one day folder, one file,<br/>one cat-file --batch"]
-    OWN["this run's rulings, by the ids in its run.json"]
-    CARDS["open-cards.json, kept in the same commit"]
+    EVAL["desk_records.evaluate<br/>opens index.sqlite3 read-only (M1)"]
+    RULING["Desk.commit_ruling, one atomic (desk, dk, msg) transaction:<br/>desk_rulings + bodies/notes/evidence + the Docket's decision<br/>+ for a delivering outcome its one msg_messages row (kind='ruling', key='desk:DR-…')"]
+    FATEW["Desk.record_fate, one (desk, dk, msg) transaction:<br/>desk_ruling_fates + desk_rulings state/authority + the Docket's fate<br/>and the ruling's unsent Mail row superseded or withdrawn"]
+    FINW["Desk.finish_run, one (desk, msg) transaction:<br/>the run's transition and its one card_notice Mail row"]
+    MAILBOX[("msg_messages: the one outbox every delivering Desk write commits into")]
+    READS["desk cards / settled / history / conversation<br/>read-only on Desk.reader, one WAL snapshot"]
+    EXPL["desk explain: report_* update and its desk_seq_log witness<br/>(owed runs stay enrolled while claude-crunch pauses automatic reports)"]
+    WAKE["desk wake --at &lt;ISO-UTC&gt;<br/>one kind='wake' Mail row with not_before"]
+    L5["level-5 ingest: a detached oc-desk-ingest-&lt;pid&gt;-&lt;hex&gt; child, never awaited"]
     SEAT --> PROXY
     SEAT --> RULE
     SEAT --> FIN
     SEAT -.-> FATE
-    RULE --> EV --> ID --> REQ --> TURN --> DRAIN --> L5
-    FATE --> ONE --> REQ
-    FIN --> OWN --> REQ
-    DRAIN --> CARDS
-    PROXY --> EV
+    SEAT -.-> READS
+    SEAT -.-> EXPL
+    RULE --> EVAL --> RULING --> MAILBOX
+    RULE -.-> L5
+    FATE --> FATEW --> MAILBOX
+    FIN --> FINW --> MAILBOX
+    WAKE --> MAILBOX
 ```
 
 `desk close` and the other fates are called by the Manager or Dan's own turn, not only by the seat. `oc_desk.main`
-carries no preamble: no command reads another run's folder or takes `writer.lock` before its own work.
+carries no preamble: no command opens the retired ruling files, the old run records or `writer.lock` before its own
+work.
 
 | Command | Reads first | Writes | Waits on | When the wait runs out |
 |---|---|---|---|---|
-| `desk rule` | the run, its batch, the draft; `batch.confirm_offer` on offered runs; the index for the quotation check; the day's ruling folder at HEAD | allocates DR id once per `(run, item)` in `run.json` under `<run_dir>/run.lock`; submits durable `rule` request; `drain` commits ruling + `open-cards.json` (`Request:` trailer); delivers exclusively with `on_dispatch` target+`message_id`+`message_sha256`; spawns detached `oc-desk-ingest-*` | SQLite up to 10 s; counters `flock`; `Repo.foreground()` up to 900 s (at most one export apply ahead); steer delivery (never level-5 ingest) | `REFUSED: offer withdrawn` (exit 1, zero writes) when withdrawn; on lock timeout prints `queued · <identity>`, exit 4, with the request standing in `requests/active/` |
-| `desk close`, `confirm`, `overrule`, `wipe` (`cmd_fate`) | one day folder and one file (`read_rulings(cfg, ruling_id=…)`) | submits durable `fate` request; `drain` re-reads ruling at HEAD and updates ruling + `open-cards.json` in one commit | `Repo.foreground()` up to 900 s | prints `queued · <identity>`, exit 4, with the request standing in `requests/active/` |
-| `desk finish` | `batch.confirm_offer` on offered runs; only this run's rulings (`read_rulings(cfg, paths=… / ruling_ids=…)` from `run.json`) | submits durable `receipts` request (`drain` updates receipt fields at HEAD); marks `run.json` finished under `<run_dir>/run.lock`; card notice + detached `desk explain` (none while `config/claude-crunch.json` says `desk_reports_auto: false`: the run stays enrolled and owed, `claude_crunch`) | `Repo.foreground()` up to 900 s | `REFUSED: offer withdrawn` (exit 1, never marks finished) when withdrawn; on lock timeout prints `queued · <identity>`, exit 4, with the `receipts` request standing for the next drain |
-| `desk cards --open` | `HEAD:memory/rulings/open-cards.json`, then one `git cat-file --batch` of only those open card paths (bootstraps once if missing) | read-only | none | N/A |
-| `desk resolve-delivery` | the named `uncertain` request in `requests/active/` | `--confirmed` marks delivered + submits `receipts`; `--resend-to <sid>` resets claim and re-delivers pinned to `<sid>` | steer delivery (if `--resend-to`) | exit 1 on bad state or failed resend |
-| `desk run` | modes, Dan's recent turns; CAS `offering(T) → claimed(T)` when offered | the run folder (`offer`, `first_input_uuid`), `counters.json`, CAS `claimed(T) → accepted(T) \| released(T)` | the seat's start (`message_uuid=first_input_uuid`) | lost claim → exit 1, no seat started, `run.json` `withdrawn`; `SeatError` → exit 3, `released`, recorded in `run.json` |
+| `desk rule` | the draft file; `Mail.require_live()` for a delivering outcome; the run and its accepted item in `desk_runs`/`desk_run_items`; `desk_modes`; the index read-only for the quotation check | `Desk.commit_ruling`: one atomic `(desk, dk, msg)` transaction (the `desk_rulings` row, its bodies/notes/evidence, the Docket's decision and, for a delivering outcome, its one `msg_messages` row); then a detached `oc-desk-ingest-*` | SQLite's write lock (30 s busy timeout on ext4); the ingest is never awaited | a busy timeout surfaces the store error; a withdrawn offer prints `REFUSED: offer withdrawn`, exit 1, zero rows; a Mail authority that is not live exits 75 before anything is written |
+| `desk close`, `confirm`, `overrule`, `wipe` (`cmd_fate`) | the ruling row, the caller's attested identity (desk, manager or terminal), the Docket | `Desk.record_fate`: `desk_ruling_fates` + `desk_rulings.state` and `authority_*` + the Docket's fate + the ruling's unsent Mail row superseded or withdrawn, in one `(desk, dk, msg)` transaction | SQLite's write lock (30 s busy timeout) | a busy timeout surfaces the store error; a caller the CLI cannot attest is refused; the Desk cannot override a Manager, Dan or legacy fate |
+| `desk finish` | the run and its accepted items, the run's rulings, `config/claude-crunch.json` | `Desk.finish_run`: the run's transition (`state`, `finished_at_ms`, `explain_enrolled_at_ms`) and its one `card_notice` Mail row, in one `(desk, msg)` transaction | SQLite's write lock (30 s busy timeout); the explain is a detached unit it never awaits | a busy timeout surfaces the store error; refused while an accepted item still lacks a ruling (exit 1); an already-finished run is an idempotent retry; a paused automatic report leaves the run enrolled and owed |
+| `desk cards --open`, `desk settled --since`, `desk history --since`/`--id`, `desk conversation` | `Desk.reader` (read-only), the partial indexes `desk_rulings_open_cards` and `desk_rulings_settled`, and `_report_view` for history's JSON | read-only | none | N/A |
+| `desk wake --at` | the body file; `Mail.require_live()` | one `msg_messages` row `kind='wake'` with `not_before` | its own `not_before` | nothing is sent before it; no shell file, timer or second store is written |
+| `desk explain [DR-…]` | the enrolled runs (`desk_runs.explain_*`) or the named rulings, the ruling's report | `desk_rulings.report_*` and its `desk_seq_log` witness | the report model's turn | `desk_reports_auto: false` leaves every enrolled run owed; named ids still run |
+| `desk run` | modes, Dan's recent turns; CAS `offering(T) → claimed(T)` when offered | the run row, `batch.json`/`conversation.md` and the seat's drafts scratch, CAS `claimed(T) → accepted(T) \| released(T)` | the seat's start (`message_uuid=first_input_uuid`) | lost claim → exit 1, no seat started, the run row `withdrawn`; `SeatError` → exit 3, `released`, recorded on the run |
 
-**Where the Desk's writes queue:** in `<memory state dir>/requests/active/`, one file per active operation
-(single-file atomic publication serialized by `requests.lock`, deduped against `active/` + `run.json`), moved
-atomically to `requests/done/` once terminal (`done` or `failed`); `uncertain` deliveries remain in `active/` until
-reconciled via target-bound `engine.door` adapters (`look()` + UTF-8 `message_sha256`) or explicitly resolved through
-`oc.sh desk resolve-delivery`.
+**Where the Desk's writes queue: the Mail mailbox.** A delivering ruling, a card notice and a wake are each one
+`msg_messages` row committed inside the same transaction as their Desk rows (`("desk","msg")`, or
+`("desk","dk","msg")` when the Docket is in play) under a `desk:…` key, so `Mail.send` returns the stored row on a
+retry and a settled or torn-down row is never resurrected. `MailWorker` (one worker per backend, `oc-mail-*`) takes the
+row, re-resolves the recipient and pins the holder inside its own `BEGIN IMMEDIATE`, sends, and settles through
+`Mail.settle`, whose `mirror_mail` projects `project_delivery_state` (`pending`, `delivered`, `uncertain`,
+`superseded`, `held`/`returned`) back onto `desk_rulings` and the sequence witness. A recipient who can no longer take
+the row leaves it `held`/`returned`; a fate supersedes an unsent row rather than re-sending it. Nothing writes
+`requests/active/` or `open-cards.json`, and the retired `desk_deliveries` rows are never claimed, retried or spawned.
 
 **W2-B: the ruling's delivery is a mailbox row, not a seam.** `Desk.commit_ruling` and `Desk.finish_run` commit the
 Desk rows and the ruling's `msg_messages` row (`kind='ruling'`, `when='now'` by default, `--when idle` the explicit
@@ -140,15 +148,14 @@ W2-C drops it. A deferred Desk wake is now a row — `oc.sh desk wake --at <ISO-
 ## Where it is fragile today
 
 - **Meta's hourly snapshot read still stalls one pass:** while E3.2 bounds every retention and record-carrier write transaction to <= 500 rows per pass, the once-hourly `records.read_snapshot` read of the ~260 MiB Workflowy JSON snapshot off `/mnt/c` still runs inside one keeper pass (~5–7 s).
-- **The quotation check still opens `index.sqlite3` read-write (until M1):** `desk_records.evaluate` still uses `memory.store.open_index` rather than a read-only opener.
-- **Live Git commits cross WSL's 9P bridge until the Manager runs `oc.sh export relocate --to ~/nexus-data --apply`:** S10.5 is landed on `main`; foreground turns already wait for at most one export apply and never drop requests, and commit latency drops to ext4 speed once that one quiet-moment move completes.
 
 Code: `scripts/engine/keeper.py` (`Keeper`, `Keeper.run_pass`, `Keeper._housekeeping`),
 `scripts/engine/seats/batch.py` (`advance`, `_send`, `offer_to_desk`, `_offer`, `_desk`, `reconcile_offers`,
 `confirm_offer`, `claim_offer`, `accept_offer`, `release_offer`, `prune_offer_folders`, `DESK_TIMEOUT`,
 `DESK_CLAIM`), `scripts/engine/seats/offer_wrapper.py`, `scripts/engine/seats/__init__.py` (`Seats.housekeeping`,
-`Seats.prune_offers`), `scripts/engine/meta/index.py` (`prune`), `scripts/oc_desk.py` (`main`, `cmd_run`, `cmd_rule`,
-`cmd_fate`, `cmd_finish`, `cmd_cards`, `cmd_resolve_delivery`, `deliver_rule_request`, `sync_receipts`, `read_rulings`,
-`allocate`, `steer`, `ingest_level5`), `scripts/memory/gitwriter.py` (`MemoryWriter`, `drain`, `claim_delivery`,
-`reconcile_delivery`, `resolve_delivery`, `advance_active`, `migrate_unsynced_runs_once`),
-`scripts/memory/l45_files.py`, `scripts/oc_steer.py` (`dispatch_hook`).
+`Seats.prune_offers`), `scripts/engine/meta/index.py` (`prune`), `scripts/oc_desk.py` (`main`, `cmd_run`,
+`cmd_status`, `cmd_rule`, `cmd_fate`, `cmd_finish`, `cmd_wake`, `cmd_cards`, `cmd_settled`, `cmd_history`,
+`cmd_explain`, `cmd_conversation`, `cmd_mode`, `cmd_ask_proxy`, `cmd_sweep`, `cmd_import_legacy`, `ingest_level5`),
+`scripts/engine/desk/` (`Desk`, `sweep`, `delivery_valid`, `project_delivery_state`, `mirror_mail`, `message_key`),
+`scripts/engine/msg/` (`Mail`, `MailWorker`), `scripts/memory/l45_files.py`, `scripts/memory/retention.py`
+(`trim_desk_runs`).

@@ -1098,12 +1098,12 @@ def release_offer(store: Store, *, role: str, batch_id: str, token: str, run: st
 #   id=engine-seats@confirm_offer,
 #   slice_labels=opc-desk-delivery,opc-engine,
 #   kind=ast,
-#   comment=The one shared linearization point (P3 E3.1 + P4 S10.2) serializing Desk rulings/finish against offer withdrawal inside queue.edit on seats_batches(role, batch): returns 'ok' if accepted for (token, run), atomically promotes claimed -> accepted and returns 'ok', else returns 'withdrawn'. Transient engine-store lock errors propagate so S10.2 gitwriter.drain leaves pending requests retryable.,
+#   comment=The one shared linearization point (P3 E3.1 + P4 S10.2) serializing Desk rulings/finish against offer withdrawal inside queue.edit on seats_batches(role, batch): returns 'ok' if accepted for (token, run), atomically promotes claimed -> accepted and returns 'ok', else returns 'withdrawn'. Transient engine-store lock errors propagate so a retried desk rule or desk finish sees the same offer state and can still act on it.,
 # ]
 def confirm_offer(store: Store | None, offer: Mapping | None, *, now: float | None = None) -> str:
     """Verify (and promote ``claimed → accepted``) Desk offer ownership inside one ``queue.edit`` transaction.
 
-    Enforced at ``oc_desk.cmd_rule``, P4 S10.2 ``gitwriter.drain`` before commit, and ``oc_desk.cmd_finish``.
+    Enforced at ``oc_desk.cmd_rule`` and ``oc_desk.cmd_finish``.
     Returns ``'ok'`` or ``'withdrawn'``. Transient store lock errors propagate unmodified."""
     if not isinstance(offer, Mapping):
         return WITHDRAWN

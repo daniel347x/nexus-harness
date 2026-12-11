@@ -172,8 +172,7 @@ flowchart LR
     WAITB --> ROOMB
     BRIDGEB -->|"CAS rebuild / ask"| BOOMW
     CLI --> ROOT
-    CLI --> HELD
-    CLI --> FILES
+    CLI --> MAIL
     CLI --> SOCK
     CLI -->|"room boom · view_run"| ROOMB
     WFD --> ROOT
@@ -193,10 +192,9 @@ flowchart LR
 
     EXP --> ND
     BAK --> BDEC
-    HELD --> RCPT
+    MAIL --> RCPT
     DOOR --> RCPT
     STRW --> STR
-    STR -->|"wake by exact message id"| NAT
 
     ROOT -.->|"registry rows"| MPROG
     HOSTDB -.->|"HostClaude / HostAntigravity feeds"| META
@@ -272,7 +270,8 @@ session kinds (`lifetime_class`, `accounting_owner`, `default_row`), `config/sta
 
 `Room` (`scripts/engine/room.py`, read-only verbs over `Store.reader()` plus explicit close/hold commands), `Meta`
 (`Meta._session_view` → `Room._session_data`, projecting `tenure`, `conductor_n`, `is_conductor`, and
-`kind='conductor'` from 6-column `meta_tenures` in registry order across Claude, OpenCode, and Neon while excluding
+`kind='conductor'` from the open `seats_tenures` rows in registry order across Claude, OpenCode, and Neon — Meta keeps
+no tenure table of its own, its index step 9 drops `meta_tenures` — while excluding
 Conductor self-forks and codebook workers and keeping Neon's `role=worker` host wire stamp untouched; plus
 `rules.acting_conductor`, `rules.conductor_now`, `rules.current_conductor`, `oc_common.current_conductor`), and
 `Seats.resolve` (`engine/seats/address.py`) provide the shared three-runtime read layer across Claude, OpenCode, and
@@ -374,6 +373,12 @@ flowchart LR
 `engine.sqlite3`'s `prog.bookkeeping` schema (`SCHEMA_NAME = "prog.bookkeeping"`, `OWNERS["prog"] = "prog"`) is the
 sole operational authority for a program Conductor's baton and operation ledger after `migrated_at`; the Workflowy
 `⚙️ ConductorState`, the `#pinned` `📁 Conductor history` Dock and the `Handoff facts` header are one-way projections.
+
+Every live producer's message waits in ONE place: a `msg_messages` row in `engine.sqlite3`, committed behind
+`Mail.require_live()` (exit 75 until W2-C flips the cutover to `(1,'live')`). No live sender holds a message in process
+memory, in one file per target, or in a Git commit. A row's `when` says which turn it takes — `now`, `idle` (the
+recipient's next turn) or `with_next` (a note that rides the next send) — and `not_before` delays a Desk wake. A
+settled row is never rewritten, and a superseded one is withdrawn, never re-sent.
 
 ```mermaid
 flowchart LR
@@ -543,10 +548,11 @@ flowchart LR
 
 ## 5. What the slices select
 
-- **`opc-data-map` (23 entry points):** `engine.store.Store`, `Meta.step`, `engine.seats.tenures.bind`,
+- **`opc-data-map` (26 entry points):** `engine.store.Store`, `Meta.step`, `engine.seats.tenures.bind`,
   `oc_launch.bind_row`, the host's `Store.put` and `Store.agy_put`, `oc_history.write_session`,
   `usage_db_turns.ingest_turns`, `usage_db_sources.classify_sessions`, `oc_posture.outside_lane`,
-  `oc_view_usage.run_usage`, `ProgramCards`, `oc_seal_ledger.append`, `MemoryWriter` (`scripts/memory/gitwriter.py`),
+  `oc_view_usage.run_usage`, `ProgramCards`, `ProgRecords` (`scripts/engine/prog/`, sole `prog_*` writer),
+  `engine.desk.Desk` (sole `desk_*` writer), `oc_seal_ledger.append`/`get`/`latest`, `MemoryWriter` (`scripts/memory/gitwriter.py`),
   `oc_export.Exporter`, `engine.seats.queue.admit`, `oc_inbox_agent.log_event`, `oc_doorbell.arm`,
   `oc_strands.sweep`, `SessionPins` (`scripts/oc_pins.py`), `ItemStars` (`transcription-pane/item_stars.py`),
   `RoundReads` (`transcription-pane/round_reads.py`), and `SessionNames` (`transcription-pane/claude_launch.py`).
