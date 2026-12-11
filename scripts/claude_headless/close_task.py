@@ -90,7 +90,7 @@ def retire_collection_items(record, generation, *, at):
     from .collector import end_items_on_record
     return end_items_on_record(
         record, lambda row: (row.get('key') or [])[:2] == [record['execution_id'], generation]
-        and str(row.get('reason') or '').startswith('stalled:'), at=at)
+        and _item_reason_code(row) == 'stalled', at=at)
 
 
 def close_gate(session, mode, *, admitted=False):
@@ -298,12 +298,28 @@ def _neon(session):
     return 'host_uuid' in session.record
 
 
+def _item_reason_code(entry):
+    """An item's code, from a structured reason or a legacy string."""
+    reason = entry.get('reason') if isinstance(entry, dict) else None
+    return reason.get('code') if isinstance(reason, dict) else reason
+
+
+def _item_identity(row):
+    """One hashable identity for an item: subject, generation, reason code/subtype, raised_at."""
+    key = row.get('key') if isinstance(row, dict) else None
+    key = key if isinstance(key, list) else []
+    slot = key[2] if len(key) > 2 else None
+    if isinstance(slot, dict):
+        slot = (slot.get('code'), slot.get('subtype'))
+    return (key[0] if key else None, key[1] if len(key) > 1 else None, slot, row.get('raised_at'))
+
+
 def _merge_items(current, record):
     """A late release changes its own items without losing a later hook or collector item."""
     rows = copy.deepcopy(current.get('items') or [])
-    index = {(tuple(row['key']), row['raised_at']): row for row in rows}
+    index = {_item_identity(row): row for row in rows}
     for row in record.get('items') or ():
-        key = (tuple(row['key']), row['raised_at'])
+        key = _item_identity(row)
         if key not in index:
             rows.append(copy.deepcopy(row))
         elif row.get('disposed') is not None:
@@ -457,16 +473,17 @@ def _close(session, **changes):
     return value
 
 
-def raise_item(session, reason, detail):
+def raise_item(session, reason, detail, *, subtype=None):
     record = session.record
     record['items'] = add_item(record.get('items'), item(
-        record['execution_id'], record['generation'], reason, raised_at=time.time(), detail=detail))
+        record['execution_id'], record['generation'], reason, subtype=subtype, raised_at=time.time(), detail=detail))
     _save(session)
 
 
 def _end_items(session, reasons):
     session.record['items'] = [
-        end_item(entry, at=time.time()) if entry.get('disposed') is None and entry.get('reason') in reasons else entry
+        end_item(entry, at=time.time()) if entry.get('disposed') is None and _item_reason_code(entry) in reasons
+        else entry
         for entry in session.record.get('items') or ()]
 
 
