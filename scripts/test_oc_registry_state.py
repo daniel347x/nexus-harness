@@ -173,11 +173,11 @@ def test_demo2_slip_is_an_error_not_a_silent_read_of_the_history_copy():
     """C4's proof ([ap:5SWUPK]'s demo two): the live state has a stray apostrophe; the history copy decodes. Read on
     the snapshot path's own rows (the cut itself reads no state since C2, so it cannot slip either)."""
     snapshot = json.loads((Path(__file__).parent / "fixtures/safe_archiving/demo2.snapshot.json").read_text("utf-8"))
-    inventory = I.inventory_from_snapshot(snapshot, "[ap:TESTBB]", I.DOCK_TAGS)
+    inventory = I.inventory_from_snapshot(snapshot, "[ap:TESTBB]")
     got = R.state_record(inventory["root"], inventory["rows"])
     assert got["error"] == "the ConductorState [ap:STATEB] does not parse" and got["state"] is None
     assert got["node"]["name"] == "[ap:STATEB] ⚙️ ConductorState · v9 · implementation"
-    output = A.plan_from_snapshot(snapshot, "[ap:TESTBB]", I.DOCK_TAGS)
+    output = A.plan_from_snapshot(snapshot, "[ap:TESTBB]")
     assert not any("conductor_state" in w for w in output["warnings"])  # the cut never read it
     moved = {i for e in output["program"] + output["working"] for i in e["member_ids"]}
     assert "bbbbbbbb-0000-4000-8000-000000000004" not in moved  # [ap:LIVEPG], the page the live note keeps

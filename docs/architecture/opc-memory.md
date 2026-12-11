@@ -76,6 +76,10 @@ flowchart TB
 | `ingest.log` | `cmd_ingest`, `mem embed` (`append_log`) | none | none: one line per run, appended forever |
 | `desk/runs/DK-*/` | `oc_desk.cmd_run`, `cmd_rule`, `cmd_finish`, `gitwriter` projections, the Desk seat itself | `<run_dir>/run.lock` serializes `run.json` + `cards.json` mutations (`counters.json` has its own `flock` for ids) | today none. Once the Desk is live, D-3's `retention.trim_desk_runs` removes terminal runs older than 30 days (default), reading `desk_runs.state` only: `starting`, `running`, recent and unknown folders stay, and `run.json`/`receipts_synced` are never read |
 
+The stored `meta_records` kind is projected onto the Desk's retrieval categories by `scripts/memory/labels.py:kind_of_title`
+through `scripts/record_kinds.py:retrieval_kind_of` (`config/record_kinds.toml`); the `socket -> result` mapping is
+strictly retrieval semantics — never completion, landing proof or a `## Result` receipt.
+
 ## Level 5 from the Desk
 
 `l45_files.ingest_rulings(args, cfg, *, desk=None, repo=None)` replaces the Git ruling reader.
@@ -182,5 +186,6 @@ Code: `scripts/memory/gitwriter.py` (`MemoryWriter`, `drain`, `claim_delivery`, 
 `scripts/memory/store.py` (`open_index`, `open_reader`, `Index.commit`, `upsert_doc`),
 `scripts/memory/retention.py` (`prune`, `trim_desk_runs`, `cutoff_ms`), `scripts/memory/vectors.py` (`source`,
 `level_matrix`, `build_matrix`, `maintain`), `scripts/oc_mem.py` (`main`, `cmd_ingest`, `status_data`, `append_log`),
-`scripts/oc_desk.py` (`cmd_rule`, `ingest_level5`), `scripts/memory/claims.py`, `scripts/memory/units.py`, units
+`scripts/oc_desk.py` (`cmd_rule`, `ingest_level5`), `scripts/record_kinds.py` (`retrieval_kind_of`),
+`scripts/memory/labels.py` (`kind_of_title`), `scripts/memory/claims.py`, `scripts/memory/units.py`, units
 `scripts/systemd/oc-mem-{ingest,claims}.{timer,service}`.
