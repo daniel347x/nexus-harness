@@ -173,10 +173,33 @@ def room_now(state):
     store = make_meta_store(programs=[
         {"handle": f"[ap:{core}]", "kind": "quick", "status": "running", "records": {}}
         for core in sorted(state.known)])
+    from engine.mark import MarkStore, schema as mark_schema
+    mark_schema.ensure(store)
+    MarkStore(store, clock=lambda: T0).mark_migrated_for_test(ts=T0)
     meta = Meta(store, None, feeds={"records": records, "claude": MemoryClaude(),
                                     "opencode": MemoryOpenCode(), "journal": MemoryJournal()},
                 clock=lambda: T0)
-    return Room.over(store, meta=meta, clock=lambda: T0)
+    room = Room.over(store, meta=meta, clock=lambda: T0)
+    # W5-A's carry_forward reads its stars and Keeps through Room.marks; those live in the engine FILE store the
+    # env fixture migrates (seed_mark_store), while main's inventory patch serves programs from the in-memory Meta
+    # store above. One Room.open fake serves both, so every plan sees both sides' inputs.
+    from engine.store import Store as EngineStore
+    marks_room = Room.over(EngineStore.reader(), meta=meta, clock=lambda: T0)
+
+    class _RoomNow:
+        def __init__(self):
+            self.store = SimpleNamespace(close=lambda: (room.store.close(), marks_room.store.close()))
+
+        def program(self, *args, **kwargs):
+            return room.program(*args, **kwargs)
+
+        def programs(self, *args, **kwargs):
+            return room.programs(*args, **kwargs)
+
+        def marks(self, *args, **kwargs):
+            return marks_room.marks(*args, **kwargs)
+
+    return _RoomNow()
 
 
 @pytest.fixture
@@ -198,14 +221,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(cf, "lock_paths", lambda: [str(tmp_path / "cut.lock")])
     from engine.room import Room
     monkeypatch.setattr(Room, "open", classmethod(lambda cls: room_now(state)))
-    # W5-A removed oc_seal_status.known_cores (Room.programs replaced the Library inventory); carry_forward
-    # still calls it, so the fake this fixture has always supplied is installed even when the name is absent.
-    monkeypatch.setattr(cf.status, "known_cores", lambda: set(state.known), raising=False)
 
-    async def sealed_now(core, note, read_note):
-        """The fixture's roots hold no seal record: the fake daemon has no live Room coverage of its own."""
-        return 'open', 'the fixture note holds no seal record'
-    monkeypatch.setattr(cf.status, "sealed_now", sealed_now)
     monkeypatch.setattr(cf.ledger, "read", lambda: dict(state.sealed))
     monkeypatch.setattr(program_cards, "ProgramCards", lambda: SimpleNamespace(
         all=lambda cores: {c: state.cards[c] for c in cores if c in state.cards}))
@@ -774,6 +790,7 @@ def core_over(env, monkeypatch, *, handles=("done",), claude=()):
     monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(
         program=lambda handle, **kw: Room.over(meta.store, meta=meta).program(handle, **kw),
         programs=lambda **kw: room_now(env).programs(**kw),
+        marks=lambda **kw: room_now(env).marks(**kw),
         store=SimpleNamespace(close=lambda: None))))
 
     async def program_core(core, *, fresh):

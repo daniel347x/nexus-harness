@@ -1664,9 +1664,13 @@ def _record_note_meta(store, node_ap: str, program_ap: str, node_uuid) -> None:
     if not node_ap or not node_uuid:
         return
     try:
+        from engine.meta import index as meta_index
         from engine.meta import records as meta_records
         from engine.meta.kinds import load_kinds
         meta_records.ensure(store)
+        # Meta's records.put advances the program listing's revision (P0 #3), which lives in the index schema:
+        # a store that holds the note record but not the index would fail the insert ("no such table: meta_cursors").
+        meta_index.ensure(store)
         now = time.time()
         row = {"ap": node_ap, "kind": "note", "list_version": load_kinds().list_version,
                "program": program_ap, "node": str(node_uuid), "carriers": 1, "refs": None,
