@@ -3,7 +3,8 @@
 **Beacon tag:** `opc-runtime-code`
 
 **Scope:** Git publication routes, published-source selection and lock-free materialization
-under `/var/lib/opencode-companion/runtime`, stable canonical entry adapters, OpenCode's
+under `/var/lib/opencode-companion/runtime`, stable canonical entry adapters, the one shared
+shell prelude, structured resident identity registers, the command receipt channel, OpenCode's
 directory plugin package, commit-addressed Manager App assets, commit-addressed root-installed
 watchers, and the independent Windows NEXUS daemon.
 
@@ -24,7 +25,7 @@ flowchart TB
         G -->|"fetch on activation; local pushes also update tracking"| O
     end
 
-    E["Stable production entry adapters<br/>scripts/source_entry.sh prelude (--prepare for one-time store setup)"]
+    E["Stable production entry adapters<br/>scripts/_published_source_prelude.sh (all 16 wrappers) → source_entry.sh<br/>(--prepare for one-time store setup)"]
     M["Published-source module scripts/published_source.py<br/>lock-free hard-linked blob pool; cache hit execs directly"]
     C["Companion commit C<br/>/var/lib/opencode-companion/runtime/opencode-companion/C<br/>hard-linked files plus .published-source.json"]
     W -.->|"invoking a worktree entry still selects origin/main"| E
@@ -82,13 +83,21 @@ flowchart TB
   canonical clone's `refs/remotes/origin/main` (companion or NEXUS), never `HEAD`, local
   `main`, a worktree branch, or dirty working files. Commits materialize lock-free via a
   hard-linked content-addressed `blobs/` pool and atomic `os.rename`, writing one
-  `.published-source.json` manifest (`schema: 1`) per commit namespace. NEXUS snapshots
-  extract strictly the `workflowy-glimpse-cache` subtree.
+  `.published-source.json` manifest (`schema: 1`) per commit namespace. Each manifest also
+  carries an explicit `"mode": "published" | "checkout_local"`; a pre-existing schema-1
+  manifest without the key reads as `published` (so live materialized trees and the running
+  `oc-engine.service` are never stranded), while an unknown `mode`, an unknown `schema`, or
+  corrupt JSON fails closed with `SourceError`. NEXUS snapshots extract strictly the
+  `workflowy-glimpse-cache` subtree.
 - **Stable entry adapters (`scripts/source_entry.sh`):** every production shell wrapper
-  and systemd unit keeps its stable canonical checkout path (`stable_entry`). When
-  invoked outside a bound snapshot, the wrapper's prelude delegates to `source_entry.sh`
-  (scrubbing `PYTHONPATH` and `AGY_SCRIPTS`, refreshing `origin main` on activation
-  triggers, and materializing cold misses via `git show <C>:scripts/published_source.py`).
+  and systemd unit keeps its stable canonical checkout path (`stable_entry`). All 16 shell
+  launchers source the one `scripts/_published_source_prelude.sh`, declaring
+  `OPC_PRELUDE_SCRIPT`, `OPC_PRELUDE_REFRESH`, `OPC_PRELUDE_SKIP` and the optional
+  `OPC_PRELUDE_EXTRA_REFRESH_REPO` before it; the prelude makes the in-place-versus-rebind
+  decision in one place. When invoked outside a bound snapshot, the prelude delegates to
+  `source_entry.sh` (scrubbing `PYTHONPATH` and `AGY_SCRIPTS`, refreshing `origin main` on
+  activation triggers, and materializing cold misses via
+  `git show <C>:scripts/published_source.py`).
   One-time user-owned store setup runs via `scripts/source_entry.sh --prepare` before any
   Git lookup or materialization.
 - **Declared mutable live-data links:** companion snapshots link only the two gitignored
@@ -106,13 +115,51 @@ flowchart TB
 | `scripts/source_entry.sh --prepare` | Creates user-owned `/var/lib/opencode-companion/runtime` and `blobs/` before any Git lookup | Idempotent directory ownership (`0755`); zero runtime `sudo` afterwards |
 | `oc.sh claude_restart` / `claude_restart.sh` | Refreshes companion `origin/main` on physical restart; binds `recipe['target_source']` once before any stop (`--status`/`--operations`/`--recover` stay local) | `Host.__init__`, `host-start-receipt.json` and `health` attest `source`; `service_evidence` rejects missing or mismatched commits; `--recover` materializes recorded target commit; warm adoption preserves native `launch.json` snapshots |
 | `claude_host.sh`, `oc_seat.sh`, `oc_measure.sh`, `oc_self_resume.sh`, `oc_map_refresh.sh`, `start_after_reboot.sh` | Local `origin/main` (zero per-tick network coupling); seat/measure/self-resume/map wrappers keep canonical checkout cwd while execing absolute bound `$_BOUND_SCRIPTS/oc_*.py` | `start_after_reboot.sh` calls canonical NEXUS `Start-WorkflowyNexusDaemon.ps1`; `seat_prompt.py` emits canonical `stable_entry` paths |
-| `transcription-pane/start.sh restart` | Refreshes both companion (`C`) and NEXUS (`N`) `origin/main` before quiet wait or stop; passes `--nexus-commit N`. Required for server-executing Python changes (and any browser/NEXUS change paired with them) and to fetch GitHub-side merges; pure browser-only companion changes (`transcription-pane/static/*`, shared watcher JS, Help content) and local NEXUS renderer updates go live on reload without restarting the server | `GET /api/pane-quiet` attests startup `companion_source` (`C0`) and `nexus_source` (`N0`) plus additive `page_source` (`served_*`, `latest_*`, `restart_required`, `changed_server_files`); `pane_quiet.py --expect-companion --expect-nexus` verifies startup commits; HTML routes select newest compatible `(C1, N1)` or hold paired `(C0, N0)` with a compact expandable amber title-bar notice (`page-source.js`); retained tabs fetch commit-addressed assets immutably (a pruned commit on `main`'s history is materialized again; any other is 404) |
+| `transcription-pane/start.sh restart` | Refreshes both companion (`C`) and NEXUS (`N`) `origin/main` before quiet wait or stop; passes `--nexus-commit N`. Required for server-executing Python changes (and any browser/NEXUS change paired with them) and to fetch GitHub-side merges; pure browser-only companion changes (`transcription-pane/static/*`, shared watcher JS, Help content) and local NEXUS renderer updates go live on reload without restarting the server | `GET /api/pane-quiet` attests startup `companion_source` (`C0`) and `nexus_source` (`N0`) plus additive `page_source` (`served_*`, `latest_*`, `restart_required`, `changed_server_files`); `pane_quiet.py --expect-companion --expect-nexus` verifies startup commits; HTML routes select newest compatible `(C1, N1)` or hold paired `(C0, N0)` with a compact expandable amber title-bar notice (`page-source.js`); retained tabs fetch commit-addressed assets immutably (a pruned commit on `main`'s history is materialized again; any other is 404). The wrapper verifies `pane.registration.json` (`service-runtime/1`: pid + start_ticks + boot_id + commit/mode) through `scripts/proc_witness.py`, keeping `.pid` compatibility |
 | `restart_oc_server.sh` (`--activate`, `--warm`, guarded) & `oc_upgrade.sh` (real upgrade / `--rollback`) | Refreshes companion `origin/main` (`--check` stays checkout-local with zero tracked writes; `oc_upgrade.sh --check` stays local); renders manager agents in memory; removes the 11 legacy copied companion plugins; configures `<C>/plugins` directory package in `opencode.json` | Throwaway probe and live activation/replacement verify `POST /api/rpc/opencode-companion.source/status` (all 12 plugins, including the retired-Conductor guard, `plugin_dir`, `companion_source.commit`, plus honest `mcp_fetch_wrapper_source` lag reporting) |
-| `proxy/oc_payload_proxy.sh restart` | Refreshes companion `origin/main` before SO_REUSEPORT handoff; cross-commit `owned()` recognizes prior commit and legacy paths | `GET http://127.0.0.1:4097/_proxy/status` attests successor `source.commit`; draining predecessors retain their startup source |
+| `proxy/oc_payload_proxy.sh restart` | Refreshes companion `origin/main` before SO_REUSEPORT handoff; cross-commit `owned()` recognizes prior commit and legacy paths | `GET http://127.0.0.1:4097/_proxy/status` attests successor `source.commit`; draining predecessors retain their startup source. The wrapper verifies `proxy.registration.json` (`service-runtime/1`) through `scripts/proc_witness.py` for liveness and keeps its explicit socket-inode check, instead of `ss -ltnp` / `awk` PID scraping |
 | `oc.sh engine restart` & keeper (`oc-engine.service`) | Refreshes companion `origin/main` before capture and `systemctl restart`; all 13 systemd unit generators emit canonical `stable_entry` `oc.sh` | Keeper heartbeat `steps` JSON and `oc.sh engine status --json` report `source` cross-checked against `/proc/<MainPID>/cmdline` |
 | `oc-phone-links.service` & `oc_memory_cap` (`--install` / watch) | `oc-phone-links.service` launches via `source_entry.sh --python-isolated`; `oc.sh memory_cap --install` refreshes `origin/main` and installs `/usr/local/lib/oc-memory-cap/commits/<C>/memory_cap_exec.py` with atomic relative shell alias symlinks | `/proc/<MainPID>/cmdline` carries `<C>` directly; `oc.sh memory_cap --status` reports watcher cmdline commit and `readlink` shim commit |
 | `oc.sh tripwire install` & `oc-tripwire.service` | Refreshes `origin/main` and installs self-contained `/usr/local/lib/oc-tripwire/commits/<C>/oc_tripwire.py` (updating unit `ExecStart`, `sentinels.toml` `trip_script`, and Windows `.ps1`, deleting legacy unversioned script) | `watch()` stays 100% self-contained without `published_source` imports; `oc.sh tripwire status` reports live cmdline commit and Windows `.ps1` SHA-256 |
 | Windows NEXUS daemon | Unchanged `deploy/<sha>/venv` + `selected.json` deployment | Independent `system.ping` `package_commit`; untouched by companion restarts |
+
+## Structured resident identity and the command receipt channel
+
+Two cross-cutting seams carry identity and outcomes between shells, resident processes and
+Python: `service-runtime/1` registration files verified by `scripts/proc_witness.py`, and
+Contract C v2 receipts written to a caller-owned file.
+
+- **`service-runtime/1` registers:** `scripts/proc_witness.py` owns the one zombie- and
+  PID-reuse-aware reader (`boot_id()`, `proc_witness(pid)`, `witness_matches(recorded)`) and
+  adds `write --file PATH --service NAME --pid PID [--port] [--commit] [--mode]`,
+  `verify --file PATH [--json]` (exit `0` only for a live, non-zombie process with the same
+  `boot_id` and `start_ticks`; `1` dead/reused/missing; `2` corrupt) and
+  `pid-cpu --pid PID [--json]`. The payload proxy writes `proxy.registration.json` and the
+  Manager App writes `pane.registration.json` from the same schema — `pid`, `start_ticks`,
+  `boot_id`, `commit`, `mode`, per-process `port`, `started_at` — so PID reuse, a zombie, or a
+  `/proc/<pid>/stat` `comm` carrying spaces or parentheses can no longer read as alive. The
+  App keeps its `.pid` file for compatibility; the register is the liveness authority.
+- **Contract C v2 receipts:** the four production launchers (`oc.sh`, `oc_seat.sh`,
+  `restart_oc_server.sh`, `oc_upgrade.sh`) extract `--receipt-file PATH` (or
+  `--receipt-file=PATH`) after the shared prelude, `export OC_RECEIPT_FILE`, and pass the
+  remaining arguments unchanged, so a producer that only knows `emit_receipt` participates
+  without new producer flags. `emit_receipt` writes one compact schema-2 receipt — the same
+  15 `FIELDS`, `"schema_version": 2` — atomically beside the caller's path (one complete temp
+  file in that folder, one `os.replace`; the destination is wholly old or wholly new) and
+  prints nothing to stdout. Without a file the v1 stdout channel is unchanged (`"receipt": 1`,
+  no `schema_version`) for callers that have not migrated. `read_receipt_file` is authoritative:
+  an absent file is `None` and corrupt or non-v2 JSON raises `ValueError`; never a prose or
+  last-line fallback. The Ops callers `oc_archive_schedule`, `oc_optimizer` (seat start),
+  `oc_restart` and `oc_upgrade_watch` read that file instead of `split_receipt`.
+
+```mermaid
+flowchart LR
+    L["oc.sh · oc_seat.sh · restart_oc_server.sh · oc_upgrade.sh<br/>extract --receipt-file PATH after the shared prelude"] --> E["export OC_RECEIPT_FILE<br/>forward every other argument unchanged"]
+    E --> P["oc_*.py emit_receipt(...)"]
+    P -->|"file requested"| F[("caller-owned receipt file<br/>schema_version 2 · one atomic os.replace<br/>zero stdout pollution")]
+    P -->|"no file"| S["v1 stdout line<br/>receipt: 1 · no schema_version"]
+    F --> R["oc_archive_schedule · oc_optimizer · oc_restart · oc_upgrade_watch<br/>read_receipt_file: absent None · corrupt ValueError"]
+```
 
 ## Use-time file reads in resident services (newest published snapshot)
 
@@ -368,7 +415,8 @@ flowchart TD
 
 There is one maintained architecture document for `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`),
 carrying the publication/loading diagram, the as-built resident use-time file-read diagram, the
-runtime store's retention diagram and the interpreter diagram.
+runtime store's retention diagram, the interpreter diagram and the resident-identity/receipt-channel
+diagram.
 The shell entry adapters above are documented here because the Cartographer map tracks
 Python, JavaScript and TypeScript AST symbols. The dynamic beacon slice (`opc-runtime-code`) marks the
 47 curated Python/JavaScript/TypeScript selection, loading, installation, use-time read and readback entry points.
