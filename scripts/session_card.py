@@ -84,7 +84,7 @@ DIAG_CODES = ('not_card1', 'writer_stalled', 'writer_behind', 'card_stale', 'car
               'closed_work_unproved', 'background_tasks_running', 'wake_pending', 'not_native_idle', 'pending_inputs',
               'episode_open', 'work_coverage_unknown', 'wake_unknown', 'episode_failed', 'episode_interrupted',
               'watched_open', 'collection_blocked', 'collection_refused', 'stalled', 'close_stuck', 'release_stuck',
-              'host_durability_unhealthy', 'work_unknown', 'never_started', 'socket_unresolved', 'hold_orphaned',
+              'host_durability_unhealthy', 'incident_unpersisted', 'work_unknown', 'never_started', 'socket_unresolved', 'hold_orphaned',
               'work_cut_by_close', 'orphan_descendant', 'defunct_child', 'class_unknown', 'schedule',
               'schedule_unknown', 'owner_uncertain', 'envelope_unreviewed', 'census', 'infrastructure_error',
               'quota_halt', 'launch_failed', 'launch_blocked', 'settings_mismatch', 'escalations_pending',
