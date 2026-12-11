@@ -1,11 +1,13 @@
 """The one-way migration of live and archived Conductorship history into ``seats_tenures`` (W4-A [ap:97I8G7] §7.2).
 
 ``plan_backfill`` reads every program root's ``program_interface.sessions`` AND its whole ``sessions_archive`` chain
-(older parts followed through ``earlier``, including legacy ``# … model X variant Y`` YAML comments) plus the adopted
-primary Manager pointer, and returns a validated ``BackfillPlan`` with zero SQLite writes and zero Workflowy writes.
+(older parts followed through ``earlier``, including legacy ``# … model X variant Y`` YAML comments and legacy
+unquoted YAML flow-list or ``{handle: …}`` archive pointers) plus the adopted primary Manager pointer, and returns a
+validated ``BackfillPlan`` with zero SQLite writes and zero Workflowy writes.
 ``apply_backfill`` commits that plan once, never overwriting a tenure key that already exists (a post-cutover launch
 is not clobbered by an old migration), and seeds the primary Manager only while nobody holds it. ``verify_parity``
-re-reads every planned tenure and proves the typed columns and the open holder match.
+re-reads every planned tenure and proves each row's exact state, an exact open holder for every planned open row, and
+that no other planned scope holds a stray open tenure.
 
 Fail-closed by design: a missing or corrupt archive part, an invalid binding/backend, or an invalid Report handle
 raises with a diagnostic naming the input, before any write. Historical rows are imported ended with
@@ -173,14 +175,56 @@ def _interface(note: str, handle: str) -> dict:
     raise ValueError(f"corrupt program_interface YAML in {handle}: no program_interface mapping")
 
 
+def _normalize_pointer_text(raw: str) -> str:
+    """One archive pointer in its canonical ``[ap:CORE]`` form; an unbracketed flow-list element gains its brackets."""
+    text = raw.strip()
+    if re.fullmatch(r"ap:[A-Za-z0-9]{2,}", text, re.I):
+        return f"[{text}]"
+    return text
+
+
+def _decode_archive_pointer(value, *, where: str, allow_none: bool = True) -> str | None:
+    """One ``sessions_archive`` pointer — a string, a one-element YAML flow list or a ``{handle: …}`` mapping — or a
+    loud ``ValueError``; a blank pointer is None only where ``allow_none`` says the field itself is optional."""
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"corrupt {where}: empty archive pointer None")
+    if isinstance(value, str):
+        text = value.strip()
+        if text:
+            return _normalize_pointer_text(text)
+        if allow_none:
+            return None
+        raise ValueError(f"corrupt {where}: blank archive pointer {value!r}")
+    if isinstance(value, list):
+        if len(value) == 1 and isinstance(value[0], str) and value[0].strip():
+            return _normalize_pointer_text(value[0])
+        raise ValueError(f"corrupt {where}: malformed archive pointer {value!r}")
+    if isinstance(value, dict):
+        raw = value.get("handle")
+        if isinstance(raw, str) and raw.strip():
+            return _normalize_pointer_text(raw)
+        if isinstance(raw, list) and len(raw) == 1 and isinstance(raw[0], str) and raw[0].strip():
+            return _normalize_pointer_text(raw[0])
+        raise ValueError(f"corrupt {where}: malformed archive pointer {value!r}")
+    raise ValueError(f"corrupt {where}: malformed archive pointer {value!r}")
+
+
 def _archive(note: str, handle: str) -> tuple[dict, list[str], list]:
     for doc in _mappings(note, what="sessions_archive", handle=handle):
         body = doc.get("conductor_sessions_archive")
         if isinstance(body, dict) and isinstance(body.get("sessions"), list):
             earlier = body.get("earlier")
-            if isinstance(earlier, str):
-                earlier = [earlier]
-            links = [str(item) for item in (earlier or []) if isinstance(item, str) and item.strip()]
+            where = f"sessions_archive.earlier in {handle}"
+            if earlier is None:
+                links = []
+            elif isinstance(earlier, (str, dict)):
+                links = [_decode_archive_pointer(earlier, where=where, allow_none=False)]
+            elif isinstance(earlier, list):
+                links = [_decode_archive_pointer(item, where=where, allow_none=False) for item in earlier]
+            else:
+                raise ValueError(f"corrupt sessions_archive.earlier in {handle}: malformed value {earlier!r}")
             return body, links, body["sessions"]
     raise ValueError(f"corrupt sessions_archive YAML in {handle}: no conductor_sessions_archive mapping with sessions")
 
@@ -288,8 +332,10 @@ def _silent(entry) -> bool:
     return str(state or "").strip().lower() in ("silent", "not_offered")
 
 
-def _open_holder(meta, program: str, row: dict) -> bool:
-    """Whether Program Core reads the row's session as the live holder of an unsealed program."""
+def _open_holder(meta, program: str, row: dict, *, store=None) -> bool:
+    """Whether the tenure authority and Program Core read the row's session as the live holder of an unsealed
+    program: a populated ``view.conductor`` must name this exact row and be live, and a program whose
+    ``seats_tenures`` already has rows never reopens on the index's silence (cold pre-cutover bootstrap still answers)."""
     if meta is None:
         return False
     try:
@@ -303,6 +349,23 @@ def _open_holder(meta, program: str, row: dict) -> bool:
     entry = coverage.get(row["backend"]) if isinstance(coverage, dict) else None
     if _silent(entry):
         return False
+    conductor = getattr(view, "conductor", None)
+    if conductor is not None:
+        c_num = conductor.get("number") if isinstance(conductor, dict) else getattr(conductor, "number", None)
+        c_sid = conductor.get("session") if isinstance(conductor, dict) else getattr(conductor, "session", None)
+        if c_num != row["number"] or c_sid != row["session"]:
+            return False
+        c_state = (conductor.get("lifecycle_state") if isinstance(conductor, dict)
+                   else getattr(conductor, "lifecycle_state", None))
+        if c_state is not None and c_state not in _LIVE_STATES:
+            return False
+    elif store is not None and _has_table(store, "seats_tenures"):
+        populated = bool(store.read(
+            "SELECT 1 FROM seats_tenures WHERE scope=? AND role='conductor' LIMIT 1",
+            (row["scope"],),
+        ))
+        if populated:
+            return False
     try:
         session = meta.session(row["session"], index_only=True)
     except Exception:  # noqa: BLE001 — an unreadable session is not live
@@ -310,7 +373,7 @@ def _open_holder(meta, program: str, row: dict) -> bool:
     return getattr(session, "lifecycle_state", None) in _LIVE_STATES
 
 
-def _planned_rows(merged: dict[int, dict], program: str, comments, meta) -> tuple[list[dict], list[dict]]:
+def _planned_rows(merged: dict[int, dict], program: str, comments, meta, *, store=None) -> tuple[list[dict], list[dict]]:
     """The typed rows of one program (ended unknown_backfill, newest bound row maybe open) and its reservations."""
     rows, skipped = [], []
     for number in sorted(merged):
@@ -351,7 +414,7 @@ def _planned_rows(merged: dict[int, dict], program: str, comments, meta) -> tupl
         })
     if rows:
         newest = max(rows, key=lambda row: row["number"])
-        if _open_holder(meta, program, newest):
+        if _open_holder(meta, program, newest, store=store):
             newest["state"], newest["ending"] = "open", None
     return rows, skipped
 
@@ -474,14 +537,18 @@ def plan_backfill(store, roles, meta, wf, *, programs=None, primary=None, config
         program = _ap_handle(handle)
         note = _read_root(wf, program)
         interface = _interface(note, program)
-        pointer = interface.get("sessions_archive")
-        parts = _archive_parts(wf, str(pointer)) if isinstance(pointer, str) and pointer.strip() else []
+        pointer = _decode_archive_pointer(
+            interface.get("sessions_archive"),
+            where=f"program_interface.sessions_archive in {program}",
+            allow_none=True,
+        )
+        parts = _archive_parts(wf, pointer) if pointer else []
         root_sessions = interface.get("sessions") or []
         if not isinstance(root_sessions, list):
             raise ValueError(f"corrupt program_interface YAML in {program}: sessions is not a list")
         comments = _legacy_comments([part_note for _handle, part_note, _sessions in parts] + [note])
         merged = _merge_rows(parts, root_sessions, program)
-        rows, skipped = _planned_rows(merged, program, comments, meta)
+        rows, skipped = _planned_rows(merged, program, comments, meta, store=store)
         plan.rows.extend(rows)
         plan.skipped_unbound.extend(skipped)
         plan.source_rows[program] = [dict(merged[number]) for number in sorted(merged)]
@@ -560,6 +627,9 @@ def verify_parity(store, roles, meta, wf, *, plan=None, programs=None, config_pa
         return {"ok": False, "mismatches": list(plan.errors), "checked": 0}
     mismatches: list[str] = []
     checked = 0
+    planned_open_scopes = {want["scope"] for want in plan.rows if want["state"] == "open"}
+    all_plan_scopes = sorted({_scope_of(program) for program in plan.programs}
+                             | {want["scope"] for want in plan.rows})
     for want in plan.rows:
         number = int(want["number"])
         got = tenures.get(store, want["scope"], want["role"], number, sub_ordinal=want.get("sub_ordinal") or "")
@@ -567,6 +637,8 @@ def verify_parity(store, roles, meta, wf, *, plan=None, programs=None, config_pa
         if got is None:
             mismatches.append(f"missing tenure {want['scope']} -{number:03d}")
             continue
+        if got.state != want["state"]:
+            mismatches.append(f"{want['scope']} -{number:03d} state: {got.state!r} != {want['state']!r}")
         for name in ("session", "report_ap", "authority", "model", "variant", "entry_action", "dock_ap",
                      "record_dock_uuid", "backend"):
             if getattr(got, name) != want.get(name):
@@ -580,9 +652,17 @@ def verify_parity(store, roles, meta, wf, *, plan=None, programs=None, config_pa
             mismatches.append(f"{want['scope']} -{number:03d} human_present: {got.human_present!r} != {human!r}")
         if want["state"] == "open":
             holder = tenures.holder(store, roles, "conductor", scope=want["scope"])
-            if holder is None or holder.number < number:
-                mismatches.append(f"{want['scope']}: the planned open -{number:03d} is not the holder "
-                                  f"({None if holder is None else holder.number})")
+            if holder is None or holder.number != number or holder.session != want["session"]:
+                mismatches.append(
+                    f"{want['scope']}: planned open -{number:03d} ({want['session']}) does not match holder "
+                    f"({None if holder is None else (holder.number, holder.session)})")
+    for scope in all_plan_scopes:
+        if scope in planned_open_scopes:
+            continue
+        stray = tenures.holder(store, roles, "conductor", scope=scope)
+        if stray is not None:
+            mismatches.append(
+                f"{scope}: unexpected open holder -{stray.number:03d} ({stray.session}) when plan has no open holder")
     if isinstance(plan.primary, dict) and plan.primary.get("session"):
         holder = tenures.holder(store, roles, "primary")
         checked += 1

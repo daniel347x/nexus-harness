@@ -1277,13 +1277,24 @@ def retired_registry_or_archive_readers(root: Path) -> list[str]:
 
 
 def meta_tenures_outside(root: Path) -> list[str]:
-    """W4A-2: the retired Meta tenure table is named only by its own migration history."""
+    """W4A-2: the retired Meta tenure table and its two readers are named only by their own migration history."""
     found = []
     for path, relative in _w4a_production_files(root):
         if relative == "scripts/engine/meta/index.py":
             continue   # Tier 3(d): SCHEMA step 1's CREATE and the DROP that retires it
-        if "meta_tenures" in path.read_text(encoding="utf-8", errors="replace"):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "meta_tenures" in text:
             found.append(f"{relative} names meta_tenures")
+        for node in ast.walk(ast.parse(text)):
+            if (isinstance(node, ast.Attribute) and node.attr in ("tenures", "put_tenures")
+                    and ((isinstance(node.value, ast.Name) and node.value.id in ("index", "meta_index"))
+                         or (isinstance(node.value, ast.Attribute) and node.value.attr == "index"))):
+                found.append(f"{relative}:{node.lineno} calls retired index.{node.attr}")
+            if (isinstance(node, ast.ImportFrom)
+                    and ((node.module or "").endswith("meta.index") or node.module == "index")
+                    and any(alias.name in ("tenures", "put_tenures") for alias in node.names)):
+                found.extend(f"{relative}:{node.lineno} imports retired index.{alias.name}"
+                             for alias in node.names if alias.name in ("tenures", "put_tenures"))
     return found
 
 
@@ -1342,13 +1353,24 @@ def test_w4a_retired_registry_readers_absent_and_planted_bite(tmp_path):
 
 
 def test_w4a_meta_tenures_retired_and_planted_bites(tmp_path):
-    """P8.1/P8.2 W4A-2: the joined repository is clean and a planted literal is named."""
+    """P8.1/P8.2 W4A-2: the joined repository is clean and each planted literal or retired reader is named."""
+
+    def planted(name, source):
+        root = tmp_path / name
+        (root / "scripts").mkdir(parents=True)
+        (root / "transcription-pane").mkdir()
+        (root / "scripts" / "planted.py").write_text(source, encoding="utf-8")
+        return meta_tenures_outside(root)
+
     assert meta_tenures_outside(REPO) == []
-    sample = tmp_path / "scripts"
-    sample.mkdir()
-    (tmp_path / "transcription-pane").mkdir()
-    (sample / "planted.py").write_text("SQL = 'DROP TABLE meta_tenures'\n", encoding="utf-8")
-    assert meta_tenures_outside(tmp_path) == ["scripts/planted.py names meta_tenures"]
+    assert planted("literal", "SQL = 'DROP TABLE meta_tenures'\n") == [
+        "scripts/planted.py names meta_tenures"]
+    assert planted("reader", "from engine.meta import index\n"
+                             "def f(store, h): return index.tenures(store, h)\n") == [
+        "scripts/planted.py:2 calls retired index.tenures"]
+    assert planted("writer", "from engine.meta import index\n"
+                             "def g(tx, p, rows): index.put_tenures(tx, p, rows)\n") == [
+        "scripts/planted.py:2 calls retired index.put_tenures"]
 
 
 def test_w4a_manager_session_config_readers_absent_and_planted_bite(tmp_path):

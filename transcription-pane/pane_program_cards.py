@@ -289,6 +289,8 @@ class _EnginePauseCache:
                     rows = index.programs(store)
                     selected = [r for r in rows if r.get('records') is not None
                                 and (not isinstance(r.get('records'), dict) or r['records'].get('pause') is not None)]
+                    has_seats_tenures = bool(store.read(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"))
                     details = []
                     for r in selected:
                         handle, core_val, ver, upd = r['handle'], r.get('core'), r.get('version'), r.get('updated_at')
@@ -309,8 +311,16 @@ class _EnginePauseCache:
                             max((s.get('updated_at') for s in sess if s.get('updated_at') is not None), default=None),
                             sum(int(bool(s.get('busy'))) for s in sess) if sess else None,
                         )
-                        tens = index.tenures(store, handle)
-                        ten_m = (len(tens), max((t.get('number') for t in tens if t.get('number') is not None), default=None))
+                        if has_seats_tenures:
+                            trow = store.read(
+                                "SELECT COUNT(*), MAX(number), MAX(version), "
+                                "SUM(CASE WHEN state = 'open' THEN 1 ELSE 0 END) "
+                                "FROM seats_tenures WHERE scope = ? AND role = 'conductor'",
+                                (f"program:{handle}",),
+                            )[0]
+                            ten_m = (int(trow[0] or 0), trow[1], trow[2], int(trow[3] or 0))
+                        else:
+                            ten_m = (0, None, None, 0)
                         details.append((handle, core_val, ver, upd, _freeze(pause_rec), leg_m, ses_m, ten_m))
                     witness = (tuple(details), seals_stamp)
                     candidates = tuple((r['handle'], r.get('core')) for r in selected)
