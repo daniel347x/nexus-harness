@@ -42,6 +42,10 @@ class MailNotLive(MailError):
     """Mail authority cutover_state is not (1, 'live'); CLI callers exit 75 (EX_TEMPFAIL)."""
 
 
+class CutoverBlocked(MailError):
+    """A W2-C pre-flip cutover gate refused execution (CLI exit 4)."""
+
+
 ACTORS_FILE = Path(__file__).resolve().parents[3] / "config" / "actors.toml"
 
 
