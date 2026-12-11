@@ -81,7 +81,7 @@ def fill(template: str, *, title: str, predecessor: Tenure | None, carry: str | 
 
 def next_number(store, role: str) -> int:
     tenures.ensure(store)
-    return int(store.read("SELECT COALESCE(MAX(number), 0) + 1 AS n FROM seats_tenures WHERE role=?",
+    return int(store.read("SELECT COALESCE(MAX(number), 0) + 1 AS n FROM seats_tenures WHERE scope='' AND role=?",
                           (role,))[0]["n"])
 
 
@@ -92,8 +92,9 @@ def hand_over(seats, role: str, *, to: str | None = None, page: str | None = Non
     """Prepare, commit and tell a non-Neon standing successor; direct adoption is guarded too."""
     decl = seats.roles.role(role)
     from background_seat_policy import check_launch
-    check_launch(agent=agent, model="antigravity/neon" if str(to or "").startswith("agy-") else None,
-                 standing_role=role)
+    if decl.how != "adopted":   # the adopted primary Manager is not a held/background standing worker
+        check_launch(agent=agent, model="antigravity/neon" if str(to or "").startswith("agy-") else None,
+                     standing_role=role)
     current = seats.holder(role)
     found = current.number if current else 0
     if expect is not None and expect != found:
@@ -122,7 +123,8 @@ def hand_over(seats, role: str, *, to: str | None = None, page: str | None = Non
         raise HandoverConflict(f"{conflict} (the session started for it, {to}, holds nothing: end it)") from None
     told = None
     if tenure.successor_of is not None and (current is None or current.number != tenure.successor_of):
-        row = seats.store.read("SELECT * FROM seats_tenures WHERE role=? AND number=?", (role, tenure.successor_of))
+        row = seats.store.read("SELECT * FROM seats_tenures WHERE scope='' AND role=? AND number=? "
+                               "ORDER BY sub_ordinal DESC LIMIT 1", (role, tenure.successor_of))
         current = tenures._tenure(row[0]) if row else None   # the tenure this commit actually ended
     elif tenure.successor_of is None:
         current = None

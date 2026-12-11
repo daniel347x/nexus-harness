@@ -107,7 +107,8 @@ def health(seats, role: str, *, now: float | None = None, check_host: bool = Tru
             from .roles import ELECT_FALLBACK
             return Health(role, "stopped", f"nobody holds the {role}: no page holds it and nobody holds the "
                                            f"{ELECT_FALLBACK.get(decl.elect, 'fallback role')}")
-        last = seats.store.read("SELECT * FROM seats_tenures WHERE role=? ORDER BY number DESC LIMIT 1", (role,))
+        last = seats.store.read("SELECT * FROM seats_tenures WHERE scope='' AND role=? "
+                                "ORDER BY number DESC, sub_ordinal DESC LIMIT 1", (role,))
         if last and last[0]["ending"] == "stood_down":
             return Health(role, "stopped", f"{last[0]['title']} stood down {_hhmm(last[0]['ended_at'])} UTC")
         return Health(role, "stopped", f"nobody holds the {role}")

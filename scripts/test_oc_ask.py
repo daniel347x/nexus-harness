@@ -91,7 +91,7 @@ def claude(monkeypatch, tmp_path):
     monkeypatch.setattr(oc_ask, "SPILL_DIR", tmp_path / "spill")
     monkeypatch.setattr(oc_claude, "context_of", lambda eid, host: {"line": "context: 9,000 / 1,000,000 (1%) · measured: x"})
     monkeypatch.setattr(oc_claude_view, "messages", lambda eid: env.transcript)
-    monkeypatch.setattr(oc_ask, "load_config", lambda: {"manager_session": "250"})
+    monkeypatch.setattr(oc_ask, "_primary_manager_stamp", lambda: "250")
     monkeypatch.setattr(oc_ask, "asker", lambda: dict(env.asker))   # never this test run's own session
     monkeypatch.setattr(oc_ask, "POLL", 0.0)
 
@@ -203,19 +203,24 @@ def test_resolves_a_socket_to_its_newest_session_and_a_program_root_to_its_condu
     from engine.meta.feeds import (
         HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryHistory, MemoryJournal, MemoryOpenCode, MemoryRecords,
     )
-    from engine.seats import Seats
+    from engine.seats import Seats, tenures as seated
     from engine.store import Store
+    from fixtures.w1_fixtures import put_tenures
 
     COND = "ses_cond"
     NEW = "cc-new00000-0000-4000-8000-000000000002"
     OLD = "cc-old00000-0000-4000-8000-000000000001"
     store = Store.memory()
     seats = Seats(store)
+    seated.ensure(store)
+    with store.write("seats") as tx:   # seats_tenures is the authority; the root note's sessions list only mirrors it
+        put_tenures(tx, "[ap:PROG1]", [{"number": 3, "session": COND}])
     claude = MemoryClaude()
     opencode = MemoryOpenCode()
     records = MemoryRecords()
     records.roots["[ap:PROG1]"] = {
         "name": "Prog 1", "note": "", "id": "u-p1",
+        # the bounded human mirror seats_tenures rewrites after its commit; never read as authority
         "registry": [{"number": 3, "opencode_session_id": COND, "state": "running"}],
     }
     opencode.sessions[COND] = {"id": COND, "title": "Cond", "time": {"created": 100_000, "updated": 100_000},
@@ -305,6 +310,86 @@ def fork_of(session, result=None):
     labels = {"kind": "fork", "fork_source": "manager", "manager_session": session, **({"result": result} if result else {})}
     return oc_managers.identity_of({"conversation": "cc-fork0001-0000", "backend": "claude", "manager": False,
                                     "numbers": []}, {"role": "worker", "labels": labels})
+
+
+def test_a_waiter_stopped_after_the_send_leaves_its_waiting_qa_and_the_rewait_fills_it(claude, capsys, monkeypatch):
+    def stopped(*a, **k):
+        raise KeyboardInterrupt   # the background waiter is stopped (curation, a handoff) before any answer
+    with monkeypatch.context() as m:
+        m.setattr(oc_ask, "wait_claude", stopped)
+        with pytest.raises(KeyboardInterrupt):
+            oc_ask.main(["cc-1", "--file", str(claude.question)])
+    out = capsys.readouterr().out
+    assert out.startswith("📨 sent → cc-1 (idle) · receipt m1")
+    assert len(claude.recorded) == 1 and "⏳" in claude.recorded[0]["body"] and not claude.edits
+    claude.asker = dict(WORKER)   # collected later by someone else: the Q&A keeps its asker and its home
+    claude.receipts["m1"] = done("391.")
+    code, out = run(capsys, "cc-1", "--wait-on", "m1", "--max", 0)
+    assert code == 0 and len(claude.recorded) == 1 and claude.edits[-1][0] == "[ap:QA0001]"
+    assert "💬 Q&A [ap:SOCK1] → [ap:QA0001]" in out and "by worker" not in claude.edits[-1][1]
+    code, out = run(capsys, "cc-1", "--wait-on", "m1", "--max", 0)   # collected again: reported, never rewritten
+    assert code == 0 and len(claude.edits) == 1 and "💬 Q&A [ap:SOCK1] → [ap:QA0001]" in out
+
+
+def test_a_manager_asking_a_socketless_session_files_it_in_its_session_dock(claude, capsys, docks):
+    claude.asker = dict(MANAGER)
+    claude.record = {**IDLE, "socket": None}   # a fork, or any other session with no socket
+    claude.receipts["m1"] = done("391.")
+    code, out = run(capsys, "cc-1", "--file", claude.question)
+    assert code == 0 and [r["parent"] for r in claude.recorded] == ["dock-250"]   # no pointer: it is in the Dock
+    assert docks == [("250", False)] and "💬 Q&A Manager-Session-250's Dock → [ap:QA0001]" in out
+
+
+def test_no_certain_session_dock_still_answers_and_records_nothing(claude, capsys, docks, monkeypatch):
+    claude.asker = dict(MANAGER)
+    claude.record = {**IDLE, "socket": None}
+    claude.receipts["m1"] = done("391.")
+    monkeypatch.setattr(oc_ask, "_primary_manager_stamp", lambda: "249")   # stale: not the newest Dock
+    code, out = run(capsys, "cc-1", "--file", claude.question)
+    assert code == 0 and "391." in out and not claude.recorded
+    assert "no Q&A (no socket, and no certain Manager-Session-249 Dock)" in out
+
+
+def test_a_fork_files_its_question_in_its_own_result_else_its_managers_dock(claude, capsys, docks):
+    claude.asker = fork_of("248", "[ap:RES001]")
+    assert claude.asker["result"] == "[ap:RES001]"
+    opencode = oc_managers.identity_of({"conversation": "ses_f", "backend": "opencode", "manager": False, "numbers": []},
+                                       {"id": "ses_f", "metadata": {"kind": "fork", "fork_source": "manager",
+                                                                    "manager_session": "248", "result": "RES002"}})
+    assert opencode["result"] == "[ap:RES002]" and fork_of("248")["result"] is None
+    claude.receipts["m1"] = done("391.")
+    code, out = run(capsys, "cc-1", "--file", claude.question)
+    assert code == 0 and claude.recorded[0]["parent"] == "[ap:RES001]" and not docks
+    assert "💬 Q&A [ap:RES001] (fork's result)" in out
+    claude.asker, claude.record, claude.recorded = fork_of("248"), {**IDLE, "socket": None}, []
+    code, out = run(capsys, "cc-1", "--file", claude.question)
+    assert code == 0 and claude.recorded[0]["parent"] == "dock-248" and docks == [("248", True)]
+
+
+def test_a_manager_asking_inside_a_program_gets_a_pointer_in_its_session_dock(claude, capsys, docks):
+    claude.asker = dict(MANAGER)
+    claude.record = {**IDLE, "socket": "[ap:QR0POH]", "program": "[ap:U3GPQ3]"}
+    claude.receipts["m1"] = done("391.")
+    code, out = run(capsys, "cc-1", "--file", claude.question)
+    qa, pointer = claude.recorded
+    assert code == 0 and qa["parent"] == "[ap:QR0POH]" and pointer["parent"] == "dock-250"
+    assert pointer["name"].startswith("💬 Q&A pointer · ") and "[ap:QA0001]" in pointer["body"]
+    assert "[ap:U3GPQ3]" in pointer["body"] and len(pointer["body"].splitlines()) == 1
+    assert "→ [ap:QA0001] · pointer [ap:QA0002] in Manager-Session-250's Dock" in out
+    claude.asker, claude.recorded = dict(WORKER), []   # another program's worker: no Dock pointer; it is outside
+    run(capsys, "cc-1", "--file", claude.question)
+    assert [r["parent"] for r in claude.recorded] == ["[ap:QR0POH]"]
+    assert claude.pointers == [("[ap:ASKER1]", '💬 Q&A [ap:QA0001] · asked [ap:U3GPQ3] · "what is 17 times 23?"')]
+
+
+def test_no_record_writes_nothing_at_send(claude, capsys, docks):
+    claude.asker = dict(MANAGER)
+    claude.record = {**IDLE, "program": "[ap:U3GPQ3]"}
+    claude.receipts["m1"] = done("391.")
+    code, out = run(capsys, "cc-1", "--file", claude.question, "--no-record")
+    assert code == 0 and out.startswith("📨 sent → cc-1") and out.splitlines()[-1] == "── no Q&A (--no-record)"
+    assert not claude.recorded and not claude.edits and not docks and oc_ask.ledger_read("cc-1", "m1") is None
+
 
 
 # ------------------------------------------------- an asker outside the program it asks ([ap:NO3P6I] §2.8, F2)

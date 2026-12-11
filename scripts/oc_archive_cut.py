@@ -35,11 +35,11 @@ from zoneinfo import ZoneInfo
 import oc_freeze
 import oc_history_settings
 from oc_view import Workflowy
+from oc_common import extract_yaml_block
 from oc_archive_inventory import decode_record, inventory_row, parent_cycles, subtree_ids, unix_time
 from oc_archive_inventory import inventory_from_snapshot
 from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, inventory_from_scry
 from oc_archive_inventory import WORKING, title
-from oc_registry import read_registry, registry_in_inventory
 from oc_freeze import is_working_notes
 from published_source import stable_entry
 SCRY_DIR = Path("/mnt/c/tmp")
@@ -549,7 +549,7 @@ def plan_cut(root, rows, facts, *, interface=None, now=None):
             moves.append({**piece, "ripe": path, "why": why})
         else:
             stays.append({**piece, "reasons": reasons, "reason_codes": reason_codes})
-    interface = registry_in_inventory(interface or {}, [*program.values()])
+    interface = interface or {}
     sessions = interface.get("sessions") or []
     newest = max(sessions, key=lambda r: int(r.get("number") or 0), default={})
     total = {"nodes": len(program), "bytes": sum(r["self_bytes"] for r in program.values())}
@@ -679,11 +679,36 @@ async def scry_source(wf, program, *, read_route="file", scry_dir=None, depth=No
             artifacts.consumed(output, keystone)
 
 
+def _all_room_tenures(scope: str) -> list[dict]:
+    """Every seats_tenures row for one program, drained fail-closed through oc_common.all_tenures."""
+    from engine.room import Room
+    from oc_common import all_tenures
+    room = Room.open()
+    try:
+        rows = all_tenures(room, scope, index_only=True)
+    finally:
+        room.store.close()
+    return [{**row, "execution": {"backend": row.get("backend"), "id": row.get("session")}}
+            for row in rows]
+
+
+async def _ancestors(wf, handle):
+    """One scale-free ancestry read; a rows-only success envelope is accepted, an error reply is not."""
+    from workflowy_invocation import WorkflowyToolError, tool_error
+    text = await wf.call("node", "ancestors", {"node_handle": handle, "detail": "full",
+                                              "metrics": False, "markers": False})
+    data = json.loads(text)
+    err = tool_error(data)
+    if not isinstance(data, dict) or err or data.get("success") is False or not isinstance(data.get("rows"), list):
+        raise WorkflowyToolError(f"node.ancestors: {text[:400]}", error=err or None)
+    return data
+
+
 # @beacon[
 #   id=oc-archive-cut@read_program,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=Reads the program's inventory: one validated complete tab-free scry (ids, parents, names, notes, bytes, times) and the root's parent, plus the Conductor registry, read only to name the earlier-record Dock (its newest Conductor number) and to find the program's sessions (§8.3), never for eligibility. No ConductorState (A-2). The run owner cleans raw files and exact keystones unless kept.,
+#   comment=Reads the program's inventory: one validated complete tab-free scry (ids, parents, names, notes, bytes, times) and the root's parent, plus the root's pure raw program_interface block, read only to name the earlier-record Dock (its recent Conductor rows) and never for eligibility; the complete tenure history is read by read_facts. No ConductorState (A-2). The run owner cleans raw files and exact keystones unless kept.,
 # ]
 @with_scry_artifacts
 async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_scry=False):
@@ -697,8 +722,8 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_sc
     inventory = inventory_from_scry(reply,DOCK_TAGS,terrain=terrain)
     del reply
     root, rows = inventory["root"], inventory["rows"]
-    interface = (await read_registry(wf, root["note"]))[0] or {}  # the Dock's number and the sessions only
-    ancestry = await jcall(wf,"node","ancestors",{"node_handle":root["id"],"detail":"full","metrics":False,"markers":False})
+    interface = (extract_yaml_block(root["note"], "program_interface") or {}).get("program_interface") or {}  # the raw block: the Dock's number only
+    ancestry = await _ancestors(wf, root["id"])
     parent = ancestry["rows"][-2] if len(ancestry["rows"]) > 1 else {"id":root.get("parent_id"),"name":""}
     root["parent_id"] = ancestry["rows"][-1].get("parent_id",parent.get("id"))
     inventory["records"][0]["parent_id"] = root["parent_id"]
@@ -715,7 +740,7 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_sc
 #   id=oc-archive-cut@read_facts,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The facts §6.1 names, read once per plan for one program: the register's frozen roots, pins and release (freeze.status), its work days (activity through the one work-day reader, oc_freeze.program_facts), the live sessions with their sockets resolved (oc_freeze.live_sockets), and freeze.verify of every candidate. A daemon without the verbs (FreezeUnavailable) or a fact it cannot read is named in the bundle, and plan_cut holds the program (A-3).,
+#   comment=The facts §6.1 names, read once per plan for one program: the register's frozen roots, pins and release (freeze.status), its work days (activity through the one work-day reader, oc_freeze.program_facts), the live sessions from Room's complete tenure history with their sockets resolved (oc_freeze.live_sockets), and freeze.verify of every candidate. A daemon without the verbs (FreezeUnavailable) or a fact it cannot read is named in the bundle, and plan_cut holds the program (A-3).,
 # ]
 async def read_facts(wf, program, root, rows, interface=None):
     """{'freeze', 'unavailable', 'live', 'sockets', 'verified', 'verify_problem'}: plan_cut's facts bundle."""
@@ -727,7 +752,8 @@ async def read_facts(wf, program, root, rows, interface=None):
         return bundle
     if not facts["readable"]:
         return bundle
-    bundle["live"] = live = oc_freeze.live_sessions(root.get("ap_id") or program, (interface or {}).get("sessions") or ())
+    bundle["live"] = live = oc_freeze.live_sessions(root.get("ap_id") or program,
+                                                    _all_room_tenures(root.get("ap_id") or program))
     bundle["sockets"] = await oc_freeze.live_sockets(wf, live, rows)
     found = candidate_ids(root, rows, facts)
     if found:

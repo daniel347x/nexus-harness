@@ -35,6 +35,7 @@ import re
 import sqlite3
 
 from oc_archive_inventory import HandleIndex
+
 from oc_view import extract_yaml_block
 
 
@@ -752,6 +753,7 @@ async def _stage_source(packet, wf, index, notes):
         prog_handle = (found or {}).get("ap_id") if isinstance(found, dict) else None
     pdata = {}
     if prog_handle:
+
         try:
             from engine.room import Room
 

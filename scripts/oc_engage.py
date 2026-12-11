@@ -115,6 +115,29 @@ async def read_card(wf, root: str, core: str | None) -> dict:
     return {"parts": None, "source": "unknown", "error": why}
 
 
+def _tenure_row(item: dict) -> dict:
+    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report, execution and
+    the legacy opencode_session_id an older reader matches an OpenCode base session by."""
+    row = dict(item)
+    row["report"] = item.get("report_ap")
+    session = item.get("session")
+    row["execution"] = {"backend": item.get("backend"), "id": session,
+                        "model": item.get("model"), "variant": item.get("variant")}
+    row["opencode_session_id"] = session if str(session or "").lower().startswith("ses_") else None
+    return row
+
+
+def _room_tenures(program: str) -> list[dict]:
+    """Every tenure of one program, newest first, drained fail-closed through oc_common.all_tenures."""
+    from engine.room import Room
+    from oc_common import all_tenures
+    room = Room.open()
+    try:
+        return [_tenure_row(item) for item in all_tenures(room, program, index_only=True)]
+    finally:
+        room.store.close()
+
+
 async def read_program(wf, handle: str) -> dict:
     """One program's Workflowy facts → a look: handle, ap, uuid, title, kind, archived, note facts, seal, card; or
     {"handle", "error"} when the handle is not a readable program root."""
@@ -151,12 +174,12 @@ async def read_program(wf, handle: str) -> dict:
     prog_data = (prog_ans.get("data") or {}) if isinstance(prog_ans, dict) else {}
     kind = pdata.get("kind") or prog_data.get("kind") or parsed["kind"]
     policy = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else {}
-    rows, rows_error = parsed["rows"], None
-    try:   # a sealed or long program keeps its older rows in its registry archive: the newest row may be there
-        from oc_registry import read_registry
-        _, rows = await read_registry(wf, html.unescape(root["note"]))
-    except Exception as error:  # noqa: BLE001 — the live rows stand, and the card says so
-        rows_error = f"its registry history could not be read ({crop(error, 120)}); live rows only"
+    rows, rows_error = [], None
+    try:   # every tenure of the program, from Room: never fall back to the root's mirror YAML
+        rows = _room_tenures(ap or handle)
+    except Exception as error:  # noqa: BLE001 — fail closed: empty untrusted rows + explicit error
+        rows = []
+        rows_error = f"its tenure rows could not be read ({crop(error, 120)}); tenure authority unreadable"
     return {"handle": handle, "error": None, "ap": ap or handle, "uuid": root.get("id"),
             "title": program_title(name) or crop(name, 160), "kind": kind,
             "archived": bool(root.get("archived")), "rows": rows, "rows_error": rows_error,

@@ -25,7 +25,7 @@ from .seats import Seats, ResolveStatus, queue
 from .seats.address import _page_key
 from .seats.health import LATE_AFTER, STALE_AFTER
 from .seats.roles import ADDRESS_RULES, ELECT_FALLBACK
-from .seats.tenures import Hold, Tenure
+from .seats.tenures import Hold
 from .store import Store, StoreError
 
 
@@ -190,7 +190,8 @@ def _program_data(view):
     """Present one canonical ProgramView identically in a detail answer and a listing."""
     reading = rules.acting_conductor(view)
     latest = max((t for t in view.tenures if t.get("session")),
-                 key=lambda t: int(t.get("number") or 0), default={})
+                 key=lambda t: (t.get("tenure_state") == "open", int(t.get("number") or 0),
+                                str(t.get("sub_ordinal") or "")), default={})
     current = reading.tenure or latest
     ph = current.get("phase") or "unknown"
     holder = {"session": reading.tenure.get("session") if reading.tenure else None,
@@ -198,7 +199,10 @@ def _program_data(view):
               "state": current.get("lifecycle_state") or "unknown", "phase": ph,
               "state_at": current.get("state_at"), "state_source": current.get("state_source"),
               "status": reading.status.value, "why": reading.why, "end_reason": current.get("end_reason"),
-              "since": current.get("since"), "page": current.get("page"),
+              "since": current.get("since") or current.get("started_at"), "page": current.get("page"),
+              "title": current.get("title"), "sub_ordinal": current.get("sub_ordinal"),
+              "dock_ap": current.get("dock_ap"), "record_dock_uuid": current.get("record_dock_uuid"),
+              "version": current.get("version"),
               "unknown_reason": reading.unknown_reason,
               "turn_live": None if reading.tenure is None or ph == "unknown" else ph in session_card.LIVE_PHASES}
     return {"program": view.handle, "name": view.name, "kind": view.kind, "status": view.status,
@@ -208,6 +212,7 @@ def _program_data(view):
             "pause": dict(view.pause) if isinstance(view.pause, dict) else {},
             "turn_live": view.turn_live, "quiet_since": view.quiet_since,
             "active_sessions": list(view.active_sessions), "open_legs": [asdict(leg) for leg in view.running],
+            "problems": list(view.problems),
             "counts": {"sessions": len(view.members), "tenures": len(view.tenures),
                        "open_legs": len(view.running), "active_sessions": len(view.active_sessions)}}
 
@@ -239,7 +244,7 @@ def _policy_data(program: str, record: dict, *, status: str, coverage: dict) -> 
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,opc-data-questions,opc-mail,
 #   kind=ast,
-#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; listing_revision is the O(1) witness App followers gate drains on; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting, inherited_reviews, open_decisions and resume_owed. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists. The docket questions (decisions, decision, cards) read the decision facts and Desk cards fail-closed with zero writes: a store without the docket's or Desk's tables answers unknown coverage and never admits a schema.,
+#   comment=Canonical read-only Room questions over Meta facts, the seats_tenures tenure authority, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; listing_revision is the O(1) witness App followers gate drains on; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting, inherited_reviews, open_decisions and resume_owed. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists. The docket questions (decisions, decision, cards) read the decision facts and Desk cards fail-closed with zero writes: a store without the docket's or Desk's tables answers unknown coverage and never admits a schema.,
 # ]
 class Room:
     """One answer shape; queries never write, and command verbs explicitly open a writable store."""
@@ -376,7 +381,7 @@ class Room:
         """The explicitly permitted standing-tenure read, including stores with no standing schema."""
         if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
             return []
-        where, args = [], []
+        where, args = ["scope = ''"], []
         if role is not None:
             where.append("role=?")
             args.append(role)
@@ -384,8 +389,8 @@ class Room:
             where.append("session=?")
             args.append(session)
         return [dict(r) for r in self.store.read(
-            "SELECT * FROM seats_tenures" + (" WHERE " + " AND ".join(where) if where else "")
-             + " ORDER BY number DESC", args)]
+            "SELECT * FROM seats_tenures" + (" WHERE " + " AND ".join(where))
+             + " ORDER BY number DESC, sub_ordinal DESC", args)]
 
     def _table_rows(self, table, where="", args=()):
         """Read an explicitly owned standing or engine table only if its schema is already present."""
@@ -400,10 +405,10 @@ class Room:
     def _standing_holder(self, role):
         """Read the open standing declaration, honoring elected fallbacks without Seats.ensure."""
         decl = self.seats.roles.roles[role]
-        current = next((r for r in self._standing(role=role) if r["ended_at"] is None), None)
+        current = next((r for r in self._standing(role=role) if r["state"] == "open"), None)
         fallback = ELECT_FALLBACK.get(decl.elect) if decl.how == "elected" else None
         if current is None and fallback:
-            current = next((r for r in self._standing(role=fallback) if r["ended_at"] is None), None)
+            current = next((r for r in self._standing(role=fallback) if r["state"] == "open"), None)
         return current
 
     def _role_name(self, scope, role="conductor"):
@@ -782,19 +787,20 @@ class Room:
     #   id=engine-room@Room.holder,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read the current holder of a program or standing role through a single program read or Room.resolve, returning canonical status, session, tenure number, backend, lifecycle, and reason.,
+    #   comment=Read the current holder of a program or standing role through a single program read or Room.resolve, returning canonical status, session, tenure number, backend, lifecycle and reason; standing roles (primary included) also carry title, sub_ordinal, dock_ap, record_dock_uuid, version, page and since from their open seats_tenures row.,
     # ]
     @_query
     def holder(self, target: str, *, fresh: bool = False, index_only: bool = False) -> dict:
         # A qualified program holder needs only one program read, not resolution followed by a second fresh walk.
+        fields = ("canonical", "status", "session", "number", "backend", "state", "phase", "page", "since",
+                  "title", "sub_ordinal", "dock_ap", "record_dock_uuid", "version", "reason")
         if str(target).lower().startswith(("program:", "conductor:")):
             p = _handle(str(target).split(":", 1)[1])
             answer = self.program(p, fresh=fresh, index_only=index_only)
             if answer["data"] is not None:
                 d = answer["data"]["holder"]
                 answer["data"] = {"target": target, "canonical": f"program:{p}",
-                                  **{k: d.get(k) for k in ("status", "session", "number", "backend", "state",
-                                                          "phase", "page", "since")},
+                                  **{k: d.get(k) for k in fields if k != "canonical"},
                                   "reason": d["why"]}
             return answer
         answer = self.resolve(target, fresh=fresh, index_only=index_only)
@@ -807,49 +813,110 @@ class Room:
                 h = page["data"]["holder"]
                 answer = page
                 d = {**d, **h}
-        answer["data"] = {"target": target, **{k: d.get(k) for k in (
-            "canonical", "status", "session", "number", "backend", "state", "phase", "page", "since", "reason")}}
+        elif d.get("kind") == "role" and d.get("role") in self.seats.roles.roles:
+            held = self._standing_holder(d["role"])
+            if held is not None:
+                d = {**d, "title": held.get("title"), "sub_ordinal": held.get("sub_ordinal"),
+                     "dock_ap": held.get("dock_ap"), "record_dock_uuid": held.get("record_dock_uuid"),
+                     "version": held.get("version"), "page": held.get("page"),
+                     "since": d.get("since") or held.get("started_at")}
+        answer["data"] = {"target": target, **{k: d.get(k) for k in fields}}
         answer["data"]["backend"] = d.get("backend") or (
             rules.backend_of(d["session"]) if d.get("session") else None)
         answer["data"]["reason"] = d.get("reason") or d.get("why") or ""
         return answer
 
+    def _tenure_item(self, row, views):
+        """One tenure row with the 27-field projection every tenure answer shares."""
+        sid = row.get("session")
+        view = views.get(sid) if sid else None
+        briefs = row.get("briefs")
+        if not isinstance(briefs, list):
+            try:
+                briefs = json.loads(row.get("briefs_json") or "[]")
+            except (TypeError, ValueError):
+                briefs = []
+        human = row.get("human_present")
+        return {"scope": row.get("scope") or "", "role": row.get("role"),
+                "number": int(row.get("number") or 0), "sub_ordinal": row.get("sub_ordinal") or "",
+                "session": sid, "backend": row.get("backend"), "title": row.get("title"),
+                "page": row.get("page"), "dock_ap": row.get("dock_ap"),
+                "record_dock_uuid": row.get("record_dock_uuid"),
+                "tenure_state": row.get("tenure_state") or row.get("state"),
+                "state": (view.lifecycle_state if view and view.lifecycle_state else "unknown"),
+                "phase": (view.phase if view and view.phase else "unknown"),
+                "started_at": row.get("started_at"), "ended_at": row.get("ended_at"),
+                "ending": row.get("ending"), "successor_of": row.get("successor_of"),
+                "agent": row.get("agent"), "source": row.get("source"), "version": row.get("version"),
+                "report_ap": row.get("report_ap"), "briefs": list(briefs),
+                "authority": row.get("authority"), "entry_action": row.get("entry_action"),
+                "human_present": None if human is None else bool(human),
+                "model": row.get("model"), "variant": row.get("variant")}
+
     # @beacon[
     #   id=engine-room@Room.tenures,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page tenure history in descending number order for a standing role (seats_tenures joined with Meta lifecycle) or a program (live plus archived registry tenures with canonical lifecycle).,
+    #   comment=Page seats_tenures for a standing role (scope '') or a program's Conductor tenure in descending (number, sub_ordinal) keyset order, projecting the 27 typed fields with the session lifecycle and phase joined from Meta; strictly read-only and never json_extract.,
     # ]
     @_query
     def tenures(self, scope: str, *, limit: int = 20, cursor: str | None = None,
                 index_only: bool = False) -> dict:
         _limit(limit)
-        role = str(scope).removeprefix("role:").lower()
-        coverage = None
+        text = str(scope or "").strip()
+        role = text.removeprefix("role:").lower()
         if role == "manager":
             role = self._role_name(role)
         if role in self.seats.roles.roles:
-            rows = self._standing(role=role)
-            views = self.meta.sessions([r["session"] for r in rows])
-            rows = [{**r, "state": views[r["session"]].lifecycle_state or "unknown",
-                     "phase": views[r["session"]].phase} for r in rows]
+            rows = self.meta._read_seats_tenures(scope="", role=role)
             key_kind = f"tenures:role:{role}"
         else:
-            p = _handle(str(scope).removeprefix("program:").removeprefix("conductor:"))
-            view = self.meta.program(p, index_only=index_only)
-            coverage = view.coverage
-            rows = [{**t, "registry_state": t.get("state"), "state": t.get("lifecycle_state") or "unknown",
-                     "phase": t.get("phase") or "unknown", "backend": rules.backend_of(t.get("session") or "")}
-                    for t in sorted(view.tenures, key=lambda t: int(t.get("number") or 0), reverse=True)]
+            p = _handle(text.removeprefix("program:").removeprefix("conductor:"))
+            rows = self.meta._read_seats_tenures(scope=f"program:{p}", role="conductor")
             key_kind = f"tenures:{p}"
         key = _uncursor(key_kind, cursor)
         if key is not None:
-            if not isinstance(key, int):
-                raise ValueError("invalid tenure cursor")
-            rows = [r for r in rows if int(r["number"]) < key]
-        more, items = len(rows) > limit, rows[:limit]
-        return self._answer(items=items, coverage=coverage, more=more,
-                            cursor=_cursor(key_kind, items[-1]["number"]) if more else None)
+            want = key if isinstance(key, list) and len(key) == 2 else [key, ""]
+            try:
+                floor = (int(want[0]), str(want[1] or ""))
+            except (TypeError, ValueError):
+                raise ValueError("invalid tenure cursor") from None
+            rows = [r for r in rows if (int(r.get("number") or 0), str(r.get("sub_ordinal") or "")) < floor]
+        more, page = len(rows) > limit, rows[:limit]
+        views = self.meta.sessions([r["session"] for r in page if r.get("session")])
+        items = [self._tenure_item(r, views) for r in page]
+        return self._answer(items=items, more=more,
+                            cursor=_cursor(key_kind, [items[-1]["number"], items[-1]["sub_ordinal"]])
+                            if more else None)
+
+    # @beacon[
+    #   id=engine-room@Room.tenure,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Read one exact seats_tenures tenure by canonical scope, number and sub_ordinal (role defaulting to conductor for a program and to the named standing role), joined to its session lifecycle; strictly read-only and not_found when the row is absent.,
+    # ]
+    @_query
+    def tenure(self, scope: str, number: int, *, sub_ordinal: str = "", role: str | None = None,
+               index_only: bool = False) -> dict:
+        text = str(scope or "").strip()
+        low = text.lower()
+        if low.startswith(("program:", "conductor:")) or (role is None and _page_key(text) is not None):
+            p = _handle(text.removeprefix("program:").removeprefix("conductor:"))
+            canon_scope, canon_role = f"program:{p}", "conductor"
+        else:
+            name = str(role or text.removeprefix("role:") or "primary").lower()
+            if name == "manager":
+                name = self._role_name(name)
+            if name not in self.seats.roles.roles:
+                raise ValueError(f"no standing role {name!r} is declared")
+            canon_scope, canon_role = "", name
+        rows = self.meta._read_seats_tenures(scope=canon_scope, role=canon_role)
+        row = next((r for r in rows if int(r.get("number") or 0) == int(number)
+                    and str(r.get("sub_ordinal") or "") == str(sub_ordinal or "")), None)
+        if row is None:
+            return self._answer(error=("not_found", f"tenure {scope} #{number}{sub_ordinal} not found"))
+        views = self.meta.sessions([row["session"]]) if row.get("session") else {}
+        return self._answer(data=self._tenure_item(row, views))
 
     # @beacon[
     #   id=engine-room@Room.session,
@@ -1049,7 +1116,7 @@ class Room:
     #   id=engine-room@Room.holds,
     #   slice_labels=opc-room-api,opc-engine,opc-addressing,
     #   kind=ast,
-    #   comment=Read program or declared standing authority without writes or YAML fallback; definitive false is a successful query and unread coverage returns ok None. Manager resolution follows declaration-driven SQL health rather than Seats.ensure paths.,
+    #   comment=Read program or declared standing authority without writes or YAML fallback over open seats_tenures rows; definitive false is a successful query and unread coverage returns ok None. Manager resolution follows declaration-driven SQL health rather than Seats.ensure paths.,
     # ]
     @_query
     def holds(self, scope: str, *, session: str | None = None, role: str = "conductor",
@@ -1077,7 +1144,9 @@ class Room:
                 mine = next((r for r in rows if r["session"] == sid), None)
                 if mine is None and current and current["role"] != name:
                     mine = next((r for r in self._standing(role=current["role"]) if r["session"] == sid), None)
-                hold = Hold(name, sid, Tenure(**mine) if mine else None, Tenure(**current) if current else None)
+                from .seats import tenures as tenure_crud
+                hold = Hold("", name, sid, tenure_crud._tenure(mine) if mine else None,
+                            tenure_crud._tenure(current) if current else None)
                 data.update(ok=hold.ok, holder_session=current["session"] if current else None,
                             holder_number=current["number"] if current else None,
                             ended_reason=None if hold.ok else (mine.get("ending") if mine else
@@ -1101,8 +1170,7 @@ class Room:
                     data.update(ok=False, ended_reason="sealed", refusal=f"Program {p} is sealed; end your turn.")
                 elif holder and holder.get("session") == sid:
                     data["ok"] = True
-                elif holder and any(t.get("session") == sid and int(t.get("number") or 0) < int(number or 0)
-                                    for t in view.tenures):
+                elif holder and self.meta._read_seats_tenures(scope=f"program:{p}", role="conductor", session=sid):
                     data.update(ok=False, ended_reason="handed_over",
                                 refusal=f"You are retired: Conductor -{number:03d} holds {p}; end your turn.")
                 elif reading.status == rules.ConductorStatus.NOT_LIVE:

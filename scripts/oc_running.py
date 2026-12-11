@@ -15,7 +15,6 @@ import urllib.request
 from pathlib import Path
 
 from oc_client import OPENCODE_BASE, model_ref_str, oc_get, oc_list
-from oc_binding import row_session_id
 from session_kinds import has_trait
 
 ROOT_LIMIT = 4
@@ -60,6 +59,94 @@ def is_manager_session(session) -> bool:
     return not any(md.get(key) for key in (
         "quick", "program", "socket", "parent_seat", "seat_base", "warm_sid", "fork", "forked_from",
         "conductor_sid", "conductor", "conductor_n", "seat_role"))
+
+
+def _tenure_row(item: dict) -> dict:
+    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report, execution and
+    the legacy opencode_session_id an older reader matches an OpenCode base session by."""
+    row = dict(item)
+    row["report"] = item.get("report_ap")
+    session = item.get("session")
+    row["execution"] = {"backend": item.get("backend"), "id": session,
+                        "model": item.get("model"), "variant": item.get("variant")}
+    row["opencode_session_id"] = session if str(session or "").lower().startswith("ses_") else None
+    return row
+
+
+def _room_tenures(program: str) -> list[dict]:
+    """Every tenure of one program, newest first, drained fail-closed through oc_common.all_tenures."""
+    from engine.room import Room
+    from oc_common import all_tenures
+    room = Room.open()
+    try:
+        return [_tenure_row(item) for item in all_tenures(room, program, index_only=True)]
+    finally:
+        room.store.close()
+
+
+# @beacon[
+#   id=oc-running@read_running_roots,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Optional bounded root identity enrichment for active ownership candidates only: the root's own program_interface mapping is the identity gate (an empty sessions mirror still passes) and every tenure of the program is drained from Room.tenures into registry_rows/registry; no reports, socket reads or renders.,
+# ]
+async def read_running_roots(handles):
+    from oc_view import Workflowy, extract_yaml_block
+
+    facts = {}
+    notes = []
+    degraded = set()
+
+    async def read():
+        total = 0
+        async with Workflowy() as wf:
+            for handle in handles[:ROOT_LIMIT]:
+                try:
+                    header = await wf.call("node", "read", {"node_handle": handle, "size_only": True})
+                    size = re.search(r"(\d+) bytes", header)
+                    if not size or int(size[1]) > ROOT_BYTES or total + int(size[1]) > ROOT_TOTAL_BYTES:
+                        notes.append("some program roots exceed the lightweight read budget")
+                        continue
+                    total += int(size[1])
+                    text = await wf.call("node", "read", {"node_handle": handle, "max_lines": 120})
+                    # Never parse a clamped/changed/oversized note as a complete registry.
+                    if len(text.encode("utf-8")) > ROOT_BYTES + 1024 or "[note:" in text or text.startswith("⚠"):
+                        continue
+                    block = extract_yaml_block(text, "program_interface")
+                    iface = (block if isinstance(block, dict) else {}).get("program_interface")
+                    if not isinstance(iface, dict):
+                        continue
+                    policy = (extract_yaml_block(text, "policy") or {}).get("policy")
+                    name = header.splitlines()[0]
+                    name = re.sub(r"^\[name:[^\]]*\]\s*", "", name)
+                    name = re.sub(r"^\[ap:[^\]]*\]\s*", "", name)
+                    name = re.sub(r"(?:\s+#[^\s#]+)+\s*$", "", name)
+                    ap = re.search(r"\[ap:[A-Z0-9]+\]", header.splitlines()[0], re.I)
+                    canonical = program_handle(ap[0]) if ap else handle
+                    try:
+                        rows = _room_tenures(canonical)
+                    except Exception:  # noqa: BLE001 — unreadable tenure rows are said, never a guessed registry
+                        rows = []
+                        degraded.add("the tenure rows of some program roots could not be read")
+                    facts[handle] = {"validated": True, "name": name,
+                                     "canonical": canonical,
+                                     "quick": isinstance(policy, dict) and policy.get("profile") == "quick",
+                                     "registry_rows": rows,
+                                     "registry": [row["session"] for row in rows if row.get("session")]}
+                except Exception:
+                    notes.append("some program roots could not be verified")
+
+    if degraded:
+        notes.extend(sorted(degraded))
+    if len(handles) > ROOT_LIMIT:
+        notes.append(f"program verification capped at {ROOT_LIMIT} roots")
+    if handles:
+        try:
+            await asyncio.wait_for(read(), timeout=WORKFLOWY_SECONDS)
+        except Exception:
+            notes.append("program verification unavailable/timed out; unverified labels retained")
+    return facts, list(dict.fromkeys(notes))
+
 
 
 async def verify_running_roots(handles):

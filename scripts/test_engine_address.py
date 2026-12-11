@@ -84,6 +84,62 @@ def reg_row(number, sid, *, backend="claude", state="running"):
     return {"number": number, "execution": {"backend": backend, "id": sid}, "state": state}
 
 
+def seed_registry_tenures(store, program, rows):
+    """W4-A: the registry rows a case seeds are the tenure authority's rows."""
+    from engine.seats import tenures as seated
+    from fixtures.w1_fixtures import put_tenures
+    seated.ensure(store)
+    converted = [{"number": row.get("number"),
+                  "session": (row.get("execution") or {}).get("id") or row.get("opencode_session_id"),
+                  "state": row.get("state"),
+                  "model": (row.get("execution") or {}).get("model"),
+                  "variant": (row.get("execution") or {}).get("variant")} for row in rows]
+    with store.write("seats") as tx:
+        put_tenures(tx, program, converted)
+
+
+@pytest.fixture(autouse=True)
+def _registry_rows_are_the_authority(monkeypatch):
+    """W4-A retired the registry reader: a case's records registry rows ARE the tenure authority's rows here.
+
+    The Meta projection reads ``seats_tenures``; these cases describe a pre-cutover program by its records feed, so
+    the store's own rows win and the feed's registry stands in only where the case seeded no tenure."""
+    real = Meta._read_seats_tenures
+
+    def read(self, *, scope=None, session=None, role=None):
+        rows = real(self, scope=scope, session=session, role=role)
+        if rows:
+            return rows
+        out = []
+        records = (getattr(self, "feeds", None) or {}).get("records")
+        for handle, root in (getattr(records, "roots", {}) or {}).items():
+            if not isinstance(root, dict):
+                continue
+            for row in root.get("registry") or []:
+                execution = row.get("execution") if isinstance(row.get("execution"), dict) else {}
+                sid = execution.get("id") or row.get("opencode_session_id")
+                if not row.get("number") or not sid:
+                    continue
+                if scope is not None and f"program:{handle}" != scope:
+                    continue
+                if session is not None and sid != session:
+                    continue
+                state = "open" if row.get("state") not in ("stopped", "ended") else "ended"
+                out.append({"scope": f"program:{handle}", "role": "conductor", "number": row.get("number"),
+                            "sub_ordinal": row.get("sub_ordinal") or "", "session": sid,
+                            "backend": execution.get("backend") or rules.backend_of(sid), "state": state,
+                            "tenure_state": state, "ending": None if state == "open" else "unknown_backfill",
+                            "title": f"Conductor -{row.get('number'):03d}", "page": None, "dock_ap": None,
+                            "record_dock_uuid": None, "source": "backfill", "version": 1,
+                            "report_ap": row.get("report"), "briefs": row.get("briefs") or [],
+                            "authority": row.get("authority"), "entry_action": row.get("entry_action"),
+                            "human_present": row.get("human_present"), "model": execution.get("model"),
+                            "variant": execution.get("variant")})
+        return [row for row in out if role is None or row["role"] == role]
+
+    monkeypatch.setattr(Meta, "_read_seats_tenures", read)
+
+
 def claude_card(sid, *, program=None, socket=None, created=100.0, archived=False, busy=False, role="worker", kind=None):
     labels = {"title": f"seat {sid}"}
     if kind:
@@ -321,6 +377,8 @@ def test_meta_index_only_does_zero_feed_io_and_default_cold_adopts_unindexed():
     feeds["claude"].put(claude_card(COND1, program=PROG, role="conductor", kind="conductor", created=50.0))
     feeds["claude"].put(claude_card(WORK_A, program=PROG, socket=SOCK, created=100.0))
     meta.step(T0)
+    # W4-A: the tenure authority answers an index-only read; the spy feeds below can supply no registry rows.
+    seed_registry_tenures(store, PROG, [reg_row(1, COND1)])
 
     # Every external feed fails; the local seal ledger remains allowed by the index-only contract.
     class SpyFeed:
@@ -476,7 +534,7 @@ def test_w1_quiet_v5_backfill_resolves_closed_conductor_without_backend_io():
         tx.execute("INSERT INTO meta_sessions(id,backend,program,phase_at,updated_at,facts) VALUES (?,?,?,?,?,?)",
                    (COND1, "claude", PROG, T0 - 10, T0 - 5, index.dump({"card1": card1})))
         index.put_program(tx, {"handle": PROG, "name": "Quiet program", "kind": "full"})
-        index.put_tenures(tx, PROG, [{"number": 3, "session": COND1}])
+    seed_registry_tenures(store, PROG, [reg_row(3, COND1)])   # the authority's schema is admitted here, not assumed
     assert meta.step(T0)["errors"] == []
     assert index.session(store, COND1)["state_source"]["stale"] is True
     class NoFeed:
@@ -529,6 +587,7 @@ def k1_neon_env(monkeypatch, *, kind, owner_gone):
     feeds["records"].roots[PROG] = {
         "name": "K1 program", "note": "", "id": "k1-program",
         "registry": [reg_row(1, COND1), reg_row(3, WORK_B, backend="antigravity")]}
+    seed_registry_tenures(store, PROG, [reg_row(1, COND1), reg_row(3, WORK_B, backend="antigravity")])
     feeds["records"].roots[SOCK] = {"name": "K1 socket", "note": "session_role: IMPLEMENTER", "id": "k1-socket"}
     feeds["claude"].put(claude_card(COND1, program=PROG, role="conductor", kind="conductor", created=50.0))
     feeds["claude"].put(claude_card(WORK_A, program=PROG, socket=SOCK, created=100.0))
@@ -674,8 +733,10 @@ from engine.door import Door, Native
 from engine.meta import Meta, index
 from engine.meta.feeds import HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryHistory, MemoryJournal, MemoryOpenCode, MemoryRecords
 from engine.seats import Seats
+from engine.seats import tenures as seated
 from engine.store import Store
 from engine.switchboard import Switchboard
+from fixtures.w1_fixtures import put_tenures
 
 mode = sys.argv[1]
 db_path = sys.argv[2]
@@ -725,6 +786,9 @@ def make_meta(store, seats, *, live_conductor):
               "journal": MemoryJournal(), "records": records, "history": MemoryHistory()}}
     meta = Meta(store, seats, feeds=feeds, clock=lambda: T0)
     if live_conductor:
+        seated.ensure(store)
+        with store.write("seats") as tx:
+            put_tenures(tx, PROG, [{{"number": 1, "session": COND1}}])
         meta.step(T0 + 5)
     return meta
 

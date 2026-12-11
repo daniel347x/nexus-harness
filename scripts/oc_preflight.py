@@ -106,6 +106,7 @@ from pathlib import Path
 
 from oc_common import (
     Workflowy,
+    all_tenures,
     ap_core,
     find_yaml_key,
     row_backend,
@@ -115,10 +116,10 @@ from oc_common import (
     oc_sessions,
     oc_status,
     parse_model_ref,
-    registry_from_note,
     row_binding,
     sessions_by_id,
 )
+from engine.room import Room
 import oc_backend
 import oc_claude
 import oc_managers
@@ -1366,7 +1367,18 @@ async def run(args: argparse.Namespace) -> int:
             attachments_source = "--attachments" if args.attachments else ""
             try:
                 root_name, root_note = await wf.read_note(program)
-                iface, rows = registry_from_note(root_note)
+                iface, _root_rows = registry_from_note(root_note)
+                rows, rows_error = [], None
+                try:
+                    room = Room.open()
+                    try:
+                        rows = all_tenures(room, program)
+                    finally:
+                        room.store.close()
+                except Exception as error:  # noqa: BLE001 — a tenure read failure is a reported blocker, never a fallback
+                    rows_error = str(error) or type(error).__name__
+                if rows_error:
+                    r.bad("seats_tenures readable", rows_error[:200])
                 # W1-F3 §6.1.4: Room is the one policy authority; the root's `seed.stage_configuration` pointer is
                 # not read as authority here. A fresh read is explicit so preflight judges the live answer.
                 def read_room_policy() -> dict:
@@ -1441,7 +1453,7 @@ async def run(args: argparse.Namespace) -> int:
                                 conductor_source = ("StageConfiguration.required_conductor_worker_clauses"
                                                     if cc is not None else
                                                     "the StageConfiguration (field ABSENT)")
-                        if ok and not args.no_seats:
+                        if ok and not getattr(args, "no_seats", False):
                             try:
                                 seats_cfg = seats_from_note(sc_note)
                                 seats_read = True
@@ -1484,7 +1496,7 @@ async def run(args: argparse.Namespace) -> int:
                 if mode == inferred:
                     r.ok(f"tab '{alias}' present [{inferred}]", f"seen {ep.get('seconds_since_seen', '?')}s ago")
                     continue
-                if inferred == "?" and not args.no_probe_modes and mode in ("modal", "live"):
+                if inferred == "?" and not getattr(args, "no_probe_modes", False) and mode in ("modal", "live"):
                     ok, detail = await probe_mode(wf, alias, mode)
                     (r.ok if ok else r.bad)(f"tab '{alias}' mode", detail)
                     continue
@@ -1535,7 +1547,7 @@ async def run(args: argparse.Namespace) -> int:
                           "or pass --no-conductor-clauses for a legacy program that forks no seats")
 
             # seats — each lead seat's seat clause and helpers (Manager-Session-070; a list since 095: check_seats)
-            if args.no_seats:
+            if getattr(args, "no_seats", False):
                 r.note("seats checks skipped (--no-seats)")
             elif seats_read and seats_cfg is None:
                 r.note("StageConfiguration has no seats field",
@@ -1607,8 +1619,9 @@ async def run(args: argparse.Namespace) -> int:
             elif not briefs:
                 r.note("no brief/authority handles given or on the registry", "pass --brief / --authority to check them")
 
-            await prior_session(r, program, rows, model=args.model, oc_up=oc_up, by_id=by_id, sessions=sessions,
-                                status_ok=status_ok, status=status)
+            if rows_error is None:
+                await prior_session(r, program, rows, model=args.model, oc_up=oc_up, by_id=by_id, sessions=sessions,
+                                    status_ok=status_ok, status=status)
     except Exception as e:  # noqa: BLE001
         r.bad("Workflowy daemon", str(e)[:200])
 

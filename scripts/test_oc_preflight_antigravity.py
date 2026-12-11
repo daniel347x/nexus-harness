@@ -45,11 +45,16 @@ def agy_running(eid=AGY_1, phase="running"):
 
 
 def _wire_preflight_room(monkeypatch, states, registry):
-    """Keep stored cards and native occupancy diagnostics distinct behind a real Meta/Room reader."""
+    """Keep stored cards and native occupancy diagnostics distinct behind a real Meta/Room reader.
+
+    W4-A: the preflight reads the program's tenures from the engine store's ``seats_tenures``, so the fixture seeds the
+    authority from the note-shaped ``registry`` beside one stored card per host record (published through the host's own
+    feed conversion); a missing native diagnostic never erases its previously published stored card."""
     from engine.meta import Meta
     from engine.meta.feeds import HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryOpenCode, MemoryRecords
     from engine.seats import Seats
     from fixtures.w1_fixtures import T0, make_meta_store
+    import oc_binding
     host, coverage = MemoryAntigravity(), {"down": False}
 
     def open_meta(**kwargs):
@@ -64,7 +69,13 @@ def _wire_preflight_room(monkeypatch, states, registry):
         records = MemoryRecords()
         records.roots[PROG] = {"name": f"{PROG} Fixture program #prog-root", "note": "",
                                "registry": registry, "children": []}
-        store = make_meta_store()
+        published = [] if coverage["down"] else HostAntigravity(host).select("program", PROG)
+        cards = [{"id": row["id"], "backend": "antigravity", "program": PROG, "kind": "conductor",
+                  "role": "conductor", "facts": {"card1": row.get("card1")}} for row in published]
+        tenures = [{"program": PROG, "number": int(r.get("number") or 0), "session": oc_binding.row_session_id(r),
+                    "state": str(r.get("state") or "running")}
+                   for r in registry if oc_binding.row_session_id(r)]
+        store = make_meta_store(sessions=cards, tenures=tenures, now=T0)
         return Meta(store, Seats(store), feeds={"claude": MemoryClaude(), "opencode": MemoryOpenCode(),
                     "antigravity": HostAntigravity(host), "records": records}, clock=lambda: T0)
 

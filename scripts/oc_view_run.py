@@ -970,7 +970,7 @@ def _reply(text):
 
 
 async def result_parent(wf, run):
-    from oc_seat import receipt_dock, manager_session
+    from oc_seat import receipt_dock
     from oc_common import newest_manager_session
     caller = run.get("managerSession")
     if not caller and run.get("callerSession"):
@@ -988,8 +988,9 @@ async def result_parent(wf, run):
         parent = None
     if not parent:
         try:
-            configured = manager_session()
-            parent = await receipt_dock(wf, configured, deliberate=False)
+            from oc_common import primary_manager_session
+            configured = primary_manager_session() or ""
+            parent = await receipt_dock(wf, configured, deliberate=False) if configured else None
             current = await newest_manager_session(wf) if not parent else None
             if current:
                 parent = await receipt_dock(wf, str(current), deliberate=False)
@@ -1396,8 +1397,8 @@ async def _purpose_probe(wf, run, previous, metadata):
 
     A growing quick socket's appended Result is not a changed assignment. These
     reads are behind the immediate display, never an instant changed-AP dump. The
-    registry comes from the shared reader, so the newest Brief is still found when
-    every root row has closed into the archive; an unreadable archive stays unknown.
+    registry comes from Room's complete tenure history, so the newest Brief is still
+    found when the root mirror's own rows are empty; an unreadable Room stays unknown.
     """
     if previous.get("cardPurpose") is not None and previous["cardPurpose"] != _purpose(run["row"].get("card")):
         return True
@@ -1406,11 +1407,12 @@ async def _purpose_probe(wf, run, previous, metadata):
         return metadata.get("purposeChanged")
     from oc_view_story import _hash, _read_reference, RESULT
     from oc_common import cached_note
-    from oc_registry import read_registry
-    from oc_view import _record_handle, _record_briefs, _record_number
+    from oc_view import _all_room_tenures, _record_handle, _record_briefs, _record_number, extract_yaml_block
     try:
         _name, root_note = await cached_note(wf, run["target"])
-        interface, registry = await read_registry(wf, root_note)
+        parsed = (extract_yaml_block(root_note, "program_interface") or {}).get("program_interface")
+        interface = parsed if isinstance(parsed, dict) else {}
+        registry = _all_room_tenures(run["target"])
         newest = max(registry, key=_record_number, default={})
         current = set(_record_briefs(newest))
         seed = (interface or {}).get("seed") or {}

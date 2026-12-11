@@ -86,8 +86,8 @@ import gpt62_launch_guard  # noqa: E402 — the same model ruling before a progr
 from oc_client import parse_model_ref  # noqa: E402
 from oc_card import validate_birth, write_birth  # noqa: E402
 from program_cards import render_note  # noqa: E402
-from oc_common import (QUICK_PAGE, Workflowy, ap_core, load_config, normalize_session_id, oc_messages,  # noqa: E402
-                       map_arguments, prose_flag, resolve_sid, today)
+from oc_common import (QUICK_PAGE, Workflowy, ap_core, normalize_session_id, oc_messages,  # noqa: E402
+                       primary_manager_session, map_arguments, prose_flag, resolve_sid, today)
 
 ROOT_TAGS = ["prog-root", "sift-programs--expand", "sift-sessions--suppress", "curated--suppress", "meta-meta--suppress"]
 ROUTES = ("fork", "fresh", "scouted")
@@ -195,8 +195,6 @@ def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles:
             "      state: registered\n"
             "      report: null\n"
             f"      briefs: {json.dumps([brief] if brief else [])}\n"
-            "  sessions_archive: null\n"
-            "  sessions_archive_version: 0\n"
             "```\n\n"
             "```yaml\n"
             "policy:\n"
@@ -239,8 +237,6 @@ def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles:
         "      state: registered\n"
         "      report: null\n"
         "      briefs: []\n"
-        "  sessions_archive: null\n"
-        "  sessions_archive_version: 0\n"
         "```\n\n"
         "```yaml\n"
         "policy:\n"
@@ -768,7 +764,7 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
         except ValueError as e:
             raise SystemExit(str(e))
         oc_seat._SESSION_OVERRIDE = a.session
-    session = a.session or str(load_config().get("manager_session") or "?")
+    session = a.session or primary_manager_session() or "?"
     a.card_by = f'Manager-Session-{session}'
     for part in card_plan.values():
         if part:

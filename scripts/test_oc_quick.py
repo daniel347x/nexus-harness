@@ -38,6 +38,16 @@ import oc_quick  # noqa: E402
 import oc_seat  # noqa: E402
 import oc_view  # noqa: E402
 from oc_pins import SessionPins
+
+
+def registry_from_note(note, history=None):
+    """Parse a root note's raw ``program_interface`` block (W4-A retired the compat reader; same return shape)."""
+    block = oc_common.extract_yaml_block(note, "program_interface") or {}
+    interface = block.get("program_interface") if isinstance(block, dict) else {}
+    interface = interface if isinstance(interface, dict) else {}
+    return interface, list(interface.get("sessions") or [])
+import mark_files
+
 import build_manager_quick_agent as manager_quick  # noqa: E402
 from oc_client import parse_model_ref  # noqa: E402
 
@@ -96,7 +106,7 @@ class RootNote(unittest.TestCase):
         self.assertEqual(state["worker_sessions"], [])
 
     def test_registry_row_is_an_adoptable_reservation(self):
-        iface, rows = oc_common.registry_from_note(note())
+        iface, rows = registry_from_note(note())
         self.assertEqual(iface["seed"]["kind"], "quick")
         self.assertEqual(iface["seed"]["stage_configuration"]["handle"], "[ap:ROOT01]")
         self.assertEqual(len(rows), 1)
@@ -120,7 +130,7 @@ class RootNote(unittest.TestCase):
 
     def test_first_step_and_orienting_line_name_the_contract_and_its_support(self):
         text = note()
-        iface, _ = oc_common.registry_from_note(text)
+        iface, _ = registry_from_note(text)
         self.assertEqual(iface["seed"]["authorization"]["first_step"],
                          "prepare and run the bounded job with its useful support")
         first = text.splitlines()[0]
@@ -143,7 +153,7 @@ class RootNote(unittest.TestCase):
         block = oc_common.extract_yaml_block(promoted, "policy")
         self.assertEqual(block["policy"]["profile"], "minimal")
         self.assertIn("quick_history", block)
-        iface, rows = oc_common.registry_from_note(promoted)
+        iface, rows = registry_from_note(promoted)
         self.assertEqual((iface["seed"]["kind"], len(rows)), ("quick", 1))
         oc_launch._sessions_block(promoted)                           # must not raise
         self.assertEqual(_policy_maps(promoted), ["[ap:K8FSEV]"])   # a fork keeps the map cross-check
@@ -198,7 +208,7 @@ class Ignition(unittest.TestCase):
 def test_full_root_note_is_the_ready_job_seed_and_only_the_policy_stub(brief, maps):
     text = note(full=True, brief=brief, map_handles=maps, row="IMPL.primary", skyview="[ap:SKY001]",
                 launcher={"conversation": "ses_fork", "kind": "session", "fork": True, "stamp": "335"})
-    interface, rows = oc_common.registry_from_note(text)
+    interface, rows = registry_from_note(text)
     seed = interface["seed"]
     assert text.splitlines()[0] == (
         "Job-seeded program: its Conductor writes this program's StageConfiguration from the job [ap:JOB001] "
@@ -212,8 +222,8 @@ def test_full_root_note_is_the_ready_job_seed_and_only_the_policy_stub(brief, ma
                           "its job (Seed module, At a seed acceptance), then its first authorized step"},
         "acceptance_record": None}
     assert interface["seeded_by"] == "a4601724-2b0f-4806-b976-e36e3580b081"
-    assert interface["seal"] is None and interface["sessions_archive"] is None
-    assert interface["sessions_archive_version"] == 0
+    assert interface["seal"] is None
+    assert "sessions_archive" not in interface and "sessions_archive_version" not in interface
     assert rows == [{"number": 1, "opencode_session_id": None, "entry_action": "seeded", "human_present": False,
                      "authority": AUTH, "state": "registered", "report": None, "briefs": [brief] if brief else []}]
     assert oc_common.extract_yaml_block(text, "policy") == {"policy": {
@@ -234,7 +244,7 @@ def test_full_root_note_is_the_ready_job_seed_and_only_the_policy_stub(brief, ma
     ({"conversation": "ses_caller", "kind": "inbox"}, "session"),
 ])
 def test_full_seed_records_only_the_callers_session_and_mapped_kind(who, kind):
-    seed = oc_common.registry_from_note(note(full=True, launcher=who))[0]["seed"]
+    seed = registry_from_note(note(full=True, launcher=who))[0]["seed"]
     assert seed["launcher"] == {"session": who.get("conversation"), "kind": kind}
     assert "skyview" not in seed and "brief" not in seed
 
@@ -312,7 +322,7 @@ def full_launch(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_quick, "write_birth", card)
     monkeypatch.setattr(oc_quick, "check", check)
     monkeypatch.setattr(oc_quick, "check_runtimes", runtimes)
-    monkeypatch.setattr(oc_quick, "load_config", lambda: {"manager_session": "335"})
+    monkeypatch.setattr(oc_quick, "primary_manager_session", lambda: "335")
     monkeypatch.setattr(oc_managers, "caller_identity", caller)
     monkeypatch.setattr(oc_allocator_queue, "event", queue)
     monkeypatch.setattr(oc_seat_posture, "posture_lines", lambda *a, **k: [])
@@ -348,7 +358,7 @@ def test_full_launch_writes_records_in_order_and_starts_only_the_init_conductor(
     assert ("--brief" in cmd) == with_brief
     if with_brief:
         assert cmd[cmd.index("--brief") + 1] == "[ap:BRIEF1]"
-    seed, rows = oc_common.registry_from_note(f.notes[0])
+    seed, rows = registry_from_note(f.notes[0])
     assert seed["seed"]["launcher"] == {"session": "ses_fork", "kind": "fork"}
     assert rows[0]["briefs"] == (["[ap:BRIEF1]"] if with_brief else [])
     assert f.runtimes[0][0] == (None, oc_quick.DEFAULT_MODEL, oc_quick.DEFAULT_VARIANT)
@@ -446,7 +456,7 @@ def birth_launch(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_quick, "Workflowy", Workflowy)
     monkeypatch.setattr(oc_quick, "check", check)
     monkeypatch.setattr(oc_quick, "check_runtimes", lambda *a, **k: None)
-    monkeypatch.setattr(oc_quick, "load_config", lambda: {"manager_session": "379"})
+    monkeypatch.setattr(oc_quick, "primary_manager_session", lambda: "379")
     monkeypatch.setattr(oc_quick, "resolve_sid", lambda *a: "ses_manager")
     monkeypatch.setattr(oc_quick, "oc_messages", lambda *a: LaunchOrder.MSGS)
     monkeypatch.setattr(oc_seat, "session_of", lambda *a: {"model": {"providerID": "openai", "id": "gpt-6.1-sol"}})
@@ -485,7 +495,7 @@ def test_birth_card_reads_the_acknowledged_canonical_root_and_stays_first(birth_
     assert f.events.index("card first") < f.events.index("conductor")
     assert f.children[0]["name"].startswith("[ap:CARD01] 📇 Card")
     assert len(f.children) == (3 if shape == "full brief" else 2)
-    interface, rows = oc_common.registry_from_note(f.root["note"])
+    interface, rows = registry_from_note(f.root["note"])
     assert interface["schema_version"] == 1 and rows[0]["state"] == "registered"
     assert interface["seed"]["kind"] == ("job" if shape.startswith("full") else "quick")
     assert (interface["seed"]["state"] == "ready") == shape.startswith("full")
@@ -524,7 +534,7 @@ def test_root_write_failure_never_publishes_the_birth_card(birth_launch, capsys,
 def test_birth_card_failure_keeps_root_job_and_conductor_and_existing_recovery(birth_launch, capsys, shape, failure):
     f = birth_launch
     assert f.run(shape, fail=failure) == 0
-    assert oc_common.registry_from_note(f.root["note"])[0]["schema_version"] == 1
+    assert registry_from_note(f.root["note"])[0]["schema_version"] == 1
     assert all(not row["name"].startswith("[ap:CARD01]") for row in f.children)
     assert any(row["name"].startswith("[ap:JOB001]") for row in f.children)
     assert f.events[-1] == "conductor"
@@ -717,7 +727,7 @@ def test_antigravity_conductor_dry_run_and_real_launch_invoke_oc_launch_and_conf
         return argparse.Namespace(returncode=0, stdout=f"LAUNCHED · neon-check\n  sid: {agy}\n{rec}\n", stderr="")
 
     monkeypatch.setattr(oc_quick, "check", fake_check)
-    monkeypatch.setattr(oc_quick, "load_config", lambda: {"manager_session": "362"})
+    monkeypatch.setattr(oc_quick, "primary_manager_session", lambda: "362")
     monkeypatch.setattr(oc_quick, "create_home", fake_home)
     monkeypatch.setattr(oc_quick, "write_root", fake_write)
     monkeypatch.setattr(oc_quick.subprocess, "run", fake_run)
@@ -794,7 +804,7 @@ class LaunchOrder(unittest.TestCase):
             with patch.object(sys, "argv", argv), patch.object(oc_quick, "check_runtimes"), \
                  patch.object(oc_quick, "check", check), patch.object(oc_quick, "create_home", create_home), \
                  patch.object(oc_quick, "write_root", write_root), \
-                 patch.object(oc_quick, "load_config", return_value={"manager_session": "213"}), \
+                 patch.object(oc_quick, "primary_manager_session", return_value="213"), \
                  patch.object(oc_quick, "resolve_sid", return_value="ses_mgr"), \
                  patch.object(oc_quick, "oc_messages", return_value=self.MSGS), \
                  patch.object(oc_seat, "session_of", return_value={"model": {"providerID": "openai", "id": "gpt-6.1-sol"}}), \
@@ -999,7 +1009,7 @@ class ProjectMaps(unittest.TestCase):
             argv += ["--fork-from", "ses_mgr", "--before", "msg_boundary"]
         out = io.StringIO()
         with patch.object(sys, "argv", argv), patch.object(oc_quick, "check_runtimes") as runtimes, \
-             patch.object(oc_quick, "load_config", return_value={}), \
+             patch.object(oc_quick, "primary_manager_session", return_value=None), \
              patch.object(oc_quick, "create_home", return_value=("[ap:ROOT01]", "root-uuid", "[ap:JOB001]")) as home, \
               patch.object(oc_quick, "write_root", return_value=True) as write, \
              patch.object(oc_seat, "start_quick_fork", return_value="ses_fork") as fork, \
@@ -1495,7 +1505,7 @@ def test_every_quick_route_leaves_new_programs_unstarred(
         argv += ['--dry-run']
     monkeypatch.setattr(sys, 'argv', argv)
     monkeypatch.setattr(oc_quick, 'check_runtimes', lambda *a, **k: None)
-    monkeypatch.setattr(oc_quick, 'load_config', lambda: {})
+    monkeypatch.setattr(oc_quick, 'primary_manager_session', lambda: None)
     monkeypatch.setattr(oc_quick, 'resolve_sid', lambda *a: 'ses_mgr')
     monkeypatch.setattr(oc_quick, 'oc_messages', lambda *a: LaunchOrder.MSGS)
     monkeypatch.setattr(oc_seat, 'refuse_claude_fork', lambda *a: None)
@@ -1764,7 +1774,7 @@ class SkyViewLaunch(unittest.TestCase):
                 "--authority", AUTH, "--purpose", "Why Dan wants it.", "--no-map", "--row", "RESEARCH.design"]
         out = io.StringIO()
         with patch.object(sys, "argv", argv + (["--dry-run"] if dry else [])), \
-             patch.object(oc_quick, "check_runtimes") as runtimes, patch.object(oc_quick, "load_config", return_value={}), \
+             patch.object(oc_quick, "check_runtimes") as runtimes, patch.object(oc_quick, "primary_manager_session", return_value=None), \
              patch.object(oc_quick, "create_home", return_value=("[ap:ROOT01]", "root-uuid", "[ap:JOB001]")) as home, \
              patch.object(oc_quick, "write_root", return_value=True) as write, \
              patch.object(oc_seat, "start_quick", return_value="ses_worker") as fresh, \
@@ -1791,7 +1801,7 @@ class SkyViewLaunch(unittest.TestCase):
             return out.getvalue(), write.call_args.args[1]
 
     def seed(self, written):
-        return oc_common.registry_from_note(written, history=False)[0]["seed"]
+        return registry_from_note(written, history=False)[0]["seed"]
 
     def test_the_template_skyview_is_resolved_before_writes_and_seeded_as_full_programs_seed_it(self):
         out, written = self.launch(template_job("SkyView: [ap:SKY001]   (optional; only when one was written for this job)"))
@@ -1877,7 +1887,7 @@ def test_the_launchers_root_note_puts_the_jobs_skyview_in_the_booms_frame():
     assert [(item["class"], item["section"]) for item in sky] == [("skyview", "orientation")]
     assert "SKYVIEW BODY" in after["orientation"]
     assert seeded[2]["id"] in [source["id"] for source in after["purposeSources"]]
-    interface = oc_common.registry_from_note(seeded[0]["note"], history=False)[0]
+    interface = registry_from_note(seeded[0]["note"], history=False)[0]
     assert "[ap:SKY001]" in S._required_references(seeded, interface)   # read even when it lives outside the root
 
     old = S.select_sources(before, {})
@@ -1885,5 +1895,5 @@ def test_the_launchers_root_note_puts_the_jobs_skyview_in_the_booms_frame():
     assert [(item["class"], item["section"], item["attribution"]) for item in soft] == \
         [("skyview", "history", "unlinked historical orientation")]
     assert "SKYVIEW BODY" not in old["orientation"]
-    assert "[ap:SKY001]" not in S._required_references(before, oc_common.registry_from_note(before[0]["note"],
+    assert "[ap:SKY001]" not in S._required_references(before, registry_from_note(before[0]["note"],
                                                                                               history=False)[0])

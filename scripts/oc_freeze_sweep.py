@@ -528,20 +528,29 @@ def gate(match, *, rows, root_id, control, pinned, frozen, live, sockets, facts,
     return None
 
 
+def _all_room_tenures(scope: str) -> list[dict]:
+    """Every seats_tenures row for one program, drained fail-closed through oc_common.all_tenures."""
+    from engine.room import Room
+    from oc_common import all_tenures
+    room = Room.open()
+    try:
+        rows = all_tenures(room, scope, index_only=True)
+    finally:
+        room.store.close()
+    return [{**row, "execution": {"backend": row.get("backend"), "id": row.get("session")}}
+            for row in rows]
+
+
 # @beacon[
 #   id=oc-freeze-sweep@sweep,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=One program's sweep (§7.3 rev 5; rev 4's per-program dry run): its inventory, its freeze facts (register, journal, work days) and its live sessions; every match of S1-S5 with the gate that holds it, plus the live-session list. Dry run by default; apply freezes only ungated outermost matches through the client, basis sweep_S1..S5, and never past a gate.,
+#   comment=One program's sweep (§7.3 rev 5; rev 4's per-program dry run): its inventory, its freeze facts (register, journal, work days) and its live sessions from Room's complete tenure history; every match of S1-S5 with the gate that holds it, plus the live-session list. Dry run by default; apply freezes only ungated outermost matches through the client, basis sweep_S1..S5, and never past a gate.,
 # ]
 async def sweep(wf, program, *, apply=False, now=None, inventory=None):
     """`inventory` = (root, rows) already read (the daily passes the cut's own read); else one scry here."""
-    from oc_registry import read_registry
     root, rows = inventory or await oc_freeze.read_rows(wf, program)
-    try:
-        registry = (await read_registry(wf, root.get("note") or "", inventory=rows))[1]
-    except Exception:  # noqa: BLE001 - the sessions are still found by their own labels
-        registry = []
+    registry = _all_room_tenures(program)
     problems = []
     try:
         facts = await oc_freeze.program_facts(wf, program, rows, root["id"], journal="all")
@@ -552,7 +561,8 @@ async def sweep(wf, program, *, apply=False, now=None, inventory=None):
     live = oc_freeze.live_sessions(program, registry)
     sockets = await oc_freeze.live_sockets(wf, live, rows)
     settings = facts["settings"]
-    control = oc_freeze.control_records(rows, root["id"])
+    # An already-read inventory may carry minimal rows (no 'tags'); fixture_marks reads that key directly.
+    control = oc_freeze.control_records(({**row, "tags": row.get("tags") or []} for row in rows), root["id"])
     pinned = {row["id"] for row in rows if oc_freeze.PIN_TAG in oc_freeze._norm(row.get("tags"))}
     pinned |= {p.get("node") for p in facts.get("pins") or []}
     frozen = {row["id"] for row in rows if oc_freeze.FREEZE_TAG in oc_freeze._norm(row.get("tags"))}

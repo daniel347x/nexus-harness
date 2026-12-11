@@ -143,13 +143,25 @@ def tenure_of(store, handle: str) -> Tenure | None:
     if text.lower().startswith(SESSION_PREFIX):
         text = text[len(SESSION_PREFIX):].strip()
     if _SESSION.match(text) or text.startswith(("cc-", "ses_", "agy-")):
-        rows = store.read("SELECT * FROM seats_tenures WHERE session=? ORDER BY started_at DESC LIMIT 1", (text,))
+        rows = store.read("SELECT * FROM seats_tenures WHERE session=? "
+                          "ORDER BY (state = 'open') DESC, number DESC, sub_ordinal DESC LIMIT 1", (text,))
     else:
         key = _page_key(text)
         if key is None:
             return None
-        rows = [r for r in store.read("SELECT * FROM seats_tenures WHERE page IS NOT NULL ORDER BY started_at DESC")
+        rows = [r for r in store.read("SELECT * FROM seats_tenures WHERE page IS NOT NULL "
+                                      "ORDER BY (state = 'open') DESC, number DESC, sub_ordinal DESC")
                 if _page_key(r["page"]) == key][:1]
+    return tenures._tenure(rows[0]) if rows else None
+
+
+def _tenure_of_session(store, sid: str) -> Tenure | None:
+    """The newest tenure naming one session, read without admitting a schema (resolution never writes)."""
+    from . import tenures
+    if not store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
+        return None
+    rows = store.read("SELECT * FROM seats_tenures WHERE session=? "
+                      "ORDER BY (state = 'open') DESC, number DESC, sub_ordinal DESC LIMIT 1", (sid,))
     return tenures._tenure(rows[0]) if rows else None
 
 
@@ -157,7 +169,7 @@ def tenure_of(store, handle: str) -> Tenure | None:
 #   id=engine-seats@address_resolve,
 #   slice_labels=opc-engine,opc-addressing,opc-data-questions,
 #   kind=ast,
-#   comment=Sole unified resolver across all 7 address forms, with additive holder lifecycle phase and provenance, canonical Resolved.leg_id ("line:leg" / "leg" / None) and 3-way socket deliverability: an open leg stays LIVE and resumable, a landed leg (open_leg False) redirects an owned socket to its program's open Conductor or is LANDED for a standalone/no-redirect socket and is never woken, and an ended newest holder never revives a predecessor. Silent coverage is UNKNOWN, and socket or retired Conductor redirects retain canonical addresses. Default UNRESOLVED; LIVE iff session is not None; LANDED always carries session=None.,
+#   comment=Sole unified resolver across all 7 address forms, with additive holder lifecycle phase and provenance, canonical Resolved.leg_id ("line:leg" / "leg" / None) and 3-way socket deliverability: program Conductors and standing roles come from open seats_tenures rows, an ended Conductor's page or session redirects to the current open holder with its exact line and is never revived, an open leg stays LIVE and resumable, a landed leg (open_leg False) redirects an owned socket to its program's open Conductor or is LANDED for a standalone/no-redirect socket and is never woken, and an ended newest holder never revives a predecessor. Silent coverage is UNKNOWN, and socket or retired Conductor redirects retain canonical addresses. Default UNRESOLVED; LIVE iff session is not None; LANDED always carries session=None.,
 # ]
 def resolve(seats, address: str, *, meta=None, fresh: bool = False, index_only: bool = False,
             inbox_health: str | None = None, fallback_program: str | None = None,
@@ -423,11 +435,14 @@ def _resolve_program(text: str, prog: str, meta, *, fresh: bool, index_only: boo
                         **_holder_fields(reading.tenure))
     status = _cond_status(reading.status)
     note = f"{fallback_why}; {P}: {reading.why}." if fallback_why else None
+    ended = next((t for t in (pview.tenures or ())
+                  if isinstance(t, dict) and t.get("session") and t.get("lifecycle_state") == "ended"), None)
+    if ended is None and status == ResolveStatus.NOT_LIVE:
+        ended = max((t for t in (pview.tenures or ()) if isinstance(t, dict) and t.get("session")),
+                    key=lambda t: (int(t.get("number") or 0), str(t.get("sub_ordinal") or "")), default={})
     return Resolved(text, "program", target=P, status=status, session=None,
                     canonical=f"{PROGRAM_PREFIX}{P}", program=P, reason=reading.why, redirect_note=note,
-                    **_holder_fields(max((t for t in (pview.tenures or ()) if t.get("session")),
-                                         key=lambda t: int(t.get("number") or 0), default={})
-                                     if status == ResolveStatus.NOT_LIVE else {}))
+                    **_holder_fields(ended if status == ResolveStatus.NOT_LIVE else {}))
 
 
 def _holder_fields(holder) -> dict:
@@ -568,6 +583,44 @@ def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool
     from ..meta import NoSuchProgram, NoSuchSession
     from ..meta.rules import ConductorStatus, acting_conductor, backend_of
     from ..meta.views import UNKNOWN, format_coverage, is_silent, source_silent
+    # W4-A P3/F4: an ended program Conductor is an address for its successor, never an actor to restart.
+    try:
+        named = _tenure_of_session(meta.store, sid)
+    except Exception as err:  # noqa: BLE001 — an unreadable tenure authority never falls back to YAML
+        return Resolved(text, "session", target=sid, status=ResolveStatus.UNKNOWN, session=None,
+                        canonical=f"{SESSION_PREFIX}{sid}", program=fallback_program,
+                        reason=f"session {sid}: the tenure record is unreadable ({type(err).__name__})")
+    if (named is not None and str(named.scope or "").startswith(PROGRAM_PREFIX)
+            and named.role == "conductor" and not named.open):
+        program = named.scope[len(PROGRAM_PREFIX):]
+        try:
+            pview = meta.program(program, fresh=fresh, index_only=index_only)
+        except NoSuchProgram as err:
+            return Resolved(text, "program", target=program, status=ResolveStatus.NO_ROW, session=None,
+                            canonical=f"{PROGRAM_PREFIX}{program}", program=program,
+                            reason=str(err) or f"no source has the program {program}")
+        except Exception as err:  # noqa: BLE001 — an unreadable program stays UNKNOWN
+            return Resolved(text, "program", target=program, status=ResolveStatus.UNKNOWN, session=None,
+                            canonical=f"{PROGRAM_PREFIX}{program}", program=program,
+                            reason=f"program {program} read failed ({type(err).__name__}: {err})")
+        reading = acting_conductor(pview)
+        if reading.status == ConductorStatus.LIVE and reading.tenure and reading.tenure.get("session"):
+            cur_sid = str(reading.tenure["session"])
+            cur_n = int(reading.tenure.get("number") or 0)
+            return Resolved(text, "program", target=program, status=ResolveStatus.LIVE, session=cur_sid,
+                            canonical=f"{PROGRAM_PREFIX}{program}", program=program,
+                            redirect_note=(f"{sid} is retired Conductor -{named.number:03d} of {program}; "
+                                           f"routed to current Conductor -{cur_n:03d} ({cur_sid})."),
+                            **_holder_fields(reading.tenure))
+        status = _cond_status(reading.status)
+        ended = next((t for t in (pview.tenures or ())
+                      if isinstance(t, dict) and t.get("session") and t.get("lifecycle_state") == "ended"), None)
+        if ended is None and status == ResolveStatus.NOT_LIVE:
+            ended = max((t for t in (pview.tenures or ()) if isinstance(t, dict) and t.get("session")),
+                        key=lambda t: (int(t.get("number") or 0), str(t.get("sub_ordinal") or "")), default={})
+        return Resolved(text, "program", target=program, status=status, session=None,
+                        canonical=f"{PROGRAM_PREFIX}{program}", program=program, reason=reading.why,
+                        **_holder_fields(ended if status == ResolveStatus.NOT_LIVE else {}))
     try:
         view = meta.session(sid, fresh=fresh, index_only=index_only)
     except NoSuchSession as err:

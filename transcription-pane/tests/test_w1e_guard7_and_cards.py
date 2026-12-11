@@ -359,8 +359,16 @@ def test_C05_tenure_witness_rechecks_candidates_without_churning_an_unchanged_pu
     before, first = cache.all_paused(rig.path, None)
     witness = cache._pause_witness
     rig.clear_calls()
-    with rig.writer.write("meta") as tx:
-        index.put_tenures(tx, PROGRAM, [{"number": 1, "session": None, "state": "closed", "since": T0}])
+    with rig.writer.write("seats") as tx:
+        tx.execute(
+            "INSERT INTO seats_tenures("
+            "scope, role, number, sub_ordinal, title, session, backend, page, "
+            "state, started_at, ended_at, ending, source, version, briefs_json"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (f"program:{PROGRAM}", "conductor", 1, "", "Conductor -001",
+             execution("opencode", 5), "opencode", None,
+             "ended", T0, T0, "ended", "backfill", 1, "[]"),
+        )
     after, same = cache.all_paused(rig.path, None)
     assert cache._pause_witness != witness
     assert rig.meta_reads, "C05: the changed tenure witness must re-evaluate a real program view"

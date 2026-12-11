@@ -18,7 +18,8 @@ What a caller learns:
   declared modules' prefixes: ``engine_``, ``seats_``, ``meta_``, ``sb_`` (the Switchboard), ``alloc_``, ``desk_``,
   ``msg_``, ``strand_``. Anything else is refused with ``WriteRefused`` and the transaction rolls back. A write
   whose modules all lie inside the open transaction's declared set nests into it as a child ``Tx`` scoped to
-  those prefixes (no nested ``BEGIN``/``COMMIT``/savepoint); a write outside the open set is refused.
+  those prefixes (no nested ``BEGIN``/``COMMIT``/savepoint); a write outside the open set is refused. A migration's
+  own steps, and only inside ``store.schema()``, may also drop its module's own prefixed tables and indexes.
 - ``store.read(sql, args)``: rows; a read never writes.
 - ``with store.read_snapshot() as snap:`` one read-only WAL snapshot across statements; nested snapshots join it,
   and one inside a write reads that transaction without ending it. Writes and once-only acts cannot enter a snapshot.
@@ -476,6 +477,7 @@ class Store:
         store._read_tx = None
         store._in_schema = False   # only Store.schema() sets it; a reader's writes are refused anyway
         store._versions = {r["name"]: r["version"] for r in db.execute("SELECT name, version FROM engine_schema")}
+        store._in_schema = False
         db.set_authorizer(_authorizer(weakref.ref(store)))
         store.read_only = True
         return store
@@ -745,6 +747,10 @@ class Store:
             names = _SCHEMA_WRITES.get(action)   # a schema step may drop only its own module's tables and indexes
         if names is None:
             return self._deny("only inserts, updates, deletes and additive DDL on the module's own tables")
+        if (db_name == "temp" and getattr(self, "_in_schema", False)
+                and isinstance(arg1, str) and arg1.startswith("sqlite_")):
+            # SQLite's own temp-schema bookkeeping while a migration's ALTER TABLE renames a module table.
+            return sqlite3.SQLITE_OK
         if db_name not in (None, "main"):
             return self._deny(f"the store has one database (not {db_name})")
         args = (arg1, arg2)

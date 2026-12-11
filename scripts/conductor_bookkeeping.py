@@ -2923,9 +2923,32 @@ def _clock(runtime):
     return clock() if clock else datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _tenure_row(item: dict) -> dict:
+    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report, execution and
+    the legacy opencode_session_id an older reader matches an OpenCode base session by."""
+    row = dict(item)
+    row["report"] = item.get("report_ap")
+    session = item.get("session")
+    row["execution"] = {"backend": item.get("backend"), "id": session,
+                        "model": item.get("model"), "variant": item.get("variant")}
+    row["opencode_session_id"] = session if str(session or "").lower().startswith("ses_") else None
+    return row
+
+
+def _room_tenures(program: str) -> list[dict]:
+    """Every tenure of one program, newest first, drained fail-closed through oc_common.all_tenures."""
+    from engine.room import Room
+    from oc_common import all_tenures
+    room = Room.open()
+    try:
+        return [_tenure_row(item) for item in all_tenures(room, program, index_only=True)]
+    finally:
+        room.store.close()
+
+
 async def _context(program, runtime):
-    """Read current root/state and complete registry using their existing owners."""
-    from oc_registry import read_registry
+    """Read current root/state and complete tenure history using their existing owners."""
+    from oc_common import extract_yaml_block
     wf = runtime.wf
     room = getattr(runtime, "room", None)
     opened = None
@@ -2942,10 +2965,13 @@ async def _context(program, runtime):
         t = _Tree(tree)
         root = {**t.root, "name": root_name, "note": root_note}
         t.index.rows[root["id"]].update(root)
+        block = extract_yaml_block(root_note, "program_interface")
+        interface = (block if isinstance(block, dict) else {}).get("program_interface") or {}
         try:
-            interface, registry = await read_registry(wf, root_note, inventory=t.nodes)
+            registry = _room_tenures(program)
         except Exception as error:
-            raise BookkeepingError(f"The complete registry could not be read: {error}", code="registry_unreadable") from error
+            raise BookkeepingError(
+                f"The complete tenure history could not be read: {error}", code="registry_unreadable") from error
         state = state_adapter(root, t.nodes, room=room)
         if state["kind"] == "full":
             name, note = await wf.read_note(state["handle"])
@@ -2976,6 +3002,7 @@ async def _context(program, runtime):
     finally:
         if opened is not None:
             opened.store.close()
+
 
 
 def _cast_rows(cast):
@@ -6140,49 +6167,28 @@ async def _handoff_baton(journal, *, runtime):
 
 
 async def _link_handoff_report(journal, *, runtime, report):
-    """Use the registry owner's exact row projection, not another sessions serializer."""
-    name = "registry report link"
-    stored = journal.data["effects"].get(name)
-    if stored:
-        params = stored["params"]
-        await exact_edit(journal, name, runtime=runtime, target=journal.program,
-                         search=params["note_search"], replacement=params["note_replace"])
-    else:
-        from oc_registry import sessions_block
-        _, note = await runtime.wf.read_note(journal.program)
-        _, _, records = sessions_block(note)
-        matches = [(row, raw) for row, raw in records if int(row.get("number", row.get("n", 0))) ==
-                   journal.plan["input"]["session_number"]]
-        if not matches:
-            activate = getattr(runtime, "activate_handoff_row", None)
-            _require(activate and journal.plan["existing_report"],
-                     "The stopping session's live registry row is unavailable; reconcile its existing row.",
-                     step=name, outcome="unknown")
-            await _handoff_owner(journal, "registry activate", lambda: activate(
-                journal.program, journal.plan["input"]["session_number"], journal=journal))
-            _, note = await runtime.wf.read_note(journal.program)
-            _, _, records = sessions_block(note)
-            matches = [(row, raw) for row, raw in records if int(row.get("number", row.get("n", 0))) ==
-                       journal.plan["input"]["session_number"]]
-        _require(len(matches) == 1, "The stopping session's registry row is ambiguous.", step=name, outcome="unknown")
-        row, raw = matches[0]
-        if row.get("report") != report:
-            # sessions_block owns row identity. Change only this row's report
-            # scalar, preserving flow style, comments, bindings and unknown keys.
-            mapping = yaml.compose(raw).value[0]
-            field = next((value for key, value in mapping.value if key.value == "report"), None)
-            text = json.dumps(report, ensure_ascii=False)
-            if field:
-                replacement = raw[:field.start_mark.index] + text + raw[field.end_mark.index:]
-            elif mapping.flow_style:
-                at = mapping.end_mark.index - 1
-                replacement = raw[:at] + (", " if mapping.value else "") + "report: " + text + raw[at:]
-            else:
-                indent = mapping.value[0][0].start_mark.column
-                replacement = raw + "\n" + " " * indent + "report: " + text
-            await exact_edit(journal, name, runtime=runtime, target=journal.program, search=raw, replacement=replacement)
-    journal.data["registry_link"] = {"program": journal.program, "number": journal.plan["input"]["session_number"],
-                                      "report": report}
+    """Attach the Report to the stopping session's tenure under version CAS, then sync the two-row root mirror."""
+    from engine.room import Room
+    from engine.seats import mirror
+    from engine.seats import tenures as seat_tenures
+    program = journal.program
+    n = int(journal.plan["input"]["session_number"])
+    scope = f"program:{program}"
+    room = Room.open_commands()
+    try:
+        answer = room.tenure(program, n, index_only=True)
+        row = answer.get("data") if isinstance(answer, dict) else None
+        _require(answer.get("ok") and isinstance(row, dict),
+                 "The stopping session's tenure is unavailable; reconcile its existing row.",
+                 step="registry report link", outcome="unknown")
+        # The observed row version makes this a compare-and-set: a racing close or report change raises
+        # TenureConflict, which is never swallowed here.
+        seat_tenures.set_report(room.store, scope, "conductor", n, report,
+                                expected_version=int(row["version"]))
+    finally:
+        room.store.close()
+    await mirror._sync_root_mirror_async(runtime.wf, program, _room_tenures(program))
+    journal.data["registry_link"] = {"program": program, "number": n, "report": report}
     journal.save()
 
 
@@ -7181,9 +7187,27 @@ class BookkeepingRuntime:
         return result
 
     async def close_handoff_row(self, program, number, report, *, journal):
-        from oc_registry import move_closed_rows
-        return await move_closed_rows(self.wf, program, close_numbers=[number], report=report,
-                                      reason=f"Conductor session stop recorded by {journal.operation}")
+        from engine.room import Room
+        from engine.seats import mirror
+        from engine.seats import tenures as seat_tenures
+        n, scope = int(number), f"program:{program}"
+        room = Room.open_commands()
+        try:
+            answer = room.tenure(program, n, index_only=True)
+            row = answer.get("data") if isinstance(answer, dict) else None
+            _require(answer.get("ok") and isinstance(row, dict),
+                     "The hand-over session's tenure is unavailable.", step="registry close", outcome="unknown")
+            if row.get("tenure_state") == "open":
+                version = int(seat_tenures.end(room.store, room.seats.roles, scope=scope, role="conductor",
+                                               expect=n, ending="handed_over").version)
+            else:
+                version = int(row["version"])
+            if report and row.get("report_ap") != report:
+                seat_tenures.set_report(room.store, scope, "conductor", n, report, expected_version=version)
+        finally:
+            room.store.close()
+        await mirror._sync_root_mirror_async(self.wf, program, _room_tenures(program))
+        return {"moved": [n], "closed": [n], "report": report}
 
     async def activate_handoff_row(self, program, number, *, journal):
         from oc_registry import activate
@@ -7287,17 +7311,17 @@ class BookkeepingRuntime:
     #   id=conductor-bookkeeping@BookkeepingRuntime.reconcile_handoff,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Observe self-resume through registry identity and accepted ignition evidence; adopt a bound successor or retain its existing recovery instructions. Reuse the launch owner's row identity and no-input death rule for inventoried, stored or bound candidates: Claude uses dead_before_input, Antigravity uses agy_dead_before_input (a Neon no-input death is state closed, not exited). A proved no-input death is replaceable, not UNKNOWN or creation absence. The seat step retains the dead ids and uses the same operation without a new retry budget.,
+    #   comment=Observe self-resume through tenure identity and accepted ignition evidence; adopt a bound successor or retain its existing recovery instructions. Reuse the launch owner's row identity and no-input death rule for inventoried, stored or bound candidates: Claude uses dead_before_input, Antigravity uses agy_dead_before_input (a Neon no-input death is state closed, not exited). A proved no-input death is replaceable, not UNKNOWN or creation absence. The seat step retains the dead ids and uses the same operation without a new retry budget. Candidates and the row it binds to come from Room.tenures; the root's two-row mirror only widens the ids already seen.,
     # ]
     async def reconcile_handoff(self, *, journal, receipt):
         """Read evidence only: an unresolved native create or send never becomes a new launch, and a successor the
         launch owner's row identity and death rule apply equally to inventoried, stored and bound candidates.
         A proved no-input death is reported for replacement without a new retry budget."""
         from oc_binding import row_session_id
-        from oc_common import ap_core
+        from oc_common import ap_core, extract_yaml_block
         import oc_launch
         from oc_receipt import read_receipt
-        from oc_registry import live_registry, read_registry, closed
+        from oc_registry import closed
         number = receipt["number"]
         text = receipt.get("output", "")
         if receipt.get("output_path") and Path(receipt["output_path"]).exists():
@@ -7310,8 +7334,11 @@ class BookkeepingRuntime:
                     "evidence": "The production launch boundary has no persisted subprocess intent."}
         try:
             _, note = await self.wf.read_note(journal.program)
-            _, rows = await read_registry(self.wf, note, cache=False)
-            _, live = live_registry(note)
+            block = extract_yaml_block(note, "program_interface")
+            interface = (block if isinstance(block, dict) else {}).get("program_interface") or {}
+            rows = _room_tenures(journal.program)
+            live = rows                    # tenures is the complete record now: nothing is archived
+            mirror_rows = interface.get("sessions")
             row = next((r for r in rows if int(r.get("number") or 0) == number), None)
             target = row_session_id(row) if row else None
             owner_receipt = read_receipt(text)
@@ -7334,7 +7361,9 @@ class BookkeepingRuntime:
                 # Creation stamps these identities; a title is never read.
                 predecessor = row_session_id(journal.plan["session"])
                 core = (ap_core(journal.program) or "").upper()
-                existing_sids = {row_session_id(r) for r in rows if row_session_id(r)}
+                existing_sids = {row_session_id(r) for r in
+                                 [*rows, *(mirror_rows if isinstance(mirror_rows, list) else [])]
+                                 if isinstance(r, dict) and row_session_id(r)}
                 if predecessor.startswith("cc-"):
                     import oc_launch
                     _, records, why = await asyncio.to_thread(

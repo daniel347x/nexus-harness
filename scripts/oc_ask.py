@@ -73,7 +73,7 @@ from oc_backend import EXIT_ATTENTION, EXIT_NO_HOST, EXIT_RUNNING, EXIT_UNKNOWN,
 from oc_client import (OpenCodeError, model_ref_str, msg_error, msg_text, msg_tokens, msg_tools,  # noqa: E402
                        msg_type, new_message_id, oc_messages, oc_recent_messages, oc_session, prompt_evidence)
 from oc_common import (Workflowy, WorkflowyHTTP, confirm_prompt, context_profile,  # noqa: E402
-                       find_yaml_key, load_config, normalize_session_id, note_json, oc_prompt, oc_sessions, oc_status,
+                       find_yaml_key, normalize_session_id, note_json, oc_prompt, oc_sessions, oc_status,
                        profile_target, read_text_source, run_bounded, today)
 from published_source import stable_entry  # noqa: E402
 
@@ -142,14 +142,20 @@ def asker() -> dict:
     return oc_managers.caller_identity()
 
 
+def _primary_manager_stamp() -> str | None:
+    """The primary Manager's Room stamp ('NNN' or 'NNN-x'), or None; delegates to oc_common."""
+    from oc_common import primary_manager_session
+    return primary_manager_session()
+
+
 def compose(question: str, who: dict | None = None) -> str:
     """The fixed wording (never a steer's label), then the question. A Manager asker, or one with no session id
-    (who None, unknown): Dan's question, relayed by the configured Manager-Session number where known; any other known
+    (who None, unknown): Dan's question, relayed by Room's primary Manager-Session number where known; any other known
     asker: `Question from ‹its label› (not Dan).`"""
     import oc_managers
     if oc_managers.kind_of(who) in oc_managers.NON_MANAGER:
         return f"{WORDING_FROM.format(sender=who['label'])}\n\n{question}"
-    raw = load_config().get("manager_session")
+    raw = _primary_manager_stamp()
     try:
         by = f"Manager-Session-{normalize_session_id(raw)}" if raw else "the Manager"
     except ValueError:
@@ -1032,7 +1038,7 @@ def manager_dock(who: dict | None) -> tuple[str | None, str]:
     import oc_managers
     import oc_seat
     if oc_managers.kind_of(who) in ("manager", "unknown"):
-        raw, deliberate = load_config().get("manager_session"), False
+        raw, deliberate = _primary_manager_stamp(), False
     elif (who or {}).get("fork"):
         raw, deliberate = who.get("stamp"), True
     else:

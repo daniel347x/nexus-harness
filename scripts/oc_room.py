@@ -20,6 +20,7 @@ from engine.meta import calling_session
 from engine.msg import InvalidEnvelope, InvalidRecipient, InvalidTransition, Mail, MailNotLive, UnauthorizedAction
 from engine.room import Room, _handle, _mail_summary, _parse_mail_id
 from engine.seats import Seats
+from engine.seats.tenures import TenureConflict, TenureNotFound
 from engine.store import Store, StoreError
 
 
@@ -201,6 +202,45 @@ def parser():
     mode = backfill.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", dest="dry_run")
     mode.add_argument("--apply", action="store_true")
+
+    tenure = verbs.add_parser("tenure", parents=[common])
+    tenure.add_argument("action_or_scope")
+    tenure.add_argument("arg2", nargs="?")
+    tenure.add_argument("arg3", nargs="?")
+    tenure.add_argument("--role")
+    tenure.add_argument("--number", type=int)
+    tenure.add_argument("--sub-ordinal", dest="sub_ordinal", default="")
+    tenure.add_argument("--expect", type=int)
+    tenure.add_argument("--expect-session", dest="expect_session")
+    tenure.add_argument("--authority")
+    tenure.add_argument("--brief", action="append", default=[])
+    tenure.add_argument("--entry-action", dest="entry_action")
+    human = tenure.add_mutually_exclusive_group()
+    human.add_argument("--human-present", dest="human_present", action="store_const", const=True)
+    human.add_argument("--no-human-present", dest="human_present", action="store_const", const=False)
+    tenure.add_argument("--model")
+    tenure.add_argument("--variant")
+    tenure.add_argument("--dock-ap", dest="dock_ap")
+    tenure.add_argument("--record-dock-uuid", dest="record_dock_uuid")
+    tenure.add_argument("--title")
+    tenure.add_argument("--page")
+    tenure.add_argument("--agent")
+    tenure.add_argument("--ending")
+    tenure.add_argument("--report")
+    tenure.add_argument("--expected-version", dest="expected_version", type=int)
+    tenure.add_argument("--overwrite", action="store_true")
+    tenure_mode = tenure.add_mutually_exclusive_group()
+    tenure_mode.add_argument("--dry-run", action="store_true")
+    tenure_mode.add_argument("--apply", action="store_true")
+    over = verbs.add_parser("hand-over", parents=[common])
+    over.add_argument("role")
+    over.add_argument("--to", required=True)
+    over.add_argument("--expect", type=int)
+    over.add_argument("--page")
+    over.add_argument("--title")
+    over.add_argument("--agent")
+    over.add_argument("--ending", default="handover")
+
     mail = verbs.add_parser("mail", parents=[common])
     mail.add_argument("sub", nargs="?")
     mail.add_argument("target", nargs="?")
@@ -351,6 +391,13 @@ def dispatch(room, args):
         return _note_cli(room, a)
     if verb == "view":
         return _view_cli(room, a)
+
+    if fresh and verb in ("tenure", "hand-over"):
+        raise ValueError(f"--fresh is not supported for the {verb} verb")
+    if verb == "tenure":
+        return _tenure(room, a)
+    if verb == "hand-over":
+        return _hand_over(room, a)
     if verb == "allocator":
         if fresh:
             raise ValueError("allocator reads are index-only")
@@ -895,9 +942,187 @@ def _view_cli(room, args):
     if row is None:
         raise MarkNotFoundError(f"no view {view_id}")
     return room._answer(data=_view_data(row), coverage={"store": "ok"})
+def _has_table(store, name: str) -> bool:
+    """Whether an established table exists, without any admission step."""
+    return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)))
 
 
-def exit_code(answer):
+def _plain(value):
+    """A dataclass or to_dict() result as JSON-ready data."""
+    from dataclasses import asdict, is_dataclass
+    if is_dataclass(value) and not isinstance(value, type):
+        return asdict(value)
+    if hasattr(value, "to_dict"):
+        return value.to_dict()
+    return value
+
+
+def _handover_snapshot(store, scope: str, program: str) -> str | None:
+    """The open obligations one program handover inherits, or None when nothing is open; the one shared read-only
+    snapshot every binding path uses (WO-6)."""
+    from engine.msg.handover import handover_snapshot
+    return handover_snapshot(store, scope, program)
+
+
+def _tenure(room, args):
+    """`room tenure`: explicit bind/end/set-report/backfill commands, or one exact-tenure read."""
+    action = args["action_or_scope"]
+    if action == "bind":
+        return _tenure_bind(room, args)
+    if action == "end":
+        return _tenure_end(room, args)
+    if action == "set-report":
+        return _tenure_set_report(room, args)
+    if action == "backfill":
+        return _tenure_backfill(room, args)
+    if args.get("arg2") is None:
+        raise ValueError("tenure needs a subverb (bind|end|set-report|backfill) or SCOPE NUMBER")
+    return room.tenure(action, int(args["arg2"]), sub_ordinal=args.get("sub_ordinal") or "",
+                       role=args.get("role"), index_only=bool(args.get("index_only")))
+
+
+def _tenure_bind(room, args):
+    """Bind one tenure, committing any program handover notice in the same transaction and closing the predecessor."""
+    from engine.seats import tenures as tenure_crud
+    scope, to = args.get("arg2"), args.get("arg3")
+    if not scope or not to:
+        raise ValueError("tenure bind needs SCOPE SESSION")
+    canon = tenure_crud._canon_scope(scope)
+    program = canon.startswith("program:")
+    role = "conductor" if program else (args.get("role") or None)
+    if role is None:
+        raise ValueError("tenure bind needs --role for a standing scope")
+    notice = _handover_snapshot(room.store, canon, canon[len("program:"):]) if program else None
+    previous = tenure_crud.holder(room.store, room.seats.roles, role, scope=canon)
+    inputs = {"scope": canon, "role": role, "to": to, "briefs": tuple(args.get("brief") or ()),
+              "now": room.clock()}
+    for name in ("number", "sub_ordinal", "title", "page", "dock_ap", "record_dock_uuid", "agent", "expect",
+                 "expect_session", "ending", "report_ap", "authority", "entry_action", "human_present",
+                 "model", "variant"):
+        value = args.get(name)
+        if value is not None and not (name == "sub_ordinal" and value == ""):
+            inputs[name] = value
+    if program:
+        mail = Mail(room.store, room.seats, meta=room.meta, clock=room.clock)
+        inputs["mail_send"] = mail.send
+        inputs["handover_notice"] = notice
+    bound = tenure_crud.bind(room.store, room.seats.roles, **inputs)
+    if previous is not None and previous.session != bound.session:
+        try:
+            room.door.retire_session(previous.session)
+        except Exception:  # noqa: BLE001 — an offline door never undoes the committed bind
+            pass
+        room.close(previous.session, mode="handover", why=f"handed off to -{bound.number:03d}")
+    return room._answer(data=bound.to_dict())
+
+
+def _tenure_end(room, args):
+    """End one open tenure under its compare-and-set, then best-effort rewrite the program root's one-way mirror."""
+    from engine.seats import tenures as tenure_crud
+    scope = args.get("arg2")
+    if not scope:
+        raise ValueError("tenure end needs SCOPE")
+    canon = tenure_crud._canon_scope(scope)
+    role = args.get("role") or ("conductor" if canon.startswith("program:") else None)
+    if role is None:
+        raise ValueError("tenure end needs --role for a standing scope")
+    ended = tenure_crud.end(room.store, room.seats.roles, scope=canon, role=role,
+                            expect=args.get("expect"), expect_session=args.get("expect_session"),
+                            ending=args.get("ending") or "ended", now=room.clock())
+    if canon.startswith("program:"):
+        program_handle = canon[len("program:"):]
+        try:
+            import oc_common
+            from engine.seats import mirror as _seats_mirror
+            rows = tenure_crud.history(room.store, canon, role="conductor")
+
+            async def _sync():
+                async with oc_common.WorkflowyHTTP() as wf:
+                    return await _seats_mirror._sync_root_mirror_async(
+                        wf, program_handle, rows, store=room.store, scope=canon, now=room.clock()
+                    )
+
+            _seats_mirror._run(_sync())
+        except Exception:  # noqa: BLE001 — a committed SQLite end never rolls back; the Keeper repairs the mirror
+            pass
+    return room._answer(data=ended.to_dict())
+
+
+def _tenure_set_report(room, args):
+    """Attach, replace or clear one tenure's Report Anchor Point under version compare-and-set."""
+    from engine.seats import tenures as tenure_crud
+    scope = args.get("arg2")
+    if not scope:
+        raise ValueError("tenure set-report needs SCOPE")
+    if args.get("number") is None or args.get("report") is None:
+        raise ValueError("tenure set-report needs --number N and --report AP")
+    canon = tenure_crud._canon_scope(scope)
+    role = args.get("role") or ("conductor" if canon.startswith("program:") else None)
+    if role is None:
+        raise ValueError("tenure set-report needs --role for a standing scope")
+    changed = tenure_crud.set_report(room.store, canon, role, int(args["number"]), args["report"],
+                                     sub_ordinal=args.get("sub_ordinal") or "",
+                                     expected_version=args.get("expected_version"),
+                                     overwrite=bool(args.get("overwrite")))
+    return room._answer(data=changed.to_dict())
+
+
+def _call_backfill(function, room, wf, **inputs):
+    """Call one P2 backfill operation by the parameter names it declares, binding only real dependencies."""
+    import inspect
+    offered = {"store": room.store, "roles": room.seats.roles, "seats": room.seats, "meta": room.meta,
+               "wf": wf, "workflowy": wf, "client": wf, "now": room.clock(), **inputs}
+    positional, keywords = [], {}
+    for name, parameter in inspect.signature(function).parameters.items():
+        if parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
+            continue
+        if name not in offered:
+            if parameter.default is parameter.empty:
+                raise ValueError(f"tenure backfill: {function.__name__} needs {name!r}")
+            continue
+        if parameter.kind is parameter.POSITIONAL_ONLY:
+            positional.append(offered[name])
+        else:
+            keywords[name] = offered[name]
+    return function(*positional, **keywords)
+
+
+def _tenure_backfill(room, args):
+    """Plan (or apply) P2's one-time root + archive backfill; the module is imported only when this verb runs."""
+    try:
+        from engine.seats import tenures_backfill
+    except ImportError as error:
+        raise ValueError(f"tenure backfill needs engine.seats.tenures_backfill (W4-A P2): {error}") from None
+    import asyncio
+    import inspect
+    import oc_common
+
+    async def go():
+        async with oc_common.WorkflowyHTTP() as wf:
+            plan = _call_backfill(tenures_backfill.plan_backfill, room, wf)
+            if inspect.isawaitable(plan):
+                plan = await plan
+            if not args.get("apply"):
+                return plan
+            result = _call_backfill(tenures_backfill.apply_backfill, room, wf, plan=plan)
+            return await result if inspect.isawaitable(result) else result
+
+    return room._answer(data=_plain(asyncio.run(go())))
+
+
+def _hand_over(room, args):
+    """Hand a standing role to its next holder."""
+    from engine.seats import tenures as tenure_crud
+    handed = tenure_crud.hand_over(room.store, room.seats.roles, args["role"], to=args["to"],
+                                   page=args.get("page"), title=args.get("title"), agent=args.get("agent"),
+                                   expect=args.get("expect"), ending=args.get("ending") or "handover",
+                                   now=room.clock())
+    return room._answer(data=handed.to_dict())
+
+
+def exit_code(answer, verb=None):
+    """One exit code: 2 invalid argument, 4 a missing tenure query, 5 conflict/unread/unauthorized, else 0/1."""
+
     code = (answer.get("error") or {}).get("code")
     if code == "mail_not_live":
         return 75
@@ -905,10 +1130,12 @@ def exit_code(answer):
         return 2
     if code == "mark_migration_pending":
         return 75
+    if code == "not_found" and verb == "tenure":
+        return 4
     if code in ("conflict", "not_found", "mark_parity_error"):
         return 1
     if code in ("unknown_coverage", "unauthorized", "stale_holder", "superseded_rev",
-                "unknown_authority") or \
+                "unknown_authority", "conflict") or \
             str((answer.get("data") or {}).get("status", "")).lower() == "unknown":
         return 5
     if code == "copy_unavailable":
@@ -1086,6 +1313,10 @@ def present(answer, verb):
         elif data.get("message") is not None:
             lines.append(f"M-{data['message']} handover · {data.get('state') or '?'}"
                          f" · {data.get('resolution') or 'unresolved'} · as of {at}")
+    elif verb in ("tenure", "hand-over") and data:
+        lines.append(f"tenure {data.get('scope') or 'standing'} · -{int(data.get('number') or 0):03d}"
+                     f"{data.get('sub_ordinal') or ''} · session:{data.get('session') or 'none'}"
+                     f" · {_state(data)} · as of {at}")
     elif data and verb not in ("socket", "turns", "changes"):
         identity = data.get("canonical") or data.get("address") or (
             f"session:{data.get('id') or data.get('session')}" if data.get("id") or data.get("session") else verb)
@@ -1166,7 +1397,7 @@ def _failure(code, message, *, data=None):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions (mark, note and view reads included), mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), docket reads (decisions, decision D-‹n›|DR-…, cards) and writes (decide open|answer|applied|close|backfill), and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers and the decide docket bind one writable store to this Room's own Meta, clock and holder reads), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, a stale holder, superseded revision or unknown authority exits 5 with the effective revision printed, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
+#   comment=Route read-only Room questions (mark, note and view reads included), the tenure verbs (bind|end|set-report|backfill and one exact tenure read), hand-over, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), docket reads (decisions, decision D-‹n›|DR-…, cards) and writes (decide open|answer|applied|close|backfill), and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers and the decide docket bind one writable store to this Room's own Meta, clock and holder reads; tenure bind commits its handover notice in the bind transaction and admits the predecessor's handover close), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed tenure and mailbox errors keep exit codes (2 invalid_argument, 4 missing tenure, 5 conflict/unauthorized) ahead of the generic store clause, a stale holder, superseded revision or unknown authority exits 5 with the effective revision printed, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""
@@ -1175,7 +1406,11 @@ def main(argv=None):
     try:
         args = parser().parse_args(argv)
         verb, as_json = args.verb, getattr(args, "json", False)
-        room = Room.open_commands() if verb in ("close", "hold", "release-hold", "decide") else Room.open()
+        action = getattr(args, "action_or_scope", None)
+        mutating = verb in ("close", "hold", "release-hold", "decide", "hand-over") or (
+            verb == "tenure" and (action in ("bind", "end", "set-report")
+                                  or (action == "backfill" and bool(getattr(args, "apply", False)))))
+        room = Room.open_commands() if mutating else Room.open()
         answer = dispatch(room, args)
     except MarkMigrationPendingError as error:
         answer = _failure("mark_migration_pending", str(error))
@@ -1191,6 +1426,10 @@ def main(argv=None):
         answer = _failure("invalid_argument", str(error))
     except UnauthorizedAction as error:
         answer = _failure("unauthorized", str(error))
+    except TenureNotFound as error:
+        answer = _failure("not_found", str(error))
+    except TenureConflict as error:
+        answer = _failure("conflict", str(error))
     except (ConflictError, InvalidTransition) as error:
         answer = _failure("conflict", str(error))
     except (OSError, RuntimeError, sqlite3.Error, StoreError) as error:
@@ -1199,7 +1438,7 @@ def main(argv=None):
         if room is not None:
             room.store.close()
     print(json.dumps(answer, ensure_ascii=False) if as_json else present(answer, verb))
-    return exit_code(answer)
+    return exit_code(answer, verb)
 
 
 if __name__ == "__main__":

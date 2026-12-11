@@ -32,6 +32,21 @@ from test_claude_host_gap import ScratchHost
 
 NEW = '12345678-1234-4234-8234-123456789abc'
 OLD = '87654321-4321-4321-8321-cba987654321'
+PRIMARY_SID = 'cc-00000000-0000-4000-8000-000000000381'
+
+
+def seed_primary_holder(number):
+    """Room's primary standing holder is the one source of the next Manager number (W4-A's seats_tenures
+    authority); the retired ``.oc_config.json`` pointer is never read."""
+    from engine.seats import tenures
+    from engine.seats.roles import load
+    from engine.store import Store
+    store = Store.open()
+    try:
+        tenures.bind(store, load(), scope='', role='primary', to=PRIMARY_SID,
+                     title=f'Manager-Session-{number}', number=number, expect=0, source='backfill')
+    finally:
+        store.close()
 
 
 class FakeHost:
@@ -300,12 +315,17 @@ class NamesAndDefaults(unittest.TestCase):
     def test_next_name_is_one_above_the_highest_known_session(self):
         config = Path(self.temp.name) / '.oc_config.json'
         config.write_text(json.dumps({'manager_session': '182'}))
+        # W4-A: the number comes from Room's primary standing holder; the retired .oc_config.json pointer is never
+        # read, so with no holder the default is 1 even while that file still says 182.
+        self.assertEqual(next_session_name([], [], config), 'Manager-Session-1')
+        self.assertEqual(next_session_name([], [], Path(self.temp.name) / 'missing.json'), 'Manager-Session-1')
+        # Room's primary holder -182 is the one source; typed stamps only raise it further.
+        seed_primary_holder(182)
         self.assertEqual(next_session_name([], [], config), 'Manager-Session-183')
         # Free-text names and transcript labels are never regex-parsed; only typed stamps count.
         self.assertEqual(next_session_name(['Manager-Session-183'], ['Manager-Session-190-a'], config), 'Manager-Session-183')
         self.assertEqual(next_session_name([], [], config, stamped=['183']), 'Manager-Session-184')
         self.assertEqual(next_session_name([], [], config, stamped=['190']), 'Manager-Session-191')
-        self.assertEqual(next_session_name([], [], Path(self.temp.name) / 'missing.json'), 'Manager-Session-1')
 
     def test_first_messages_default_to_dans_opener_save_privately_and_restore(self):
         store = FirstMessages(Path(self.temp.name) / 'state' / 'first-messages.json')

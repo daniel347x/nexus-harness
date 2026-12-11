@@ -781,19 +781,18 @@ def _record_briefs(row) -> list[str]:
 
 
 def registry_pointer(interface) -> str:
-    """The Conductor sessions archive handle a root's program_interface names, in any writer spelling ('' if none).
+    """The Conductor sessions archive handle a root's program_interface names — always '' after W4-A.
 
-    One reader-side projection of `oc_registry.POINTER`: a bare handle, `{handle: …}`, or a one-item flow list (YAML
-    reads a hand-written `[ap:XXXX]` as a list). Writers still own the field; readers never guess it."""
-    from oc_registry import archive_handle
-    return archive_handle(interface)
+    Live tenure history is ``seats_tenures`` and the root keeps only the bounded human mirror; pre-cutover archive
+    parts stay frozen history that only ``oc_archive_daily`` owns. Kept as a symbol for story readers that asked it."""
+    return ""
 
 
 # @beacon[
 #   id=oc-view@program_records,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one records pointer line from a program root note (Program Interface §3): SkyView · newest registry row's Briefs (live plus archived rows when the caller passes the already-resolved interface) · the live StageConfiguration from Room's stage_config_handle (the historical seed kept distinct) · a quick root's job and quick_state from Room policy · seal; any structural surprise is records: unknown, never a guess.,
+#   comment=The one records pointer line from a program root note (Program Interface §3): SkyView · newest registry row's Briefs (Room's complete tenure history when the caller passes the already-resolved interface) · the live StageConfiguration from Room's stage_config_handle (the historical seed kept distinct) · a quick root's job and quick_state from Room policy · seal; any structural surprise is records: unknown, never a guess.,
 # ]
 def program_records(note: str, interface: dict | None = None, *, program: str | None = None,
                     policy_data: dict | None = None) -> str:
@@ -804,12 +803,13 @@ def program_records(note: str, interface: dict | None = None, *, program: str | 
     a quick root ([ap:XUWU84]) adds `policy.job` and `quick_state.state`. A root with no `program_interface` block
     is said to be one; a block that will not parse, or any other surprise, is `records: unknown`.
 
-    ``interface`` is an already-resolved program_interface (live and archived rows merged by `oc_registry`): the
-    async records probe passes it so a root whose newest row has closed still names that row's Briefs, and this
-    pure function never starts a nested history read. Without it the line is the root's own rows, as before.
-    ``policy_data`` is Room.policy's data envelope; when it is absent and ``program`` is given, Room is asked once.
-    The live StageConfiguration comes from its stage_config_handle; only a note-only call with neither program nor
-    policy_data shows the root seed's pointer, and a differing historical seed stays named as seed_sc."""
+    ``interface`` is an already-resolved program_interface whose `sessions` come from Room's complete tenure
+    history (live and archived rows merged by Room): the async records probe passes it so a root whose newest row has
+    closed still names that row's Briefs, and this pure function never starts a read of its own. Without it the line is
+    the root's own rows, as before. ``policy_data`` is Room.policy's data envelope; when it is absent and ``program``
+    is given, Room is asked once. The live StageConfiguration comes from its stage_config_handle; only a note-only call
+    with neither program nor policy_data shows the root seed's pointer, and a differing historical seed stays named as
+    seed_sc."""
     try:
         if interface is None:
             status, block = extract_yaml_block_status(note or "", "program_interface")
@@ -877,46 +877,74 @@ def record_for(records: dict[str, str], handle: str) -> str:
 
 
 # @beacon[
-#   id=oc-view@cached_registry,
-#   slice_labels=opc-basic,
+#   id=oc-view@all_room_tenures,
+#   slice_labels=opc-basic,opc-room-api,
 #   kind=ast,
-#   comment=The records path uses the shared registry reader with a cache-only note adapter; archive revision reuse avoids repeated scries, byte accounting stays explicit, and unavailable history remains visible without a live read.,
+#   comment=Read every seats_tenures row of one program's Conductor line from Room, following next_cursor past Room's default 20-row page, and project each tenure into the registry-row shape the records line and view renderers read; Room's newest-first pages come back oldest number first, and an unbound reservation keeps no execution binding.,
 # ]
-async def cached_registry(wf, note: str) -> tuple[dict | None, list[dict], int]:
-    """(interface with live and archived rows, rows, extra bytes read) from the daemon cache only.
+def _all_room_tenures(program: str) -> list[dict]:
+    """Every seats_tenures row of one program's Conductor line, oldest number first.
 
-    The shared reader takes a cache-only adapter rather than a second registry
-    reader. An unreadable fixture remains an error for the caller to qualify."""
-    from oc_common import cached_note
-    from oc_registry import read_registry
-    from types import SimpleNamespace
-    extra = 0
-
-    async def read_note(handle):
-        nonlocal extra
-        name, archive = await cached_note(wf, handle)
-        extra += len(archive.encode("utf-8"))
-        return name, archive
-
-    interface, rows = await read_registry(SimpleNamespace(read_note=read_note), note)
-    return interface, rows, extra
+    Room pages newest-first at its own default limit (20), so only the drain reaches a 24-tenure
+    program's older Briefs: the loop follows `next_cursor` to the end. `index_only` keeps the read to
+    Meta's stored state, and the projection below is the registry-row shape the records line and the
+    renderers already read (`report` is the row's `report_ap`; `execution` is set only for a bound
+    session, so an unbound reservation stays a reservation)."""
+    from engine.room import Room
+    room = Room.open()
+    try:
+        rows: list[dict] = []
+        cursor, seen = None, set()
+        while True:
+            ans = room.tenures(program, cursor=cursor, index_only=True)
+            if not ans.get("ok") or ans.get("error"):
+                error = ans.get("error")
+                message = error.get("message") if isinstance(error, dict) else str(error or "")
+                raise RuntimeError(message or "Room.tenures unreadable")
+            rows.extend(ans.get("items") or [])
+            if not ans.get("has_more"):
+                break
+            cursor = ans.get("next_cursor")
+            if not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+    finally:
+        room.store.close()
+    ordered = sorted(rows, key=lambda row: (int(row.get("number") or 0), str(row.get("sub_ordinal") or "")))
+    out: list[dict] = []
+    for tenure in ordered:
+        session = tenure.get("session")
+        bound = isinstance(session, str) and bool(session)
+        out.append({
+            "number": int(tenure.get("number") or 0),
+            "session": session,
+            "report": tenure.get("report_ap"),
+            "briefs": list(tenure.get("briefs") or []),
+            "authority": tenure.get("authority"),
+            "entry_action": tenure.get("entry_action"),
+            "human_present": tenure.get("human_present"),
+            "state": "running" if tenure.get("tenure_state") == "open" else "stopped",
+            "execution": ({"backend": tenure.get("backend"), "id": session,
+                           "model": tenure.get("model"), "variant": tenure.get("variant")}
+                          if bound else None),
+        })
+    return out
 
 
 # @beacon[
 #   id=oc-view@read_program_records,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Cache-only records pointers for program roots: oc_common.cached_note (node.scry depth 0) once per distinct root plus once for a root's sessions_archive fixture, no live read/render/metrics/browser; merged rows feed program_records so the newest Brief survives a closed newest row; bounded in roots, note bytes, total bytes and wall clock; every requested root comes back, unknown when unread, live rows only with a note when history is unreadable.,
+#   comment=Cache-only records pointers for program roots: oc_common.cached_note (node.scry depth 0) once per distinct root with no live read/render/metrics/browser; the program_interface block supplies the seed and Room.tenures supplies every Conductor row, so the newest Brief survives a closed newest row; bounded in roots, note bytes, total bytes and wall clock; every requested root comes back, unknown when unread, non-session fields only with a note when Room is unreadable.,
 # ]
 async def read_program_records(handles) -> tuple[dict[str, str], list[str]]:
     """{root: records line} for cache-only root notes, plus honest notes; every requested root is present.
 
-    The read is one `node.scry` per root (`oc_common.cached_note`, depth 0, allow_anchor_dock) plus one for its
-    sessions_archive fixture when the root names one, so the only payload is a note the daemon already holds:
-    no `node.read`, no subtree render, no Dock vocabulary, no size computation, no browser round trip. A root
-    missing from the cache, a note over RECORDS_NOTE_BYTES, the total over RECORDS_TOTAL_BYTES, or the deadline
-    leaves that root `records: unknown`; an unreadable archive is said out loud and that root's line uses its
-    live rows, so a closed newest row's Briefs are never silently dropped."""
+    The read is one `node.scry` per root (`oc_common.cached_note`, depth 0, allow_anchor_dock), so the only
+    payload is a note the daemon already holds: no `node.read`, no subtree render, no Dock vocabulary, no size
+    computation, no browser round trip. A root missing from the cache, a note over RECORDS_NOTE_BYTES, the total
+    over RECORDS_TOTAL_BYTES, or the deadline leaves that root `records: unknown`; an unreadable Room is said out
+    loud and that root's line shows no Conductor rows, so a closed newest row's Briefs are never silently dropped."""
     wanted = record_handles(handles)[:RECORDS_LIMIT]
     result = {handle: RECORDS_UNKNOWN for handle in wanted}
     notes: list[str] = []
@@ -937,17 +965,16 @@ async def read_program_records(handles) -> tuple[dict[str, str], list[str]]:
                     continue
                 total += size
                 interface = None
-                try:
-                    interface, _rows, extra = await cached_registry(wf, note)
-                except Exception as error:  # noqa: BLE001 — RegistryError: say it, keep the live rows
-                    notes.append("a program's Conductor sessions archive is unreadable "
-                                 f"({str(error)[:120]}); its records line shows live rows only")
-                else:
-                    if total + extra > RECORDS_TOTAL_BYTES:
-                        notes.append("program registry history over the records byte budget shows live rows only")
-                        interface = None
-                    else:
-                        total += extra
+                parsed = (extract_yaml_block(note, "program_interface") or {}).get("program_interface")
+                if isinstance(parsed, dict):
+                    interface = dict(parsed)
+                    try:
+                        interface["sessions"] = _all_room_tenures(handle)
+                    except Exception as error:  # noqa: BLE001 — Room unavailable: keep the non-session fields
+                        interface = {key: interface[key] for key in ("state", "seed", "seal") if key in interface}
+                        interface["sessions"] = []
+                        notes.append("a program's Room tenures are unreadable "
+                                     f"({str(error)[:120]}); its records line shows no Conductor rows")
                 result[handle] = program_records(note, interface=interface, program=handle)
 
     total = 0
@@ -1120,12 +1147,13 @@ def recent_lines(sid: str, n: int, width: int, purpose: bool = False) -> tuple[l
 #   role=load_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read one program's registry and state/pointers without a modal push: the shared registry reader merges live root rows with the root's archived Conductor rows (one revision-cached read), and an unreadable archive is a visible live-rows-only line, never a silent gap; the seal shows its state (oc_seal_status.sealed_now: index, else the pointer's note), never the pointer's presence; quick roots show every policy.maps entry with legacy scalar policy.map fallback.,
+#   comment=Read one program's registry and state/pointers without a modal push: Room.tenures supplies the complete Conductor registry (every cursor page), and an unreadable Room is a visible no-rows line, never a silent gap; the seal shows its state (oc_seal_status.sealed_now: index, else the pointer's note), never the pointer's presence; quick roots show every policy.maps entry with legacy scalar policy.map fallback.,
 # ]
 async def load_program(wf: Workflowy, program: str, compact: bool = False, pointers: bool = True) -> dict[str, Any]:
     """Registry + state for one root, including all quick Project Maps (+ compact pointers). Never pushes the modal."""
-    from oc_common import policy_maps
-    from oc_registry import live_registry, read_registry, state_node
+    from oc_common import policy_maps, quick_policy
+    from oc_registry import state_node
+
     info: dict[str, Any] = {
         "handle": program,
         "ap_core": (AP_RE.search(program).group(1) if AP_RE.search(program) else None),
@@ -1143,13 +1171,15 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False, point
             info["ap_core"] = root_ap[1]
         pi = extract_yaml_block(root_note, "program_interface")
         if pi:
+            parsed = pi.get("program_interface") if isinstance(pi.get("program_interface"), dict) else {}
+            iface = parsed
             try:
-                iface, registry = await read_registry(wf, root_note)
-            except Exception as e:  # noqa: BLE001 — RegistryError: say it, keep the live rows readable
-                iface, registry = live_registry(root_note)
+                registry = _all_room_tenures(program)
+            except Exception as e:  # noqa: BLE001 — Room unavailable: say it, keep the parsed fields readable
+                registry = []
+                iface = {key: parsed[key] for key in ("state", "seed", "seal") if key in parsed}
                 info["state_lines"].append(
-                    f"interface: registry history unreadable ({str(e)[:120]}) — live rows only")
-            iface = iface if isinstance(iface, dict) else {}
+                    f"Room: tenures unreadable ({str(e)[:120]}) — no Conductor rows")
             info["registry"] = registry
             seed = iface.get("seed")
             seal = iface.get("seal")

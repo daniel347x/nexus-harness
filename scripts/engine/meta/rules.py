@@ -712,7 +712,7 @@ class ConductorUnknown(LookupError):
 #   id=engine-meta@conductor_now,
 #   slice_labels=opc-engine,opc-basic,opc-program-core,opc-addressing,opc-data-questions,
 #   kind=ast,
-#   comment=Read only the newest bound tenure: starting open and closed lifecycle states are resumable holders; ended is not live and unread lifecycle or backend is UNKNOWN. The UNKNOWN verdict carries one of four typed unknown_reason causes (backend_unreadable, session_not_indexed, card_missing, lifecycle_unknown) while legacy callers retain explicit live evidence and tuple unpacking; authored registry state never proves liveness.,
+#   comment=Read only the open seats_tenures-backed tenure (an ended higher number never wins; no open row is NO_ROW), else the legacy newest bound row: starting open and closed lifecycle states are resumable holders; ended is not live and unread lifecycle or backend is UNKNOWN. The UNKNOWN verdict carries one of four typed unknown_reason causes (backend_unreadable, session_not_indexed, card_missing, lifecycle_unknown) while legacy callers retain explicit live evidence and tuple unpacking; authored registry state never proves liveness.,
 # ]
 def conductor_now(tenures, live=None, *, sealed=None) -> ConductorReading:
     """→ ``ConductorReading(tenure or None, why, status)`` (unpacks as ``(tenure, why)``; ``.status`` is a
@@ -722,8 +722,15 @@ def conductor_now(tenures, live=None, *, sealed=None) -> ConductorReading:
     if sealed:
         return ConductorReading(None, f"the program is sealed ({sealed}): a sealed program takes nothing",
                                 ConductorStatus.SEALED)
-    rows = sorted((t for t in tenures or () if isinstance(t, dict) and t.get("session")),
-                  key=lambda t: int(t.get("number") or 0), reverse=True)
+    rows = [t for t in tenures or () if isinstance(t, dict) and t.get("session")]
+    def tenure_state(row):
+        return row.get("tenure_state", row.get("state"))
+    backed = [t for t in rows if tenure_state(t) in ("open", "ended")]
+    if backed:   # W4-A P3: seats_tenures is the authority; only its open row can be the current Conductor
+        rows = [t for t in backed if tenure_state(t) == "open"]
+        if not rows:
+            return ConductorReading(None, "no open conductor tenure", ConductorStatus.NO_ROW)
+    rows = sorted(rows, key=lambda t: (int(t.get("number") or 0), str(t.get("sub_ordinal") or "")), reverse=True)
     if not rows:
         return ConductorReading(None, "no registry row is bound to a session", ConductorStatus.NO_ROW)
     newest = rows[0]
@@ -1334,9 +1341,9 @@ def card_records(card: dict | None) -> dict | None:
 def seal_pointer(root_note: str | None) -> str | None:
     """The root's ``program_interface.seal`` pointer, the root note unescaped first: ``[ap:…]`` when it names an
     AP-ID, else the handle as written (a seal note with no AP-ID is pointed at by its UUID); None when unset."""
-    from oc_common import registry_from_note
-    interface, _ = registry_from_note(html.unescape(root_note or ""), history=False)
-    value = (interface or {}).get("seal") if interface else None
+    from oc_view import extract_yaml_block
+    interface = (extract_yaml_block(html.unescape(root_note or ""), "program_interface") or {}).get("program_interface")
+    value = (interface or {}).get("seal") if isinstance(interface, dict) else None
     if isinstance(value, list) and len(value) == 1:
         value = value[0]
     return _ap_in(value) or ((value.strip() or None) if isinstance(value, str) else None)

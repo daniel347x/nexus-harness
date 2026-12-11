@@ -149,15 +149,17 @@ def apply(store, migration: Plan) -> list[str]:
     with store.write("seats") as tx:
         for role in ROLES:
             rows = [r for r in migration.tenures if r["role"] == role]
-            held = tx.execute("SELECT COUNT(*) FROM seats_tenures WHERE role=?", (role,)).fetchone()[0]
+            held = tx.execute("SELECT COUNT(*) FROM seats_tenures WHERE scope='' AND role=?", (role,)).fetchone()[0]
             if held:
                 done.append(f"{role}: the store already holds {held} tenure(s): left as it is")
                 continue
-            tx.executemany("INSERT INTO seats_tenures(role, number, title, session, backend, page, started_at, "
-                           "ended_at, ending, successor_of, agent, legacy_title) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                           [(r["role"], r["number"], r["title"], r["session"], r["backend"], r["page"],
+            tx.executemany("INSERT INTO seats_tenures(scope, role, number, sub_ordinal, title, session, backend, "
+                           "page, started_at, ended_at, ending, successor_of, agent, legacy_title, state, source, "
+                           "version, briefs_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           [("", r["role"], r["number"], "", r["title"], r["session"], r["backend"], r["page"],
                              r["started_at"], r["ended_at"], r["ending"], r["successor_of"], r["agent"],
-                             r["legacy_title"]) for r in rows])
+                             r["legacy_title"], "open" if r["ended_at"] is None else "ended", "backfill", 1, "[]")
+                            for r in rows])
             done.append(f"{role}: {len(rows)} tenure(s)")
         doc = migration.queue
         held = tx.execute("SELECT COUNT(*) FROM seats_items WHERE role='inbox'").fetchone()[0]

@@ -736,7 +736,15 @@ def test_pick_standing_with_only_neon_rungs_picks_nothing(tmp_path):
 def test_conftest_clears_inherited_agy_context_env_family(monkeypatch):
     """Tests run inside a Neon worker never inherit its AGY_CONTEXT_* environment."""
     assert [k for k in os.environ if k.startswith("AGY_CONTEXT_")] == []
+    # A run that collects several test roots can import another folder's conftest.py as ``conftest`` first (the
+    # transcription pane has one too), so read this root's conftest by path whenever the plain module is not it.
     import conftest
+    if not hasattr(conftest, "_clear_caller_session_env"):
+        import importlib.util
+        from pathlib import Path
+        spec = importlib.util.spec_from_file_location("scripts_conftest", Path(__file__).with_name("conftest.py"))
+        conftest = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(conftest)
     for name in (
         "AGY_CONTEXT_EXECUTION_ID",
         "AGY_CONTEXT_GENERATION",

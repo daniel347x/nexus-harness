@@ -292,7 +292,7 @@ def test_notice_uses_existing_manager_transport_or_stays_pending(tmp_path, monke
         raise RuntimeError("Workflowy record unavailable after admission")
 
     monkeypatch.setattr(oc_managers, "manager_state", directory)
-    monkeypatch.setattr(oc_common, "load_config", lambda: {"manager_session": "319" if route == "no Manager" else "320"})
+    monkeypatch.setattr(schedule, "_primary_manager_stamp", lambda: "319" if route == "no Manager" else "320")
     monkeypatch.setattr(oc_steer, "oc_sessions", lambda: [{"id": sid, "title": sid} for sid in (manager, "ses_inbox")])
     monkeypatch.setattr(oc_steer, "oc_status", lambda: (True, {}))
     monkeypatch.setattr(oc_steer, "oc_prompt", send)
@@ -381,7 +381,7 @@ def test_a_long_notice_naming_every_program_reaches_the_manager_or_the_inbox_who
         return None
 
     monkeypatch.setattr(oc_managers, "manager_state", directory)
-    monkeypatch.setattr(oc_common, "load_config", lambda: {"manager_session": "320"})
+    monkeypatch.setattr(schedule, "_primary_manager_stamp", lambda: "320")
     monkeypatch.setattr(oc_steer, "oc_sessions", lambda: [{"id": sid, "title": sid} for sid in (manager, "ses_inbox")])
     monkeypatch.setattr(oc_steer, "oc_status", lambda: (True, {}))
     monkeypatch.setattr(oc_steer, "oc_prompt", send)

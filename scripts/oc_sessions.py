@@ -101,6 +101,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (  # noqa: E402
     Workflowy,
     ago,
+    all_tenures,
     ap_core,
     find_yaml_key,
     match_session_id,
@@ -112,7 +113,6 @@ from oc_common import (  # noqa: E402
     oc_request,
     oc_sessions,
     program_short_name,
-    registry_from_note,
     split_session_turns,
 )
 
@@ -312,11 +312,34 @@ async def seal_created_ms(wf: Workflowy, core: str, seal_handle: str) -> int:
     return 0
 
 
+def _tenure_row(item: dict) -> dict:
+    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report, execution and
+    the legacy opencode_session_id an older reader matches an OpenCode base session by."""
+    row = dict(item)
+    row["report"] = item.get("report_ap")
+    session = item.get("session")
+    row["execution"] = {"backend": item.get("backend"), "id": session,
+                        "model": item.get("model"), "variant": item.get("variant")}
+    row["opencode_session_id"] = session if str(session or "").lower().startswith("ses_") else None
+    return row
+
+
+def _room_tenures(program: str) -> list[dict]:
+    """Every tenure of one program, newest first, drained fail-closed through oc_common.all_tenures."""
+    from engine.room import Room
+    from oc_common import all_tenures
+    room = Room.open()
+    try:
+        return [_tenure_row(item) for item in all_tenures(room, program, index_only=True)]
+    finally:
+        room.store.close()
+
+
 # @beacon[
 #   id=oc_sessions@programs_from_meta,
 #   slice_labels=opc-basic,opc-engine,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Build snapshot programs from Room's program inventory and one canonical batch-session read, then apply copied-history accounting through registered seat and fork traits plus warm and historical fork compatibility; each program's members and tenures are Meta's program view and its state the one reading. Preserve root display reads layout coverage and the return shape.,
+#   comment=Build snapshot programs from Room's program inventory and one canonical batch-session read, then apply copied-history accounting through registered seat and fork traits plus warm and historical fork compatibility; each program's members and tenures are Meta's program view and its state the one reading, and its Conductor Report pointers are drained from every Room.tenures page (beyond the first twenty rows). Preserve root display reads layout coverage and the return shape.,
 # ]
 async def programs_from_meta(sessions: list[dict], only_programs: list[str] | None = None, *, meta=None,
                              ) -> tuple[list[Program], list[dict], dict[str, str], dict]:
@@ -359,15 +382,19 @@ async def programs_from_meta(sessions: list[dict], only_programs: list[str] | No
                 p.sealed_at = int(entry.get("sealed_at") or 0)
             async with sem:
                 try:
-                    name_line, note = await wf.read_note(f"[ap:{core}]")
+                    name_line, _note = await wf.read_note(f"[ap:{core}]")
                 except Exception as e:  # noqa: BLE001
                     p.read_error = str(e)[:120]
                     return
             p.name = program_short_name(name_line, f"[ap:{core}]")
             p.persisted = bool(PERSIST_RE.search(name_line or ""))
-            for r in registry_from_note(note)[1]:     # the Conductor Report pointers Meta's view does not carry
-                if r.get("report"):
-                    p.report_of_n[int(r.get("number") or 0)] = str(r["report"])
+            try:
+                for r in _room_tenures(f"[ap:{core}]"):   # the Conductor Report pointers Meta's view does not carry
+                    if r.get("report_ap"):
+                        p.report_of_n[int(r.get("number") or 0)] = str(r["report_ap"])
+            except Exception as error:  # noqa: BLE001 — the snapshot stands; the missing pointers are said, never guessed
+                print(f"(note: the tenure report pointers of [ap:{core}] could not be read: {str(error)[:160]})",
+                      file=sys.stderr)
 
         await asyncio.gather(*(read_root(p.core, p) for p in programs.values()))
 
@@ -446,15 +473,7 @@ def _program_facts(room, handle: str) -> tuple[dict | None, str | None]:
         if not page.get("has_more"):
             break
         cursor = page["next_cursor"]
-    tenures, cursor = [], None
-    while True:
-        page = room.tenures(handle, limit=200, cursor=cursor)
-        if page.get("error"):
-            raise RuntimeError((page["error"] or {}).get("message") or f"tenures of {handle} are unreadable")
-        tenures.extend(row for row in page.get("items") or () if isinstance(row, dict))
-        if not page.get("has_more"):
-            break
-        cursor = page["next_cursor"]
+    tenures = all_tenures(room, handle, index_only=False)
     live = holder.get("status") == "live" and holder.get("session")
     return {"members": members, "tenures": tenures,
             "conductor": {"session": holder.get("session"), "number": holder.get("number")} if live else None,

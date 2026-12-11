@@ -13,7 +13,6 @@ import item_keys
 import pane_room
 from claude_reader import ReaderError
 from item_stars import locate_item
-from oc_binding import row_binding
 
 UUID = r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
 AP = re.compile(r'\[ap:([A-Za-z0-9]+)\]')
@@ -452,17 +451,11 @@ class WriterSources:
                 'kind': 'message', 'readOnly': True}, 'newest-row' if last else 'empty-or-indexing'
 
 
-def _root(client, node):
-    data = _object(client.call('node', 'scry', {'root_handle': node['uuid'], 'depth': 0,
-                                             'size_limit': 1, 'allow_anchor_dock': True}))
-    return _object(data.get('root'))
-
-
 # @beacon[
 #   id=opc-pane@resolve_writer,
 #   slice_labels=opc-pane,opc-room-api,
 #   kind=ast,
-#   comment=Read-only View writer lookup over Room ownership (nearest recorded socket then program tenures/Conductors then structural Manager Dock) and complete Room.turns drains with optional native enrichment, explicit copy_unavailable and non-copy error disclosure, and read-only Antigravity live turn descriptors. Ambiguous results wait for a candidate selection; recorded trimmed sessions use History.,
+#   comment=Read-only View writer lookup over Room ownership (nearest recorded socket, then every cursor page of the program's Room tenures and Conductors, then structural Manager Dock; an unavailable Room is found=False with no root-YAML fallback) and complete Room.turns drains with optional native enrichment, explicit copy_unavailable and non-copy error disclosure, and read-only Antigravity live turn descriptors. A program's tenure chain resolves to its newest Conductor by rule; an ambiguous socket or Manager list waits for a candidate selection; recorded trimmed sessions use History.,
 # ]
 def resolve_writer(handle, client, sources=None, candidate_id=None, call_key=None):
     """List recorded owners and cheap writing evidence; open only one candidate or an explicit selection."""
@@ -488,14 +481,16 @@ def resolve_writer(handle, client, sources=None, candidate_id=None, call_key=Non
             tenure_rows, conductor_sids = [], []
             try:
                 if room is not None:
-                    tenures, t_ans = pane_room.drain_tenures(room, node['handle'])
+                    # Room pages newest-first at its default 20 rows: 24 tenures only reach their older
+                    # rows through the cursor, so the drain keeps page_size at that default.
+                    tenures, t_ans = pane_room.drain_tenures(room, node['handle'], page_size=20, index_only=True)
                     if pane_room.drain_ok(t_ans):
                         for t in tenures:
                             sid = t.get('session')
                             if (isinstance(sid, str)
                                     and sid.startswith(('cc-', 'ses_', 'agy-'))
                                     and sid not in ('cc-', 'ses_', 'agy-')):
-                                tenure_rows.append((sid, t.get('since')))
+                                tenure_rows.append((sid, t.get('started_at')))
                     if not tenure_rows:
                         prog_data, p_items, p_ans = pane_room.drain_program_sessions(
                             room, node['handle'], index_only=True,
@@ -529,12 +524,6 @@ def resolve_writer(handle, client, sources=None, candidate_id=None, call_key=Non
             if not candidates:
                 for sid in conductor_sids:
                     candidates.append(sources.candidate(_backend_of(sid), sid))
-            if not candidates:
-                from oc_common import registry_rows
-                for row in registry_rows(_root(client, node).get('note') or ''):
-                    binding = row_binding(row)
-                    if binding and binding[0] != 'invalid':
-                        candidates.append(sources.candidate(*binding))
             if candidates:
                 candidates.sort(key=lambda r: r['created'], reverse=True)
                 answer.update(via='program', owner=node)
@@ -592,11 +581,14 @@ def resolve_writer(handle, client, sources=None, candidate_id=None, call_key=Non
         budget -= len(candidate['calls'])
         answer['omittedCalls'] += len(calls) - len(candidate['calls'])
     chosen = next((c for c in candidates if c['id'] == candidate_id), None) if candidate_id else candidates[0]
-    answer.update(found=True, candidates=candidates, chosen=chosen, ambiguous=total > 1, rule=rule,
+    # A program's tenure chain names one owning Conductor by rule (the newest the AP predates), so its
+    # historical candidates never require a pick; a socket or Manager list still does.
+    ambiguous = total > 1 and answer['via'] != 'program'
+    answer.update(found=True, candidates=candidates, chosen=chosen, ambiguous=ambiguous, rule=rule,
                   omittedCandidates=total - len(candidates), warnings=sources.warnings)
     if candidate_id and not chosen:
         return {**answer, 'message': 'That conversation is no longer among the listed candidates. Find the writer again.'}
-    if total > 1 and not candidate_id:
+    if ambiguous and not candidate_id:
         return {**answer, 'message': 'Several candidate conversations for ' + handle + '; choose one from the list.'}
     calls = writes.get(chosen['id'], [])
     write = next((w for w in calls if w['key'] == call_key), None) if call_key else next(iter(calls), None)

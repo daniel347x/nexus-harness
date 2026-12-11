@@ -565,9 +565,14 @@ def _workflowy_statuses(inventory):
     return result
 
 
+def _primary_manager_stamp() -> str | None:
+    """The primary Manager's Room stamp ('NNN' or 'NNN-x'), or None; delegates to oc_common."""
+    from oc_common import primary_manager_session
+    return primary_manager_session()
+
+
 def _workflowy_primary():
-    from oc_common import load_config
-    return load_config().get("manager_session")
+    return _primary_manager_stamp()
 
 
 # @beacon[

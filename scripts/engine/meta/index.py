@@ -79,18 +79,20 @@ SCHEMA = (
      "ALTER TABLE meta_programs ADD COLUMN superseded_root_policy INTEGER NOT NULL DEFAULT 0",
      "ALTER TABLE meta_programs ADD COLUMN policy_as_of REAL",
      "ALTER TABLE meta_programs ADD COLUMN policy_last_error TEXT"),
+    # 9 · W4-A: Meta keeps no tenure copy of its own; seats_tenures is the one tenure authority.
+    ("DROP TABLE IF EXISTS meta_tenures",),
 )
 VERSION = "sessions.version"     # meta_cursors' row: the last version a session row was written at
 IDENTITY = "index.identity"      # meta_cursors' row: this index's identity (dropped with the index, then new)
 # The App's change witnesses (P0 #3, 2026-12-10): every write a program or session listing can show advances one of
 # these counters in the same transaction, so a reader proves "nothing it could show changed" with two primary-key
 # lookups instead of PRAGMA data_version, which ticks on the engine heartbeat and every desk/seat/allocator write.
-LISTING_PROGRAMS = "listing.programs"   # meta_programs, meta_legs, meta_tenures, the record kinds, a listing write
+LISTING_PROGRAMS = "listing.programs"   # meta_programs, meta_legs, the record kinds, a listing write
 LISTING_SESSIONS = "listing.sessions"   # meta_sessions, the close rows, a prune, a backend feed's coverage transition,
-                                        # and meta_legs/meta_tenures: their line/leg and tenure/conductor projections
+                                        # and meta_legs: their line/leg and conductor projections
                                         # ride every session row a cached session drain serves
 LISTING_FEEDS = (LISTING_PROGRAMS, LISTING_SESSIONS)
-TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures")
+TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs")
 SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", "launched_by", "kind", "role", "place",
                    "line", "leg", "title", "created", "last_input", "last_input_at", "recency", "phase", "phase_at",
                    "archived", "busy", "tracked", "problems", "facts", "updated_at", "assignment", "version",
@@ -352,7 +354,7 @@ def session_changes(store, since: int = 0, *, identity: str | None = None, limit
             "rows": rows}
 
 
-# ------------------------------------------------------------------ programs, legs, tenures
+# ------------------------------------------------------------------ programs, legs
 
 def program(store, handle: str) -> dict | None:
     rows = _read(store, "SELECT * FROM meta_programs WHERE handle=?", (handle,))
@@ -477,11 +479,38 @@ def sessions_by_program(store) -> dict[str, list[dict]]:
     return out
 
 
+def _has_table(store, name: str) -> bool:
+    return bool(_read(store, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)))
+
+
+def _tenure_row(row) -> dict:
+    """One ``seats_tenures`` row in the shape the program/session views read (``program`` mapped from its scope)."""
+    item = dict(row)
+    scope = str(item.get("scope") or "")
+    item["program"] = scope[len("program:"):] if scope.startswith("program:") else None
+    item["tenure_state"] = item.get("state")
+    return item
+
+
+def tenures_for(store, program: str) -> list[dict]:
+    """One program's Conductor tenures from the seats_tenures authority (W4-A), in number order, read-only."""
+    if not _has_table(store, "seats_tenures"):
+        return []
+    return [_tenure_row(r) for r in _read(
+        store, "SELECT * FROM seats_tenures WHERE scope=? AND role='conductor' "
+               "ORDER BY (state = 'open') DESC, number, sub_ordinal", (f"program:{program}",))]
+
+
 def tenures_by_program(store) -> dict[str, list[dict]]:
-    """Every indexed tenure grouped by program, each program's in ``tenures()``' own number order, from one read."""
+    """Every program's Conductor tenures grouped by that handle, each in ``tenures_for()``' order, from one read."""
     out: dict[str, list[dict]] = {}
-    for r in _read(store, "SELECT * FROM meta_tenures ORDER BY program, number"):
-        out.setdefault(r["program"], []).append(dict(r))
+    if not _has_table(store, "seats_tenures"):
+        return out
+    for r in _read(store, "SELECT * FROM seats_tenures WHERE role='conductor' AND scope LIKE 'program:%' "
+                          "ORDER BY scope, (state = 'open') DESC, number, sub_ordinal"):
+        item = _tenure_row(r)
+        if item.get("program"):
+            out.setdefault(item["program"], []).append(item)
     return out
 
 
@@ -505,27 +534,6 @@ def put_leg(tx, row: dict) -> None:
     cols = ",".join(LEG_COLUMNS)
     tx.execute(f"INSERT OR REPLACE INTO meta_legs({cols}) VALUES ({','.join('?' * len(LEG_COLUMNS))})",
                tuple(row.get(c) for c in LEG_COLUMNS))
-    advance(tx, LISTING_PROGRAMS)
-    advance(tx, LISTING_SESSIONS)
-
-
-def tenures(store, program: str) -> list[dict]:
-    return [dict(r) for r in _read(store, "SELECT * FROM meta_tenures WHERE program=? ORDER BY number", (program,))]
-
-
-# @beacon[
-#   id=engine-meta-index@put_tenures,
-#   slice_labels=opc-engine,opc-room-api,opc-programs,
-#   kind=ast,
-#   comment=Replace one program's tenure registry rows inside a transaction and advance BOTH listing witnesses: a tenure binds a session's tenure row, conductor number, is_conductor and kind (its session rows), and the program's own holder (its program rows).,
-# ]
-def put_tenures(tx, program: str, rows: list[dict]) -> None:
-    """Replace one program's tenure rows; a tenure's binding, number and role project onto its session rows, so both
-    listing witnesses advance (a cached session drain left on the old counter would serve pre-binding identity)."""
-    tx.execute("DELETE FROM meta_tenures WHERE program=?", (program,))
-    tx.executemany("INSERT INTO meta_tenures(program, number, session, state, since, until) VALUES (?,?,?,?,?,?)",
-                   [(program, r["number"], r.get("session"), r.get("state"), r.get("since"), r.get("until"))
-                    for r in rows])
     advance(tx, LISTING_PROGRAMS)
     advance(tx, LISTING_SESSIONS)
 

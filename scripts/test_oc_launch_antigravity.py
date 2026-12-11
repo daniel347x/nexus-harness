@@ -228,9 +228,8 @@ class FakeAgyHost:
 
 @pytest.fixture(autouse=True)
 def _clear_registry_cache():
-    oc_registry._cache.clear()
+    """W4-A retired the archive reader and its process cache; there is nothing to clear between tests."""
     yield
-    oc_registry._cache.clear()
 
 
 def _wire_agy_room(monkeypatch, host, wf=None, *, program=PROG, silent=()):
@@ -258,7 +257,7 @@ def _wire_agy_room(monkeypatch, host, wf=None, *, program=PROG, silent=()):
         rows = []
         reg = []
         if wf is not None:
-            _, reg = oc_common.registry_from_note(wf.note, history=False)
+            _, reg = registry_from_note(wf.note, history=False)
         agy_mem = MemoryAntigravity()
         agy_feed = HostAntigravity(agy_mem)
         for eid, rec in host.records.items():
@@ -319,6 +318,8 @@ def _wire_agy_room(monkeypatch, host, wf=None, *, program=PROG, silent=()):
 def agy_env(tmp_path, monkeypatch):
     host = FakeAgyHost(tmp_path)
     wf = FakeWorkflowy(root_note())
+    # W4-A: the root's pre-cutover registry lands in the one tenure authority, so the launch reads history from it.
+    seed_authority(wf.note)
     _wire_agy_room(monkeypatch, host, wf)
     star_path = tmp_path / "library" / "app-marks" / "session-pins.json"
     config = tmp_path / "history-settings.json"
@@ -343,6 +344,44 @@ def agy_env(tmp_path, monkeypatch):
         monkeypatch.setattr(oc_launch, name, refuse)
 
     return SimpleNamespace(host=host, wf=wf, pins=SessionPins(star_path), tmp_path=tmp_path)
+
+
+def registry_from_note(note, history=None):
+    """Parse a root note's raw ``program_interface`` block (W4-A retired the compat reader; same return shape)."""
+    from oc_view import extract_yaml_block
+    block = extract_yaml_block(note, "program_interface") or {}
+    interface = block.get("program_interface") if isinstance(block, dict) else {}
+    interface = interface if isinstance(interface, dict) else {}
+    return interface, list(interface.get("sessions") or [])
+
+
+def seed_authority(note, *, program=PROG, live=(), gone=()):
+    """Rewrite the test store's ``seats_tenures`` from ``note`` and index one stored card per ``live``/``gone`` id.
+
+    W4-A makes the engine store's ``seats_tenures`` the one registry, and a tenure's holder reads live only while the
+    store's own index carries its stored card on a readable backend. A test that shapes the registry by rewriting
+    ``wf.note`` must reseed the authority from the new note in the same test, and a self-resume's predecessor needs its
+    card there to be found live (``live``) or provably dead (``gone``)."""
+    from engine.meta import _lifecycle, index
+    from fixtures.w1_fixtures import T0, make_card1, prepare_file_store, seed_tenures_from_note
+    store = prepare_file_store()
+    with store.write("seats") as tx:
+        tx.execute("DELETE FROM seats_tenures")
+        seed_tenures_from_note(tx, note, program)
+    cards = []
+    for sid in (*live, *gone):
+        alive = sid in live
+        card = make_card1(sid, phase="running" if alive else "gone", owner_gone=not alive, program=program,
+                          lifetime_class="conductor", role="conductor")
+        cards.append(_lifecycle({"id": sid, "backend": "antigravity", "program": program, "kind": "conductor",
+                                 "role": "conductor", "created": T0, "recency": T0, "updated_at": T0,
+                                 "facts": {"card1": card}, "busy": 0, "tracked": 1, "archived": 0,
+                                 "place": "UNPLACED"}, now=T0))
+    with store.write("meta") as tx:
+        index.put_sessions(tx, cards)
+        for feed in ("claude", "opencode", "antigravity", "workflowy", "opencode.history"):
+            index.set_cursor(tx, feed, "0", now=T0)
+    store.close()
 
 
 def make_args(**kw) -> SimpleNamespace:
@@ -470,7 +509,7 @@ def test_b2_agy_binding_replaces_null_sid_and_parses_through_row_binding():
         line,
         1,
     )
-    _, rows = oc_common.registry_from_note(note, history=False)
+    _, rows = registry_from_note(note, history=False)
     row2 = next(r for r in rows if r["number"] == 2)
     assert oc_binding.row_binding(row2) == ("antigravity", AGY_2)
     assert oc_launch.model_from_binding(oc_launch.binding_line(note, 2)) == (MODEL, VARIANT)
@@ -482,6 +521,7 @@ def test_b2_full_launch_flow_enforces_mou3w0_label_contract_and_binds_execution(
     # OpenCode being completely unavailable must not block an Antigravity Conductor launch
     monkeypatch.setattr(oc_launch, "oc_sessions", lambda: (_ for _ in ()).throw(RuntimeError("opencode down")))
     agy_env.wf.note = quick_root_note()
+    seed_authority(agy_env.wf.note)
 
     code, out = run_launch(seeded=True, resume=False, quick=True, target=0.80, json=True, variant=variant)
     assert code == 0, out
@@ -527,17 +567,26 @@ def test_b2_full_launch_flow_enforces_mou3w0_label_contract_and_binds_execution(
     assert "Read [ap:XUWU84] and follow it." in send_calls[0]["original"]
     assert "harness: Antigravity." in send_calls[0]["original"]
 
-    # Verify registry row bound as execution: {backend: antigravity, id: AGY_2} with NO opencode_session_id
-    _, rows = oc_common.registry_from_note(agy_env.wf.note, history=False)
+    # Verify the mirror row is bound as execution: {backend: antigravity, id: AGY_2} with NO opencode_session_id,
+    # and the successor's model facts are on its tenure row (W4-A: seats_tenures is the registry of record).
+    _, rows = registry_from_note(agy_env.wf.note, history=False)
     assert len(rows) == 1
     assert oc_binding.row_binding(rows[0]) == ("antigravity", AGY_2)
     assert "opencode_session_id" not in rows[0]
-    assert oc_launch.model_from_binding(oc_launch.binding_line(agy_env.wf.note, 1)) == (MODEL, variant)
+    from engine.room import Room
+    room = Room.open()
+    try:
+        authority = oc_common.all_tenures(room, PROG)
+    finally:
+        room.store.close()
+    assert len(authority) == 1
+    assert (authority[0]["model"], authority[0]["variant"]) == (MODEL, variant)
 
 
 @pytest.mark.parametrize("variant", ["xhigh", "high"])
 def test_b2_dry_run_writes_nothing_and_does_not_call_launch_or_opencode(agy_env, variant):
     agy_env.wf.note = quick_root_note()
+    seed_authority(agy_env.wf.note)
     code, out = run_launch(seeded=True, resume=False, quick=True, dry_run=True, variant=variant)
     assert code == 0
     assert "DRY RUN" in out
@@ -553,6 +602,7 @@ def test_b2_dry_run_writes_nothing_and_does_not_call_launch_or_opencode(agy_env,
 def test_b2_launch_refuses_to_ignite_if_host_record_violates_label_contract(agy_env, monkeypatch):
     monkeypatch.setattr(oc_agy, "new_execution_id", lambda: AGY_2)
     agy_env.wf.note = quick_root_note()
+    seed_authority(agy_env.wf.note)
 
     def bad_launch(host, **params):
         rec = {
@@ -585,13 +635,14 @@ def test_b2_adopts_earlier_unbound_agy_conductor_and_refuses_bad_one(agy_env):
     assert code == 0, out
     assert "adopted session" in out and f"sid: {AGY_2}" in out
     assert not any(op in ("launch", "send") for op, _ in agy_env.host.calls)
-    _, rows = oc_common.registry_from_note(agy_env.wf.note, history=False)
+    _, rows = registry_from_note(agy_env.wf.note, history=False)
     row2 = next(r for r in rows if r["number"] == 2)
     assert oc_binding.row_binding(row2) == ("antigravity", AGY_2)
 
 
 def test_b2_busy_agy_conductor_refuses_second_launch_until_idle(agy_env):
     agy_env.wf.note = root_note(agy_row(1, AGY_1, state="running"))
+    seed_authority(agy_env.wf.note, live=[AGY_1])
     agy_env.host.add_record(AGY_1, phase="running", own_turn="running", fully_idle=False)
     buf = io.StringIO()
     with redirect_stdout(buf), pytest.raises(SystemExit, match="no second active conductor"):
@@ -609,6 +660,7 @@ def test_b2_self_resume_from_agy_predecessor_inherits_model_target_and_hands_ove
         agy_env, monkeypatch, base_effort, requested, expected):
     """Fresh-successor handover works even before KAGHVA Piece D adds Meta's Antigravity feed."""
     agy_env.wf.note = root_note(agy_row(1, AGY_1, state="running", variant=base_effort))
+    seed_authority(agy_env.wf.note, live=[AGY_1])
     agy_env.host.add_record(
         AGY_1, phase="running", own_turn="running", fully_idle=False, context_target=0.82, effort=base_effort,
     )
@@ -616,7 +668,7 @@ def test_b2_self_resume_from_agy_predecessor_inherits_model_target_and_hands_ove
 
     code, out = run_launch(self_resume=True, resume=True, authority=None, model=None, variant=requested, target=None)
     assert code == 0, out
-    assert "predecessor row -001 stopped" in out
+    assert "predecessor tenure -001 ended" in out
     assert f"sid: {AGY_2}" in out
     # Successor inherits the predecessor's model and target; an explicit variant overrides inheritance.
     launch_call = next(p for op, p in agy_env.host.calls if op == "launch")
@@ -625,16 +677,26 @@ def test_b2_self_resume_from_agy_predecessor_inherits_model_target_and_hands_ove
     assert launch_call["context_target"] == 0.82
     assert "kind" not in launch_call["labels"]
     assert launch_call["labels"]["standing_role"] == "conductor"
-    # Predecessor row -001 was closed/archived, row -002 bound to AGY_2
-    _, live_rows = oc_common.registry_from_note(agy_env.wf.note, history=False)
-    assert len(live_rows) == 1 and live_rows[0]["number"] == 2
-    assert oc_binding.row_binding(live_rows[0]) == ("antigravity", AGY_2)
-    assert oc_launch.model_from_binding(oc_launch.binding_line(agy_env.wf.note, 2)) == (MODEL, expected)
+    # W4-A: the root carries the bounded two-row human mirror [predecessor, open]; the authority keeps the history.
+    _, mirror_rows = registry_from_note(agy_env.wf.note, history=False)
+    assert [int(r["number"]) for r in mirror_rows] == [1, 2]
+    assert [r["state"] for r in mirror_rows] == ["stopped", "running"]
+    assert oc_binding.row_binding(mirror_rows[1]) == ("antigravity", AGY_2)
+    from engine.room import Room
+    room = Room.open()
+    try:
+        authority = oc_common.all_tenures(room, PROG)
+    finally:
+        room.store.close()
+    successor = next(r for r in authority if int(r.get("number") or 0) == 2)
+    assert successor["tenure_state"] == "open"
+    assert (successor["model"], successor["variant"]) == (MODEL, expected)
 
 
 def test_b2_self_resume_refuses_when_newest_agy_predecessor_is_gone(agy_env, monkeypatch):
     agy_env.wf.note = root_note(agy_row(1, AGY_1, state="running"))
-    # AGY_1 is absent from the host -> gone in Room/Meta too
+    # The authority's open tenure names AGY_1, whose stored card proves it gone -> no live predecessor.
+    seed_authority(agy_env.wf.note, gone=[AGY_1])
     with pytest.raises(SystemExit, match="no live predecessor to resume from"):
         asyncio.run(oc_launch.run(make_args(self_resume=True, resume=True, authority=None, model=None, variant=None)))
     assert not agy_env.wf.writes
@@ -684,6 +746,8 @@ def test_b4_handoff_native_evidence_and_reconcile_handoff_for_antigravity(tmp_pa
     monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
 
     wf = FakeWorkflowy(root_note(agy_row(1, AGY_1, state="stopped") + agy_row(2, AGY_2, state="registered")))
+    # W4-A: the tenures the handover reconciles against are read from the engine store's seats_tenures.
+    seed_authority(wf.note)
     rt = cb.BookkeepingRuntime(wf=wf)
 
     # _handoff_native_evidence verifies MOU3W0 labels on read-only oc_agy.state
@@ -723,6 +787,7 @@ def test_b4_handoff_native_evidence_and_reconcile_handoff_for_antigravity(tmp_pa
 
     # Inventory reconciliation when output contains no id and row -002 is not yet bound
     wf.note = root_note(agy_row(1, AGY_1, state="running") + RESERVED_ROW)
+    seed_authority(wf.note)
     receipt_no_out = {"number": 2, "argv": ["launch", PROG, "--self-resume"], "output": "", "child_finished": True}
     res2 = asyncio.run(rt.reconcile_handoff(journal=journal, receipt=receipt_no_out))
     assert res2["target"] == AGY_2
@@ -888,6 +953,7 @@ def test_agy_dead_before_input_excuses_a_closed_neon_start_the_claude_rule_does_
 
 def _self_resume_with_labelled_successor(agy_env, monkeypatch, *, fresh=AGY_FRESH):
     agy_env.wf.note = root_note(agy_row(1, AGY_1, state="running"))
+    seed_authority(agy_env.wf.note, live=[AGY_1])
     agy_env.host.add_record(
         AGY_1, phase="running", own_turn="running", fully_idle=False, context_target=0.82,
     )
@@ -933,6 +999,7 @@ def test_reconcile_handoff_replaces_an_agy_start_dead_before_input(tmp_path, mon
     _add_dead_preinput(host)
     monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
     wf = FakeWorkflowy(root_note(agy_row(1, AGY_1, state="running") + RESERVED_ROW))
+    seed_authority(wf.note)
     rt = cb.BookkeepingRuntime(wf=wf)
     journal = SimpleNamespace(
         program=PROG,

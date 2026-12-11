@@ -12,7 +12,6 @@ import pytest
 
 import oc_freeze as F
 import oc_freeze_sweep as S
-import oc_registry
 from oc_archive_inventory import HandleIndex, inventory_row
 
 ROOT, VAULT = "a0000000-0000-4000-8000-000000000000", "f0000000-0000-4000-8000-000000000000"
@@ -81,12 +80,10 @@ def run_sweep(monkeypatch, days, *, apply=False, daemon=None, live=LIVE):
         assert journal == "all"
         return facts(days)
 
-    async def read_registry(wf, note, **kw):
-        return None, []
     monkeypatch.setattr(F, "read_rows", read_rows)
     monkeypatch.setattr(F, "program_facts", program_facts)
     monkeypatch.setattr(F, "live_sessions", lambda program, registry=(): live)
-    monkeypatch.setattr(oc_registry, "read_registry", read_registry)
+    monkeypatch.setattr(S, "_all_room_tenures", lambda scope: [])   # no engine store in these rule/gate fixtures
     return asyncio.run(S.sweep(daemon or Daemon(), "[ap:PROGRM]", apply=apply, now=NOW))
 
 
@@ -146,12 +143,10 @@ def test_standing_release_unblocks_only_work_day_gate_for_confirmed_pre_release_
         f["work"].update(work_extra)
         return f
 
-    async def read_registry(wf, note, **kw):
-        return None, []
     monkeypatch.setattr(F, "read_rows", read_rows)
     monkeypatch.setattr(F, "program_facts", program_facts)
     monkeypatch.setattr(F, "live_sessions", lambda program, registry=(): LIVE)
-    monkeypatch.setattr(oc_registry, "read_registry", read_registry)
+    monkeypatch.setattr(S, "_all_room_tenures", lambda scope: [])   # no engine store in these rule/gate fixtures
     data = asyncio.run(S.sweep(Daemon(), "[ap:PROGRM]", apply=False, now=NOW))
     got = verdicts(data)
     assert got["[ap:PINNED]"] == ("S4", "pin")

@@ -152,7 +152,6 @@ from oc_common import (
     cached_children,
     find_yaml_key,
     row_session_id,
-    load_config,
     newest_session_row,
     note_json,
     confirm_prompt,
@@ -161,9 +160,7 @@ from oc_common import (
     oc_status,
     program_short_name,
     read_text_source,
-    registry_rows,
     resolve_sid_prefix,
-    save_config,
     sessions_by_id,
     today,
     verify_manager_session,
@@ -295,8 +292,14 @@ def _record_by_default(args: argparse.Namespace, message: str, manager: dict | N
     return " · recorded (Dan's words always are)" if dan else " · recorded (Manager steers always are)"
 
 
+def _primary_manager_stamp() -> str | None:
+    """The primary Manager's Room stamp ('NNN' or 'NNN-x'), or None; delegates to oc_common."""
+    from oc_common import primary_manager_session
+    return primary_manager_session()
+
+
 def manager_session_number(args: argparse.Namespace) -> str:
-    """--session → config file → prompt. Zero-padded to three digits. Never guessed."""
+    """--session → Room's primary holder → prompt. Zero-padded to three digits. Never guessed."""
     return manager_session_and_source(args)[0]
 
 
@@ -305,20 +308,24 @@ def manager_session_number(args: argparse.Namespace) -> str:
 #   role=manager_session_and_source,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Reads the default Manager stamp from Room's primary holder and marks it CONFIG_SOURCE so verification keeps its established treatment (sub-session guard included); an explicit --session is normalized and preserved, and --remember is retired without any .oc_config.json write.,
 # ]
 def manager_session_and_source(args: argparse.Namespace) -> tuple[str, str]:
-    """(NNN, where it came from: '--session' · CONFIG_SOURCE · 'prompt'). The source decides how a
-    disagreement with the newest Manager session Dock is treated (config → refuse; deliberate → warn)."""
-    raw = args.session
+    """(NNN, where it came from: '--session' · CONFIG_SOURCE · 'prompt'). CONFIG_SOURCE marks the default stamp
+    read from Room's primary holder (not a deliberate --session), which is how verification still tells the two
+    apart and keeps its sub-session guard; nothing here reads or writes .oc_config.json."""
+    if getattr(args, "remember", False):
+        raise SystemExit("manager_session is absorbed into Room.holder('primary'); --remember is retired (pass "
+                         "--session NNN to override for one command).")
+    raw = getattr(args, "session", None)
     source = "--session"
     if raw is None:
-        cfg = load_config()
-        raw = cfg.get("manager_session")
+        raw = _primary_manager_stamp()
         source = CONFIG_SOURCE
     if raw is None:
         if not sys.stdin.isatty():
-            raise SystemExit("Manager session number unknown: give --session NNN (or write it once with --remember); "
-                             "stdin is not a terminal so I will not prompt")
+            raise SystemExit("Manager session number unknown: give --session NNN; stdin is not a terminal so I "
+                             "will not prompt")
         raw = input("Manager-Session number (e.g. 029): ").strip()
         source = "prompt"
         if not raw:
@@ -327,14 +334,6 @@ def manager_session_and_source(args: argparse.Namespace) -> tuple[str, str]:
         nnn = normalize_session_id(raw)   # '084' · a sub-session '084-b' (never rewritten; see oc_common)
     except ValueError:
         raise SystemExit(f"Manager session number '{raw}' ({source}) is not NNN or NNN-x (e.g. 084, 084-b)")
-    if args.remember:
-        if "-" in nnn:
-            raise SystemExit("--remember refuses a sub-session number: .oc_config.json belongs to the primary session; "
-                             "a sub-session passes --session NNN-x on every call")
-        cfg = load_config()
-        cfg["manager_session"] = nnn
-        save_config(cfg)
-        print(f"remembered manager_session={nnn} in scripts/.oc_config.json")
     return nnn, source
 
 
@@ -676,6 +675,92 @@ async def _meta_program_now(program: str) -> tuple[object | None, str]:
     except Exception as e:  # noqa: BLE001 — Meta read unavailable: degrade cleanly
         return None, f"unavailable ({type(e).__name__}: {str(e)[:120]})"
 
+
+def _all_room_tenures(scope: str) -> list[dict]:
+    """Every seats_tenures row for one program, drained fail-closed through oc_common.all_tenures."""
+    from engine.room import Room
+    from oc_common import all_tenures
+    room = Room.open()
+    try:
+        rows = all_tenures(room, scope, index_only=True)
+    finally:
+        room.store.close()
+    return [{**row, "execution": {"backend": row.get("backend"), "id": row.get("session")}}
+            for row in rows]
+
+
+# @beacon[
+#   id=auto-beacon@resolve_conductor-0hda,
+#   role=resolve_conductor,
+#   slice_labels=opc-basic,opc-addressing,opc-data-questions,
+#   kind=ast,
+#   comment=Legacy Meta fallback for isolated tests and explicit targets (OpenCode, Claude, or Antigravity agy-): resolves the program's acting Conductor across all 3 backends through _meta_program_now without _agy_without_meta_feed or --sid error remedies (production CLI paths route through Seats.resolve in run()).,
+# ]
+async def resolve_conductor(program: str, explicit_sid: str | None, sessions: list[dict] | None,
+                            oc_error: str | None = None) -> tuple[dict, str, str, dict | None]:
+    """→ (session, root_name_line, program short name, registry row ``{number, session}`` or None). The session is an
+    OpenCode session dict, a Claude Code target (`backend: claude`), or an Antigravity target (`backend: antigravity`).
+    Without --sid the Conductor is Meta's one answer, read now through `_meta_program_now`: ``program(p, fresh=True)``
+    through ``rules.acting_conductor``, the newest bound registry row, if its backend reports its session live (never
+    an older row), and UNKNOWN while that backend cannot be read (R9 as amended). When Meta is absent/unavailable,
+    degrades cleanly instead of raising.
+    sessions None = this run's OpenCode read failed (oc_error says why): a Claude or Antigravity Conductor is still
+    steered; an OpenCode one, or none, is refused as OpenCode unavailable.
+    An explicit root read also records registry evidence for a legacy Conductor's resume stamp."""
+    by_id = sessions_by_id(sessions) if sessions is not None else {}
+    root_name = ""
+    row = None
+    if explicit_sid:
+        if is_agy_handle(explicit_sid):
+            s = agy_target(explicit_sid)
+        elif is_claude_handle(explicit_sid):
+            s = claude_target(explicit_sid)
+        elif sessions is None:
+            raise SystemExit(f"OpenCode unavailable: {oc_error}")
+        else:
+            s = resolve_sid_prefix(explicit_sid, sessions)
+        # still read the root (for --record naming); tolerate Workflowy being down
+        try:
+            async with Workflowy() as wf:
+                root_name, root_note = await wf.read_note(program)
+        except Exception as e:  # noqa: BLE001
+            print(f"(note: Workflowy root read failed, naming falls back to the handle: {str(e)[:120]})")
+        s = {**s, '_program_conductor': any(t.get("session") == s['id'] for t in _all_room_tenures(program))}
+        return s, root_name, program_short_name(root_name, program), None
+    view, meta_status = await _meta_program_now(program)
+    if meta_status.startswith("unavailable"):
+        raise SystemExit(f"{program}: Meta {meta_status}")
+    if view is None or not view.tenures:
+        from engine.meta.views import format_coverage, source_silent
+        wf_cov = ((view.coverage if view else {}) or {}).get("workflowy")
+        wf_silent = view is not None and source_silent(view, "workflowy")
+        raise SystemExit(f"{program}: " + (f"its root could not be read ({format_coverage(wf_cov)})" if wf_silent
+                                           else "no `sessions` registry rows in the root note"))
+    from engine.meta.rules import acting_conductor
+    current, why = acting_conductor(view)   # Meta's one answer, from its own fresh read of its backends (R9)
+    root_name = view.name or ""
+    if current is None and sessions is None:
+        raise SystemExit(f"OpenCode unavailable: {oc_error}")
+    if current is None:
+        listing = "\n".join(f"  -{int(t.get('number') or 0):03d} sid={t.get('session') or 'null'} state={t.get('state')}"
+                            for t in view.tenures)
+        raise SystemExit(f"{program}: no registry row has a LIVE session ({why}):\n{listing}")
+    row = {"number": int(current.get("number") or 0), "session": current["session"]}
+    if is_agy_handle(current["session"]):
+        # the program's current Conductor runs on Antigravity: never fall back to an older OpenCode or Claude row
+        return agy_target(current["session"]), root_name, program_short_name(root_name, program), row
+    if is_claude_handle(current["session"]):
+        # the program's current Conductor runs on Claude Code: never fall back to an older OpenCode row
+        return claude_target(current["session"]), root_name, program_short_name(root_name, program), row
+    if sessions is None:   # an OpenCode Conductor, and this run cannot read OpenCode to reach it
+        raise SystemExit(f"OpenCode unavailable: {oc_error}")
+    if current["session"] not in by_id:
+        raise SystemExit(f"{program}: Meta names -{row['number']:03d} ({current['session']}), but this run's OpenCode "
+                         "session list does not hold it")
+    return by_id[current["session"]], root_name, program_short_name(root_name, program), row
+
+
+# ----------------------------------------------------------------------------- Claude Code targets
 
 
 def claude_target(handle: str) -> dict:
@@ -1962,7 +2047,7 @@ async def run(args: argparse.Namespace) -> int:
         if kind == "session" and args.session is None and who.get("stamp"):
             args.session = who["stamp"]   # a Manager's fork relays Dan's ruling as its own Manager
         nnn, source = manager_session_and_source(args)
-        _, nnn = await verify_manager_session(nnn, source)   # a stale config number is synced here (file rewritten), before anything is resolved or sent
+        _, nnn = await verify_manager_session(nnn, source)   # the stamp is verified before anything is resolved or sent
     else:
         nnn = None
         if args.session is not None:
@@ -2175,7 +2260,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     else:
         nnn, source = stamp or manager_session_and_source(args)
         if not stamp:
-            _, nnn = await verify_manager_session(nnn, source)   # a stale config number is synced here
+            _, nnn = await verify_manager_session(nnn, source)   # the stamp is verified before anything is sent
         sender, note = oc_managers.sender_identity(state, nnn, source)
         if args.rules and not under and (warning := unquoted_rules_warning(text)):
             print(warning)
@@ -2559,8 +2644,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--desk", metavar="NNN", help="speak as Desk-NNN (--rules needs --under)")
     ap.add_argument("--under", metavar="AP", help="with --rules: Manager/inbox delegation [ap:X]")
     ap.add_argument("--sid", help="explicit session id (ses_… / cc-… / agy-…)")
-    ap.add_argument("--session", metavar="NNN", help="Manager stamp NNN[-x] (default .oc_config.json)")
-    ap.add_argument("--remember", action="store_true", help="save --session into scripts/.oc_config.json")
+    ap.add_argument("--session", metavar="NNN", help="Manager stamp NNN[-x] (default: Room's primary holder)")
+    ap.add_argument("--remember", action="store_true", help="retired: manager_session lives in Room; pass --session NNN instead")
     ap.add_argument("--record", action="store_true", help="capture steer AP in Working notes / socket / Dock")
     ap.add_argument("--socket", metavar="AP", help="worker steers: socket AP for --record")
     ap.add_argument("--fallback-program", metavar="AP",

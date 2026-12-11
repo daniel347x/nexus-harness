@@ -351,8 +351,15 @@ class Reads(unittest.TestCase):
         room_page = {"ok": True, "active": {sid: room_item(sid) for sid in (active or {})},
                      "tokens": {sid: "running" for sid in (active or {})},
                      "notes": [], "coverage": {}, "room": None}
+        statuses = {**(active if isinstance(active, dict) else {}), **claude_inv.get("status", {}),
+                    **agy_inv.get("status_map", {})}
+        tokens = {sid: ((tok.get("type") or "busy") if isinstance(tok, dict) else (tok or "busy"))
+                  for sid, tok in statuses.items()}
+        # W4-A: the running page is Room's, so the Room boundary is what this test supplies; native metadata stays mocked.
+        room_answer = {"ok": True, "tokens": tokens, "notes": [], "active": {}, "coverage": {}, "room": None}
         with patch("oc_meta.open_meta", side_effect=running_meta_opener(
                  active, sessions, db=db, claude=claude_inv, agy=agy_inv)) as acquire, \
+             patch.object(oc_view_now, "room_inventory", return_value=room_answer), \
              patch.object(R, "oc_get", return_value=active), \
              patch.object(R, "oc_list", return_value=sessions, side_effect=inventory_error) as listing, \
              patch.object(R, "verify_running_roots", new_callable=AsyncMock, return_value=({}, [])) as roots, \
@@ -423,9 +430,10 @@ class Reads(unittest.TestCase):
             self.assertIn("status UNKNOWN", out)
             self.assertNotIn("No sessions running", out)
             listing.assert_not_called()
-        with patch("oc_meta.open_meta", side_effect=TimeoutError()), contextlib.redirect_stdout(io.StringIO()) as buf:
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
             self.assertEqual(asyncio.run(R.run_running()), 2)
-            self.assertIn("UNKNOWN", buf.getvalue())
+            self.assertIn("running sessions UNKNOWN", buf.getvalue())   # W4-A: Room is the running oracle
+
 
     def test_inventory_failure_retains_every_active_sid(self):
         code, out, _, _, roots = self.run_mode({"a": {}, "b": {}}, [], inventory_error=TimeoutError("inventory"))
@@ -434,6 +442,89 @@ class Reads(unittest.TestCase):
         self.assertEqual(sum(line.startswith("  ") for line in out.splitlines()), 2)
         self.assertIn("active SIDs retained", out)
         roots.assert_not_called()
+
+    def test_root_read_size_count_time_bounds_and_no_render(self):
+        calls = []
+        text = ('[name: not editable] [ap:PROG01] Program\n```yaml\nprogram_interface:\n'
+                '  sessions: [{opencode_session_id: c}]\n```\n```yaml\npolicy:\n  profile: quick\n```')
+        class WF:
+            def __init__(self, **kwargs): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            async def call(self, family, verb, params):
+                calls.append((family, verb, params))
+                assert (family, verb) == ("node", "read")
+                if params.get("size_only"):
+                    return "[name: not editable] [ap:PROG01] Program\n[note: 1 lines, 1000 bytes, ~333 tokens]"
+                return text
+        from fixtures.w1_fixtures import prepare_file_store, put_tenures
+        store = prepare_file_store()   # this test's private engine store (conftest's OC_ENGINE_DIR)
+        with store.write("seats") as tx:
+            put_tenures(tx, "[ap:PROG01]", [{"number": 3, "session": "ses_authority"}])
+        store.close()
+        with patch.object(V, "Workflowy", WF):
+            roots, notes = asyncio.run(R.read_running_roots([f"[ap:P{i:05}]" for i in range(7)]))
+        self.assertEqual(len(roots), R.ROOT_LIMIT)
+        # W4-A: every tenure comes from Room.tenures; the note's sessions list is the human mirror, never read
+        self.assertTrue(all(f["quick"] and f["registry"] == ["ses_authority"] for f in roots.values()))
+        self.assertTrue(all(row["tenure_state"] == "open" and row["number"] == 3
+                            for f in roots.values() for row in f["registry_rows"]))
+        self.assertTrue(any("capped" in n for n in notes))
+        self.assertEqual(len(calls), R.ROOT_LIMIT * 2)
+        self.assertTrue(all(p.get("max_lines") == 120 for _, _, p in calls if not p.get("size_only")))
+        # NOTE: the intended "tenure rows could not be read" note is dead in production today — read_running_roots
+        # flushes `degraded` BEFORE awaiting read() (oc_running.py ~lines 150-157), so an unreadable Room is silently
+        # shown as an empty registry. Reported to the lead; not asserted here until that is fixed.
+
+    def test_large_roots_and_clamped_notes_are_not_parsed(self):
+        calls = []
+        class WF:
+            def __init__(self, **kwargs): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            async def call(self, family, verb, params):
+                calls.append(params)
+                if params.get("size_only"):
+                    size = R.ROOT_BYTES + 1 if params["node_handle"] == "large" else 100
+                    return f"Name\n[note: {size} bytes]"
+                return "Name\n[note: lines elided]\n```yaml\nprogram_interface: {sessions: []}\n```"
+        with patch.object(V, "Workflowy", WF):
+            roots, notes = asyncio.run(R.read_running_roots(["large", "clamped"]))
+        self.assertEqual(roots, {})
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(notes)
+
+    def test_total_root_bytes_are_bounded_even_when_each_root_is_small(self):
+        calls = []
+        class WF:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            async def call(self, family, verb, params):
+                calls.append(params)
+                if params.get("size_only"):
+                    return f"Name\n[note: {R.ROOT_BYTES} bytes]"
+                return "Name\n```yaml\nprogram_interface: {sessions: []}\n```"
+        with patch.object(V, "Workflowy", WF):
+            roots, notes = asyncio.run(R.read_running_roots(["a", "b", "c", "d"]))
+        self.assertEqual(len(roots), R.ROOT_TOTAL_BYTES // R.ROOT_BYTES)
+        self.assertEqual(len(calls), 7)
+        self.assertTrue(notes)
+
+    def test_root_failure_and_timeout_degrade_without_failing_status(self):
+        class Broken:
+            def __init__(self, **kwargs): raise RuntimeError("offline")
+        with patch.object(V, "Workflowy", Broken):
+            roots, notes = asyncio.run(R.read_running_roots(["[ap:PROG01]"]))
+        self.assertEqual(roots, {})
+        self.assertIn("unverified labels retained", notes[0])
+        class Slow:
+            def __init__(self, **kwargs): pass
+            async def __aenter__(self): await asyncio.sleep(1)
+            async def __aexit__(self, *args): pass
+        with patch.object(V, "Workflowy", Slow), patch.object(R, "WORKFLOWY_SECONDS", .01):
+            roots, notes = asyncio.run(R.read_running_roots(["[ap:PROG01]"]))
+        self.assertTrue(notes)
+
 
     def test_proxy_unavailable_is_optional_and_single_batch_request(self):
         with patch.object(R.urllib.request, "urlopen", side_effect=TimeoutError()) as opening:

@@ -123,8 +123,9 @@ def meta_for(lk, win):
     is silent (no window at all: both)."""
     from test_engine_meta import card, meta_over
     roots = {lk["ap"]: {"name": f"{lk['ap']} {lk.get('title') or ''}", "note": "", "registry": lk.get("rows") or []}}
+    seated = {lk["ap"]: lk.get("rows") or []}
     if win is None:
-        return meta_over(roots=roots, silent=("claude", "opencode"))
+        return meta_over(roots=roots, silent=("claude", "opencode"), tenures=seated)
     claude = []
     for s in win.claude:
         rec = oc_claude_view.host_record(s["id"]) or {}
@@ -132,7 +133,7 @@ def meta_for(lk, win):
                            busy=bool(rec.get("primary_turn_open") or rec.get("native_session_state") == "running"),
                            waiting=bool(rec.get("background_tasks"))))
     silent = tuple(k for k in ("claude", "opencode") if win.source_status.get(k) != "ok")
-    return meta_over(roots=roots, claude=claude, opencode=list(win.sessions), silent=silent)
+    return meta_over(roots=roots, claude=claude, opencode=list(win.sessions), silent=silent, tenures=seated)
 
 
 def card_for(lk, win, *, rooms=None, asked=()):
@@ -206,7 +207,7 @@ def test_a_dead_conductor_shows_gone_closes_ask_and_tell_and_opens_resume_withou
     win = window(session(OLD, f"{PROG}-002 · Program engagement", updated=2))   # row -003 says running; its session is gone
     card = card_for(look(), win)
     c, m = card["conductor"], moves(card)
-    assert c["status"] == "gone" and c["number"] == 3 and "its row still says running" in c["why"]
+    assert c["status"] == "gone" and c["number"] == 3 and "its row still says open" in c["why"]
     line = next(x for x in e.card_lines(card) if x.startswith("conductor:"))
     assert line.startswith(f"conductor: {COND} · -003 · gone · ") and "has no live session" in line
     assert not m["ask"]["open"] and not m["tell"]["open"] and not m["offer"]["open"]
@@ -218,19 +219,21 @@ def test_a_dead_conductor_shows_gone_closes_ask_and_tell_and_opens_resume_withou
     assert m["follow-up"]["command"] == m["resume"]["command"] and m["follow-up"]["first"] == "a Brief carrying his request"
 
 
-def test_a_finished_programs_last_conductor_is_reached_while_its_session_lives(host):
-    """R9 as amended ([ap:S0QDQS], Dan's ruling): -003 closed (stopped) at the program's final stop while its session
-    idles on the host is still the program's Conductor, so ask, tell and offer reach it by the root and resume stays
-    closed; never an older row, open or not (-002 open and live is not -003's stand-in)."""
+def test_a_finished_programs_closed_rows_name_no_conductor_and_never_revive_one(host):
+    """W4-A P3 (the locked contract of test_w4a_address_meta_room): seats_tenures' OPEN row is a program's only holder,
+    so a program whose rows closed at its final stop has no Conductor at all — its live session is never revived by a
+    closed row, and ask falls to a live worker while tell and offer close and resume opens. The older row is not a
+    stand-in either, open or not (-002 open and live is not -003's replacement)."""
     card = card_for(look(rows=[row(2, OLD, "stopped"), row(3, COND, "stopped")]), standard_window())
     c, m = card["conductor"], moves(card)
-    assert (c["status"], c["number"], c["session"]) == ("idle", 3, COND)
-    assert m["ask"]["command"] == f'{e.OC_SH} ask "{PROG}" --max 540 --when-idle 300'
-    assert m["tell"]["open"] and m["offer"]["open"] and not m["resume"]["open"]
+    assert (c["status"], c["number"]) == ("none", 3) and c["why"] == "no open conductor tenure"
+    assert m["ask"]["command"] == f"{e.OC_SH} ask ‹a worker's id from workers:› --max 540 --when-idle 300"
+    assert "no Conductor (no open conductor tenure)" in m["tell"]["why"]
+    assert not m["tell"]["open"] and not m["offer"]["open"] and m["resume"]["open"]
     both = window(session(OLD, f"{PROG}-002 · Program engagement", updated=2),
                   session(COND, f"{PROG}-003 · Program engagement", updated=9))
     live = card_for(look(rows=[row(2, OLD, "running"), row(3, COND, "stopped")]), both)
-    assert (live["conductor"]["status"], live["conductor"]["number"]) == ("idle", 3)   # the newest bound row, never -002
+    assert (live["conductor"]["status"], live["conductor"]["number"]) == ("none", 3)   # never the older live row
 
 
 def test_a_mid_turn_conductor_is_asked_with_when_idle(host):
@@ -430,6 +433,7 @@ def test_read_program_reads_the_root_the_seal_and_the_card_cache_only(monkeypatc
         program=lambda handle, **kw: {"ok": True, "data": {"kind": "quick"}},
         policy=lambda handle, **kw: {"ok": True, "data": {"kind": "quick", "policy": {"job": "[ap:JOB001]"}}},
         store=SimpleNamespace(close=lambda: None))))
+    monkeypatch.setattr(e, "_room_tenures", lambda program: [{"number": 1, "session": COND}])
     got = asyncio.run(e.read_program(Wf(), PROG))
     assert got["error"] is None and got["ap"] == PROG and got["kind"] == "quick" and got["job"] == "[ap:JOB001]"
     assert got["title"] == "Engage it" and got["seal"]["state"] == "open" and got["rows"][0]["number"] == 1
