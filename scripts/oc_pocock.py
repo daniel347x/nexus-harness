@@ -320,9 +320,9 @@ def banner(source: str, commit: str) -> str:
 
 # @beacon[
 #   id=oc-pocock@build,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-agents-prompts,
 #   kind=ast,
-#   comment=The copied files at one commit of Pocock's repository: FILES applied through the agent files' exact-anchor matcher (apply_overrides) plus exact-count renames, fingerprinted cuts and the forbidden-wording scan; every miss is a problem and the build is then unusable. His LICENSE is copied unchanged. Writes nothing.,
+#   comment=The copied files at one commit of Pocock's repository: FILES applied through claude_headless.seat_prompt.apply_overrides (exact-anchor matcher coupling) plus exact-count renames, fingerprinted cuts and the forbidden-wording scan; every miss is a problem and the build is then unusable. His LICENSE is copied unchanged. Writes nothing.,
 # ]
 def build(read, commit: str, files: dict = FILES) -> dict:
     """{'outputs': {name: text}, 'manifest': dict, 'problems': [...], 'facts': {name: {...}}} at one commit of his.

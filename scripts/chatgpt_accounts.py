@@ -296,9 +296,9 @@ def _latest_login_observation(db, category, credential_id, through, now):
 
 # @beacon[
 #   id=chatgpt-accounts@login_evidence,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-agents-prompts,
 #   kind=ast,
-#   comment=Reads passive GPT evidence by exact saved OAuth row through indexed read-only ledger lookups. Publishes dates and qualified outcomes without join IDs, credential values, probes or selector changes.,
+#   comment=Reads passive GPT evidence by exact saved OAuth row through indexed read-only ledger lookups, filtering reported models against usage_db_login.PUBLIC_MODELS. Publishes dates and qualified outcomes without join IDs, credential values, probes or selector changes.,
 # ]
 def login_evidence(path=None, get: Get | None = None, *, db_path=None, now=None) -> dict[str, Any]:
     """Read the evidence projection and join only currently mapped saved OAuth rows."""

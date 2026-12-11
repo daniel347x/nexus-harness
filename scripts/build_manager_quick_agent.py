@@ -42,6 +42,12 @@ You are a **QUICK WORKER** started directly by Dan's Manager with the `subagent`
 """
 
 
+# @beacon[
+#   id=build-manager-quick@render,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Renders OpenCode manager-quick.md in memory by prepending hardcoded YAML frontmatter and subagent preamble onto external quick-worker/AGENTS.md.,
+# ]
 def render(source: Path = SOURCE) -> str:
     """Pure in-memory rendering of manager-quick.md from the quick-worker doctrine."""
     source_path = SOURCE if source is None else Path(source)

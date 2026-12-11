@@ -1118,9 +1118,9 @@ def clock(now):
 
 # @beacon[
 #   id=opc@agy_context_report,
-#   slice_labels=opc-claude-seats,opc-neon-host,
+#   slice_labels=opc-claude-seats,opc-neon-host,opc-agents-prompts,
 #   kind=ast,
-#   comment=Read the newest completed current-generation invocation by kept-order reverse scan to qualify context occupancy; keep reported window, measured planning reference, advisory target, source age and delivery evidence separate without a launch or Send cutoff.,
+#   comment=Read the newest completed current-generation invocation by kept-order reverse scan to qualify context occupancy; reads native_context_reference from launch labels (stamped from config/native-quick-workers.json) with hardcoded 498303/544628 fallback literals and keeps reported window, measured planning reference, advisory target, source age and delivery evidence separate without a launch or Send cutoff.,
 # ]
 def context_report(store, record, delivery, *, now=None):
     """The bound tool and operator share one qualified report and the actual advisory preparation target."""

@@ -65,9 +65,9 @@ def record_unscoped_authorizations(db, source, low, until):
 
 # @beacon[
 #   id=usage-db-login@record_sampled_login_success,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-agents-prompts,
 #   kind=ast,
-#   comment=Projects a completed native GPT step only when the billing window has one usable OAuth connection sample and no observed overlap. This is qualified success and never request ownership.,
+#   comment=Projects a completed native GPT step only when its model is in hardcoded PUBLIC_MODELS and the billing window has one usable OAuth connection sample with no observed overlap. This is qualified success and never request ownership.,
 # ]
 def record_sampled_login_success(db, call, window, overlaps):
     """Reevaluate a success when an ambiguous attempt or delayed billing line surfaces."""

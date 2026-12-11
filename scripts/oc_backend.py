@@ -236,6 +236,12 @@ def load_settings(config: dict | None = None, environ: dict | None = None) -> di
 
 # ------------------------------------------------------------------------------------ routing (D1)
 
+# @beacon[
+#   id=oc-backend@agent_front_matter,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Scrapes model and backend fields from agents/agent/<agent>.md YAML frontmatter using regex matching; raises SeatError on invalid or missing agent files.,
+# ]
 def agent_front_matter(agent: str) -> dict:
     """`model:` and `backend:` from agents/agent/<agent>.md's front matter → {"model": "p/m#v" | None, "backend": …}."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", agent or ""):
@@ -271,9 +277,9 @@ _announced: set = set()
 
 # @beacon[
 #   id=oc-backend@native_quick_workers,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-agents-prompts,
 #   kind=ast,
-#   comment=Read the single host-only quick alias registry for launchers and ladder readers; these entries are not installed provider routes or dispatched agents.,
+#   comment=Read config/native-quick-workers.json (the sole file reader for host-only Antigravity quick aliases, their quota_note, doctrine_source and context_reference); these entries are not installed provider routes or dispatched agents.,
 # ]
 def native_quick_workers() -> dict:
     """The shared native quick alias registry, including its unmetered family descriptions."""
@@ -302,7 +308,7 @@ def _antigravity_entries() -> list[tuple[str, dict]]:
 
 # @beacon[
 #   id=oc-backend@backend_for,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
 #   comment=Route host-only native quick aliases first; route antigravity provider references whose model is registered in config/native-quick-workers.json to antigravity; preserve anthropic to Claude and all other provider routes to OpenCode with the existing loud Claude backend switch.,
 # ]
@@ -360,7 +366,7 @@ def backend_for(agent_or_model: str | dict, *, settings: dict | None = None, ann
 
 # @beacon[
 #   id=oc-backend@claude_launch_choice,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
 #   comment=Model and effort for a Claude launch from --model / --variant / the agent file (precedence and conflicts as oc_seat), validated by the host's own admission rule (haiku/sonnet/opus/fable; Fable 5.1 and 5.2 run on Max like Opus).,
 # ]
@@ -394,7 +400,7 @@ def claude_launch_choice(agent: str | None = None, model: str | None = None, var
 
 # @beacon[
 #   id=oc-backend@agy_launch_choice,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
 #   comment=Resolve Antigravity model and thinking level against the native registry. Explicit unsupported levels refuse; an unsupported inherited level uses the model's registered default with one explanation line. Return the same normalized launch choice for fresh, fork and resume callers.,
 # ]

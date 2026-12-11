@@ -517,9 +517,9 @@ def claude_route(agent: str) -> tuple[str, str]:
 
 # @beacon[
 #   id=oc-preflight@thinking_level_check,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validate each cast or seat level on its existing backend; native aliases inherit their registered effort when no level is supplied and explicit model or variant levels must still match that alias.,
+#   comment=Validate each cast or seat level on its existing backend against agents/agent/<agent>.md (agent_file_variant, local five-item VARIANTS) or config/native-quick-workers.json; native aliases inherit their registered effort when no level is supplied and explicit model or variant levels must still match that alias.,
 # ]
 def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool, model: str = "") -> None:
     """One cast/seat row's thinking level against its agent file or registered host-only native quick alias

@@ -78,9 +78,9 @@ def _cost(row):
 
 # @beacon[
 #   id=allocator-status@read_ledger_burn,
-#   slice_labels=opc-allocator,
+#   slice_labels=opc-allocator,opc-agents-prompts,
 #   kind=ast,
-#   comment=Reads account-bound program burn by role model and level over one six and twenty-four hours plus today's cash and outside-program Claude routing; opens the irreplaceable ledger mode ro and never builds or migrates it.,
+#   comment=Reads account-bound program burn by role model and level (filling missing thinking levels via _level scraping #variant from agents/agent/<agent>.md) over one six and twenty-four hours plus today's cash and outside-program Claude routing; opens the irreplaceable ledger mode ro and never builds or migrates it.,
 # ]
 def read_ledger_burn(path, accounts, programs, *, now, agents_dir=AGENTS_DIR):
     """One provisional query, with historical account attribution, not live routing.

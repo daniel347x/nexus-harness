@@ -61,9 +61,9 @@ def background_role(*, standing_role=None, row=None, launcher=None, role=None) -
 
 # @beacon[
 #   id=background-seat-policy@check_launch,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-agents-prompts,
 #   kind=ast,
-#   comment=Refuse Neon aliases and actual Antigravity models for existing standing and background role row or launcher stamps before any launch effects; independent of posture closures and editable ladders. Ordinary program workers Conductors and human Managers remain unchanged.,
+#   comment=Refuse Neon aliases and actual Antigravity models (resolved via hardcoded Neon names, oc_backend.native_quick_worker and agent_front_matter) for existing standing and background role row or launcher stamps before any launch effects; independent of posture closures and editable ladders. Ordinary program workers Conductors and human Managers remain unchanged.,
 # ]
 def check_launch(*, agent=None, model=None, standing_role=None, row=None, launcher=None, role=None) -> None:
     """Raise before starting Neon background work; no override or posture bypass."""

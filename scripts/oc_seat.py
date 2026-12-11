@@ -213,6 +213,12 @@ def unknown_base(bid: str | None) -> SystemExit:
 
 # ------------------------------------------------------------------------------------ small helpers
 
+# @beacon[
+#   id=oc-seat@agent_model,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Scrapes the provider/model line from agents/agent/<agent>.md directly (beside agent_variant, cast_agent, and QUICK_DIR pointing OpenCode quick workers at external quick-worker/AGENTS.md).,
+# ]
 def agent_model(agent: str) -> str:
     """The model pinned in the agent's definition file (agents/agent/<agent>.md) as `provider/model`, without its level:
     seats must use exactly it."""

@@ -23,6 +23,12 @@
   const cacheMemo = new Map();
   const MAX_TOKENS = 8192;
 
+  // @beacon[
+  //   id=opc-pane@refineOutputPolicy,
+  //   slice_labels=opc-agents-prompts,
+  //   kind=ast,
+  //   comment=Returns Refine output token defaults and ceilings, hardcoding 128000 for Anthropic-direct claude-opus-5-5 versus 8192/65536 defaults beside hardcoded THINK_LEVELS and COSTLY_THINKING.,
+  // ]
   function refineOutputPolicy(p, model) {
     // Manager verified the Anthropic-direct Opus 5.5 catalogue: 1M context / 128,000 output.
     // Do not infer this allowance for aliases, routed models, or other providers/models.
@@ -64,6 +70,12 @@
       if (e.key === null || e.key === settings?.KEYS?.think || e.key === settings?.WRITER_KEYS?.thinking) paint();
     });
   }
+  // @beacon[
+  //   id=opc-pane@thinkClampFor,
+  //   slice_labels=opc-agents-prompts,
+  //   kind=ast,
+  //   comment=Clamps routed Refine thinking levels via hardcoded model-name regexes (qwen high to xhigh; kimi-k3, glm-5.3+, glm-6+ and deepseek medium to low).,
+  // ]
   function thinkClampFor(model, level) {
     const m = String(model || '').toLowerCase();
     if (/qwen/.test(m)) return level === 'high' ? 'xhigh' : level;
@@ -233,9 +245,9 @@
 
   // @beacon[
   //   id=opc-pane@estimateAnthropicRefineCost,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-agents-prompts,
   //   kind=ast,
-  //   comment=Direct-model input/output/read prices with separate 1.25x five-minute and 2x one-hour writes; never double-charge aggregate creation tokens, and unknown models remain unpriced rather than blocked.,
+  //   comment=Direct-model UI display cost estimate from hardcoded ANTHROPIC_PRICING regexes and the claude-haiku-5-5 100K tier with separate 1.25x five-minute and 2x one-hour writes; never double-charge aggregate creation tokens, and unknown models remain unpriced rather than blocked.,
   // ]
   function estimateAnthropicCost(model, usage) {
     if (!usage) return null;

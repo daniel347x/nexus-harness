@@ -784,6 +784,12 @@ def _moment(value):
     return None
 
 
+# @beacon[
+#   id=oc-usage-neon@_call,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Extracts Neon transcript invocation identity, timestamp and disjoint token counts while validating non-checkpoint model names against the hardcoded five-item MODELS set.,
+# ]
 def _call(row, native, *, include_checkpoints=False):
     """Extract only invocation identity, time and disjoint counts; never retain content."""
     checkpoint = row.get("type") == "CHECKPOINT" and row.get("source") == "SYSTEM"
@@ -1128,9 +1134,9 @@ def read_history(*, path=None, cache_dir=api._CACHE_DEFAULT, force=False, partia
 
 # @beacon[
 #   id=oc-usage-neon@calibrate_reading,
-#   slice_labels=opc-neon-usage,
+#   slice_labels=opc-neon-usage,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validate a dated hand reading; fit the pooled host calibration only when calls are supplied and keep named observations independent of pooled history.,
+#   comment=Validate a dated hand reading; fit the pooled host calibration only when calls are supplied (filtering calls against hardcoded MODELS) and keep named observations independent of pooled history.,
 # ]
 def calibrate_reading(payload, calls=None):
     """Validate hand evidence; only the legacy host path fits an API-value allowance."""
