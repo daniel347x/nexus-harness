@@ -41,6 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from allocator_providers import load_provider_data, model_family as _shared_model_family, resolve_pool_group
+import oc_stamp
 
 _PROVIDERS = load_provider_data()
 
@@ -1827,19 +1828,6 @@ STANDING_SEAT_CAPS = dict(_PROVIDERS["seat_caps"])  # page 1 §11: each pool gro
 POOL_WINDOWS = ("monthly", "weekly")  # the window a pool paces against: the longest with a dated reset
 UNITS = {"percent": "points", "points": "points", "credits": "credits", "USD": "usd", "usd": "usd"}
 POLICY_KEYS = ("budget", "max_seats", "monthly_price", "model_families")   # what --merge keeps from the agent's file
-# The usage database's seat roles (usage_db rates) → the solver's seat kinds (page 1 §4). Unmapped roles (Manager,
-# fork / forklift) count only in an agent's seatless rate (Manager not even there) and in the tail.
-SEAT_KINDS = {
-    "Conductor": "conductor", "Conductor fork": "conductor",   # a Conductor's fork of itself is Conductor demand
-    "adjudicator": "deciding", "strictness pass": "deciding", "prompt author": "deciding", "planner": "deciding",
-    "focused auditor": "deciding", "consolidation auditor": "deciding",
-    "spec author": "exhaustive", "findings auditor": "exhaustive",
-    "implementer": "implementer", "prose worker": "implementer",
-    "RECON": "recon", "pre-pass / base": "recon", "pre-pass fork": "recon",
-    "consolidator": "consolidator", "navigator": "navigator", "test analyst": "test_analyst", "helper": "helper",
-    "wall-clock optimizer": "test_analyst", "fleet optimizer": "test_analyst",   # the test analyst's successor
-    "quick worker": "quick_worker",
-}
 
 
 def _iso(stamp: float) -> str:
@@ -2130,7 +2118,7 @@ def meter_pools(usage: dict, now: float, families: dict, ledger: dict | None = N
 #   id=oc-allocator@RateTable,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=usage_db rates (agent × seat role × context band, with seat hours from --detail) turned into the solver's rates: one row per agent and seat kind (roles mapped by SEAT_KINDS) and one seatless row per agent, each band-blended by seat hours because a planned seat lives through its bands; a running session is priced at its own band for the tail. Rows without an agent file, a pool or a matching unit are left out and counted.,
+#   comment=usage_db rates (agent × seat role × context band, with seat hours from --detail) turned into the solver's rates: one row per agent and seat kind (roles mapped by oc_stamp.allocator_seat_kind, one live registry lookup per call) and one seatless row per agent, each band-blended by seat hours because a planned seat lives through its bands; a running session is priced at its own band for the tail. Rows without an agent file, a pool or a matching unit are left out and counted.,
 # ]
 class RateTable:
     """``usage_db rates`` turned into solver rates and running-session rates, in each pool's own unit.
@@ -2220,11 +2208,13 @@ class RateTable:
             out["bands"][c["band"]] = out["bands"].get(c["band"], 0.0) + w / total
         return out
 
-    def _select(self, agent: str, role=None, kind=None, unit=None) -> list:
-        """An agent's cells (Manager rows only by role): solver cells, or with ``unit`` the cells priced in it."""
+    def _select(self, agent: str, role=None, kind=None, unit=None, kinds: dict | None = None) -> list:
+        """An agent's cells (Manager rows only by role): solver cells, or with ``unit`` the cells priced in it.
+        ``kinds`` is the caller's live seat-kind map ({role: kind} from oc_stamp) for a kind-filtered selection."""
+        seat_kind = (kinds or {}).get
         return [c for (a, r, _b), c in sorted(self.cells.items())
                 if a == agent and (r == role if role is not None else r != "Manager")
-                and (kind is None or SEAT_KINDS.get(r) == kind)
+                and (kind is None or seat_kind(r) == kind)
                 and (c["solver"] if unit is None else c["unit"] in (None, unit))]
 
     def _row(self, agent: str, kind, cells: list) -> dict:
@@ -2252,10 +2242,11 @@ class RateTable:
         (rows, the agent/seat pairs left out for too few seat hours)."""
         rows, thin = [], []
         for agent in sorted({a for (a, _r, _b), c in self.cells.items() if c["solver"]}):
-            kinds = sorted({SEAT_KINDS[r] for (a, r, _b), c in self.cells.items()
-                            if a == agent and r in SEAT_KINDS and c["solver"]})
-            for kind in [*_seat_sort(kinds), None]:
-                cells = self._select(agent, kind=kind)
+            kinds = {r: oc_stamp.allocator_seat_kind(r) for (a, r, _b), c in self.cells.items()
+                     if a == agent and c["solver"]}
+            kinds = {r: kind for r, kind in kinds.items() if kind}
+            for kind in [*_seat_sort(set(kinds.values())), None]:
+                cells = self._select(agent, kind=kind, kinds=kinds)
                 if not cells:
                     continue
                 if self._enough(self._blend(cells)):
@@ -2273,8 +2264,10 @@ class RateTable:
             return cell["mid"]
         candidates = [self._select(agent, role=role, unit=unit)] if role else []
         if role != "Manager":
-            if SEAT_KINDS.get(role):
-                candidates.append(self._select(agent, kind=SEAT_KINDS[role], unit=unit))
+            kind = oc_stamp.allocator_seat_kind(role)
+            if kind:
+                kinds = {r: oc_stamp.allocator_seat_kind(r) for (_a, r, _b) in self.cells}
+                candidates.append(self._select(agent, kind=kind, unit=unit, kinds=kinds))
             candidates.append(self._select(agent, unit=unit))
         for cells in candidates:
             blend = self._blend(cells)
@@ -2345,7 +2338,7 @@ def running_tail(running, pools: list, rates: RateTable, hand: dict, planned, kn
         unit = next(p.get("unit") for p in pools if p["id"] == pid)
         rate = rates.running(agent, role, band, unit) if agent else None
         if rate is None and agent:
-            kind = SEAT_KINDS.get(role)
+            kind = oc_stamp.allocator_seat_kind(role)
             rate = hand.get((agent, kind)) if kind else None
             rate = rate if rate is not None else hand.get((agent, None))
         if rate is None:
@@ -2538,7 +2531,7 @@ def _compliance(programs: list, running, applies_from: float | None) -> tuple[li
             if agent is None:
                 notes.append(f"{name}: session {s.get('sid')} has no agent to compare")
                 continue
-            kind = SEAT_KINDS.get(role)
+            kind = oc_stamp.allocator_seat_kind(role)
             allowed = set(alloc[kind]) if kind in alloc else every
             if agent not in allowed:
                 off.append({"sid": s.get("sid"), "agent": agent, "seat_role": role,

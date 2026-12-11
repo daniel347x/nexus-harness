@@ -913,7 +913,7 @@ if __name__ == "__main__" and "--freeze" in sys.argv:
 
 # Relay series additions: existing test bodies above remain unchanged.
 def test_relay_role_entries_are_supported_by_exact_label_lookup():
-    assert T.SUPPORTED == {"IMPLEMENTER", "STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER"}
+    assert T.oc_stamp.telemetry_supported_roles() == {"IMPLEMENTER", "STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER"}
     for name in ("STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER", "IMPLEMENTER"):
         assert T.role_of_label(name.replace(" ", "_")) == name
         assert T.role_of_label(name) == name
