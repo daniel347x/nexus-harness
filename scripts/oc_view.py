@@ -2193,7 +2193,7 @@ def _boom_migration_exit(error, *, json_mode: bool) -> None:
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Route usage before summary options and otherwise retain history selectors standing accounts and tool questions; explicit sealed-model flags and environment values precede reversible crunch choices. Keep question normalization and wait-on receipt restoration without resending; a durable --operation-id is validated before any run, and a pre-cutover BoomNotMigrated refusal exits 75 with boom_migration_pending on every dispatch path.,
+#   comment=Route usage before summary options and otherwise retain history selectors standing accounts and tool questions; explicit sealed-model flags and environment values precede reversible crunch choices. Keep question normalization and wait-on receipt restoration without resending; a durable --operation-id is validated before any run, and a pre-cutover BoomNotMigrated refusal exits 75 with boom_migration_pending across --asked/--answer (route_history), --wait-on (find_run) and every dispatch path.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route usage, selectors and accounts; load literal prose through the shared funnel."""
@@ -2312,7 +2312,12 @@ def main(argv: list[str] | None = None) -> None:
         print("--standalone is ignored: every question joins the program's shared history.", file=sys.stderr)
         args.standalone = False
     if args.asked or args.answer is not None:
-        route_history(ap, args, argv)
+        try:
+            route_history(ap, args, argv)
+        except Exception as error:
+            if not _boom_not_migrated(error):
+                raise
+            _boom_migration_exit(error, json_mode=args.json)
     if args.limit is not None:
         ap.error("--limit belongs to --asked")
     for handle in args.keep_under or []:
@@ -2334,7 +2339,12 @@ def main(argv: list[str] | None = None) -> None:
         if args.program or args.hint is not None or args.refresh:
             ap.error("--wait-on resumes an earlier build's wait: give no program, question or --refresh")
         from oc_view_run import find_run
-        runs = [find_run(run_id) for run_id in args.wait_on]
+        try:
+            runs = [find_run(run_id) for run_id in args.wait_on]
+        except Exception as error:
+            if not _boom_not_migrated(error):
+                raise
+            _boom_migration_exit(error, json_mode=args.json)
         missing = [run_id for run_id, run in zip(args.wait_on, runs) if not run]
         if missing:
             ap.error(f"--wait-on {missing[0]}: no such boom build receipt")
