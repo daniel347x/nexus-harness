@@ -15,11 +15,11 @@ the formatter says "program", rather than making a Workflowy naming read).
 
 Commands run once through oc.sh, from this module's checkout. A timeout, parse
 failure or failed record is evidence to report, never an instruction to resend.
-A confirmed steer also writes the program's alloc_program_policy through the
-Allocator, with the composed line as display text; a policy failure is reported
-beside the delivery and is reconciled, never resent. The caller owns cross-look
-decisions and persistence; this layer has no retry, damping, confirmation
-prompt, rate limit, session control or real launch path.
+A steer commits its directive revision, policy change and Mail message in ONE
+Allocator transaction with the composed line kept as display text; a refused
+mailbox or write rolls all of them back and is reported, never resent. The
+caller owns cross-look decisions and persistence; this layer has no retry,
+damping, confirmation prompt, rate limit, session control or real launch path.
 """
 from __future__ import annotations
 
@@ -104,7 +104,7 @@ def _change(program, decision) -> dict:
 #   id=allocator-actuation@format_steer,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Adapts only the six existing legacy actions to the locked compose_steer formatter with unchanged fill order and test marker, through the one change mapping the policy writer also reads; it never sends.,
+#   comment=Adapts only the six existing legacy actions to the locked compose_steer formatter (one-way to engine.alloc.render) with unchanged fill order and test marker, through the one change mapping send_steer's directive also reads; it never sends.,
 # ]
 def format_steer(program, decision) -> str:
     """Translate the six existing legacy actions, then delegate every wire field."""
@@ -192,63 +192,57 @@ def _steer_receipt(result, record) -> dict:
             "error": "; ".join(errors) or None}
 
 
-def policy_receipt(handle, change, message, delivery, *, test=False) -> dict:
-    """Persist a delivered decision as alloc_program_policy; a failed write never resends the steer."""
-    if test:
-        return {"policy_state": "not requested", "policy": None}
-    if delivery.get("delivery_state") not in ("delivered", "acknowledged", "queued", "pending", "accepted"):
-        return {"policy_state": "not written", "policy": None}
-    try:
-        from oc_allocator_loop import write_policy
-        row = write_policy(handle, {**change, "line_summary": message},
-                           source="allocator_seat", updated_by="allocator_seat")
-    except (ValueError, OSError) as error:
-        return {"policy_state": "failed", "policy": None,
-                "policy_error": f"the policy update failed after the send: {error}; reconcile it, do not resend"}
-    return {"policy_state": "not written" if row is None else "written", "policy": row}
+def _directive_seats(change) -> tuple:
+    """The normalized seat rungs one change dictionary implies, in the caller's fill order."""
+    from engine.alloc import DirectiveSeat
+    seats, rank = [], 0
+    for roles, chosen in (change.get("seats") or {}).items():
+        rows = chosen if isinstance(chosen, list) else [chosen]
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("agent"):
+                continue
+            seats.append(DirectiveSeat(role_or_ladder=str(roles), rank_order=rank,
+                                       agent=str(row["agent"]), slot_count=int(row.get("lines") or 1)))
+            rank += 1
+    if change.get("conductor"):
+        seats.append(DirectiveSeat(role_or_ladder="conductor", rank_order=rank,
+                                   agent=str(change["conductor"]), slot_count=1))
+    return tuple(seats)
 
 
 # @beacon[
 #   id=allocator-actuation@send_steer,
 #   slice_labels=opc-allocator,opc-addressing,
 #   kind=ast,
-#   comment=Commits one allocator decision's policy change and its Mail steer together through Allocator.set_policy_and_notify (one literal ("alloc", "msg") outbox transaction, Mail.require_live first): no subprocess steer, no native message write and no post-send policy receipt; a StoreError or MailNotLive propagates with both tables rolled back, and the receipt reports the message pending.,
+#   comment=Commits one allocator decision's directive and its Mail steer together through Allocator.commit_directive_and_notify (one literal ("alloc", "msg") outbox transaction, Mail.require_live first, idempotency before the CAS witnesses): no subprocess steer, no native message write and no post-send policy receipt; a StoreError or MailNotLive propagates with both tables rolled back, and the receipt reports the message pending.,
 # ]
 def send_steer(program, decision, *, test=False, record=True) -> dict:
-    """Commit one allocator decision's policy and its message through the Allocator's atomic outbox.
+    """Commit one allocator decision's directive and its message through the Allocator's atomic outbox.
 
-    The message and its policy row follow the same change mapping, so a steer can never leave
-    without its policy row (or the reverse). There is no launcher subprocess and no second
+    The message and its directive row follow the same change mapping, so a steer can never leave
+    without its directive (or the reverse). There is no launcher subprocess and no second
     post-send commit; a refused mailbox or a failed write rolls both tables back and raises.
     ``test`` enqueues the steer only, leaving the policy untouched. ``record`` is accepted for
     callers' compatibility; the one transaction already records the decision.
     """
     from oc_allocator_loop import compose_steer
+    from engine.alloc import ActuationRecord, DirectiveRecord
     handle, _ = _program(program)
     change = _change(program, decision)
     message = ("TEST: no action needed\n" if test else "") + compose_steer(change)
-    fields = {"line_summary": message}
-    if change.get("verb") == "pause":
-        fields["state"] = "paused"
-    else:
-        fields["state"] = "active"
-    if "lines" in change:
-        fields["lines_cap"] = int(change["lines"])
-    seats = {}
-    for roles, chosen in (change.get("seats") or {}).items():
-        rows = chosen if isinstance(chosen, list) else [chosen]
-        agent = next((str(row.get("agent")) for row in rows
-                      if isinstance(row, dict) and row.get("agent")), None)
-        if agent:
-            for role in (part.strip() for part in str(roles).split(",")):
-                if role:
-                    seats[role] = agent
-    if change.get("conductor"):
-        seats["conductor"] = str(change["conductor"])
-    if seats:
-        fields["set_seats"] = seats
     msg_key = (f"alloc:seat:{handle}:"
                f"{hashlib.sha256(message.encode('utf-8')).hexdigest()[:12]}:{int(time.time() * 1000)}")
+    seats = _directive_seats(change)
+    directive = DirectiveRecord(
+        verb=change["verb"], program=handle, why=change["why"],
+        has_lines=1 if "lines" in change else 0, lines=change.get("lines"),
+        lines_held_by_dan=1 if change.get("held_by_dan") else 0,
+        has_audit_level=1 if change.get("audit_level") else 0, audit_level=change.get("audit_level"),
+        has_seats=1 if seats else 0,
+        has_wait=1 if change.get("until") else 0, wait_reason=str(change.get("until") or ""),
+        rendered_text=message)
+    actuation = ActuationRecord(kind="steer", subject=handle, mode="live",
+                                submission_state="planned", application_state="pending")
     from engine.alloc import Allocator
     with Allocator.open() as alloc:
         if test:
@@ -265,9 +259,10 @@ def send_steer(program, decision, *, test=False, record=True) -> dict:
                             author_kind="agent_steer", wake_landed=False)
             policy = None
         else:
-            policy, msg = alloc.set_policy_and_notify(
-                handle, message_body=message, message_key=msg_key, kind="steer", when="now",
-                source="allocator_seat", updated_by="allocator_seat", **fields)
+            policy, _directive, _actuation, msg = alloc.commit_directive_and_notify(
+                program=handle, directive=directive, seats=seats, actuation=actuation,
+                message_body=message, message_key=msg_key, kind="steer", when="now",
+                source="allocator_seat", updated_by="allocator_seat")
     return {"exit_code": 0, "delivery_state": "pending", "program": handle, "message": message,
             "mail_id": f"M-{msg['id']}", "message_id": msg["id"],
             "policy_state": "not requested" if test else "written", "policy": policy,

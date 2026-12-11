@@ -1,6 +1,6 @@
-# The seat allocator: the posture reading, the policy store and the start-side choice
+# The seat allocator: one typed store, one writer, one way to publish
 
-**Beacon tags:** `opc-allocator` (the live path and the deterministic look engine) and
+**Beacon tags:** `opc-allocator` (the live path, the deterministic look engine and its cockpit) and
 `opc-allocator-agent` (the standing role and its shims). Related:
 [Neon quota](opc-neon-usage.md) (`opc-neon-usage`) for Neon's account evidence,
 [stores](opc-stores.md) (`opc-stores`) for the usage ledger the meters read,
@@ -9,178 +9,133 @@
 `Room.allocator`, [addressing](opc-addressing.md) (`opc-addressing`) for the Mail address a
 steer travels on.
 
-**Scope:** how the harness decides which subscription a new seat runs on and when a
-program is throttled, as the code runs today. Two halves: the **live path**, a standing
-allocator agent the engine keeper wakes every 50 minutes, its posture reading, the typed
-policy it writes through `scripts/engine/alloc/` and the choice every seat start reads back
-through `Room.allocator`; and the **deterministic look engine** (`oc.sh allocator run`,
-solver, prices, actuation), shipped and tested but running only when invoked or when its
-user timer is installed. The Workflowy YAML the live path still reads — Dan's status-page
-overlay and the seat-ladders page — is drawn here because a start and a look both read it.
-The line survives a Conductor handoff in the ConductorState (`allocator:` block), but that
-block is no longer the authority a start checks: the typed store is.
+**Scope:** where the harness keeps every allocator fact and who may change it. All of it — Dan's
+queue, holds, spikes, ladders, directives, actuations, prices, artifacts and cockpit notices — lives
+in one `engine.sqlite3` schema behind one fail-closed `Room` / `Store` API. Nothing operational is
+read from Workflowy YAML, from a second SQLite file or from a state file: the two Workflowy pages are
+strictly one-way displays written after a commit.
 
-## The live path
+## As-built
 
 ```mermaid
 flowchart TD
-    Keeper["engine keeper (oc-engine.service)<br/>config/standing_roles.toml [role.allocator]:<br/>wake duty every 50 min · grace 65 min · ladder allocator_agent"]
-    Agent["the allocator agent (one standing session, Allocator-NNN)<br/>oc_allocator_agent: status · beat · start · stop<br/>(shims onto the engine's seats: holder, number, wake)"]
-    Posture["oc.sh posture: build_posture → family_table<br/>each window's room at the 95% aim, 1 h / 6 h burn,<br/>band cold · on line · hot · wall; propose_logins, hold_release"]
+    Keeper["engine keeper (oc-engine.service, 5 s)<br/>standing Allocator-NNN 50 m wake · Allocator.reconcile_step<br/>_RetentionSlot alloc:retention (SQLite only) · detached reclaim-artifacts"]
+    Agent["standing Allocator-NNN & Dan CLI<br/>oc.sh room allocator queue|holds|spikes|ladders|directive|actuation|set"]
+    QueueCLI["oc_allocator_queue (thin CLI/lifecycle adapter)<br/>checks Room.holds pre-flight + inside BEGIN IMMEDIATE"]
+    Writer["scripts/engine/alloc/ (SOLE WRITER: Allocator)<br/>writer-only DDL · idempotency-first commit_directive_and_notify<br/>3-phase external actuation + resolve · SPEND_OVERLAP checkpoint"]
+    DB[("engine.sqlite3 (17 alloc_* tables)<br/>policy · look_state (+loop/spend_seen/ladders_rev/budget_rev)<br/>queue (+ledgers) · holds+blockers · spikes+programs+families<br/>ladders+rungs (tier+company_facing) · directives (ON DELETE SET NULL)<br/>actuations (policy_committed|mail_delivered|mail_failed|applied)<br/>price_runs+cells · artifacts · notices")]
+    Mail[("engine.sqlite3 msg_* outbox<br/>ONE (alloc, msg) transaction")]
+    Mirrors["Workflowy [ap:153CP4] & [ap:UM3CSW]<br/>STRICTLY ONE-WAY post-commit mirrors<br/>(per-page flock re-reads latest WAL generation)"]
     Ledger[("usage.sqlite + meters<br/>(read-only)")]
-    Overlay["Dan's status page [ap:153CP4] — the overlay<br/>YAML allocator-queue/2: class · care · hold · words · spikes<br/>read by parse_queue; edited by oc_allocator_queue"]
-    Pages["the seat-ladders page [ap:UM3CSW] and the statements pages<br/>seat_ladders/1: ladders by tier, roles, rules, cash_routes"]
-    Writer["Allocator.set_policy<br/>whole-row codecs, version CAS, event receipts"]
-    Policy[("engine.sqlite3<br/>alloc_program_policy + alloc_look_state<br/>the sole closure authority")]
-    Steer["the 🎛️ ALLOCATOR steer<br/>verb · lines · closed · seats · why"]
-    Conductor["the program's Conductor<br/>its ConductorState allocator: block<br/>(its own copy of the line, read by successors)"]
-    Start["every seat start (oc_seat.sh quick, dispatch)<br/>oc_launch.seed_allocator_policy writes the first policy row"]
-    Closed["Room.allocator → closed_families<br/>policy ∪ global look ∪ program look ∪ Neon validation<br/>exact provenance; unknown coverage refuses admission"]
-    Bands["read_bands: oc_posture --json --no-view --no-queue (about 2 s)"]
-    Ladder["read_ladder_policy: the page live,<br/>else the allocator's cached statements.json<br/>→ ladders, no_chinese, cash_routes"]
-    Step["step_down: a DeepSeek request → the coldest open pool<br/>(ladder order breaks ties; wall and closed skipped);<br/>else the next open rung"]
-    Seat["helper_seat / worker_seat · choose_seat · pick_standing<br/>the rung selection and its posture warning"]
-    Background["background_seat_policy.check_launch<br/>a standing or background role never starts Neon<br/>independent of posture and ladders"]
+    Room["Room.allocator* (ONE WAL read generation)<br/>present_core for closure · present_extended for 15 tables"]
+    Posture["oc_posture (build_posture · hold_release · spike_state)"]
+    EngineCallers["seats/policy (SQLite only) · switchboard/admission<br/>(SQLite queue+ladders; read_bands subprocess retained)"]
+    Start["seat starts: oc_seat_posture (overlay_scope=None)<br/>boom/Desk: oc_view_research (overlay_scope='boom')"]
+    Loop["deterministic look engine (oc_allocator_loop + undo)<br/>compile · demand · price · plan (Cap/Lookback/Enum refs)"]
+    Cockpit["oc_allocator_cockpit → Room.allocator_report (allocator_report/1)<br/>typed alloc_notices & alloc_artifacts; zero regex reparsing"]
+    Migrate["oc.sh room allocator import-w6 (ONE-TIME anti-clobber)<br/>isolated legacy YAML / crunch / actions.sqlite3 / state.json import"]
 
+    Keeper -->|"reconcile_step + prune_step"| Writer
     Keeper --> Agent
-    Agent --> Posture
+    Agent --> Writer
+    QueueCLI --> Writer
+    Migrate -.->|"one-time --apply"| Writer
+    Writer --> DB
+    Writer -->|"post-commit flock re-read"| Mirrors
+    DB --> Room
     Ledger --> Posture
-    Overlay --> Posture
-    Agent --> Overlay
-    Agent --> Writer --> Policy
-    Agent -->|"oc.sh steer --allocator (Mail)"| Steer --> Conductor
-    Start --> Closed
-    Policy --> Closed
-    Start --> Bands
-    Start --> Ladder
-    Pages --> Ladder
-    Closed --> Step
-    Bands --> Step
-    Ladder --> Step
-    Step --> Seat
-    Seat --> Background
+    Room --> Posture
+    Room --> EngineCallers
+    Room --> Start
+    Room --> Loop
+    Ledger --> Loop
+    Loop -->|"commit_directive_and_notify · commit_look_checkpoint"| Writer
+    Writer --> Mail
+    Room --> Cockpit
 ```
 
-The agent's decision is judgement, not a solver: it keeps or closes families for a
-program, holds a program, sets a line cap or names role seats, and edits Dan's overlay
-through `oc_allocator_queue`, which rewrites one entry at a time by exact live search and
-replace and never reformats the page. Its line reaches a program in two pieces: the typed
-policy (what a start checks) and the `steer` in Mail (what the Conductor reads, and keeps
-in its own `allocator:` block for its successor). A program's launch, resume and seal keep
-the overlay in step through the same editor's lifecycle verbs — an entry ensured, a
-keep-hold re-dated, an entry removed on seal. A routine run clears only a pause the
-allocator itself set; Dan's or a Manager's pause stands.
+### The seventeen tables
 
-The posture is measured, not forecast: each fresh account window's line to the 95% aim, its
-1-hour and 6-hour burn, the ratio and the band (`cold` under 0.7 · `on line` 0.7–1.3 ·
-`hot` over 1.3 · `wall` when every login of a family is within 3 points of its switch
-line). Claude's line is its aim less Dan's 10-point daily buffer, a stated `spikes:` entry
-lowers it, and a meter older than 15 minutes is unknown — never room, never a band. Neon is
-the stated exception: its steady-state meter is hourly by design, so a reading up to 60
-minutes old is healthy.
+`alloc_program_policy` and `alloc_look_state` are the two core tables every seat start already read;
+the other fifteen are the extended generation, present only on an admitted store
+(`imported_w6_at IS NOT NULL`): `alloc_queue`, `alloc_holds`, `alloc_hold_blockers`, `alloc_spikes`,
+`alloc_spike_programs`, `alloc_spike_families`, `alloc_ladders`, `alloc_ladder_rungs`,
+`alloc_directives`, `alloc_directive_seats`, `alloc_actuations`, `alloc_price_runs`,
+`alloc_price_cells`, `alloc_artifacts`, `alloc_notices`. Enumerations are SQL `CHECK`s that accept
+exactly the named values (`run|pause|halt|stop`, `planned|submitted|sent|not_sent|uncertain|failed|skipped`,
+`policy_committed|mail_delivered|mail_failed|applied|pending|superseded|not_applicable|failed`, …),
+and no SQL in the schema or its readers uses `json_extract`.
 
-`Room.allocator` is one read of the store plus posture's shared meter-to-family mapping:
-the policy's closed families, the global look's hard accounts, the program look's hard
-accounts and closed routes, and the Neon validation closure, each with its provenance
-label; an unknown meter, absent table or failed validation returns explicit
-`unknown_coverage`, and the start refuses instead of admitting. `closed_families` in
-`oc_seat_posture` raises on that unreadable answer before any admission: there is no
-Workflowy, state-file or last-known-closure fallback.
+### Who may write
 
-The start-side reads are advisory except the closure. `read_bands` runs posture as a
-subprocess, `read_ladder_policy` reads the ladder page or the allocator's compiled
-`statements.json`, and `step_down` takes the coldest open DeepSeek pool, ladder order
-breaking ties, skipping walls and closed families; an unknown band never becomes a wall.
-An explicit `--model` on a start pins a pool unless the program's line closes it, and
-`OC_SEAT_POSTURE=off` skips the check. Company-facing programs exclude Chinese models
-through the ladder policy's `rules.no_chinese`. Standing and background launchers
-additionally exclude Neon — `check_launch` refuses it for a standing or background role
-row or launcher stamp before any launch effect, including programless fleet passes and
-helpers of background parents, and `pick_standing`/`choose_seat` skip old Neon rungs. That
-is the temporary hard-coded policy, not a standing-agent registry; ordinary program
-workers, Conductors and human Manager conversations are unchanged.
+`scripts/engine/alloc/store.py` is the only writer: the `Store` authorizer accepts an `alloc_*`
+statement from the `alloc` module alone, so no script, App path or agent can reach a table directly.
+Every mutation is a `BEGIN IMMEDIATE` transaction that carries its own witnesses: row `version` CAS
+for CLI writers, the monotonic `ladders_revision` / `budget_revision` for ladder and budget edits, and
+`expected_queue_version` / `expected_hold_id` (with `None` meaning "no active hold") for the loop.
 
-`config/claude-crunch.json` is read at use time from the newest published main, and one
-of its keys touches a ladder: `claude_crunch.ladders` replaces a named role ladder whole
-for the boom and Desk start choices. It never reaches `read_ladder_policy`, so the crunch
-does not narrow an ordinary helper's rung list; its `desk_reports_auto`, `memory_seats`
-and `sealed_models` switches belong to their own topics.
+### Reads
 
-## The deterministic look engine (installed on demand)
+`Room.allocator_*` answers every question from exactly one read-only WAL snapshot: `allocator_queue`,
+`allocator_holds`, `allocator_spikes`, `allocator_ladders`, `allocator_directives`,
+`allocator_actuations`, `allocator_price_runs`, `allocator_artifacts`, `allocator_notices`,
+`allocator_loop_state` and `allocator_report`. `present_core` keeps `Room.allocator(P)` green across a
+cutover window; `present_extended` fails closed with `CoverageError` (exit 5) rather than inventing an
+empty answer. `allocator_artifacts` re-hashes every file it returns and refuses a mismatch.
 
-```mermaid
-flowchart LR
-    Run["oc.sh allocator run<br/>or its 15-minute user timer (timer)"]
-    Live["read_live: statements (oc_allocator_statements, else statements.json)<br/>ledger telemetry and prices (allocator_telemetry, allocator_providers)<br/>windows (allocator_windows), Room execution (room_execution)"]
-    Problem["build_problem, then demand (oc_allocator_demand)<br/>observe: Room.programs + Room.sessions; planned_running separate, paused honored"]
-    Decide["decide (loop) / solve (oc_allocator_plan)<br/>two stages, ties, seat caps, Extras"]
-    Grammar["compose_steer — the locked ALLOCATOR grammar<br/>(parse_steer is its exact inverse, tested only)"]
-    Act["allocator_actuation: format_steer · send_steer<br/>count_lines · dry_run_start"]
-    Journal[("actions.sqlite3 journal + looks/*.json")]
-    State[("state.json + cockpit.txt<br/>planning and display only, never closure authority")]
-    Policy[("alloc_program_policy + alloc_look_state<br/>sole live closure authority")]
-    Mail[("msg_* outbox, one literal (alloc, msg) transaction")]
-    Program["the program's Conductor (the steer)"]
-    Cockpit["oc.sh allocator status · why · what-if<br/>pools cockpit; correction → allocator_statements"]
+### Keeper: quiet-system care
 
-    Run --> Live --> Problem --> Decide
-    Problem -->|"Allocator.record_look (closures)"| Policy
-    Decide --> Grammar --> Act
-    Act -->|"Allocator.set_policy_and_notify"| Policy
-    Act --> Mail --> Program
-    Decide --> Journal
-    Decide --> State
-    State --> Cockpit
-    Policy --> Cockpit
-```
+`Keeper.run_pass` calls `Allocator.reconcile_step` (a no-op until write admission) to release due `at`
+holds, `sealed` holds whose blockers are all sealed and `resume` holds whose card resumed, advance
+`pending → late → expired` spikes, settle steer actuations truthfully from the outbox
+(`policy_committed → mail_delivered | mail_failed`, the latter keeping the policy enforced and raising
+a `steer_mail_failed` notice) and clear sealed-program notices. A bounded `alloc:retention` slot runs
+`Allocator.prune_step` (at most 50 rows per table per pass) and artifact file unlinking runs only in
+the detached `oc.sh room allocator reclaim-artifacts`.
 
-Policy and look tables are initialized only by writers. A read uses `Store.reader` and
-checks table presence; absent storage or failed validation returns explicit
-`unknown_coverage` (CLI exit 5), never an empty closure. An absent policy row on admitted
-tables uses active defaults and still includes the global look. Look accounts use
-posture's shared meter-to-family mapping, including `openrouter` cash caps; an unknown
-meter fails closed rather than closing unrelated families. `oc.sh room allocator set
-PROGRAM` patches a policy with optional version CAS and `--source`; `allocator
-import-legacy --dry-run|--apply` is a one-time idempotent cutover of the legacy
-`allocator:` blocks and the old `state.json`, loud on malformed active YAML, and
-steady-state readers never call it.
+### Mirrors are one way
 
-An acting steer is one commit: `Allocator.set_policy_and_notify` writes the policy row and
-`Mail.send(tx=tx)` in one literal `("alloc", "msg")` outbox transaction, behind
-`Mail.require_live`, so a failure rolls both tables back and no launcher subprocess, native
-message write or post-send policy receipt exists to half-succeed. The look's own record is
-`state.json` (mode, allocation, display) and `actions.sqlite3` (the recovery journal, with
-`looks/*.json` backfilled once), both under
-`~/.local/state/opencode-companion/allocator/` beside `settings.json`, `statements.json`
-and `cockpit.txt`; none of them is closure authority. `oc_allocator_cockpit` renders from
-the recorded problem and the saved state, `correct` forwards exactly one pin or hold to the
-statements writer, and publication to a Workflowy cockpit node happens only when the
-statements launcher is asked. `oc.sh allocator check --allocation FILE` re-projects the
-allocation in force against fresh meters and running sessions and reports whether a look is
-needed (exit 0 nothing, 10 look). `allocator_stability` and `oc_allocator_replay` re-run
-saved looks and frozen history; they never act.
+The queue page `[ap:153CP4]` and the seat-ladders page `[ap:UM3CSW]` are rendered from a committed
+generation and pushed strictly after the transaction: a per-page `flock` outside SQLite re-reads the
+latest WAL generation, stamps `mirror_generation`, releases the snapshot, and only then awaits the
+Workflowy edit. A failed push returns `mirror_synced: false` and never rolls back SQLite; nothing
+reads a mirror back except the one explicit `import-w6`.
 
-## Inputs and outputs
+### External actuations in three witnessed phases
 
-| Component | Reads | Writes |
-|---|---|---|
-| `engine/alloc/store.py` (`Allocator`) | `engine.sqlite3` alloc tables, Mail | `alloc_program_policy`, `alloc_look_state`, `msg_*` in one `(alloc, msg)` transaction; never initializes on a read |
-| `engine/room.py` (`Room.allocator`) | the alloc tables, posture's meter mapping, Neon validation | nothing |
-| `oc_posture` | usage ledger, logins, spend, the status-page overlay | stdout only (its Neon reader may update a scalar-only file cache) |
-| `oc_allocator_queue` | Dan's status page [ap:153CP4] (`allocator_queue/2`, `spikes`) | that page's entries, one at a time; lifecycle add/remove; stdout for `show`/`check` |
-| `oc_allocator_statements` | the ladders page [ap:UM3CSW], the queue page, the cockpit node, `Room.policy` | those pages by exact-key YAML edits; `settings.json`, `statements.json` (last good) |
-| `oc_allocator_compile` | `statements.json` or the pages, agent files, `config/native-quick-workers.json` | compiled programs and `ladder_policy` (stdout / caller) |
-| `oc_allocator_demand` | a compiled problem and its demand report | the caller's per-look copy only |
-| `oc_allocator_price` / `oc_allocator_plan` | a priced problem | priced plans, solutions (stdout / JSON) |
-| `oc_allocator_loop` | statements (the overlay through them), ledger, prices, Room execution | `alloc_*` through `Allocator`, Mail steers, `state.json`, `actions.sqlite3`, `looks/*.json`, `cockpit.txt` |
-| `allocator_actuation` | one decision | the policy row and its Mail message through `Allocator`; no send of its own |
-| `oc_allocator_cockpit` | the recorded problem, saved state, compiled statements | stdout; no writes |
-| `allocator_status` | usage ledger (ro), running sessions | stdout / JSON, the local cockpit file; nothing else |
-| `allocator_telemetry` | the usage ledger | reports; an explicit forecast table only when asked |
-| `allocator_windows` | one usage reading | the caller's window list |
-| `allocator_providers` | `config/allocator-providers.json` | nothing (per-process cache) |
-| `oc_seat_posture` | posture `--json`, the ladder page or compiled `statements.json`, `Room.allocator` | the chosen agent; no closure cache |
-| `oc_seat` / `oc_optimizer` / `oc_launch` | `Room.allocator`, bands, ladder policy | the started seat; `seed_allocator_policy` writes one policy row |
-| `background_seat_policy` | the launch stamp | nothing; refuses Neon |
-| `claude_crunch` | `config/claude-crunch.json` at use time | nothing |
-| `oc_allocator_agent` | the engine's seats role (`config/standing_roles.toml`) | the role's holder and wake record |
+A live `start` or `login_switch` is never just a subprocess call. Phase 1 writes the intent
+(`begin_external_actuation`) with the whole generation as its witnesses and the calling look's own
+`proc_witness`. Phase 2 spawns the real child in its own session (`start_new_session=True`) and,
+before waiting on it, commits the child's pid, its process-group id, start ticks and boot id
+(`attach_external_child`). Phase 3 records the honest outcome (`finish_external_actuation`). A crash
+anywhere in that window leaves `submission_state='submitted'`, which becomes `'uncertain'` on the next
+look; `actuation resolve` refuses fail-closed while the owner or the child's whole process group is
+alive, verifies a witnessed group dead (`child_dead_verified`) before unlocking, and demands the
+explicit `--override-uncertainty` only when no child was ever witnessed.
+
+### The look and its atomic checkpoint
+
+`perform_look` captures one pre-`decide` snapshot of every generation it will witness, settles a
+crashed look's own external actuations first, records the look's closures, then decides. Each acting
+steer commits its directive revision, its normalized seat rungs, the policy change and the Mail
+message in ONE literal `("alloc", "msg")` transaction, idempotency first on
+`(directive_id, actuation_id, payload_sha256)`. The look's ledger, demand exposure, `last_look_id`,
+`look_at`, login stands, the ChatGPT period edge, the typed notices and the registered artifacts then
+commit LAST in one `commit_look_checkpoint`: the spend cursor moves only there, so a crash before it
+re-scans `[watermark − SPEND_OVERLAP_SECONDS, now]` and charges a late-priced call exactly once.
+
+### The cockpit reads one typed report
+
+`oc_allocator_cockpit` renders `allocator_report/1` from `Room.allocator_report`, and reads its
+attention, notes and recommendations from typed `alloc_notices` rows (`scope`, `code`, `severity`,
+`headline`, `detail`) — never by reparsing prose. `why` and `what-if` read the same report plus the
+look's own registered `look_record` and `problem_input` artifacts, verifying each SHA-256. A missing
+artifact is reported; a stale sibling file is never consulted.
+
+### Retired
+
+`parse_steer`, the `actions.sqlite3` journal (`open_action_journal`, `ActionHistory`), steady-state
+`state.json` / `statements.json` / `settings.json` authority, `.problem.json` sibling guessing,
+pipe-packed solver keys, `"80%"` cap slicing, the `([hd])(\d+)` lookback regex and the cockpit's
+`_attention` / `_note_lines` reparsers. Their data, where it still matters, arrives through the one
+`import-w6` and never again.

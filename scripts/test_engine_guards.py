@@ -105,11 +105,19 @@ def _f2_retired_closure_readers(scripts):
     return found
 
 
-def test_alloc_package_registration_and_zero_json_selection():
+def test_alloc_package_registration_and_zero_json_selection(tmp_path):
+    from engine.alloc import schema
     from engine.store import MODULES
     assert "alloc" in MODULES and OWNERS["alloc"] == "alloc"
+    assert len(schema.ALLOC_CORE_TABLES) == 2 and len(schema.ALLOC_TABLES) == 17
     for path in python_files(ENGINE / "alloc"):
         assert "json_extract" not in path.read_text(encoding="utf-8").lower(), path
+    assert not any("json_extract" in table.lower() for table in schema.ALLOC_TABLES)
+    with Store.open(tmp_path / "engine.sqlite3") as store:
+        schema.ensure(store)
+        created = {row["name"] for row in store.read(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'alloc\\_%' ESCAPE '\\'")}
+        assert created == set(schema.ALLOC_TABLES), sorted(set(schema.ALLOC_TABLES) ^ created)
 
 
 def test_mark_package_registration_and_zero_json_extract(tmp_path):

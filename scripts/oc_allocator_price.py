@@ -21,7 +21,7 @@ import statistics
 import sys
 
 from oc_allocator import MIN_SEAT_HOURS, RULES, model_family, AGENTS_DIR, _is_num
-from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, state_dir, compile_programs
+from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, state_dir, compile_programs, compile_from_room
 from allocator_windows import has_paced_line
 from engine.alloc.models import Cap, Lookback, PriceCell, cap_limit_amount, parse_cap
 
@@ -1394,7 +1394,7 @@ def option_ratios(program: dict, context: dict) -> dict:
                 cell[window["id"]] = {k: rate[k] for k in ("mean", "p90", "label")}
                 if rate["fallback"]:
                     fallbacks.add(rate["fallback"])
-            prices[f"{seat['seat']}|{name}"] = cell
+            prices[(seat["seat"], name)] = cell
             measured = (context.get("speed") or {}).get(seat["seat"])
             speed[seat["seat"]] = measured if measured is not None else {"value": 1.0, "label": "prior"}
     return _rounded({"options": options, "prices": prices, "speed": speed, "fallbacks": sorted(fallbacks)})
@@ -1466,11 +1466,50 @@ def _text(tag, *, all_windows=False):
     return "\n".join(lines)
 
 
+def _saved_look():
+    """The newest committed look's evaluator context and record, strictly from Room and its artifact rows."""
+    from engine.room import Room
+    missing = "No saved evaluator look exists yet; use allocator run or an explicit --context FILE."
+    try:
+        room = Room.open()
+    except Exception as error:  # no store, no schema, no admission: the same honest refusal
+        raise ValueError(missing) from error
+    try:
+        answer = room.allocator_report()
+        report = answer.get("data") or {}
+        rows = ((room.allocator_artifacts(look_id=report.get("look_id"), artifact_kind="look_snapshot",
+                                         limit=1).get("data") or {}).get("items") or [])
+        if not rows:
+            rows = ((room.allocator_artifacts(artifact_kind="look_snapshot", limit=1).get("data") or {})
+                    .get("items") or [])
+    finally:
+        room.store.close()
+    if not rows:
+        raise ValueError(missing)
+    path = Path(rows[0]["path"])
+    try:
+        look = json.loads(path.read_text(encoding="utf-8"))
+        context = look["evaluator_context"]
+    except (OSError, ValueError, KeyError) as error:
+        raise ValueError(missing) from error
+    return context, look, path
+
+
+def _statements_document():
+    """The live allocator statements through their one launcher owner; no stored statements file is read."""
+    from allocator_actuation import _invoke
+    result = _invoke(["allocator_statements", "read"])
+    if result.get("exit_code") not in (0, None):
+        raise ValueError((result.get("stderr") or result.get("stdout") or result.get("error")
+                          or "the allocator statements are unreadable").strip())
+    return json.loads(result.get("stdout") or "{}")
+
+
 # @beacon[
 #   id=oc-allocator-price@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Resolves saved look and sidecar paths before pricing recorded seats through the shared cockpit projection; labels first-seat fallbacks and preserves explicit plans and complete local text or JSON.,
+#   comment=Prices recorded seats from the newest committed look read through Room and its look_snapshot artifact, never a state or statements sidecar; a program absent from the context compiles from Room, class and care sweeps take the recorded statements or read the live ones through their launcher owner, and explicit plans plus the complete local text or JSON stay unchanged.,
 # ]
 def main(argv=None):
     """Price recorded choices and their resolved sidecars, preserving explicit plans and the evaluator."""
@@ -1491,19 +1530,11 @@ def main(argv=None):
         if args.context:
             context = json.loads(Path(args.context).read_text(encoding="utf-8"))
         else:
-            try:
-                state = json.loads((state_dir() / "state.json").read_text(encoding="utf-8"))
-                path = Path(state["last_allocation"])
-                path = path if path.is_absolute() else state_dir() / path
-                look = json.loads(path.read_text(encoding="utf-8"))
-                context = look["evaluator_context"]
-            except (OSError, KeyError) as error:
-                raise ValueError("No saved evaluator look exists yet; use allocator run or an explicit --context FILE.") from error
+            context, look, path = _saved_look()
         context.update(runs=args.runs, seed=args.seed)
         program = _program({"program": args.program}, context)
         if not program:
-            saved = json.loads((state_dir() / "statements.json").read_text(encoding="utf-8"))
-            compiled = compile_programs(saved, {}, str(AGENTS_DIR))
+            compiled = compile_from_room()
             program = next(p for p in compiled["programs"] if p["key"] == args.program)
             context["program"] = program
         plan, plan_label = None, None
@@ -1560,8 +1591,8 @@ def main(argv=None):
                 plans.append(variant)
             if "care" in axes or "class" in axes:
                 source = context.get("statements")
-                if source is None and (state_dir() / "statements.json").exists():
-                    source = json.loads((state_dir() / "statements.json").read_text(encoding="utf-8"))
+                if source is None:
+                    source = _statements_document()
                 if source is not None:
                     variants = {}
                     for variant in plans:

@@ -1039,7 +1039,7 @@ def _allocator_sub(room, args, target):
             async with WorkflowyHTTP() as wf:
                 for kind, text in texts.items():
                     try:
-                        await wf.edit_note(alloc_render.MIRROR_HANDLES[kind], note=text)
+                        await alloc_render._push_note(wf, alloc_render.MIRROR_HANDLES[kind], text)
                         pushed[kind] = True
                     except Exception as error:  # noqa: BLE001 — a mirror failure is said, never rolled back
                         pushed[kind] = f"{type(error).__name__}: {error}"

@@ -171,6 +171,21 @@ def render_ladders_mirror(snapshot: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+# @beacon[
+#   id=engine-alloc@push_note,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Publish one one-way mirror note through whichever node writer the client has: edit_note when present, else the node.edit call with diff=none, awaiting either form; a failed push is the caller's to report and never rolls SQLite back.,
+# ]
+async def _push_note(wf, handle: str, text: str):
+    """Write one mirror page through the live client's own node-edit surface."""
+    if hasattr(wf, "edit_note"):
+        pushed = wf.edit_note(handle, note=text)
+    else:
+        pushed = wf.call("node", "edit", {"node_handle": handle, "note": text, "diff": "none"})
+    return await pushed if inspect.isawaitable(pushed) else pushed
+
+
 async def _sync(store, wf, *, kind: str, handle: str) -> dict:
     """Take the page's flock, re-read the latest committed generation, release SQLite, then push outside any transaction."""
     _require_admitted(store)
@@ -195,9 +210,7 @@ async def _sync(store, wf, *, kind: str, handle: str) -> dict:
     finally:
         os.close(fd)
     try:
-        pushed = wf.edit_note(handle, note=text)
-        if inspect.isawaitable(pushed):
-            pushed = await pushed
+        await _push_note(wf, handle, text)
     except (OSError, RuntimeError) as error:
         return {"mirror_synced": False, "handle": handle, "error": str(error)}
     except Exception as error:  # noqa: BLE001 — a Workflowy client's own failure keeps SQLite committed and says so

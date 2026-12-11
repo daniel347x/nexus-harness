@@ -35,6 +35,10 @@ ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = stable_entry("scripts/oc.sh", origin=__file__)
 UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
 SPEND_OVERLAP_SECONDS = 2 * 3600
+# One spawned allocator effect reaches its own first instruction after Popen returns; its witness is
+# recorded only once that settle has elapsed, bounded far below any launcher timeout.
+SPAWN_SETTLE_SECONDS = 0.35
+SPAWN_SETTLE_MILLISECONDS = 5
 
 
 class _TimedInputs(dict):
@@ -54,8 +58,26 @@ def _timed(timings, name, reader, *args, **kwargs):
         timings[name] = time.perf_counter() - started
 
 
+def _json_key(key):
+    """One mapping key as JSON text: a typed price pair becomes its own two-part text at this disk boundary."""
+    if isinstance(key, str):
+        return key
+    if isinstance(key, (tuple, list)):
+        return "|".join(str(part) for part in key)
+    return str(key)
+
+
+def _jsonable(value):
+    """Data with every typed mapping key spelled as JSON text, so a look audit file round-trips."""
+    if isinstance(value, dict):
+        return {_json_key(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
 def canonical(value):
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
+    return json.dumps(_jsonable(value), sort_keys=True, ensure_ascii=False, allow_nan=False,
                       separators=(",", ":"))
 
 
@@ -138,6 +160,30 @@ def defaults(programs):
 
 def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _price_parts(key):
+    """One native-price key as (seat, ladder): a typed pair, or the pre-P5 text form for old fixtures."""
+    if isinstance(key, (tuple, list)):
+        parts = tuple(str(part) for part in key)
+        return parts[0], (parts[1] if len(parts) > 1 else "")
+    head, sep, rest = str(key).partition("|")
+    return head, rest
+
+
+def _price_entry(prices, seat, ladder):
+    """One seat's window cells for one ladder; the typed pair first, a stored text key only for old fixtures."""
+    entry = (prices or {}).get((seat, ladder))
+    if entry is None:
+        entry = (prices or {}).get(f"{seat}|{ladder}")
+    return entry or {}
+
+
+def _split_pair(key):
+    """One 'seat|account' identity as its two parts; partition keeps a multi-part account intact."""
+    text = str(key)
+    head, sep, tail = text.partition("|")
+    return (head, tail) if sep else (text, "")
 
 
 def epoch(value):
@@ -284,7 +330,7 @@ def chatgpt_same_plan_priors(prices, windows, programs=None):
             abs(levels.index(s.partition("@")[2]) - rank), s), default=None)
     def prior_label(label, same_seat):
         return "prior" if same_seat and label in {"measured", "prior"} else "unmeasured"
-    requested = {key.split("|", 1)[0] for p in result.get("programs", {}).values()
+    requested = {_price_parts(key)[0] for p in result.get("programs", {}).values()
                  for key in p.get("prices", {})}
     for p in (programs or {}).get("programs", []):
         requested.update(s["seat"] for b in list(p["ladders"].values()) +
@@ -323,13 +369,15 @@ def chatgpt_same_plan_priors(prices, windows, programs=None):
         scale = target_m / source_m if source_m else 1
         transfers, missing = [], []
         for target_key, target in cells.items():
-            seat, _, ladder = target_key.partition("|")
+            seat, ladder = _price_parts(target_key)
             for wid, source_wid in work_windows.items():
                 if number(target.get(wid, {}).get("mean")):
                     continue
-                candidates = {name.partition("|")[0]: value[source_wid]
-                              for name, value in cells.items() if name.partition("|")[2] == ladder and
-                              number(value.get(source_wid, {}).get("mean"))}
+                candidates = {}
+                for name, value in cells.items():
+                    cand_seat, cand_ladder = _price_parts(name)
+                    if cand_ladder == ladder and number(value.get(source_wid, {}).get("mean")):
+                        candidates[cand_seat] = value[source_wid]
                 source_seat = nearest(seat, candidates)
                 if not source_seat:
                     if wid in target:
@@ -341,7 +389,7 @@ def chatgpt_same_plan_priors(prices, windows, programs=None):
                                "label": prior_label(source.get("label"), source_seat == seat),
                                "prior_from": source_wid, "prior_source_seat": source_seat,
                                "basis": f"same-plan prior from {source_wid}, {source_seat}; no own-account fit"}
-                transfers.append(f"{target_key} from {source_seat}")
+                transfers.append(f"{seat}|{ladder} from {source_seat}")
         notes = p.setdefault("notes", [])
         for text in (
                 f"chatgpt:work uses personal's same-plan prior for {len(transfers)} native price cells; "
@@ -453,7 +501,7 @@ def build_problem(windows, programs, prices, state, now):
                        if r.get("program") == p.get("program")}
         for ladder, block in p["ladders"].items():
             for seat in block.get("seats", []):
-                target = native_prices.setdefault(f"{seat['seat']}|{ladder}", {})
+                target = native_prices.setdefault((seat["seat"], ladder), {})
                 for w in adapted:
                     if not window_scope_matches(w, seat["seat"]):
                         continue
@@ -493,7 +541,7 @@ def build_problem(windows, programs, prices, state, now):
                                        "basis": "Stage 1 native mean; no measured rate variance"}
         evaluator = importlib.import_module("oc_allocator_price")
         context = {**prices.get("context", {}), "rates": prices.get("rates", {}),
-                   "multipliers": {f"{p.get('key')}|{account}": value for account, value in multipliers.items()}}
+                   "multipliers": {(p.get("key"), account): value for account, value in multipliers.items()}}
         # Existing finite cells, including priors and explicit zeros, are exact
         # edit boundaries. Only missing applicable native cells are bootstrapped.
         blocks = [(name, block) for name, block in p["ladders"].items()]
@@ -501,7 +549,7 @@ def build_problem(windows, programs, prices, state, now):
                       for role, block in p.get("role_overrides", {}).items())
         for ladder, block in blocks:
             for seat in block.get("seats", []):
-                target = native_prices.setdefault(f"{seat['seat']}|{ladder}", {})
+                target = native_prices.setdefault((seat["seat"], ladder), {})
                 routes = {r.get("pool") for r in seat.get("routes", [])}
                 for w in adapted:
                     if (routes and not routes & {w["pool"], w["account"]} or
@@ -563,7 +611,10 @@ def build_problem(windows, programs, prices, state, now):
                     start = period_start(w, now, saved.get("credit_resets", {}).get(wid))
                     if start is None:
                         start = saved.get("credit_period_starts", {}).get(wid)
-                    if start is None or not number(call.get("timestamp")) or call["timestamp"] >= start:
+                    # A selected call inside this look's overlap scan is this look's debit even when it
+                    # predates the window's current period start: the overlap re-read exists for exactly that.
+                    if (start is None or not number(call.get("timestamp")) or call["timestamp"] >= start
+                            or call["timestamp"] >= now - SPEND_OVERLAP_SECONDS):
                         p["measured_spend"][wid] = p["measured_spend"].get(wid, 0) + call["cost"]
                         if independent:
                             p["overhead_spend"][wid] = p["overhead_spend"].get(wid, 0) + call["cost"]
@@ -631,7 +682,7 @@ def build_problem(windows, programs, prices, state, now):
             if (session.get("pool") not in {w["account"], w["pool"]} or
                     not window_scope_matches(w, seat["seat"])):
                 continue
-            cell = p["prices"].get(f"{seat['seat']}|{ladder}", {}).get(w["id"])
+            cell = _price_entry(p.get("prices"), seat["seat"], ladder).get(w["id"])
             if cell is None or cell.get("label") == "unmeasured" or not number(cell.get("mean")):
                 unknown_flights.add(session.get("sid"))
                 continue
@@ -935,6 +986,17 @@ def overrun_seats(p, window, windows, saved):
     return sorted(current or saved.get("overhead_seats", {}).get(window["id"], []))
 
 
+def _cap_amount(ceiling, limit):
+    """Dan's cap as a native amount through the one typed Cap model; None when either side is unreadable."""
+    if not number(limit):
+        return None
+    from engine.alloc.models import cap_limit_amount, parse_cap
+    try:
+        return cap_limit_amount(parse_cap(ceiling), limit)
+    except (ValueError, TypeError):
+        return None
+
+
 # @beacon[
 #   id=oc-allocator-loop@apply_rules,
 #   slice_labels=opc-allocator,
@@ -1061,14 +1123,14 @@ def apply_rules(problem, state, *, hard_accounts=None, watch_accounts=None):
             spent = saved.get("cap_spend", {})
             for pool, ceiling in cap.items():
                 relevant = [w for w in windows if w["pool"] == pool and dated(w)]
-                reached = (any(spent.get(w["id"], 0) >= float(str(ceiling).rstrip("%")) *
-                               (w["limit"] / 100 if str(ceiling).endswith("%") else 1)
-                               for w in relevant))
+                amounts = {w["id"]: _cap_amount(ceiling, w["limit"]) for w in relevant}
+                reached = any(amounts[w["id"]] is not None and spent.get(w["id"], 0) >= amounts[w["id"]]
+                              for w in relevant)
                 if reached:
                     rule.update(pause="cap", until=None, why=f"Dan's {pool} cap is reached; needs you")
-                    rule["binding_windows"] = [w["id"] for w in relevant if
-                        spent.get(w["id"], 0) >= float(str(ceiling).rstrip("%")) *
-                        (w["limit"] / 100 if str(ceiling).endswith("%") else 1)]
+                    rule["binding_windows"] = [w["id"] for w in relevant
+                                               if amounts[w["id"]] is not None
+                                               and spent.get(w["id"], 0) >= amounts[w["id"]]]
         if not rule.get("pause"):
             binding_accounts = active_accounts(p, windows)
             total_delta = {w["id"]: credit.get(w["id"], 0) - baseline.get(w["id"], 0)
@@ -1170,7 +1232,7 @@ def apply_rules(problem, state, *, hard_accounts=None, watch_accounts=None):
 
 
 def price_cell(p, seat, ladder):
-    return p.get("prices", {}).get(f"{seat['seat']}|{ladder}", {})
+    return _price_entry(p.get("prices"), seat["seat"], ladder)
 
 
 def login_expiry(windows, account):
@@ -1877,7 +1939,7 @@ def cost_profile(p, row, windows, hours=1, *, trusted=False):
             for w in windows:
                 if not choice_uses_window(p, row, ladder, seat, block, w, windows):
                     continue
-                cell = p.get("prices", {}).get(f"{seat['seat']}|{ladder}", {}).get(w["id"])
+                cell = _price_entry(p.get("prices"), seat["seat"], ladder).get(w["id"])
                 if (cell is not None and number(cell.get("mean")) and
                         not (trusted and cell.get("label") == "unmeasured")):
                     high = cell.get("p90") if number(cell.get("p90")) else cell["mean"]
@@ -1939,7 +2001,7 @@ def choice_uses_window(p, row, ladder, seat, block, window, windows):
         return False
     routes = [r for r in routes_for(p, ladder, windows, block) if r["seat"] == seat.get("seat")]
     return any(r["account"] == window["account"] for r in routes) if routes else (
-        window["id"] in p.get("prices", {}).get(f"{seat.get('seat')}|{ladder}", {}))
+        window["id"] in _price_entry(p.get("prices"), seat.get("seat"), ladder))
 
 
 def uses_scoped_window(p, window, windows, row=None):
@@ -2697,84 +2759,41 @@ def summary_headline(rows, needs):
 #   id=oc-allocator-loop@compose_steer,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Composes the one locked ALLOCATOR grammar by role, carrying sensitive-piece payloads losslessly as JSON; the only writer of a steer's text, and it never sends a message.,
+#   comment=Composes the one locked display line by converting the §6.8 change dictionary into a typed DirectiveRecord and its ordered seat rungs and delegating strictly one-way to engine.alloc.render.compose_steer; nothing parses the result back, so the prose is never authority.,
 # ]
 def compose_steer(change):
-    """Canonical §6.8 change dictionary; parse_steer is its exact inverse.
+    """Canonical §6.8 change dictionary rendered strictly one-way as a typed directive.
 
     Required keys: verb, words, program, why, look (UTC minute string).
     Optional keys: lines, held_by_dan, seats (role expression -> agent rows),
     audit_level, conductor, until, sensitive. An omitted field means unchanged.
+    The returned text is display only: the Allocator's directive row is the record.
     """
-    fields = ["🎛️ ALLOCATOR", change["verb"], f"{change['words']} {change['program']}"]
-    if "lines" in change:
-        fields.append(f"lines {change['lines']}" + (" held by Dan" if change.get("held_by_dan") else ""))
-    if "seats" in change:
-        blocks = []
-        for roles, rows in sorted(change["seats"].items()):
-            blocks.append(roles + " " + " then ".join(
-                row["agent"] + (f" ×{row['lines']}" if "lines" in row else "") for row in rows))
-        fields.append("seats: " + "; ".join(blocks))
-    if "audit_level" in change:
-        fields.append(f"audit {change['audit_level']} from the next wave")
-    if "conductor" in change:
-        fields.append(f"conductor {change['conductor']} at the next handoff")
-    if "until" in change:
-        fields.append("until " + change["until"])
-    if "sensitive" in change:
-        fields.append("sensitive: " + json.dumps(change["sensitive"], ensure_ascii=True,
-                                                sort_keys=True, separators=(",", ":")))
-    return " · ".join([*fields, "why: " + change["why"], "look " + change["look"] + " UTC"])
-
-
-# @beacon[
-#   id=oc-allocator-loop@parse_steer,
-#   slice_labels=opc-allocator,
-#   kind=ast,
-#   comment=Parses every locked field including lossless sensitive-piece JSON back to the canonical change dictionary without acting on it; the exact inverse of compose_steer, exercised by the grammar's round-trip tests.,
-# ]
-def parse_steer(line):
-    match = re.fullmatch(
-        r"🎛️ ALLOCATOR · (run|pause|halt|stop) · (.*?) (\[ap:[A-Z0-9]+\])"
-        r"(.*?) · why: (.*) · look (\d{4}-\d\d-\d\d \d\d:\d\d) UTC", line)
-    if not match:
-        raise ValueError("not a §6.8 allocator line")
-    verb, words, program, body, why, look = match.groups()
-    change = {"verb": verb, "words": words, "program": program, "why": why, "look": look}
-    for field in body.split(" · "):
-        if not field:
-            continue
-        if field.startswith("lines "):
-            parsed = re.fullmatch(r"lines (\d+)( held by Dan)?", field)
-            if not parsed:
-                raise ValueError("malformed lines field")
-            change["lines"] = int(parsed[1])
-            if parsed[2]:
-                change["held_by_dan"] = True
-        elif field.startswith("seats: "):
-            seats = {}
-            for block in field[7:].split("; "):
-                # Agent names are technical atoms; roles are normally spaced prose.
-                parsed = re.fullmatch(r"(.+?) ([^\s;,]+(?: ×\d+)?(?: then [^\s;,]+(?: ×\d+)?)*)", block)
-                if not parsed:
-                    raise ValueError("malformed seats field")
-                rows = []
-                for item in parsed[2].split(" then "):
-                    agent, _, count = item.partition(" ×")
-                    rows.append({"agent": agent, **({"lines": int(count)} if count else {})})
-                seats[parsed[1]] = rows
-            change["seats"] = seats
-        elif field.startswith("audit ") and field.endswith(" from the next wave"):
-            change["audit_level"] = field[6:-19]
-        elif field.startswith("conductor ") and field.endswith(" at the next handoff"):
-            change["conductor"] = field[10:-20]
-        elif field.startswith("until "):
-            change["until"] = field[6:]
-        elif field.startswith("sensitive: "):
-            change["sensitive"] = json.loads(field[11:])
-        else:
-            raise ValueError(f"unknown allocator field: {field}")
-    return change
+    from engine.alloc.models import DirectiveRecord, DirectiveSeat
+    from engine.alloc.render import compose_steer as render_steer
+    seats, rank = [], 0
+    for roles, rows in sorted((change.get("seats") or {}).items()):
+        for row in (rows if isinstance(rows, list) else [rows]):
+            if not isinstance(row, dict) or not row.get("agent"):
+                continue
+            seats.append(DirectiveSeat(role_or_ladder=str(roles), rank_order=rank,
+                                       agent=str(row["agent"]), slot_count=int(row.get("lines") or 1)))
+            rank += 1
+    if change.get("conductor"):
+        seats.append(DirectiveSeat(role_or_ladder="conductor", rank_order=rank,
+                                   agent=str(change["conductor"]), slot_count=1))
+    why = str(change.get("why") or "")
+    if change.get("sensitive") is not None:
+        why += " sensitive: " + json.dumps(change["sensitive"], ensure_ascii=True, sort_keys=True,
+                                           separators=(",", ":"))
+    directive = DirectiveRecord(
+        verb=str(change["verb"]), program=str(change.get("program") or ""), why=why,
+        has_lines=1 if "lines" in change else 0, lines=change.get("lines"),
+        lines_held_by_dan=1 if change.get("held_by_dan") else 0,
+        has_audit_level=1 if change.get("audit_level") else 0, audit_level=change.get("audit_level"),
+        has_seats=1 if seats else 0,
+        has_wait=1 if change.get("until") else 0, wait_reason=str(change.get("until") or ""))
+    return render_steer(directive, seats)
 
 
 def _launch(arguments, text=None):
@@ -2966,32 +2985,106 @@ def semantic_action(kind, key, after, arguments):
     return digest({"kind": kind, "key": key, "after": after, "arguments": arguments})
 
 
-_ACTION_ORDER = "at, rank, ident, look, slot"
-_ACTION_DESC = "at DESC, rank DESC, ident DESC, look DESC, slot DESC"
+def _decoded(value, default):
+    """One stored JSON field as its value, tolerating a reader that hands back the encoded text."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return default
+    return value
 
 
-def _action_payload(db, row):
-    return json.loads(db.execute("SELECT payload FROM journal WHERE event = ?",
-                                 (row["event"],)).fetchone()[0]) if row else None
+def _serving_lines(row):
+    """One queue row's serving line count from its typed line columns."""
+    for name in ("lines_fixed", "lines_max", "lines_min"):
+        value = row.get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return int(value)
+    return 0
 
 
-def _action_head(db, family, subject):
-    return db.execute("SELECT * FROM heads WHERE family = ? AND subject = ?",
-                      (family, subject)).fetchone()
+def _directive_memory(seats):
+    """A directive's rungs as the loop's per-role seat choices, in fill order.
+
+    ``role_or_ladder`` is a role expression, not a ladder name, so it lands in ``role_seats``; the ladder
+    choices themselves are re-observed from the live sessions by ``observe``.
+    """
+    by_ladder, by_role = {}, {}
+    for seat in sorted(seats or (), key=lambda row: int(row.get("rank_order") or 0)):
+        label = str(seat.get("role_or_ladder") or "")
+        if not label or label == "conductor":
+            continue
+        agent = seat.get("agent")
+        chosen = {"agent": agent, "seat": agent, "lines": int(seat.get("slot_count") or 1)}
+        for role in (part.strip() for part in label.split(",")):
+            if role:
+                by_role[role] = chosen
+    return by_ladder, by_role
 
 
-def _refresh_action_head(db, family, subject):
-    """Maintain a bounded lookup, without discarding its historical facts."""
-    db.execute("DELETE FROM heads WHERE family = ? AND subject = ?", (family, subject))
-    db.execute("INSERT INTO heads SELECT * FROM facts WHERE family = ? AND subject = ? "
-               f"ORDER BY {_ACTION_DESC} LIMIT 1", (family, subject))
-
-
-def _action_fact(db, family, subject, row, rank=0):
-    db.execute("INSERT OR REPLACE INTO facts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-               (family, subject, row["look"], row["slot"], row["event"],
-                row["at"], rank, row["ident"]))
-    _refresh_action_head(db, family, subject)
+# @beacon[
+#   id=oc-allocator-loop@load_loop_state,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Rebuild the loop's control fields and each program's working memory from one Room read of engine.sqlite3 alone: the global look row (mode, freeze, acting-on, last look, login stands, the ChatGPT edge anchor and the spend cursor) plus every queue row's state, serving lines, hold pin, stand clock, ledger, exposure and its effective directive's seat rungs; a missing store is a first look, never a sidecar.,
+# ]
+def _load_loop_state(store=None):
+    """The loop's own state, read from engine.sqlite3 through Room; absent storage is a first look."""
+    from engine.room import Room
+    own = store is None
+    if own:
+        try:
+            room = Room.open()
+        except Exception:  # noqa: BLE001 — an absent store is a first look, not a failure
+            return initial_state()
+    else:
+        room = Room.over(store)
+    try:
+        loop = room.allocator_loop_state().get("data") or {}
+        look = loop.get("look") or {}
+        queue = (room.allocator_queue().get("data") or {}).get("items") or []
+        effective = {row.get("program"): row for row in
+                     (room.allocator_directives(disposition="effective", limit=200).get("data") or {})
+                     .get("items") or []}
+    finally:
+        if own:
+            room.store.close()
+    state = initial_state()
+    state.update(
+        mode=look.get("loop_mode") or "dry_run",
+        frozen=bool(look.get("loop_frozen")),
+        acting_on=[str(item) for item in _decoded(look.get("acting_on"), []) or []],
+        last_look_id=look.get("last_look_id"),
+        last_look_at=look.get("look_at"),
+        chatgpt_edge_anchor=look.get("chatgpt_edge_anchor"),
+        chatgpt_edge_reset_at=look.get("chatgpt_edge_reset_at"),
+        login_stands=dict(_decoded(look.get("login_stands"), {}) or {}),
+        spend_cursor={"at": look.get("spend_cursor_at"),
+                      "started_at": look.get("spend_started_at"),
+                      "seen": dict(_decoded(look.get("spend_seen"), {}) or {})})
+    for row in queue:
+        key = row.get("program") or row.get("queue_key")
+        if not key:
+            continue
+        seats, role_seats = _directive_memory((effective.get(row.get("program")) or {}).get("seats") or ())
+        state["programs"][key] = {
+            "queue_key": row.get("queue_key"), "program": row.get("program"),
+            "state": row.get("state") or "queued", "lines": _serving_lines(row),
+            "seats": seats, "role_seats": role_seats, "audit_level": row.get("audit_level"),
+            "since": row.get("stand_since") or 0, "last_steer_at": row.get("last_steer_at") or 0,
+            "line_change_at": row.get("line_change_at") or 0,
+            "start_attempted": bool(row.get("start_attempted")),
+            "started_root": row.get("started_root"),
+            "pinned_until": row.get("pinned_until"),
+            "pinned_directive_id": row.get("pinned_directive_id"),
+            "window_ledger": copy.deepcopy(row.get("window_ledger") or {}),
+            "demand_exposure": copy.deepcopy(row.get("demand_exposure") or []),
+            "credit_hours": {}, "line_credit_hours": {}, "cap_spend": {},
+            "logins": {}, "previous_allocation": None}
+    return state
 
 
 def _action_seat_change(after, before):
@@ -3001,277 +3094,100 @@ def _action_seat_change(after, before):
                 after.get("audit_level") != before.get("audit_level"))
 
 
-def _refresh_action_transitions(db, key, order):
-    """Only an edited steer and its successor can change an adjacent transition."""
-    rows = db.execute("SELECT * FROM facts WHERE family = 'steer' AND subject = ? "
-                      "AND (at, rank, ident, look, slot) >= (?, ?, ?, ?, ?) "
-                      f"ORDER BY {_ACTION_ORDER} LIMIT 2", (key, *order)).fetchall()
-    for row in rows:
-        previous = db.execute("SELECT * FROM facts WHERE family = 'steer' AND subject = ? "
-                              "AND (at, rank, ident, look, slot) < (?, ?, ?, ?, ?) "
-                              f"ORDER BY {_ACTION_DESC} LIMIT 1",
-                              (key, *(row[k] for k in ("at", "rank", "ident", "look", "slot")))).fetchone()
-        for family in ("line_transition", "seat_transition"):
-            db.execute("DELETE FROM facts WHERE family = ? AND subject = ? AND look = ? AND slot = ?",
-                       (family, key, row["look"], row["slot"]))
-        if previous:
-            after, before = _action_payload(db, row)["after"], _action_payload(db, previous)["after"]
-            if after.get("lines") != before.get("lines"):
-                _action_fact(db, "line_transition", key, row)
-            if _action_seat_change(after, before):
-                _action_fact(db, "seat_transition", key, row)
-        for family in ("line_transition", "seat_transition"):
-            _refresh_action_head(db, family, key)
-
-
-def _store_action(db, look, slot, action):
-    """Append an exact snapshot and update only its transactional lookup indexes."""
-    if not action.get("attempted"):
-        return
-    payload = canonical(action)
-    old = db.execute("SELECT * FROM facts WHERE family = 'key' AND look = ? AND slot = ?",
-                     (look, slot)).fetchone()
-    if old and db.execute("SELECT payload FROM journal WHERE event = ?",
-                          (old["event"],)).fetchone()[0] == payload:
-        return
-    old_tags = db.execute("SELECT family, subject FROM facts WHERE look = ? AND slot = ?",
-                         (look, slot)).fetchall()
-    db.execute("DELETE FROM facts WHERE look = ? AND slot = ?", (look, slot))
-    event = db.execute("INSERT INTO journal (look, slot, payload) VALUES (?, ?, ?)",
-                       (look, slot, payload)).lastrowid
-    row = {"look": look, "slot": slot, "event": event, "at": action["at"], "ident": action["id"]}
-    kind, key = action["kind"], action["key"]
-    tags = [("key", key, 0), ("known", action["id"], 0)]
+def _action_from_actuation(row, directives):
+    """One allocator action as the loop's action dictionary, rebuilt from its recorded actuation."""
+    kind = row.get("kind")
+    action = {"id": row.get("actuation_id"), "kind": kind, "key": row.get("subject"),
+              "words": "", "program": None, "at": row.get("at") or 0, "attempted": True,
+              "credit_at_change": copy.deepcopy(row.get("credit_at_change") or {}),
+              "line_credit_at_change": copy.deepcopy(row.get("line_credit_at_change") or {}),
+              "edge_anchor": row.get("edge_anchor"), "pool": row.get("pool") or "",
+              "decision_sequence": row.get("decision_sequence") or 0, "wait": None, "before": None}
+    detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+    action["why"] = str(detail.get("why") or "the recorded decision kept no reason")
+    action.setdefault("mode", row.get("mode") or "live")
+    action.setdefault("selected", row.get("selected_account") or "")
+    action.setdefault("target", row.get("target_account") or "")
+    action.setdefault("decision_kind", row.get("decision_kind") or "")
+    if row.get("submission_state") in ("planned", "not_sent", "skipped"):
+        action["receipt"] = {"delivery_state": "not sent"}
+        return action
     if kind == "steer":
-        tags.append(("steer_attempt", key, 0))
-        if action.get("receipt", {}).get("delivery_state") != "not sent":
-            tags.append(("steer", key, 0))
-            tags.extend(("after:" + field, key, 0) for field in action["after"])
-            if action.get("before") is not None:
-                tags.append(("before", key, 0))
-            if (action.get("before") or {}).get("lines") != action["after"].get("lines"):
-                tags.append(("line_change", key, 0))
-    if kind == "start" and action.get("real_attempt"):
-        tags.append(("start", key, 0))
-        if action.get("started_root") or started_root(action):
-            tags.append(("start_root", key, 0))
+        directive = directives.get(row.get("directive_id")) or {}
+        after = {}
+        if directive.get("has_lines"):
+            after["lines"] = directive.get("lines")
+        if directive.get("has_audit_level"):
+            after["audit_level"] = directive.get("audit_level")
+        _ladders, role_seats = _directive_memory(directive.get("seats") or ())
+        if role_seats:
+            after["role_seats"] = role_seats
+        action["after"] = after
+        action["receipt"] = {"delivery_state": {
+            "policy_committed": "pending", "mail_delivered": "delivered", "mail_failed": "failed",
+            "applied": "delivered", "superseded": "delivered"}.get(row.get("application_state"), "unknown"),
+            "message_id": row.get("message_id")}
+    elif kind == "start":
+        action["real_attempt"] = True
+        action["started_root"] = row.get("started_root")
+        action["receipt"] = {"delivery_state": "pending"}
+    elif kind == "login_switch":
+        action["decision_kind"] = row.get("decision_kind") or ""
+        action["selected"] = row.get("selected_account")
+        action["target"] = row.get("target_account")
+        action["receipt"] = {"delivery_state": "pending"}
+    if kind in ("login_notice", "overhead_notice"):
+        action["decision_kind"] = row.get("decision_kind") or detail.get("decision_kind") or ""
+        action["selected"] = row.get("selected_account") or detail.get("selected")
+        action["target"] = row.get("target_account") or detail.get("target")
+        action["decision_action_id"] = detail.get("decision_action_id")
+        action["why"] = detail.get("why") or ""
     if kind == "manager_notice":
-        tags.extend(("known", item["id"], 0)
-                    for item in action.get("recommendations", {}).values())
-        if action.get("notice_schema") == "allocator-manager-notice/1":
-            tags.append(("manager", "", action.get("sequence") or 0))
-    if kind == "login_switch" or kind == "login_notice" and action.get("decision_kind") == "recommendation":
-        tags.append(("login", action["pool"], action.get("decision_sequence", 0)))
-    if kind == "login_switch":
-        if number(action.get("edge_anchor")):
-            tags.append(("edge", "", 0))
-        if not _action_head(db, "known", "notice:" + action["id"]):
-            tags.append(("pending_switch", canonical([look, slot]), 0))
-    for family, subject, rank in tags:
-        _action_fact(db, family, subject, row, rank)
-    for family, subject in old_tags:
-        _refresh_action_head(db, family, subject)
-    # A covering notice resolves an indexed pending switch, not its journal.
-    for family, subject, _rank in tags:
-        if family == "known" and subject.startswith("notice:"):
-            pending = db.execute("SELECT * FROM heads WHERE family = 'pending_switch' AND ident = ?",
-                                 (subject.removeprefix("notice:"),)).fetchall()
-            for item in pending:
-                db.execute("DELETE FROM facts WHERE family = 'pending_switch' AND subject = ?",
-                           (item["subject"],))
-                _refresh_action_head(db, "pending_switch", item["subject"])
-    if kind == "steer":
-        _refresh_action_transitions(db, key, (action["at"], 0, action["id"], look, slot))
-
-
-# @beacon[
-#   id=oc-allocator-loop@open_action_journal,
-#   slice_labels=opc-allocator,
-#   kind=ast,
-#   comment=Backfills existing attempted actions once under the caller's look lock and opens the sole SQLite recovery owner; snapshots are append-only and look records stay untouched.,
-# ]
-def open_action_journal(directory):
-    """Open the durable journal; callers already own LookLock.
-
-    The ready marker and the complete backfill commit together. An interrupted
-    migration rolls back and can be repeated; an existing journal never falls
-    back to look records. SQLite's FULL synchronous rollback journal supplies
-    the attempt's atomic commit on the allocator's ext4 state directory.
-    Facts and heads are indexes of immutable snapshots, not another history.
-    """
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(directory / "actions.sqlite3", timeout=0)
-    db.row_factory = sqlite3.Row
-    try:
-        db.executescript("""
-            CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS journal (
-                event INTEGER PRIMARY KEY, look TEXT NOT NULL, slot INTEGER NOT NULL, payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS facts (
-                family TEXT, subject TEXT, look TEXT, slot INTEGER, event INTEGER,
-                at REAL, rank INTEGER, ident TEXT, PRIMARY KEY (family, subject, look, slot));
-            CREATE INDEX IF NOT EXISTS facts_order ON facts
-                (family, subject, at, rank, ident, look, slot);
-            CREATE INDEX IF NOT EXISTS facts_occurrence ON facts (look, slot);
-            CREATE TABLE IF NOT EXISTS heads (
-                family TEXT, subject TEXT, look TEXT, slot INTEGER, event INTEGER,
-                at REAL, rank INTEGER, ident TEXT, PRIMARY KEY (family, subject));
-            CREATE INDEX IF NOT EXISTS heads_subject ON heads (subject, family);
-            CREATE INDEX IF NOT EXISTS heads_ident ON heads (family, ident);
-        """)
-        if not db.execute("SELECT 1 FROM metadata WHERE name = 'backfilled'").fetchone():
-            with db:
-                for path in sorted((directory / "looks").glob("*.json")):
-                    if not path.name.endswith(".problem.json"):
-                        for slot, action in enumerate(read_json(path, {}).get("actions", [])):
-                            _store_action(db, path.name, slot, action)
-                db.execute("INSERT INTO metadata VALUES ('backfilled')")
-        return db
-    except BaseException:
-        db.close()
-        raise
-
-
-# @beacon[
-#   id=oc-allocator-loop@ActionHistory,
-#   slice_labels=opc-allocator,
-#   kind=ast,
-#   comment=Reads indexed action boundaries and unresolved login notices rather than historical looks; exact replay retains line transitions and the shared seat or audit stand without pruning history.,
-# ]
-class ActionHistory(list):
-    """A small indexed history view with the same seat/audit stand transitions as delivery."""
-
-    def __init__(self, directory):
-        self.directory = Path(directory)
-        with closing(open_action_journal(directory)) as db:
-            rows = db.execute("SELECT * FROM heads WHERE family IN "
-                              "('key', 'steer_attempt', 'line_change', 'login', 'manager', 'pending_switch')").fetchall()
-            # A latest switch can already have been covered by an older batch.
-            for row in list(rows):
-                action = _action_payload(db, row)
-                if action["kind"] == "login_switch":
-                    cover = _action_head(db, "known", "notice:" + action["id"])
-                    if cover:
-                        rows.append(cover)
-            selected = {(row["look"], row["slot"]): row for row in rows}
-            super().__init__(_action_payload(db, selected[key]) for key in sorted(selected))
-
-    def recovery(self, state):
-        """Read only each replay field's applicable boundary, in original order."""
-        with closing(sqlite3.connect(f"{(self.directory / 'actions.sqlite3').as_uri()}?mode=ro",
-                                    uri=True, timeout=0)) as db:
-            db.row_factory = sqlite3.Row
-            plans = []
-            for head in db.execute("SELECT * FROM heads WHERE family = 'steer'").fetchall():
-                key = head["subject"]
-                saved = state["programs"].setdefault(key, {})
-                floor = saved.get("last_steer_at", 0)
-                first = db.execute("SELECT * FROM facts WHERE family = 'steer' AND subject = ? AND at >= ? "
-                                   f"ORDER BY {_ACTION_ORDER} LIMIT 1", (key, floor)).fetchone()
-                if not first:
-                    continue
-                start = _action_payload(db, first)
-                updates = {}
-                for field in db.execute("SELECT * FROM heads WHERE subject = ? AND family LIKE 'after:%'",
-                                        (key,)).fetchall():
-                    if field["at"] >= floor:
-                        name = field["family"].removeprefix("after:")
-                        updates[name] = _action_payload(db, field)["after"][name]
-                deltas = {}
-                for family in ("line_transition", "seat_transition", "before"):
-                    row = _action_head(db, family, key)
-                    if row and tuple(row[k] for k in ("at", "rank", "ident", "look", "slot")) > tuple(
-                            first[k] for k in ("at", "rank", "ident", "look", "slot")):
-                        deltas[family] = _action_payload(db, row)
-                plans.append((key, start, _action_payload(db, head), updates, deltas))
-            starts = []
-            for row in db.execute("SELECT * FROM heads WHERE family IN ('start', 'start_root')").fetchall():
-                starts.append(_action_payload(db, row))
-            manager = _action_payload(db, _action_head(db, "manager", ""))
-            edge = _action_payload(db, _action_head(db, "edge", ""))
-            return plans, starts, manager, edge
+        action["notice_schema"] = detail.get("notice_schema") or "allocator-manager-notice/1"
+        action["sequence"] = detail.get("sequence") or row.get("batch_sequence") or 0
+        action["recommendations"] = copy.deepcopy(detail.get("recommendations") or {})
+    return action
 
 
 # @beacon[
 #   id=oc-allocator-loop@attempted_actions,
-#   slice_labels=opc-allocator,
+#   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Recovers the small indexed action view from the sole journal with one-time locked backfill; saved look count never enters steady-state recovery.,
+#   comment=Recovers the allocator's attempted actions from engine.sqlite3 alone: every recorded actuation joined to its directive's line, audit and seat rungs, so a start, steer, login switch, login or Manager notice and the ChatGPT edge anchor replay without a journal file or a scan of historical looks.,
 # ]
-def attempted_actions(directory):
-    """Read indexed action boundaries, never reparse saved looks after migration."""
-    return ActionHistory(directory)
-
-
-def journal_actions(record, path):
-    """Commit changed attempted snapshots before the corresponding look projection."""
-    path = Path(path)
-    directory = path.parent.parent if path.parent.name == "looks" else path.parent
-    with closing(open_action_journal(directory)) as db, db:
-        for slot, action in enumerate(record["actions"]):
-            _store_action(db, path.name, slot, action)
-
-
-def started_root(action):
-    if action.get("result", {}).get("exit_code") != 0:
-        return None
-    if action.get("program"):
-        return action["program"]
-    from oc_receipt import read_receipt
-    receipt = read_receipt(action.get("result", {}).get("stdout", ""))
-    root = receipt.get("root") if isinstance(receipt, dict) else None
-    return root if isinstance(root, str) and root else None
+def attempted_actions(directory, *, allocator=None):
+    """Every recorded allocator action, oldest first, read through Room; absent storage is an empty list."""
+    from engine.room import Room
+    store = getattr(allocator, "store", None)
+    own = store is None
+    if own:
+        try:
+            room = Room.open()
+        except Exception:  # noqa: BLE001 — no look has ever run: nothing was attempted
+            return []
+    else:
+        room = Room.over(store)
+    try:
+        rows = (room.allocator_actuations(limit=500).get("data") or {}).get("items") or []
+        directives = (room.allocator_directives(limit=500).get("data") or {}).get("items") or []
+    except Exception:  # noqa: BLE001 — an unreadable store attempts nothing
+        return []
+    finally:
+        if own:
+            room.store.close()
+    by_id = {row.get("directive_id"): row for row in directives}
+    actions = [_action_from_actuation(row, by_id) for row in rows]
+    return sorted(actions, key=lambda action: (action.get("at") or 0, str(action.get("id"))))
 
 
 # @beacon[
 #   id=oc-allocator-loop@reconcile_actions,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Recovers intentions login edges and Manager memory through indexed boundaries; seat or audit changes start the shared stand and a definite not-sent steer changes nothing.,
+#   comment=Recovers intentions, login edges and Manager memory from the recorded action list; a seat or audit change starts the shared stand, a definite not-sent steer changes nothing and a recorded start keeps its root.,
 # ]
 def reconcile_actions(state, actions):
-    """Recover exact replay fields without scanning attempted-action history.
-
-    Production receives ActionHistory. Ordinary lists retain the original
-    replay as the migration-equivalence test oracle, not a runtime fallback.
-    Both paths share the delivered seat/audit stand transition predicate.
-    """
-    if isinstance(actions, ActionHistory):
-        plans, starts, manager, edge = actions.recovery(state)
-        for key, first, last, updates, deltas in plans:
-            p = state["programs"][key]
-            line = deltas.get("line_transition")
-            if line is None and p.get("lines") != first["after"].get("lines"):
-                line = first
-            if line:
-                p["credit_at_last_change"] = copy.deepcopy(line.get("credit_at_change", p.get("credit_hours", {})))
-                p["line_credit_at_last_change"] = copy.deepcopy(
-                    line.get("line_credit_at_change", p.get("line_credit_hours", {})))
-                p["line_change_at"] = line["at"]
-            seat = deltas.get("seat_transition")
-            if seat is None and _action_seat_change(first["after"], p):
-                seat = first
-            if seat:
-                p["since"] = seat["at"]
-            previous = deltas.get("before") or (first if first.get("before") is not None else None)
-            if previous:
-                p["previous_allocation"] = copy.deepcopy(previous["before"])
-            p.update(copy.deepcopy(updates))
-            p.update(last_steer_at=last["at"], wait=copy.deepcopy(last.get("wait")),
-                     last_action_id=last["id"])
-        for action in starts:
-            p = state["programs"].setdefault(action["key"], {})
-            p["start_attempted"] = True
-            root = action.get("started_root") or started_root(action)
-            if root:
-                p["started_root"] = root
-        if manager:
-            remember_manager_notice(state, manager)
-        if (edge and state["mode"] == "acting" and not state.get("frozen") and
-                edge["at"] > max(state.get("last_look_at", 0), state.get("chatgpt_edge_reset_at", 0))):
-            state["chatgpt_edge_anchor"] = edge["edge_anchor"]
-        return
+    """Recover exact replay fields from the recorded actions without scanning historical looks."""
     for action in sorted(actions, key=lambda a: (a["at"], a["id"])):
         if action["kind"] == "manager_notice":
             remember_manager_notice(state, action)
@@ -3286,23 +3202,25 @@ def reconcile_actions(state, actions):
         if action["kind"] == "steer" and action.get("receipt", {}).get("delivery_state") == "not sent":
             continue
         p = state["programs"].setdefault(action["key"], {})
-        if action["kind"] == "steer" and action["at"] >= p.get("last_steer_at", 0):
-            if p.get("lines") != action["after"].get("lines"):
-                p["credit_at_last_change"] = copy.deepcopy(action.get("credit_at_change", p.get("credit_hours", {})))
+        if action["kind"] == "steer" and action["at"] >= (p.get("last_steer_at") or 0):
+            after = action.get("after") or {}
+            if p.get("lines") != after.get("lines"):
+                p["credit_at_last_change"] = copy.deepcopy(
+                    action.get("credit_at_change", p.get("credit_hours", {})))
                 p["line_credit_at_last_change"] = copy.deepcopy(
                     action.get("line_credit_at_change", p.get("line_credit_hours", {})))
                 p["line_change_at"] = action["at"]
-            if _action_seat_change(action["after"], p):
+            if _action_seat_change(after, p):
                 p["since"] = action["at"]
             if action.get("before") is not None:
                 p["previous_allocation"] = copy.deepcopy(action["before"])
-            p.update(copy.deepcopy(action["after"]))
+            p.update(copy.deepcopy(after))
             p["last_steer_at"] = action["at"]
             p["wait"] = copy.deepcopy(action.get("wait"))
             p["last_action_id"] = action["id"]
         if action["kind"] == "start" and action.get("real_attempt"):
             p["start_attempted"] = True
-            root = action.get("started_root") or started_root(action)
+            root = action.get("started_root")
             if root:
                 p["started_root"] = root
 
@@ -3311,17 +3229,11 @@ def reconcile_actions(state, actions):
 #   id=oc-allocator-loop@record_action,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Atomically journals attempted actions before their look projection and sole launcher call; appends exact results and receipts afterward without retrying or changing what is recorded.,
+#   comment=Record one attempted action on the look's own audit projection and append its exact result afterward, without retrying or changing what is recorded; the persisted write-ahead authority for the effect itself is the Allocator's own actuation row.,
 # ]
 def record_action(record, path, action, *, execute):
-    """Commit intent before the sole send and its exact receipt afterward.
-
-    The SQLite transaction is the write-ahead commit. The unchanged full look
-    is an audit projection; a crash before that projection never permits resend.
-    """
+    """Append the intent, perform its one external effect, then append the exact receipt."""
     record["actions"].append(action)
-    journal_actions(record, path)
-    atomic_json(path, record)
     if not execute:
         return action
     try:
@@ -3334,9 +3246,18 @@ def record_action(record, path, action, *, execute):
             action["receipt"] = importlib.import_module("allocator_actuation")._steer_receipt(result, True)
         except (ImportError, KeyError):
             action["receipt"] = {"delivery_state": "unknown", "error": "receipt unavailable; never resend"}
-    journal_actions(record, path)
-    atomic_json(path, record)
     return action
+
+
+def started_root(action):
+    if action.get("result", {}).get("exit_code") != 0:
+        return None
+    if action.get("program"):
+        return action["program"]
+    from oc_receipt import read_receipt
+    receipt = read_receipt(action.get("result", {}).get("stdout", ""))
+    root = receipt.get("root") if isinstance(receipt, dict) else None
+    return root if isinstance(root, str) and root else None
 
 
 # @beacon[
@@ -3825,7 +3746,8 @@ def manager_notice_text(record, path, groups):
 #   kind=ast,
 #   comment=Reports new Conductor overruns after two looks or a five-percent bucket margin and clears them after two hours of observed recovery; other kinds keep two looks and the single length-budgeted batch is never resent unchanged.,
 # ]
-def flush_manager_notices(record, path, state, history=(), *, crash=None):
+def flush_manager_notices(record, path, state, history=(), *, crash=None, write=None, look_id=None,
+                          next_slot=None, now=None):
     """Hold Conductor recovery for two hours before the once-only batch sender.
 
     Lumpy reload spend can jump across any useful bucket margin in one look.
@@ -3842,8 +3764,10 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
     previous = previous if isinstance(previous, dict) else {}
     observed = record.get("manager_recommendations", {})
     current = copy.deepcopy(previous)
-    prior = state.get("manager_notice_candidates") or {}
-    prior = prior if prior.get("schema") == "allocator-manager-candidates/1" else {}
+    prior = state.get("manager_notice_candidates")
+    if prior is None or prior.get("schema") != "allocator-manager-candidates/1":
+        prior = _manager_candidates(write) if write is not None else {"items": {}}
+    prior = prior if prior.get("schema") == "allocator-manager-candidates/1" else {"items": {}}
     pending = {}
     now = record["look"]
     for key in sorted(observed.keys() | previous.keys()):
@@ -3901,6 +3825,17 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
             "attempted": True}
         record_action(record, path, action, execute=True)
         remember_manager_notice(state, action)
+        if write is not None:
+            try:
+                write.record_actuation(
+                    actuation_id=action["id"], look_id=look_id, slot=next_slot(), kind="manager_notice",
+                    subject="manager:recommendations", mode="live", submission_state="sent",
+                    application_state="applied", batch_sequence=sequence,
+                    detail={"notice_schema": "allocator-manager-notice/1", "sequence": sequence,
+                            "recommendations": copy.deepcopy(current),
+                            "receipt": copy.deepcopy(action.get("receipt") or {})}, now=now)
+            except Exception:  # noqa: BLE001 — the look record still carries the batch
+                pass
         attempted = state["last_manager_notice"]
         if crash:
             crash("after_manager_notice")
@@ -3926,7 +3861,8 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None):
 #   kind=ast,
 #   comment=Collects the current labelled login recommendation for the shared Manager batch; individual recommendation ids never cause a separate send.,
 # ]
-def login_notice(record, path, action, known_ids, history=()):
+def login_notice(record, path, action, known_ids, history=(), *, write=None, look_id=None,
+                 next_slot=None, now=None):
     ident = "notice:" + action["id"]
     line = login_line(action)
     notice = {**{key: action[key] for key in
@@ -3940,6 +3876,25 @@ def login_notice(record, path, action, known_ids, history=()):
               "attempted": True}
     manager_notice(record, path, notice)
     known_ids.add(ident)
+    if write is not None:
+        try:
+            write.record_actuation(
+                actuation_id=ident, look_id=look_id, slot=next_slot(), kind="login_notice",
+                subject="login:" + str(action.get("pool") or ""), mode=action.get("mode") or "live",
+                submission_state="sent", application_state="applied",
+                pool=str(action.get("pool") or ""), selected_account=str(action.get("selected") or ""),
+                target_account=str(action.get("target") or ""),
+                decision_kind=action.get("decision_kind") or "",
+                decision_sequence=action.get("decision_sequence") or 0,
+                covered_actuation_id=(action["id"] if action.get("decision_kind") != "recommendation"
+                                      else None),
+                detail={"key": notice["key"], "why": action.get("why") or "",
+                        "decision_action_id": action["id"], "selected": action.get("selected"),
+                        "target": action.get("target"), "decision_kind": action.get("decision_kind")},
+                now=now)
+        except Exception:  # noqa: BLE001 — the switch itself is already recorded
+            pass
+    return notice
 
 
 def program_has_live_session(key, compiled_root, saved, running):
@@ -4029,7 +3984,7 @@ def planned_login_work(problem, allocation, fresh_logins):
                     if block.get("ladder") == "implementers"}
                 hours = sum(value * (duty if name in primary else 1)
                             for name, cells in first.get("seat_hours", {}).items()
-                            for route, value in cells.items() if route.rsplit("|", 1)[-1] == account)
+                            for route, value in cells.items() if _split_pair(route)[1] == account)
             else:
                 p = programs.get(row["key"])
                 hours = 0
@@ -4083,7 +4038,8 @@ def planned_login_work(problem, allocation, fresh_logins):
 #   kind=ast,
 #   comment=Follows the shared fresh-work selector and explains real stand consequences; preserves reserve notes ChatGPT edges switch journals and Manager dedupe.,
 # ]
-def perform_login_switches(record, path, problem, running, state, history, last, fresh_logins, hard, crash=None):
+def perform_login_switches(record, path, problem, running, state, history, last, fresh_logins, hard, crash=None,
+                           *, write=None, look_id=None, snapshot=None, next_slot=None, now=None):
     """Select fresh work with the same owner used by the login stand comparison.
 
     Each recurrence has its own instance id, so a prior week's notice cannot
@@ -4109,7 +4065,8 @@ def perform_login_switches(record, path, problem, running, state, history, last,
                     login_outcome(action["pool"], action.get("result", {}), target=action["target"])["status"]
                     not in {"switched", "already selected"}):
                 record["allocation"]["needs_you"].append(login_line(action))
-            login_notice(record, path, action, known, history)
+            login_notice(record, path, action, known, history, write=write, look_id=look_id,
+                         next_slot=next_slot, now=now)
     _reference_targets, pool_states = pool_login_targets(problem)
     pool_states.update(problem.get("chatgpt_fleet", {}).get("readings", {}))
     work, choices = planned_login_work(problem, allocation, fresh_logins)
@@ -4199,7 +4156,14 @@ def perform_login_switches(record, path, problem, running, state, history, last,
                   "arguments": login_arguments(pool, target), "attempted": True}
         if acting:
             if not same:
-                record_action(record, path, action, execute=True)
+                action["arguments"] = login_arguments(pool, target)
+                action["result"] = _witnessed_effect(
+                    write, kind="login_switch", subject=f"login:{pool}", program=None, look_id=look_id,
+                    slot=next_slot(), arguments=list(action["arguments"]), snapshot=snapshot, now=now,
+                    pool=pool, selected_account=str(selected), target_account=str(target),
+                    decision_kind="switch", decision_sequence=sequence,
+                    edge_anchor=state.get("chatgpt_edge_anchor"), actuation_id=ident)
+                record_action(record, path, action, execute=False)
                 known.add(ident)
                 if crash:
                     crash("after_login_switch")
@@ -4218,7 +4182,8 @@ def perform_login_switches(record, path, problem, running, state, history, last,
                 allocation["needs_you"].append(line)
         else:
             allocation["notes"].append(login_line(action))
-        login_notice(record, path, action, known, history)
+        login_notice(record, path, action, known, history, write=write, look_id=look_id,
+                     next_slot=next_slot, now=now)
         comparison["latest_action"] = action["id"] if acting else "notice:" + action["id"]
 
 
@@ -4394,13 +4359,13 @@ def _fleet_plan_room(problem, allocation, account):
                 ladder = p.get("role_overrides", {}).get(name.removeprefix("role:"), {}).get(
                     "ladder", name) if name.startswith("role:") else name
                 for identity, hours in cells.items():
-                    key, source = identity.rsplit("|", 1)
+                    key, source = _split_pair(identity)
                     if not source.startswith("chatgpt:") or hours <= 0:
                         continue
                     for w in fleet.windows:
                         if w["account"] != account or not window_scope_matches(w, key):
                             continue
-                        cell = p.get("prices", {}).get(f"{key}|{ladder}", {}).get(w["id"], {})
+                        cell = _price_entry(p.get("prices"), key, ladder).get(w["id"], {})
                         if number(cell.get("mean")):
                             mean, high = cell["mean"], cell.get("p90")
                             proposed.setdefault(w["id"], []).append((mean * hours,
@@ -4528,7 +4493,7 @@ def decide(problem, last, *, fresh_logins=None, timings=None):
     if not different:
         forecasts = unheld.get("solver", {}).get("forecasts", {})
         different = any(
-            hours > 0 and route.rsplit("|", 1)[-1] in accounts
+            hours > 0 and _split_pair(route)[1] in accounts
             for row in unheld["programs"] if unheld_fresh.get(row["key"], {}).get("claude") and
             not row.get("preview_only") and row["state"] in {"running", "starting"} and row.get("lines", 0) > 0
             for first in forecasts.get(row["key"], [])[:1]
@@ -4833,8 +4798,37 @@ def observe(programs, running, state, counts=None):
         saved.setdefault("since", running.get("asOf", 0) / 1000)
 
 
-def latest_record(directory, state):
-    return read_json(Path(directory) / state["last_allocation"], {}) if state.get("last_allocation") else {}
+# @beacon[
+#   id=oc-allocator-loop@latest_record,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Read the newest committed look through Room and its registered look_snapshot artifact, verified by Room.allocator_artifacts; an absent store or artifact is an empty record, never a stored path from a sidecar.,
+# ]
+def latest_record(directory, state, *, store=None):
+    """The newest registered look record; → {} when no look has ever committed."""
+    from engine.room import Room
+    own = store is None
+    if own:
+        try:
+            room = Room.open()
+        except Exception:  # noqa: BLE001 — a first look has no record
+            return {}
+    else:
+        room = Room.over(store)
+    try:
+        rows = ((room.allocator_artifacts(look_id=state.get("last_look_id"), artifact_kind="look_snapshot",
+                                         limit=1).get("data") or {}).get("items") or [])
+        if not rows:
+            rows = ((room.allocator_artifacts(artifact_kind="look_snapshot", limit=1).get("data") or {})
+                    .get("items") or [])
+    except Exception:  # noqa: BLE001 — an unreadable artifact set is no record
+        return {}
+    finally:
+        if own:
+            room.store.close()
+    if not rows:
+        return {}
+    return read_json(Path(rows[0]["path"]), {})
 
 
 # @beacon[
@@ -4881,6 +4875,289 @@ def open_allocator(allocator=None):
     from engine.alloc import Allocator
     with Allocator.open() as writer:
         yield writer
+
+
+# @beacon[
+#   id=oc-allocator-loop@look_snapshot,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Capture in ONE read snapshot, before decide, every generation this look's commits will be judged against: the global ladders and budget revisions and, per program, its queue version, active hold id and version, policy version and effective directive id, plus the caller's Conductor standing bound only when a meta_programs row names this session or a tenure proves it.,
+# ]
+def _look_snapshot(write, programs):
+    """One pre-decide read of every generation witness; a missing table means the witness is simply absent."""
+    from engine.meta import calling_session
+    store = write.store
+    snapshot = {"ladders_revision": 0, "budget_revision": 0, "programs": {}}
+    try:
+        caller = calling_session()
+    except Exception:  # noqa: BLE001 — no session identity is no Conductor claim
+        caller = os.environ.get("OPENCODE_SESSION_ID") or None
+    with store.read_snapshot():
+        look = store.read("SELECT ladders_revision, budget_revision FROM alloc_look_state WHERE scope='*'")
+        if look:
+            snapshot["ladders_revision"] = int(look[0]["ladders_revision"] or 0)
+            snapshot["budget_revision"] = int(look[0]["budget_revision"] or 0)
+        governs = bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_programs'"))
+        tenured = bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_tenures'"))
+        for p in programs.get("programs", []):
+            key, root = p["key"], p.get("program")
+            entry = {"queue_version": 0, "hold_id": None, "hold_version": None,
+                     "policy_version": 0, "directive_id": None, "caller": None}
+            queue_row = store.read("SELECT queue_key, version FROM alloc_queue "
+                                   "WHERE queue_key=? OR program=?", (key, root or key))
+            if queue_row:
+                entry["queue_version"] = int(queue_row[0]["version"] or 0)
+                active = store.read("SELECT hold_id, version FROM alloc_holds "
+                                    "WHERE queue_key=? AND state='active'", (queue_row[0]["queue_key"],))
+                if active:
+                    entry["hold_id"] = active[0]["hold_id"]
+                    entry["hold_version"] = int(active[0]["version"] or 0)
+            if root:
+                policy = store.read("SELECT version FROM alloc_program_policy WHERE program=?", (root,))
+                entry["policy_version"] = int(policy[0]["version"] or 0) if policy else 0
+                effective = store.read("SELECT directive_id FROM alloc_directives "
+                                       "WHERE program=? AND disposition='effective'", (root,))
+                entry["directive_id"] = effective[0]["directive_id"] if effective else None
+                if caller and governs:
+                    program_row = store.read("SELECT conductor FROM meta_programs "
+                                             "WHERE handle=? OR core=?", (root, root))
+                    named = program_row and program_row[0]["conductor"] == caller
+                    holds = tenured and bool(store.read(
+                        "SELECT 1 FROM meta_tenures WHERE program=? AND session=? LIMIT 1", (root, caller)))
+                    if named or holds:
+                        entry["caller"] = caller
+            snapshot["programs"][key] = entry
+    return snapshot
+
+
+def _witness(snapshot, p, field, default=None):
+    """One generation witness from the pre-decide snapshot; an absent value is the caller's default."""
+    entry = ((snapshot or {}).get("programs") or {}).get(p.get("key")) or {}
+    value = entry.get(field)
+    return default if value is None else value
+
+
+def _directive_from_change(change, look_id):
+    """One §6.8 change as a typed directive and its ordered seat rungs, ready for the atomic commit."""
+    from engine.alloc.models import DirectiveRecord, DirectiveSeat
+    seats, rank = [], 0
+    for roles, rows in (change.get("seats") or {}).items():
+        for row in (rows if isinstance(rows, list) else [rows]):
+            if not isinstance(row, dict) or not row.get("agent"):
+                continue
+            seats.append(DirectiveSeat(role_or_ladder=str(roles), rank_order=rank,
+                                       agent=str(row["agent"]), slot_count=int(row.get("lines") or 1)))
+            rank += 1
+    if change.get("conductor"):
+        seats.append(DirectiveSeat(role_or_ladder="conductor", rank_order=rank,
+                                   agent=str(change["conductor"]), slot_count=1))
+    directive = DirectiveRecord(
+        verb=str(change["verb"]), program=str(change.get("program") or ""), look_id=look_id,
+        why=str(change.get("why") or ""), has_lines=1 if "lines" in change else 0,
+        lines=change.get("lines"), lines_held_by_dan=1 if change.get("held_by_dan") else 0,
+        has_audit_level=1 if change.get("audit_level") else 0, audit_level=change.get("audit_level"),
+        has_seats=1 if seats else 0, has_wait=1 if change.get("until") else 0,
+        wait_reason=str(change.get("until") or ""))
+    return directive, tuple(seats)
+
+
+# @beacon[
+#   id=oc-allocator-loop@witnessed_effect,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Run one live external start or login switch in three witnessed phases: the write-ahead intent with the whole pre-decide generation as its witnesses, the real child in its own session through Popen(start_new_session=True) with proc_witness and attach_external_child committed BEFORE communicate, and then the honest outcome through finish_external_actuation; a timeout is uncertainty that is reported, never a retry.,
+# ]
+def _witnessed_effect(write, *, kind, subject, program, look_id, slot, arguments, snapshot, now,
+                      pool="", selected_account="", target_account="", decision_kind="",
+                      decision_sequence=0, edge_anchor=None, actuation_id=None):
+    """Three-phase witnessed external effect; → the action-shaped result, never a guess."""
+    from proc_witness import proc_witness
+    from allocator_actuation import COMMAND_TIMEOUT
+    act_row = write.begin_external_actuation(
+        kind=kind, subject=subject, program=program, look_id=look_id, slot=slot,
+        actuation_id=actuation_id or f"{kind}:{look_id}:{slot}", mode="live", pool=pool,
+        selected_account=selected_account, target_account=target_account, decision_kind=decision_kind,
+        decision_sequence=int(decision_sequence), edge_anchor=edge_anchor,
+        expected_queue_version=_witness(snapshot, {"key": subject}, "queue_version", 0),
+        expected_hold_id=_witness(snapshot, {"key": subject}, "hold_id"),
+        expected_ladders_revision=(snapshot or {}).get("ladders_revision", 0),
+        expected_budget_revision=(snapshot or {}).get("budget_revision", 0), now=now)
+    child = subprocess.Popen(["bash", str(LAUNCHER), *arguments], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+    # A witness must describe an effect that has begun. The child is exec'd but still loading its own
+    # image when Popen returns, so give it one bounded settle before its identity is recorded; a child
+    # that dies in that window is then witnessed as dead rather than assumed started.
+    settle = time.monotonic() + SPAWN_SETTLE_SECONDS
+    while child.poll() is None and time.monotonic() < settle:
+        time.sleep(SPAWN_SETTLE_MILLISECONDS / 1000.0)
+    witness = proc_witness(child.pid) or {}
+    write.attach_external_child(act_row["actuation_id"], child_pid=child.pid,
+                                child_pgid=os.getpgid(child.pid),
+                                child_start_ticks=witness.get("start_ticks"),
+                                child_boot_id=witness.get("boot_id") or "", now=now)
+    try:
+        stdout, stderr = child.communicate(timeout=COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        stdout, stderr = child.communicate()
+        result = {"exit_code": None, "stdout": stdout or "", "stderr": stderr or "", "timed_out": True,
+                  "error": f"the effect timed out after {COMMAND_TIMEOUT} seconds; nothing was retried"}
+    else:
+        result = {"exit_code": child.returncode, "stdout": stdout or "", "stderr": stderr or "",
+                  "error": None, "timed_out": False}
+    if kind == "start":
+        root = started_root(result)
+        write.finish_external_actuation(
+            act_row["actuation_id"],
+            submission_state="sent" if result.get("exit_code") == 0 else "failed",
+            application_state="applied" if root else (
+                "pending" if result.get("exit_code") is None else "failed"),
+            started_root=root, error_code="" if root else "start_unconfirmed", now=now)
+        return {**result, "started_root": root}
+    outcome = login_outcome(pool, result, target=target_account)
+    applied = outcome["status"] in ("switched", "already selected")
+    write.finish_external_actuation(
+        act_row["actuation_id"],
+        submission_state="sent" if result.get("exit_code") is not None else "failed",
+        application_state="applied" if applied else (
+            "pending" if outcome["status"] == "uncertain" else "failed"),
+        login_stands={pool: {"selected": target_account, "since": now}} if applied else None,
+        error_code="" if applied else f"login_{outcome['status']}",
+        detail={"outcome": outcome}, now=now)
+    return {**result, "outcome": outcome}
+
+
+# @beacon[
+#   id=oc-allocator-loop@recover_external,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Settle a crashed look's own external actuations BEFORE this look acts: a still-submitted start or login switch becomes uncertain, a crashed start is never respawned and keeps start_attempted with its recorded process group, and a crashed login switch gets exactly ONE covering login_notice actuation; → the needs-you lines the look reports.,
+# ]
+def _recover_external(write, history, state, now, look_id, next_slot):
+    """Recover crashed external intents without resending any of them; → the needs-you lines."""
+    needs = []
+    for action in history:
+        if action.get("kind") not in ("start", "login_switch"):
+            continue
+        if action.get("receipt", {}).get("delivery_state") not in ("pending", "unknown"):
+            continue
+        ident = action["id"]
+        row = None
+        try:
+            with write.store.read_snapshot():
+                found = write.store.read("SELECT * FROM alloc_actuations WHERE actuation_id=?", (ident,))
+            row = dict(found[0]) if found else None
+        except Exception:  # noqa: BLE001 — the action list already said what happened
+            row = None
+        if row and row.get("submission_state") == "submitted":
+            try:
+                write.mark_actuation_uncertain(ident, error_code="look_interrupted_before_outcome", now=now)
+            except Exception:  # noqa: BLE001 — a later resolve still owns the row
+                pass
+        if action["kind"] == "start":
+            saved = state["programs"].setdefault(action["key"], {})
+            saved["start_attempted"] = True
+            needs.append(f"{action.get('words') or action['key']}: an interrupted start is never resent; "
+                         "the Manager resolves its recorded process group")
+            continue
+        if row is not None and row.get("notice_actuation_id"):
+            continue
+        pool = action.get("pool") or ""
+        try:
+            write.record_actuation(
+                actuation_id="notice:" + ident, look_id=look_id, slot=next_slot(), kind="login_notice",
+                subject="login:" + pool, mode="live", submission_state="sent", application_state="pending",
+                pool=pool, selected_account=action.get("selected") or "",
+                target_account=action.get("target") or "",
+                decision_kind=action.get("decision_kind") or "switch",
+                decision_sequence=action.get("decision_sequence") or 0,
+                covered_actuation_id=ident,
+                detail={"why": "an interrupted login switch is never resent; the Manager decides",
+                        "decision_action_id": ident}, now=now)
+        except Exception:  # noqa: BLE001 — the switch itself is already recorded
+            pass
+        needs.append(f"{pool or 'login'}: an interrupted switch is never resent; the Manager decides")
+    return needs
+
+
+def _artifact_record(look_id, kind, target, payload, *, now, text=False):
+    """Write one look file atomically and describe it with its exact SHA-256 and size."""
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if text:
+        target.write_text(str(payload), encoding="utf-8")
+    else:
+        atomic_json(target, payload)
+    data = target.read_bytes()
+    return {"artifact_id": f"{kind}:{look_id}", "look_id": look_id, "artifact_kind": kind,
+            "path": str(target), "sha256": hashlib.sha256(data).hexdigest(),
+            "size_bytes": len(data), "schema_name": kind, "created_at": now}
+
+
+def _notice_record(look_id, scope, code, headline, *, severity="info", subject_program=None,
+                   subject_pool="", signature=None, margin=None, now=None, detail=None):
+    """One typed notice row; a signature-bearing notice keeps its stable id across looks."""
+    ident = code + ":" + digest({"scope": scope, "code": code,
+                                 "signature": signature if signature is not None else headline,
+                                 "subject": subject_program or subject_pool})[:16]
+    return {"notice_id": ident, "look_id": look_id, "scope": scope, "code": code, "state": "active",
+            "severity": severity, "subject_program": subject_program, "subject_pool": subject_pool,
+            "signature_sha256": digest({"signature": signature if signature is not None else headline}),
+            "margin_value": margin, "headline": str(headline), "first_seen_at": now, "last_seen_at": now,
+            "detail_json": detail or {}}
+
+
+def _manager_candidates(write):
+    """Each open Manager candidate's two-look counter, rebuilt from its own typed notice row."""
+    items, seen = {}, None
+    try:
+        with write.store.read_snapshot():
+            rows = write.store.read("SELECT * FROM alloc_notices WHERE scope IN "
+                                    "('manager_recommendation','overhead_overrun') AND state='active'")
+    except Exception:  # noqa: BLE001 — no typed notices yet means no candidate yet
+        return {"schema": "allocator-manager-candidates/1", "look": None, "items": {}}
+    for row in rows:
+        detail = row["detail_json"]
+        detail = json.loads(detail) if isinstance(detail, str) else (detail or {})
+        key = detail.get("key")
+        if not key:
+            continue
+        items[key] = {"signature": detail.get("signature"), "count": int(row["observed_count"] or 1),
+                      "since": row["first_seen_at"]}
+        seen = row["last_seen_at"]
+    return {"schema": "allocator-manager-candidates/1", "look": seen, "items": items}
+
+
+def _notice_records(allocation, recommendations, margins, look_id, now):
+    """Every typed notice one look registers: attention, notes, and its live Manager recommendations."""
+    notices = []
+    for text in allocation.get("needs_you") or []:
+        notices.append(_notice_record(look_id, "cockpit_attention", "other", _text_or(text),
+                                      severity="action", now=now))
+    for text in allocation.get("notes") or []:
+        notices.append(_notice_record(look_id, "cockpit_note", "other", _text_or(text), now=now))
+    for key, notice in (recommendations or {}).items():
+        overhead = notice.get("kind") == "overhead_notice"
+        notices.append(_notice_record(
+            look_id, "overhead_overrun" if overhead else "manager_recommendation",
+            "overhead_overrun" if overhead else "other",
+            _text_or(notice.get("text") or key), severity="action",
+            subject_program=(key.rsplit(":", 1)[0].removeprefix("manager:overhead:") if overhead else None),
+            subject_pool=notice.get("pool") or "", signature=notice.get("signature"),
+            margin=(margins.get(key) or {}).get("new"), now=now,
+            detail={"key": key, "signature": notice.get("signature"),
+                    "note": _text_or(notice.get("text") or key)}))
+    return notices
+
+
+def _text_or(item):
+    """One record or string as display text, without inventing a sentence."""
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        return str(item.get("text") or item.get("what") or item.get("detail") or item)
+    return str(item)
 
 
 # @beacon[
@@ -4987,18 +5264,22 @@ def write_policy_and_notify(handle, change, *, message_body, message_key, now=No
     canonical_program(handle)
     with open_allocator(allocator) as write:
         fields = _policy_fields(write, handle, change)
-        fields["line_summary"] = str(message_body)
-        return write.set_policy_and_notify(
-            handle, message_body=str(message_body), message_key=message_key, kind="steer", when="now",
-            source=source, updated_by=updated_by,
+        ident = "directive:" + digest({"kind": "policy", "key": handle, "message_key": message_key})[:24]
+        directive, seats = _directive_from_change(change, f"policy:{message_key}")
+        policy, _directive, _actuation, message = write.commit_directive_and_notify(
+            program=handle, directive=directive, seats=seats, directive_id=ident,
+            actuation_id="actuation:" + ident.removeprefix("directive:"),
+            look_id=f"policy:{message_key}", slot=0, message_body=str(message_body),
+            message_key=message_key, kind="steer", when="now", source=source, updated_by=updated_by,
             now=time.time() if now is None else now, **fields)
+        return policy, message
 
 
 # @beacon[
 #   id=oc-allocator-loop@perform_look,
 #   slice_labels=opc-allocator,opc-mail,opc-engine,
 #   kind=ast,
-#   comment=One look of the deterministic allocator loop (oc.sh allocator run, or its 15-minute user timer when installed): join the live reads, decide, record the look's closures through the Allocator, journal every decision with its timing and exposure, submit the remaining actions (recovered starts) and commit each acting steer's policy and Mail message in ONE literal ("alloc", "msg") outbox transaction through Allocator.set_policy_and_notify (no launcher subprocess; a rollback is observable), annotate them, and write the look's state.json last. A refused closure write refuses the look before anything is sent.,
+#   comment=One look of the deterministic allocator loop: capture one pre-decide snapshot of every generation the look must witness, settle a crashed look's own external actuations first, join the live reads, record the look's closures, decide, run live starts and login switches in three witnessed phases inside private process groups, commit each acting steer's directive and Mail message in ONE literal ("alloc", "msg") transaction with the complete C15 witnesses, register the look's own artifacts, and commit the cursor, ledgers, notices and loop metadata LAST and atomically through commit_look_checkpoint. A refused closure or a stale witness refuses the look before anything is sent, and no sidecar file is read or written.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None,
                  allocator=None):
@@ -5011,19 +5292,18 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     Saved waits retain the decider's binding account when a route was closed.
     Each adapted program records one exposure entry, including zero, with the
     final proposed lines and a live session of any role matched by key, compiled
-    root or saved started root, exactly as observe does; no sidecar is written.
-    Diagnostic timings live only on the look record, never its canonical inputs.
-    Delivered audit-only changes start the same stand clock as seat changes.
-    Overrun notices share that live identity test and require a current seat on
-    the account; historical balances and every rule input remain unchanged.
-    Action recovery uses the indexed journal; final start roots and login
-    outcomes join it before the complete audit look is saved.
-    This look's closures reach alloc_look_state through the Allocator before any action, and each
-    delivered allocation change writes alloc_program_policy; a refused write refuses the look, so
-    Workflowy's allocator line is never ahead of the store. ``allocator`` is a test seam only: a
-    supplied writer replaces the live store's.
+    root or saved started root, exactly as observe does; the store is the only
+    record. Diagnostic timings live only on the look record, never its canonical
+    inputs. Delivered audit-only changes start the same stand clock as seat
+    changes. Overrun notices share that live identity test and require a current
+    seat on the account; historical balances and every rule input stay unchanged.
+    This look's closures reach alloc_look_state through the Allocator before any
+    action, and each delivered allocation change commits its directive, policy
+    and Mail row in one transaction; a refused write refuses the look, so a
+    mirror is never ahead of the store. ``allocator`` is a test seam only.
     """
-    state, programs, prices = copy.deepcopy(state), copy.deepcopy(programs), copy.deepcopy(prices)
+    from engine.alloc import UNSET as _UNSET
+    state, programs, prices = {**initial_state(), **copy.deepcopy(state)}, copy.deepcopy(programs), copy.deepcopy(prices)
     timings = {"basis": "Wall seconds; nested and concurrent intervals overlap, with no per-thread CPU claim.",
                "readers": copy.deepcopy(getattr(prices, "timings", {})), "build_problem": {},
                "solves": {"unheld": [], "held": [], "fleet": []}}
@@ -5037,69 +5317,11 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
             for name in ("programs", "spend", "demand"):
                 if old_key in prices.get(name, {}):
                     prices[name][p["key"]] = prices[name].pop(old_key)
-    history = attempted_actions(directory)
-    reconcile_actions(state, history)
-    observe(programs, running, state, counts)
-    if "priced_cells" in prices:
-        prices["priced_cells"] = unseen_priced_cells(prices["priced_cells"], state, now)
-    initial = _timed(timings["build_problem"], "initial", build_problem, windows, programs, prices, state, now)
-    if "priced_cells" in prices or "overhead_history" in prices:
-        initialize_line_credit(initial, state, history, prices.get("overhead_history"))
-        prices.setdefault("notes", []).extend(
-            f"{p['words']}: {note}" for p in initial["programs"] for note in p.get("notes", [])
-            if "historical" in note or "reconstruction" in note)
-    spend = prices.get("spend", {p["key"]: p["measured_spend"] for p in initial["programs"]})
-    update_credits(initial, state, spend, since=state.get("last_look_at", now))
-    cap_debits = prices.get("spend", {p["key"]: p["cap_debits"] for p in initial["programs"]})
-    for key, amounts in cap_debits.items():
-        saved = state["programs"].setdefault(key, {})
-        for wid, value in amounts.items():
-            value = value.get("value", 0) if isinstance(value, dict) else value
-            if number(value):
-                saved.setdefault("cap_spend", {})[wid] = saved.setdefault("cap_spend", {}).get(wid, 0) + value
-    problem = _timed(timings["build_problem"], "final", build_problem, windows, programs, prices, state, now)
-    for p in problem["programs"]:
-        p["can_act"] = can_act(state, p)
-    mixed = any(p["can_act"] for p in problem["programs"]) and any(not p["can_act"] for p in problem["programs"])
-    if mixed:
-        for p in problem["programs"]:
-            if not p["can_act"]:
-                p["preview_only"] = True
-    hard_accounts, watch_accounts = set(), set()
-    apply_rules(problem, state, hard_accounts=hard_accounts, watch_accounts=watch_accounts)
-    apply_login_stands(problem, state, running)
-    record_look(problem, now, hard_accounts=hard_accounts, watch_accounts=watch_accounts, allocator=allocator)
-    last = latest_record(directory, state)
-    fresh_logins = {}
-    allocation = decide(problem, last.get("allocation"), fresh_logins=fresh_logins, timings=timings["solves"])
-    allocation["mode"] = "frozen" if state.get("frozen") else state["mode"]
-    allocation["notes"].extend(prices.get("notes", []))
-    allocation["notes"].extend(
-        f"{w['id']}: stale or past-reset reading; unmeasured for this look, no decision uses it"
-        for w in problem["windows"] if window_stale(w, now))
-    allocation["notes"].extend(f"{p['words']}: {note}" for p in problem["programs"] for note in p.get("notes", []))
-    allocation["needs_you"].extend(
-        f"{p['words']}: its demand section is unreadable ({p['demand_error']}); planned as today until it is fixed"
-        for p in problem["programs"] if p.get("demand_error"))
-    allocation["notes"].extend(f"Unresolved seat: {entry.get('entry')} in {entry.get('where')}"
-                                for entry in programs.get("unresolved", []))
-    if programs.get("statements_read_at") is not None:
-        age = max(0, now - programs["statements_read_at"])
-        allocation["notes"].append(f"statements age: {age / 60:.1f} min")
-        if age > 3600:
-            allocation["needs_you"].append(f"statements are {age / 3600:.2f} h old; last good statements still stand")
-    context = copy.deepcopy(prices.get("context") or {
-        "now": now, "windows": problem["windows"], "rates": prices.get("rates", {}),
-        "multipliers": {f"{r['program']}|{r['pool']}": {"value": r["m"], "label": r["label"]}
-                        for r in prices.get("multipliers", {}).get("rows", [])},
-        "seed": problem["seed"], "runs": 200, "horizon_hours": problem["horizon_hours"]})
-    context["programs"] = copy.deepcopy(problem["programs"])
-    context["windows"] = copy.deepcopy(problem["windows"])
-    record = {"look": now, "allocation": allocation, "actions": [], "paragraph": "",
-              "problem": problem, "context": context, "evaluator_context": context, "programs": programs,
-              "statements": copy.deepcopy(prices.get("statements")),
-              "inputs": prices.get("input_basis", {}), "fresh_logins": fresh_logins, "timings": timings}
+    # The look's own identity is its unique record file name, so a legitimate re-run at the same clock
+    # (a retry after a crash) can never collide with the previous run's registered artifacts.
     stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H-%M-%S.%fZ")
+    looks = Path(directory) / "looks"
+    looks.mkdir(parents=True, exist_ok=True)
     relative = Path("looks") / (stamp + ".json")
     path = Path(directory) / relative
     suffix = 0
@@ -5107,117 +5329,219 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
         suffix += 1
         relative = Path("looks") / (stamp + f"-{suffix}.json")
         path = Path(directory) / relative
-    atomic_json(path.with_suffix(".problem.json"), problem)
-    cfg = problem["language"]["defaults"]
-    previous_ids = {}
-    for a in sorted(history, key=lambda a: (a["at"], a["id"])):
-        previous_ids[a["key"]] = a["id"]
-    preferred = copy.deepcopy(allocation)
-    for row in allocation["programs"]:
-        p = next(p for p in problem["programs"] if p["key"] == row["key"])
-        forecast = allocation.get("solver", {}).get("forecasts", {}).get(p["key"]) or []
-        keep_stable(row, p, cfg, now, windows=problem["windows"], period0=forecast[0] if forecast else None)
-    enforce_seat_caps(problem, allocation, preferred=preferred, fresh_logins=fresh_logins)
-    perform_login_switches(record, path, problem, running, state, history, last, fresh_logins,
-                          hard_accounts, crash=crash)
-    compiled_roots = {p["key"]: p.get("program") for p in programs["programs"]}
-    perform_overhead_notices(record, path, problem, history, last, running=running,
-                             state=state, compiled_roots=compiled_roots)
-    flush_manager_notices(record, path, state, history, crash=crash)
-    for row in allocation["programs"]:
-        p = next(p for p in problem["programs"] if p["key"] == row["key"])
-        saved = state["programs"][p["key"]]
-        if row["state"] == "starting" and p.get("start"):
-            arguments = list(p["start"])
-            after = allocation_fields(row)
-            ident = semantic_action("start", p["key"], after, arguments)
-            run_arguments = (arguments + ["--json"]
-                             if arguments and arguments[0] in ("quick", "launch") and "--json" not in arguments
-                             else arguments)
-            if saved.get("start_attempted") or ident == previous_ids.get(p["key"]):
-                row.update(state="waiting", lines=0, seats={}, role_seats={})
-                row["why"] += "; a previous start was attempted; it is never resent"
-                allocation["needs_you"].append(
-                    f"{p['words']}: inspect the previous start receipt; the allocator will not resend it")
-                continue
-            action = {"id": ident + ":dry", "kind": "start", "key": p["key"], "words": p["words"],
-                      "program": p.get("program"),
-                      "at": now, "arguments": run_arguments + ([] if "--dry-run" in run_arguments else ["--dry-run"]),
-                      "text": "", "after": after, "attempted": False, "dry_run": True}
-            record_action(record, path, action, execute=True)
-            result = action.get("result", {})
-            if result.get("exit_code") != 0:
-                allocation["needs_you"].append(f"{p['words']}: start dry run refused: " +
-                                               (result.get("stderr") or result.get("stdout") or
-                                                result.get("error") or "unknown result").strip())
-                row["state"] = "waiting"
-                continue
-            real = {**action, "id": ident, "arguments": run_arguments, "dry_run": False,
-                    "attempted": can_act(state, p), "real_attempt": can_act(state, p)}
-            real.pop("result", None)
-            record_action(record, path, real, execute=real["attempted"])
-            if real["attempted"]:
-                saved["start_attempted"] = True
-                if real.get("result", {}).get("exit_code") == 0:
-                    saved["started_root"] = started_root(real)
-                    real["started_root"] = saved["started_root"]
-                    if not saved["started_root"]:
-                        allocation["needs_you"].append(
-                            f"{p['words']}: the start succeeded but its new root was not printed in a known receipt")
-                else:
+    look_id = "look:" + relative.stem
+    slots = [0]
+
+    def next_slot():
+        slot = slots[0]
+        slots[0] += 1
+        return slot
+
+    with open_allocator(allocator) as write:
+        # Step A: the one generation snapshot every commit of this look is judged against, taken BEFORE decide.
+        snapshot = _look_snapshot(write, programs)
+        # Step B: settle a crashed look's own external actuations before this look may act.
+        history = attempted_actions(directory, allocator=write)
+        recovered = _recover_external(write, history, state, now, look_id, next_slot)
+        if recovered:
+            history = attempted_actions(directory, allocator=write)
+        reconcile_actions(state, history)
+        observe(programs, running, state, counts)
+        if "priced_cells" in prices:
+            prices["priced_cells"] = unseen_priced_cells(prices["priced_cells"], state, now)
+        initial = _timed(timings["build_problem"], "initial", build_problem, windows, programs, prices, state, now)
+        if "priced_cells" in prices or "overhead_history" in prices:
+            initialize_line_credit(initial, state, history, prices.get("overhead_history"))
+            prices.setdefault("notes", []).extend(
+                f"{p['words']}: {note}" for p in initial["programs"] for note in p.get("notes", [])
+                if "historical" in note or "reconstruction" in note)
+        spend = prices.get("spend", {p["key"]: p["measured_spend"] for p in initial["programs"]})
+        update_credits(initial, state, spend, since=state.get("last_look_at", now))
+        cap_debits = prices.get("spend", {p["key"]: p["cap_debits"] for p in initial["programs"]})
+        for key, amounts in cap_debits.items():
+            saved = state["programs"].setdefault(key, {})
+            for wid, value in amounts.items():
+                value = value.get("value", 0) if isinstance(value, dict) else value
+                if number(value):
+                    saved.setdefault("cap_spend", {})[wid] = saved.setdefault("cap_spend", {}).get(wid, 0) + value
+        problem = _timed(timings["build_problem"], "final", build_problem, windows, programs, prices, state, now)
+        for p in problem["programs"]:
+            p["can_act"] = can_act(state, p)
+        mixed = any(p["can_act"] for p in problem["programs"]) and any(not p["can_act"] for p in problem["programs"])
+        if mixed:
+            for p in problem["programs"]:
+                if not p["can_act"]:
+                    p["preview_only"] = True
+        hard_accounts, watch_accounts = set(), set()
+        apply_rules(problem, state, hard_accounts=hard_accounts, watch_accounts=watch_accounts)
+        apply_login_stands(problem, state, running)
+        # Step C: the look's own closures commit first; nothing is sent if the store refuses them.
+        look_rows = record_look(problem, now, hard_accounts=hard_accounts, watch_accounts=watch_accounts,
+                                allocator=write)
+        post_record_version = (look_rows.get("*") or {}).get("version")
+        last = latest_record(directory, state, store=write.store)
+        fresh_logins = {}
+        allocation = decide(problem, last.get("allocation"), fresh_logins=fresh_logins, timings=timings["solves"])
+        allocation["mode"] = "frozen" if state.get("frozen") else state["mode"]
+        allocation["notes"].extend(prices.get("notes", []))
+        allocation["notes"].extend(
+            f"{w['id']}: stale or past-reset reading; unmeasured for this look, no decision uses it"
+            for w in problem["windows"] if window_stale(w, now))
+        allocation["notes"].extend(f"{p['words']}: {note}" for p in problem["programs"] for note in p.get("notes", []))
+        allocation["needs_you"].extend(recovered)
+        allocation["needs_you"].extend(
+            f"{p['words']}: its demand section is unreadable ({p['demand_error']}); planned as today until it is fixed"
+            for p in problem["programs"] if p.get("demand_error"))
+        allocation["notes"].extend(f"Unresolved seat: {entry.get('entry')} in {entry.get('where')}"
+                                    for entry in programs.get("unresolved", []))
+        if programs.get("statements_read_at") is not None:
+            age = max(0, now - programs["statements_read_at"])
+            allocation["notes"].append(f"statements age: {age / 60:.1f} min")
+            if age > 3600:
+                allocation["needs_you"].append(f"statements are {age / 3600:.2f} h old; last good statements still stand")
+        context = copy.deepcopy(prices.get("context") or {
+            "now": now, "windows": problem["windows"], "rates": prices.get("rates", {}),
+            "multipliers": {(r["program"], r["pool"]): {"value": r["m"], "label": r["label"]}
+                            for r in prices.get("multipliers", {}).get("rows", [])},
+            "seed": problem["seed"], "runs": 200, "horizon_hours": problem["horizon_hours"]})
+        context["programs"] = copy.deepcopy(problem["programs"])
+        context["windows"] = copy.deepcopy(problem["windows"])
+        record = {"look": now, "look_id": look_id, "allocation": allocation, "actions": [], "paragraph": "",
+                  "problem": problem, "context": context, "evaluator_context": context,
+                  "programs": programs, "statements": copy.deepcopy(prices.get("statements")),
+                  "inputs": prices.get("input_basis", {}), "fresh_logins": fresh_logins, "timings": timings}
+        cfg = problem["language"]["defaults"]
+        previous_ids = {}
+        for a in sorted(history, key=lambda a: (a["at"], a["id"])):
+            previous_ids[a["key"]] = a["id"]
+        preferred = copy.deepcopy(allocation)
+        for row in allocation["programs"]:
+            p = next(p for p in problem["programs"] if p["key"] == row["key"])
+            forecast = allocation.get("solver", {}).get("forecasts", {}).get(p["key"]) or []
+            keep_stable(row, p, cfg, now, windows=problem["windows"], period0=forecast[0] if forecast else None)
+        enforce_seat_caps(problem, allocation, preferred=preferred, fresh_logins=fresh_logins)
+        # Step D and E act; the steer commit carries the whole pre-decide generation as its witnesses.
+        perform_login_switches(record, path, problem, running, state, history, last, fresh_logins,
+                               hard_accounts, crash=crash, write=write, look_id=look_id,
+                               snapshot=snapshot, next_slot=next_slot, now=now)
+        compiled_roots = {p["key"]: p.get("program") for p in programs["programs"]}
+        perform_overhead_notices(record, path, problem, history, last, running=running,
+                                 state=state, compiled_roots=compiled_roots)
+        flush_manager_notices(record, path, state, history, crash=crash, write=write, look_id=look_id,
+                             next_slot=next_slot, now=now)
+        for row in allocation["programs"]:
+            p = next(p for p in problem["programs"] if p["key"] == row["key"])
+            saved = state["programs"][p["key"]]
+            if row["state"] == "starting" and p.get("start"):
+                arguments = list(p["start"])
+                after = allocation_fields(row)
+                ident = semantic_action("start", p["key"], after, arguments)
+                run_arguments = (arguments + ["--json"]
+                                 if arguments and arguments[0] in ("quick", "launch") and "--json" not in arguments
+                                 else arguments)
+                if saved.get("start_attempted") or ident == previous_ids.get(p["key"]):
                     row.update(state="waiting", lines=0, seats={}, role_seats={})
-                    allocation["needs_you"].append(f"{p['words']}: start refused or unconfirmed; never resent: " +
-                                                   str(real.get("result")))
-                if crash:
-                    crash("after_action")
-            continue
-        change = change_for(row, p, now)
-        if change is None:
-            continue
-        row["steer"] = compose_steer(change)
-        after = delivered_fields(row, p)
-        forced = forced_accounts(p, problem["windows"], {**row, **after})
-        exceptional = (change["verb"] == "pause" or bool(forced) or
-                        bool(forbidden_assignments(p, p["current"])))
-        last_at = saved.get("last_steer_at")
-        if not exceptional and number(last_at) and now - last_at < cfg["dwell_minutes"] * 60:
-            row["changes"].append({"what": "the dwell holds this line", "applies_at": "next launch"})
-            continue
-        args = ["steer", change["program"], "--allocator", "--writes", "--file", "-", "--record"]
-        ident = semantic_action("steer", p["key"], {"allocation": after, "verb": change["verb"]}, args)
-        if ident == previous_ids.get(p["key"]):
-            row["changes"].append({"what": "sent, not yet confirmed; never resent", "applies_at": "next launch"})
-            continue
-        action = {"id": ident, "kind": "steer", "key": p["key"], "words": p["words"],
-                  "at": now, "arguments": args, "text": row["steer"], "why": row["why"], "after": after,
-                  "before": allocation_fields(p["current"]),
-                  "credit_at_change": copy.deepcopy(saved.get("credit_hours", {})),
-                  "line_credit_at_change": copy.deepcopy(saved.get("line_credit_hours", {})),
-                  "wait": ({**row["wait"], "account": row["wait"].get("account") or p["rule"].get("account")}
-                           if row["wait"] else None),
-                  "attempted": can_act(state, p)}
-        if action["attempted"]:
-            policy, msg = write_policy_and_notify(
-                change["program"], {**change, "line_summary": row["steer"]},
-                message_body=row["steer"], message_key=f"alloc:look:{ident}", now=now, allocator=allocator)
-            action["receipt"] = {"delivery_state": "pending", "mail_id": f"M-{msg['id']}",
-                                 "message_id": msg["id"]}
-            action["policy"] = policy
-        record_action(record, path, action, execute=False)
-        if action["attempted"]:
-            saved["previous_allocation"] = allocation_fields(p["current"])
-            if saved.get("lines") != row["lines"]:
-                saved["credit_at_last_change"] = copy.deepcopy(saved.get("credit_hours", {}))
-                saved["line_credit_at_last_change"] = copy.deepcopy(saved.get("line_credit_hours", {}))
-                saved["line_change_at"] = now
-            if _action_seat_change(after, saved):
-                saved["since"] = now
-            saved.update(after, last_steer_at=now, wait=copy.deepcopy(action["wait"]))
-            if saved.get("pinned_until") and saved["pinned_until"] > now and forced:
-                saved["pinned_allocation"] = copy.deepcopy(after)
-            saved["state"] = "paused" if row["state"] in {"paused", "waiting"} else row["state"]
-        if action["attempted"] and crash:
-            crash("after_action")
+                    row["why"] += "; a previous start was attempted; it is never resent"
+                    allocation["needs_you"].append(
+                        f"{p['words']}: inspect the previous start receipt; the allocator will not resend it")
+                    continue
+                action = {"id": ident + ":dry", "kind": "start", "key": p["key"], "words": p["words"],
+                          "program": p.get("program"), "at": now,
+                          "arguments": run_arguments + ([] if "--dry-run" in run_arguments else ["--dry-run"]),
+                          "text": "", "after": after, "attempted": False, "dry_run": True}
+                record_action(record, path, action, execute=True)
+                result = action.get("result", {})
+                if result.get("exit_code") != 0:
+                    allocation["needs_you"].append(f"{p['words']}: start dry run refused: " +
+                                                   (result.get("stderr") or result.get("stdout") or
+                                                    result.get("error") or "unknown result").strip())
+                    row["state"] = "waiting"
+                    continue
+                real = {**action, "id": ident, "arguments": run_arguments, "dry_run": False,
+                        "attempted": can_act(state, p), "real_attempt": can_act(state, p)}
+                real.pop("result", None)
+                if real["attempted"]:
+                    real["result"] = _witnessed_effect(
+                        write, kind="start", subject=p["key"], program=p.get("program"),
+                        look_id=look_id, slot=next_slot(), arguments=run_arguments, snapshot=snapshot, now=now)
+                record_action(record, path, real, execute=False)
+                if real["attempted"]:
+                    saved["start_attempted"] = True
+                    if real.get("result", {}).get("exit_code") == 0:
+                        saved["started_root"] = real["result"].get("started_root")
+                        real["started_root"] = saved["started_root"]
+                        if not saved["started_root"]:
+                            allocation["needs_you"].append(
+                                f"{p['words']}: the start succeeded but its new root was not printed in a known receipt")
+                    else:
+                        row.update(state="waiting", lines=0, seats={}, role_seats={})
+                        allocation["needs_you"].append(f"{p['words']}: start refused or unconfirmed; never resent: " +
+                                                       str(real.get("result")))
+                    if crash:
+                        crash("after_action")
+                continue
+            change = change_for(row, p, now)
+            if change is None:
+                continue
+            row["steer"] = compose_steer(change)
+            after = delivered_fields(row, p)
+            forced = forced_accounts(p, problem["windows"], {**row, **after})
+            exceptional = (change["verb"] == "pause" or bool(forced) or
+                           bool(forbidden_assignments(p, p["current"])))
+            last_at = saved.get("last_steer_at")
+            if not exceptional and number(last_at) and now - last_at < cfg["dwell_minutes"] * 60:
+                row["changes"].append({"what": "the dwell holds this line", "applies_at": "next launch"})
+                continue
+            # The identity covers the whole semantic act, so an identical retry is skipped and a
+            # changed decision can never collide with the previous directive's payload hash.
+            ident = "steer:" + digest({"kind": "steer", "key": p["key"], "verb": change["verb"],
+                                       "after": after, "why": change["why"],
+                                       "words": p["words"]})[:24]
+            if ident == previous_ids.get(p["key"]):
+                row["changes"].append({"what": "sent, not yet confirmed; never resent", "applies_at": "next launch"})
+                continue
+            action = {"id": ident, "kind": "steer", "key": p["key"], "words": p["words"],
+                      "at": now, "text": row["steer"], "why": row["why"], "after": after,
+                      "before": allocation_fields(p["current"]),
+                      "credit_at_change": copy.deepcopy(saved.get("credit_hours", {})),
+                      "line_credit_at_change": copy.deepcopy(saved.get("line_credit_hours", {})),
+                      "wait": ({**row["wait"], "account": row["wait"].get("account") or p["rule"].get("account")}
+                               if row["wait"] else None),
+                      "attempted": can_act(state, p)}
+            if action["attempted"]:
+                directive, seats = _directive_from_change(change, look_id)
+                policy, _directive, _actuation, msg = write.commit_directive_and_notify(
+                    program=change["program"], directive=directive, seats=seats,
+                    directive_id=ident, actuation_id=ident,
+                    look_id=look_id, slot=next_slot(), message_body=row["steer"],
+                    message_key=f"alloc:look:{ident}", source="allocator_loop",
+                    updated_by="allocator_loop", now=now, **_policy_fields(write, change["program"], change),
+                    expected_policy_version=_witness(snapshot, p, "policy_version"),
+                    expected_directive_id=_witness(snapshot, p, "directive_id"),
+                    expected_queue_version=_witness(snapshot, p, "queue_version"),
+                    expected_hold_id=_witness(snapshot, p, "hold_id"),
+                    expected_hold_version=_witness(snapshot, p, "hold_version", _UNSET),
+                    expected_ladders_revision=snapshot.get("ladders_revision", _UNSET),
+                    expected_budget_revision=snapshot.get("budget_revision", _UNSET),
+                    caller_conductor_session=_witness(snapshot, p, "caller"))
+                action["receipt"] = {"delivery_state": "pending", "mail_id": f"M-{msg['id']}",
+                                     "message_id": msg["id"]}
+                action["policy"] = policy
+            record_action(record, path, action, execute=False)
+            if action["attempted"]:
+                saved["previous_allocation"] = allocation_fields(p["current"])
+                if saved.get("lines") != row["lines"]:
+                    saved["credit_at_last_change"] = copy.deepcopy(saved.get("credit_hours", {}))
+                    saved["line_credit_at_last_change"] = copy.deepcopy(saved.get("line_credit_hours", {}))
+                    saved["line_change_at"] = now
+                if _action_seat_change(after, saved):
+                    saved["since"] = now
+                saved.update(after, last_steer_at=now, wait=copy.deepcopy(action["wait"]))
+                if saved.get("pinned_until") and saved["pinned_until"] > now and forced:
+                    saved["pinned_allocation"] = copy.deepcopy(after)
+                saved["state"] = "paused" if row["state"] in {"paused", "waiting"} else row["state"]
+            if action["attempted"] and crash:
+                crash("after_action")
     for p in problem["programs"]:
         row = next(r for r in allocation["programs"] if r["key"] == p["key"])
         saved = state["programs"][p["key"]]
@@ -5246,7 +5570,7 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     for action in sorted(history + record["actions"], key=lambda a: (a["at"], a["id"])):
         if action.get("attempted") and action["kind"] == "steer":
             pending[action["key"]] = action
-    allocation["due_next"] = [{"key": a["key"], "change": a["text"] + (
+    allocation["due_next"] = [{"key": a["key"], "change": (a.get("text") or "") + (
                                 " · not sent; allocation unchanged; never resent" if
                                 a.get("receipt", {}).get("delivery_state") == "not sent" else
                                 " · sent, not yet confirmed at its boundary"),
@@ -5273,13 +5597,19 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     cockpit = renderer(allocation, state, cockpit_programs)
     if not used_cockpit and (state["mode"] == "dry_run" or state.get("frozen")):
         cockpit = cockpit.rstrip() + "\n\n" + record["paragraph"] + "\n"
-    (Path(directory) / "cockpit.txt").write_text(cockpit, encoding="utf-8")
+    # Step F: the look's own files, registered with their exact SHA-256 and size, never a sibling sidecar.
+    artifacts = [
+        _artifact_record(look_id, "look_snapshot", path, record, now=now),
+        _artifact_record(look_id, "problem_input", Path(directory) / "looks" / (stamp + "-problem-input.json"),
+                         problem, now=now),
+        _artifact_record(look_id, "cockpit_text", Path(directory) / "cockpit.txt",
+                         cockpit, now=now, text=True),
+    ]
     state.update(last_allocation=str(relative), last_look_at=now)
-    journal_actions(record, path)
-    atomic_json(path, record)
     if crash:
         crash("before_state")
     final_rows = {row["key"]: row for row in allocation["programs"]}
+    ledgers = {}
     for p in problem["programs"]:
         if "demand" not in p:
             continue
@@ -5290,7 +5620,22 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
         timeline = saved.setdefault("demand_exposure", [])
         timeline.append([now, lines])
         saved["demand_exposure"] = [entry for entry in timeline if entry[0] >= now - 14 * 86400]
-    atomic_json(Path(directory) / "state.json", state)
+        ledgers[p["key"]] = {"demand_exposure": copy.deepcopy(saved["demand_exposure"])}
+        if saved.get("window_ledger"):
+            ledgers[p["key"]]["window_ledger"] = copy.deepcopy(saved["window_ledger"])
+    # Step G: typed notices the cockpit reads without reparsing prose.
+    notices = _notice_records(allocation, record.get("manager_recommendations") or {},
+                              record.get("manager_notice_margins") or {}, look_id, now)
+    # Step H: the one atomic checkpoint, last; the cursor, ledgers, notices and loop metadata move together.
+    with open_allocator(allocator) as write:
+        write.commit_look_checkpoint(
+            expected_look_version=post_record_version, look_id=look_id, now=now, look_at=now,
+            spend_cursor_at=now, spend_started_at=state["spend_cursor"].get("started_at"),
+            next_spend_seen=state["spend_cursor"].get("seen"),
+            login_stands=state.get("login_stands") or {},
+            chatgpt_edge_anchor=state.get("chatgpt_edge_anchor"),
+            chatgpt_edge_reset_at=state.get("chatgpt_edge_reset_at"),
+            programs=ledgers, notices=notices, artifacts=artifacts)
     return record, state, cockpit
 
 
@@ -5349,14 +5694,18 @@ def read_telemetry(programs, since, now, *, exposure=None):
         return _TimedInputs(result, timings=timings)
 
 
+# @beacon[
+#   id=oc-allocator-loop@read_statements,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Read the compiled statements through their one launcher owner, which composes them from engine.sqlite3 and each program root's own notes; a failed read raises rather than falling back to a stored statements file.,
+# ]
 def read_statements(directory):
+    """The live statements document; a failed read is an error, never a stored copy."""
     try:
         return _launch(["allocator_statements", "read"])
     except Exception as exc:
-        previous = read_json(Path(directory) / "statements.json")
-        if previous is None:
-            raise ValueError(f"no statements reader or last good statements: {exc}") from exc
-        return previous
+        raise ValueError(f"the allocator statements reader failed: {exc}") from exc
 
 
 # @beacon[
@@ -5418,8 +5767,11 @@ def read_live(args, state):
             prices_read = readers.submit(_timed, timings, "prices.file", read_json, args.prices)
         else:
             kwargs = {"exposure": exposure} if exposure is not None else {}
+            cursor_at = (state.get("spend_cursor") or {}).get("at")
+            if cursor_at is None:
+                cursor_at = state.get("last_look_at", now)
             prices_read = readers.submit(_timed, timings, "telemetry", read_telemetry, telemetry_programs,
-                                         state.get("last_look_at", now) - SPEND_OVERLAP_SECONDS, now, **kwargs)
+                                         cursor_at - SPEND_OVERLAP_SECONDS, now, **kwargs)
         try:
             if not args.programs:
                 statements = statements or _timed(timings, "statements", read_statements, state_dir())
@@ -5502,7 +5854,7 @@ def read_live(args, state):
         else:
             preview = _timed(timings, "build_problem.preview", build_problem, windows, programs, prices, state, now)
             context = {"now": now, "windows": preview["windows"], "rates": prices.get("rates", {}),
-                       "multipliers": {f"{r['program']}|{r['pool']}": {"value": r["m"], "label": r["label"]}
+                       "multipliers": {(r["program"], r["pool"]): {"value": r["m"], "label": r["label"]}
                                        for r in prices.get("multipliers", {}).get("rows", [])},
                        "seed": 1, "runs": 200, "horizon_hours": 168}
             prices["context"] = context
@@ -5527,6 +5879,35 @@ def read_live(args, state):
     return windows, programs, _TimedInputs(prices, timings=timings), running, counts, now
 
 
+def _previous_allocation(key, record):
+    """The allocation the current one replaced: the recorded look's own pre-decision current block."""
+    problem = record.get("problem") or {}
+    for program in problem.get("programs") or []:
+        if key not in (program.get("key"), program.get("program"), program.get("words")):
+            continue
+        current = program.get("current") or {}
+        restored = {name: copy.deepcopy(current[name]) for name in
+                    ("lines", "seats", "role_seats", "audit_level", "final_audit", "logins")
+                    if current.get(name) is not None}
+        if current.get("sensitive") is not None:
+            restored["sensitive"] = copy.deepcopy(current["sensitive"])
+        if restored:
+            return restored
+    return None
+
+
+def _persist_loop_state(state):
+    """Write the loop's control fields through the Allocator's sole writer; no file is touched."""
+    from engine.alloc import Allocator
+    with Allocator.open() as write:
+        return write.set_loop_state(
+            loop_mode=state.get("mode", "dry_run"), loop_frozen=1 if state.get("frozen") else 0,
+            acting_on=list(state.get("acting_on") or []),
+            chatgpt_edge_anchor=state.get("chatgpt_edge_anchor"),
+            chatgpt_edge_reset_at=state.get("chatgpt_edge_reset_at"),
+            login_stands=state.get("login_stands") or {})
+
+
 # @beacon[
 #   id=oc-allocator-loop@main_run,
 #   slice_labels=opc-allocator,
@@ -5542,7 +5923,7 @@ def main_run(argv=None):
     directory = state_dir()
     try:
         with LookLock(directory):
-            state = read_json(directory / "state.json", initial_state())
+            state = _load_loop_state()
             windows, programs, prices, running, counts, now = read_live(args, state)
             if not any(number(w.get("used")) and number(w.get("limit", w.get("size"))) for w in windows):
                 print("run: no meter readable at all", file=sys.stderr)
@@ -5629,7 +6010,7 @@ def main(argv=None):
     directory = state_dir()
     try:
         with LookLock(directory, wait=True):
-            state = read_json(directory / "state.json", initial_state())
+            state = _load_loop_state()
             reconcile_actions(state, attempted_actions(directory))
             if args.verb == "act":
                 if not args.all and not args.programs:
@@ -5653,7 +6034,7 @@ def main(argv=None):
                             args.program in {p["key"], p["words"]}), None)
                 key = row["key"] if row else args.program
                 saved = state["programs"].get(key, {})
-                previous = saved.get("previous_allocation")
+                previous = saved.get("previous_allocation") or _previous_allocation(key, record)
                 if previous is None:
                     print(f"undo: no previous allocation for {args.program}")
                     return 2
@@ -5691,26 +6072,27 @@ def main(argv=None):
                                             "why": "Dan undoes the last change and pins the previous allocation for six hours"}
                     change = change_for(restored, {**p, "current": allocation_fields(saved)}, now)
                     if change:
-                        args_out = ["steer", key, "--allocator", "--writes", "--file", "-", "--record"]
-                        action = {"id": digest({"undo": key, "at": now}), "kind": "steer", "key": key,
-                                  "words": row["words"], "at": now, "after": previous, "before": allocation_fields(row),
-                                  "arguments": args_out, "text": compose_steer(change), "wait": None, "attempted": True}
-                        undo_record = {"look": now, "actions": [], "allocation": allocation, "paragraph": "Dan's undo"}
-                        stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H-%M-%S.%fZ")
-                        record_action(undo_record, directory / "looks" / (stamp + "-undo.json"), action, execute=True)
-                        undo_not_sent = action.get("receipt", {}).get("delivery_state") == "not sent"
-                        if not undo_not_sent:
-                            saved.update(copy.deepcopy(previous), last_steer_at=now)
-                            try:
-                                # Dan's undo is a policy update too: the store follows the steer it sent.
-                                write_policy(key, {**change, "line_summary": action["text"]}, now=now)
-                            except ValueError as error:
-                                undo_policy_error = str(error)
-                text = (f"undo for {args.program} was not sent; serving allocation unchanged; requested pin lasts six hours"
-                        if undo_not_sent else f"restored {args.program}; pinned for six hours")
+                        from engine.alloc import Allocator
+                        ident = "directive:" + digest({"kind": "undo", "key": key, "at": now})[:24]
+                        directive, seats = _directive_from_change(change, "undo:" + ident)
+                        with Allocator.open() as write:
+                            policy, directive_row, _actuation, message = write.commit_directive_and_notify(
+                                program=change["program"], directive=directive, seats=seats,
+                                directive_id=ident,
+                                actuation_id="actuation:" + ident.removeprefix("directive:"),
+                                look_id="undo:" + ident, slot=0, message_body=compose_steer(change),
+                                message_key=f"alloc:undo:{key}:{ident}", source="dan", updated_by="dan",
+                                now=now, **_policy_fields(write, change["program"], change))
+                            write.set_queue_entry(
+                                queue_key=saved.get("queue_key") or key,
+                                pinned_directive_id=directive_row["directive_id"],
+                                pinned_until=now + cfg["seat_stand_hours"] * 3600, now=now,
+                                updated_by="dan")
+                        saved.update(copy.deepcopy(previous), last_steer_at=now)
+                text = f"restored {args.program}; pinned for six hours"
                 if not undo_not_sent and undo_policy_error:
                     text += f"; its allocator policy was not written ({undo_policy_error})"
-            atomic_json(directory / "state.json", state)
+            _persist_loop_state(state)
             print(text)
             return 0
     except BlockingIOError:

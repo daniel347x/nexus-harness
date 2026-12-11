@@ -1879,7 +1879,7 @@ window.opcHelpContent = {
             ],
             fine: [
               '- The Manager rewrites the page; it never appends history.',
-              '- Code: `scripts/oc_posture.py` (`parse_queue`, `build_posture`). The steps that use the order are the allocator\'s: job page [ap:51IP7G] §5 and §P4.',
+              '- Code: `Room.allocator_queue` over `engine.sqlite3` (`alloc_queue`); the order reaches Workflowy only as the one-way post-commit mirror [ap:153CP4]. The steps that use it are the allocator\'s: job page [ap:51IP7G] §5 and §P4.',
             ],
           },
           {
@@ -1899,7 +1899,7 @@ window.opcHelpContent = {
               ['Stands', 'Until you change it.'],
             ],
             fine: [
-              '- Code: `scripts/oc_posture.py` (`parse_queue` reads it and its default). What each class does is the allocator\'s rule: job page §P3 and §P4.',
+              '- Code: `alloc_queue.class` in `engine.sqlite3`, read by `Room.allocator_queue`; `Allocator` is the sole writer, and the page is a one-way mirror. What each class does is the allocator\'s rule: job page §P3 and §P4.',
             ],
           },
           {
@@ -1917,8 +1917,8 @@ window.opcHelpContent = {
               ['Stands', 'Until you change it.'],
             ],
             fine: [
-              '- No code applies care: the script reads and prints it, the allocator applies it.',
-              '- Code: `scripts/oc_posture.py` (`parse_queue`); the rule: job page §P3.',
+              '- No code applies care: the store holds it and the cockpit prints it, the allocator applies it.',
+              '- Code: `alloc_queue.care` in `engine.sqlite3` (`Room.allocator_queue`); the rule: job page §P3.',
             ],
           },
           {
@@ -1956,7 +1956,7 @@ window.opcHelpContent = {
             fine: [
               '- A hold set at a launch or a steer by `--queue-hold` always takes `release: resume`; another release is set with `oc.sh allocator_queue hold --release …` or `set --release …`.',
               '- The reading flags a held program that is running before its release, a hold with no reason, and a hold that names a program since sealed; the allocator tells the Manager.',
-              '- Code: `scripts/oc_posture.py` (`parse_queue`, `hold_release`; the drift list in `build_posture`); `scripts/oc_allocator_queue.py` (`lifecycle`, `run`).',
+              '- Code: `alloc_holds` and `alloc_hold_blockers` in `engine.sqlite3`, read by `Room.allocator_holds`; the release clock is `Allocator.reconcile_step`\'s. `scripts/oc_allocator_queue.py` (`lifecycle`, `run`) is a thin CLI over it.',
             ],
           },
           {
@@ -3277,8 +3277,9 @@ window.opcHelpContent = {
           ]},
           {group: 'Code', cat: 'al-layer'},
           {list: [
-            ['`scripts/oc_posture.py`', '`build_posture`, `read_logins`, `login_line`, `family_table`, `_band`, `aggregate_spend`, `propose_logins`, `spike_state`, `parse_queue`, `hold_release`.'],
-            ['`scripts/oc_allocator_queue.py`', '`run`, `edit`, `lifecycle`, `check`: the one writer of the status page, called by the launch, resume and seal events.'],
+            ['`scripts/oc_posture.py`', '`build_posture`, `read_logins`, `login_line`, `family_table`, `_band`, `aggregate_spend`, `propose_logins`, `spike_state`, `hold_release`.'],
+            ['`scripts/oc_allocator_queue.py`', '`run`, `edit`, `lifecycle`, `check`: the thin CLI over `Allocator` for the typed queue, called by the launch, resume and seal events.'],
+            ['`scripts/engine/alloc/`', '`Allocator` (sole writer: `commit_directive_and_notify`, `commit_look_checkpoint`, `begin/attach/finish/resolve_external_actuation`), `Room.allocator*` reads, and the one-way post-commit mirrors [ap:153CP4] and [ap:UM3CSW].'],
             ['`scripts/usage_db_quota.py`', '`pace_report`, `_segments`, `_burns`.'],
             ['`scripts/oc_allocator_agent.py`', '`status`, `beat`, `start`, `stop`.'],
             ['`scripts/oc_seat_posture.py`', '`posture_lines`, `next_open`, `read_bands`.'],

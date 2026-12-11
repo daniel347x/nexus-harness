@@ -192,6 +192,28 @@ def _content(row, fields):
     return data
 
 
+def _table_content(table, row, fields):
+    """Merge a record-oriented row (decoded ``*_json`` helpers included) with flat fields for ONE table.
+
+    A record-oriented caller supplies both ``x_json`` and its decoded ``x``; the decoded value wins so the
+    writer re-encodes it, exactly as it does for a flat ``x=`` keyword.
+    """
+    allowed = TABLE_COLUMNS.get(table, ())
+    json_columns = JSON_COLUMNS.get(table, ())
+
+    def pick(source, key):
+        if key in json_columns and key.removesuffix("_json") in source:
+            return source[key.removesuffix("_json")]
+        return source[key]
+
+    data = {key: pick(source, key) for key, source in ((k, row) for k in (row or {})) if key in allowed}
+    for key, value in fields.items():
+        if value is UNSET or key not in allowed:
+            continue
+        data[key] = pick(fields, key)
+    return data
+
+
 def _encode_row(table, data):
     json_columns = JSON_COLUMNS.get(table, ())
     row = {}
@@ -649,11 +671,13 @@ class Allocator:
     #   id=engine-alloc@commit_look_checkpoint,
     #   slice_labels=opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Commit one look's crash-safe checkpoint in ONE alloc transaction with CAS on the look version: advance spend_cursor_at and spend_seen_json (preserving the two-hour late-priced overlap), record last_look_id, trim each program's window ledger and demand exposure, and register the look's notices and artifacts; record_look itself never advances spend.,
+    #   comment=Commit one look's crash-safe checkpoint in ONE alloc transaction with CAS on the look version: advance spend_cursor_at and spend_seen_json (preserving the two-hour late-priced overlap), record last_look_id, look_at and the loop's login stands and ChatGPT edge anchor, trim each program's window ledger, demand exposure and undo pin, and register the look's notices and artifacts; record_look itself never advances spend.,
     # ]
     def commit_look_checkpoint(self, *, expected_look_version, look_id, now=None, spend_cursor_at=None,
                                spend_started_at=UNSET, spend_seen=None, next_spend_seen=None,
-                               programs=None, notices=(), artifacts=(), updated_by: str = "allocator_loop"):
+                               programs=None, notices=(), artifacts=(), updated_by: str = "allocator_loop",
+                               look_at=UNSET, login_stands=UNSET, chatgpt_edge_anchor=UNSET,
+                               chatgpt_edge_reset_at=UNSET):
         """Commit one look's ledger, noting a stale version before any row changes; → the new global look row."""
         _require_admitted(self.store)
         at = _at(now)
@@ -663,6 +687,21 @@ class Allocator:
                 raise ConflictError("stale_look_version")
             clauses = ["version=?", "last_look_id=?"]
             args = [row["version"] + 1, look_id]
+            if look_at is not UNSET and look_at is not None:
+                clauses.append("look_at=?")
+                args.append(_number(look_at, "look_at"))
+            if login_stands is not UNSET:
+                clauses.append("login_stands_json=?")
+                args.append(_dump({} if login_stands is None else login_stands))
+            # The ChatGPT period edge is loop control, not a ledger entry: it commits in this one transaction.
+            if chatgpt_edge_anchor is not UNSET:
+                clauses.append("chatgpt_edge_anchor=?")
+                args.append(None if chatgpt_edge_anchor is None
+                            else _number(chatgpt_edge_anchor, "chatgpt_edge_anchor"))
+            if chatgpt_edge_reset_at is not UNSET:
+                clauses.append("chatgpt_edge_reset_at=?")
+                args.append(None if chatgpt_edge_reset_at is None
+                            else _number(chatgpt_edge_reset_at, "chatgpt_edge_reset_at"))
             if spend_cursor_at is not None:
                 clauses.append("spend_cursor_at=?")
                 args.append(_number(spend_cursor_at, "spend_cursor_at"))
@@ -693,8 +732,12 @@ class Allocator:
         entry = entry or {}
         ledger = entry.get("window_ledger", entry.get("window_ledger_json"))
         exposure = entry.get("demand_exposure", entry.get("demand_exposure_json"))
-        row = tx.execute("SELECT queue_key FROM alloc_queue WHERE program=?",
-                         (canonical_program(program),)).fetchone()
+        if program is not None and str(program).strip().startswith("[ap:"):
+            row = tx.execute("SELECT queue_key FROM alloc_queue WHERE program=? OR queue_key=?",
+                             (canonical_program(program), str(program))).fetchone()
+        else:
+            row = tx.execute("SELECT queue_key FROM alloc_queue WHERE queue_key=? OR program=?",
+                             (str(program), str(program))).fetchone()
         if row is None:
             return
         clauses, args = [], []
@@ -704,6 +747,14 @@ class Allocator:
         if exposure is not None:
             clauses.append("demand_exposure_json=?")
             args.append(_dump(list(exposure)))
+        pinned_until = entry.get("pinned_until", UNSET)
+        if pinned_until is not UNSET:
+            clauses.append("pinned_until=?")
+            args.append(None if pinned_until is None else _number(pinned_until, "pinned_until"))
+        pinned_directive = entry.get("pinned_directive_id", UNSET)
+        if pinned_directive is not UNSET:
+            clauses.append("pinned_directive_id=?")
+            args.append(pinned_directive)
         if not clauses:
             return
         clauses += ["version=version+1", "updated_at=?", "updated_by=?"]
@@ -763,8 +814,11 @@ class Allocator:
                 "WHERE a.kind='steer' AND a.submission_state='sent' "
                 "AND a.application_state='policy_committed' AND a.message_id IS NOT NULL").fetchall()
             for row in rows:
-                state = states.get(row["message_id"]) or states.get(str(row["message_id"])) or row["mail_state"]
-                if state in ("delivered",):
+                message_key = row["message_id"]
+                state = (states.get(message_key) or states.get(str(message_key))
+                         or (states.get(int(message_key)) if str(message_key).isdigit() else None)
+                         or row["mail_state"])
+                if state in ("delivered", "acknowledged"):
                     tx.execute("UPDATE alloc_actuations SET application_state='mail_delivered' "
                                "WHERE actuation_id=?", (row["actuation_id"],))
                     tx.event("alloc.actuation_recorded", at=at, program=row["subject"],
@@ -906,22 +960,31 @@ class Allocator:
     #   id=engine-alloc@begin_external_actuation,
     #   slice_labels=opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Write-ahead one external start/login_switch BEFORE the spawn, in one alloc transaction: the C15 witnesses, no live start or in-flight switch, start_attempted set, and the calling look's own proc_witness recorded with child_pid NULL so a crash leaves recoverable ownership evidence.,
+    #   comment=Write-ahead one external start/login_switch BEFORE the spawn, in one alloc transaction: the C15 witnesses, no live start or in-flight switch, start_attempted set, and the calling look's own proc_witness recorded with child_pid NULL so a crash leaves recoverable ownership evidence. A queued start that has no program root yet resolves its row by that unrooted queue:<digest> key, so its witnesses and start_attempted apply to the row that actually exists.,
     # ]
     def begin_external_actuation(self, *, kind, subject, look_id, slot, actuation_id=None, program=None,
                                  mode: str = "live", pool: str = "", selected_account: str = "",
-                                 target_account: str = "", decision_sequence: int = 0, edge_anchor=None,
+                                 target_account: str = "", decision_kind: str = "",
+                                 decision_sequence: int = 0, edge_anchor=None,
                                  expected_queue_version=UNSET, expected_hold_id=UNSET,
                                  expected_ladders_revision=UNSET, expected_budget_revision=UNSET,
-                                 now=None):
+                                 owner_pid=None, owner_start_ticks=None, owner_boot_id=None, now=None):
         """Write-ahead one external start/switch before the spawn; → the actuation row."""
         _require_admitted(self.store)
         at = _at(now)
         ident = actuation_id or f"{kind}:{look_id}:{slot}"
+        prog_key = (canonical_program(program)
+                    if program is not None and str(program).strip().startswith("[ap:") else None)
         with self.store.write("alloc") as tx:
-            queue_row = tx.execute("SELECT queue_key, start_attempted, version FROM alloc_queue WHERE program=?",
-                                   (canonical_program(program),)).fetchone() if program else None
-            queue_key = queue_row["queue_key"] if queue_row is not None else (program or "")
+            # A queued start that has no program root yet keys its row ``queue:<digest>`` and its queue row by
+            # that same key, so the witness, the hold and start_attempted all resolve on the unrooted row.
+            if prog_key is not None:
+                queue_row = tx.execute("SELECT queue_key, start_attempted, version FROM alloc_queue "
+                                       "WHERE program=? OR queue_key=?", (prog_key, subject)).fetchone()
+            else:
+                queue_row = tx.execute("SELECT queue_key, start_attempted, version FROM alloc_queue "
+                                       "WHERE queue_key=? OR program=?", (subject, subject)).fetchone()
+            queue_key = queue_row["queue_key"] if queue_row is not None else (prog_key or subject or "")
             if expected_queue_version is not UNSET:
                 current = queue_row["version"] if queue_row is not None else 0
                 if expected_queue_version != current:
@@ -961,13 +1024,17 @@ class Allocator:
                                   (pool, selected_account, target_account)).fetchone()
                 if live is not None:
                     raise ConflictError("login_switch_in_flight")
+            witness = _owner_witness()
+            if owner_pid is not None:
+                witness = {"owner_pid": int(owner_pid), "owner_start_ticks": owner_start_ticks,
+                           "owner_boot_id": owner_boot_id or ""}
             row = {"actuation_id": ident, "look_id": look_id, "slot": int(slot), "kind": kind, "subject": subject,
                    "mode": mode, "submission_state": "submitted", "application_state": "pending",
                    "pool": pool, "selected_account": selected_account, "target_account": target_account,
-                   "decision_sequence": int(decision_sequence), "edge_anchor": edge_anchor, "at": at,
-                   **_owner_witness()}
+                   "decision_kind": decision_kind, "decision_sequence": int(decision_sequence),
+                   "edge_anchor": edge_anchor, "at": at, **witness}
             _insert_row(tx, "alloc_actuations", row)
-            tx.event("alloc.actuation_recorded", at=at, program=program, subject=ident, module="alloc",
+            tx.event("alloc.actuation_recorded", at=at, program=prog_key, subject=ident, module="alloc",
                      submission_state="submitted")
             return _row_dict(tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
                                         (ident,)).fetchone())
@@ -1020,7 +1087,8 @@ class Allocator:
             row = tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?", (actuation_id,)).fetchone()
             if started_root is not None and row["subject"]:
                 tx.execute("UPDATE alloc_queue SET started_root=?, updated_at=?, updated_by=? "
-                           "WHERE program=?", (started_root, at, "allocator_loop", row["subject"]))
+                           "WHERE queue_key=? OR program=?",
+                           (started_root, at, "allocator_loop", row["subject"], row["subject"]))
             if login_stands is not None:
                 # The login selection is global standing state, not an actuation column.
                 current = tx.execute("SELECT login_stands_json FROM alloc_look_state WHERE scope='*'").fetchone()
@@ -1035,7 +1103,7 @@ class Allocator:
     #   id=engine-alloc@resolve_external_actuation,
     #   slice_labels=opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Resolve a crashed start/login_switch honestly: refuse fail-closed while the owner look or the spawned child's process group is alive (even under --override-uncertainty), verify a witnessed child group dead before unlocking, and require the explicit operator override when the unwitnessed spawn window left child_pid NULL; effect_confirmed, child_dead_verified and operator_uncertainty_override are recorded distinctly.,
+    #   comment=Resolve a crashed start/login_switch honestly: refuse fail-closed while the owner look or the spawned child's process group is alive (even under --override-uncertainty), verify a witnessed child group dead before unlocking, and require the explicit operator override when the unwitnessed spawn window left child_pid NULL; effect_confirmed, child_dead_verified and operator_uncertainty_override are recorded distinctly, and an unrooted queue:<digest> start row is matched by its own key.,
     # ]
     def resolve_external_actuation(self, actuation_id, *, outcome, reason, root=None,
                                    override_uncertainty: bool = False, now=None):
@@ -1062,7 +1130,8 @@ class Allocator:
                                "application_state='applied', started_root=?, resolution_basis='effect_confirmed', "
                                "at=? WHERE actuation_id=?", (started, at, actuation_id))
                     tx.execute("UPDATE alloc_queue SET started_root=?, updated_at=?, updated_by=? "
-                               "WHERE program=?", (started, at, "manager", row["subject"]))
+                               "WHERE queue_key=? OR program=?",
+                               (started, at, "manager", row["subject"], row["subject"]))
                 else:
                     tx.execute("UPDATE alloc_actuations SET submission_state='sent', "
                                "application_state='applied', resolution_basis='effect_confirmed', at=? "
@@ -1091,9 +1160,74 @@ class Allocator:
                        (basis, f"external_{outcome}", at, actuation_id))
             if row["kind"] == "start":
                 tx.execute("UPDATE alloc_queue SET start_attempted=0, updated_at=?, updated_by=? "
-                           "WHERE program=?", (at, "manager", row["subject"]))
+                           "WHERE queue_key=? OR program=?",
+                           (at, "manager", row["subject"], row["subject"]))
             tx.event("alloc.actuation_resolved", at=at, subject=actuation_id, module="alloc",
                      outcome=outcome, basis=basis, reason=reason)
+            return _row_dict(tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
+                                        (actuation_id,)).fetchone())
+
+    # @beacon[
+    #   id=engine-alloc@record_actuation,
+    #   slice_labels=opc-allocator,opc-engine,
+    #   kind=ast,
+    #   comment=Record one already-observed allocator action as an actuation row in ONE alloc transaction, idempotent on its own actuation_id: Manager, login and overhead notices, a reconciliation steer or a non-live attempt, with the credit snapshots, the decision sequence and edge anchor and, for a covering notice, the covered row's notice_actuation_id stamped in the same commit.,
+    # ]
+    def record_actuation(self, *, actuation_id, look_id, slot, kind, subject, mode: str = "live",
+                         submission_state: str = "sent", application_state: str = "applied",
+                         pool: str = "", selected_account: str = "", target_account: str = "",
+                         decision_kind: str = "", decision_sequence: int = 0, edge_anchor=None,
+                         notice_actuation_id=None, covered_actuation_id=None, batch_sequence: int = 0,
+                         line_changed: int = 0, seat_changed: int = 0, credit_at_change=None,
+                         line_credit_at_change=None, detail=None, now=None):
+        """Record one observed action; an identical retry returns the committed row unchanged."""
+        _require_admitted(self.store)
+        at = _at(now)
+        with self.store.write("alloc") as tx:
+            existing = tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
+                                  (actuation_id,)).fetchone()
+            if existing is not None:
+                return _row_dict(existing)
+            row = {"actuation_id": actuation_id, "look_id": look_id, "slot": int(slot), "kind": kind,
+                   "subject": subject, "mode": mode, "submission_state": submission_state,
+                   "application_state": application_state, "pool": pool,
+                   "selected_account": selected_account, "target_account": target_account,
+                   "decision_kind": decision_kind, "decision_sequence": int(decision_sequence),
+                   "edge_anchor": edge_anchor, "batch_sequence": int(batch_sequence),
+                   "line_changed": int(bool(line_changed)), "seat_changed": int(bool(seat_changed)),
+                   "credit_at_change_json": credit_at_change or {},
+                   "line_credit_at_change_json": line_credit_at_change or {},
+                   "detail_json": detail or {}, "at": at}
+            if notice_actuation_id is not None:
+                row["notice_actuation_id"] = notice_actuation_id
+            _insert_row(tx, "alloc_actuations", row)
+            if covered_actuation_id is not None:
+                tx.execute("UPDATE alloc_actuations SET notice_actuation_id=? WHERE actuation_id=?",
+                           (actuation_id, covered_actuation_id))
+            tx.event("alloc.actuation_recorded", at=at, subject=actuation_id, module="alloc",
+                     actuation_kind=kind, submission_state=submission_state,
+                     application_state=application_state)
+            return _row_dict(tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
+                                        (actuation_id,)).fetchone())
+
+    # @beacon[
+    #   id=engine-alloc@mark_actuation_uncertain,
+    #   slice_labels=opc-allocator,opc-engine,
+    #   kind=ast,
+    #   comment=Turn a crashed look's own submitted external actuation into 'uncertain' with its error code in one alloc transaction, leaving every owner_* and child_* proc_witness column untouched so a later resolve still proves the process group dead.,
+    # ]
+    def mark_actuation_uncertain(self, actuation_id, *, error_code: str = "interrupted", now=None):
+        """Mark a crashed submit uncertain; → the updated row; only a still-submitted row may move."""
+        _require_admitted(self.store)
+        at = _at(now)
+        with self.store.write("alloc") as tx:
+            cursor = tx.execute("UPDATE alloc_actuations SET submission_state='uncertain', error_code=? "
+                                "WHERE actuation_id=? AND submission_state='submitted'",
+                                (error_code, actuation_id))
+            if cursor.rowcount != 1:
+                raise ConflictError("unknown_or_settled_actuation")
+            tx.event("alloc.actuation_recorded", at=at, subject=actuation_id, module="alloc",
+                     submission_state="uncertain", application_state="pending")
             return _row_dict(tx.execute("SELECT * FROM alloc_actuations WHERE actuation_id=?",
                                         (actuation_id,)).fetchone())
 
@@ -1170,7 +1304,7 @@ class Allocator:
         """Insert one queue row; → the stored row mapping."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
-        data = _content(row, fields)
+        data = _table_content("alloc_queue", row, fields)
         data.setdefault("updated_at", at)
         data.setdefault("updated_by", updated_by)
         data.setdefault("version", 1)
@@ -1181,12 +1315,13 @@ class Allocator:
                      module="alloc", state="created")
         return data
 
-    def set_queue_entry(self, *, queue_key=None, row=None, expected_version=UNSET, now=None,
+    def set_queue_entry(self, *, queue_key, row=None, expected_version=UNSET, now=None,
                         updated_by: str = "allocator", **fields):
         """Version-CAS update of one queue row; → the row mapping written."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
-        data = _content(row, fields)
+        data = _table_content("alloc_queue", row, fields)
+        data.pop("version", None)
         key = queue_key or data.pop("queue_key", None)
         if not key:
             raise ValueError("set_queue_entry needs a queue_key")
@@ -1217,7 +1352,7 @@ class Allocator:
         """Insert one hold row; → the stored row mapping."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
-        data = _content(row, fields)
+        data = _table_content("alloc_holds", row, fields)
         data.setdefault("updated_at", at)
         data.setdefault("updated_by", updated_by)
         data.setdefault("version", 1)
@@ -1231,12 +1366,13 @@ class Allocator:
                      module="alloc", state="active")
         return data
 
-    def set_hold(self, *, hold_id=None, row=None, expected_version=UNSET, now=None,
+    def set_hold(self, *, hold_id, row=None, expected_version=UNSET, now=None,
                  updated_by: str = "allocator", **fields):
         """Version-CAS update of one hold row."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
-        data = _content(row, fields)
+        data = _table_content("alloc_holds", row, fields)
+        data.pop("version", None)
         key = hold_id or data.pop("hold_id", None)
         if not key:
             raise ValueError("set_hold needs a hold_id")
@@ -1324,7 +1460,7 @@ class Allocator:
         """Insert one ladder and its ordered rungs, bumping ``ladders_revision`` once."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
-        data = _content(row, fields)
+        data = _table_content("alloc_ladders", row, fields)
         data.setdefault("updated_at", at)
         data.setdefault("updated_by", updated_by)
         data.setdefault("version", 1)
@@ -1337,12 +1473,13 @@ class Allocator:
             tx.event("alloc.ladder_changed", at=at, subject=data["ladder_id"], module="alloc", state="created")
         return data
 
-    def set_ladder(self, *, ladder_id=None, row=None, expected_version=UNSET, now=None,
+    def set_ladder(self, *, ladder_id, row=None, expected_version=UNSET, now=None,
                    updated_by: str = "allocator", **fields):
         """Version-CAS update of one ladder header, bumping ``ladders_revision``."""
         _require_admitted(self.store)
         at = _at(fields.get("now", now))
-        data = _content(row, fields)
+        data = _table_content("alloc_ladders", row, fields)
+        data.pop("version", None)
         key = ladder_id or data.pop("ladder_id", None)
         if not key:
             raise ValueError("set_ladder needs a ladder_id")
