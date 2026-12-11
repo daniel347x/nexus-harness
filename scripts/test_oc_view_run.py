@@ -2766,3 +2766,251 @@ def test_claude_answerer_quota_refusal_skips_cached_neon_and_steps_down_to_sol(t
     assert refused_row["failed"] is True
     assert refused_row["end"] == {"phase": "attention", "category": "quota"}
     assert refused_row["reasons"] == ["the Max quota is exhausted; no summary sent"]
+
+
+# --------------------------------------------------------------------------- W4-C Chain 1 Track A regressions
+
+def _owner_at(cache, run, clock, *, writer=None):
+    """Run the owner at one fixture clock with the sealed writer stubbed (raise to prove it never runs)."""
+    return asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather,
+                               writer=writer or (lambda *a, **kw: account(clock)),
+                               quota=lambda: (None, "Fixture quota"), clock=lambda: clock))
+
+
+def _request(cache, *, key=None, now=10000, start="live", configuration=CONFIG, **kw):
+    """One request with the standing key and the live fixture owner by default (start=None is an override)."""
+    starter = (lambda *a: (os.getpid(), R.process_start(os.getpid()))) if start == "live" else start
+    return R.request(cache, key=key or C.account_key(PROGRAM, kw.get("hint")), configuration=configuration,
+                     row=row_data(), now=now, start=starter, **kw)
+
+
+def _never_writer(*a, **kw):
+    pytest.fail("the sealed writer must never run on this path")
+
+
+def test_a_generated_answer_survives_cache_publication_failure(cache, monkeypatch):
+    """A transient publication I/O failure retains the committed generation; request recovers it, owner publishes it
+    without calling the writer, and the stored answer is the generated one."""
+    run = requested(cache, json_mode=True)
+    original = cache.write_body_blob
+
+    def failing(*a, **kw):
+        raise OSError("Fixture storage failure")
+
+    monkeypatch.setattr(cache, "write_body_blob", failing)
+    wf = WF()
+    result = _owner_at(cache, run, 11000)
+    assert result["state"] == "failed"
+    assert (result["failedStage"], result["errorCode"]) == ("publication", "publication_error")
+    assert result["publicationState"] == "pending"
+    assert result["writerState"] == "completed" and result["generation_sha256"]
+    assert Path(result["generation_path"]).exists()
+    monkeypatch.setattr(cache, "write_body_blob", original)
+    recovering = R.request(cache, key=run["key"], configuration=CONFIG, row=row_data(), now=11001,
+                           start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert recovering["runId"] == run["runId"] and recovering["state"] == "publishing"
+    recovered = _owner_at(cache, run, 11002, writer=_never_writer)
+    assert recovered["state"] == "ready" and recovered["localPublished"] is True
+    assert cache.load_entry(run["key"])["account"]["text"] == account()["text"]
+    assert wf.calls == []
+
+
+def test_cached_question_request_records_durable_operation_id(tools_env):
+    """A cached-hit request binds its operation_id to the existing ready run; a conflicting request is refused."""
+    from engine.prog.boom import OperationConflictError
+    from engine.room import Room
+    cache = tools_env.cache
+    key = C.account_key(PROGRAM, QUESTION, tools=True)
+    started = _request(cache, key=key, configuration=TOOL_CONFIG, hint=QUESTION, tools=TOOLS, mode="tools",
+                       now=10000, json_mode=True)
+    assert ToolBuild(tool_packet()).owner(cache, started)["state"] == "ready"
+    base = {"key": key, "sameWords": True, "usable": True, "at": 11000}
+    cached = _request(cache, key=key, configuration=TOOL_CONFIG, hint=QUESTION, tools=TOOLS, mode="tools",
+                      base=base, operation_id="op-cached-q1", now=11001, json_mode=True)
+    assert cached is not None and cached["state"] == "ready" and cached["runId"] == started["runId"]
+    room = Room.open()
+    try:
+        answer = room.boom_run("op-cached-q1")
+    finally:
+        room.store.close()
+    assert answer["ok"] is True
+    assert answer["data"]["state"] == "ready" and answer["data"]["runId"] == started["runId"]
+    with pytest.raises(OperationConflictError):
+        _request(cache, key=key, configuration=TOOL_CONFIG, hint=QUESTION + " (v2)", tools=TOOLS, mode="tools",
+                 base=base, operation_id="op-cached-q1", now=11002, json_mode=True)
+
+
+def test_meta_only_program_auto_registers_offline_and_claims_run(cache, monkeypatch):
+    """A program known only to the Meta index registers into prog_boom_programs on first contact with zero Workflowy
+    I/O, so its very first request claims a run."""
+    from engine.meta import index
+    from engine.store import Store
+    meta_uuid = "feedface-0000-4000-8000-00000000c0de"
+    meta_handle = "[ap:METAPG]"
+    with Store.open() as store:
+        index.ensure(store)
+        with store.write("meta") as tx:
+            index.put_program(tx, {"handle": meta_handle, "core": "METAPG", "root_id": meta_uuid,
+                                   "name": "A Meta-only program", "kind": "quick", "status": "running",
+                                   "version": 1, "updated_at": 9000})
+
+    def forbidden(*a, **kw):
+        raise AssertionError("a Meta-only program must resolve locally: zero Workflowy I/O")
+
+    monkeypatch.setattr(R, "_resolve", forbidden)
+    assert R._store_rows("SELECT program_uuid FROM prog_boom_programs WHERE program_uuid=?", (meta_uuid,)) == []
+    assert R.canonical_program(meta_handle) == meta_uuid
+    assert R._store_rows("SELECT program_uuid FROM prog_boom_programs WHERE program_uuid=?", (meta_uuid,))
+    local = FixtureCache(meta_uuid, root=cache.directory.parent, scratch=cache.scratch)
+    run = R.request(local, key=C.account_key(meta_uuid, None), configuration=CONFIG,
+                    row={"handle": meta_handle, "title": "Meta-only program", "card": row().card, "members": [],
+                         "state": "running", "conductors": [], "leads": [], "numbers": {}},
+                    now=10000, json_mode=True,
+                    start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert run is not None and run["state"] == "launching"
+    row_now = R._run_row(run["runId"])
+    assert row_now["program_uuid"] == meta_uuid and row_now["program"] == meta_handle
+
+
+def test_owner_and_publish_only_write_typed_owner_witness_not_detail_json(cache):
+    """owner() and publish_only() attach their typed witness through Boom.attach_owner (a dead witness replaced),
+    never diverting ownerPid/ownerStart/ownerBootId into detail_json."""
+    from engine.room import Room
+    live = (os.getpid(), R.process_start(os.getpid()))
+    first = _request(cache, json_mode=True, start=lambda *a: (None, None))
+    assert first["state"] == "launching" and first["ownerPid"] is None
+    assert _owner_at(cache, first, 11000)["state"] == "ready"
+    row = R._run_row(first["runId"])
+    assert (row["owner_pid"], row["owner_start"], row["owner_boot_id"]) == (live[0], live[1], R._boot_id())
+    assert "ownerPid" not in row["detail_json"] and "ownerStart" not in row["detail_json"]
+    assert "ownerBootId" not in row["detail_json"]
+    room = Room.open()
+    try:
+        answer = room.boom_run(first["runId"])
+    finally:
+        room.store.close()
+    assert answer["data"]["owner_alive"] is True and answer["data"]["owner_pid"] == live[0]
+
+    dead = R.request(cache, key=first["key"], configuration=CONFIG, row=row_data(), now=11050, refresh=True,
+                     json_mode=True, start=lambda *a: (999999, "1"))
+    assert dead["ownerPid"] == 999999 and dead["state"] == "launching"
+    assert _owner_at(cache, dead, 11100)["state"] == "ready"
+    replaced = R._run_row(dead["runId"])
+    assert replaced["owner_pid"] == live[0] and replaced["owner_start"] == live[1]
+    assert "ownerPid" not in replaced["detail_json"] and "ownerStart" not in replaced["detail_json"]
+
+    kept = R.request(cache, key=first["key"], configuration=CONFIG, row=row_data(), now=11200, refresh=True,
+                     json_mode=True, start=lambda *a: (None, None))
+    path = Path(cache.scratch) / kept["runId"]
+    path.mkdir(parents=True, exist_ok=True)
+    draft_path, draft_sha = R._write_draft(path, account(11201), bundle(), None, None)
+    R._save_run(cache, kept, state="publishing", scratch=str(path),
+                generation_path=draft_path, generation_sha256=draft_sha)
+    assert R.publish_only(kept["runId"], root=cache.directory.parent, scratch=cache.scratch) == 0
+    published = R._run_row(kept["runId"])
+    assert published["state"] == "ready" and published["owner_pid"] == live[0]
+    assert published["owner_start"] == live[1] and published["owner_boot_id"] == R._boot_id()
+    assert "ownerPid" not in published["detail_json"] and "ownerBootId" not in published["detail_json"]
+
+
+def test_normal_request_recovery_rejects_corrupt_or_uncommitted_draft_without_local_draft(cache):
+    """The unverified draft fallback is gone: a tampered committed generation commits generation_blob_missing and an
+    uncommitted scratch draft on a summarizing run is refused; neither reaches the writer or the account."""
+    assert not hasattr(R, "_local_draft")
+    run = requested(cache, json_mode=True)
+    path = Path(cache.scratch) / run["runId"]
+    path.mkdir(parents=True, exist_ok=True)
+    draft_path, draft_sha = R._write_draft(path, account(11000, text="THE REAL ANSWER"), bundle(), None, None)
+    R._save_run(cache, run, state="publishing", scratch=str(path), writerState="completed",
+                generation_path=draft_path, generation_sha256=draft_sha)
+    Path(draft_path).write_text(json.dumps({"account": {"status": "ready", "text": "TAMPERED", "at": 1}}),
+                                encoding="utf-8")
+    corrupt = _owner_at(cache, run, 11001, writer=_never_writer)
+    assert corrupt["state"] == "failed"
+    assert (corrupt["failedStage"], corrupt["errorCode"]) == ("publication", "generation_blob_missing")
+    assert corrupt["publicationState"] == "failed"
+    assert not (cache.load_entry(run["key"]) or {}).get("account")
+
+    fresh = requested(cache, refresh=True, json_mode=True)
+    fresh_path = Path(cache.scratch) / fresh["runId"]
+    fresh_path.mkdir(parents=True, exist_ok=True)
+    (fresh_path / "draft.json").write_text(
+        json.dumps({"account": account(11002), "bundle": bundle(), "packet": None, "base": None}), encoding="utf-8")
+    R._save_run(cache, fresh, state="summarizing", scratch=str(fresh_path))
+    uncommitted = _owner_at(cache, fresh, 11002, writer=_never_writer)
+    assert uncommitted["state"] == "failed" and "not replayed" in uncommitted["error"]
+    assert not (cache.load_entry(fresh["key"]) or {}).get("account")
+
+
+def test_repeated_question_publication_updates_account_record_and_keep_now(tools_env):
+    """Each question build is its own publication cycle: the second generation's slim record replaces the account's
+    record pointer."""
+    cache = tools_env.cache
+    key = C.account_key(PROGRAM, QUESTION, tools=True)
+
+    def ask(now, **kw):
+        return R.request(cache, key=key, configuration=TOOL_CONFIG, row=row_data(), hint=QUESTION, tools=TOOLS,
+                         mode="tools", now=now, json_mode=True, **kw)
+
+    first = ask(10000, start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert ToolBuild(tool_packet()).owner(cache, first)["state"] == "ready"
+    first_entry = cache.load_entry(key)
+    assert first_entry["record"] == first["runId"] and C.record_id(key, first_entry) == first["runId"]
+    second = ask(11000, refresh=True, start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert second["runId"] != first["runId"]
+    assert ToolBuild(tool_packet()).owner(cache, second)["state"] == "ready"
+    entry = cache.load_entry(key)
+    assert entry["record"] == second["runId"] and C.record_id(key, entry) == second["runId"]
+
+
+def test_owner_died_without_cooldown_is_immediately_retryable_via_request(cache):
+    """owner_died commits no cooldown, so the very next request claims a new run; a writer failure that set its hour
+    still holds the next automatic request."""
+    run = requested(cache, json_mode=True)
+    with R._boom(clock=lambda: 10001) as boom:
+        boom.record_failure(run["runId"], failed_stage="owner", error_code="owner_died",
+                            error_detail="Fixture owner death.", set_cooldown=False, now=10001)
+    assert R._run_row(run["runId"])["retry_eligible_at"] is None
+    retried = R.request(cache, key=run["key"], configuration=CONFIG, row=row_data(), now=10002, json_mode=True,
+                        start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert retried["runId"] != run["runId"] and retried["state"] == "launching"
+    with R._boom(clock=lambda: 10003) as boom:
+        boom.record_failure(retried["runId"], failed_stage="writer", error_code="writer_failed",
+                            error_detail="Fixture writer failure.", set_cooldown=True, now=10003)
+    held = R.request(cache, key=run["key"], configuration=CONFIG, row=row_data(), now=10004, json_mode=True,
+                     start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert held["runId"] == retried["runId"] and held["state"] == "failed"
+
+
+def test_active_join_preserves_both_keep_under_targets(cache):
+    """A joiner's --keep-under merges into the active run's list instead of replacing the starter's."""
+    key = C.account_key(PROGRAM, QUESTION, tools=True)
+    first = R.request(cache, key=key, configuration=TOOL_CONFIG, row=row_data(), hint=QUESTION, tools=TOOLS,
+                      mode="tools", now=10000, json_mode=True, keep_under=["[ap:KEEP01]"],
+                      start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert first["keepUnder"] == ["[ap:KEEP01]"]
+    joined = R.request(cache, key=key, configuration=TOOL_CONFIG, row=row_data(), hint=QUESTION, tools=TOOLS,
+                       mode="tools", now=10001, json_mode=True, keep_under=["[ap:KEEP02]"],
+                       start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
+    assert joined["runId"] == first["runId"]
+    assert joined["keepUnder"] == ["[ap:KEEP01]", "[ap:KEEP02]"]
+
+
+def test_unmigrated_run_helpers_raise_boom_not_migrated(cache):
+    """find_run, show_asked, show_answer and wait_runs fail closed on an unmigrated store instead of reporting a
+    missing run, an empty history or a ready wait."""
+    from engine.prog.boom import BoomNotMigrated
+    from engine.store import Store
+    with Store.open() as store:
+        with store.write("prog") as tx:
+            tx.execute("DELETE FROM prog_boom_meta WHERE key='migrated_v2_at'")
+    with pytest.raises(BoomNotMigrated):
+        R.find_run("no-such-run")
+    with pytest.raises(BoomNotMigrated):
+        R.show_asked(HANDLE)
+    with pytest.raises(BoomNotMigrated):
+        R.show_answer("no-such-run")
+    with pytest.raises(BoomNotMigrated):
+        R.show_answer("no-such-run", program=HANDLE)
+    with pytest.raises(BoomNotMigrated):
+        R.wait_runs([(PROGRAM, "no-such-run")], 5, sleep=lambda _s: None)

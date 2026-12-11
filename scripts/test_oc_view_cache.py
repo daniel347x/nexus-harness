@@ -175,6 +175,23 @@ def test_failed_hour_boundary_allows_retry_without_moving_successful_state():
     assert vc.choose_action({"attempt": entry["attempt"]}, CONFIG, now=NOW)["kind"] == "focus"
 
 
+def test_choose_action_honors_explicit_none_next_automatic_at():
+    """An explicit nextAutomaticAt is the retry gate's sole authority: None permits an immediate retry (an owner
+    death with no cooldown), a number holds until its instant, and only a keyless attempt keeps the hour fallback."""
+    entry = account(at=OLD, lastFullAt=OLD)
+    entry["attempt"] = {"state": "failed", "at": NOW - 10, "nextAutomaticAt": None}
+    assert vc.choose_action(entry, CONFIG, {"changed": True}, now=NOW)["kind"] is not None
+
+    entry["attempt"] = {"state": "failed", "at": NOW - 10, "nextAutomaticAt": NOW + 3590}
+    held = vc.choose_action(entry, CONFIG, {"changed": True}, now=NOW)
+    assert held["kind"] is None and held["nextAutomaticAt"] == NOW + 3590
+    assert vc.choose_action(entry, CONFIG, {"changed": True}, now=NOW + 3590)["kind"] is not None
+
+    entry["attempt"] = {"state": "failed", "at": NOW - 10}
+    fallback = vc.choose_action(entry, CONFIG, {"changed": True}, now=NOW)
+    assert fallback["kind"] is None and fallback["nextAutomaticAt"] == NOW - 10 + vc.HOUR
+
+
 @pytest.mark.parametrize("probe", [{"purposeChanged": True}, {"policyChanged": True}])
 def test_purpose_and_policy_regather_even_inside_successful_hour(probe):
     result = vc.choose_action(account(at=NOW), CONFIG, probe, now=NOW)
