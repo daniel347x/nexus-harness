@@ -69,7 +69,7 @@ def test_complete_live_rows_equal_snapshot_and_root_metadata_stays_unknown(route
     assert root["parent_id"] == "parent"
     live = A.plan_cut(root,rows,ripe_facts([]),interface=interface)
     snapshot = {"nodes_export":{"nodes":root["_snapshot_records"]}}
-    offline = A.plan_from_snapshot(snapshot,"[ap:ROOT]",I.DOCK_TAGS)
+    offline = A.plan_from_snapshot(snapshot,"[ap:ROOT]")
     assert live["summary"] == offline["summary"] and live["candidates"] == offline["candidates"] == []
     assert live["program"] == [] and live["working"] == []
     assert "root" not in {e["row"]["id"] for e in live["program"]}

@@ -314,7 +314,7 @@ def test_the_two_demo_programs_move_nothing(snapshot, program):
     """§10 C2's proof ([ap:5SWUPK]): neither demo program carries a frozen root, so neither has a candidate; offline
     the facts are not read either, so the program is held (A-3). Nothing moves."""
     data = json.loads((Path(__file__).parent / f"fixtures/safe_archiving/{snapshot}.snapshot.json").read_text("utf-8"))
-    plan = A.plan_from_snapshot(data, program, A.DOCK_TAGS)
+    plan = A.plan_from_snapshot(data, program)
     assert (plan["candidates"], plan["program"], plan["working"], plan["stays"]) == ([], [], [], [])
     assert plan["holds"] == [A.OFFLINE] and plan["summary"]["eligible"]["bytes"] == 0
 
