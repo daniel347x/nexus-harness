@@ -122,7 +122,7 @@ async def _program(wf, root, running=None):
     note and tenure reads finish.
     """
     title, note = await wf.read_note(root)
-    interface = (extract_yaml_block(note, "program_interface", history=False) or {}).get("program_interface") or {}
+    interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
     sessions = _room_tenures(root)
     from engine.room import Room
 

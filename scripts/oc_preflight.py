@@ -1367,7 +1367,9 @@ async def run(args: argparse.Namespace) -> int:
             attachments_source = "--attachments" if args.attachments else ""
             try:
                 root_name, root_note = await wf.read_note(program)
-                iface, _root_rows = registry_from_note(root_note)
+                from oc_common import extract_yaml_block
+                _block = extract_yaml_block(root_note, "program_interface")
+                iface = (_block if isinstance(_block, dict) else {}).get("program_interface")
                 rows, rows_error = [], None
                 try:
                     room = Room.open()

@@ -2359,7 +2359,7 @@ class Meta:
         if index_only:
             if row is None:
                 snapshot = {"row": {"handle": p, "name": None, "kind": UNKNOWN, "registry": [], "version": 0},
-                            "legs": [], "tenures": [], "members": []}
+                            "legs": [], "tenures": index.tenures_for(self.store, p), "members": []}
                 coverage = {**coverage, "workflowy": coverage_entry("silent", why="not indexed (index_only)"),
                             "index": coverage_entry("not_indexed", why=NOT_INDEXED)}
             else:

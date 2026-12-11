@@ -276,7 +276,8 @@ def run_report(fn, *a, **k) -> tuple[oc_preflight.Report, str]:
 
 
 def prior(env, sessions=(), *, status_ok=True, status=None, who=None) -> tuple[oc_preflight.Report, str]:
-    rows = oc_common.registry_rows(env.wf.note)
+    from fixtures.w1_fixtures import registry_rows
+    rows = registry_rows(env.wf.note)
     r, out = oc_preflight.Report(), io.StringIO()
     with redirect_stdout(out), patch.object(oc_managers, "caller_identity", return_value=who or UNKNOWN):
         asyncio.run(oc_preflight.prior_session(r, PROG, rows, model=None, oc_up=True, by_id={s["id"]: s for s in sessions},

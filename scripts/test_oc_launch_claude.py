@@ -276,9 +276,9 @@ def env_meta(env, *, silent=()):
                                          "running" if rec.get("primary_turn_open") else
                                          "waiting" if rec.get("background_tasks") else "done"))}
              for eid, rec in env.host.records.items()]
+    from fixtures.w1_fixtures import prepare_file_store, registry_rows
     root = {"name": f"{PROG} 🧰 PROGRAM: Claude program", "note": env.wf.note,
-            "registry": oc_common.registry_rows(env.wf.note)}
-    from fixtures.w1_fixtures import prepare_file_store
+            "registry": registry_rows(env.wf.note)}
     meta = meta_over(roots={PROG: root}, opencode=list(env.sessions or []), claude=cards, silent=silent,
                      store=prepare_file_store())      # the same store the CLI reads: tenures are the authority
     meta.feeds["opencode"].busy = {sid for sid, state in (env.status or {}).items() if state == "busy"}

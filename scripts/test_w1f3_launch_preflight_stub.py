@@ -22,7 +22,7 @@ from engine.meta import Meta, index
 from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
 from engine.room import Room
 from engine.store import Store
-from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+from fixtures.w1_fixtures import T0, make_card1, make_meta_store, registry_rows
 from test_oc_launch_claude import (
     FakeWorkflowy, args as launch_args, env as launch_env, fake_opencode_launch, root_note,
 )
@@ -79,7 +79,7 @@ def install_room(monkeypatch, tmp_path, *, sessions=(), tenures=(), wf=None):
         def root(handle, **kwargs):
             if handle == P:
                 return {"id": "root-uuid", "name": P + " Program", "note": wf.note,
-                        "registry": oc_common.registry_rows(wf.note)}
+                        "registry": registry_rows(wf.note)}
             body = wf.notes.get(handle)
             return {"id": handle, **body} if body else None
         records.root = root
@@ -88,7 +88,7 @@ def install_room(monkeypatch, tmp_path, *, sessions=(), tenures=(), wf=None):
             [{"id": STATE, "name": STATE + " ⚙️ ConductorState · fixture",
               "note": wf.notes[STATE]["note"], "parent_id": "root-uuid"}]
             if handle == P and STATE in wf.notes else [])
-        records.registry = lambda handle, note=None: oc_common.registry_rows(wf.note)
+        records.registry = lambda handle, note=None: registry_rows(wf.note)
     class Cards(MemoryClaude):
         def _row(self, card):
             out = super()._row(card)
@@ -258,7 +258,7 @@ def test_launch_and_preflight_use_active_conductor_blocker_incl_task312(
         monkeypatch.setattr(oc_managers, "caller_identity", lambda: {"kind": "manager", "conversation": "ses_caller"})
         report = oc_preflight.Report()
         result(oc_preflight.prior_session(
-            report, P, oc_common.registry_rows(env.wf.note), model="openai/gpt-6.1-sol",
+            report, P, registry_rows(env.wf.note), model="openai/gpt-6.1-sol",
             oc_up=True, by_id={}, sessions=[], status_ok=True, status={}))
         assert not report.fail and len(seen) >= 2
         assert not any(hasattr(oc_launch, name) for name in
@@ -284,7 +284,7 @@ def test_launch_and_preflight_use_active_conductor_blocker_incl_task312(
             assert env.wf.writes == before_writes
             blocked_report = oc_preflight.Report()
             result(oc_preflight.prior_session(
-                blocked_report, P, oc_common.registry_rows(env.wf.note), model="openai/gpt-6.1-sol",
+                blocked_report, P, registry_rows(env.wf.note), model="openai/gpt-6.1-sol",
                 oc_up=True, by_id={}, sessions=[], status_ok=True, status={}))
             assert blocked_report.fail
         # A real current-holder turn blocks without any launch mutation.

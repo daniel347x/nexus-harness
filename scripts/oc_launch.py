@@ -1672,7 +1672,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 print(f"⚠️ the superseded root policy stub waits for the keeper: {transport_problem(error)}")
         elif args.seeded and pdata.get("policy_source") != "stage_config":
             seed_program_policy(f'[ap:{core.upper()}]', kind="quick" if is_quick else "full",
-                                root_note=note_final or root_note)
+                                root_note=root_note)
         from oc_allocator_queue import event
         await event(f'[ap:{core.upper()}]', args, words=short, ensure=not is_quick,
                     resume=args.resume and not args.self_resume)

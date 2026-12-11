@@ -205,6 +205,15 @@ def seed_tenures_from_note(tx, note, program, *, now=T0):
     put_tenures(tx, program, rows, now=now)
 
 
+def registry_rows(note: str) -> list[dict]:
+    """A root note's raw ``program_interface.sessions`` mirror rows (W4-A retired the compat reader; same shape)."""
+    from oc_common import extract_yaml_block
+    block = extract_yaml_block(note or "", "program_interface") or {}
+    interface = block.get("program_interface") if isinstance(block, dict) else {}
+    sessions = interface.get("sessions") if isinstance(interface, dict) else []
+    return [row for row in (sessions or []) if isinstance(row, dict)]
+
+
 def prepare_file_store(path=None):
     """Open the test's own file engine store and ensure every schema a producer path expects; → the store."""
     from engine.store import Store, default_path
@@ -217,6 +226,16 @@ def prepare_file_store(path=None):
     seated.ensure(store)
     meta_closes.ensure(store)
     Mail.ensure(store)
+    # A test's fresh store stands for a deployed one: both cutovers this train lands are already migrated
+    # (W4-B's prog records and W5-A's marks), so production readers see a post-migration deployment.
+    from engine.prog import Boom, ProgRecords
+    ProgRecords.ensure(store)
+    Boom.ensure(store)
+    ProgRecords(store).mark_migrated()
+    from engine.mark.schema import ensure as mark_schema
+    from engine.mark.store import MarkStore
+    mark_schema(store)
+    MarkStore(store).mark_migrated_for_test()
     return store
 
 

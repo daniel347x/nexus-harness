@@ -115,11 +115,14 @@ def parse_root(note: str | None, *, program: str | None = None) -> dict:
     note-only caller reads the note's own `policy:` fence. `pause` is Dan's pause record as the root holds it
     (``rules.pause_record``: None with no block), only so a caller knows to ask Program Core
     (``pause_hold``, the scan): whether it is in force is Program Core's answer, never this reader's."""
-    from oc_common import extract_yaml_block, registry_from_note
+    from oc_common import extract_yaml_block
     from engine.meta import rules
     import oc_records_check as records
     text = unescape(note)
-    iface, rows = registry_from_note(text, history=False)
+    block = extract_yaml_block(text, "program_interface")
+    iface = (block if isinstance(block, dict) else {}).get("program_interface")
+    rows = ([row for row in iface["sessions"] if isinstance(row, dict)]
+            if isinstance(iface, dict) and isinstance(iface.get("sessions"), list) else [])
     pol = None
     if program is not None:
         try:
