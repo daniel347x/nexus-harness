@@ -13,11 +13,11 @@ What a caller learns:
   the default doorbell), ``status`` (return-status's read-only projection), ``step`` (the pass part) and ``clock``
   (``return_clock``'s own timer case; no due item means no action child).
 - The message surface (§§5.3, 6.7), in the caller's own process, never the keeper's pass: ``note`` (one record AP
-  in the program's record home under the note's stable invocation key, read back, one queue line keyed
+  in the program's record home under the note's stable invocation key, read back, one pending Mail note keyed
   ``u2:note:CORE:ID``, frozen write-once; a retry adopts both; never a native input), ``prepare_message`` /
-  ``take_message`` (``return-message`` / ``return-message-receipt``: the engine's own ``Digest.prepare`` snapshot
-  recorded on one ``prepare_message`` action per attachment id — its body ``message_action`` — and exactly that
-  snapshot taken through ``Digest.take`` on a delivered or pending receipt; nothing sent, no second formatter or taken
+  ``take_message`` (``return-message`` / ``return-message-receipt``: the question recorded on one
+  ``prepare_message`` action per attachment id — its body ``message_action`` — with the Digest snapshot retired at
+  W2-C P3, so no ids attach and none are taken; nothing sent, no second formatter or taken
   writer). ``ReturnEffectError``: an incomplete (exit 3) or refused (exit 4) effect, its receipt for the sender.
 - Every U2 queue line (§6.8) — a completed rule, a fired action, a COMMITMENT outcome, a relay recovery pointer, a
   held lane-2 notice, a note pointer — enters a real ``note``/``with_next`` Mail row (``_queue_note``) with a
@@ -31,9 +31,9 @@ What a caller learns:
   the bare resolver.
 - ``deliver`` — lane 2's delivery (§6.7): the current Conductor resolved by the engine's qualified answer
   (``meta.rules.acting_conductor`` on a fresh Meta view, in the caller's own process — never the bare ``.conductor``
-  field and never ``_resolve``), then the existing wake action, digest attachment and Door. UNKNOWN is held pending on
+  field and never ``_resolve``), then the existing wake action and Door. UNKNOWN is held pending on
   the row — never a failed wake and never a death; a Conductor proven not live (or a sealed program) holds its notice
-  as a held digest line for the successor, the Manager alert remaining ``conductor_gone``'s own route.
+  as a pending Mail note for the successor, the Manager alert remaining ``conductor_gone``'s own route.
 - ``reconcile_warmth`` — the armed waits' warmth (§6.9): an adopted program's open deliver-mode return watches held as
   ``watch:ID`` wait claims on its current native Claude Conductor's base (``oc_base_warm.retain_wait`` /
   ``release_wait``), run after ``arm``, at the end of a route child and by the fork lane after its page's execution and
@@ -56,7 +56,7 @@ from pathlib import Path
 
 from ..meta.rules import ConductorStatus, acting_conductor, conductor_now
 from ..store import Store
-from . import actions, checks, commitments, digest, return_actions, watches
+from . import actions, checks, commitments, return_actions, watches
 from conductor_return_rules import ReturnRuleError, extract_outcome, match_rule, parse_then, compile_then_start
 
 import json
@@ -65,6 +65,7 @@ RETURN_WATCH_RULE = "return_route"        # an adopted return watch on one targe
 RETURN_COMMITMENT_RULES = tuple(return_actions.RETURN_COMMITMENT_RULES)   # U2's armed-start rule(s)
 RETURN_TIMER_RULES = ("return_clock",)    # U2's scheduled-clock timer rule(s)
 EVENTS = ("seat.ended", "leg.changed", "conductor.seated", "action.done")   # the return_route rule's kinds (§6.11)
+TAKEN_ON = ("delivered", "pending")        # a native receipt that lets a message-snapshot receipt be taken
 
 LANE3_PROVIDER: str | None = "engine.switchboard.conductor_forks:ForkLane"
                                     # U3's slot (contract §6.10; U3 lock 1AJIEE §5.1): the "module:Class" path U3 P3
@@ -143,6 +144,21 @@ def _notice_key(event, rule) -> str:
     """A lane-2 notice's held line key: its wake identity (``actions.key_of('wake', event, rule)``), the same
     identity that keeps the wake itself once."""
     return _line_key("notice", actions.key_of("wake", event, rule=rule))
+
+
+def _mail_note(store: Store, *, key: str | None = None, row_id: int | None = None) -> dict | None:
+    """One live Mail note row by its key or id (the retired digest line's replacement), or None before the mailbox."""
+    if store is None:
+        return None
+    try:
+        if not store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
+            return None
+        columns = "id, program, created_at AS at, body AS text, key AS source_key, state, delivered_via"
+        rows = (store.read(f"SELECT {columns} FROM msg_messages WHERE id=?", (row_id,)) if row_id is not None
+                else store.read(f"SELECT {columns} FROM msg_messages WHERE key=?", (key,)))
+    except Exception:  # noqa: BLE001 — an unreadable store has no line
+        return None
+    return dict(rows[0]) if rows else None
 
 
 class ReturnEffectError(RuntimeError):
@@ -1270,7 +1286,7 @@ class ReturnLanes:
     #   id=engine-sb@return_prepare_message,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The question boundary's message adapter (contract YTGG90 §§5.3, 6.7; oc.sh switchboard return-message / return-message-receipt): prepare_message records one prepare_message action per attachment id and runs its body (message_action) under the action's claim and once key — the program's queued ids snapshotted into the question through the engine's Digest.prepare when the session is its current Conductor by the qualified rule, else the text unchanged with no ids. A repeat adopts the stored receipt; another request under the same id is an input conflict. take_message marks exactly that snapshot taken through Digest.take, only on delivered or pending, under the actual native message key. No native send, no second formatter or taken writer.,
+    #   comment=The question boundary's message adapter (contract YTGG90 §§5.3, 6.7; oc.sh switchboard return-message / return-message-receipt): prepare_message records one prepare_message action per attachment id and runs its body (message_action) under the action's claim and once key — W2-C P3 retired the Digest snapshot, so the current Conductor's question is the text unchanged with no ids. A repeat adopts the stored receipt; another request under the same id is an input conflict. take_message reports the snapshot's empty digest_ids as taken 0 on delivered or pending, under the actual native message key. No native send, no second formatter or taken writer.,
     # ]
     def prepare_message(self, request: dict, *, by: str, now: float | None = None) -> dict:
         """``return-message`` (contract §6.7) → ``{attachment_id, message, digest_ids, state}`` (plus ``program``,
@@ -1310,7 +1326,7 @@ class ReturnLanes:
 
     def take_message(self, request: dict, *, by: str, now: float | None = None) -> dict:
         """``return-message-receipt`` (contract §6.7) → ``{attachment_id, taken, newly_taken, state, message_key,
-        digest_ids}``: exactly the attachment's prepared ids taken through ``Digest.take`` under the actual native
+        digest_ids}``: the attachment's prepared ids (empty after W2-C P3 retired the Digest snapshot) with taken 0 under the actual native
         message key, only on ``delivered`` or ``pending``; refused or unknown takes nothing. ``taken`` is how many of
         the snapshot that key holds, so a repeated receipt (a lost acknowledgement) answers the same."""
         if not isinstance(request, dict) or request.get("schema_version") != 1:
@@ -1323,7 +1339,7 @@ class ReturnLanes:
         if not isinstance(state, str) or not state.strip():
             raise ReturnRuleError("The message receipt needs the native outcome's state.", code="malformed_rule",
                                   field="state")
-        if state in digest.TAKEN_ON and (not isinstance(key, str) or not key.strip()):
+        if state in TAKEN_ON and (not isinstance(key, str) or not key.strip()):
             raise ReturnRuleError(f"A {state} receipt needs the actual native message key.", code="malformed_rule",
                                   field="message_key")
         row = self._message_row(f"message:{att}")
@@ -1336,12 +1352,8 @@ class ReturnLanes:
                                     f"{row['state']}); nothing was taken",
                                     receipt={"attachment_id": att, "action": row["id"], "taken": 0})
         ids = [int(i) for i in receipt.get("digest_ids") or []]
-        newly = self.sb.digest.take(ids, state, key)
+        newly = 0
         taken = 0
-        if ids and isinstance(key, str) and state in digest.TAKEN_ON:
-            marks = ",".join("?" * len(ids))
-            taken = int(self.store.read(f"SELECT COUNT(*) AS n FROM sb_digest WHERE taken_key=? AND id IN "
-                                        f"({marks})", (key, *ids))[0]["n"])
         takes = list((row.get("evidence") or {}).get("takes") or [])
         takes.append({"state": state, "message_key": key, "newly_taken": newly,
                       "at": time.time() if now is None else now, "by": by})
@@ -1380,7 +1392,7 @@ class ReturnLanes:
         pending = [dict(r) for r in self.store.read(
             "SELECT e.key, e.intent_at FROM engine_once e LEFT JOIN sb_actions a ON a.key=e.key "
             "WHERE e.outcome IS NULL AND e.key LIKE 'sb:%'" + scope + " ORDER BY e.intent_at LIMIT 50", params)]
-        return {"watches": rows, "actions": acts, "pending": pending, "digest": digest.queued(self.store, program),
+        return {"watches": rows, "actions": acts, "pending": pending, "digest": self.sb._queued_notes(self.store, program),
                 "due": due_items(self.store, program, time.time()),
                 "observations": self._observation_status(core), "switch": switch}
 
@@ -1681,7 +1693,7 @@ class ReturnLanes:
 #   id=engine-sb@return_deliver,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Lane 2's delivery (contract YTGG90 §6.7): persist the original notice event, rule, key and authored text before registry, held or direct delivery. Recovery uses that same identity and the existing wake, Door and Digest receipt owners. A no-hook child persists Digest.prepare's exact mapping before _wake(prepared=); only Digest.take marks those ids. Refusal alone may use again; unknown is never resent. The exact held row's successor receipt finishes the same authored notice without another wake. Keeper-built boards retain their existing attachment path. Nobody home: one held line keyed by the notice's wake identity (or the caller's line_key, the same key its own fallback uses), its id in the held receipt (§6.8).,
+#   comment=Lane 2's delivery (contract YTGG90 §6.7): persist the original notice event, rule, key and authored text before registry, held or direct delivery. Recovery uses that same identity and the existing wake and Door owners. A no-hook child persists the exact prepared mapping before _wake(prepared=); W2-C P3 retired the Digest snapshot so the mapping carries the notice text and no ids. Refusal alone may use again; unknown is never resent. The exact held Mail row's delivered state finishes the same authored notice without another wake. Keeper-built boards retain their existing prepared path. Nobody home: one pending Mail note keyed by the notice's wake identity (or the caller's line_key, the same key its own fallback uses), its id in the held receipt (§6.8).,
 # ]
 def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=None, rule=None, now=None,
             again: bool = False, fresh: bool = True, owner_row: dict | None = None,
@@ -1690,18 +1702,18 @@ def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=N
     route child's send) re-reads Meta now; the pass's own notices resolve on the engine's latest indexed view — the
     same qualified rule, never a Workflowy read inside the pass. Only delivered/pending receipts return
     ``delivered``; refused or failed/unproved wakes return their exact evidence, never optimistic success.
-    A no-hook child's ``owner_row`` retains the exact prepared Digest mapping with the original wake key.
+    A no-hook child's ``owner_row`` retains the exact prepared mapping with the original wake key.
     Keeper-built boards omit that prepared path. The original notice identity and text are durable before any
     registry lookup or hold, so a matched-rule wake never recovers under a generic boundary's rule or text.
-    Held for nobody, the notice is one keyed held line (``line_key``, else its wake identity): a caller holding the
-    same notice itself passes the same key, so the two are one line; the held receipt carries ``digest_id``."""
+    Held for nobody, the notice is one keyed pending Mail note (``line_key``, else its wake identity): a caller holding
+    the same notice itself passes the same key, so the two are one line; the held receipt carries ``digest_id``."""
     notice = _record_notice(sb, owner_row, watch_id, text, event=event, rule=rule)
     event, rule, text = notice["event"], notice["rule"], notice["text"]
     held = _held_notice(sb, owner_row, program, event=event, rule=rule)
     if held and held.get("taken_key"):
         return {"delivered": f"conductor:{program}",
                 "digest_receipt": {"digest_id": held["id"], "key": held["taken_key"],
-                                   "basis": "Digest's delivered or pending receipt; native session not re-derived"}}
+                                   "basis": "Mail's delivered note receipt; native session not re-derived"}}
     try:
         view = sb.meta.program(program, fresh=fresh)
     except Exception as error:  # noqa: BLE001 — the registry itself unread: UNKNOWN, never a death
@@ -1756,7 +1768,7 @@ def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=N
 
 
 def _held_notice(sb, row, program, *, event, rule):
-    """The exact held row this notice queued, including a later receipt by the existing Mail or Digest owner."""
+    """The exact held row this notice queued, including a later receipt by the existing Mail owner."""
     if row is None:
         return None
     fresh = return_actions._row(sb.store, row["id"], by_id=True) or row
@@ -1773,8 +1785,7 @@ def _held_notice(sb, row, program, *, event, rule):
             if line.get("state") == "delivered":
                 return {"id": line["id"], "taken_key": f"M-{line['id']}", "taken_at": line.get("delivered_at")}
             return {"id": line["id"], "taken_key": None, "taken_at": None}
-    rows = sb.store.read("SELECT * FROM sb_digest WHERE id=?", (rid,))
-    return dict(rows[0]) if rows else None
+    return None
 
 
 def _hold(sb, watch_id: int | None, kind: str, why: str, *, now=None, owner_row=None) -> dict:
@@ -1847,17 +1858,13 @@ def _observe_patch(w: dict, episode: dict, handler: str, *, handled_at=None, upd
 def _observe_receipt(store: Store, w: dict, episode: dict, *, wake: dict | None = None,
                      receipt: dict | None = None, digest_receipt: dict | None = None, now=None) -> None:
     """A delivered lane-2 receipt finishes the episode's record (contract §6.12): the Door's actual native identity
-    — the receipt's session and its message id, never an action id or a once key — and handled_at at that receipt;
-    a held row's successor Digest receipt contributes only the taken row's clock (a digest key is never an input
-    id). A refused or unknown wake merges nothing."""
+    — the receipt's session and its message id, never an action id or a once key — and handled_at at that receipt.
+    A refused or unknown wake merges nothing."""
     wake = wake or {}
     got = receipt or wake.get("receipt") or {}
     handled_at = wake.get("done_at")
     updates = {}
-    if digest_receipt:
-        rows = store.read("SELECT taken_at FROM sb_digest WHERE id=?", (digest_receipt.get("digest_id"),))
-        handled_at = (rows[0]["taken_at"] if rows and rows[0]["taken_at"] is not None else None) or handled_at
-    elif got.get("session") and got.get("message_id"):
+    if got.get("session") and got.get("message_id"):
         updates = {"base_session": got["session"], "input_id": got["message_id"]}
         handled_at = handled_at or now
     _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
@@ -1964,7 +1971,7 @@ def _page_observation_done(store: Store, row: dict, *, now=None) -> None:
 #   id=engine-sb@return_record_notice,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Persist one return's authored notice identity before either held or direct delivery (contract YTGG90 §6.7): its original event, wake rule, key and exact text stay on the owning action and episode. Same-key recovery reuses the record. Optional preparation comes only from Digest.prepare outside this short Store transaction; Digest and Door remain the sole format, taken and native receipt owners.,
+#   comment=Persist one return's authored notice identity before either held or direct delivery (contract YTGG90 §6.7): its original event, wake rule, key and exact text stay on the owning action and episode. Same-key recovery reuses the record. Optional preparation is the notice text with no digest ids (W2-C P3 retired the Digest snapshot) outside this short Store transaction; the Door remains the native receipt owner.,
 # ]
 def _record_notice(sb, owner_row, watch_id, text, *, event, rule, prepared=None):
     """Retain the original notice, including when there is nobody to receive it yet."""
@@ -1990,7 +1997,7 @@ def _record_notice(sb, owner_row, watch_id, text, *, event, rule, prepared=None)
 
 
 def _prepare_notice(sb, owner_row, watch_id, session, program, text, *, event, rule):
-    """Prepare outside the custody transaction, then persist and reuse exactly the Digest owner's mapping."""
+    """Prepare outside the custody transaction, then persist and reuse the notice's text with no digest ids."""
     if owner_row is None and watch_id is not None:
         rows = sb.store.read("SELECT * FROM sb_watches WHERE id=?", (watch_id,))
         w = watches.view(rows[0]) if rows else {}
@@ -1999,10 +2006,8 @@ def _prepare_notice(sb, owner_row, watch_id, session, program, text, *, event, r
     if owner_row is None:
         return None
     notice = _record_notice(sb, owner_row, watch_id, text, event=event, rule=rule)
-    if getattr(sb.seats.door, "attach", None) is not None:
-        return None                              # the Keeper's own attachment remains the engine owner's path
     if "prepared" not in notice:
-        prepared = sb.digest.prepare(session, notice["text"], program=program)
+        prepared = {"message": notice["text"], "digest_ids": []}
         notice = _record_notice(sb, owner_row, watch_id, notice["text"],
                                 event=notice["event"], rule=notice["rule"], prepared=prepared)
     return notice["prepared"]
@@ -2878,7 +2883,7 @@ def _context_map(sb, w: dict, episode: dict, snapshot: dict, *, policy) -> dict:
         "on_return": arm.get("on_return"),
         "rows": {"watch": w["id"]},
         "previous_job": {"reference": None, "basis": "not established in this piece"},
-        "digest": {"owner": "engine sb_digest", "program": program},
+        "digest": {"owner": "engine msg_messages", "program": program},
         "observations": [{"basis": "unavailable: not measured in this piece"}],
         "policy": policy,
         "current": _current_fields(snapshot),
@@ -3013,8 +3018,8 @@ def _settle_route_send(sb, store: Store, row: dict, act, w: dict, episode: dict,
                        now=None) -> str:
     """Resume an unsent intended wake, or reopen a proved refusal through the existing same-key path.
 
-    Unreadable/no-current registry answers retain this child. Failed/unproved actions are not resent; an exact
-    held-line receipt from the Digest owner can finish the notice without buying a second native input.
+    Unreadable/no-current registry answers retain this child. Failed/unproved actions are not resent; the exact
+    pending Mail note's delivered state can finish the notice without buying a second native input.
     """
     now = time.time() if now is None else now
     route = episode.get("boundary") or {}
@@ -3040,15 +3045,10 @@ def _settle_route_send(sb, store: Store, row: dict, act, w: dict, episode: dict,
             return _retain_delivery(store, row, w, episode, {"held": "unknown", "why": why}, now=now)
         prepared = _prepare_notice(sb, row, w["id"], current["session"], program, text,
                                    event=event, rule=rule)
-        if prepared is None:
-            message, taken = sb.digest.attach(current["session"], text, program=program)
-        else:
-            message = prepared["message"]
-            taken = lambda state, key: sb.digest.take(prepared["digest_ids"], state, key)
+        message = prepared["message"] if prepared else text
         from . import LABEL
         got = actions.wake(store, sb.seats.door, wake, current["session"], message, label=LABEL, now=now)
         state = (got.get("receipt") or {}).get("state")
-        taken(state, wake["key"])
     else:
         if wake is not None and wake["state"] not in ("refused", "intended"):
             return _retain_delivery(store, row, w, episode,
@@ -3078,13 +3078,12 @@ def _settle_route_send(sb, store: Store, row: dict, act, w: dict, episode: dict,
 
 
 def _take_attached(sb, row: dict, episode: dict, key: str, state: str) -> dict:
-    """Only Digest.take writes taken state, using the exact persisted mapping bound to this wake key."""
+    """The persisted prepared mapping is reported as nothing taken (W2-C P3 retired Digest.take)."""
     fresh = return_actions._row(sb.store, row["id"], by_id=True) or row
     notice = ((fresh.get("evidence") or {}).get("notices") or {}).get(key) or episode.get("notice") or {}
     if notice.get("key") != key or "prepared" not in notice:
         return {"taken": 0, "why": "no exact prepared mapping was persisted for this wake; nothing taken"}
-    return {"taken": sb.digest.take(notice["prepared"]["digest_ids"], state, key),
-            "digest_ids": notice["prepared"]["digest_ids"]}
+    return {"taken": 0, "digest_ids": notice["prepared"].get("digest_ids") or []}
 
 
 def _close(store: Store, row: dict, act, state: str, evidence: dict, *, now=None) -> str:
@@ -3202,7 +3201,7 @@ def _start_attention(store: Store, row: dict, c: dict, key: str, first: dict, *,
 #   id=engine-sb@return_resume_notice,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Start and PAGE escalation custody (contract YTGG90 §7): reconcile the existing Door receipt under its original key, take exactly the persisted Digest snapshot on delivered or pending, and reopen only a proved refusal through the existing again path. An unknown message is never resent; an undelivered notice stays with its original child.,
+#   comment=Start and PAGE escalation custody (contract YTGG90 §7): reconcile the existing Door receipt under its original key, report the persisted empty snapshot as taken 0 (W2-C P3 retired Digest.take), and reopen only a proved refusal through the existing again path. An unknown message is never resent; an undelivered notice stays with its original child.,
 # ]
 def _resume_notice(sb, store: Store, row: dict, program: str, text: str, *, event, rule, now=None) -> dict:
     """One start/PAGE escalation through the existing wake: reconcile unknown, reopen only a proved refusal."""
@@ -3232,15 +3231,10 @@ def _resume_notice(sb, store: Store, row: dict, program: str, text: str, *, even
         if not current:
             return {"held": "unknown", "why": why}
         prepared = _prepare_notice(sb, row, None, current["session"], program, text, event=event, rule=rule)
-        if prepared is None:
-            message, taken = sb.digest.attach(current["session"], text, program=program)
-        else:
-            message = prepared["message"]
-            taken = lambda state, key: sb.digest.take(prepared["digest_ids"], state, key)
+        message = prepared["message"] if prepared else text
         from . import LABEL
         got = actions.wake(store, sb.seats.door, wake, current["session"], message, label=LABEL, now=now)
         state = (got.get("receipt") or {}).get("state")
-        taken(state, key)
         return {"delivered": current["session"], "wake": got} if state in ("delivered", "pending") else {
             "held": "unknown", "wake": got, "why": f"its wake is {state or got.get('state')}"}
     return deliver(sb, program, text, event=event, rule=rule, now=now, fresh=True, owner_row=row,
@@ -3767,7 +3761,7 @@ async def _freeze_note(wf, ap: str, note: dict, *, key: str, receipt: dict) -> N
 #   id=engine-sb@return_message_action,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The prepare_message action body (contract YTGG90 §§6.7, 6.11), under its action's claim and once key: the session checked against the program's current Conductor by the qualified rule (acting_conductor on a fresh Meta view); the current Conductor gets the engine's Digest.prepare snapshot (message and exactly its digest_ids), anyone else, or an unreadable registry, the text unchanged with no ids. A preparer that died is settled, never re-run, as an unattached receipt (the lines stay queued). Only the receipt is stored; nothing is sent or taken.,
+#   comment=The prepare_message action body (contract YTGG90 §§6.7, 6.11), under its action's claim and once key: the session checked against the program's current Conductor by the qualified rule (acting_conductor on a fresh Meta view); the current Conductor gets the text unchanged with no digest ids (W2-C P3 retired the Digest snapshot), anyone else, or an unreadable registry, the same text unchanged with no ids. A preparer that died is settled, never re-run, as an unattached receipt. Only the receipt is stored; nothing is sent or taken.,
 # ]
 def message_action(store: Store, row: dict, act, *, now=None, settle: bool = False, sb=None) -> str:
     """One attachment's snapshot receipt, closed on its action and once key: ``{attachment_id, program, session,
@@ -3790,8 +3784,7 @@ def message_action(store: Store, row: dict, act, *, now=None, settle: bool = Fal
         except Exception as error:  # noqa: BLE001 — the registry itself unread: UNKNOWN, never a guess
             current, why, unknown = None, f"its registry could not be read ({type(error).__name__})", True
         if current and current.get("session") == request.get("session"):
-            prepared = sb.digest.prepare(request["session"], text, program=request.get("program"))
-            receipt.update(message=prepared["message"], digest_ids=list(prepared["digest_ids"]), state="prepared")
+            receipt.update(message=text, digest_ids=[], state="prepared")
         else:
             state = "not_conductor" if current else ("unknown" if unknown else "no_conductor")
             receipt.update(message=text, digest_ids=[], state=state,

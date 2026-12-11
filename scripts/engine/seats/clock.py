@@ -109,7 +109,7 @@ def done(seats, role: str, name: str, *, session: str, next_s: float | None = No
 #   id=engine-seats@wake,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The keeper's step for a wake duty (§13.1, symptom 4): when due, the duty's text goes to the role's holder AT THAT MOMENT through the injected Mail (idle; once-only key role:duty:due_at), never to a session remembered at the last wake. Woken and not done: a new holder is woken again (…@session), the same one is reminded ten minutes after its wake and then once a period, and woken again when its wake predates the boot. A due wake whose key already reached a predecessor (the keeper stopped after the send, before the duty row, and the role changed hands: address.elsewhere) wakes the holder now under …@session, never recording it woken from the predecessor's receipt. A duty never set is first due one period after its holder started.,
+#   comment=The keeper's step for a wake duty (§13.1, symptom 4): when due, the duty's text goes to the role's holder AT THAT MOMENT through the injected Mail (idle; once-only key role:duty:due_at), never to a session remembered at the last wake. Woken and not done: a new holder is woken again (…@session), the same one is reminded ten minutes after its wake and then once a period, and woken again when its wake predates the boot. W2-C P3 retired the legacy Door-intent predecessor check (address.elsewhere): a due wake sends under its plain key through Mail, the one idempotent owner. A duty never set is first due one period after its holder started.,
 # ]
 def wake(seats, role: str, duty_, *, now: float, boot_at: float | None = None, **_) -> str | None:
     """One pass of a ``wake`` duty → what it sent, or None."""
@@ -135,9 +135,6 @@ def wake(seats, role: str, duty_, *, now: float, boot_at: float | None = None, *
     again = 0
     if woken is None:
         key, text = base, duty_.text
-        from .address import elsewhere
-        if elsewhere(seats.door, base, holder.session) is not None:   # a wake that reached a predecessor before the
-            key = f"{base}@{holder.session}"                          # duty row could say so: the holder now's own
     elif woken != holder.session:
         key, text = f"{base}@{holder.session}", duty_.text
     elif boot_at is not None and last < boot_at:

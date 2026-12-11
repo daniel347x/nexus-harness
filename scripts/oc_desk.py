@@ -475,13 +475,15 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
 
 
 def cmd_status(args, cfg, *, desk=None):
-    """Read one Desk run and its indexed deliveries from the Desk database (or the legacy-open delivery list)."""
+    """Read one Desk run and its deliveries from the mailbox (or the legacy-open list); a pre-cutover store reads the
+    Desk ruling's delivery_state."""
     with _open_live_desk(cfg, read_only=True, desk=desk) as d:
         if getattr(args, "legacy_open", False):
             rows = d.legacy_open_deliveries()
             emit({"count": len(rows), "legacy_open": rows}, args)
             return 0
         with d.store.read_snapshot() as snap:
+            has_msg = bool(snap.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"))
             if args.run is not None:
                 rows = snap.read("SELECT * FROM desk_runs WHERE run_id=?", (args.run,))
                 if not rows:
@@ -496,13 +498,24 @@ def cmd_status(args, cfg, *, desk=None):
                 run_row = rows[0]
             run_id = run_row["run_id"]
             items = snap.read("SELECT * FROM desk_run_items WHERE run_id=? ORDER BY item_ref", (run_id,))
-            deliveries = snap.read("SELECT * FROM desk_deliveries WHERE run_id=? ORDER BY delivery_key", (run_id,))
-            active_work = snap.read(
-                "SELECT COUNT(*) FROM desk_deliveries WHERE state IN ('pending','claimed','dispatched','uncertain')"
-                " AND legacy_imported = 0")[0][0]
-            legacy_open_count = snap.read(
-                "SELECT COUNT(*) FROM desk_deliveries WHERE legacy_imported = 1"
-                " AND state IN ('pending','claimed','dispatched','uncertain','failed')")[0][0]
+            if has_msg:
+                deliveries = snap.read(
+                    "SELECT * FROM msg_messages WHERE sender='desk' AND (about IN (SELECT ruling_id FROM desk_rulings"
+                    " WHERE run_id=?) OR about=?) ORDER BY id", (run_id, f"run:{run_id}"))
+                active_work = snap.read(
+                    "SELECT COUNT(*) FROM msg_messages WHERE sender='desk' AND legacy=0"
+                    " AND state IN ('pending','delivering','uncertain')")[0][0]
+                legacy_open_count = snap.read(
+                    "SELECT COUNT(*) FROM msg_messages WHERE sender='desk' AND legacy=1"
+                    " AND state IN ('pending','delivering','uncertain','held')")[0][0]
+            else:
+                deliveries = []
+                active_work = snap.read(
+                    "SELECT COUNT(*) FROM desk_rulings WHERE legacy_imported=0"
+                    " AND delivery_state IN ('pending','claimed','dispatched','uncertain')")[0][0]
+                legacy_open_count = snap.read(
+                    "SELECT COUNT(*) FROM desk_rulings WHERE legacy_imported=1"
+                    " AND delivery_state IN ('pending','claimed','dispatched','uncertain','failed')")[0][0]
         emit({"run": dict(run_row), "items": [dict(r) for r in items],
               "deliveries": [dict(r) for r in deliveries], "active_work": active_work,
               "legacy_open_count": legacy_open_count}, args)
@@ -1532,22 +1545,12 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
 
 
 def cmd_import_legacy(args, cfg, *, caller_details=None):
-    """Additive offline importer, optionally carrying Step 4 Manager transition witnesses keyed by session ID."""
-    from dataclasses import asdict
-    from engine.desk.migrate import import_from_path
+    """The historical D-4 importer is retired after W2-C: nothing is imported and no migrate module is loaded."""
     refused = caller_allowed(caller_details=caller_details, categories=("manager", "terminal"))
     if refused:
         print("REFUSED: " + refused, file=sys.stderr)
         return 1
-    # The engine owns connection acquisition; the importer retains its precondition and schema timing.
-    if getattr(args, "manager_transitions_file", None):
-        transitions = read_json(args.manager_transitions_file)
-        if not isinstance(transitions, dict):
-            raise ValueError("Manager transitions must be a JSON mapping keyed by session ID")
-        cfg = {**cfg, "desk_manager_transitions": transitions}
-    result = import_from_path(cfg, flip=args.flip, dry_run=args.dry_run)
-    emit(asdict(result), args)
-    return 0
+    raise ValueError("desk migrate is retired after W2-C")
 
 
 def cmd_sweep(args, cfg):
