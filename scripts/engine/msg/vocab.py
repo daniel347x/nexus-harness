@@ -15,6 +15,10 @@ from pathlib import Path
 import re
 from typing import Any, Iterable
 
+from anchor_ids import parse_handle
+from session_ids import parse_session_id
+
+from ..seats.address import AddressKind, parse_address
 from ..store import StoreError
 
 
@@ -98,24 +102,39 @@ RECORD_ROLES = frozenset({"steer_record", "qa", "qa_pointer", "asker_pointer"})
 NO_WAKE_LANDED_KINDS = frozenset({"ruling", "answer", "notice"})
 
 _ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
-_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-_AP_RE = re.compile(r"^\[ap:[A-Z0-9]{4,}\]$")
-_AP_INPUT_RE = re.compile(r"^\[ap:([A-Za-z0-9]{4,})\]$", re.IGNORECASE)
-_OPENCODE_FULL_RE = re.compile(r"^ses_[0-9A-Za-z]{12,}$")
 _CANONICAL = ("manager, role:<name>, program:[ap:<CORE>], socket:[ap:<CORE>] or session:<full session id>")
+_RECIPIENT_KINDS = (AddressKind.MANAGER, AddressKind.ROLE, AddressKind.PROGRAM,
+                    AddressKind.SOCKET, AddressKind.SESSION)
 
 
-def _normalize_ap(raw: str) -> str | None:
-    found = _AP_INPUT_RE.fullmatch(raw)
-    return f"[ap:{found.group(1).upper()}]" if found else None
+class _AnchorPointGuard:
+    """Regex-shaped compatibility for ``engine/msg/store.py``'s ``node_ap`` check (that file is outside P2's
+    five files). The AP grammar is ``anchor_ids.parse_handle``; this guard adds only the bracketed, already-canonical
+    form the stored field requires, so no local AP regex remains in this module. It goes when ``msg/store.py``
+    uses the codec directly."""
+
+    def fullmatch(self, value: Any):
+        if not isinstance(value, str) or not (value.lower().startswith("[ap:") and value.endswith("]")):
+            return None
+        try:
+            handle = parse_handle(value)
+        except ValueError:
+            return None
+        return handle if handle.kind == "ap" and handle.canonical == value else None
 
 
-def _full_session(sid: str) -> bool:
-    if sid.startswith("cc-"):
-        return bool(_UUID_RE.fullmatch(sid[3:]))
-    if sid.startswith("agy-"):
-        return bool(_UUID_RE.fullmatch(sid[4:]))
-    return bool(_OPENCODE_FULL_RE.fullmatch(sid))
+_AP_RE = _AnchorPointGuard()
+
+
+def _recipient_hint(text: str, roles: Iterable[str] | None) -> str:
+    """The one hint the mailbox's gate gives: a declared role or a full session id used without its prefix."""
+    if roles is not None and _ROLE_RE.fullmatch(text) and text in roles:
+        return f"; use role:{text}"
+    try:
+        parse_session_id(text)
+    except (TypeError, ValueError):
+        return ""
+    return f"; use session:{text}"
 
 
 def parse_recipient(recipient: str, *, roles: Iterable[str] | None = None) -> str:
@@ -125,33 +144,13 @@ def parse_recipient(recipient: str, *, roles: Iterable[str] | None = None) -> st
     text = recipient.strip()
     if not text:
         raise InvalidRecipient(f"a recipient address is a non-empty string; canonical forms: {_CANONICAL}")
-    low = text.lower()
-    if low == "manager":
-        return "manager"
-    if low.startswith("role:"):
-        name = text[len("role:"):].strip()
-        if not _ROLE_RE.fullmatch(name):
-            raise InvalidRecipient(f"{recipient!r} is not a canonical role address; use role:<name>")
-        if roles is not None and name not in roles:
-            raise InvalidRecipient(f"{recipient!r} names no declared standing role")
-        return f"role:{name}"
-    if low.startswith("program:") or low.startswith("socket:"):
-        kind = low.split(":", 1)[0]
-        ap = _normalize_ap(text.split(":", 1)[1].strip())
-        if ap is None:
-            raise InvalidRecipient(f"{recipient!r} is not a canonical {kind} address; use {kind}:[ap:<CORE>]")
-        return f"{kind}:{ap}"
-    if low.startswith("session:"):
-        sid = text[len("session:"):].strip()
-        if not _full_session(sid):
-            raise InvalidRecipient(f"{recipient!r} is not a full prefixed session id; use session:<cc-…, agy-… or ses_…>")
-        return f"session:{sid}"
-    hint = ""
-    if roles is not None and text in roles:
-        hint = f"; use role:{text}"
-    elif _full_session(text):
-        hint = f"; use session:{text}"
-    raise InvalidRecipient(f"{recipient!r} is not a canonical recipient address (canonical forms: {_CANONICAL}){hint}")
+    try:
+        return parse_address(text, allowed_kinds=_RECIPIENT_KINDS, roles=roles,
+                             min_opencode_len=12).canonical
+    except ValueError as error:
+        raise InvalidRecipient(
+            f"{recipient!r} is not a canonical recipient address (canonical forms: {_CANONICAL})"
+            f"{_recipient_hint(text, roles)}") from error
 
 
 def _closed(field: str, value: Any, allowed: frozenset[str]) -> str:
@@ -161,9 +160,16 @@ def _closed(field: str, value: Any, allowed: frozenset[str]) -> str:
 
 
 def _anchor_point(field: str, value: Any) -> str:
-    if not isinstance(value, str) or not _AP_RE.fullmatch(value):
-        raise InvalidEnvelope(f"{field} must be an uppercase Anchor Point handle such as [ap:CORE]")
-    return value
+    message = f"{field} must be an uppercase Anchor Point handle such as [ap:CORE]"
+    if not isinstance(value, str) or not (value.lower().startswith("[ap:") and value.endswith("]")):
+        raise InvalidEnvelope(message)
+    try:
+        handle = parse_handle(value)
+    except ValueError:
+        raise InvalidEnvelope(message) from None
+    if handle.kind != "ap":
+        raise InvalidEnvelope(message)
+    return handle.canonical
 
 
 def validate_envelope(*, key: str, kind: str, sender: str, body: str, authority: str, sender_actor: str,

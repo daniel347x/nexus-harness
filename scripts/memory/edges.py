@@ -14,8 +14,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-STAMP = re.compile(r"\[desk:(DR-\d{8}-\d{3})\]")
-MENTION = re.compile(r"\[ap:[A-Z0-9]{4,8}\]|(?:CLM|DR)-\d{8}-\d{3}|"
+from memory import ids  # the one Desk/Memory id codec
+
+STAMP = re.compile(r"\[desk:(DR-\d{8}-\d{3,})\]")
+MENTION = re.compile(r"\[ap:[A-Z0-9]{4,8}\]|(?:CLM|DR)-\d{8}-\d{3,}|"
                      r"Manager-Session-\d{3,4}(?:-[a-z])?")
 RELATIONS = frozenset(("quotes", "relays", "rests_on", "copy_of", "supersedes",
                        "answers", "confirms", "overrules", "replies_to", "child_of",
@@ -25,18 +27,25 @@ HOW_VALUES = frozenset(("mechanical", "explicit", "declared", "verified"))
 
 
 def cut_stamps(text: str, doc_key: str, level: int | None = None) -> tuple[str, list[dict]]:
-    """Cut each stamped span, or the rest of its paragraph if its close is absent."""
+    """Cut each stamped span, or the rest of its paragraph if its close is absent; an id that is not a real
+    ruling is left in the text and makes no edge."""
     result, edges, pos = [], [], 0
     while match := STAMP.search(text, pos):
+        try:
+            ruling = ids.parse_id(match.group(1), expected_kind="DR")
+        except ValueError:
+            result.append(text[pos:match.end()])   # not a stamp: keep the text exactly as it came
+            pos = match.end()
+            continue
         result.append(text[pos:match.start()])
-        close = "[/desk:" + match.group(1) + "]"
+        close = "[/desk:" + ruling.canonical + "]"
         end = text.find(close, match.end())
         if end >= 0:
             pos = end + len(close)
         else:
             paragraph_end = re.search(r"\n[ \t]*\n", text[match.end():])
             pos = match.end() + paragraph_end.start() if paragraph_end else len(text)
-        edges.append({"src": "ruling:" + match.group(1), "rel": "appears_in",
+        edges.append({"src": "ruling:" + ruling.canonical, "rel": "appears_in",
                       "dst": doc_key, "src_level": 5, "dst_level": level, "how": "mechanical"})
     result.append(text[pos:])
     return "".join(result), edges
@@ -45,6 +54,11 @@ def cut_stamps(text: str, doc_key: str, level: int | None = None) -> tuple[str, 
 def mentions(text: str, src: str, level: int | None = None, ts=None) -> list[dict]:
     result = []
     for target in dict.fromkeys(m.group() for m in MENTION.finditer(text)):
+        if target.startswith(("CLM-", "DR-")):
+            try:
+                target = ids.parse_id(target).canonical
+            except ValueError:
+                continue
         dst = ("program:" + target if target.startswith("[ap:") else
                "claim:" + target if target.startswith("CLM-") else
                "ruling:" + target if target.startswith("DR-") else "session:" + target)
@@ -55,11 +69,15 @@ def mentions(text: str, src: str, level: int | None = None, ts=None) -> list[dic
 
 def fate_edges(text: str, src: str, level: int = 1, ts=None) -> list[dict]:
     result = []
-    for match in re.finditer(r"(?:CLM|DR)-\d{8}-\d{3}", text):
+    for match in re.finditer(r"(?:CLM|DR)-\d{8}-\d{3,}", text):
+        try:
+            found = ids.parse_id(match.group())
+        except ValueError:
+            continue
         prefix = re.split(r"\n[ \t]*\n", text[:match.start()])[-1]
         rel = ("overrules" if re.search(r"\boverrule(?:s|d)?\b", prefix, re.I) else
                "confirms" if re.search(r"\bconfirm(?:s|ed)?\b", prefix, re.I) else "answers")
-        target = ("claim:" if match.group().startswith("CLM") else "ruling:") + match.group()
+        target = ("claim:" if found.kind == "CLM" else "ruling:") + found.canonical
         result.append({"src": src, "rel": rel, "dst": target, "src_level": level,
                        "dst_level": 4 if target.startswith("claim:") else 5,
                        "how": "mechanical", "ts": ts})

@@ -782,7 +782,9 @@ def test_sources_that_disagree_become_a_problem_never_a_silent_pick():
     assert "conflicting registry bindings" in " ".join(meta.session(C1).problems)
     assert meta.session(C1).program is None                      # never a pick between the two
     sock = meta.socket("[ap:SOCKX1]")
-    assert sock.program is None and "name different programs" in sock.problems[0]
+    assert sock.program is None
+    assert sock.problems[0]["code"] == "conflicting_programs"
+    assert "name different programs" in sock.problems[0]["detail"]["message"]
 
 
 def test_one_ladder_on_both_paths_an_unstamped_registry_bound_session_is_a_member():
