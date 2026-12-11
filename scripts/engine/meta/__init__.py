@@ -230,7 +230,7 @@ def _scheduled_wait(card_locals: Mapping[str, Any] | None, now: float) -> dict[s
 #   id=engine-meta@program_data,
 #   slice_labels=opc-program-core,opc-engine,
 #   kind=ast,
-#   comment=The one canonical program dict Room's detail and listing answers and meta_program_summaries' summary_json share: program, name, kind, status, version, paused, holder, lifecycle, pause, turn_live, quiet_since, active_sessions and open_legs as wire lists, counts, plus scheduled_wait only when the view projected one; never the volatile as_of.,
+#   comment=The one canonical program dict Room's detail and listing answers and meta_program_summaries' summary_json share: program, name, kind, status, version, paused, holder, lifecycle, pause, turn_live, quiet_since, active_sessions and open_legs as wire lists, counts and problems, plus scheduled_wait only when the view projected one; never the volatile as_of.,
 # ]
 def program_data(view: "ProgramView") -> dict[str, Any]:
     """Present one canonical ProgramView identically in a detail answer, a listing and a materialized summary."""
@@ -258,6 +258,7 @@ def program_data(view: "ProgramView") -> dict[str, Any]:
             "pause": dict(view.pause) if isinstance(view.pause, dict) else {},
             "turn_live": view.turn_live, "quiet_since": view.quiet_since,
             "active_sessions": list(view.active_sessions), "open_legs": [asdict(leg) for leg in view.running],
+            "problems": list(view.problems),
             "counts": {"sessions": len(view.members), "tenures": len(view.tenures),
                        "open_legs": len(view.running), "active_sessions": len(view.active_sessions)}}
     wait = getattr(view, "scheduled_wait", None)

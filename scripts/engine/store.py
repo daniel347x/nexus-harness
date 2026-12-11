@@ -777,16 +777,45 @@ class Store:
                 self._rollback()
                 raise
 
+    @contextmanager
+    def table_census(self) -> Iterator["Store"]:
+        """Share ONE ``sqlite_master`` census across a group of read-only schema probes, opening NO transaction.
+
+        ``tables()`` caches its census per open transaction or snapshot, so a bulk listing's probes cost one query.
+        A single-entity read (``Room.program``, ``Room.tenures`` …) has no such transaction, and it must not open one
+        just to share the census: a read stays a plain read-only SELECT sequence, with no ``BEGIN DEFERRED`` of its
+        own. This scope gives those probes the same one-census reading without a transaction. Nested scopes share the
+        outermost census and restore in order; the census is dropped when its outermost scope ends.
+        """
+        token = object()
+        scopes = getattr(self, "_census_scopes", None)
+        if scopes is None:
+            scopes = self._census_scopes = []
+        scopes.append(token)
+        try:
+            yield self
+        finally:
+            try:
+                scopes.remove(token)
+            except ValueError:
+                pass
+            if not scopes:
+                cached = getattr(self, "_table_census", None)
+                if cached is not None and cached[0] is token:
+                    self._table_census = None
+
     def tables(self) -> dict[str, str]:
-        """Every table's name → CREATE statement, from ONE ``sqlite_master`` read per open transaction or snapshot.
+        """Every table's name → CREATE statement, from ONE ``sqlite_master`` read per transaction, snapshot or
+        ``table_census()`` scope.
 
         A bulk listing asks several schema questions inside one snapshot (the session index, the record tables, the
         seat tenures and the program records); one query per question would make a page's statement count depend on
-        the number of helpers rather than on the page. The census is keyed by the open transaction object and dropped
-        with it, so a table created after a snapshot is seen by the next one — never inside the snapshot SQLite has
-        already fixed.
+        the number of helpers rather than on the page. The census is keyed by the open transaction object or census
+        scope and dropped with it, so a table created after a snapshot is seen by the next one — never inside the
+        snapshot SQLite has already fixed.
         """
-        tx = self._read_tx or self._tx
+        scopes = getattr(self, "_census_scopes", None)
+        tx = self._read_tx or self._tx or (scopes[0] if scopes else None)
         if tx is None:
             return {row["name"]: row["sql"] for row in self.read(
                 "SELECT name, sql FROM sqlite_master WHERE type='table'")}

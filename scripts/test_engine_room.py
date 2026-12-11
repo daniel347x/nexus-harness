@@ -337,8 +337,12 @@ def test_room_reader_never_writes_migrates_or_takes_a_writer_lock(tmp_path, monk
                 with room.store.write("meta"):
                     pass
             room.store.close()
-    assert not any(s.lstrip().upper().startswith(("BEGIN", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE"))
-                   for s in statements)
+    # W4-E §6.3 #1: Room.programs() answers its page under one explicit read snapshot (BEGIN DEFERRED); every
+    # single-entity read above stays a plain read-only SELECT sequence. Neither may write, migrate or take a writer
+    # lock (matching scripts/test_engine_boom.py's read-only trace rule).
+    assert not any(s.lstrip().upper().startswith(
+        ("BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "DROP"))
+        for s in statements)
     # Even a store predating both module schemas remains unmodified; read coverage is unknown.
     old = tmp_path / "old_room.db"
     with Store.open(old):
@@ -353,8 +357,12 @@ def test_room_reader_never_writes_migrates_or_takes_a_writer_lock(tmp_path, monk
     assert old_room.holds("manager", session=N, index_only=True)["data"]["ok"] is None
     assert old_room.health()["data"]["status"] == "unknown"
     old_room.store.close()
-    assert not any(s.lstrip().upper().startswith(("BEGIN", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE"))
-                   for s in statements)
+    # W4-E §6.3 #1: Room.programs() answers its page under one explicit read snapshot (BEGIN DEFERRED); every
+    # single-entity read above stays a plain read-only SELECT sequence. Neither may write, migrate or take a writer
+    # lock (matching scripts/test_engine_boom.py's read-only trace rule).
+    assert not any(s.lstrip().upper().startswith(
+        ("BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "DROP"))
+        for s in statements)
 
 
 def test_room_entity_lists_default_twenty_explicit_larger_and_cursor_paging():
@@ -892,6 +900,33 @@ def test_w1_f1_room_programs_filters_execution_bundle_and_keyset_pages():
     assert room.programs(cursor="bad")["error"]["code"] == "invalid_argument"
 
 
+def test_w4e_program_problems_survive_the_materialized_summary_round_trip(tmp_path, monkeypatch):
+    """WO-1 (audit F1): a non-empty ProgramView.problems list reads identically from Room.program(P) and from the
+    materialized meta_program_summaries row Room.programs() serves, in the same 15-key canonical shape."""
+    from test_engine_program_summaries import W4EWorld, require_core
+    require_core()
+    world = W4EWorld(tmp_path, monkeypatch, programs=2, members=1)
+    try:
+        handle = world.handles[0]
+        # Its quick_state says sealed while no seal record exists: one real, non-empty ProgramView.problems entry.
+        world.patch_program(handle, status="sealed")
+        world.event("program.changed", handle)
+        assert world.step()["errors"] == []
+        detail = world.room.program(handle, index_only=True)
+        assert detail["ok"], detail
+        wanted = detail["data"]["problems"]
+        assert "its quick_state says sealed, but no seal record does: read as not sealed" in wanted
+        listed = next(row for row in world.room.programs(handles=[handle], include_sealed=True)["items"]
+                      if row["program"] == handle)
+        assert listed["problems"] == wanted
+        assert set(listed) == {"program", "name", "kind", "status", "paused", "holder", "turn_live", "quiet_since",
+                               "active_sessions", "open_legs", "counts", "lifecycle", "pause", "version", "problems"}
+        stored = world.store.read("SELECT summary_json FROM meta_program_summaries WHERE handle=?", (handle,))
+        assert stored and json.loads(stored[0]["summary_json"])["problems"] == wanted
+    finally:
+        world.close()
+
+
 def test_w1_f1_room_programs_sealed_filter_uses_local_seal_reader(monkeypatch):
     from test_engine_address import wo1_sealed_env, PROG
     store, _, meta, _, _ = wo1_sealed_env(monkeypatch, state="open", outcome="completed")
@@ -925,7 +960,8 @@ def test_w1_f3_holds_derives_lifecycle_for_a_directly_indexed_row():
     with store.write("meta") as tx:
         index.put_sessions(tx, [{"id": N, "backend": "antigravity", "program": P, "tracked": 1,
                                  "facts": {"card1": card}}])
-        index.put_tenures(tx, P, [{"number": 1, "session": N}])
+    with store.write("seats") as tx:
+        put_tenures(tx, P, [{"number": 1, "session": N}])
     room = room_over(store)
     held = room.holds(f"program:{P}", session=N, index_only=True)
     assert (held["data"]["ok"], held["data"]["holder_session"], held["error"]) == (True, N, None)

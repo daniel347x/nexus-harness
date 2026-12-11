@@ -8,7 +8,6 @@ from __future__ import annotations
 import base64
 import copy
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict
 from functools import wraps
 import hashlib
 import json
@@ -112,11 +111,16 @@ def _query(method):
 
 
 def _listing(method):
-    """One read-only snapshot for a bulk listing: every schema probe inside it shares one census."""
+    """One read-only table census for a single-entity or listing read: every schema probe inside it shares one
+    ``sqlite_master`` read, and the read opens NO transaction of its own.
+
+    Only ``Room.programs()`` holds the explicit ``with self.store.read_snapshot():`` its one consistent page requires
+    (W4-E §6.3 #1); the other reads must stay plain read-only SELECT sequences on ``Store.reader()`` (W4-A).
+    """
     @wraps(method)
     def read(self, *args, **kwargs):
-        snapshot = self.store.read_snapshot() if getattr(self.store, "read_only", False) else nullcontext()
-        with snapshot:
+        census = self.store.table_census() if getattr(self.store, "read_only", False) else nullcontext()
+        with census:
             return method(self, *args, **kwargs)
     return read
 
@@ -259,34 +263,17 @@ def _session_data(view):
 
 
 def _program_data(view):
-    """Present one canonical ProgramView identically in a detail answer and a listing."""
-    reading = rules.acting_conductor(view)
-    latest = max((t for t in view.tenures if t.get("session")),
-                 key=lambda t: (t.get("tenure_state") == "open", int(t.get("number") or 0),
-                                str(t.get("sub_ordinal") or "")), default={})
-    current = reading.tenure or latest
-    ph = current.get("phase") or "unknown"
-    holder = {"session": reading.tenure.get("session") if reading.tenure else None,
-              "number": current.get("number"), "backend": rules.backend_of(current.get("session") or ""),
-              "state": current.get("lifecycle_state") or "unknown", "phase": ph,
-              "state_at": current.get("state_at"), "state_source": current.get("state_source"),
-              "status": reading.status.value, "why": reading.why, "end_reason": current.get("end_reason"),
-              "since": current.get("since") or current.get("started_at"), "page": current.get("page"),
-              "title": current.get("title"), "sub_ordinal": current.get("sub_ordinal"),
-              "dock_ap": current.get("dock_ap"), "record_dock_uuid": current.get("record_dock_uuid"),
-              "version": current.get("version"),
-              "unknown_reason": reading.unknown_reason,
-              "turn_live": None if reading.tenure is None or ph == "unknown" else ph in session_card.LIVE_PHASES}
-    return {"program": view.handle, "name": view.name, "kind": view.kind, "status": view.status,
-            "version": view.version,
-            "paused": bool((view.pause or {}).get("in_force")), "holder": holder,
-            "lifecycle": dict(view.lifecycle) if isinstance(view.lifecycle, dict) else {},
-            "pause": dict(view.pause) if isinstance(view.pause, dict) else {},
-            "turn_live": view.turn_live, "quiet_since": view.quiet_since,
-            "active_sessions": list(view.active_sessions), "open_legs": [asdict(leg) for leg in view.running],
-            "problems": list(view.problems),
-            "counts": {"sessions": len(view.members), "tenures": len(view.tenures),
-                       "open_legs": len(view.running), "active_sessions": len(view.active_sessions)}}
+    """Present one canonical ProgramView identically in a detail answer and a listing.
+
+    The one serializer lives in ``engine.meta.program_data`` (``"problems"`` included), which also fills
+    ``meta_program_summaries.summary_json``, so listing, detail and the materialized cache can never drift apart.
+    Its optional ``scheduled_wait`` stays out of this program-summary row exactly as before: a listing row carries
+    Meta's dual-boundary projection, while ``Room.program`` overlays its own typed wait body from ``prog_records``
+    and owns that key itself.
+    """
+    data = program_data(view)
+    data.pop("scheduled_wait", None)
+    return data
 
 
 def _policy_record(row: dict) -> dict:
