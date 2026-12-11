@@ -30,7 +30,7 @@ flowchart TD
     Batch["oc_archive_sealed.archive_batch<br/>seal quiet done quick programs,<br/>stage sealed program roots"]
     Export["export_pending<br/>export → refresh → freeze.verify → delete"]
     Receipt["daily-‹UTC›.json receipt<br/>+ cuts.jsonl ledger"]
-    Notice["report_issues / standing_holds<br/>notice to the Manager on duty or the inbox<br/>(oc_steer.run_manager); clean runs stay silent"]
+    Notice["report_issues / standing_holds<br/>notice to the Manager through Mail.send<br/>(deliver_notice behind Mail.require_live);<br/>clean runs stay silent"]
 
     Timer --> Slot
     Slot --> Size
