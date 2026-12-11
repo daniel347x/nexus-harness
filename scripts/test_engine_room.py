@@ -1145,8 +1145,13 @@ def test_w1_g_read_only_queries_keep_exact_close_health_shapes(tmp_path):
         assert block["populated_by"] == "w1-g"
         assert isinstance(block["close_stuck"], list) and isinstance(block["release_stuck"], list)
         assert set(block["host_durability"]) == {"status", "unhealthy", "syncer_lag"}
-        assert not any(s.lstrip().upper().startswith(("BEGIN", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE"))
+        assert not any(s.lstrip().upper().startswith(("CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "REPLACE",
+                                                      "DROP"))
                        for s in traced)
+        # W4-E: a bulk listing holds ONE read snapshot. ``BEGIN DEFERRED`` takes no writer lock and the only
+        # statements it adds are the snapshot's own; a writer BEGIN (IMMEDIATE/EXCLUSIVE) stays forbidden.
+        assert all(s.lstrip().upper() == "BEGIN DEFERRED"
+                   for s in traced if s.lstrip().upper().startswith("BEGIN"))
 
 
 @pytest.mark.parametrize(("argv", "method", "expected"), [

@@ -283,8 +283,13 @@ class WriterSources:
                     self.warnings.append('History copy unavailable for ' + candidate['id'])
         return self._copies[key]
 
+    # @beacon[
+    #   id=opc-pane@WriterSources.managers,
+    #   slice_labels=opc-pane,opc-view,opc-room-api,
+    #   kind=ast,
+    #   comment=Find the Manager sessions whose exact Manager-Session number (and optional letter) matches a dock name: one narrow read-only Room.sessions(kind='manager', limit=200) page, more only while has_more, never the whole session inventory and never a Claude-host fallback; an unreadable Room answers no matches.,
+    # ]
     def managers(self, name):
-        from oc_running import is_manager_session
         matches = []
         token = MANAGER.search(name)
         wanted = (int(token[1]), token[2]) if token else None
@@ -293,31 +298,21 @@ class WriterSources:
             m = MANAGER.search(title or '')
             return m and (int(m[1]), m[2]) == wanted
 
+        items = []
+        ok = False
         room = pane_room.open_room()
         try:
             items, m_ans = pane_room.drain_sessions(room, page_size=pane_room.DRAIN_PAGE) if room is not None else ([], None)
         finally:
             pane_room.close_room(room)
-        if pane_room.drain_ok(m_ans):
-            for item in items:
-                if (item.get('role') == 'Manager' or item.get('kind') == 'manager') and same(item.get('title')):
-                    sid = item['id']
-                    matches.append(self.candidate(item.get('backend') or _backend_of(sid), sid))
-            if matches:
-                matches.sort(key=lambda r: r['created'], reverse=True)
-                return list({c['id']: c for c in matches}.values())
-
-        for s in self.sessions():
-            if same(s.get('title')) and is_manager_session(s):
-                matches.append(self.candidate('opencode', s['id']))
-        try:
-            for s in self.host_managers():
-                title = s.get('label') or (s.get('labels') or {}).get('title') or ''
-                if s.get('role') == 'Manager' and same(title):
-                    matches.append(self._claude_candidate(s['execution_id'], s))  # the record in hand, no second read
-        except (OSError, RuntimeError, ValueError, ReaderError):
-            self.warnings.append('Claude inventory unavailable')
-        return sorted(matches, key=lambda r: r['created'], reverse=True)
+        if not ok:
+            return []
+        for item in items:
+            if same(item.get('title')):
+                sid = item['id']
+                matches.append(self.candidate(item.get('backend') or _backend_of(sid), sid))
+        matches.sort(key=lambda r: r['created'], reverse=True)
+        return list({c['id']: c for c in matches}.values())
 
     def index(self, candidate):
         sid = candidate['id']

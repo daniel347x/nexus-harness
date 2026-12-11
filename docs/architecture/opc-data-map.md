@@ -68,6 +68,7 @@ flowchart LR
     subgraph PRG["Programs"]
         ROOT[("Workflowy program root: authored truth<br/>(program_interface.sessions ≤2-row human MIRROR + frozen pre-cutover sessions_archive parts,<br/>ConductorState, quick_state, program_pause, card, seal note)")]
         MPROG[("engine.sqlite3 meta_programs, meta_legs<br/>(rebuildable projection; tenures live in seats_tenures)")]
+        SUMS[("engine.sqlite3 meta_program_summaries + engine_events kind_id<br/>(meta/ owner; per-program listing summaries with semantic<br/>coverage_fingerprint and dual next_transition_at; the change feed)")]
         CARDS[("Library app-marks/program-cards/CORE.json<br/>(rebuildable Workflowy card cache only;<br/>zero local sections)")]
         PROGDB[("engine.sqlite3 prog_records + prog_meta (truth):<br/>6 lean kinds · CAS version · zero json_extract ·<br/>records_migrated_at cutover gate · seal_queue_meta")]
         ND[("nexus-data Git programs/ (readable copy)")]
@@ -146,6 +147,7 @@ flowchart LR
     CLOSE -.-> CLOSEHEALTH
     CLOSEHEALTH -.->|"Room.health().data.closes"| REAP
     KEEP --> MPROG
+    KEEP --> SUMS
     KEEP --> KINDS
     KEEP --> INBOX
     KEEP --> DOOR
@@ -192,6 +194,7 @@ flowchart LR
     MPROG -.->|"read-only Room / engine.meta.index (zero meta_* SQL)"| APP
     PROGDB -.->|"Room.prog_records / seal* (Store.reader)"| ROOM
     PROGDB -.->|"ProgRecords.card_locals on load/all"| APP
+    SUMS -.->|"read-only Room.programs page and Room.changes feed"| APP
     RUL -.-> IDX
     HISTDB -.-> IDX
 ```
@@ -453,6 +456,10 @@ flowchart LR
 | Turns | `history/archive.sqlite3` `sessions`, `bodies`, `facts`, `units` | one archived conversation | truth after a trim | `oc_history.write_session` |
 | Programs | Workflowy program root (`program_interface.sessions` ≤2-row human mirror, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record + a one-way mirror of the tenure authority | truth (authored) / mirror (W4-A) | `tenures.bind` + `oc_registry.sync_root_mirror` (mirror), `oc_launch`, Conductors, `oc_seal` |
 | Programs | `engine/engine.sqlite3` `meta_programs`, `meta_legs`, `meta_sessions`, `meta_cursors`, and `seats_tenures` as the one tenure authority | one program / socket leg / session / Conductor tenure | rebuildable projection (`seats_tenures` projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; `meta_programs` carries Migration #8's eight policy-cache columns and its `session.context` fingerprint; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step` (read-only toward `seats_tenures`), `Meta.seed_program_policy`, `Meta.upsert_program_policy` |
+| Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record | truth | `oc_launch`, `oc_registry`, Conductors, `oc_seal` |
+| Programs | `engine/engine.sqlite3` `meta_programs`, `meta_tenures`, `meta_legs`, `meta_sessions`, `meta_cursors` | one program / registry row / socket leg / session | rebuildable projection (read via read-only `Room` / `Store.reader` in `oc_meta.py` and `pane_room.py`, zero direct `meta_*` SQL in App readers) | `Meta.step` |
+| Listing summaries | `engine.sqlite3` `meta_program_summaries` (`meta.index`) | one program's listing summary, its semantic `coverage_fingerprint` and its dual-boundary `next_transition_at` | rebuildable (rebuilt by `Meta.step`; never migrated) | `Meta.step` / `engine/meta/index.py`; read by `Room.programs` only |
+| Events | `engine.sqlite3` `engine_events` (+ `engine_events_kind_id`) | one change-feed row (`program.changed`, `tenure.changed`, `prog.*`, `seat.*`) | durable change feed (RECORD_ONLY) | `Store.Tx.event`; read by `Room.changes` |
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` | one program policy / global or program look | truth after explicit legacy cutover | `Allocator` only; Room reads without migration |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
 | Programs | `engine/engine.sqlite3` `prog_records`, `prog_meta` | one program record (wait, milestone, stop, resume), one program's seal-ledger row, or one SealQueue entry / the cutover gate and queue counters | truth (6 lean kinds, CAS `version`, zero `json_extract`; `program-seals.jsonl` and `seal-queue.json` retired) | `ProgRecords` (sole `prog_*` writer); read by `ProgramCards`, `oc_seal_ledger`, `SealQueue`, `Room.seal*` and the pane witnesses |
@@ -518,3 +525,41 @@ flowchart LR
 - **`opc-boom` (W4-C):** `Boom`, `Room.resolve_boom_program`/`boom`/`boom_run`/`boom_runs`, `BoomBridge`,
   `oc_view_run.main` (`--publish-only`), `oc_boom.main`, and `oc_socket_wait.boom_wait` — the typed Boom authority
   and its read-only readers named above.
+
+  and `oc_room.main`.
+
+## The W4-E component after-diagram
+
+`[ap:HO3JKL]` §6.6's component diagram after `W4-E`, over the stores above: `Meta.step` materializes
+`meta_program_summaries`, `engine_events` carries the one change feed, `Room` reads both under the constant-SQL
+guard, and the App followers read only immutable snapshots.
+
+```mermaid
+flowchart LR
+    subgraph WRITERS["Single-Writer SQLite Producers (Zero Cross-Module Violations)"]
+        MS["Meta.step (5 s, Store.write('meta'))<br/>dirty-set D + coverage_fingerprint change<br/>+ next_transition_at&lt;=now (pause.until, due_at, due_at+QUIET_GRACE)<br/>upserts changed meta_program_summaries · 0 churn on healthy heartbeats<br/>emits META_KINDS 'program.changed' on bundle change"]
+        PR["W4-B ProgRecords (Store.write('prog'))<br/>emits PROG_KINDS (incl. seal_request_changed)"]
+        ST["W4-A Seats Tenures (Store.write('seats'))<br/>emits SEATS_KINDS 'tenure.changed'"]
+    end
+    subgraph STORE["engine.sqlite3 (Indexed O(1) Query Surface)"]
+        SUM[("meta_program_summaries<br/>PK handle · idx(is_running DESC, handle)<br/>coverage_fingerprint (semantic only)<br/>partial idx(next_transition_at)<br/>summary_json (0 json_extract)")]
+        EV[("engine_events<br/>idx(kind, id) · RECORD_ONLY<br/>program.changed · prog.* · tenure.changed · seat.*")]
+        MS --> SUM & EV
+        PR & ST --> EV
+    end
+    subgraph ROOM["Room Facade (Store.reader · O(1) SQL Trace Guard · listing_revision DELETED)"]
+        RP["Room.programs(handles/keyset · 1 read_snapshot)<br/>check semantic coverage_fingerprint first (0 stale positive fields)<br/>1 SQL page &lt;2 ms + &lt;5 s read-only overlay for un-folded prog.*/tenure.*<br/>&amp; due boundaries (pause.until, due_at, due_at+QUIET_GRACE)"]
+        RC["Room.changes(since, limit, kinds)<br/>head cursor on 0 matches · reset on prune"]
+        RS["Room.program(sessions=True) batched<br/>Room._session_data['fork_at']<br/>Meta._seals _SEALS_FAILED (LG-106)"]
+        SUM --> RP
+        EV --> RP & RC
+    end
+    subgraph APP["Manager App — Zero Request-Thread Drains · Zero meta.index · Zero PRAGMA data_version"]
+        SB["SnapshotBuilder (background follower)<br/>Room.changes(PROGRAM_CARD_KINDS) → Room.programs(handles)<br/>0 drains on idle heartbeats · _EnginePauseCache DELETED"]
+        OCP["OpenCodePrograms (background follower)<br/>Room.changes(SESSION_KINDS) · HTTP reads immutable snapshot"]
+        VW["view_writer.managers → Room.sessions(kind='manager')<br/>server.py:3757 → Room.session['fork_at']"]
+        RC --> SB & OCP
+        RP --> SB
+        RS --> VW
+    end
+```

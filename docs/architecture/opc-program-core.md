@@ -217,7 +217,9 @@ flowchart LR
     TXB --> IDX
     TXA --> EVENTS["engine_events: observed transitions, session lifecycle facts, hold.* records"]
     TXB --> EVENTS
-    IDX --> CHG["index.session_changes and data_version: rows past a version, reset on a new identity"]
+    IDX --> SUM["meta_program_summaries: one summary row per program, upserted by Meta.step<br/>semantic coverage_fingerprint (healthy heartbeats excluded) · dual next_transition_at"]
+    SUM --> CHG["Room.programs: one keyset page + un-folded prog.*/tenure.* overlay;<br/>Room.changes(since, limit, kinds) over engine_events kind_id, head cursor on 0 matches"]
+    K --> SEALS["records batch unreadable: Meta._seals → _SEALS_FAILED<br/>coverage.records='silent' · zero per-row port.seal (LG-106)"]
     IDX --> Q["Meta's read-only questions, Meta.claims included"]
     Q --> COLD["Fresh / unindexed path reads sources but writes no index rows"]
     K --> H["Meta.admit_holds: tenure and base registration claims against the holds on cards;<br/>releases with decider keeper; checks host hold advertisement"]
@@ -403,6 +405,42 @@ Sources: `scripts/engine/keeper.py:Keeper.run_pass,run,_housekeeping,_mirror_ste
 `scripts/engine/meta/index.py:SCHEMA,session_changes,drop,prune`;
 `scripts/engine/meta/records.py:kinds_of`; `scripts/oc_seat.py:wait_phase`;
 `scripts/engine/store.py:Store.open,write`.
+
+## The W4-E component after-diagram
+
+`[ap:HO3JKL]` §6.6's component diagram after `W4-E`: `Meta.step` materializes the per-program summaries, `Room`
+serves them read-only under the constant-SQL guard, and the Manager App follows `Room.changes` with zero
+request-thread drains.
+
+```mermaid
+flowchart LR
+    subgraph WRITERS["Single-Writer SQLite Producers (Zero Cross-Module Violations)"]
+        MS["Meta.step (5 s, Store.write('meta'))<br/>dirty-set D + coverage_fingerprint change<br/>+ next_transition_at&lt;=now (pause.until, due_at, due_at+QUIET_GRACE)<br/>upserts changed meta_program_summaries · 0 churn on healthy heartbeats<br/>emits META_KINDS 'program.changed' on bundle change"]
+        PR["W4-B ProgRecords (Store.write('prog'))<br/>emits PROG_KINDS (incl. seal_request_changed)"]
+        ST["W4-A Seats Tenures (Store.write('seats'))<br/>emits SEATS_KINDS 'tenure.changed'"]
+    end
+    subgraph STORE["engine.sqlite3 (Indexed O(1) Query Surface)"]
+        SUM[("meta_program_summaries<br/>PK handle · idx(is_running DESC, handle)<br/>coverage_fingerprint (semantic only)<br/>partial idx(next_transition_at)<br/>summary_json (0 json_extract)")]
+        EV[("engine_events<br/>idx(kind, id) · RECORD_ONLY<br/>program.changed · prog.* · tenure.changed · seat.*")]
+        MS --> SUM & EV
+        PR & ST --> EV
+    end
+    subgraph ROOM["Room Facade (Store.reader · O(1) SQL Trace Guard · listing_revision DELETED)"]
+        RP["Room.programs(handles/keyset · 1 read_snapshot)<br/>check semantic coverage_fingerprint first (0 stale positive fields)<br/>1 SQL page &lt;2 ms + &lt;5 s read-only overlay for un-folded prog.*/tenure.*<br/>&amp; due boundaries (pause.until, due_at, due_at+QUIET_GRACE)"]
+        RC["Room.changes(since, limit, kinds)<br/>head cursor on 0 matches · reset on prune"]
+        RS["Room.program(sessions=True) batched<br/>Room._session_data['fork_at']<br/>Meta._seals _SEALS_FAILED (LG-106)"]
+        SUM --> RP
+        EV --> RP & RC
+    end
+    subgraph APP["Manager App — Zero Request-Thread Drains · Zero meta.index · Zero PRAGMA data_version"]
+        SB["SnapshotBuilder (background follower)<br/>Room.changes(PROGRAM_CARD_KINDS) → Room.programs(handles)<br/>0 drains on idle heartbeats · _EnginePauseCache DELETED"]
+        OCP["OpenCodePrograms (background follower)<br/>Room.changes(SESSION_KINDS) · HTTP reads immutable snapshot"]
+        VW["view_writer.managers → Room.sessions(kind='manager')<br/>server.py:3757 → Room.session['fork_at']"]
+        RC --> SB & OCP
+        RP --> SB
+        RS --> VW
+    end
+```
 
 ## The Workflowy snapshot reads: the hourly kinds-and-carriers cycle and the births pass
 

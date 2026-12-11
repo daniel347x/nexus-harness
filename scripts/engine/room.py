@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import base64
 import copy
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from functools import wraps
 import hashlib
@@ -17,10 +17,12 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+from typing import Sequence
 
 from proc_witness import boot_id, witness_matches
 import session_card
-from .meta import Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, calling_session, index, rules
+from .meta import (Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, _SEALS_FAILED, calling_session, index,
+                   program_data, rules, semantic_coverage_fingerprint)
 from .meta import closes as close_state
 from .meta.holds import decider as make_decider, is_decider
 from .meta.views import coverage_entry, coverage_state, format_coverage
@@ -33,6 +35,37 @@ from .seats.roles import ADDRESS_RULES, ELECT_FALLBACK
 from .seats.tenures import Hold, _tenure
 from .prog import ProgConflict, ProgInvalidRecord, ProgNotFound, ProgRecords
 from .store import ProgNotMigrated, Store, StoreError
+from .seats.tenures import Hold, Tenure
+from .store import PROG_KINDS, SEATS_KINDS, ProgNotMigrated, Store, StoreError
+
+
+# W4-E (Rev 2 A2): the canonical program-card and session event-kind tuples. Owned here, module-level, importable by
+# parallel P3/P4 directly from engine.room; P3/P4 never define them, and SESSION_EVENT_KINDS is filtered at each use to
+# the kinds the store's EVENT_KINDS knows.
+PROGRAM_CARD_EVENT_KINDS: tuple[str, ...] = (
+    "program.changed",
+    "prog.record_changed",
+    "prog.wait_changed",
+    "prog.sealed",
+    "prog.reopened",
+    "prog.seal_request_changed",
+    "tenure.changed",
+)
+SESSION_EVENT_KINDS: tuple[str, ...] = (
+    "seat.started",
+    "seat.ended",
+    "leg.changed",
+    "conductor.seated",
+    "conductor.gone",
+    "session.closed",
+    "session.captured",
+    "session.forgotten",
+    "session.context",
+    "steer.arrived",
+    "session.changed",
+    "tenure.changed",
+    "program.changed",
+)
 
 
 def _query(method):
@@ -65,6 +98,16 @@ def _query(method):
         except (StoreError, sqlite3.Error, OSError) as error:
             return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
                                 stale=[f"store: {error}"], error=("unknown_coverage", str(error)))
+    return read
+
+
+def _listing(method):
+    """One read-only snapshot for a bulk listing: every schema probe inside it shares one census."""
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        snapshot = self.store.read_snapshot() if getattr(self.store, "read_only", False) else nullcontext()
+        with snapshot:
+            return method(self, *args, **kwargs)
     return read
 
 
@@ -178,6 +221,7 @@ def _attempt_summary(row, *, include_body: bool = False) -> dict:
 def _session_data(view):
     assessment = view.assessment or {}
     work, lifecycle = assessment.get("work") or {}, assessment.get("lifecycle") or {}
+    tenure = getattr(view, "tenure", None)
     return {"id": view.id, "backend": view.backend, "program": view.program, "socket": view.socket,
             "parent": view.parent, "kind": view.kind, "role": view.role, "lifetime_class": view.lifetime_class,
             "state": view.lifecycle_state or "unknown", "phase": view.phase,
@@ -200,7 +244,8 @@ def _session_data(view):
             "manager_session": view.manager_session,
             "display": dict(view.display) if isinstance(view.display, dict) else None,
             "prompt_drift": list(view.prompt_drift) if isinstance(view.prompt_drift, (list, tuple)) else None,
-            "context": copy.deepcopy(view.context) if isinstance(view.context, dict) else None}
+            "context": copy.deepcopy(view.context) if isinstance(view.context, dict) else None,
+            "fork_at": getattr(view, "fork_at", None)}
 
 
 def _program_data(view):
@@ -488,6 +533,7 @@ class Room:
     #   comment=Read durable close receipts with state session and release-stuck filters and opaque keyset paging. Missing schemas return an empty list without any ensure or native request.,
     # ]
     @_query
+    @_listing
     def closes(self, *, state=None, session=None, release_stuck=False, limit=20, cursor=None):
         rows, more, token = close_state.list(self.store, state=state,
                                              session_id=_sid(session) if session else None,
@@ -575,13 +621,13 @@ class Room:
 
     def _table_rows(self, table, where="", args=()):
         """Read an explicitly owned standing or engine table only if its schema is already present."""
-        if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)):
+        if not self.store.table_exists(table):
             return []
         return [dict(r) for r in self.store.read(f"SELECT * FROM {table}" + (" WHERE " + where if where else ""), args)]
 
     def _has_table(self, name: str) -> bool:
         """Whether an established table exists, without any admission step: the probe the mailbox questions use."""
-        return bool(self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)))
+        return self.store.table_exists(name)
 
     def _standing_holder(self, role):
         """Read the open standing declaration, honoring elected fallbacks without Seats.ensure."""
@@ -711,6 +757,7 @@ class Room:
     #   comment=Read one program's canonical ProgramView, acting Conductor holder, open legs, and optional paged sessions (index-only, cold, fresh, or History-inclusive) with explicit coverage and stale reasons; its scheduled_wait is the open typed wait from prog_records when that schema is present and migrated, and null otherwise.,
     # ]
     @_query
+    @_listing
     def program(self, handle: str, *, sessions: bool = False, running: bool = False,
                 state: str | None = None, limit: int = 20,
                 cursor: str | None = None, fresh: bool = False, index_only: bool = False,
@@ -718,7 +765,8 @@ class Room:
         _modes(fresh, index_only)
         _limit(limit)
         p = _handle(handle)
-        view = self.meta.program(p, fresh=fresh, index_only=index_only, sessions=sessions)
+        view = self.meta.program(p, fresh=fresh, index_only=index_only,
+                                 sessions=sessions and (fresh or include_history or not index_only))
         reading = rules.acting_conductor(view)
         data = _program_data(view)
         allocator = self.allocator(p)
@@ -1038,38 +1086,159 @@ class Room:
     #   id=engine-room@Room.programs,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page indexed canonical ProgramViews in running-first handle order with status kind and sealed filters; strict index-only reads and opaque keyset cursors never trigger a cold fallback.,
+    #   comment=W4-E read-only O(page) program listing under ONE Store.read_snapshot: a semantic coverage_fingerprint and the event floor decide between (1) the unmaterialized/reset read-only batched Meta.programs fallback, also taken when the summary cursor is ahead of the engine_events head (including a truncated-empty journal), (2) a coverage-mismatch re-projection that never serves stale positive turn_live/holder/lifecycle and folds missing summary rows into its <=64-handle fresh set, and (3) the materialized keyset page with a <=64-handle zero-lag overlay (dirty prog and tenure events, due boundaries and missing summary rows recovered inside the ONE dirty UNION query) or a >64 batched fallthrough; running-first handle order, status/kind/sealed filters and opaque cursors are unchanged, and ProgNotMigrated answers prog_migration_pending.,
     # ]
     @_query
     def programs(self, *, running: bool = False, status: str | None = None, kind: str | None = None,
-                 include_sealed: bool = False, limit: int = 20, cursor: str | None = None,
-                 index_only: bool = True) -> dict:
-        """List indexed programs with the same execution bundle as program detail."""
+                 include_sealed: bool = False, handles: Sequence[str] | None = None, limit: int = 20,
+                 cursor: str | None = None, index_only: bool = True) -> dict:
+        """List indexed programs with the same execution bundle as program detail (W4-E single-snapshot protocol)."""
         _limit(limit)
         if not index_only:
             raise ValueError("programs is strictly index_only")
-        if status is not None and status not in ("sealed", "paused", "running", "halted", "done", "UNKNOWN"):
+        if status is not None and status not in ("sealed", "paused", "running", "waiting", "halted", "done", "UNKNOWN"):
             raise ValueError("invalid program status")
         if kind is not None and kind not in ("full", "quick"):
             raise ValueError("kind must be full or quick")
-        views = self.meta.programs()
-        coverage = views[0].coverage if views else self.meta._listing(self.meta._coverage())
-        if not index.present(self.store):
-            coverage = {**coverage, "index": {"state": "absent", "why": "the keeper's Meta step has not run"}}
-        rows = [_program_data(v) for v in views if
-                (include_sealed or status == "sealed" or v.status != "sealed")
-                and (not running or v.status == "running") and (status is None or v.status == status)
-                and (kind is None or v.kind == kind)]
-        rows.sort(key=lambda r: (r["status"] != "running", r["program"]))
+        wanted = None if handles is None else [_handle(handle) for handle in dict.fromkeys(handles)]
         key = _uncursor("programs", cursor)
         if key is not None:
             if not (isinstance(key, list) and len(key) == 2 and isinstance(key[0], bool) and isinstance(key[1], str)):
                 raise ValueError("invalid programs cursor")
-            rows = [r for r in rows if [r["status"] != "running", r["program"]] > key]
+        if wanted == []:
+            return self._answer(items=[], coverage=self.meta._listing(self.meta._coverage(now=float(self.clock()))))
+        now = float(self.clock())
+        try:
+            seals = self.meta._seals()
+            # W4-E: ONE read snapshot on the read-only store Room reads (the contract's single-snapshot protocol). A
+            # writable in-process store (test fixtures opening Room.over(store)) is read on its own connection, where a
+            # read transaction would only emit BEGIN into its trace; the answer is identical.
+            snapshot = self.store.read_snapshot() if getattr(self.store, "read_only", False) else nullcontext()
+            with snapshot:
+                index_present = index.present(self.store)
+                coverage = self.meta._listing(self.meta._coverage(now=now))
+                if not index_present:
+                    coverage = {**coverage, "index": coverage_entry(
+                        "absent", why="the keeper's Meta step has not run")}
+                records_state = "silent" if seals is _SEALS_FAILED else "ok"
+                if seals is _SEALS_FAILED:
+                    coverage = {**coverage, "records": coverage_entry(
+                        "silent", since=now, why="seals_batch_failed")}
+                fingerprint = semantic_coverage_fingerprint(coverage, records_state=records_state,
+                                                           index_present=index_present)
+                cur = index.program_summary_cursor(self.store)
+                bounds = self.store.read("SELECT MIN(id) AS floor, MAX(id) AS head FROM engine_events")[0]
+                floor_id, head_id = bounds["floor"], bounds["head"]
+                cur_event_id = int(cur.get("event_id", 0)) if cur is not None else 0
+                unmaterialized = (
+                    not index_present or cur is None
+                    or cur.get("schema_version") != index.PROGRAM_SUMMARIES_SCHEMA_VERSION
+                    or (floor_id is not None and cur_event_id < int(floor_id) - 1)
+                    or cur_event_id > int(head_id or 0))
+                if unmaterialized:
+                    views = self.meta.programs(handles=wanted, include_work_facts=False, coverage=coverage,
+                                               now=now, seals=seals)
+                    return self._program_page([program_data(view) for view in views], running=running, status=status,
+                                              kind=kind, include_sealed=include_sealed, limit=limit, key=key,
+                                              coverage=coverage)
+                mismatched = index.summary_coverage_mismatches(self.store, fingerprint, handles=wanted)
+                if cur.get("coverage_fingerprint") != fingerprint or mismatched:
+                    # Never serve a cached positive turn_live/holder/lifecycle from a mismatched fingerprint.
+                    fresh = None
+                    if wanted is not None:
+                        fresh = list(wanted)
+                    elif len(mismatched) <= 64:
+                        combined = list(dict.fromkeys([*mismatched, *index.missing_summary_handles(self.store)]))
+                        if len(combined) <= 64:
+                            fresh = combined
+                    if fresh is not None:
+                        views = self.meta.programs(handles=fresh, include_work_facts=False, coverage=coverage,
+                                                   now=now, seals=seals)
+                        overlay = {view.handle: program_data(view) for view in views}
+                        return self._program_overlay(overlay, set(fresh), wanted=wanted, running=running,
+                                                     status=status, kind=kind, include_sealed=include_sealed,
+                                                     limit=limit, key=key, coverage=coverage)
+                    views = self.meta.programs(handles=None, include_work_facts=False, coverage=coverage,
+                                               now=now, seals=seals)
+                    return self._program_page([program_data(view) for view in views], running=running, status=status,
+                                              kind=kind, include_sealed=include_sealed, limit=limit, key=key,
+                                              coverage=coverage)
+                dirty = index.dirty_program_summary_handles(
+                    self.store, since_event_id=int(cur["event_id"]), kinds=(*PROG_KINDS, *SEATS_KINDS),
+                    now=now, handles=wanted)
+                if not dirty:
+                    if wanted is not None:
+                        stored = index.program_summaries_by_handles(self.store, wanted)
+                        return self._program_page([entry["summary"] for entry in stored.values()],
+                                                  running=running, status=status, kind=kind,
+                                                  include_sealed=include_sealed, limit=limit, key=key,
+                                                  coverage=coverage)
+                    page = index.program_summaries_page(
+                        self.store, running=running, status=status, kind=kind, include_sealed=include_sealed,
+                        limit=limit, after=key)
+                    items = [entry["summary"] for entry in page[:limit]]
+                    more = len(page) > limit
+                    return self._answer(
+                        items=items, coverage=coverage, more=more,
+                        cursor=_cursor("programs", [items[-1]["status"] != "running", items[-1]["program"]])
+                        if more else None)
+                if len(dirty) <= 64:
+                    views = self.meta.programs(handles=sorted(dirty), include_work_facts=False,
+                                               coverage=coverage, now=now, seals=seals)
+                    overlay = {view.handle: program_data(view) for view in views}
+                    return self._program_overlay(overlay, set(dirty), wanted=wanted, running=running,
+                                                 status=status, kind=kind, include_sealed=include_sealed,
+                                                 limit=limit, key=key, coverage=coverage)
+                views = self.meta.programs(handles=wanted, include_work_facts=False, coverage=coverage,
+                                           now=now, seals=seals)
+                return self._program_page([program_data(view) for view in views], running=running, status=status,
+                                          kind=kind, include_sealed=include_sealed, limit=limit, key=key,
+                                          coverage=coverage)
+        except ProgNotMigrated as error:
+            return self._answer(error=("prog_migration_pending", str(error)))
+
+    @staticmethod
+    def _program_kept(data: dict, *, running: bool, status: str | None, kind: str | None,
+                      include_sealed: bool) -> bool:
+        if not include_sealed and status != "sealed" and data["status"] == "sealed":
+            return False
+        if running and data["status"] != "running":
+            return False
+        if status is not None and data["status"] != status:
+            return False
+        if kind is not None and data["kind"] != kind:
+            return False
+        return True
+
+    def _program_page(self, rows, *, running: bool, status: str | None, kind: str | None, include_sealed: bool,
+                      limit: int, key, coverage: dict) -> dict:
+        """Filter, keyset-page and answer a list of canonical program data dicts (W4-E parity helper)."""
+        rows = [data for data in rows
+                if self._program_kept(data, running=running, status=status, kind=kind, include_sealed=include_sealed)]
+        rows.sort(key=lambda data: (data["status"] != "running", data["program"]))
+        if key is not None:
+            rows = [data for data in rows if [data["status"] != "running", data["program"]] > key]
         more, items = len(rows) > limit, rows[:limit]
         return self._answer(items=items, coverage=coverage, more=more,
                             cursor=_cursor("programs", [items[-1]["status"] != "running", items[-1]["program"]])
                             if more else None)
+
+    def _program_overlay(self, overlay: dict, dirty: set, *, wanted, running: bool, status: str | None,
+                         kind: str | None, include_sealed: bool, limit: int, key, coverage: dict) -> dict:
+        """Replace the dirty handles of an indexed page with fresh read-only data and answer in canonical order."""
+        if wanted is not None:
+            clean = [handle for handle in wanted if handle not in dirty]
+            stored = index.program_summaries_by_handles(self.store, clean)
+            rows = [entry["summary"] for entry in stored.values()]
+        else:
+            page = index.program_summaries_page(
+                self.store, running=running, status=status, kind=kind, include_sealed=include_sealed,
+                limit=limit + len(dirty) + 1, after=key)
+            rows = [entry["summary"] for entry in page]
+        rows = [data for data in rows if data["program"] not in dirty]
+        rows.extend(overlay.values())
+        return self._program_page(rows, running=running, status=status, kind=kind,
+                                  include_sealed=include_sealed, limit=limit, key=key, coverage=coverage)
 
     # @beacon[
     #   id=engine-room@Room.holder,
@@ -1148,6 +1317,7 @@ class Room:
     #   comment=Page seats_tenures for a standing role (scope '') or a program's Conductor tenure in descending (number, sub_ordinal) keyset order, projecting the 27 typed fields with the session lifecycle and phase joined from Meta; strictly read-only and never json_extract.,
     # ]
     @_query
+    @_listing
     def tenures(self, scope: str, *, limit: int = 20, cursor: str | None = None,
                 index_only: bool = False) -> dict:
         _limit(limit)
@@ -1240,6 +1410,7 @@ class Room:
     #   comment=Page indexed sessions through live lifecycle projections with optional any-generation release-stuck filtering; each page projects its own already-read rows in one batched view read (legs and close rows read grouped, never per session), so a large limit drains a whole inventory in one call. Ended scans stored closed and ended rows for A1 reclassification; archived and fresh socket loss stay concrete and filtered keyset pages retain exact order.,
     # ]
     @_query
+    @_listing
     def sessions(self, *, running: bool = False, program: str | None = None, kind: str | None = None,
                  state: str | None = None, lifetime_class: str | None = None, backend: str | None = None,
                  release_stuck: bool = False, limit: int = 20, cursor: str | None = None) -> dict:
@@ -1305,6 +1476,7 @@ class Room:
     #   kind=ast,
     #   comment=Read many exact session ids in one batched view read (a display path's ids, never one session() call per id): the same canonical data session(id, index_only=True) answers, absent for an id the index does not hold.,
     # ]
+    @_listing
     def sessions_by_id(self, ids) -> dict:
         """``session(id, index_only=True)`` data for each of ``ids`` at once: ``{id: data}`` in one batched read, and
         only ids the index holds (an absent id is the caller's to answer for). A store failure raises
@@ -1587,6 +1759,7 @@ class Room:
     #   comment=Read one Workflowy socket's program, leg status, and keyset-paged attributed sessions (newest first) from Meta (indexed, cold, or fresh=True).,
     # ]
     @_query
+    @_listing
     def socket(self, handle: str, *, limit: int = 20, cursor: str | None = None,
                fresh: bool = False, index_only: bool = False) -> dict:
         _modes(fresh, index_only)

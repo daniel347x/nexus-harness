@@ -238,6 +238,8 @@ class SessionView:
     display: dict | None = None
     prompt_drift: list[str] | None = None
     context: dict | None = None
+    # the typed fork birth boundary Room projects from the session row (W4-E); None unless a fork stamp names it
+    fork_at: float | None = None
 
 
 @dataclass(frozen=True)

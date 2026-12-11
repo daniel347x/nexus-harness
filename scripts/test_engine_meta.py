@@ -1067,14 +1067,16 @@ def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_ste
     meta.step(T0 + 5)
     sock = meta.socket("[ap:SOCK01]")
     assert (sock.status, sock.marker, sock.human) == ("done", "2:## Result", "[ap:HUMAN1]")
-    assert [(k, s) for k, _, s in kinds(meta, start)] == [("leg.changed", "[ap:SOCK01]")]
+    assert {(k, s) for k, _, s in kinds(meta, start)} == {("leg.changed", "[ap:SOCK01]"),
+                                                          ("program.changed", None)}
     landed_at = sock.landed
     f["records"].sockets["[ap:SOCK01]"]["note"] += "## Continuation\nnext leg\n## Result\nagain, no pointer\n"
     f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "sock-uuid", "parent": "root-uuid"})
     meta.step(T0 + 10)
     sock = meta.socket("[ap:SOCK01]")
     assert (sock.status, sock.marker, sock.human, sock.landed) == ("done", "7:## Result", None, T0 + 10)
-    assert landed_at == T0 + 5 and [k for k, _, _ in kinds(meta, start)] == ["leg.changed"]   # status did not move
+    assert landed_at == T0 + 5 and {k for k, _, _ in kinds(meta, start)} == {"leg.changed",
+                                                                            "program.changed"}   # status did not move
     reads, card_reads = f["records"].reads, f["records"].card_reads
     f["records"].cards[P] = {"result": {"state": "done", "at": T0 + 12, "text": "Done. For the human → [ap:HUMAN1]"},
                              "owed": {"items": []}, "resumed_at": T0 - 600}
@@ -1284,7 +1286,10 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
     # none of them (oc_inbox_agent.RECORD_ONLY: render_journal answers None), so nothing new reaches the Manager; nor
     # the hold step's acts and orphan (P3 [ap:Y1I5DT] E1.5: hold.admitted, released, refused, orphaned)
     records = {"pause.changed", "session.closed", "session.captured", "session.forgotten",
-               "hold.admitted", "hold.released", "hold.refused", "hold.orphaned"}
+               "hold.admitted", "hold.released", "hold.refused", "hold.orphaned",
+               # W4-E's change signals (program.changed, tenure.changed, session.changed) are RECORD_ONLY: meta changes
+               # and the App followers read them, the Manager's inbox log shows none.
+               "program.changed", "tenure.changed", "session.changed"}
     assert set(oc_inbox_agent.RECORD_ONLY) == records
     # The Delivery table's mail kinds, the allocator's policy records, the strand's record and the review retry are
     # records of their own tables, never inbox-log lines (render_journal answers None for each).
@@ -1310,10 +1315,14 @@ def test_a_cold_start_indexes_every_session_and_announces_only_the_new():
     meta, f, _ = build()
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600, last_input_uuid="old"))
     meta.step(T0)                                                   # cold: indexed, never announced
-    assert meta.changes().events == () and meta.session(C1).program == P
+    assert [(e.kind, e.session) for e in meta.changes().events] == [("program.changed", None)]
+    assert meta.session(C1).program == P
     f["claude"].put(card(W1, socket="[ap:SOCK01]", created=T0 + 1))
     meta.step(T0 + 5)
-    assert [(e.kind, e.session) for e in meta.changes().events] == [("seat.started", W1)]
+    assert [(e.kind, e.session) for e in meta.changes().events] == [
+        ("program.changed", None),          # W4-E: the cold start materialized this program's summary
+        ("seat.started", W1),
+        ("program.changed", None)]          # W4-E: the new session changed this program's bundle
 
 
 # ------------------------------------------------------------------ U03: a program's paused state ([ap:2UPBBM] §5, §9 P1)

@@ -292,14 +292,35 @@ def test_seats_reuses_socket_rows_with_only_one_opencode_inventory():
 
 
 def test_manager_inventory_matches_exact_number_and_real_role_not_worker_title():
-    facade = Mock()
-    facade._inventory_call.return_value = [{'execution_id': CC, 'role': 'Manager', 'labels': {'title': 'Manager-Session-254'}},
-                                         {'execution_id': 'cc-worker', 'role': 'worker', 'labels': {'title': 'Manager-Session-254'}}]
-    sources = WriterSources(facade)
-    sources._sessions = [{'id': SID, 'title': 'Manager-Session-254', 'agent': 'manager', 'time': {'created': 10000}},
-                         {'id': 'ses_other123', 'title': 'Manager-Session-254-a', 'agent': 'manager'},
-                         {'id': 'ses_worker123', 'title': 'Manager-Session-254', 'agent': 'worker'}]
-    assert {c['id'] for c in sources.managers('Manager-Session-254 ⚓')} == {SID, CC}
+    rows = [
+        {'id': SID, 'backend': 'opencode', 'kind': 'manager', 'title': 'Manager-Session-254', 'created': 10000},
+        {'id': 'ses_other123', 'backend': 'opencode', 'kind': 'manager', 'title': 'Manager-Session-254-a', 'created': 9999},
+        {'id': 'ses_worker123', 'backend': 'opencode', 'kind': 'worker', 'title': 'Manager-Session-254', 'created': 9998},
+    ]
+
+    class Room:
+        def __init__(self):
+            self.calls = []
+
+        def sessions(self, *, kind=None, limit=20, cursor=None):
+            self.calls.append((kind, limit, cursor))
+            return {'ok': True, 'items': [dict(r) for r in rows if kind is None or r['kind'] == kind],
+                    'has_more': False, 'next_cursor': None}
+
+        def session(self, sid, *, index_only=False):
+            row = next(r for r in rows if r['id'] == sid)
+            return {'ok': True, 'data': {'id': sid, 'backend': row['backend'], 'title': row['title'],
+                                         'created': row['created']}, 'coverage': {'store': 'ok'}}
+
+    room = Room()
+    sources = WriterSources()
+    sources._sessions = [{'id': 'ses_stale', 'title': 'Manager-Session-254', 'agent': 'manager'}]
+    sources.host_managers = lambda: (_ for _ in ()).throw(AssertionError('the removed Claude fallback was used'))
+    with patch('view_writer.pane_room.open_room', return_value=room), \
+            patch('view_writer.pane_room.close_room', lambda value: None):
+        found = sources.managers('Manager-Session-254 ⚓')
+    assert {c['id'] for c in found} == {SID}
+    assert room.calls == [('manager', 200, None)]
 
 
 def native(n):
@@ -419,13 +440,16 @@ def test_narrow_claude_reads_answer_as_the_whole_inventory_did(honour):
     sources = narrow_sources(host)
     sids = [r['execution_id'] for r in INVENTORY] + [UNKNOWN]
     assert [sources.candidate('claude', sid) for sid in sids] == [oracle.candidate('claude', sid) for sid in sids]
-    for name in MANAGER_NAMES:
-        assert sources.managers(name) == oracle.managers(name), name
-    assert [c['id'] for c in sources.managers(MANAGER_NAMES[0])] == ['cc-' + native(1), 'cc-' + native(3)]
+    # P3: managers reads Room.sessions(kind='manager') alone; with no readable Room it answers none
+    # and spends no Claude-host inventory read on the question.
+    before = len(host.calls)
+    with patch('view_writer.pane_room.open_room', return_value=None):
+        for name in MANAGER_NAMES:
+            assert sources.managers(name) == [], name
+    assert len(host.calls) == before
     assert sources.candidate('claude', UNKNOWN) == {'backend': 'claude', 'id': UNKNOWN, 'title': UNKNOWN, 'created': 0}
-    # One read per session id and one Manager read per request, whatever is asked again.
-    assert [p for _, p in host.calls] == [{'execution_ids': [sid], 'summary': True} for sid in sids] + [
-        {'role': 'Manager', 'summary': True, 'all': True}]
+    # One narrow read per session id, never a whole-inventory read.
+    assert [p for _, p in host.calls] == [{'execution_ids': [sid], 'summary': True} for sid in sids]
     assert not host.whole
 
 
@@ -439,10 +463,32 @@ program_interface:
     - number: 2
       execution: {{backend: claude, id: {UNKNOWN}}}
 ```'''
-    with patch('oc_client.oc_sessions', return_value=[]), patch('oc_seat.socket_rows', return_value=[]):
-        # The Conductor the program binds (-002, the open tenure) is the newer; the unknown id is its predecessor.
-        seed_program_tenures('[ap:PROG01]', [{'number': 1, 'session': UNKNOWN, 'started_at': 1_700_000_000.0},
-                                             {'number': 2, 'session': 'cc-' + native(7), 'started_at': 1_700_000_500.0}])
+    class ManagerRoom:
+        """A Room with the Managers indexed; session detail stays unavailable so candidates use the narrow host read."""
+
+        def sessions(self, *, kind=None, limit=20, cursor=None):
+            rows = [{'id': r['execution_id'], 'backend': 'claude', 'kind': 'manager',
+                     'title': (r.get('labels') or {}).get('title') or r.get('label') or r['execution_id'],
+                     'created': r.get('first_launched_at') or 0}
+                    for r in INVENTORY if r.get('role') == 'Manager']
+            return {'ok': True, 'items': rows, 'has_more': False, 'next_cursor': None}
+
+        def session(self, sid, *, index_only=False):
+            return {'ok': False, 'data': None, 'coverage': {'store': 'ok'}}
+
+        def socket(self, handle, *, limit=20, cursor=None):
+            return {'ok': True, 'items': [], 'has_more': False, 'next_cursor': None}
+
+        def tenures(self, scope, *, limit=20, cursor=None):
+            return {'ok': True, 'items': [], 'has_more': False, 'next_cursor': None}
+
+        def program(self, handle, *, sessions=False, limit=20, cursor=None, **kwargs):
+            return {'ok': True, 'data': None, 'items': [], 'has_more': False, 'next_cursor': None}
+
+    room = ManagerRoom()
+    with patch('oc_client.oc_sessions', return_value=[]), patch('oc_seat.socket_rows', return_value=[]), \
+            patch('view_writer.pane_room.open_room', return_value=room), \
+            patch('view_writer.pane_room.close_room', lambda value: None):
         by_program = resolve_writer('[ap:LEAF01]', Client(chain('Root', '[ap:PROG01] Program #prog-root', '[ap:LEAF01] Report'),
                                                           program, 1_800_000_000), WriterSources(host))
         dock = 'Manager-Session-254 #wfy-ns--local ▸7 · desc:17 · self:57B · tree:290.1KiB ⚓ Ⓛ'
@@ -450,12 +496,11 @@ program_interface:
     assert by_program['found'] and by_program['via'] == 'program' and by_program['chosen']['id'] == 'cc-' + native(7)
     assert by_program['chosen']['title'] == '⚖️ Conductor · a program'
     assert by_manager['found'] and by_manager['via'] == 'manager' and by_manager['chosen']['id'] == 'cc-' + native(1)
-    # A program's tenure chain names one owner by rule, so it opens that conversation at its newest row; the
-    # Manager Dock's list waits for a pick, which opens nothing yet.
-    assert by_program['turn'] and by_program['position'] == 'newest-row'
-    assert by_manager['turn'] is None and by_manager['ambiguous']
-    selected = resolve_writer('[ap:LEAF01]', Client(chain('Root', dock, '[ap:LEAF01] hand-written')),
-                              narrow_sources(host), candidate_id='cc-' + native(1))
+    assert by_program['turn'] is None and by_manager['turn'] is None
+    with patch('view_writer.pane_room.open_room', return_value=room), \
+            patch('view_writer.pane_room.close_room', lambda value: None):
+        selected = resolve_writer('[ap:LEAF01]', Client(chain('Root', dock, '[ap:LEAF01] hand-written')),
+                                  narrow_sources(host), candidate_id='cc-' + native(1))
     assert selected['turn']['session']['descriptor']['sessionRef'] == 'session:cc-' + native(1) + ':1'
     assert host.calls and not host.whole
     assert all('execution_ids' in params or 'role' in params for _, params in host.calls)

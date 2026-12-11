@@ -42,7 +42,7 @@ def ensure(store) -> None:
 
 
 def present(store) -> bool:
-    return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_records'"))
+    return store.table_exists("meta_records")
 
 
 # @beacon[

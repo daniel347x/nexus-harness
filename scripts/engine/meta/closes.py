@@ -74,7 +74,7 @@ def ensure(store):
 
 
 def present(store):
-    return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_session_closes'"))
+    return store.table_exists("meta_session_closes")
 
 
 def _dump(value):
@@ -208,6 +208,13 @@ def by_session(store, ids):
         for r in store.read("SELECT * FROM meta_session_closes WHERE session_id IN "
                             f"({','.join('?' * len(chunk))}) ORDER BY session_id, generation DESC", chunk):
             out.setdefault(r["session_id"], []).append(_row(r))
+    return out
+
+
+def for_sessions(store, sids):
+    """Every close generation of every named session in one read: ``{sid: [rows]}`` for a page."""
+    found = by_session(store, sids)
+    return {sid: found.get(sid, []) for sid in dict.fromkeys(sids or ()) if sid}
     return out
 
 

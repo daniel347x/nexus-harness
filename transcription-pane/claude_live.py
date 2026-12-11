@@ -38,6 +38,8 @@ from tool_diff import claude_diff, recorded_value
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
+from engine.room import SESSION_EVENT_KINDS  # noqa: E402  (the canonical tuple; filtered at use to EVENT_KINDS)
+from engine.store import EVENT_KINDS as _ENGINE_EVENT_KINDS  # noqa: E402
 # The host's own reconnect rule (stdlib only, never the host process): pane and host agree.
 from claude_headless.settlement import reconnect_blockers as host_reconnect_blockers  # noqa: E402
 from claude_headless.agy_delivery_evidence import result_frame  # noqa: E402
@@ -74,6 +76,23 @@ _SOURCE_LOSS_DIAGNOSTICS = frozenset((
     EVENT_NOT_RETAINED, RAW_UNAVAILABLE,
 ))
 _PROJECT_THROUGH_HAS_DOMAIN = 'domain' in inspect.signature(host_rows.project_through).parameters
+
+
+def _session_event_kinds() -> tuple[str, ...]:
+    """The canonical Room session kinds this store knows (filtered at use to the closed EVENT_KINDS list)."""
+    return tuple(kind for kind in SESSION_EVENT_KINDS if kind in _ENGINE_EVENT_KINDS)
+
+
+def _valid_conductor_n(room_item) -> int | None:
+    """One Room item's Conductor number when it is a real registry number (never a bool or a stamp)."""
+    if not isinstance(room_item, dict):
+        return None
+    tenure = room_item.get('tenure')
+    for value in (room_item.get('conductor_n'),
+                  tenure.get('number') if isinstance(tenure, dict) else None):
+        if type(value) is int and 1 <= value <= 999:
+            return value
+    return None
 
 
 def _replay_complete(page, domain):
@@ -607,11 +626,9 @@ def projected_activity(record, projection):
 def room_sessions(ids):
     """Room's canonical session envelopes for these ids, or {} when Room cannot answer.
 
-    The one accepted source (Lead correction): one batched ``Room.sessions_by_id`` read, never one
-    ``Room.session`` call per displayed id (the request-thread storm behind the 2026-12-10 CPU peg), read-only.
-    An id the index does not hold takes its own canonical ``Room.session(index_only=True)`` answer (unknown),
-    the cold id alone and never the common path. No direct Meta, Store or default_path access and no fallback
-    of any kind; an unreadable Room is unknown evidence, never a guessed state."""
+    The one accepted source (W4-E P4): ONE batched ``Room.sessions_by_id(ids)`` read, never a per-id
+    ``Room.session`` loop and never a native fallback. No direct Meta, Store or default_path access; an
+    unreadable Room is unknown evidence, never a guessed state."""
     wanted = [sid for sid in dict.fromkeys(ids or ()) if isinstance(sid, str) and sid]
     if not wanted:
         return {}
@@ -619,16 +636,8 @@ def room_sessions(ids):
     if room is None:
         return {}
     try:
-        data = room.sessions_by_id(wanted) or {}
-        for sid in [sid for sid in wanted if sid not in data]:
-            try:
-                found = (room.session(sid, index_only=True) or {}).get('data')
-            except Exception:  # noqa: BLE001 — one unread cold id is unknown, never a failed page
-                found = None
-            if isinstance(found, dict):
-                data[sid] = found
-        return data
-    except Exception:  # noqa: BLE001 — one unreadable batch is unknown evidence, never a failed page
+        return dict(room.sessions_by_id(wanted) or {})
+    except pane_room.ROOM_READ_ERRORS:
         return {}
     finally:
         pane_room.close_room(room)
@@ -1034,6 +1043,7 @@ class ClaudeList:
             out['labels']['fork'] = True
             out['role'] = 'worker'
         tenure = item.get('tenure')
+        fork_source = item.get('fork_source')
         is_cond = (item.get('is_conductor') is True or (
             isinstance(tenure, dict) and tenure.get('role') == 'conductor')
         ) and item.get('kind') not in ('fork', 'conductor_fork') and fork_source != 'conductor'
@@ -1330,7 +1340,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._fill,
     #   slice_labels=opc-programs,opc-room-api,opc-data-questions,
     #   kind=ast,
-    #   comment=Room-owned Claude and Neon inventory refill validates the probe, then reuses the last validated drain without a read while Room.listing_revision's session counter is unchanged, else drains both backends in pane_room.DRAIN_PAGE rows (never 20-row pages), drains the running-program set beside the inventory, enriches through native selectors and records any native enrichment failure for the observation (a clean pass clears it), then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and marks its observation stale, a clean inventory clears the lap-level error, a failed or duplicate-cursor program drain retains the prior running cores and is reported apart from a Room read failure, and initial no-store start keeps legacy host fill.,
+    #   comment=Room-owned Claude and Neon inventory refill validates the unfiltered head probe and both 20-row drains before changing publication, enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; cold/established-Room-loss/reset refills run without any temporary revision side channel, established Room loss retains the prior list, and initial no-store start keeps legacy host fill.,
     # ]
     def _fill(self, touched, views, *, reset=False):
         """Validate complete Room inventory, initialize backend coverage, and enrich its members natively."""
@@ -1476,10 +1486,9 @@ class ClaudeList:
                 self.loaded.update({'Manager', 'week', 'month', 'all', 'live'})
                 self.room_store_id = store_id
                 self.room_cursor = int(probe['data']['head'])
-                if cc_ans is not None:
-                    self.room_coverage = dict(cc_ans.get('coverage') or {})
-                self._fill_revision = (store_id, rev_key) if rev_key is not None else None
+                self.room_coverage = dict(cc_ans.get('coverage') or {})
                 self._room_observed_at = float(self.clock())
+                self._room_error = None
                 touched.update(previous)
                 return
         finally:
@@ -2094,7 +2103,7 @@ class ClaudeList:
     #   id=opc-pane@ClaudeList.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Single list and card-map writer following paged Room changes and bounded backend coverage; canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. A successful coverage read stamps the observation time and the once-a-minute program drain keeps the running set current, retaining the prior cores on failure and never adding a second full inventory fill. A failed changed-session reconcile holds the cursor and names its concrete reason for the observation (cleared by the next clean lap), and a standing native-enrichment error earns one bounded refill retry a minute. A lap carrying any cc-/agy- event, including a coalesced session.context or a same-tx seat.ended, reloads that session's Room row and re-merges its single-carrier context with zero refill and zero host-summary poll. Preserve unknown lifecycle recovery reset refills degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
+    #   comment=Single list and card-map writer following paged Room changes narrowed by the canonical SESSION_EVENT_KINDS (filtered to EVENT_KINDS) plus bounded backend coverage; canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. A cold lap or a reset=True answer runs exactly ONE clean _fill, with no temporary revision side channel. Preserve unknown lifecycle recovery degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
     # ]
     def follow(self):
         """Follow Room changes and coverage; recover held unknown lifecycle without events or a coverage transition."""
@@ -2143,7 +2152,7 @@ class ClaudeList:
                             since = self.room_cursor
                             while True:
                                 try:
-                                    ans = room.changes(since=since, limit=100)
+                                    ans = room.changes(since=since, limit=100, kinds=_session_event_kinds())
                                 except pane_room.ROOM_READ_ERRORS as error:
                                     self._room_error = 'Room changes drain failed'
                                     raise ReaderError(502, 'read-failure', 'Room changes drain failed') from error
@@ -2388,6 +2397,7 @@ class ClaudeList:
                     if not refill and reconcile_ok:
                         self.room_cursor = pending_cursor
                         self.room_coverage = dict(coverage)
+                        self._room_observed_at = float(now)
                     self.last_error = None
                     if periodic:
                         self._prune_refs()
@@ -2727,10 +2737,7 @@ class ClaudeList:
         coverage = {}
         for backend in ('claude', 'antigravity'):
             entry = self.room_coverage.get(backend)
-            if isinstance(entry, dict):
-                state = entry.get('state')
-            else:
-                state = entry
+            state = entry.get('state') if isinstance(entry, dict) else entry
             coverage[backend] = str(state) if state else 'unknown'
         observed = self._room_observed_at
         if observed is None:

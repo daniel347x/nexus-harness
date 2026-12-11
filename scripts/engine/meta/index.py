@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import time
 import base64
+from typing import Any, Mapping, Sequence
 
 from ..store import (RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, RetentionStep,
                      step_retention_delete)
@@ -81,6 +82,38 @@ SCHEMA = (
      "ALTER TABLE meta_programs ADD COLUMN policy_last_error TEXT"),
     # 9 · W4-A: Meta keeps no tenure copy of its own; seats_tenures is the one tenure authority.
     ("DROP TABLE IF EXISTS meta_tenures",),
+    # 10 · W4-E P1: the materialized per-program listing summaries (rebuildable; written by Meta.step alone) and the
+    # four indexes Room.programs reads: keyset order, status and kind filters, and the dual-boundary due partial index
+    ("CREATE TABLE IF NOT EXISTS meta_program_summaries ("
+     "handle TEXT PRIMARY KEY CHECK("
+     "substr(handle, 1, 4) = '[ap:' "
+     "AND substr(handle, -1, 1) = ']' "
+     "AND length(handle) >= 6 "
+     "AND substr(handle, 5, length(handle) - 5) NOT GLOB '*[^A-Za-z0-9]*'), "
+     "is_running INTEGER NOT NULL CHECK(is_running IN (0, 1)), "
+     "status TEXT NOT NULL CHECK(length(trim(status)) > 0), "
+     "kind TEXT NOT NULL CHECK(length(trim(kind)) > 0), "
+     "name TEXT, "
+     "paused INTEGER NOT NULL CHECK(paused IN (0, 1)), "
+     "turn_live INTEGER CHECK(turn_live IS NULL OR turn_live IN (0, 1)), "
+     "quiet_since REAL, "
+     "active_sessions INTEGER NOT NULL DEFAULT 0 CHECK(active_sessions >= 0), "
+     "open_legs INTEGER NOT NULL DEFAULT 0 CHECK(open_legs >= 0), "
+     "holder_session TEXT, holder_number INTEGER, holder_status TEXT, "
+     "summary_json TEXT NOT NULL CHECK(json_valid(summary_json)), "
+     "summary_sha256 TEXT NOT NULL CHECK(length(summary_sha256) = 64), "
+     "coverage_fingerprint TEXT NOT NULL CHECK(length(coverage_fingerprint) = 64), "
+     "next_transition_at REAL, "
+     "source_rev INTEGER NOT NULL DEFAULT 0, "
+     "updated_at REAL NOT NULL)",
+     "CREATE INDEX IF NOT EXISTS meta_program_summaries_order "
+     "ON meta_program_summaries(is_running DESC, handle ASC)",
+     "CREATE INDEX IF NOT EXISTS meta_program_summaries_status "
+     "ON meta_program_summaries(status, is_running DESC, handle ASC)",
+     "CREATE INDEX IF NOT EXISTS meta_program_summaries_kind "
+     "ON meta_program_summaries(kind, is_running DESC, handle ASC)",
+     "CREATE INDEX IF NOT EXISTS meta_program_summaries_transition "
+     "ON meta_program_summaries(next_transition_at) WHERE next_transition_at IS NOT NULL"),
 )
 VERSION = "sessions.version"     # meta_cursors' row: the last version a session row was written at
 IDENTITY = "index.identity"      # meta_cursors' row: this index's identity (dropped with the index, then new)
@@ -92,7 +125,9 @@ LISTING_SESSIONS = "listing.sessions"   # meta_sessions, the close rows, a prune
                                         # and meta_legs: their line/leg and conductor projections
                                         # ride every session row a cached session drain serves
 LISTING_FEEDS = (LISTING_PROGRAMS, LISTING_SESSIONS)
-TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs")
+PROGRAM_SUMMARIES_CURSOR = "program_summaries"   # meta_cursors' row: the materialized summaries' event cursor (W4-E)
+PROGRAM_SUMMARIES_SCHEMA_VERSION = 1             # the summary_json payload's schema version (W4-E P1)
+TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_program_summaries")
 SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", "launched_by", "kind", "role", "place",
                    "line", "leg", "title", "created", "last_input", "last_input_at", "recency", "phase", "phase_at",
                    "archived", "busy", "tracked", "problems", "facts", "updated_at", "assignment", "version",
@@ -114,11 +149,16 @@ def ensure(store) -> None:
 
 def present(store) -> bool:
     """Whether the index's tables exist on this store (the keeper's Meta step has run on it)."""
-    return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_sessions'"))
+    return store.table_exists("meta_sessions")
 
 
 def _read(store, sql: str, args=()) -> list:
     return store.read(sql, args) if present(store) else []
+
+
+def _has_program_summaries(store) -> bool:
+    """Whether this store carries the materialized summaries table (an older or read-only store may not)."""
+    return store.table_exists("meta_program_summaries")
 
 
 def dump(value) -> str | None:
@@ -511,6 +551,15 @@ def tenures_by_program(store) -> dict[str, list[dict]]:
         item = _tenure_row(r)
         if item.get("program"):
             out.setdefault(item["program"], []).append(item)
+
+def legs_for_sockets(store, sockets) -> list[dict]:
+    """Every leg of every named socket in one read: a session page shares sockets, so never one query per row."""
+    wanted = [s for s in dict.fromkeys(sockets or ()) if s]
+    out = []
+    for at in range(0, len(wanted), 500):
+        chunk = wanted[at:at + 500]
+        out.extend(_row(r) for r in _read(
+            store, f"SELECT * FROM meta_legs WHERE socket IN ({','.join('?' * len(chunk))})", chunk))
     return out
 
 
@@ -536,6 +585,235 @@ def put_leg(tx, row: dict) -> None:
                tuple(row.get(c) for c in LEG_COLUMNS))
     advance(tx, LISTING_PROGRAMS)
     advance(tx, LISTING_SESSIONS)
+
+
+# ------------------------------------------------------------------ program summaries (W4-E)
+
+# The materialized row's columns in DDL order: the write and the decode both read a row through this one tuple.
+_PROGRAM_SUMMARY_COLUMNS = (
+    "handle", "is_running", "status", "kind", "name", "paused", "turn_live", "quiet_since", "active_sessions",
+    "open_legs", "holder_session", "holder_number", "holder_status", "summary_json", "summary_sha256",
+    "coverage_fingerprint", "next_transition_at", "source_rev", "updated_at",
+)
+
+
+def _program_summaries_read(store, sql: str, args=()) -> list:
+    return store.read(sql, args) if _has_program_summaries(store) else []
+
+
+def _decode_program_summary(row) -> dict:
+    """One stored summary row as a dict: the three flags back to bool/None, and ``summary`` decoded beside its JSON."""
+    item = dict(row)
+    item["is_running"] = bool(item["is_running"])
+    item["paused"] = bool(item["paused"])
+    item["turn_live"] = None if item["turn_live"] is None else bool(item["turn_live"])
+    item["summary"] = json.loads(item["summary_json"])
+    return item
+
+
+# @beacon[
+#   id=engine-meta@put_program_summaries,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=Bulk-upserts one materialized program-summary row per handle inside the caller's Meta transaction (insert, or every non-key column replaced from excluded); rows are read in DDL order, an empty sequence writes nothing, and it returns the number of rows written.,
+# ]
+def put_program_summaries(tx, rows: Sequence[Mapping[str, Any]]) -> int:
+    """Write the given summary rows in one transaction (caller's ``Store.write("meta")``); → the rows written."""
+    rows = list(rows)
+    if not rows:
+        return 0
+    columns = ",".join(_PROGRAM_SUMMARY_COLUMNS)
+    updates = ",".join(f"{column}=excluded.{column}" for column in _PROGRAM_SUMMARY_COLUMNS if column != "handle")
+    sql = (f"INSERT INTO meta_program_summaries({columns}) VALUES "
+           f"({','.join('?' * len(_PROGRAM_SUMMARY_COLUMNS))}) ON CONFLICT(handle) DO UPDATE SET {updates}")
+    tx.executemany(sql, [tuple(row.get(column) for column in _PROGRAM_SUMMARY_COLUMNS) for row in rows])
+    return len(rows)
+
+
+def delete_program_summaries(tx, handles: Sequence[str]) -> int:
+    """Delete the summary rows of ``handles`` (deduplicated, 500 per statement); → the rows deleted."""
+    unique = list(dict.fromkeys(handles))
+    deleted = 0
+    for start in range(0, len(unique), 500):
+        chunk = unique[start:start + 500]
+        deleted += tx.execute(f"DELETE FROM meta_program_summaries WHERE handle IN "
+                              f"({','.join('?' * len(chunk))})", tuple(chunk)).rowcount
+    return deleted
+
+
+# @beacon[
+#   id=engine-meta@program_summaries_page,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=ONE indexed keyset page of materialized program summaries in (is_running DESC, handle ASC) order, limit+1 rows so a caller learns has_more: optional running/status/kind filters, sealed rows excluded unless asked (or status='sealed'), and after=(not_running, handle) continues strictly past that row.,
+# ]
+def program_summaries_page(store, *, running: bool = False, status: str | None = None, kind: str | None = None,
+                           include_sealed: bool = False, limit: int = 20,
+                           after: tuple[bool, str] | None = None) -> list[dict[str, Any]]:
+    """Up to ``limit + 1`` decoded summaries, keyset-ordered; → the page (the caller trims to ``limit``)."""
+    if not _has_program_summaries(store):
+        return []
+    where, args = [], []
+    if running:
+        where.append("is_running = 1")
+    if status is not None:
+        where.append("status = ?")
+        args.append(status)
+    if kind is not None:
+        where.append("kind = ?")
+        args.append(kind)
+    if not include_sealed and status != "sealed":
+        where.append("status != 'sealed'")
+    if after is not None:
+        not_running, after_handle = after
+        after_is_running = 0 if not_running else 1
+        where.append("(is_running < ? OR (is_running = ? AND handle > ?))")
+        args.extend((after_is_running, after_is_running, str(after_handle)))
+    tail = (" WHERE " + " AND ".join(where)) if where else ""
+    args.append(int(limit) + 1)
+    return [_decode_program_summary(row) for row in store.read(
+        "SELECT * FROM meta_program_summaries" + tail + " ORDER BY is_running DESC, handle ASC LIMIT ?", tuple(args))]
+
+
+def program_summaries_by_handles(store, handles: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """The decoded summaries of ``handles`` (deduplicated, 500 per statement), keyed by handle."""
+    unique = list(dict.fromkeys(handles))
+    if not unique:
+        return {}
+    found: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(unique), 500):
+        chunk = unique[start:start + 500]
+        for row in _program_summaries_read(
+                store, f"SELECT * FROM meta_program_summaries WHERE handle IN ({','.join('?' * len(chunk))})",
+                tuple(chunk)):
+            found[row["handle"]] = _decode_program_summary(row)
+    return found
+
+
+def due_program_summary_transitions(store, now: float) -> list[str]:
+    """Handles whose dual-boundary ``next_transition_at`` has come due at ``now`` (the partial index's query)."""
+    return [row["handle"] for row in _program_summaries_read(
+        store, "SELECT handle FROM meta_program_summaries WHERE next_transition_at IS NOT NULL "
+               "AND next_transition_at <= ? ORDER BY handle ASC", (float(now),))]
+
+
+def summary_coverage_mismatches(store, coverage_fingerprint: str, *,
+                                handles: Sequence[str] | None = None) -> list[str]:
+    """Sorted handles whose stored coverage fingerprint differs from ``coverage_fingerprint`` (optionally scoped)."""
+    unique = None if handles is None else list(dict.fromkeys(handles))
+    if unique == []:
+        return []
+    if unique is None:
+        return [row["handle"] for row in _program_summaries_read(
+            store, "SELECT handle FROM meta_program_summaries WHERE coverage_fingerprint != ? ORDER BY handle ASC",
+            (str(coverage_fingerprint),))]
+    found: set[str] = set()
+    for start in range(0, len(unique), 499):
+        chunk = unique[start:start + 499]
+        found.update(row["handle"] for row in _program_summaries_read(
+            store, f"SELECT handle FROM meta_program_summaries WHERE coverage_fingerprint != ? AND handle IN "
+                   f"({','.join('?' * len(chunk))})", (str(coverage_fingerprint), *chunk)))
+    return sorted(found)
+
+
+def program_summary_cursor(store) -> dict[str, Any] | None:
+    """The materialization cursor (``event_id``, ``schema_version``, ``coverage_fingerprint``) or None."""
+    rows = _read(store, "SELECT cursor FROM meta_cursors WHERE feed=?", (PROGRAM_SUMMARIES_CURSOR,))
+    if not rows or not rows[0]["cursor"]:
+        return None
+    try:
+        value = json.loads(rows[0]["cursor"])
+        return {"event_id": int(value["event_id"]), "schema_version": int(value["schema_version"]),
+                "coverage_fingerprint": str(value["coverage_fingerprint"])}
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def set_program_summary_cursor(tx, *, event_id: int, schema_version: int, coverage_fingerprint: str,
+                               now: float) -> None:
+    """Advance the materialization cursor as one compact JSON meta_cursors row (state ``ok``, at ``now``)."""
+    cursor = json.dumps({"event_id": int(event_id), "schema_version": int(schema_version),
+                         "coverage_fingerprint": str(coverage_fingerprint)},
+                        sort_keys=True, separators=(",", ":"))
+    set_cursor(tx, PROGRAM_SUMMARIES_CURSOR, cursor, now=now)
+
+
+def stale_summary_handles(tx_or_store) -> list[str]:
+    """Sorted summary handles with no ``meta_programs`` row any more (deleted programs; Meta.step removes them)."""
+    store = getattr(tx_or_store, "store", tx_or_store)
+    if not _has_program_summaries(store) or not store.table_exists("meta_programs"):
+        return []
+    return [row["handle"] for row in store.read(
+        "SELECT s.handle FROM meta_program_summaries s LEFT JOIN meta_programs p ON p.handle = s.handle "
+        "WHERE p.handle IS NULL ORDER BY s.handle ASC")]
+
+
+def missing_summary_handles(tx_or_store, *, handles: Sequence[str] | None = None) -> list[str]:
+    """Sorted ``meta_programs`` handles that have no ``meta_program_summaries`` row yet (lost/deleted summaries)."""
+    store = getattr(tx_or_store, "store", tx_or_store)
+    if not _has_program_summaries(store) or not store.table_exists("meta_programs"):
+        return []
+    unique = None if handles is None else list(dict.fromkeys(handles))
+    if unique == []:
+        return []
+    if unique is None:
+        return [row["handle"] for row in store.read(
+            "SELECT p.handle FROM meta_programs p LEFT JOIN meta_program_summaries s ON s.handle = p.handle "
+            "WHERE s.handle IS NULL ORDER BY p.handle ASC")]
+    found: set[str] = set()
+    for start in range(0, len(unique), 500):
+        chunk = unique[start:start + 500]
+        found.update(row["handle"] for row in store.read(
+            "SELECT p.handle FROM meta_programs p LEFT JOIN meta_program_summaries s ON s.handle = p.handle "
+            f"WHERE s.handle IS NULL AND p.handle IN ({','.join('?' * len(chunk))})",
+            tuple(chunk)))
+    return sorted(found)
+
+
+def dirty_program_summary_handles(store, *, since_event_id: int, kinds: Sequence[str], now: float,
+                                  handles: Sequence[str] | None = None) -> list[str]:
+    """Programs needing a summary pass: unfurled ``kinds`` events after ``since_event_id`` plus due transitions."""
+    if not _has_program_summaries(store):
+        return []
+    has_programs = store.table_exists("meta_programs")
+    kinds = list(kinds)
+    unique = None if handles is None else list(dict.fromkeys(handles))
+    if unique == []:
+        return []
+
+    def one_scope(scope: Sequence[str] | None) -> list[str]:
+        legs, args = [], []
+        if kinds:
+            leg = ("SELECT DISTINCT program AS handle FROM engine_events WHERE id > ? AND kind IN "
+                   f"({','.join('?' * len(kinds))}) AND program IS NOT NULL")
+            if scope is not None:
+                leg += f" AND program IN ({','.join('?' * len(scope))})"
+            legs.append(leg)
+            args.extend((int(since_event_id), *kinds, *(scope or ())))
+        due = ("SELECT handle FROM meta_program_summaries WHERE next_transition_at IS NOT NULL "
+               "AND next_transition_at <= ?")
+        if scope is not None:
+            due += f" AND handle IN ({','.join('?' * len(scope))})"
+        legs.append(due)
+        args.append(float(now))
+        args.extend(scope or ())
+        if has_programs:
+            # A program whose summary row was deleted is missing, not clean: recover it in this same query.
+            missing = ("SELECT p.handle AS handle FROM meta_programs p "
+                       "LEFT JOIN meta_program_summaries s ON s.handle = p.handle "
+                       "WHERE s.handle IS NULL")
+            if scope is not None:
+                missing += f" AND p.handle IN ({','.join('?' * len(scope))})"
+            legs.append(missing)
+            args.extend(scope or ())
+        return [row["handle"] for row in store.read(" UNION ".join(legs) + " ORDER BY handle ASC", tuple(args))]
+
+    if unique is None:
+        return one_scope(None)
+    found: set[str] = set()
+    for start in range(0, len(unique), 150):
+        found.update(one_scope(unique[start:start + 150]))
+    return sorted(found)
 
 
 # ------------------------------------------------------------------ rebuild and housekeeping

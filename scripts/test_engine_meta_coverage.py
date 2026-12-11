@@ -259,9 +259,11 @@ def test_oc_sh_meta_backfill_fills_the_live_stores_history_beside_the_keeper(mon
         index.set_cursor(tx, HISTORY, None)
         index.set_cursor(tx, BACKFILL, None)
     feeds["opencode"].write(opencode(70))       # written since the keeper's cursor: the keeper's, and news
-    # its own two rows, the session rows' version sequence every session write advances (§2.6 of [ap:E7O4O0]), and the
-    # listing witnesses every session and program write advances (P0 #3: the App gates its drains on them)
-    own = (HISTORY, BACKFILL, index.VERSION, index.LISTING_PROGRAMS, index.LISTING_SESSIONS)
+    # its own two rows, the session rows' version sequence every session write advances (§2.6 of [ap:E7O4O0]), the
+    # listing witnesses every session and program write advances (P0 #3: the App gates its drains on them) and W4-E's
+    # materialized-summaries cursor
+    own = (HISTORY, BACKFILL, index.VERSION, index.LISTING_PROGRAMS, index.LISTING_SESSIONS,
+           index.PROGRAM_SUMMARIES_CURSOR)
     before = {k: v for k, v in index.cursors(meta.store).items() if k not in own}
     events, programs = len(meta.changes().events), index.programs(meta.store)
     monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)

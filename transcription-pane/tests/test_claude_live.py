@@ -1484,30 +1484,19 @@ class ConsumerParityTests(unittest.TestCase):
         self.assertIn(EX, touched)
         self.assertEqual(held.evidence[EX]['lifecycle']['state'], 'ended')
 
-    def test_room_sessions_reads_one_batch_and_answers_a_missing_id_unknown(self):
+    def test_room_sessions_reads_only_the_local_index_in_one_batched_read(self):
         from engine.room import Room
         from types import SimpleNamespace
-        batch, cold, closed = [], [], []
-        other = 'cc-22222222-2222-4222-8222-222222222222'
-
+        calls = []
+        closed = []
         def sessions_by_id(ids):
-            batch.append(list(ids))
-            return {EX: {'phase': 'done'}}
-
-        def session(sid, **kwargs):
-            cold.append((sid, kwargs))
-            self.assertEqual(kwargs, {'index_only': True})
-            return {'data': {'phase': 'unknown'}}
-
-        room = SimpleNamespace(sessions_by_id=sessions_by_id, session=session,
-                               store=SimpleNamespace(close=lambda: closed.append(True)))
+            calls.append(list(ids))
+            return {sid: {'phase': 'unknown'} for sid in ids}
+        room = SimpleNamespace(sessions_by_id=sessions_by_id, store=SimpleNamespace(close=lambda: closed.append(True)))
         with patch.object(Room, 'open', return_value=room):
-            self.assertEqual(claude_live.room_sessions([EX, EX]), {EX: {'phase': 'done'}})
-            self.assertEqual(claude_live.room_sessions([EX, other]),
-                             {EX: {'phase': 'done'}, other: {'phase': 'unknown'}})
-        self.assertEqual(batch, [[EX], [EX, other]])
-        self.assertEqual(cold, [(other, {'index_only': True})])   # the cold id alone, never one read per displayed id
-        self.assertEqual(closed, [True, True])
+            self.assertEqual(claude_live.room_sessions([EX, EX]), {EX: {'phase': 'unknown'}})
+        self.assertEqual(calls, [[EX]])
+        self.assertEqual(closed, [True])
 
     def test_snapshot_order_uses_projected_turns_not_raw_busy_fields(self):
         stale = {'execution_id': EX, 'generation': 1, 'role': 'worker', 'owner': 'gone',

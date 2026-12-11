@@ -102,6 +102,8 @@ ENGINE_SCHEMA: tuple = (
      "held_presentations INTEGER NOT NULL DEFAULT 0, "
      "recorded_at REAL NOT NULL, "
      "details_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(details_json)))",),
+    # 6 · W4-E P1: the change-follower query — Room.changes(kinds=…) filters (kind, id) under one index
+    ("CREATE INDEX IF NOT EXISTS engine_events_kind_id ON engine_events(kind, id)",),
 )
 RETENTION_DELETE_LIMIT = 500      # P3 E3.2: maximum rows deleted in one retention transaction
 RETENTION_EXAMINE_LIMIT = 2000    # P3 E3.2: maximum index entries examined in one retention transaction
@@ -115,9 +117,13 @@ RETENTION_EXAMINE_LIMIT = 2000    # P3 E3.2: maximum index entries examined in o
 # card/1.context figures changed, one coalesced record per Meta pass, likewise never rung and never logged.
 # hold.admitted, hold.released, hold.refused, hold.orphaned (P3 [ap:Y1I5DT] E1.5): the hold step's acts and its
 # orphan, records only likewise.
+# program.changed (W4-E P1): a program's materialized summary bundle changed, written inside Meta.step's own transaction.
+# session.changed (W4-E Chain 1): record-only, emitted when an already-indexed tracked session's displayed phase or busy
+# bit moves without "seat.started" or "steer.arrived" — the App followers read it, never the Manager's inbox log.
 META_KINDS: tuple = ("seat.started", "seat.ended", "steer.arrived", "leg.changed", "conductor.seated", "conductor.gone",
                      "pause.changed", "session.closed", "session.captured", "session.forgotten", "session.context",
-                     "hold.admitted", "hold.released", "hold.refused", "hold.orphaned")
+                     "hold.admitted", "hold.released", "hold.refused", "hold.orphaned",
+                     "program.changed", "session.changed")
 # The Switchboard's verdicts and decisions: unit 1's turn-end verdicts (names and meanings unchanged; seat.failed, a
 # turn that ended on an error its backend recorded, joined them: [ap:Q6S2S2]), a rule's timer, a commitment's change and
 # an action's outcome.
@@ -137,12 +143,16 @@ DK_KINDS: tuple = ("decision.opened", "decision.answered", "decision.applied",
 # transaction — plus the queue's own invalidation so W4-E's SnapshotBuilder hears every SealQueue change.
 PROG_KINDS: tuple[str, ...] = ("prog.record_changed", "prog.wait_changed", "prog.sealed", "prog.reopened",
                                "prog.seal_request_changed")
-EVENT_KINDS: tuple = META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS + DK_KINDS + PROG_KINDS
+# The seats' notification (W4-E P1 §5.1): a program Conductor tenure opened or ended, written by the seats package
+# alone beside its own rows in the same transaction; standing roles emit none.
+SEATS_KINDS: tuple[str, ...] = ("tenure.changed",)
+EVENT_KINDS: tuple = META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS + DK_KINDS + SEATS_KINDS + PROG_KINDS
 # kind → the module that may record it: one writer per kind (§7). steer.arrived is Meta's alone: the watches read it
 # (§19), and never write it.
 WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS},
                  **{k: ("alloc",) for k in ALLOC_KINDS}, **{k: ("msg",) for k in MSG_KINDS},
                  **{k: ("strand",) for k in STRAND_KINDS}, **{k: ("dk",) for k in DK_KINDS},
+                 **{k: ("seats",) for k in SEATS_KINDS},
                  **{k: ("prog",) for k in PROG_KINDS}}
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
@@ -754,6 +764,34 @@ class Store:
             except BaseException:
                 self._rollback()
                 raise
+
+    def tables(self) -> dict[str, str]:
+        """Every table's name → CREATE statement, from ONE ``sqlite_master`` read per open transaction or snapshot.
+
+        A bulk listing asks several schema questions inside one snapshot (the session index, the record tables, the
+        seat tenures and the program records); one query per question would make a page's statement count depend on
+        the number of helpers rather than on the page. The census is keyed by the open transaction object and dropped
+        with it, so a table created after a snapshot is seen by the next one — never inside the snapshot SQLite has
+        already fixed.
+        """
+        tx = self._read_tx or self._tx
+        if tx is None:
+            return {row["name"]: row["sql"] for row in self.read(
+                "SELECT name, sql FROM sqlite_master WHERE type='table'")}
+        cached = getattr(self, "_table_census", None)
+        if cached is None or cached[0] is not tx:
+            cached = (tx, {row["name"]: row["sql"] for row in self.read(
+                "SELECT name, sql FROM sqlite_master WHERE type='table'")})
+            self._table_census = cached
+        return cached[1]
+
+    def table_exists(self, name: str) -> bool:
+        """Whether the store carries ``name``, from the one per-snapshot ``tables()`` census."""
+        return name in self.tables()
+
+    def table_sql(self, name: str) -> str | None:
+        """``name``'s CREATE statement, or ``None``, from the one per-snapshot ``tables()`` census."""
+        return self.tables().get(name)
 
     # ------------------------------------------------------------------ once-only acts
 

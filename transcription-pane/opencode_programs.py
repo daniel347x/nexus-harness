@@ -27,6 +27,8 @@ import pane_room
 from universe import UniverseEvidence, session_key
 
 import session_card  # noqa: E402  (universe put scripts/ on sys.path; card/1's phase vocabulary)
+from engine.room import SESSION_EVENT_KINDS  # noqa: E402  (the canonical tuple; filtered at use to EVENT_KINDS)
+from engine.store import EVENT_KINDS as _ENGINE_EVENT_KINDS  # noqa: E402
 
 READ_LIMIT = 16 * 1024 * 1024        # one OpenCode response, bytes
 LIST_TIMEOUT = 10.0                  # seconds for the whole session list while nothing is cached yet
@@ -51,6 +53,11 @@ SHELL_ID = re.compile(r"sh_[A-Za-z0-9]{8,64}")
 CLAUDE_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 AGY_ID = re.compile(r"agy-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CORE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
+
+
+def _session_event_kinds() -> tuple[str, ...]:
+    """The canonical Room session kinds this store knows (filtered at use to the closed EVENT_KINDS list)."""
+    return tuple(kind for kind in SESSION_EVENT_KINDS if kind in _ENGINE_EVENT_KINDS)
 
 
 class Unavailable(Exception):
@@ -469,7 +476,7 @@ class OpenCodePrograms:
     """Coherent Room inventory with optional native enrichment, activity diagnostics and glances."""
 
     def __init__(self, request=default_request, clock=time.time, spawn=None, *, universe_state=None, places=None,
-                 room=None):
+                 room=None, poll_interval: float = 2.0, cold_wait_timeout: float | None = None):
         self.request, self.clock = request, clock
         # Meta's answers for the tree (ids → {id: {program, conductor_n, parent}}: oc_meta.places, wired by
         # server.main); None: the stamps' own reading only.
@@ -503,24 +510,24 @@ class OpenCodePrograms:
         self.activity_loading = False
         self.activity_attempted_at: float | None = None
         self.activity_last_error: str | None = None
-        # Room's O(1) listing revision gates this module's two full-store reads (P0 #3, 2026-12-10): the drained
-        # inventory a refresh would rebuild identically, and the canonical envelopes of every displayed session. An
-        # unchanged revision reuses both, so an idle store costs two primary-key reads instead of a 5,000-row drain.
-        self._room_lock = threading.Lock()
-        self._room_rev = None
-        self._room_env_store = None      # the store identity (pane_room.store_identity) the envelope cache was read under
-        self._room_cache: dict[str, dict] = {}
-        self._room_absent: set[str] = set()
-        self._room_drain_rev = None
-        self._room_drain_items = None
-        self._room_drain_obs = None      # {'coverage', 'stale'} of the drain behind _room_drain_items
-        # The running-program read's witness (WO-1): (store identity, Room.listing_revision's combined counters, the
-        # seal-ledger stamp the sibling builder's own witness carries). OpenCodePrograms owns no seal ledger and
-        # Room.programs reads none, so that slot is constant None — it keeps the witness's shape, never a second
-        # change source. Cached only for a clean read; a failure retires it so the next lap reads again.
-        self._running_key = None
-        self._running_handles: frozenset[str] = frozenset()
-        self._running_error: str | None = None
+        # The one persistent Room.changes follower (P4): single-flight inventory refreshes on its own daemon
+        # thread, so HTTP request threads never run a Room inventory drain.
+        self.inventory_cond = threading.Condition()
+        self.inventory_loading = False
+        self._follower_lock = threading.Lock()
+        self._follower_thread: threading.Thread | None = None
+        self._follower_stop = threading.Event()
+        self._follower_wake = threading.Event()
+        self._follower_force = threading.Event()
+        self._follower_attempts = 0
+        self._follower_error: BaseException | None = None
+        self._room_cursor: int | None = None
+        self._room_store_id: tuple | None = None
+        self._room_seen = False
+        self._poll_interval = poll_interval
+        self._cold_wait_timeout = cold_wait_timeout
+        # The window this reader last served (None for view='all'), the LG-123 wire value on unavailable answers.
+        self.window_days: int | None = None
 
     def _list(self, limit: float = LIST_TIMEOUT, *, full=False) -> list:
         """Read newest-updated pages until an unchanged cached member is reached.
@@ -664,7 +671,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms._read_snapshot,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Build an uncapped Room sessions/program snapshot with native display enrichment and unknown precedence, admitting every running Room program's members and carrying its bare running cores for the week unit rule, and emitting an honest observation (status, asOf, coverage, reasons); the session inventory and its per-program member merge are reused without a read while Room.listing_revision's session counter is unchanged for the same store, the running-program read is cached under its own (store identity, both counters, seal stamp) witness so an idle lap reads Room.programs 0 times while a moved witness or a lap after a failed read merges the newly running programs' members, the selected ids' canonical states come from one batched Room.sessions_by_id read, and a stale or silent keeper heartbeat (one primary-key read of engine_heartbeat) is disclosed as stale/silent coverage with the last healthy observation timestamp, never as current. HTTP outages degrade Room rows, a failed or duplicate-cursor program drain keeps the session-derived programs and the prior running cores so pre-window members stay visible while naming the failure, an established Room store that disappears fails closed for the locked publisher to retain its cache, and failed global drains defer cache retention to the locked publisher. Always closes the read-only Room.,
+    #   comment=Build an uncapped Room sessions/program snapshot with native display enrichment and unknown precedence; runs only on the persistent opencode-programs-follower (P4) or the legacy no-Room cold read, never on an HTTP request thread. HTTP outages degrade Room rows and failed global drains defer cache retention to the locked publisher. Always closes its read-only Room.,
     # ]
     def _read_snapshot(self, limit: float, *, full=False) -> dict:
         """Build rows, unknown IDs and evidence without publishing any inventory state."""
@@ -924,7 +931,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms._publish_snapshot,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=The sole inventory commit point swaps rows unknown IDs scan time and universe evidence under one lock; it commits the session-revision-keyed drain and the Room store identity on a successful Room snapshot, only a clean running-program read replaces the running cores and its (store identity, both counters, seal stamp) witness, and a published current observation records the last healthy timestamp a stale keeper lap preserves. Failed Room drains retain the complete cache and its evidence or report unavailable without publishing an empty census, and never leave a retained or unavailable result claiming a current observation under roomDegraded.,
+    #   comment=The sole inventory commit point (the persistent P4 follower's commit, or the legacy no-Room cold read) swaps rows unknown IDs scan time and universe evidence under one lock; failed Room drains retain the complete cache and its evidence or report unavailable without publishing an empty census.,
     # ]
     def _publish_snapshot(self, snap: dict) -> dict:
         """Commit one coherent generation; Room drain failures retain the cache current at commit time."""
@@ -1008,54 +1015,262 @@ class OpenCodePrograms:
                 self.refreshing = False
 
     # @beacon[
+    #   id=opc-pane@OpenCodePrograms._follow_once,
+    #   slice_labels=opc-pane,opc-programs,opc-room-api,
+    #   kind=ast,
+    #   comment=One single-flight follower lap: anchor Room.changes(since=0, limit=1, kinds=SESSION_EVENT_KINDS) before a cold drain, poll the incremental cursor while ignoring idle heartbeats, and run one coalesced _read_snapshot on real session/tenure events or reset; never on a request thread. When an established Room store becomes unreadable the lap keeps _room_seen True, clears the cursor for one clean anchored refill, and publishes roomDegraded through _publish_snapshot without any legacy native HTTP fallback.,
+    # ]
+    def _follow_once(self, *, force: bool = False) -> None:
+        """One follower lap over the read-only Room: cold anchor, idle cursor advance, or one coalesced refill."""
+        room = None
+        try:
+            room = pane_room.open_room()
+            store_id = pane_room.store_identity()
+            if room is None:
+                if self._room_seen or self._room_store_id is not None:
+                    with self.lock:
+                        self._room_seen = True
+                    self._room_cursor = None  # force one clean anchored refill once the established Room returns
+                    self._publish_snapshot({
+                        "result": None,
+                        "unknown_ids": frozenset(),
+                        "evidence": None,
+                        "full_scan": False,
+                        "room_error": "established Room store unavailable",
+                    })
+                    return
+                if self.cached is None:
+                    self._publish_snapshot(self._read_snapshot(LIST_TIMEOUT))
+                return
+            with self.lock:
+                self._room_seen = True
+            kinds = _session_event_kinds()
+            if self._room_cursor is None or (store_id is not None and store_id != self._room_store_id) or force:
+                head = self._room_head(room, kinds)
+                snap = self._read_snapshot(LIST_TIMEOUT if self.cached is None else REFRESH_TIMEOUT)
+                result = self._publish_snapshot(snap)
+                if head is not None and snap.get("result") is not None and \
+                        snap["result"].get("status") == "complete":
+                    self._room_cursor = head
+                    self._room_store_id = store_id
+                return
+            since, head = int(self._room_cursor), int(self._room_cursor)
+            saw_events = reset = False
+            while True:
+                try:
+                    answer = room.changes(since=since, limit=200, kinds=kinds)
+                except pane_room.ROOM_READ_ERRORS:
+                    return  # a transient Room error keeps the cache and retries on the next lap
+                data = answer.get("data") if isinstance(answer, dict) else None
+                if not isinstance(data, dict) or type(data.get("head")) is not int:
+                    return
+                head = int(data["head"])
+                if data.get("reset") is True or head < since:
+                    reset = True
+                    break
+                if answer.get("items"):
+                    saw_events = True
+                if not answer.get("has_more"):
+                    break
+                try:
+                    next_since = int(answer.get("next_cursor"))
+                except (TypeError, ValueError):
+                    return
+                if next_since <= since:
+                    return
+                since = next_since
+            # Anchor the cursor at the pre-drain head on every coalesced refresh: commits landing during the
+            # drain stay after the cursor and trigger exactly one more lap instead of being skipped.
+            if reset or saw_events:
+                snap = self._read_snapshot(REFRESH_TIMEOUT, full=True)
+                self._publish_snapshot(snap)
+                if snap.get("result") is not None and snap["result"].get("status") == "complete":
+                    self._room_cursor = head
+                    self._room_store_id = store_id
+                return
+            self._room_cursor = head  # idle heartbeats/desk/mark commits: cursor only, zero drains
+        finally:
+            pane_room.close_room(room)
+
+    @staticmethod
+    def _room_head(room, kinds: tuple[str, ...]) -> int | None:
+        """The pre-drain event head, so a commit racing the drain triggers one more lap instead of vanishing."""
+        try:
+            answer = room.changes(since=0, limit=1, kinds=kinds)
+        except pane_room.ROOM_READ_ERRORS:
+            return None
+        data = answer.get("data") if isinstance(answer, dict) else None
+        head = data.get("head") if isinstance(data, dict) else None
+        return head if type(head) is int else None
+
+    def _follow_loop(self) -> None:
+        """The one persistent daemon loop: lap, wake the inventory waiters, then sleep until woken or cadence."""
+        while not self._follower_stop.is_set():
+            force = self._follower_force.is_set()
+            self._follower_force.clear()
+            self.inventory_loading = True
+            self.refreshing = True
+            self._follower_error = None
+            try:
+                self._follow_once(force=force)
+            except Exception as error:  # noqa: BLE001 — the follower stays alive; a cold waiter reports the failure
+                self._follower_error = error
+            finally:
+                self.inventory_loading = False
+                self.refreshing = False
+                self._follower_attempts += 1
+                with self.inventory_cond:
+                    self.inventory_cond.notify_all()
+            self._follower_wake.wait(timeout=self._poll_interval)
+            self._follower_wake.clear()
+
+    def start(self) -> "OpenCodePrograms":
+        """Start the one persistent follower if it is not already running; idempotent."""
+        with self._follower_lock:
+            if self._follower_thread is None or not self._follower_thread.is_alive():
+                self._follower_stop.clear()
+                thread = threading.Thread(target=self._follow_loop, daemon=True,
+                                          name="opencode-programs-follower")
+                self._follower_thread = thread
+                thread.start()
+        return self
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Stop and join the follower; safe when it was never started."""
+        with self._follower_lock:
+            thread = self._follower_thread
+            self._follower_stop.set()
+            self._follower_wake.set()
+        with self.inventory_cond:
+            self.inventory_cond.notify_all()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=max(0.0, timeout))
+        with self._follower_lock:
+            if self._follower_thread is thread and (thread is None or not thread.is_alive()):
+                self._follower_thread = None
+
+    def _wake_follower(self) -> None:
+        self.start()
+        self._follower_wake.set()
+
+    def _await_first_snapshot(self) -> dict | None:
+        """Wait (bounded) for a completed follower attempt; re-raise only an unexpected attempt failure."""
+        timeout = self._cold_wait_timeout if self._cold_wait_timeout is not None else LIST_TIMEOUT + 2.0
+        deadline = time.monotonic() + timeout
+        with self.inventory_cond:
+            before = self._follower_attempts
+            while self.cached is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._follower_attempts > before:
+                    break
+                self.inventory_cond.wait(remaining)
+        if self.cached is not None:
+            return self.cached[1]
+        if self._follower_error is not None and self._follower_attempts > before:
+            raise self._follower_error
+        return None
+
+    @staticmethod
+    def _room_reachable() -> bool:
+        """Whether a readable Room exists now (the legacy HTTP-only path is used only when it does not)."""
+        room = pane_room.open_room()
+        if room is None:
+            return False
+        pane_room.close_room(room)
+        return True
+
+    def _first_read_legacy(self, limit: float) -> dict:
+        """The pre-existing no-Room cold read, still single-flight: one caller leads, the others wait, then serve."""
+        deadline = time.monotonic() + limit + 2.0
+        with self.inventory_cond:
+            while self.inventory_loading:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.inventory_cond.wait(remaining)
+            if self.cached is not None:
+                return self.cached[1]  # a competing cold caller already published the one snapshot
+            self.inventory_loading = True
+        try:
+            return self._read(limit)
+        finally:
+            with self.inventory_cond:
+                self.inventory_loading = False
+                self.inventory_cond.notify_all()
+
+    def _unavailable_result(self, window: int | None, now: float) -> dict:
+        """The honest cold-start unavailable answer: LG-123 windowDays plus the exact LG-126 observation."""
+        return {
+            "schemaVersion": 1,
+            "backend": "opencode",
+            "status": "unavailable",
+            "error": "OpenCode inventory is not readable yet",
+            "sessions": [],
+            "refreshing": bool(self.refreshing or self.inventory_loading),
+            "windowDays": window,
+            "observation": {"status": "unavailable", "reasons": ["OpenCode inventory is not readable yet"],
+                            "observedAt": float(now)},
+        }
+
+    def _with_unavailable_observation(self, result: dict, window: int | None, now: float) -> dict:
+        """Add LG-123/LG-126 to an unavailable cache answer without touching complete or degraded answers."""
+        if result.get("status") != "unavailable":
+            return result
+        return {**result, "windowDays": window,
+                "observation": {"status": "unavailable",
+                                "reasons": ["OpenCode inventory is not readable yet"],
+                                "observedAt": float(now)}}
+
+    # @beacon[
     #   id=opc-pane@OpenCodePrograms.programs,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Project whole units over uncapped Room membership placement and canonical turn truth with optional native display enrichment; publish rows unknown IDs and evidence coherently, admitting every running program's unit in week whatever its members' age. The first read is single-flight: concurrent callers with nothing cached wait for one publication instead of each draining the store. Preserve age-window live members HTTP degradation retained cache and native browser IDs; shell evidence never overrides unknown or canonical work.,
+    #   comment=Project whole units over uncapped Room membership placement and canonical turn truth from the immutable cached snapshot only; a cold start wakes and wait-bounds the persistent opencode-programs-follower and never drains on the request thread, stale Room caches are served while the follower refreshes, and unavailable answers carry LG-123 windowDays plus the LG-126 observation. In Room mode (a seen Room or an established store id) HTTP reads never force a follower drain and never flip refreshing on CACHE_SECONDS or universe_idle_scan_minutes; timer-spawned native refreshes belong strictly to legacy no-Room mode. Preserve age-window live members HTTP degradation retained cache and native browser IDs; shell evidence never overrides unknown or canonical work.,
     # ]
     def programs(self, view='all') -> dict:
-        """Project a coherent Room snapshot with unknown precedence, preserving the picker's all scope."""
+        """Project the immutable cached Room snapshot with unknown precedence; the follower owns every drain."""
         if view not in ('week', 'month', 'all'):
             raise ValueError('view must be week, month or all')
         now = self.clock()
+        window = (self.universe.settings.view_window_days if view == 'week' else
+                  self.universe.settings.view_wide_window_days if view == 'month' else None)
+        self.window_days = window
         with self.lock:
             first = self.cached is None
+            room_mode = self._room_seen or self._room_store_id is not None
             full = self.last_full_scan is None or now - self.last_full_scan >= self.universe.settings.universe_idle_scan_minutes * 60
-            start = not first and not self.refreshing and (full or now - self.cached[0] >= CACHE_SECONDS)
+            start = (not first and not room_mode and not self.refreshing
+                     and (full or now - self.cached[0] >= CACHE_SECONDS))
             if start:
                 self.refreshing = True
         if first:
-            # Nothing to serve yet: ONE first read runs; every concurrent caller waits for its publication (bounded
-            # below the browser's 12 s) and is served the same snapshot, never a second drain of the same inventory.
-            leader = False
-            with self.inventory_cond:
-                if self.cached is None and not self.inventory_loading:
-                    self.inventory_loading, leader = True, True
-            if leader:
-                try:
-                    first_result = self._read(LIST_TIMEOUT)
-                finally:
-                    with self.inventory_cond:
-                        self.inventory_loading = False
-                        self.inventory_cond.notify_all()
-                # One page is enough to work. Old members and deletions arrive from
-                # the background enumeration, never from the other backend's read.
+            # Nothing to serve yet: the persistent follower (or, with no readable Room, the legacy single-flight
+            # cold read) builds the one coherent snapshot. This caller only waits, bounded below the browser's 12 s.
+            if self._follower_thread is not None and self._follower_thread.is_alive():
+                self._follower_wake.set()
+                first_result = self._await_first_snapshot()
+            elif self._room_reachable():
                 with self.lock:
-                    if first_result.get('status') == 'complete' and self.last_full_scan is None:
-                        start = not self.refreshing
-                        if start:
-                            self.refreshing = True
-                        full = True
+                    self._room_seen = True
+                self._wake_follower()
+                first_result = self._await_first_snapshot()
             else:
-                deadline = time.monotonic() + LIST_TIMEOUT + 2
-                with self.inventory_cond:
-                    while self.cached is None and self.inventory_loading:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        self.inventory_cond.wait(timeout=remaining)
+                first_result = self._first_read_legacy(LIST_TIMEOUT)
+            # One page is enough to work. Old members and deletions arrive from
+            # the background enumeration, never from the other backend's read.
+            with self.lock:
+                room_mode = self._room_seen or self._room_store_id is not None
+                if (not room_mode and first_result is not None
+                        and first_result.get('status') == 'complete'
+                        and self.last_full_scan is None):
+                    start = not self.refreshing
+                    if start:
+                        self.refreshing = True
+                    full = True
         if start:
             self.spawn(lambda: self._refresh(full=full))
+        if self.cached is None:
+            return self._unavailable_result(window, now)
         # Read activity first, then release its condition before taking the inventory lock.
         with self.activity_cond:
             activity = self.activity_cached[1] if self.activity_cached and not self.activity_last_error else {}
@@ -1080,9 +1295,9 @@ class OpenCodePrograms:
                 self.universe.publish('opencode', evidence)
             else:
                 evidence = None
-        window = (self.universe.settings.view_window_days if view == 'week' else
-                  self.universe.settings.view_wide_window_days if view == 'month' else None)
         result['windowDays'] = window
+        if result.get('status') != 'complete':
+            result = self._with_unavailable_observation(result, window, now)
         if evidence is not None:
             units, assignment = self.universe.project(view, now * 1000, opencode=evidence)
             if view == 'week' and running_cores:
@@ -1095,7 +1310,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.activity,
     #   slice_labels=opc-pane,opc-room-api,
     #   kind=ast,
-    #   comment=GET /api/opencode/activity: preserve native busy calls shells clocks and stale disclosure beside an index-only Room projection map that updates canonical work without the slow inventory. Every candidate's envelope comes from the (store identity, session revision)-keyed cache the background refresh filled (no request-thread Room read); an unproven candidate is suppressed fail-closed, and unknown suppression never substitutes native busy for unknown truth or boots evicted locations.,
+    #   comment=GET /api/opencode/activity: preserve native busy calls shells clocks and stale disclosure beside a fresh index-only Room projection map that updates canonical work without the slow inventory; reads immutable cached evidence only and performs zero Room inventory drains on the request thread. Filter Room-unknown native activity after releasing the raw cache condition; never substitute native busy for unknown truth or boot evicted locations.,
     # ]
     def activity(self) -> dict:
         """Overlay Room-unknown precedence without changing cached native diagnostics or Send."""
