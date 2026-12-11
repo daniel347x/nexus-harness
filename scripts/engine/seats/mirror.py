@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import re
 import threading
 import time
@@ -34,6 +35,9 @@ SCHEMA_NAME = "seats.mirror"
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS seats_mirror_conflicts("
     "scope TEXT PRIMARY KEY, program TEXT NOT NULL, detail TEXT NOT NULL, observed_at REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS seats_mirror_synced("
+    "scope TEXT PRIMARY KEY, number INTEGER NOT NULL, sub_ordinal TEXT NOT NULL DEFAULT '', "
+    "session TEXT NOT NULL, tenure_state TEXT NOT NULL, version INTEGER NOT NULL, synced_at REAL NOT NULL)",
 )
 
 _FENCE = re.compile(r"```(?:yaml|yml)\s*\n(.*?)```", re.S)
@@ -209,18 +213,50 @@ def _interface_block(note: str):
     return None, None
 
 
-def sync_root_mirror(wf, program: str, tenures_rows) -> dict:
+def sync_root_mirror(wf, program: str, tenures_rows, *, store=None, scope=None, now=None) -> dict:
     """Rewrite only the root's ``program_interface`` YAML block to the bounded mirror; → {changed, rows}."""
-    return _run(_sync_root_mirror_async(wf, program, tenures_rows))
+    return _run(_sync_root_mirror_async(wf, program, tenures_rows, store=store, scope=scope, now=now))
 
 
-async def _sync_root_mirror_async(wf, program: str, tenures_rows) -> dict:
+def _check_edit_reply(reply, program: str) -> None:
+    """Raise RuntimeError when Workflowy returns a non-throwing tool-error or success=False envelope."""
+    if reply is None or reply == "":
+        return
+    from workflowy_invocation import tool_error
+    err = tool_error(reply)
+    if err:
+        raise RuntimeError(f"Workflowy node.edit refused for {program}: {err}")
+    if isinstance(reply, str):
+        try:
+            parsed = json.loads(reply)
+        except ValueError:
+            parsed = None
+    elif isinstance(reply, dict):
+        parsed = reply
+    else:
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("success") is False:
+        raise RuntimeError(f"Workflowy node.edit failed for {program}: {parsed}")
+
+
+def _record_synced_after_sync(store, scope, program, rows, now) -> None:
+    """Track what this root mirror now shows, after the edit succeeded (never on a refused or failed one)."""
+    if store is None:
+        return
+    rows = list(rows or ())
+    if not rows:
+        return
+    _record_synced(store, scope or _scope_of(program), rows, time.time() if now is None else float(now))
+
+
+async def _sync_root_mirror_async(wf, program: str, tenures_rows, *, store=None, scope=None, now=None) -> dict:
     target = render_mirror_rows(tenures_rows)
     raw = wf.read_note(program)
     note = _note_text(await raw if inspect.isawaitable(raw) else raw)
     block, interface = _interface_block(note)
     current = interface.get("sessions") if isinstance(interface, dict) else None
     if _canonical(current, target):
+        _record_synced_after_sync(store, scope, program, tenures_rows, now)
         return {"changed": False, "rows": len(target)}
     if block is None:
         raise ValueError(f"the program root {program} has no program_interface YAML block to repair")
@@ -228,7 +264,9 @@ async def _sync_root_mirror_async(wf, program: str, tenures_rows) -> dict:
     new_block = "```yaml\n" + yaml.safe_dump({"program_interface": replacement}, sort_keys=False,
                                              allow_unicode=True) + "```"
     call = wf.call("node", "edit", {"node_handle": program, "note_search": block, "note_replace": new_block})
-    await call if inspect.isawaitable(call) else call
+    reply = await call if inspect.isawaitable(call) else call
+    _check_edit_reply(reply, program)
+    _record_synced_after_sync(store, scope, program, tenures_rows, now)
     return {"changed": True, "rows": len(target)}
 
 
@@ -249,10 +287,24 @@ def _claims_open(row: dict) -> bool:
     return state is None or str(state).strip().lower() in ("running", "open")
 
 
-def _stale_lag(existing, current_open) -> bool:
-    """The one tolerated difference: the immediate predecessor, same session, still shown running."""
-    return bool(current_open is not None and existing.ending == "handed_over"
-                and existing.number + 1 == current_open.number)
+_END_LAG_ENDINGS = frozenset({"ended", "sealed", "handed_over", "stood_down"})
+
+
+def _stale_lag(existing, current_open, *, maximum: int, synced: dict | None) -> bool:
+    """Tolerated pre-sync lag: (1) immediate handed_over predecessor of an open tenure, OR
+    (2) latest ended tenure (current_open is None, number == maximum) whose ended state has
+    not yet been synced to the root mirror."""
+    if current_open is not None:
+        return bool(existing.ending == "handed_over" and existing.number + 1 == current_open.number)
+    if existing.number != maximum or existing.ending not in _END_LAG_ENDINGS:
+        return False
+    if (synced is not None
+            and synced.get("tenure_state") == "ended"
+            and int(synced.get("number") or 0) == existing.number
+            and synced.get("session") == existing.session
+            and int(synced.get("version") or 0) == existing.version):
+        return False   # already synced as stopped -> flipping back to running is a hostile revival!
+    return True
 
 
 def _execution(row: dict) -> dict:
@@ -264,9 +316,32 @@ def _conflict(program: str, number: int, session: str, maximum: int) -> str:
             f"(max -{maximum:03d})")
 
 
-def _notice(program: str, number: int) -> str:
-    return (f"Conductor -{number:03d} was adopted from the Workflowy root mirror. "
-            f'Inspect current state with oc.sh room program "{program}".')
+def _record_synced(store, scope: str, rows, at: float) -> None:
+    """Remember the latest row this root mirror now shows (open row if any, else the highest ended row)."""
+    ensure(store)
+    ordered = sorted((_row_dict(row) for row in (rows or ())),
+                     key=lambda row: (int(row.get("number") or 0), str(row.get("sub_ordinal") or "")))
+    if not ordered:
+        return
+    open_row = next((row for row in ordered if _is_open(row)), None)
+    latest = open_row if open_row is not None else ordered[-1]
+    session = latest.get("session") or _execution(latest).get("id")
+    if not session:
+        return
+    with store.write("seats") as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO seats_mirror_synced"
+            "(scope, number, sub_ordinal, session, tenure_state, version, synced_at) VALUES (?,?,?,?,?,?,?)",
+            (scope, int(latest.get("number") or 0), str(latest.get("sub_ordinal") or ""), str(session),
+             "open" if _is_open(latest) else "ended", int(latest.get("version") or 0), float(at)))
+
+
+def _synced_state(store, scope: str) -> dict | None:
+    """The last row this root mirror was synced from, or None when it has never been tracked."""
+    if not store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_mirror_synced'"):
+        return None
+    rows = store.read("SELECT * FROM seats_mirror_synced WHERE scope=?", (scope,))
+    return dict(rows[0]) if rows else None
 
 
 def _persist(store, scope: str, program: str, detail: str, at: float) -> None:
@@ -323,10 +398,10 @@ def _observed(observations, program: str, scope: str) -> list[dict]:
 #   id=engine-seats@reconcile_mirror,
 #   slice_labels=opc-engine,opc-program-core,
 #   kind=ast,
-#   comment=The Keeper's one-way reconciliation of a program root's human mirror: adopt unmirrored bound rows strictly above MAX(number) through tenures.bind(source='workflowy_adopted'), persist 'mirror_conflict' in seats_mirror_conflicts and leave every tenure unchanged when a row at or below MAX disagrees (tolerating only the one-handoff predecessor lag the canonical render repairs), then rewrite only the root's program_interface block, never a frozen sessions_archive part, and issue no edit when the mirror is already canonical.,
+#   comment=The Keeper's one-way reconciliation of a program root's human mirror: adopt unmirrored bound rows strictly above MAX(number) through tenures.bind(source='workflowy_adopted') with the injected four-list notice builder (none when absent or empty), persist 'mirror_conflict' in seats_mirror_conflicts and leave every tenure unchanged when a row at or below MAX disagrees (tolerating only the handoff predecessor lag and an unsynced latest ended row, never a revival of a row already synced as stopped), then rewrite only the root's program_interface block, record the seats_mirror_synced fingerprint after a successful or no-op edit, never touch a frozen sessions_archive part, and issue no edit when the mirror is already canonical.,
 # ]
 def reconcile_mirror(store, roles, meta=None, wf=None, observations=None, *, mail_send=None,
-                     now=None) -> MirrorResult:
+                     notice_builder=None, now=None) -> MirrorResult:
     """Adopt forward, refuse revival, persist conflicts, and repair each program root's two-row mirror."""
     _ = meta
     tenures.ensure(store)
@@ -341,6 +416,7 @@ def reconcile_mirror(store, roles, meta=None, wf=None, observations=None, *, mai
         by_number = {tenure.number: tenure for tenure in stored}
         maximum = max(by_number, default=0)
         current_open = next((tenure for tenure in stored if tenure.open), None)
+        synced = _synced_state(store, scope)
         local: list[str] = []
         for row in _observed(observations, program, scope):
             session = oc_binding.row_session_id(row)
@@ -349,6 +425,11 @@ def reconcile_mirror(store, roles, meta=None, wf=None, observations=None, *, mai
             number = _number(row)
             if number > maximum:
                 try:
+                    notice = (
+                        notice_builder(store, scope, canonical_program)
+                        if (mail_send is not None and current_open is not None and notice_builder is not None)
+                        else None
+                    )
                     bound = tenures.bind(
                         store, roles, scope=scope, role="conductor", to=session, number=number,
                         expect=current_open.number if current_open else 0, ending="handed_over",
@@ -358,9 +439,7 @@ def reconcile_mirror(store, roles, meta=None, wf=None, observations=None, *, mai
                         report_ap=row.get("report"), dock_ap=row.get("dock_ap"),
                         record_dock_uuid=row.get("record_dock_uuid"),
                         model=_execution(row).get("model"), variant=_execution(row).get("variant"),
-                        now=at, mail_send=mail_send,
-                        handover_notice=(_notice(canonical_program, number)
-                                         if mail_send is not None and current_open is not None else None))
+                        now=at, mail_send=mail_send, handover_notice=notice)
                 except (tenures.TenureError, ValueError) as error:
                     result.errors.append(f"{canonical_program}: adopted row -{number:03d} was refused: {error}")
                     break
@@ -377,7 +456,8 @@ def reconcile_mirror(store, roles, meta=None, wf=None, observations=None, *, mai
             if existing.session != session:
                 local.append(_conflict(canonical_program, number, session, maximum))
                 continue
-            if _claims_open(row) and not existing.open and not _stale_lag(existing, current_open):
+            if (_claims_open(row) and not existing.open
+                    and not _stale_lag(existing, current_open, maximum=maximum, synced=synced)):
                 local.append(_conflict(canonical_program, number, session, maximum))
         if local:
             result.conflicts.extend(local)
@@ -386,7 +466,7 @@ def reconcile_mirror(store, roles, meta=None, wf=None, observations=None, *, mai
         _clear(store, scope)
         if wf is not None and stored:
             try:
-                outcome = sync_root_mirror(wf, canonical_program, stored)
+                outcome = sync_root_mirror(wf, canonical_program, stored, store=store, scope=scope, now=at)
             except Exception as error:  # noqa: BLE001 — a failed external edit is reported, never fatal to the pass
                 result.errors.append(f"{canonical_program}: root mirror repair failed: {error}")
                 continue

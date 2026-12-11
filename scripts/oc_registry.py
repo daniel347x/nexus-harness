@@ -258,7 +258,7 @@ def render_root_mirror(tenures_rows) -> list[dict]:
 #   id=oc-registry@sync_root_mirror,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Rewrite only one program root's program_interface block to the bounded human mirror of seats_tenures (at most two rows: predecessor and open, or the latest two closed), draining Room.tenures when no rows are supplied; never reads or writes a retired sessions_archive part and issues no edit when the mirror is already canonical.,
+#   comment=Rewrite only one program root's program_interface block to the bounded human mirror of seats_tenures (at most two rows: predecessor and open, or the latest two closed), draining Room.tenures when no rows are supplied; the register and activate writers reach it only after their SQLite commit and it never writes SQLite, never reads or writes a retired sessions_archive part, and issues no edit when the mirror is already canonical.,
 # ]
 async def sync_root_mirror(wf, program: str, tenures_rows=None) -> dict:
     """Rewrite only the root's ``program_interface`` YAML block to the bounded mirror; → {changed, rows}."""
@@ -300,11 +300,14 @@ def _tenure_rows(program: str) -> list[dict]:
 #   id=oc-registry@register,
 #   slice_labels=opc-basic,opc-program-core,opc-addressing,
 #   kind=ast,
-#   comment=Manual Conductor registration: bind the program's next seats_tenures row in SQLite (one transaction, source launch) and only then rewrite the root's bounded two-row human mirror; without a session id it allocates the next number and inserts nothing.,
+#   comment=Manual Conductor registration: bind the program's next seats_tenures row in SQLite (one transaction, source launch, the shared four-list handover notice and injected mail) and, immediately after that commit, retire the predecessor through the Door and a handover close before rewriting the root's bounded two-row human mirror; without a session id it allocates the next number and inserts nothing.,
 # ]
 async def register(wf, program, *, session_id=None, authority, action="resume", human_present=True, briefs=(),
                    model=None, variant=None):
-    """The manual startup path: bind the next tenure in SQLite, then sync its bounded human mirror."""
+    """The manual startup path: bind the next tenure in SQLite with its handover notice, tear down its predecessor,
+    then sync its bounded human mirror."""
+    from engine.msg import Mail
+    from engine.msg.handover import handover_snapshot
     from engine.room import Room
     from engine.seats import tenures as tenure_crud
     from oc_common import all_tenures
@@ -321,9 +324,22 @@ async def register(wf, program, *, session_id=None, authority, action="resume", 
         return {"number": number, "session_id": None, "state": "unknown"}
     room = Room.open_commands()
     try:
+        previous = tenure_crud.holder(room.store, room.seats.roles, "conductor", scope=canon)
+        notice = handover_snapshot(room.store, canon, handle)
+        mail = Mail(room.store, room.seats, meta=room.meta, clock=room.clock)
         bound = tenure_crud.bind(room.store, room.seats.roles, scope=canon, role="conductor", to=session_id,
                                  authority=authority, briefs=briefs, entry_action=action,
-                                 human_present=human_present, model=model, variant=variant, source="launch")
+                                 human_present=human_present, model=model, variant=variant, source="launch",
+                                 mail_send=mail.send, handover_notice=notice)
+        if previous is not None and previous.session != bound.session:
+            try:
+                room.door.retire_session(previous.session)
+            except Exception:  # noqa: BLE001 — an offline door never undoes the committed bind
+                pass
+            try:
+                room.close(previous.session, mode="handover", why=f"handed off to -{bound.number:03d}")
+            except Exception:  # noqa: BLE001 — the Keeper's handover backstop remains
+                pass
         rows = all_tenures(room, handle)
     finally:
         room.store.close()
@@ -335,10 +351,11 @@ async def register(wf, program, *, session_id=None, authority, action="resume", 
 #   id=oc-registry@activate,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Acknowledge the open Conductor tenure for one number without allocating or binding: read seats_tenures, refuse an unknown number, and only reconcile the root mirror; an already open tenure is never re-bound and no SQLite row changes.,
+#   comment=Acknowledge the open Conductor tenure for one number without allocating or binding: read seats_tenures, refuse an unknown number or any ended tenure with RegistryError and zero mutation, and only reconcile the root mirror; an already open tenure is never re-bound and no SQLite row changes (changed=False).,
 # ]
 async def activate(wf, program, number):
-    """Reattach the same numbered session by reconciling the root mirror; no new number and no second bind."""
+    """Reattach the same numbered session by reconciling the root mirror; no new number, no second bind and no revival
+    of a retired tenure."""
     from engine.room import Room
     from engine.seats import tenures as tenure_crud
     from oc_common import all_tenures
@@ -351,13 +368,15 @@ async def activate(wf, program, number):
         if not (isinstance(answer, dict) and answer.get("ok") and isinstance(data, dict) and data):
             reason = (answer.get("error") or {}).get("message") if isinstance(answer, dict) else None
             raise RegistryError(reason or f"Session -{int(number):03d} is not in the registry")
+        if data.get("tenure_state") != "open":
+            raise RegistryError(
+                f"Session -{int(number):03d} of {handle} is {data.get('tenure_state') or 'ended'}, "
+                "not open; retired tenures cannot be reactivated")
         rows = all_tenures(room, handle)
     finally:
         room.store.close()
     await sync_root_mirror(wf, handle, rows)
-    if data.get("tenure_state") == "open":
-        return {"number": int(number), "state": "running", "changed": False}
-    return {"number": int(number), "state": "running", "changed": True}
+    return {"number": int(number), "state": "running", "changed": False}
 
 
 DEFAULT_CLOSED_LIMIT = 5

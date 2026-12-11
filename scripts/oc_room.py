@@ -525,34 +525,10 @@ def _plain(value):
 
 
 def _handover_snapshot(store, scope: str, program: str) -> str | None:
-    """The open obligations one program handover inherits, or None when nothing is open."""
-    if not _has_table(store, "msg_messages"):
-        return None
-    asks = store.read("SELECT id FROM msg_messages WHERE program=? AND kind='ask' "
-                      "AND state IN ('pending','delivering','delivered','held') ORDER BY id", (program,))
-    inherited = []
-    if _has_table(store, "msg_handover_obligations"):
-        inherited = [int(r["message"]) for r in store.read(
-            "SELECT message FROM msg_handover_obligations WHERE scope=? AND state='open' ORDER BY message", (scope,))]
-    decisions = []
-    if _has_table(store, "dk_decisions"):
-        try:
-            decisions = [str(r["id"]) for r in store.read("SELECT * FROM dk_decisions")
-                         if str(r["state"] if "state" in r.keys() else "").lower()
-                         not in ("paid", "settled", "closed", "done")]
-        except sqlite3.Error:   # W3-A's table is not here yet, or its shape is not this reader's: skip it cleanly
-            decisions = []
-    if not (asks or inherited or decisions):
-        return None
-    lines = []
-    if asks:
-        lines.append("Open asks: " + ", ".join(f"M-{int(r['id'])}" for r in asks) + ".")
-    if inherited:
-        lines.append("Unconsumed admissions: " + ", ".join(f"M-{mid}" for mid in inherited) + ".")
-    if decisions:
-        lines.append("Open decisions: " + ", ".join(decisions) + ".")
-    lines.append(f'Inspect current state with oc.sh room program "{program}".')
-    return "\n".join(lines)
+    """The open obligations one program handover inherits, or None when nothing is open; the one shared read-only
+    snapshot every binding path uses (WO-6)."""
+    from engine.msg.handover import handover_snapshot
+    return handover_snapshot(store, scope, program)
 
 
 def _tenure(room, args):
@@ -608,7 +584,7 @@ def _tenure_bind(room, args):
 
 
 def _tenure_end(room, args):
-    """End one open tenure under its compare-and-set."""
+    """End one open tenure under its compare-and-set, then best-effort rewrite the program root's one-way mirror."""
     from engine.seats import tenures as tenure_crud
     scope = args.get("arg2")
     if not scope:
@@ -620,6 +596,22 @@ def _tenure_end(room, args):
     ended = tenure_crud.end(room.store, room.seats.roles, scope=canon, role=role,
                             expect=args.get("expect"), expect_session=args.get("expect_session"),
                             ending=args.get("ending") or "ended", now=room.clock())
+    if canon.startswith("program:"):
+        program_handle = canon[len("program:"):]
+        try:
+            import oc_common
+            from engine.seats import mirror as _seats_mirror
+            rows = tenure_crud.history(room.store, canon, role="conductor")
+
+            async def _sync():
+                async with oc_common.WorkflowyHTTP() as wf:
+                    return await _seats_mirror._sync_root_mirror_async(
+                        wf, program_handle, rows, store=room.store, scope=canon, now=room.clock()
+                    )
+
+            _seats_mirror._run(_sync())
+        except Exception:  # noqa: BLE001 — a committed SQLite end never rolls back; the Keeper repairs the mirror
+            pass
     return room._answer(data=ended.to_dict())
 
 

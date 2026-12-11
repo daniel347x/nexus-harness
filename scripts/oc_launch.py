@@ -276,37 +276,9 @@ def tenures_for_launch(program: str) -> list[dict]:
 
 
 def _handover_notice(store, scope: str, program: str) -> str | None:
-    """The open obligations a program handover inherits, or None; the approved Mail body (same as oc_room's bind)."""
-    def has_table(name: str) -> bool:
-        return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)))
-
-    if not has_table("msg_messages"):
-        return None
-    asks = store.read("SELECT id FROM msg_messages WHERE program=? AND kind='ask' "
-                      "AND state IN ('pending','delivering','delivered','held') ORDER BY id", (program,))
-    inherited = []
-    if has_table("msg_handover_obligations"):
-        inherited = [int(r["message"]) for r in store.read(
-            "SELECT message FROM msg_handover_obligations WHERE scope=? AND state='open' ORDER BY message", (scope,))]
-    decisions = []
-    if has_table("dk_decisions"):
-        try:
-            decisions = [str(r["id"]) for r in store.read("SELECT * FROM dk_decisions")
-                         if str(r["state"] if "state" in r.keys() else "").lower()
-                         not in ("paid", "settled", "closed", "done")]
-        except Exception:  # noqa: BLE001 — W3-A's table may not be here yet: skip it cleanly
-            decisions = []
-    if not (asks or inherited or decisions):
-        return None
-    lines = []
-    if asks:
-        lines.append("Open asks: " + ", ".join(f"M-{int(r['id'])}" for r in asks) + ".")
-    if inherited:
-        lines.append("Unconsumed admissions: " + ", ".join(f"M-{mid}" for mid in inherited) + ".")
-    if decisions:
-        lines.append("Open decisions: " + ", ".join(decisions) + ".")
-    lines.append(f'Inspect current state with oc.sh room program "{program}".')
-    return "\n".join(lines)
+    """The open obligations a program handover inherits, or None; the one shared read-only snapshot (WO-6)."""
+    from engine.msg.handover import handover_snapshot
+    return handover_snapshot(store, scope, program)
 
 
 # @beacon[
@@ -547,7 +519,7 @@ def agy_dead_before_input(rec: dict) -> bool:
 #   id=oc-launch@earlier_conductor,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Claude or Antigravity Conductor an earlier attempt started for this reservation (host labels: program core, registry number, conductor identity), and why a re-run must not bind it: role/label contract, program, model, level, an accepted ignition. A no-input Antigravity death (agy_dead_before_input) is not an earlier Conductor; the clash check uses that same excuse. No problems = run() adopts it (binds, never a second Conductor); otherwise OUT OF SYNC.,
+#   comment=The Claude or Antigravity Conductor an earlier attempt started for this reservation (host labels: program core, registry number, conductor identity), and why a re-run must not bind it: role/label contract, program, model, level, an accepted ignition. A no-input Antigravity death (agy_dead_before_input) is not an earlier Conductor; the clash check uses that same excuse. No problems = run() adopts it for candidate_n whether or not a legacy root reservation exists (binds, never a second Conductor); otherwise OUT OF SYNC.,
 # ]
 def earlier_conductor(records: dict | None, *, program: str, n: int, model_id: str,
                       variant: str, backend: str = "claude") -> tuple[dict | None, list[str]]:
@@ -987,7 +959,7 @@ def seed_allocator_policy(program: str) -> None:
 #   id=oc-launch@_run_launch,
 #   slice_labels=opc-opencode-sessions,
 #   kind=ast,
-#   comment=Seat any Conductor backend from the seats_tenures registry: read the program's tenures through Room for numbering, inheritance and liveness; create, verify and ignite the session; commit the successor tenure in SQLite (with its handover notice) BEFORE rewriting the root's bounded two-row mirror; then retire the predecessor's OpenCode shells excluding calling ancestry and admit the handover close, recording best-effort retirement evidence in the receipt without invalidating the bound receipt. No Workflowy registry row is reserved or read as authority.,
+#   comment=Seat any Conductor backend from the seats_tenures registry: compute the number strictly as MAX+1 over seats_tenures (a legacy root reservation is adopted only at that exact number; an off-next reservation refuses before any session or write), adopt an already ignited earlier Conductor for that number whether or not a reservation exists instead of starting a second, read the program's tenures through Room for inheritance and liveness; create, verify and ignite the session; commit the successor tenure in SQLite at that explicit number (with the shared four-list handover notice) BEFORE rewriting the root's bounded two-row mirror; then retire the predecessor's OpenCode shells excluding calling ancestry and admit the handover close, recording best-effort retirement evidence in the receipt without invalidating the bound receipt. No Workflowy registry row is reserved or read as authority.,
 # ]
 async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
     program = args.program
@@ -1058,6 +1030,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             if seal_state == "unknown":
                 print(f"⚠️ seal state unknown: {seal_why}; resuming anyway")
         numbers = [int(r.get("number") or 0) for r in rows]
+        expected_next = (max(numbers) + 1 if numbers else 1)
         # A legacy mirror reservation is the one kind a fresh launch may still adopt: the authority holds only bound
         # rows, so a reservation lives in the root's raw mirror, never in seats_tenures (W4-A: the SQLite bind is the
         # reservation). Read it here, before the backend pre-checks that ask whether an earlier attempt's Conductor
@@ -1065,8 +1038,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         mirror_rows = [r for r in (((iface or {}).get("sessions") or [])) if isinstance(r, dict)]
         mirror_reservations = [r for r in mirror_rows if is_reservation(r)]
         reservations = [r for r in rows if is_reservation(r)] or mirror_reservations
-        candidate_n = (max([*numbers, *(int(r.get("number") or 0) for r in reservations)], default=1)
-                       if reservations else (max(numbers) + 1 if numbers else 1))
+        candidate_n = expected_next
         # The open tenure this launch hands over from (its number is the SQLite compare-and-set expectation);
         # None for a fresh program.
         current = next((r for r in rows if str(r.get("tenure_state") or "").strip().lower() == "open"), None)
@@ -1163,9 +1135,8 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 except ValueError as e:
                     raise oc_backend.SeatError(f"❌ {e}") from None
                 host, records, _ = claude_records(None, required=True, ids=[row_session_id(r) for r in rows if row_backend(r) == "claude"], program=program)
-                if reservations:
-                    earlier, earlier_problems = earlier_conductor(records, program=program, n=candidate_n,
-                                                                  model_id=choice["model"], variant=choice["effort"])
+                earlier, earlier_problems = earlier_conductor(records, program=program, n=candidate_n,
+                                                              model_id=choice["model"], variant=choice["effort"])
                 try:
                     if earlier is None or earlier_problems:   # binding an earlier attempt's Conductor launches nothing
                         oc_backend.quota_guard(host, role="conductor",   # an older host reuses its one read of every record
@@ -1197,11 +1168,10 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                     ids=[row_session_id(r) for r in rows if row_backend(r) == "antigravity"],
                     program=program,
                 )
-                if reservations:
-                    earlier, earlier_problems = earlier_conductor(
-                        agy_recs, program=program, n=candidate_n,
-                        model_id=choice["model"], variant=choice["effort"], backend="antigravity",
-                    )
+                earlier, earlier_problems = earlier_conductor(
+                    agy_recs, program=program, n=candidate_n,
+                    model_id=choice["model"], variant=choice["effort"], backend="antigravity",
+                )
             except oc_backend.SeatError as e:
                 code = oc_backend.report(e, sys.stdout)
                 rec["outcome"] = "unknown" if (e.lost or code == oc_backend.EXIT_UNKNOWN) else "failed"
@@ -1292,21 +1262,29 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         agy_clash = [r for r in (agy_recs or {}).values()   # a start dead before any input is no clash (agy_dead_before_input)
                      if conductor_matches_row(r, program=program, n=n, antigravity=True)
                      and not agy_dead_before_input(r)]
-        # An earlier attempt created and ignited this reservation's Conductor but never bound it: bind it (ADOPT),
-        # never a second one. One the re-run cannot bind (another model or level, never ignited …) is OUT OF SYNC.
+        # An earlier attempt created and ignited this reservation's Conductor but never bound it — with or without a
+        # legacy root reservation — bind it (ADOPT), never a second one. One the re-run cannot bind (another model or
+        # level, never ignited …) is OUT OF SYNC, whichever host session the clash check then names.
         adopting: dict | None = None
-        if adopt is not None and n == candidate_n and (earlier is not None or earlier_problems):
+        if n == candidate_n and (earlier is not None or earlier_problems):
             host_label = "the Antigravity host" if backend == "antigravity" else "the Claude host"
-            if earlier is None or earlier_problems:
+            if earlier is not None and not earlier_problems:
+                adopting = earlier
+                if backend == "antigravity":
+                    agy_clash = [r for r in agy_clash if r.get("execution_id") != earlier.get("execution_id")]
+                else:
+                    cc_clash = [r for r in cc_clash if r.get("execution_id") != earlier.get("execution_id")]
+            elif adopt is not None:
                 print(f"❌ {(earlier or {}).get('execution_id') or host_label}: labelled as row -{n:03d}'s "
                       f"Conductor, and a re-run cannot bind it: {'; '.join(earlier_problems)}")
                 raise SystemExit(f"registry and {host_label} are OUT OF SYNC — settle it with Dan before launching; "
                                  "nothing written")
-            adopting = earlier
-            if backend == "antigravity":
-                agy_clash = [r for r in agy_clash if r.get("execution_id") != earlier.get("execution_id")]
             else:
-                cc_clash = [r for r in cc_clash if r.get("execution_id") != earlier.get("execution_id")]
+                print(f"❌ {(earlier or {}).get('execution_id') or host_label}: labelled as row -{n:03d}'s "
+                      f"Conductor, and a re-run cannot bind it: {'; '.join(earlier_problems)}")
+                if not (cc_clash or agy_clash):
+                    raise SystemExit(f"registry and {host_label} are OUT OF SYNC — settle it with Dan before "
+                                     "launching; nothing written")
         if cc_clash:
             for r in cc_clash:
                 print(f"❌ a Claude Code session already carries {title_prefix}: {r.get('execution_id')}  "
@@ -1683,7 +1661,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 mail = Mail(room.store, room.seats, meta=room.meta, clock=room.clock)
                 tenure = tenure_crud.bind(
                     room.store, room.seats.roles, scope=canon, role="conductor", to=sid,
-                    expect=current_number, expect_session=current_session,
+                    number=n, expect=current_number, expect_session=current_session,
                     ending="handed_over", source="launch",
                     authority=args.authority, briefs=tuple(briefs or ()),
                     entry_action=entry_action, human_present=bool(args.human_present),
