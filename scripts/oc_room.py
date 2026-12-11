@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -19,6 +20,8 @@ from engine.alloc import ConflictError
 from engine.meta import calling_session
 from engine.msg import InvalidEnvelope, InvalidRecipient, InvalidTransition, Mail, MailNotLive, UnauthorizedAction
 from engine.prog import ProgConflict, ProgNotFound, ProgRecords
+from engine.prog.bookkeeping import (Bookkeeping, BookkeepingConflict, BookkeepingInvalid,
+                                     BookkeepingNotFound)
 from engine.room import Room, _handle, _mail_summary, _parse_mail_id
 from engine.seats import Seats
 from engine.seats.tenures import TenureConflict, TenureNotFound
@@ -28,6 +31,13 @@ from engine.store import ProgNotMigrated, Store, StoreError
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
         raise ValueError(message)
+
+
+def _reason_arguments(p):
+    """One free-text reason, always with its ``-file`` twin (``-`` reads standard input)."""
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--reason")
+    group.add_argument("--reason-file")
 
 
 def parser():
@@ -74,6 +84,7 @@ def parser():
             p.add_argument("--sessions", action="store_true")
             p.add_argument("--include-history", action="store_true")
             p.add_argument("--running", action="store_true")
+            p.add_argument("--baton", action="store_true")
         if name == "programs":
             p.add_argument("--running", action="store_true")
             p.add_argument("--status")
@@ -242,7 +253,27 @@ def parser():
     over.add_argument("--agent")
     over.add_argument("--ending", default="handover")
 
-
+    bookkeeping = verbs.add_parser("bookkeeping", parents=[common])
+    bk = bookkeeping.add_subparsers(dest="bk_verb", required=True, parser_class=_Parser)
+    journals = bk.add_parser("journals", parents=[common])
+    journals.add_argument("target")
+    journals.add_argument("--outcome")
+    migrate = bk.add_parser("migrate", parents=[common])
+    migrate.add_argument("--program", action="append", default=[])
+    migrate.add_argument("--allow-busy", action="store_true")
+    migrate.add_argument("--dry-run", action="store_true")
+    migrate.add_argument("--quarantine-corrupt", dest="quarantine_corrupt")
+    ack = bk.add_parser("ack-handoff", parents=[common])
+    ack.add_argument("target")
+    ack.add_argument("--expect-version", type=int)
+    ack.add_argument("--by")
+    _reason_arguments(ack)
+    abandon = bk.add_parser("abandon", parents=[common])
+    abandon.add_argument("journal_key")
+    abandon.add_argument("--by")
+    _reason_arguments(abandon)
+    reclaim = bk.add_parser("reclaim", parents=[common])
+    reclaim.add_argument("--budget-s", type=float, dest="budget_s", default=10.0)
     mail = verbs.add_parser("mail", parents=[common])
     mail.add_argument("sub", nargs="?")
     mail.add_argument("target", nargs="?")
@@ -390,6 +421,181 @@ def _is_mail_data(data):
             or data.get("message") is not None)
 
 
+# ------------------------------------------------------------------ room bookkeeping (W4-D §5.1, read-only reads + explicit commands)
+
+_WRITABLE_BOOKKEEPING = ("migrate", "ack-handoff", "abandon", "reclaim")
+_MIGRATION_INVALID_CODES = frozenset({"corrupt_conductor_state", "corrupt_journal", "quarantine_path_invalid"})
+
+
+def _command_verb(args):
+    """Whether this verb answers from an explicit writable store; every other verb stays a strict reader."""
+    if args.verb in ("close", "hold", "release-hold"):
+        return True
+    return args.verb == "bookkeeping" and getattr(args, "bk_verb", None) in _WRITABLE_BOOKKEEPING
+
+
+def _reason_text(a):
+    """The reason: the ``-file`` twin (``-`` is stdin) or the inline flag, stripped; empty is refused."""
+    text = _read_text_arg(a["reason_file"]) if a.get("reason_file") is not None else (a.get("reason") or "")
+    text = text.strip()
+    if not text:
+        raise ValueError("a bookkeeping reason is required")
+    return text
+
+
+def _bookkeeping_actor(room, a):
+    """Who records the act: the explicit --by, else the caller's standing role, else its session, else manager."""
+    sid, role = _caller_identity(room)
+    return a.get("by") or role or sid or "manager"
+
+
+def _calling_conductor(room, program, sid):
+    """Whether this session is (or was) a Conductor of the program: its indexed role or a program tenure."""
+    if not sid:
+        return False
+    look = room.session(sid, index_only=True)
+    role = (look.get("data") or {}).get("role") if look.get("ok") else None
+    if role == "conductor":
+        return True
+    held = room.tenures(program, index_only=True)
+    return any(row.get("session") == sid for row in (held.get("items") or ()))
+
+
+def _bookkeeping_authority(room, program, a):
+    """A Conductor who no longer holds the program is refused; a Manager/Dan operator passes."""
+    by = str(a.get("by") or "").strip().lower()
+    sid, role = _caller_identity(room)
+    if by in ("manager", "dan") or role == "manager":
+        return None
+    if not _calling_conductor(room, program, sid):
+        return None
+    hold = room.holds(program, session=sid, role="conductor", index_only=True)
+    if (hold.get("data") or {}).get("ok") is True:
+        return None
+    return room._answer(error=("conflict", f"retired Conductor {sid} does not hold {program}"))
+
+
+def _migration_pending(room):
+    """The fail-closed exit-75 answer before cutover, from the one bookkeeping gate."""
+    try:
+        Bookkeeping.require_migrated(room.store)
+    except ProgNotMigrated as error:
+        return room._answer(error=("prog_migration_pending", str(error)),
+                            coverage={"prog": "migration_pending"})
+    return None
+
+
+def _bookkeeping_ack(room, a):
+    """Exit (iii): an operator's explicit acknowledgement of a live baton."""
+    blocked = _migration_pending(room)
+    if blocked is not None:
+        return blocked
+    reason = _reason_text(a)
+    refused = _bookkeeping_authority(room, a["target"], a)
+    if refused is not None:
+        return refused
+    try:
+        row = Bookkeeping(room.store).ack_handoff(
+            a["target"], reason=reason, actor=_bookkeeping_actor(room, a),
+            expected_version=a.get("expect_version"))
+    except ProgNotMigrated as error:
+        return room._answer(error=("prog_migration_pending", str(error)),
+                            coverage={"prog": "migration_pending"})
+    except BookkeepingInvalid as error:
+        return room._answer(error=("invalid_argument", str(error)))
+    except BookkeepingNotFound as error:
+        return room._answer(error=("not_found", str(error)))
+    except BookkeepingConflict as error:
+        return room._answer(error=("conflict", str(error)))
+    return room._answer(data=row)
+
+
+def _bookkeeping_abandon(room, a):
+    """Lock-checked abandonment of one in-progress/unknown journal, gated on its program's authority."""
+    blocked = _migration_pending(room)
+    if blocked is not None:
+        return blocked
+    key = str(a["journal_key"])
+    reason = _reason_text(a)
+    try:
+        row = Bookkeeping.get_journal(room.store, key)
+        if row is None:
+            return room._answer(error=("not_found", f"no operation journal {key}"))
+        refused = _bookkeeping_authority(room, row.get("program") or "", a)
+        if refused is not None:
+            return refused
+        answer = Bookkeeping(room.store).abandon_journal(
+            key, reason=reason, actor=_bookkeeping_actor(room, a))
+    except ProgNotMigrated as error:
+        return room._answer(error=("prog_migration_pending", str(error)),
+                            coverage={"prog": "migration_pending"})
+    except BookkeepingInvalid as error:
+        return room._answer(error=("invalid_argument", str(error)))
+    except BookkeepingNotFound as error:
+        return room._answer(error=("not_found", str(error)))
+    except BookkeepingConflict as error:
+        return room._answer(error=("conflict", str(error)))
+    return room._answer(data=answer)
+
+
+def _bookkeeping_reclaim(room, a):
+    """The detached reclaim worker's one bounded pass over queued journal directories."""
+    blocked = _migration_pending(room)
+    if blocked is not None:
+        return blocked
+    report = Bookkeeping(room.store).reclaim_disk(limit=a.get("limit", 32),
+                                                  budget_s=a.get("budget_s", 10.0))
+    return room._answer(data=report)
+
+
+def _migration_error(room, error):
+    """A MigrationError answered fail-closed: corrupt input is a bad ask, a lock/busy/drift/ambiguity a conflict."""
+    kind = "invalid_argument" if str(getattr(error, "code", "") or "") in _MIGRATION_INVALID_CODES else "conflict"
+    return room._answer(error=(kind, str(error)))
+
+
+def _bookkeeping_migrate(room, a):
+    """The one lazy P2 seam: imported here so P3 never depends on the importer at import time."""
+    from engine.prog.bookkeeping_migrate import MigrationError, migrate_bookkeeping, quarantine_corrupt
+
+    if a.get("quarantine_corrupt"):
+        try:
+            report = quarantine_corrupt(a["quarantine_corrupt"])
+        except MigrationError as error:
+            return _migration_error(room, error)
+        return room._answer(data=report)
+
+    async def run():
+        from oc_seal import SealClient   # the existing client, imported here so a caller can substitute it
+        async with SealClient() as wf:
+            return await migrate_bookkeeping(
+                room.store, wf=wf, room=room, programs=a.get("program") or None,
+                allow_busy=bool(a.get("allow_busy")), dry_run=bool(a.get("dry_run")))
+
+    try:
+        report = asyncio.run(run())
+    except MigrationError as error:
+        return _migration_error(room, error)
+    return room._answer(data=report)
+
+
+def _bookkeeping(room, a, page):
+    """One ``room bookkeeping`` sub-verb: journals is a read, the other four are explicit commands."""
+    sub = a.get("bk_verb")
+    if sub == "journals":
+        return room.bookkeeping_journals(a["target"], outcome=a.get("outcome"),
+                                         limit=page["limit"], cursor=page["cursor"])
+    if sub == "migrate":
+        return _bookkeeping_migrate(room, a)
+    if sub == "ack-handoff":
+        return _bookkeeping_ack(room, a)
+    if sub == "abandon":
+        return _bookkeeping_abandon(room, a)
+    if sub == "reclaim":
+        return _bookkeeping_reclaim(room, a)
+    raise ValueError("expected bookkeeping journals|migrate|ack-handoff|abandon|reclaim")
+
+
 def dispatch(room, args):
     a = vars(args)
     verb = a["verb"]
@@ -478,7 +684,10 @@ def dispatch(room, args):
         return room.resolve(a["target"], fallback_program=a["fallback_program"], **modes)
     if verb == "program":
         return room.program(a["target"], sessions=a["sessions"], running=a["running"], state=a["state"],
-                            include_history=a["include_history"], **page, **modes)
+                            include_history=a["include_history"], baton=a.get("baton", False),
+                            **page, **modes)
+    if verb == "bookkeeping":
+        return _bookkeeping(room, a, page)
     if verb == "holder":
         return room.holder(a["target"], **modes)
     if verb == "tenures":
@@ -888,7 +1097,8 @@ def _allocator_import(room, args):
 
 
 def exit_code(answer, verb=None):
-    """One exit code: 2 invalid argument, 4 a missing tenure/program row, 5 conflict/unread/unauthorized, else 0/1."""
+    """One exit code: 2 invalid argument, 4 a missing tenure/program row, 5 conflict/unread/unauthorized, else 0/1;
+    the bookkeeping surface adds 75/4/5 without changing any existing verb's codes."""
 
 
     code = (answer.get("error") or {}).get("code")
@@ -896,10 +1106,15 @@ def exit_code(answer, verb=None):
         return 75
     if code == "invalid_argument":
         return 2
-    if code in ("mail_not_live", "mark_migration_pending", "prog_migration_pending", "boom_migration_pending"):
+    if code in ("mail_not_live", "mark_migration_pending", "prog_migration_pending", "boom_migration_pending",
+                "bookkeeping_migration_pending"):
         return 75
     if code == "invalid_argument":
         return 2
+    if verb == "bookkeeping" and code == "not_found":
+        return 4
+    if verb == "bookkeeping" and code == "conflict":
+        return 5
     if code == "not_found" and (verb is None or verb in ("tenure", "seal", "reopen", "prog", "boom", "boom-run")):
         return 4
     if code == "conflict" and verb in ("seal", "reopen", "prog"):
@@ -921,6 +1136,20 @@ def _at(ts):
 
 def _state(row):
     return "closed (resumable)" if row.get("state") == "closed" else row.get("state") or row.get("status") or "unknown"
+
+
+def _bookkeeping_line(data, at):
+    """One compact line for a bookkeeping command's data; a journal page is printed row by row instead."""
+    if "reclaimed" in data:
+        return (f"reclaim · {data['reclaimed']} reclaimed · {data.get('already_gone', 0)} already gone"
+                f" · {data.get('skipped_locked', 0)} locked · {data.get('remaining', 0)} remaining · as of {at}")
+    if "acked" in data:
+        return f"handoff acked for {data.get('program')} · version {data.get('version')} · as of {at}"
+    if "journal_key" in data:
+        return f"{data['journal_key']} · {data.get('outcome')} · as of {at}"
+    if "dry_run" in data:
+        return f"bookkeeping migrate · {'dry run' if data['dry_run'] else 'applied'} · as of {at}"
+    return f"bookkeeping · as of {at}"
 
 
 def present(answer, verb):
@@ -1121,7 +1350,7 @@ def present(answer, verb):
         lines.append(f"tenure {data.get('scope') or 'standing'} · -{int(data.get('number') or 0):03d}"
                      f"{data.get('sub_ordinal') or ''} · session:{data.get('session') or 'none'}"
                      f" · {_state(data)} · as of {at}")
-    elif data and verb not in ("socket", "turns", "changes"):
+    elif data and verb not in ("socket", "turns", "changes", "bookkeeping"):
         identity = data.get("canonical") or data.get("address") or (
             f"session:{data.get('id') or data.get('session')}" if data.get("id") or data.get("session") else verb)
         lines.append(f"{identity} · {_state(data)} · {data.get('phase') or 'unknown'} · as of {at}")
@@ -1143,6 +1372,29 @@ def present(answer, verb):
         drift = data.get("prompt_drift")
         if drift:
             lines.append(f"prompt drift: {', '.join(str(mark) for mark in drift)}")
+    if verb == "program" and data:
+        if data.get("conductor_history_dock"):
+            lines.append(f"history dock {data['conductor_history_dock']}")
+        baton = data.get("baton")
+        if isinstance(baton, dict):
+            lines.append(f"baton · version {baton.get('version')} · next step {baton.get('next_step') or '—'}")
+            if baton.get("handoff_active"):
+                successor = baton.get("handoff_successor_n")
+                who = f"-{int(successor):03d}" if successor is not None else "—"
+                lines.append(f"handoff · {'stuck' if baton.get('handoff_stuck') else 'pending'}"
+                             f" · successor {who} · {baton.get('handoff_reason') or '—'}")
+            counts = {kind: len((baton.get("items") or {}).get(kind) or ())
+                      for kind in ("in_flight", "wait", "scope_entry", "unreviewed_arrival")}
+            lines.append("baton items · " + " · ".join(f"{kind} {n}" for kind, n in counts.items()))
+    if verb == "bookkeeping" and data:
+        if set(data) == {"program", "outcome"}:
+            lines.append(f"{data['program']} · journals {data.get('outcome') or 'all'}"
+                         f" · {len(answer.get('items') or ())} on this page · as of {at}")
+        else:
+            lines.append(_bookkeeping_line(data, at))
+        for row in answer.get("items") or ():
+            lines.append(f"{row.get('journal_key')} · {row.get('kind')} · {row.get('outcome')}"
+                         f" · started {_at(float(row.get('started_at') or 0))}")
     if verb == "socket":
         lines.append(f"socket:{data.get('socket') or '?'} · {data.get('program') or 'no program'}"
                      f" · {data.get('status') or 'unknown'} · as of {at}")
@@ -1154,6 +1406,8 @@ def present(answer, verb):
     for row in answer.get("items") or ():
         if verb in ("programs", "marks", "notes", "views", "decisions", "cards"):
             # their rows are presented whole above, never as session rows
+            continue
+        if verb == "bookkeeping":   # journal rows were printed above, one line each
             continue
         if verb == "closes":
             lines.append(f"session:{row['session_id']} · generation {row['generation']} · {row['mode']}"
