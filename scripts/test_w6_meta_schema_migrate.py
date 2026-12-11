@@ -81,11 +81,11 @@ def test_meta_programs_8_cols_no_profile_legacy_policy_triggers_and_durable_trut
 
 
 def test_meta_sessions_7_cols_and_has_card1_backfill(tmp_path):
-    assert len(index.SCHEMA) >= 10, "P2 appends meta.index Step 10 after W4-E Step 9"
+    assert len(index.SCHEMA) >= 11, "P2 appends meta.index Step 11 after W4-E Step 10"
     with Store.open(tmp_path / "sessions.sqlite3") as db:
         H.prog_for(db, migrated=False)
         records.ensure(db)
-        db.schema(index.SCHEMA_NAME, index.SCHEMA[:9])
+        db.schema(index.SCHEMA_NAME, index.SCHEMA[:10])
         with db.write("meta") as tx:
             for backend, sid, facts in (("opencode", H.E, {"card1": {}}),
                                         ("claude", "cc-00000000-0000-4000-8000-000000000001", {}),
@@ -106,10 +106,10 @@ def test_meta_sessions_7_cols_and_has_card1_backfill(tmp_path):
 
 
 def test_meta_legs_reuses_status_migrates_legacy_values_no_leg_status_and_meta_records_typed(tmp_path):
-    assert len(index.SCHEMA) >= 10
+    assert len(index.SCHEMA) >= 11
     with Store.open(tmp_path / "legs.sqlite3") as db:
         H.prog_for(db, migrated=False)
-        db.schema(index.SCHEMA_NAME, index.SCHEMA[:9])
+        db.schema(index.SCHEMA_NAME, index.SCHEMA[:10])
         with db.write("meta") as tx:
             tx.execute("INSERT INTO meta_legs(socket,status) VALUES (?,?)", (H.SOCKET, "Historical free-form heading"))
         records.ensure(db)
@@ -144,11 +144,11 @@ def test_meta_legs_reuses_status_migrates_legacy_values_no_leg_status_and_meta_r
 
 
 def test_meta_cursors_keeps_state_health_typed_bookmarks_no_cursor_state_and_singleton_meta_index_meta(tmp_path):
-    assert len(index.SCHEMA) >= 10
+    assert len(index.SCHEMA) >= 11
     with Store.open(tmp_path / "cursors.sqlite3") as db:
         H.prog_for(db, migrated=False)
         records.ensure(db)
-        db.schema(index.SCHEMA_NAME, index.SCHEMA[:9])
+        db.schema(index.SCHEMA_NAME, index.SCHEMA[:10])
         legacy = {"sessions.version": "7", "index.identity": "old-index", "listing.programs": "3",
                   "listing.sessions": "4", "holds": '["A hold snapshot"]', "seatbases": '{"base": "kept"}'}
         with db.write("meta") as tx:
