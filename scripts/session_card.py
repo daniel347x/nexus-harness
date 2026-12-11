@@ -866,7 +866,7 @@ def effective_phase(card: dict | None, *, watched_count: int = 0) -> str:
 #   id=opc@lifecycle_state,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The sole lifecycle truth table: an alive or draining process reads open strictly before any unknown work phase, unknown ownership and stale observation stay fail-closed, and unspawned failed Claude launches, unreleased absent Neon generations, closed OpenCode sessions and resumable closed generations stay distinct.,
+#   comment=The sole lifecycle truth table: an alive or draining process reads open strictly before any unknown work phase, unknown ownership (when not forgotten) and stale observation stay fail-closed before force-close and archived endings, and unspawned failed Claude launches, unreleased absent Neon generations, closed OpenCode sessions and resumable closed generations stay distinct.,
 # ]
 def lifecycle_state(card: dict | None, *, archived: bool = False,
                     fresh_socket_gone: bool = False) -> tuple[str | None, str | None]:
@@ -875,25 +875,25 @@ def lifecycle_state(card: dict | None, *, archived: bool = False,
         return 'ended', 'fresh_socket_gone'
     if not isinstance(card, dict) or card.get('format') != FORMAT or _not_current(card):           # 2
         return None, None
-    if card.get('operator_force_closed'):                                                         # 3
-        return 'ended', 'force_closed'
+    process = _get(card, 'process', 'state')
     forgotten = card.get('forgotten') or {}
+    if process == 'unknown' and not forgotten:                                                     # 3
+        return None, None
+    if card.get('operator_force_closed'):                                                         # 4
+        return 'ended', 'force_closed'
     reason = 'trimmed' if (forgotten.get('decider') or {}).get('kind') == 'history' else 'forgotten'
-    if forgotten:                                                                                 # 4
+    if forgotten:                                                                                 # 5
         return 'ended', reason
-    if archived:                                                                                  # 5
+    if archived:                                                                                  # 6
         return 'ended', 'archived'
     ph = phase(card)
-    if ph == 'gone':                                                                              # 6
+    if ph == 'gone':                                                                              # 7
         return 'ended', reason
-    process = _get(card, 'process', 'state')
-    if process == 'starting' or ph == 'starting':                                                  # 7
+    if process == 'starting' or ph == 'starting':                                                  # 8
         return 'starting', None
-    if process in ('alive', 'draining') and not (                                                  # 8
+    if process in ('alive', 'draining') and not (                                                  # 9
             card.get('runtime') == 'opencode' and _get(card, 'close', 'state') == 'closed'):
         return 'open', None
-    if process == 'unknown':                                                                       # 9
-        return None, None
     if ph in LIVE_PHASES:                                                                          # 10
         return 'open', None
     runtime = card.get('runtime')

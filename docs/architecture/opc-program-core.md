@@ -51,18 +51,18 @@ flowchart TD
     OC --> CLOCK["rules.clock_passes<br/>ANALYST.wallclock only; Tower birth/title/history excluded"]
     CC --> CLOCK
     AGY --> CLOCK
-    NATIVE --> ASSESS["session_card.assess: 13 orthogonal facts in six groups<br/>LIVE_PHASES is the sole live-phase set"]
+    NATIVE --> ASSESS["session_card.assess: 13 orthogonal facts in six groups<br/>LIVE_PHASES is the sole live-phase set<br/>closed structured ReasonObj {code, subtype, detail}; lifecycle_state fails closed on unknown ownership"]
     ASSESS --> LIFE["session_card.lifecycle_state over card/1 (rules.session_state delegates):<br/>starting / open / closed / ended<br/>unknown is a reading, never a stored state"]
     LIFE --> FACTS["session.closed / forgotten / captured, each with a typed decider"]
     LC --> CLAIMS["Meta.claims: tenure, base, watch; admitted False"]
     SESSION --> CLAIMS
-    SESSION --> VIEW["Meta views with source coverage"]
+    SESSION --> VIEW["Meta views with source coverage<br/>closed END_REASONS (7) and PROBLEM_CODES (9) via problem_obj"]
     LEG --> VIEW
     NOW --> VIEW
     NATIVE --> VIEW
     ASSESS --> VIEW
     VIEW --> PAUSE["oc.sh pause --status: fresh program view"]
-    VIEW --> ROOM["Room: read-only facade, Store.reader for file opens<br/>closed holder is resumable; silent or unknown card is unknown<br/>programs, program --running, holds (fail-closed), health"]
+    VIEW --> ROOM["Room: read-only facade, Store.reader for file opens<br/>closed holder is resumable; silent or unknown card is unknown<br/>programs, program --running, holds (fail-closed), health<br/>closed ROOM_ERROR_CODES (10) · HOLD_REFUSAL_CODES (6) · POLICY_ERROR_CODES (6) · RESOLVE_REASON_CODES (22)"]
     WORK --> VIEW
     CLOCK --> VIEW
     ALLOC["alloc_program_policy + alloc_look_state<br/>Allocator sole writer"] --> ROOM
@@ -151,6 +151,8 @@ and report retention resets. Explicit larger limits have no ceiling; message bod
 require `body=True` or `--body`. Every answer carries `as_of`, coverage and stale reasons.
 K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses without resume, and Meta reads `ended` / `force_closed` with the latch decider until explicit operator reopen clears it.
 
+**Closed structured codes (H19).** Every machine reason, error and problem is one closed, non-English code, never an English substring or a colon-packed string. `session_card.reason_obj` builds `{'code', 'subtype', 'detail'}` against `SEND_CODES`, `CLOSE_CODES`, `CLOSE_ELIGIBILITY_CODES`, `BLOCK_CODES` and `DIAG_CODES`, and `phase_reason_codes` backs the display `phase_reasons`, so `lifecycle_state` can fail closed on unknown ownership without a prose test. `views.END_REASONS` (7) and `views.PROBLEM_CODES` (9) are validated by `views.problem_obj`, and `Meta.socket` emits `conflicting_programs` as that structured problem. `room.ROOM_ERROR_CODES` (10, validated in `Room._answer`), `room.HOLD_REFUSAL_CODES` (6 as `refusal_code`), `room.POLICY_ERROR_CODES` (6 as `policy_error_code`) and `address.RESOLVE_REASON_CODES` (22 as `reason_code`) close every refusal path. No live colon-splitting remains in `meta/items.py`, `meta/closes.py:_seed` or `seats/watch.py`: a watch item carries its 3-slot key and `watch.key_text(..., sort_keys=True)` canonicalizes slot 3's reason object without adding a slot, while `meta/__init__.py:_core` delegates AP cores to `anchor_ids.ap_core`.
+
 ## What each signal proves
 
 | Signal | Written by / stored at | Read by | Typed or text | What it proves |
@@ -176,9 +178,9 @@ K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses w
 | `session.closed`, `session.forgotten`, `session.captured` | `Meta._plan`, `_forgotten_outside_history`, hourly `_history_facts` | `engine_events` readers | Typed event with `holds.decider` `{kind, ref}` | Who closed or forgot a session, as the card or History records it; `unknown` when neither does |
 | Claims: tenure, base, watch | `holds.claims_of` over index rows, Seats' holders and owned watches | `Meta.claims` | Typed claim, `admitted: False` | That a session should stay; not a hold until its owner admits it |
 | Feed cursor, source coverage and program version | `Meta.step` / `index`; keeper heartbeat | Meta readers | Typed database / coverage fields | What feeds were observed; not a per-session, all-stores completion receipt |
-| Orthogonal assessment (13 facts) | `session_card.assess` over `card/1` plus explicit context | `Room.session.assessment`, `Room` callers | One pure dict in six groups | Each fact separately; never a coarse boolean or a second FSM |
+| Orthogonal assessment (13 facts) | `session_card.assess` over `card/1` plus explicit context | `Room.session.assessment`, `Room` callers | One pure dict in six groups, with closed structured `ReasonObj`s (`reason_obj`, `phase_reason_codes`) | Each fact separately; never a coarse boolean or a second FSM |
 | Live-phase membership | `session_card.LIVE_PHASES` | `Room.sessions(running=True)`, `Room.program(running=True)` | Frozen set | Which phases are live; an unknown card is never live |
-| Holder authority | `Room.holds`: `rules.acting_conductor` for a program, standing tenures for a role | `oc.sh room holds`, mutating callers adopting Room | Typed `{ok: True/False/None, holder, refusal}` | Whether a session still holds the scope; `None` when unreadable |
+| Holder authority | `Room.holds`: `rules.acting_conductor` for a program, standing tenures for a role | `oc.sh room holds`, mutating callers adopting Room | Typed `{ok: True/False/None, holder, refusal_code}` with `HOLD_REFUSAL_CODES` on every refusal | Whether a session still holds the scope; `None` when unreadable |
 | Pause, seal and card Result | Their existing owners; root, seal index, local card | Program Core status rules; `oc_pause.current` | Structured records and existing card grammar | Program-level intent / verdict; neither closes a native worker nor proves its report ingestion |
 
 Sources: `scripts/oc_binding.py:row_binding`;
@@ -188,7 +190,10 @@ Sources: `scripts/oc_binding.py:row_binding`;
 `scripts/engine/meta/holds.py:decider,claims_of`; `scripts/engine/meta/opencode.py:observe`;
 `scripts/conductor_bookkeeping.py:state_adapter,project_state,_record_start_id,_Tree.record_row`;
 `scripts/oc_steer.py:find_worker_socket`; `scripts/oc_landing.py:read_landing`;
-`scripts/session_card.py:assess,effective_phase,lifecycle_state,collection_bound`.
+`scripts/session_card.py:assess,effective_phase,lifecycle_state,collection_bound,reason_obj,phase_reason_codes`;
+`scripts/engine/meta/views.py:END_REASONS,PROBLEM_CODES,problem_obj`;
+`scripts/engine/room.py:ROOM_ERROR_CODES,HOLD_REFUSAL_CODES,POLICY_ERROR_CODES`;
+`scripts/engine/seats/address.py:RESOLVE_REASON_CODES`; `scripts/engine/seats/watch.py:key_text`.
 
 ## The database and observation path
 
@@ -237,7 +242,7 @@ flowchart LR
     WQ -->|"new for 24 h, default close or owner: keeper, undisposed:24h"| OWN
     WQ -->|"new for 24 h, default dan (close_stuck, release_stuck)"| DAN
     WQ -->|"new for 24 h, hold_orphaned: keeper, orphaned:24h"| HOST
-    WQ -->|"OpenCode item at its deadline: OpenCode's own abort, keeper final:reason"| OC["OpenCode service"]
+    WQ -->|"OpenCode item at its deadline: OpenCode's own abort, keeper's final structured reason"| OC["OpenCode service"]
     WQ -->|"stay ends or dan / owner / steer / todo reaches 7 days<br/>cause still indexed"| WQ
     K --> HOUR["Stepped housekeeping: one step or piece per pass (P3 E3.2)"]
     HOUR --> PRUNE["index.prune_step: <=500 of <=2,000 indexed quiet sessions"]
@@ -285,7 +290,8 @@ card proves it ended. Stale, pending or absent item evidence leaves the indexed
 cause, original age and disposition unchanged; an unknown-work lifecycle can still
 carry current item and hold evidence.
 The intake also raises Program Core's `socket_unresolved`, OpenCode's bounded
-`work_unknown` and `never_started`, and the hold step's `hold_orphaned`.
+`work_unknown` and `never_started`, and the hold step's `hold_orphaned`; every raised item carries its structured
+`{'code', 'subtype', 'detail'}` reason and the 3-slot key, never a colon-packed string.
 
 `engine.seats.watch` owns the queue's dispositions and their terms. A `stay` ends at
 its expiry or when current hold evidence proves its hold no longer stands; a
