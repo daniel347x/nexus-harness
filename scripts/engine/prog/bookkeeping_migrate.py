@@ -352,7 +352,7 @@ def _corrupt_journal(journal_dir: Path, detail: Any) -> MigrationError:
 #   id=engine-prog@classify_journal_cohort,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=Classifies one pre-cutover operation journal fail-closed: completed by 90-day age, Cohort A only with a real Phase-2 witness, Cohort B cleanly pre-Phase-2, and Cohort C aborts the whole cutover rather than guessing.,
+#   comment=Classifies one pre-cutover operation journal fail-closed: completed by 90-day age, Cohort A with a real Phase-2 witness or a partial Phase-2 strictly superseded by a newer imported state version, Cohort B cleanly pre-Phase-2, and Cohort C aborts the whole cutover on current-head or unwitnessed ambiguity.,
 # ]
 def classify_journal_cohort(
     journal_data: Mapping[str, Any],
@@ -433,6 +433,14 @@ def classify_journal_cohort(
         and after_version is not None
         and int(imported_yaml_version) < int(after_version)
     )
+    if partial_phase and not contradiction and after_version is not None and int(after_version) < int(imported_yaml_version):
+        phase2_committed_at = _phase_timestamp(steps, phase, fallback)
+        return "cohort_a", {
+            "outcome": sql_outcome,
+            "phase2_committed_at": phase2_committed_at,
+            "phase2_state_version": int(after_version),
+            "finished_at": fallback if sql_outcome == "failed" else None,
+        }
     if partial_phase or contradiction:
         raise MigrationError(
             f"operation journal {operation} is a half-applied pre-cutover Phase 2 "
@@ -588,7 +596,7 @@ def _room_page(call: Any, *, what: str, **kwargs: Any) -> list[Any]:
 
 
 def _busy_conductors(room: Any) -> list[dict[str, Any]]:
-    """Every live Conductor mid-turn, from ``own_turn`` where it exists and the fail-closed ``turn_live``."""
+    """Every live current Conductor mid-turn, from ``own_turn`` where it exists and the fail-closed ``turn_live``."""
     busy = []
     for row in _room_page(room.sessions, what="session"):
         if not isinstance(row, Mapping):
@@ -598,6 +606,10 @@ def _busy_conductors(room: Any) -> list[dict[str, Any]]:
         if str(row.get("state") or "").lower() in ("ended", "closed", "gone"):
             continue
         assessment = row.get("assessment") if isinstance(row.get("assessment"), Mapping) else {}
+        tenure = row.get("tenure") if isinstance(row.get("tenure"), Mapping) else {}
+        lifecycle = assessment.get("lifecycle") if isinstance(assessment.get("lifecycle"), Mapping) else {}
+        if tenure.get("current") is False and str(lifecycle.get("process_state") or "").lower() == "none":
+            continue
         work = assessment.get("work") if isinstance(assessment.get("work"), Mapping) else {}
         own_turn = work.get("own_turn")
         if own_turn == "busy" or (

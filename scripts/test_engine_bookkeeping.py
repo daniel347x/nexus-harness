@@ -998,7 +998,7 @@ class TestP2Migration:
             assert not bad.exists() and neighbor.exists() and outside.exists()
             return
         if case == "cohort C":
-            _disk_journal(env.base, "Ambiguous partial state", phase="during")
+            _disk_journal(env.base, "Ambiguous partial state", phase="during", after_version=7)
             before, changes = _snapshot(env.store), env.store.db.total_changes
             with pytest.raises(env.m.MigrationError) as error:
                 _migrate(env)
@@ -1133,7 +1133,7 @@ class TestP2Migration:
     ])
     def test_each_partially_applied_state_phase_is_cohort_c(self, tmp_path, kind, step):
         env = _migration_env(tmp_path)
-        directory, journal = _disk_journal(env.base, "Half-applied Phase 2", kind=kind, phase="before")
+        directory, journal = _disk_journal(env.base, "Half-applied Phase 2", kind=kind, phase="before", after_version=7)
         source = json.loads((directory / "input.json").read_text())
         journal["steps"][step] = {"status": "in progress"}
         with pytest.raises(env.m.MigrationError) as error:
@@ -1141,6 +1141,59 @@ class TestP2Migration:
                 journal, source, imported_state=_legacy_state(),
                 imported_note_sha256=_sha(env.wf.rows[STATE]["note"]), imported_yaml_version=7, now=NOW)
         _assert_code(error, "ambiguous_pre_cutover_phase2")
+
+    def test_retired_non_current_conductor_does_not_block_while_current_or_alive_blocks(self, tmp_path):
+        retired = {
+            "id": "ses_retired_019", "program": P, "role": "conductor", "state": "open", "turn_live": True,
+            "tenure": {"role": "conductor", "scope": f"program:{P}", "number": 19, "sub_ordinal": "", "current": False},
+            "assessment": {"lifecycle": {"process_state": "none"}, "work": {"turn_live": True}},
+        }
+        env = _migration_env(tmp_path / "retired_only", [retired])
+        assert _migrate(env)["ok"] and env.b.Bookkeeping.is_migrated(env.store)
+
+        current = {
+            **retired, "id": "agy-current-140",
+            "tenure": {**retired["tenure"], "number": 140, "current": True},
+            "assessment": {"lifecycle": {"process_state": "alive"}, "work": {"turn_live": True}},
+        }
+        env_cur = _migration_env(tmp_path / "current_live", [retired, current])
+        with pytest.raises(env_cur.m.MigrationError) as err_cur:
+            _migrate(env_cur)
+        _assert_code(err_cur, "conductor_busy_during_migrate")
+
+        retired_alive = {
+            **retired, "id": "cc-retired-alive",
+            "assessment": {"lifecycle": {"process_state": "alive"}, "work": {"turn_live": True}},
+        }
+        env_alive = _migration_env(tmp_path / "retired_alive", [retired_alive])
+        with pytest.raises(env_alive.m.MigrationError) as err_alive:
+            _migrate(env_alive)
+        _assert_code(err_alive, "conductor_busy_during_migrate")
+
+    def test_superseded_partial_phase2_is_cohort_a_while_head_or_missing_version_refuses(self, tmp_path):
+        env = _migration_env(tmp_path)
+        note_sha = _sha(env.wf.rows[STATE]["note"])
+        for kind, step in (("handoff", "log and tidy"), ("step", "record and human")):
+            directory, journal = _disk_journal(
+                env.base, f"Superseded {kind}", kind=kind, outcome="unknown", phase="before", after_version=5)
+            source = json.loads((directory / "input.json").read_text())
+            journal["steps"][step] = {"status": "in progress"}
+            cohort, metadata = env.m.classify_journal_cohort(
+                journal, source, imported_state=_legacy_state(),
+                imported_note_sha256=note_sha, imported_yaml_version=7, now=NOW)
+            assert cohort == "cohort_a"
+            assert metadata["phase2_committed_at"] is not None
+            assert metadata["phase2_state_version"] == 5
+
+            for blocking_after in (7, 8, None):
+                bad_source = copy.deepcopy(source)
+                bad_source["plan"]["state_plan"]["after"] = (
+                    {} if blocking_after is None else {"version": blocking_after})
+                with pytest.raises(env.m.MigrationError) as err:
+                    env.m.classify_journal_cohort(
+                        journal, bad_source, imported_state=_legacy_state(),
+                        imported_note_sha256=note_sha, imported_yaml_version=7, now=NOW)
+                _assert_code(err, "ambiguous_pre_cutover_phase2")
 
 
 def _bind(store, number, *, session=None, report=None):
