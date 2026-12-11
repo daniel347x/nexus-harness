@@ -28,7 +28,7 @@ def _figure(value, fallback):
 #   id=oc-allocator-demand@adapt,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Applies duty burst support floors and the Conductor figure to one per-look copy; a tripped guard keeps its display figures and a mixed ladder stays as today with one note even in a recorded variant.,
+#   comment=Applies duty burst support floors and the Conductor figure to one per-look copy; a tripped guard keeps its display figures and a mixed ladder stays as today with one note even in a recorded variant, and the ladder is read from the typed price key without a packed split.,
 # ]
 def adapt(p, report, *, now, first_period_hours, windows) -> None:
     """Apply A0's rows 1 and 3–6 once; no section and row 2 stay untouched.
@@ -104,7 +104,9 @@ def adapt(p, report, *, now, first_period_hours, windows) -> None:
     mixed = {ladder for ladder in ladders if overhead.get(ladder, 0) > 0 and
              any(option.get("eta", {}).get(ladder, 0) > 0 for option in raw["options"])}
     for key, cells in p.get("prices", {}).items():
-        ladder = key.rsplit("|", 1)[-1]
+        # Typed ``(seat, ladder)`` joins come first; a pre-P5 compiled block may
+        # still carry the old ``seat|ladder`` text, read without a packed split.
+        ladder = key[1] if isinstance(key, tuple) else key.rpartition("|")[2]
         for wid, cell in cells.items():
             mean_factor = high_factor = 1
             if ladder in mixed:

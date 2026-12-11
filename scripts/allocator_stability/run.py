@@ -51,10 +51,11 @@ def freeze(args):
     entries = []
     records = []
     for source in sorted(looks.glob("*.json")):
-        if source.name.endswith(".problem.json"):
-            continue
         data = source.read_bytes()
         record = json.loads(data)
+        if isinstance(record, dict) and record.get("schema") == "seat-allocation-problem/2":
+            # A problem-input sibling is evidence belonging to its look, never a saved look record itself.
+            continue
         tag = source.stem
         if args.only and tag not in args.only.split(","):
             continue
@@ -360,7 +361,7 @@ def collect_saved(output):
 #   id=allocator-stability@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Pins saved looks and allocator code then carries an isolated dry-run replay in order; independent perturbations share the original pre-look state and every count retains its evidence and coverage.,
+#   comment=Pins saved looks and allocator code then carries an isolated dry-run replay in order; independent perturbations share the original pre-look state and every count retains its evidence and coverage, and artifact intake recognizes a problem sibling by its schema never by its filename.,
 # ]
 def main(argv=None):
     """Run the existing pure chain locally; never act or write allocator state."""

@@ -53,6 +53,20 @@ def ladder_of(program, block):
     return block, program["ladders"][block]
 
 
+def _seat_account(key):
+    """Split one published seat-hours key: a typed ``(seat, account)`` pair or the legacy ``seat|account`` text."""
+    if isinstance(key, tuple):
+        seat, account = (key[0], key[1]) if len(key) > 1 else (key[0], "")
+        return str(seat), str(account)
+    seat, _, account = str(key).rpartition("|")
+    return seat, account
+
+
+def _price_cells(prices, seat, ladder):
+    """One seat's priced windows: the typed ``(seat, ladder)`` key first, then the pre-P5 text key."""
+    return prices.get((seat, ladder)) or prices.get(f"{seat}|{ladder}") or {}
+
+
 def spend_tables(problem, answer):
     by_account = {}
     for w in problem["windows"]:
@@ -72,8 +86,8 @@ def spend_tables(problem, answer):
                 for seat_account, hours in cells.items():
                     if hours <= 0:
                         continue
-                    seat, account = seat_account.rsplit("|", 1)
-                    price = p.get("prices", {}).get(f"{seat}|{ladder}", {})
+                    seat, account = _seat_account(seat_account)
+                    price = _price_cells(p.get("prices", {}), seat, ladder)
                     for w in by_account.get(account, []):
                         if not scope_ok(w, seat):
                             continue
@@ -297,7 +311,7 @@ def check_programs(problem, answer, periods, out, bound):
                 for route, hours in cells.items():
                     if hours <= 1e-10:
                         continue
-                    seat, account = route.rsplit("|", 1)
+                    seat, account = _seat_account(route)
                     pool = account.split(":", 1)[0]
                     if seat not in admitted:
                         out["violations"].append({"check": "forecast seat admission", "program": key,

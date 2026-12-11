@@ -19,6 +19,7 @@ from collections import defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
 from itertools import combinations
+import hashlib
 import json
 import math
 import os
@@ -26,6 +27,8 @@ from pathlib import Path
 import sqlite3
 import statistics
 import time
+
+from engine.store import Store, StoreError
 
 from usage_db_report import (
     PRELOAD_REWRITE_AT, RATE_METERS, _pool_fits, iso, quota_fits, rate_band,
@@ -1116,24 +1119,40 @@ def program_demand(db, since, until, *, programs, exposure, prepared=None) -> di
 
 
 def _demand_state_inputs(program_filter):
-    """Read the latest small problem and state, never the full look record."""
-    from oc_allocator_compile import state_dir
-    directory = state_dir()
-    try:
-        state = json.loads((directory / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}, {}
-    allocation = state.get("last_allocation")
-    if not allocation:
-        return {}, {}
-    path = Path(allocation)
-    if not path.is_absolute():
-        path = directory / path
-    try:
-        problem = json.loads(path.with_suffix(".problem.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}, {}
+    """Read the latest look's registered problem artifact and typed queue ledgers, never a state file."""
     programs, exposure = {}, {}
+    try:
+        with Store.reader() as store:
+            with store.read_snapshot() as snap:
+                state = snap.read("SELECT last_look_id FROM alloc_look_state WHERE scope='*'")
+                look_id = state[0]["last_look_id"] if state else None
+                if not look_id:
+                    return {}, {}
+                artifacts = snap.read(
+                    "SELECT path, sha256 FROM alloc_artifacts "
+                    "WHERE look_id=? AND artifact_kind='problem_input'", (look_id,))
+                if not artifacts:
+                    return {}, {}
+                path = Path(artifacts[0]["path"]).expanduser()
+                try:
+                    payload = path.read_bytes()
+                except OSError:
+                    return {}, {}
+                if hashlib.sha256(payload).hexdigest() != artifacts[0]["sha256"]:
+                    return {}, {}
+                problem = json.loads(payload.decode("utf-8"))
+                ledger = snap.read("SELECT queue_key, program, demand_exposure_json FROM alloc_queue")
+    except (OSError, ValueError, KeyError, TypeError, StoreError, sqlite3.Error):
+        return {}, {}
+    ledgers = {}
+    for row in ledger:
+        try:
+            exposures = json.loads(row["demand_exposure_json"] or "[]")
+        except ValueError:
+            exposures = []
+        for key in (row["queue_key"], row["program"]):
+            if key:
+                ledgers[key] = exposures
     for program in problem.get("programs", []):
         demand = program.get("demand")
         key, root = program.get("key"), program.get("program")
@@ -1145,7 +1164,7 @@ def _demand_state_inputs(program_filter):
         programs[key] = {"root": root, "primary_roles": ladders.get("implementers", {}).get("roles", []),
                          "conductor_roles": conductor_roles, "prior": demand.get("prior", {}),
                          "constants": demand.get("constants", {})}
-        exposure[key] = state.get("programs", {}).get(key, {}).get("demand_exposure", [])
+        exposure[key] = ledgers.get(key, ledgers.get(root, []))
     return programs, exposure
 
 
