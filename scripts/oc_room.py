@@ -1167,6 +1167,196 @@ def _allocator_import(room, args):
                         error=("invalid_argument", "; ".join(report["errors"])) if report["errors"] else None)
 
 
+# @beacon[
+#   id=oc-room@cmd_policy,
+#   slice_labels=opc-room-api,opc-program-core,
+#   kind=ast,
+#   comment=The explicit policy-adoption command: hold-fence the caller, validate the live StageConfiguration with zero writes on doubt, update ConductorState through oc_policy, cache the resolved policy through Meta, then remove only the superseded root stub; reads return the same Room.policy envelope.,
+# ]
+def _policy_set(room, args):
+    """`oc.sh room policy set PROGRAM --stage-config [ap:SC]`: one hold-fenced, validated adoption."""
+    import asyncio
+    from conductor_fence import require_conductor_hold
+    from engine.meta import calling_session
+    from engine.store import Store
+    from oc_common import WorkflowyHTTP
+    from oc_policy import adopt_stage_configuration
+
+    program, stage_config = args.get("program"), args.get("stage_config")
+    if not program or not stage_config:
+        raise ValueError("policy set requires PROGRAM and --stage-config [ap:SC]")
+    require_conductor_hold(program)
+
+    async def adopt():
+        async with WorkflowyHTTP() as wf:
+            with (Store.open(room.store.path) if room.store.path is not None
+                  else nullcontext(room.store)) as store:
+                return await adopt_stage_configuration(store, wf, program, stage_config,
+                                                       caller=calling_session())
+
+    asyncio.run(adopt())
+    return room.policy(program)
+
+
+def _notes_page(room, args, page):
+    """The notes list; --body attaches each listed note's captured body through the single-note read."""
+    answer = room.notes(subject=args.get("subject"), subject_kind=args.get("kind"),
+                        state=args["state"], include_parts=args["parts"], **page)
+    if args["body"] and answer.get("ok"):
+        for item in answer.get("items") or ():
+            single = room.note(item["subject_kind"], item["subject_id"], include_parts=False,
+                               include_captured=True)
+            if single.get("ok") and single.get("data") is not None:
+                item["captured"] = single["data"].get("captured")
+    return answer
+
+
+def _subject_id(subject, kind):
+    """One note subject with its canonical prefix stripped, so the store keeps the bare id."""
+    prefix = {"turn": "turn:", "session": "session:", "view_saved": "view:",
+              "view_recent": "view:", "program": "program:"}.get(kind)
+    if prefix is None:
+        raise ValueError(f"not a note subject kind: {kind!r}")
+    return subject[len(prefix):] if subject.startswith(prefix) else subject
+
+
+def _read_parts(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, list) or not data:
+        raise ValueError("--parts-file is a JSON array of note parts")
+    return data
+
+
+def _mark_data(row):
+    if row is None:
+        return None
+    return {"id": row.id, "subject": row.subject, "kind": row.kind, "value": row.value,
+            "meta": row.meta, "set_at": row.set_at, "cleared_at": row.cleared_at,
+            "version": row.version}
+
+
+def _note_data(row):
+    if row is None:
+        return None
+    return {"id": row.id, "subject": row.subject, "subject_kind": row.subject_kind,
+            "subject_id": row.subject_id, "text": row.text, "captured_sha256": row.captured_sha256,
+            "created_at": row.created_at, "updated_at": row.updated_at, "noted_at": row.noted_at,
+            "state": row.state, "version": row.version,
+            "parts": [{"seq": part.seq, "kind": part.kind,
+                       "authorship_source": part.authorship_source, "text": part.text,
+                       "source_refs": part.source_refs} for part in row.parts]}
+
+
+def _view_data(row):
+    if row is None:
+        return None
+    return {"view_id": row.view_id, "root_kind": row.root_kind, "root_ref": row.root_ref,
+            "render_spec": row.render_spec, "root_title": row.root_title,
+            "root_description": row.root_description, "saved": row.saved, "saved_at": row.saved_at,
+            "saved_device": row.saved_device, "last_opened_at": row.last_opened_at,
+            "last_device": row.last_device, "created_at": row.created_at,
+            "updated_at": row.updated_at, "cleared_at": row.cleared_at, "version": row.version}
+
+
+def _mark_cli(room, args):
+    """mark set|clear|import-legacy|parity: read-only parity, explicit writable writes."""
+    from engine.mark import MarkStore
+    action = args["action"]
+    if action == "parity":
+        from engine.mark import migrate
+        report = migrate.verify_parity(room.store, library_dir=args.get("library_dir"))
+        if report.ok:
+            return room._answer(data={"ok": True, "mismatches": [], "counts": report.counts},
+                                coverage={"store": "ok"})
+        return room._answer(data={"ok": False, "mismatches": list(report.mismatches),
+                                  "counts": report.counts}, coverage={"store": "ok"},
+                            error=("mark_parity_error",
+                                   f"parity mismatch: {'; '.join(report.mismatches[:5])}"))
+    if action == "import-legacy":
+        from engine.mark import migrate
+        dry_run = args["dry_run"]
+        with (nullcontext(room.store) if dry_run else Store.open(room.store.path)) as store:
+            summary = migrate.import_legacy(store, library_dir=args.get("library_dir"),
+                                            lock_dir=args.get("lock_dir"), dry_run=dry_run)
+            data = dict(asdict(summary))
+            if args["archive_legacy"] and not dry_run:
+                data["archive"] = migrate.archive_legacy(store, library_dir=args.get("library_dir"))
+        return room._answer(data=data, coverage={"store": "ok"})
+    subject, kind = args.get("subject"), args.get("kind")
+    if not subject:
+        raise ValueError(f"mark {action} needs a subject")
+    if not kind:
+        raise ValueError(f"mark {action} needs --kind")
+    with Store.open(room.store.path) as store:
+        marks = MarkStore(store)
+        if action == "set":
+            row = marks.set_mark(subject, kind, value=args["value"],
+                                 expected_version=args.get("expect_version"))
+        else:
+            row = marks.clear_mark(subject, kind, value=args["value"],
+                                   expected_version=args.get("expect_version"))
+    return room._answer(data=_mark_data(row), coverage={"store": "ok"})
+
+
+def _note_cli(room, args):
+    """note put|delete: an explicit writable note write with the prefix stripped from the subject."""
+    from engine.mark import MarkStore
+    action, kind = args["action"], args["kind"]
+    subject_id = _subject_id(args["subject"], kind)
+    if action == "put":
+        if args.get("parts_file"):
+            parts = _read_parts(args["parts_file"])
+            text = "".join(part.get("text") or "" for part in parts if isinstance(part, dict))
+        else:
+            source = args.get("file")
+            if not source:
+                raise ValueError("note put needs --file or --parts-file")
+            text, parts = Path(source).read_text(encoding="utf-8"), None
+        with Store.open(room.store.path) as store:
+            note, outcome = MarkStore(store).put_note(kind, subject_id, text=text, parts=parts,
+                                                      expected_version=args.get("expect_version"))
+        return room._answer(data={**_note_data(note), "outcome": outcome.outcome},
+                            coverage={"store": "ok"})
+    with Store.open(room.store.path) as store:
+        note = MarkStore(store).delete_note(kind, subject_id,
+                                            expected_version=args.get("expect_version"))
+    if note is None:
+        raise MarkNotFoundError(f"no note for {kind}:{subject_id}")
+    return room._answer(data=_note_data(note), coverage={"store": "ok"})
+
+
+def _view_cli(room, args):
+    """view save|forget: an explicit writable view write."""
+    from engine.mark import MarkStore
+    action = args["action"]
+    view_id = args.get("view_id_flag") or args.get("view_id")
+    if action == "save":
+        spec = None
+        if args.get("spec_file"):
+            spec = json.loads(Path(args["spec_file"]).read_text(encoding="utf-8"))
+            if not isinstance(spec, dict):
+                raise ValueError("--spec-file is a JSON object")
+        if view_id is None and not (args.get("root_kind") and args.get("root_ref")):
+            raise ValueError("view save needs --view-id or --root-kind and --root-ref")
+        if view_id is None and spec is None:
+            raise ValueError("saving a new view needs --spec-file")
+        with Store.open(room.store.path) as store:
+            row = MarkStore(store).save_view(view_id=view_id, root_kind=args.get("root_kind"),
+                                             root_ref=args.get("root_ref"), render_spec=spec,
+                                             root_title=args.get("title"),
+                                             root_description=args.get("description"),
+                                             expected_version=args.get("expect_version"))
+        return room._answer(data=_view_data(row), coverage={"store": "ok"})
+    if not view_id:
+        raise ValueError("view forget needs a view id")
+    with Store.open(room.store.path) as store:
+        row = MarkStore(store).forget_view(view_id, remove_recent=args["remove_recent"],
+                                           expected_version=args.get("expect_version"))
+    if row is None:
+        raise MarkNotFoundError(f"no view {view_id}")
+    return room._answer(data=_view_data(row), coverage={"store": "ok"})
+
+
 def _has_table(store, name: str) -> bool:
     """Whether an established table exists, without any admission step."""
     return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)))
