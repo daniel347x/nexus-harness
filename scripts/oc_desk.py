@@ -1824,7 +1824,6 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
                 index.close()
 
 
-
 def cmd_import_legacy(args, cfg, *, caller_details=None):
     """The historical D-4 importer is retired after W2-C: nothing is imported and no migrate module is loaded."""
     refused = caller_allowed(caller_details=caller_details, categories=("manager", "terminal"))
