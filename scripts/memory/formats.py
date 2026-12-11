@@ -16,6 +16,8 @@ import unicodedata
 
 import yaml
 
+from memory import ids  # the one Desk/Memory id codec (stdlib-only)
+
 
 class FormatError(ValueError):
     """A file's record or a desk-batch/1 required field cannot be read."""
@@ -48,7 +50,6 @@ def _record(value) -> dict:
     return value
 
 
-CLAIM_ID_RE = re.compile(r"CLM-\d{8}-\d+")
 _FENCE_YAML_RE = re.compile(r"^```(?:yaml|yml|json)?[ \t]*\r?\n(.*?)^```[ \t]*\r?$", re.M | re.S)
 
 
@@ -133,7 +134,7 @@ def parse_topic_file(text: str) -> dict:
         if not isinstance(loaded, dict):
             continue
         cid = loaded.get("id")
-        if not isinstance(cid, str) or not CLAIM_ID_RE.fullmatch(cid):
+        if not isinstance(cid, str) or not ids.is_valid(cid, expected_kind="CLM"):
             continue
         record = _record(loaded)
         headings = list(re.finditer(r"^#{2,6}\s+(.*)$", segment, re.M))
@@ -251,9 +252,13 @@ def render_ruling(ruling: Mapping[str, Any]) -> str:
 # ]
 def parse_ruling_file(text: str) -> dict:
     """Return YAML fields plus title and structured notes from §2.5."""
-    heading = re.search(r"^# (DR-\d{8}-\d+) · (.*)$", text, re.M)
+    heading = re.search(r"^# (DR-\d{8}-\d{3,}) · (.*)$", text, re.M)
     if heading is None:
         raise FormatError("ruling title is missing")
+    try:
+        ids.parse_id(heading.group(1), expected_kind="DR")
+    except ValueError as error:
+        raise FormatError(f"ruling title is not a valid DR id: {heading.group(1)}") from error
     fence = next(_fences(text), None)
     if fence is None:
         raise FormatError("ruling YAML is missing")

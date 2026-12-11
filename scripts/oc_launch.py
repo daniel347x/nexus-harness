@@ -108,6 +108,7 @@ from oc_common import (
     today,
 )
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the Claude host, exit codes
+import session_ids  # noqa: E402  — the one runtime-session codec
 import oc_claude  # noqa: E402  — start / status of a Claude Code Conductor
 import oc_kimi_seats  # noqa: E402 — Kimi Code open-seat admission, separate from Claude quota
 import conductor_handoff_facts  # noqa: E402 — the optional typed hand-over facts appendix (U1 P4, §6.10)
@@ -543,10 +544,6 @@ def rerun_command(args: argparse.Namespace) -> str:
     return shlex.join(parts)
 
 
-_CC_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-_AGY_ID = re.compile(r"agy-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-
-
 # @beacon[
 #   id=oc-launch@launched_by,
 #   slice_labels=opc-claude-seats,
@@ -563,12 +560,12 @@ def launched_by(environ: dict | None = None) -> str | None:
     aid = str(env.get("AGY_CONTEXT_EXECUTION_ID") or "")
     sid = str(env.get("OPENCODE_SESSION_ID") or "")
     candidates: dict[str, str] = {}
-    if _CC_ID.fullmatch(eid):
-        candidates["claude"] = eid
-    if _AGY_ID.fullmatch(aid):
-        candidates["antigravity"] = aid
-    if sid.startswith("ses_"):
-        candidates["opencode"] = sid
+    for iid in (eid, aid, sid):
+        try:
+            ref = session_ids.parse_session_id(iid, allow_subagent=False, min_opencode_len=1)
+        except ValueError:
+            continue
+        candidates[ref.backend] = ref.canonical_id
     if not candidates:
         return None
     if len(candidates) > 1:

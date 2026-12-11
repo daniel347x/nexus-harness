@@ -25,6 +25,8 @@ from __future__ import annotations
 import math
 import re
 
+import anchor_ids  # the one AP codec
+
 STAMP_VERSION = 1
 LAUNCH_KEYS = ("stamp_v", "row", "row_by", "leg", "socket", "launcher", "program")
 SEND_KEYS = ("v", "kind", "sender", "sender_kind", "leg", "socket", "row", "line")   # 8: the host's cap on a stamp
@@ -235,8 +237,7 @@ SENDER_KINDS: tuple[str, ...] = (
 )
 ROW_BY = ("default", "role", "override")
 
-_AP = re.compile(r"\[?ap:([A-Za-z0-9]+)\]?", re.I)   # a handle as the scripts accept it (oc_socket_wait._AP)
-_BARE_AP = re.compile(r"[A-Z0-9]{6}")
+_BARE_HANDLE_LEN = 6   # the legacy bare core: six upper-case ASCII alphanumerics (a bare word is never an AP)
 _ROWS_FOLDED: dict[str, str] = {}
 for _code in ROWS:  # the first code wins a case-folded tie, so `helper.CONDUCTOR` still reads as the launch form
     _ROWS_FOLDED.setdefault(_code.casefold(), _code)
@@ -259,19 +260,19 @@ def _scalar(value):
 #   id=oc-stamp@ap_handle,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The canonical `[ap:CORE]` form (core upper case) of a program or socket handle, or None for no handle or one that is not an AP; callers keep a non-AP as given, with a warning.,
+#   comment=The canonical `[ap:CORE]` form (core upper case) of a program or socket handle through anchor_ids.canonical_ap, admitting a bare handle only as the legacy six-character upper-case core, or None for no handle or one that is not an AP; callers keep a non-AP as given, with a warning.,
 # ]
 def ap_handle(value) -> str | None:
     """`[ap:k7m2qf]`, `ap:K7M2QF` or a bare upper-case six-character core → `[ap:K7M2QF]`; anything else (a UUID, a
-    title, a bare word) → None."""
+    title, a bare word) → None. The one AP codec decides the spelling; the bare-core rule is this caller's own legacy gate."""
     if not isinstance(value, str):
         return None
     text = value.strip()
-    m = _AP.fullmatch(text)
-    if m:
-        return f"[ap:{m[1].upper()}]"
-    if _BARE_AP.fullmatch(text):
-        return f"[ap:{text}]"
+    lowered = text.lower()
+    if lowered.startswith("[ap:") or lowered.startswith("ap:"):
+        return anchor_ids.canonical_ap(text)
+    if len(text) == _BARE_HANDLE_LEN and text.isascii() and text.isalnum() and text.isupper():
+        return anchor_ids.canonical_ap(text)
     return None
 
 
