@@ -1499,7 +1499,10 @@ class Exporter:
 
     def _publish_artifact_manifests(self, rel: Path, paths: list[str]) -> None:
         """Carry one artifact folder into its unit's manifest and the root index (inside the caller's writer.lock);
-        the root manifest is staged only when its bytes changed. A standalone reports/ artifact carries no unit."""
+        the root manifest is staged only when its bytes changed. A standalone reports/ artifact carries no unit.
+        A pre-manifest repository keeps its old commit shape until `oc.sh export manifest-backfill` runs."""
+        if not (self.repo.path / "manifest.json").is_file():
+            return
         ident = rel.name
         prefix = rel.as_posix().rstrip("/") + "/"
         rel_files = sorted(path[len(prefix):] for path in paths if path.startswith(prefix))
