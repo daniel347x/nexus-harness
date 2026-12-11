@@ -118,7 +118,7 @@ def test_at01_complete_projection_and_level_three_alignment():
 
 def test_at02_socket_is_a_record_kind_not_a_result_receipt():
     api = _api()
-    from engine.meta import kinds, records
+    from engine.meta import index, kinds, records
     from engine.store import Store
 
     socket = api.get_record_kind("socket")
@@ -138,6 +138,7 @@ def test_at02_socket_is_a_record_kind_not_a_result_receipt():
     store = Store.memory()
     try:
         records.ensure(store)
+        index.ensure(store)
         findings = []
         born = records.birth_rows(store, lines, nodes={"root": root, "socket": node}, now=1, findings=findings)
         assert not findings
