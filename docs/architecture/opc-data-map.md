@@ -7,7 +7,8 @@ undelivered* and *is this card open*). Neighbouring diagrams keep their own dept
 (`opc-addressing`), [backups](opc-backup.md) (`opc-backup`), [host store](opc-host-store.md), [Neon host](opc-neon-host.md),
 [Desk rulings](opc-desk-rulings.md).
 
-**Drawn from:** committed `origin/main` at `0a974099` (2026-12-10), with live read-only checks of every database named
+**Drawn from:** committed `erd/post-flip-train-s1` at `ef083cd7` (2026-12-10), carrying the `origin/main` baseline at
+`0a974099`, with live read-only checks of every database named
 here on 2026-12-07, the joined W1-G close/release authority delta shown below (R1 engine ledger, R2 host, Syncer and
 App actuators), the post-D-4 Desk cutover (`desk_*` in `engine.sqlite3`, 2026-12-10), and the W1-F2b Room
 Conductor-tenure projection and Manager App C6 observation delta (`Meta._session_view` → `Room._session_data`,
@@ -246,7 +247,8 @@ parent's program or stamped lane for helpers/subagents) with display names from 
 
 `Room` (`scripts/engine/room.py`, read-only verbs over `Store.reader()` plus explicit close/hold commands), `Meta`
 (`Meta._session_view` → `Room._session_data`, projecting `tenure`, `conductor_n`, `is_conductor`, and
-`kind='conductor'` from 6-column `meta_tenures` in registry order across Claude, OpenCode, and Neon while excluding
+`kind='conductor'` from the open `seats_tenures` rows in registry order across Claude, OpenCode, and Neon — Meta keeps
+no tenure table of its own, its index step 9 drops `meta_tenures` — while excluding
 Conductor self-forks and codebook workers and keeping Neon's `role=worker` host wire stamp untouched; plus
 `rules.acting_conductor`, `rules.conductor_now`, `rules.current_conductor`, `oc_common.current_conductor`), and
 `Seats.resolve` (`engine/seats/address.py`) provide the shared three-runtime read layer across Claude, OpenCode, and
@@ -514,7 +516,7 @@ flowchart LR
 | Operations | `~/.local/state/opencode-companion/upgrade-watch/` | latest upgrade check, history, per-version reports | truth (operational) | `oc_upgrade_watch.check` (weekly timer) |
 | Backups | `~/.local/state/opencode-companion/backup/decisions/` (`active/`, `consumed/`, `receipts/`, `shrink-credits.json`) and `E:\WSL-Backup\receipts\{health,alarms,deletes}` | one backup delete/ignore/allowlist decision, shrink credit, health verdict, or domain alarm | truth (90-day retention on consumed/applied) | `backup.decisions`, `backup.engine`, `backup.health`, `backup.vault` |
 | Backups | `engine.sqlite3` `engine_restore_receipts` + `restore-marker.json` (Group N write-before-link) | one consumed or quarantined Group N restore marker receipt | truth (deterministic crash-stable quarantine) | `backup.vault.restore_in_place`, `engine.store.Store.open` |
-| Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_deliveries`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / delivery / mode / sequence witness / counter | truth (W2-B: `commit_ruling`/`finish_run` also commit the ruling's `msg_messages` row in ONE `("desk","msg")` transaction, and delivery reads `message_key`/`delivery_valid`/`project_delivery_state`/`mirror_mail`; `desk_deliveries` stays until W2-C drops it) | `engine.desk` (`oc_desk`), `oc-desk-sweep`; `import-legacy` for the one-time import |
+| Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_deliveries`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / delivery / mode / sequence witness / counter | truth (W2-B: `commit_ruling`/`finish_run` also commit the ruling's `msg_messages` row in ONE `("desk","msg")` transaction, and delivery reads `message_key`/`delivery_valid`/`project_delivery_state`/`mirror_mail`; `desk_deliveries` stays until W2-C drops it; `desk_runs` also carries the Desk proxy round's `proxy_session`, `proxy_round` and `proxy_round_completed`, which `oc_desk.proxy_context` reads) | `engine.desk` (`oc_desk`), `oc-desk-sweep`; `import-legacy` for the one-time import |
 | Desk (pre-D-4 archive) | `nexus-data/memory/archive/rulings-pre-db/` and `desk-modes-pre-db.yaml` | one pre-cutover ruling file / the old modes file | read-only history | none (archived at the D-4 cutover) |
 | Marks | `engine.sqlite3` `mark_*` (`mark_marks`, `mark_tag_defs`, `mark_notes`, `mark_note_parts`, `mark_views`, `mark_history`, `mark_meta`) | one star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session name, note or saved/recent view | truth (no age deletion: an explicit clear/delete only; every version stays in `mark_history`) | `engine.mark.MarkStore` (writes) and `Room` (reads); the retired `ManagerLibrary/app-marks/*.json`, `round-reads/` and `item-favorites/` are one-time import inputs of `oc.sh room mark import-legacy` |
 | Memory | `~/.cache/opencode-companion/memory/index.sqlite3`; `nexus-data/memory/claims/` | one indexed document, chunk, vector, edge / one claim | derived / truth | `oc.sh mem ingest`, claim writer |
@@ -525,10 +527,11 @@ flowchart LR
 
 ## 5. What the slices select
 
-- **`opc-data-map` (23 entry points):** `engine.store.Store`, `Meta.step`, `engine.seats.tenures.bind`,
+- **`opc-data-map` (26 entry points):** `engine.store.Store`, `Meta.step`, `engine.seats.tenures.bind`,
   `oc_launch.bind_row`, the host's `Store.put` and `Store.agy_put`, `oc_history.write_session`,
   `usage_db_turns.ingest_turns`, `usage_db_sources.classify_sessions`, `oc_posture.outside_lane`,
-  `oc_view_usage.run_usage`, `ProgramCards`, `oc_seal_ledger.append`, `MemoryWriter` (`scripts/memory/gitwriter.py`),
+  `oc_view_usage.run_usage`, `ProgramCards`, `ProgRecords` (`scripts/engine/prog/`, sole `prog_*` writer),
+  `engine.desk.Desk` (sole `desk_*` writer), `oc_seal_ledger.append`/`get`/`latest`, `MemoryWriter` (`scripts/memory/gitwriter.py`),
   `oc_export.Exporter`, `engine.seats.queue.admit`, `oc_inbox_agent.log_event`, `oc_doorbell.arm`,
   `oc_strands.sweep`, `SessionPins` (`scripts/oc_pins.py`), `ItemStars` (`transcription-pane/item_stars.py`),
   `RoundReads` (`transcription-pane/round_reads.py`), and `SessionNames` (`transcription-pane/claude_launch.py`).
