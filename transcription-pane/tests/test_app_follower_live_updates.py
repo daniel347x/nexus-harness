@@ -216,6 +216,38 @@ def test_opencode_activity_overlay_and_room_envelopes_without_room_lock(room_app
     assert act["projections"][known]["turn_live"] is True
 
 
+def test_opencode_activity_reuses_follower_room_map_instead_of_requerying_all_cached_ids(room_app, monkeypatch):
+    """1 s activity reads must query Room.sessions_by_id only for active/shell ids, never thousands of idle cached ids."""
+    rig = room_app
+    _migrate_rig(rig)
+    rig.program("BIGPRG")
+    active_sid = execution("opencode", 650)
+    idle_sids = [execution("opencode", 651 + n) for n in range(15)]
+    rig.session(active_sid, program="[ap:BIGPRG]", phase="running")
+    for sid in idle_sids:
+        rig.session(sid, program="[ap:BIGPRG]", phase="done")
+
+    source = NativeSources([native_row(sid, core="BIGPRG") for sid in (active_sid, *idle_sids)],
+                           active=[active_sid])
+    reader = reader_for(rig, source)
+    reader._follow_once()
+    assert len(reader._room_by_id) == 16
+
+    queried_batches = []
+    real_batch = Room.sessions_by_id
+    monkeypatch.setattr(
+        Room, "sessions_by_id",
+        lambda self, ids: (queried_batches.append(list(ids)), real_batch(self, ids))[1],
+    )
+    act = reader.activity()
+    assert act["status"] == "complete"
+    assert queried_batches == [[active_sid]], (
+        f"activity() must only query active/shell ids from Room, not all cached ids: {queried_batches}")
+    assert set(act["projections"]) == {active_sid, *idle_sids}
+    assert act["projections"][active_sid]["phase"] == "running"
+    assert act["projections"][idle_sids[0]]["phase"] == "done"
+
+
 def test_opencode_follower_ignores_claude_telemetry_and_program_changed_without_full_drain(room_app, monkeypatch):
     """Claude/Neon per-session telemetry and program.changed never trigger full 5,000-row OpenCode drains."""
     rig = room_app

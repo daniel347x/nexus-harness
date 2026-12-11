@@ -490,6 +490,7 @@ class OpenCodePrograms:
         self.lock = threading.Lock()
         self.cached: tuple[float, dict] | None = None
         self._room_unknown: frozenset[str] = frozenset()
+        self._room_by_id: dict[str, dict] = {}
         self._running_cores: frozenset[str] = frozenset()  # Room programs running=True, for the week unit rule
         self._room_store_id: tuple[str, int, int] | None = None  # the Room store a successful snapshot came from
         self._healthy_observation_at: float | None = None  # the last published status == 'current' observation's asOf
@@ -786,7 +787,8 @@ class OpenCodePrograms:
                            **({"httpDegraded": http_degraded} if http_degraded else {}),
                            "observation": {"status": status, "asOf": now,
                                            "coverage": {"opencode": state}, "reasons": reasons}},
-                "unknown_ids": unknown_ids, "evidence": opencode_evidence(rows, unknown_ids=unknown_ids),
+                "unknown_ids": unknown_ids, "room_by_id": room_by_id,
+                "evidence": opencode_evidence(rows, unknown_ids=unknown_ids),
                 "full_scan": True, "room_error": None, "running_cores": running_cores,
                 "programs_error": programs_error, "room_store_id": store_id,
             }
@@ -828,12 +830,15 @@ class OpenCodePrograms:
                                           'reasons': [snap['room_error']]}}
                 self.cached = (now, result)
                 self._room_unknown = frozenset()
+                self._room_by_id = {}
                 self._running_cores = frozenset()
                 self._running_key, self._running_handles, self._running_error = None, frozenset(), None
                 return result
             result = snap['result']
             self.cached = (now, result)
             self._room_unknown = snap['unknown_ids']
+            if isinstance(snap.get('room_by_id'), dict):
+                self._room_by_id = dict(snap['room_by_id'])
             self._running_error = snap.get('programs_error')
             if not snap.get('programs_error'):
                 # Only a clean running-program read replaces the cores and its witness; a failed one keeps the prior
@@ -1495,7 +1500,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms._activity_read,
     #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
-    #   comment=Join the fast native activity observation to index-only Room facts for active, shell-owning and cached inventory ids; publish canonical projections separately from native evidence so idle and unknown transitions reach the sidebar without a native fallback.,
+    #   comment=Join the fast native activity observation to index-only Room facts: reuse the follower's Room inventory map for quiet cached ids and query Room.sessions_by_id only for active, shell-owning or uncached ids so 1 s activity ticks never re-query thousands of idle sessions; publish canonical projections separately from native evidence so idle and unknown transitions reach the sidebar without a native fallback.,
     # ]
     def _activity_read(self, limit: float) -> dict:
         deadline = time.monotonic() + limit
@@ -1503,13 +1508,25 @@ class OpenCodePrograms:
             active = self._active_map(min(ACTIVITY_ACTIVE_TIMEOUT, limit))
             ids = sorted(active)
             activity = self._activity_sessions(ids, deadline)
+            live_ids = set(ids) | {r['id'] for r in activity['sessions']}
             with self.lock:
                 cached_ids = [r['id'] for r in (self.cached[1].get('sessions', []) if self.cached else [])]
-            wanted = sorted(set(ids) | set(cached_ids) | {r['id'] for r in activity['sessions']})
-            try:
-                views = self._room_envelopes(wanted)
-            except Exception:  # noqa: BLE001 — absent Room truth is projected unknown, never native busy
-                views = {}
+                follower_views = self._room_by_id
+            wanted = sorted(live_ids | set(cached_ids))
+            if self.room is not None or not follower_views:
+                try:
+                    views = self._room_envelopes(wanted)
+                except Exception:  # noqa: BLE001 — absent Room truth is projected unknown, never native busy
+                    views = {}
+            else:
+                views = {sid: follower_views[sid] for sid in cached_ids if sid in follower_views}
+                fresh_needed = sorted(live_ids | (set(cached_ids) - set(views)))
+                if fresh_needed:
+                    try:
+                        views.update(self._room_envelopes(fresh_needed))
+                    except Exception:  # noqa: BLE001 — absent Room truth stays unknown
+                        for sid in fresh_needed:
+                            views.pop(sid, None)
             wanted = sorted(set(wanted) | {sid for sid in (views or {}) if sid.startswith('ses_')})
             projections = project_turn_truth([{'id': sid} for sid in wanted], views or {})
             return {"schemaVersion": 1, "backend": "opencode", "status": "complete",
