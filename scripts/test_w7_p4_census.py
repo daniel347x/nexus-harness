@@ -137,7 +137,7 @@ def test_fresh_host_projects_memory_native_and_activation_only_when_present(tmp_
     by_id = {row["id"]: row for row in data["lines"]}
     assert by_id["memory:past-grace"]["value"] == (5 if present else None)
     assert (by_id["store:neon-index"].get("native") == {"dbs": 2}) is present
-    assert bool({"H1", "H2", "N1"}.intersection(data["activations"])) is present
+    assert {"H1", "H2", "N1"}.intersection(data["activations"]) == ({"H1", "H2", "N1"} if present else set())
     assert any(call[0] == "health" for call in room.calls)
     assert any(call[0] == "closes" and call[1].get("limit") == 100 for call in room.calls)
 
@@ -226,7 +226,11 @@ def test_backup_success_reads_only_valid_health_v2_tiers(tmp_path, schema):
     }
 
 
-@pytest.mark.parametrize("payload", [None, "{bad JSON", '{"schema": "backup-health/99", "tiers": {}}', '{"schema_version": 1}'])
+@pytest.mark.parametrize("payload", [
+    None, "{bad JSON",
+    '{"schema": "backup-health/99", "tiers": {"15m": {"last_outcome": "ok", "last_good_at": "2026-12-11T12:00:00Z"}}}',
+    '{"schema_version": 1, "tiers": {"15m": {"last_outcome": "ok", "last_good_at": "2026-12-11T12:00:00Z"}}}',
+])
 def test_backup_success_missing_or_wrong_schema_has_no_legacy_fallback(tmp_path, monkeypatch, payload):
     receipts = tmp_path / "receipts"
     receipts.mkdir()

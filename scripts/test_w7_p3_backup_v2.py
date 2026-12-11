@@ -512,6 +512,7 @@ def test_shared_delete_guard_paths_drive_both_enforcers_without_second_lists(tmp
 @pytest.mark.parametrize("fault", ["missing", "unreadable", "malformed", "missing lists"])
 def test_backup_decision_guard_fails_closed_on_broken_shared_config(tmp_path, monkeypatch, fault):
     from backup import catalog, decisions
+    from claude_headless import delete_guard
     config = catalog_fixture(tmp_path, groups=["B"])
     cat = catalog.load_catalog(config)
     target = cat.home / "leftover"
@@ -523,9 +524,10 @@ def test_backup_decision_guard_fails_closed_on_broken_shared_config(tmp_path, mo
         replacement.write_text("{}")
     elif fault == "unreadable":
         replacement.mkdir()
-    for member in vars(decisions).values():
-        if callable(getattr(member, "cache_clear", None)):
-            member.cache_clear()
+    for module in (decisions, delete_guard):
+        for member in vars(module).values():
+            if callable(getattr(member, "cache_clear", None)):
+                member.cache_clear()
     redirect_named_config(monkeypatch, "delete-guard.json", replacement)
     with pytest.raises(decisions.GuardError):
         decisions.create_decision(decisions.DecisionRequest(

@@ -405,18 +405,11 @@ def test_delete_guard_fails_closed_on_missing_or_unreadable_path_declarations(tm
     from claude_headless import delete_guard
     module = importlib.reload(delete_guard)
     path = tmp_path / "delete-guard.json"
-    if fault != "missing":
-        path.write_text(json.dumps(GUARD_PATHS if fault == "unreadable" else {"mode": "enforce"}))
-    monkeypatch.setattr(module, "CONFIG_PATH", path)
     if fault == "unreadable":
-        original = Path.read_text
-
-        def denied(file, *args, **kwargs):
-            if file == path:
-                raise PermissionError("synthetic unreadable declarations")
-            return original(file, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "read_text", denied)
+        path.mkdir()  # Existing, but unreadable as a file through either open or read_text.
+    elif fault == "missing required lists":
+        path.write_text(json.dumps({"mode": "enforce"}))
+    monkeypatch.setattr(module, "CONFIG_PATH", path)
     env = module.Env(home=str(tmp_path / "home"))
     try:
         refusal = module.judge("rm -rf /tmp/w7-config-proof", "/tmp", env)
