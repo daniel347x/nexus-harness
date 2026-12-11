@@ -186,6 +186,69 @@ def test_require_conductor_hold_prints_the_canonical_reason_and_exits_five(engin
     assert capsys.readouterr().err.strip() == f"You are retired: Conductor -003 holds {P}; end your turn."
 
 
+def _caller_identity_shape(sid: str, *, backend: str, number: int) -> dict:
+    """The exact dict `oc_managers.caller_identity()` hands `oc.sh steer` (its session key is `conversation`)."""
+    from oc_managers import identity_of
+    return identity_of({"conversation": sid, "backend": backend, "manager": False, "numbers": []},
+                       {"execution_id": sid, "role": "conductor", "program": P,
+                        "labels": {"registry_n": number}})
+
+
+def test_caller_identity_conversation_is_the_conductor_session_key(engine_dir):
+    """`oc.sh steer --manager` hands the fence caller_identity(): its `conversation` is the session id."""
+    holder = _caller_identity_shape(N, backend="antigravity", number=3)
+    assert holder["conversation"] == N
+    assert not ({"session", "id", "execution_id"} & set(holder))
+    assert conductor_hold_refusal(P, caller=holder) is None
+    require_conductor_hold(P, caller=holder)                    # the active holder passes untouched
+    retired = _caller_identity_shape(C, backend="claude", number=2)
+    assert conductor_hold_refusal(P, caller=retired) == f"You are retired: Conductor -003 holds {P}; end your turn."
+    with pytest.raises(SystemExit) as stop:
+        require_conductor_hold(P, caller=retired)
+    assert stop.value.code == 5
+
+
+@pytest.mark.parametrize("identity", [
+    {"kind": "conductor", "program": P},                            # no session key at all
+    {"kind": "conductor", "program": P, "conversation": ""},        # an empty session identity
+    {"kind": "conductor", "program": P, "conversation": None},      # an unread session identity
+    {"kind": "conductor", "program": P, "conversation": 42},        # not a session id spelling
+])
+def test_a_conductor_identity_without_a_usable_session_still_fails_closed(
+        identity, tmp_path, monkeypatch, capsys):
+    """No usable session identity is never permission, and is refused before the store is even opened."""
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "missing"))
+    with pytest.raises(SystemExit) as stop:
+        require_conductor_hold("[ap:NEW001]", caller=identity)
+    assert stop.value.code == 5
+    assert "the known Conductor has no session identity" in capsys.readouterr().err
+    assert not (tmp_path / "missing").exists()
+
+
+def test_steer_manager_lets_its_caller_identity_conductor_through_and_fences_the_retired(
+        engine_dir, monkeypatch):
+    """The live `oc.sh steer --manager` path: caller_identity()'s `conversation` reaches Room.holds."""
+    import asyncio
+    import oc_steer
+    sent = []
+    monkeypatch.setattr(oc_steer, "read_text_source", lambda *a: "Report the fixture result.")
+    async def manager_send(*a, **kw):
+        sent.append("manager send")
+        return 0
+    monkeypatch.setattr(oc_steer, "run_manager", manager_send)
+    args = oc_steer.build_parser().parse_args(["--manager", "primary", "--asks", "--file", "fixture"])
+    monkeypatch.setattr(oc_steer, "identify",
+                        lambda: _caller_identity_shape(N, backend="antigravity", number=3))
+    assert asyncio.run(oc_steer.run(args)) == 0                 # the active holder reaches the send
+    assert sent == ["manager send"]
+    monkeypatch.setattr(oc_steer, "identify",
+                        lambda: _caller_identity_shape(C, backend="claude", number=2))
+    with pytest.raises(SystemExit) as stop:
+        asyncio.run(oc_steer.run(args))
+    assert stop.value.code == 5
+    assert sent == ["manager send"]                             # the retired Conductor never reaches it
+
+
 @pytest.mark.parametrize("caller", [
     {"session": C, "role": "conductor", "program": P},
     {"id": C, "lifetime_class": "conductor", "program": P},

@@ -169,6 +169,8 @@ def conductor_hold_refusal(program=None, *, session: str | None = None, role: st
     """Fence the caller's bound program, not a possibly brand-new target.
 
     ``caller`` is an already known Room identity or Conductor birth context, not a second reader.
+    Its session identity is read from ``session`` or the identity's own ``session``/``id``/
+    ``execution_id``/``conversation`` key (``caller_identity()`` uses the last).
     Without it, only Room.me/session establishes eligibility. Failure to identify a caller does not
     lock out operators or other roles; failure to verify an identified Conductor always refuses.
     """
@@ -193,7 +195,10 @@ def conductor_hold_refusal(program=None, *, session: str | None = None, role: st
         caller_program = data.get("program")
     if caller_program is None:
         return None
-    caller_sid = session or data.get("session") or data.get("id") or data.get("execution_id")
+    # Every identity spelling the CLIs hand this fence: Room rows use `session`, and
+    # `oc_managers.caller_identity()` (the `oc.sh steer` caller) names it `conversation`.
+    caller_sid = (session or data.get("session") or data.get("id") or data.get("execution_id")
+                  or data.get("conversation"))
     if not isinstance(caller_sid, str) or not caller_sid:
         return _unverifiable(caller_program, "the known Conductor has no session identity")
     return room_hold_refusal(caller_program, caller_sid, role=role)
