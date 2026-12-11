@@ -139,6 +139,9 @@ def room_now(wf):
     records.seals = {f"[ap:{core}]": entry for core, entry in archive.ledger.read().items()}
     store = make_meta_store(programs=[{"handle": f"[ap:{CORE}]", "kind": "quick", "status": "running",
                                        "records": {}}])
+    from engine.mark import MarkStore, schema as mark_schema
+    mark_schema.ensure(store)
+    MarkStore(store, clock=lambda: T0).mark_migrated_for_test(ts=T0)
     meta = Meta(store, None, feeds={"records": records, "claude": MemoryClaude(),
                                     "opencode": MemoryOpenCode(), "journal": MemoryJournal()},
                 clock=lambda: T0)
@@ -180,9 +183,6 @@ def wf(tmp_path, monkeypatch):
             return "sealed", f"sealed {entry.get('sealed_at')} ({entry.get('seal')})"
         return "open", "the seal index holds no seal"
     monkeypatch.setattr(archive.status, "sealed_now", sealed_now)
-    # W5-A removed oc_seal_status.known_cores (Room.programs replaced the Library inventory); the daily archive
-    # still calls it, so the fake this fixture has always supplied is installed even when the name is absent.
-    monkeypatch.setattr(archive.status, "known_cores", lambda: {CORE}, raising=False)
     monkeypatch.setattr(archive, "carry_dir", lambda: tmp_path / "carry")   # never the live carry receipts
     monkeypatch.setenv("OC_ARCHIVE_CUT_SCRY_DIR", str(tmp_path / "scry"))
     monkeypatch.setenv("OC_ARCHIVE_CUT_KEYSTONE_DIR", str(tmp_path / "keystones"))
@@ -650,6 +650,7 @@ def core_over(wf, monkeypatch, claude=()):
     monkeypatch.setattr(Room, 'open', classmethod(lambda cls: SimpleNamespace(
         program=program,
         programs=lambda **kw: Room.over(meta.store, meta=meta).programs(**kw),
+        marks=lambda **kw: room_now(wf).marks(**kw),
         store=SimpleNamespace(close=lambda: None))))
     return meta
 

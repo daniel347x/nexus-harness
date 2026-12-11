@@ -59,6 +59,11 @@ def _seed_at(directory: Path, *, heartbeat_at=None, feeds=()):
     path = directory / 'engine' / 'engine.sqlite3'
     writer = Store.open(path)
     index.ensure(writer)
+    # W5-A's App snapshot reads the program listing's stars and Keeps through Room.marks: a private store here must
+    # be migrated, or every drain fails closed (mark_migration_pending) before it ever reads the listing counters.
+    from engine.mark import MarkStore, schema as mark_schema
+    mark_schema.ensure(writer)
+    MarkStore(writer, clock=lambda: T0).mark_migrated_for_test(ts=T0)
     with writer.write('meta') as tx:
         index.put_program(tx, {'handle': '[ap:PROG01]', 'core': 'PROG01', 'root_id': 'root-1', 'name': 'Program One',
                                'kind': 'quick', 'status': 'running', 'records': {'pause': None}, 'version': 0,
