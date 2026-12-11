@@ -130,9 +130,10 @@ def release_hold_on_record(record, *, ref, decider_obj, now, allow_attested=Fals
     return True, released
 
 
-def write_item(record, reason, *, raised_at, detail=None):
+def write_item(record, reason, *, subtype=None, raised_at, detail=None):
     """Raise at most one open item per existing subject, generation and reason key."""
-    entry = make_item(record['execution_id'], record.get('generation'), reason, raised_at=raised_at, detail=detail)
+    entry = make_item(record['execution_id'], record.get('generation'), reason, subtype=subtype,
+                      raised_at=raised_at, detail=detail)
     for row in record.get('items') or ():
         if row.get('disposed') is None and row.get('key') == entry['key']:
             return False, copy.deepcopy(row)
@@ -285,7 +286,8 @@ class Collector:
             opened = [row for row in card.get('items') or () if row.get('disposed') is None]
             causes += len(opened)
             for row in opened:
-                close_stuck += row.get('reason') == 'close_stuck'
+                reason = row.get('reason')
+                close_stuck += (reason.get('code') if isinstance(reason, dict) else reason) == 'close_stuck'
                 at = row.get('raised_at')
                 if type(at) in (int, float):
                     oldest = at if oldest is None else min(oldest, at)

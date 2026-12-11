@@ -72,6 +72,25 @@ SEND_CODES = ('forgotten', 'operator_force_closed', 'closing', 'unknown', 'accou
 CLOSE_CODES = ('card_behind', 'gone', 'closing', 'owner_uncertain', 'not_ready', 'own_turn', 'pending_input',
                'wake_due', 'retry', 'work_unknown', 'schedule', 'schedule_unknown', 'advisory', 'class_unknown',
                'never_started', 'held', 'not_settled', 'grace')
+CLOSE_ELIGIBILITY_CODES = CLOSE_CODES + ('watched', 'clock_not_supplied')
+BLOCK_CODES = ('observation_unknown', 'forgotten', 'closing', 'process_not_alive', 'process_not_ready',
+               'turn_in_progress', 'turn_unknown', 'episode_open', 'episode_unknown', 'work_unknown', 'work_running',
+               'wake_pending', 'wake_unknown', 'pending_inputs', 'retry', 'recovery', 'not_native_idle',
+               'advisory', 'held', 'watched')
+DIAG_CODES = ('not_card1', 'writer_stalled', 'writer_behind', 'card_stale', 'card_pending', 'card1_missing',
+              'card_unreadable', 'coverage_unavailable', 'forgotten', 'process_starting', 'turn_in_progress',
+              'self_started_turn', 'recovery_pending', 'process_unknown', 'turn_unknown', 'closed_turn_unsettled',
+              'closed_input_unsettled', 'closed_episode_incomplete', 'closed_pending_inputs', 'closed_work_unfinished',
+              'closed_work_unproved', 'background_tasks_running', 'wake_pending', 'not_native_idle', 'pending_inputs',
+              'episode_open', 'work_coverage_unknown', 'wake_unknown', 'episode_failed', 'episode_interrupted',
+              'watched_open', 'collection_blocked', 'collection_refused', 'stalled', 'close_stuck', 'release_stuck',
+              'host_durability_unhealthy', 'work_unknown', 'never_started', 'socket_unresolved', 'hold_orphaned',
+              'work_cut_by_close', 'orphan_descendant', 'defunct_child', 'class_unknown', 'schedule',
+              'schedule_unknown', 'owner_uncertain', 'envelope_unreviewed', 'census', 'infrastructure_error',
+              'quota_halt', 'launch_failed', 'launch_blocked', 'settings_mismatch', 'escalations_pending',
+              'recovery_failed', 'input_undelivered', 'turn_interrupted_by_exit', 'terminal_error', 'model_mismatch',
+              'choices_unverified', 'uncertain_input', 'delivery_incomplete', 'mcp_preload_failed', 'setup_failed',
+              'setup_refused')
 
 CAPS = {'tasks': 20, 'calls': 20, 'holds': 20, 'items': 32}
 CARD_MAX_BYTES = 16 * 1024   # a card is at most 16 KiB
@@ -82,7 +101,7 @@ REF_MAX_CHARS = 200          # a decider's or a hold's reference: one short line
 _UNKNOWN_OF = (('process', 'state', 'unknown', 'owner'), ('turn', 'state', 'unknown', 'turn'),
                ('episode', 'state', 'unknown', 'episode'), ('work', 'coverage', 'unknown', 'work_coverage'),
                ('work', 'wake', 'unknown', 'wake'), ('schedule', 'coverage', 'unknown', 'schedule_coverage'))
-_REASON = re.compile(r'[a-z][a-z0-9_]*(:[^\n]+)?')
+_SUBTYPE = re.compile(r'[a-z][a-z0-9_.-]{0,63}')
 
 
 def _dumps(value):
@@ -156,6 +175,12 @@ def _get(card, group, key, default=None):
     return value.get(key, default) if isinstance(value, dict) else default
 
 
+def _reason_code(entry):
+    """An item's code, from a structured reason or a legacy string."""
+    reason = entry.get('reason') if isinstance(entry, dict) else None
+    return reason.get('code') if isinstance(reason, dict) else reason
+
+
 def _stamp(value):
     """A ``{mono, boot_id, at}`` stamp (settled_since, boundary_at), or None."""
     if not isinstance(value, dict):
@@ -185,23 +210,55 @@ def _decider_or_none(value, what):
     return decider(value.get('kind'), value.get('ref'), attested=value.get('attested', False))
 
 
-def item(subject, generation, reason, *, raised_at, detail=None):
+# @beacon[
+#   id=opc@session_card.reason_obj,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=Builds one closed structured reason: a registered code, an optional parameter subtype, and a JSON detail held to the card bound; refuses colons and unregistered codes so machine identity never hides in prose.,
+# ]
+def reason_obj(code, *, subtype=None, detail=None, allowed=None):
+    """One closed machine reason: ``{code, subtype, detail}`` and nothing else (H19 P4).
+
+    ``code`` is a closed code from ``allowed`` when one is supplied and never carries a colon; ``subtype`` is the
+    optional closed parameter (``own_turn``, ``background_level_unknown``) and never carries a colon; ``detail`` is a
+    small JSON value held to ``DETAIL_MAX_BYTES``. A reason's identity is only its code and subtype; display prose is
+    never stored here.
+    """
+    if not isinstance(code, str) or not code or ':' in code:
+        raise ValueError(f"a reason's code is one closed code, never with ':': {code!r}")
+    if allowed is not None and code not in allowed:
+        raise ValueError(f"a reason's code is one of {allowed!r}, not {code!r}")
+    if subtype is not None:
+        if not isinstance(subtype, str) or ':' in subtype or not _SUBTYPE.fullmatch(subtype):
+            raise ValueError(f"a reason's subtype is a short lowercase parameter, never with ':': {subtype!r}")
+    if detail is not None:
+        if _size(detail) > DETAIL_MAX_BYTES:
+            raise ValueError(f"a reason's detail is at most {DETAIL_MAX_BYTES} bytes")
+        json.dumps(detail)
+    return {'code': code, 'subtype': subtype, 'detail': copy.deepcopy(detail)}
+
+
+def item(subject, generation, reason, *, subtype=None, raised_at, detail=None):
     """One item (seam 3, the producer's shape): ``{key, reason, raised_at, detail, disposed}`` with ``key`` the JSON
-    array ``[subject, generation, reason]``. ``reason`` is a catalogue code, a parametrized one carrying its parameter
-    after a colon (``collection_refused:no_settings_readback``); ``detail`` a small object of at most 2 KiB; ``disposed``
-    starts None and is only ever set by :func:`end_item`."""
+    array ``[subject, generation, {'code', 'subtype'}]``. ``reason`` is a closed ``DIAG_CODES`` code or a reason object
+    already built by :func:`reason_obj`; a colon-packed ``'code:parameter'`` string is refused, and the parameter rides
+    in ``subtype`` instead. ``detail`` stays a separate display field; ``disposed`` starts None and is only ever set by
+    :func:`end_item`."""
     if not isinstance(subject, str) or not subject:
         raise ValueError("an item's subject is a session id or another nonempty name")
     if generation is not None and type(generation) is not int:
         raise ValueError("an item's generation is an int or None")
-    if not isinstance(reason, str) or not _REASON.fullmatch(reason) or len(reason) > REF_MAX_CHARS:
-        raise ValueError(f"an item's reason is a code, optionally ':parameter', one line: {reason!r}")
+    if isinstance(reason, dict):
+        value = reason_obj(reason.get('code'), subtype=subtype if subtype is not None else reason.get('subtype'),
+                           allowed=DIAG_CODES)
+    else:
+        value = reason_obj(reason, subtype=subtype, allowed=DIAG_CODES)
     if _number(raised_at) is None:
         raise ValueError("an item's raised_at is a wall time")
     if detail is not None and _size(detail) > DETAIL_MAX_BYTES:
         raise ValueError(f"an item's detail is at most {DETAIL_MAX_BYTES} bytes")
-    return {'key': [subject, generation, reason], 'reason': reason, 'raised_at': raised_at,
-            'detail': copy.deepcopy(detail), 'disposed': None}
+    return {'key': [subject, generation, {'code': value['code'], 'subtype': value['subtype']}], 'reason': value,
+            'raised_at': raised_at, 'detail': copy.deepcopy(detail), 'disposed': None}
 
 
 def end_item(entry, *, at):
@@ -212,6 +269,40 @@ def end_item(entry, *, at):
     ended = copy.deepcopy(entry)
     ended['disposed'] = {'by': decider('collector', 'cause_gone', attested=True), 'how': 'cause_gone', 'at': at}
     return ended
+
+
+def normalize_legacy_reason(raw, *, allowed=DIAG_CODES):
+    """HISTORICAL-ARCHIVE ONLY: convert a pre-cutover ``'code:parameter'`` reason string.
+
+    This is the one colon split in the module and it is never called by a live assessment, item, close or watch path
+    (the P6 guard enforces that); it exists so closed pre-cutover snapshots can still be read.
+    """
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("a legacy reason is one nonempty 'code' or 'code:parameter' string")
+    if ':' in raw:
+        code, _, subtype = raw.partition(':')
+        subtype = subtype or None
+    else:
+        code, subtype = raw, None
+    return reason_obj(code, subtype=subtype, allowed=allowed)
+
+
+def normalize_legacy_item(entry):
+    """HISTORICAL-ARCHIVE ONLY: rebuild one pre-cutover item with a structured reason and key slot."""
+    if not isinstance(entry, dict):
+        raise ValueError('a legacy item is an item dict')
+    key = entry.get('key')
+    if not isinstance(key, list) or len(key) != 3:
+        raise ValueError('a legacy item key is a three-slot list')
+    raw = entry.get('reason')
+    if not isinstance(raw, str):
+        raw = key[2]
+    value = (normalize_legacy_reason(raw) if isinstance(raw, str) else
+             reason_obj(raw.get('code'), subtype=raw.get('subtype'), allowed=DIAG_CODES))
+    out = copy.deepcopy(entry)
+    out['key'] = [key[0], key[1], {'code': value['code'], 'subtype': value['subtype']}]
+    out['reason'] = value
+    return out
 
 
 def add_item(items, entry):
@@ -517,7 +608,10 @@ def _hold_row(row):
 def _item_row(row):
     if not isinstance(row, dict) or not isinstance(row.get('key'), list) or len(row['key']) != 3:
         raise ValueError('card/1 items are item shapes')
-    entry = item(row['key'][0], row['key'][1], row['key'][2], raised_at=row.get('raised_at'),
+    slot = row['key'][2]
+    if isinstance(slot, str) and ':' in slot:
+        slot = normalize_legacy_item(row)['reason']
+    entry = item(row['key'][0], row['key'][1], slot, raised_at=row.get('raised_at'),
                  detail=row.get('detail'))
     disposed = row.get('disposed')
     if disposed is not None:
@@ -828,77 +922,140 @@ def _plural(count, word):
     return f"{count} {word}{'' if count == 1 else 's'}"
 
 
-def phase_reasons(card):
-    """The plain-words reasons for the rule :func:`phase` matched (``TurnEnd.reasons``); ``done`` has none."""
+# @beacon[
+#   id=opc@session_card.phase_reason_codes,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=The structured producer behind the phase display: one closed DIAG reason per fact of the rule _phase matched, carrying tick counts, counts and fault text in detail so the English renderer needs no second phase read.,
+# ]
+def phase_reason_codes(card):
+    """The structured reasons for the rule :func:`_phase` matched (``done`` has none)."""
     rule = _phase(card)[1]
     reasons = []
     if rule == 1:
         writer = card.get('writer') if isinstance(card, dict) and isinstance(card.get('writer'), dict) else {}
         if not isinstance(card, dict) or card.get('format') != FORMAT:
-            reasons.append('the card is not card/1')
+            reasons.append(reason_obj('not_card1', allowed=DIAG_CODES))
         if writer.get('stalled') is True:
-            reasons.append(f"the card's writer has not ticked for {writer.get('tick_age_ms')} ms")
+            reasons.append(reason_obj('writer_stalled', detail={'tick_age_ms': writer.get('tick_age_ms')},
+                                      allowed=DIAG_CODES))
         if writer.get('behind') is True:
-            reasons.append('the stored card is behind its record')
+            reasons.append(reason_obj('writer_behind', allowed=DIAG_CODES))
     elif rule == 2:
-        reasons.append('the session was forgotten (its records were deleted)')
+        reasons.append(reason_obj('forgotten', allowed=DIAG_CODES))
     elif rule == 3:
-        reasons.append('the native process is starting')
+        reasons.append(reason_obj('process_starting', allowed=DIAG_CODES))
     elif rule == 4:
-        reasons.append('a turn the runtime started by itself is in progress'
-                       if _get(card, 'turn', 'started_by') == 'runtime' else 'its own turn is in progress')
+        reasons.append(reason_obj('self_started_turn' if _get(card, 'turn', 'started_by') == 'runtime'
+                                  else 'turn_in_progress', allowed=DIAG_CODES))
     elif rule == 5:
-        reasons.append('a scheduled recovery is pending')
+        reasons.append(reason_obj('recovery_pending', allowed=DIAG_CODES))
     elif rule == 6:
         if _get(card, 'process', 'state') == 'unknown':
-            reasons.append('process ownership is unknown')
+            reasons.append(reason_obj('process_unknown', allowed=DIAG_CODES))
         if _get(card, 'turn', 'state') == 'unknown':
-            reasons.append('the turn state is unknown')
+            reasons.append(reason_obj('turn_unknown', allowed=DIAG_CODES))
     elif rule == 7:
         if _get(card, 'turn', 'state') != 'idle':
-            reasons.append('the process closed with its turn never settled')
+            reasons.append(reason_obj('closed_turn_unsettled', allowed=DIAG_CODES))
         episode = _get(card, 'episode', 'state')
         if episode == 'open':
-            reasons.append('the process closed with its input never settled')
+            reasons.append(reason_obj('closed_input_unsettled', allowed=DIAG_CODES))
         elif episode != 'closed':
-            reasons.append('the process closed without completing an episode')
+            reasons.append(reason_obj('closed_episode_incomplete', allowed=DIAG_CODES))
         pending = _count(_get(card, 'work', 'pending_inputs'))
         if pending:
-            reasons.append(f"the process closed with {_plural(pending, 'input')} never settled")
+            reasons.append(reason_obj('closed_pending_inputs', detail={'count': pending}, allowed=DIAG_CODES))
         wake = _get(card, 'work', 'wake')
         if (_count(_get(card, 'work', 'running')) > 0 or wake == 'pending'
                 or _get(card, 'work', 'native_idle') is False):
-            reasons.append('the process closed with background work or a wake unfinished')
+            reasons.append(reason_obj('closed_work_unfinished', allowed=DIAG_CODES))
         unknown = card.get('unknown') if isinstance(card.get('unknown'), (list, tuple, set)) else ()
         if (_get(card, 'work', 'coverage') == 'unknown' or wake == 'unknown') and 'observation_pending' not in unknown:
-            reasons.append('the process closed with unproved work coverage')
+            reasons.append(reason_obj('closed_work_unproved', allowed=DIAG_CODES))
     elif rule == 8:
         running = _count(_get(card, 'work', 'running'))
         if running:
-            reasons.append(f"{_plural(running, 'background task')} running")
+            reasons.append(reason_obj('background_tasks_running', detail={'count': running}, allowed=DIAG_CODES))
         if _get(card, 'work', 'wake') == 'pending':
-            reasons.append('a background wake-up turn is due')
+            reasons.append(reason_obj('wake_pending', allowed=DIAG_CODES))
         if _get(card, 'work', 'native_idle') is False:
-            reasons.append('the native runtime is not idle')
+            reasons.append(reason_obj('not_native_idle', allowed=DIAG_CODES))
         pending = _count(_get(card, 'work', 'pending_inputs'))
         if pending:
-            reasons.append(f"{_plural(pending, 'input')} pending")
+            reasons.append(reason_obj('pending_inputs', detail={'count': pending}, allowed=DIAG_CODES))
         if _get(card, 'episode', 'state') == 'open':
-            reasons.append('the episode is still open')
+            reasons.append(reason_obj('episode_open', allowed=DIAG_CODES))
     elif rule == 9:
         if _get(card, 'work', 'coverage') == 'unknown':
-            reasons.append('which work is running is unknown')
+            reasons.append(reason_obj('work_coverage_unknown', allowed=DIAG_CODES))
         if _get(card, 'work', 'wake') == 'unknown':
-            reasons.append('whether a wake-up turn is due is unknown')
+            reasons.append(reason_obj('wake_unknown', allowed=DIAG_CODES))
     elif rule == 10:
         outcome = _get(card, 'episode', 'outcome')
         if outcome in ('failed', 'interrupted'):
-            reasons.append(f'the last episode {outcome}')
+            reasons.append(reason_obj('episode_failed' if outcome == 'failed' else 'episode_interrupted',
+                                      allowed=DIAG_CODES))
         for fault in card.get('faults') or ():
             detail = fault.get('detail') if isinstance(fault, dict) else None
             code = fault.get('code') if isinstance(fault, dict) else None
-            reasons.append(f'{code}: {detail}' if isinstance(detail, str) and detail else str(code))
+            if isinstance(code, str) and code in DIAG_CODES:
+                reasons.append(reason_obj(code, detail={'fault': detail} if isinstance(detail, str) and detail else None,
+                                          allowed=DIAG_CODES))
     return reasons
+
+
+_PHASE_PROSE = {
+    'not_card1': 'the card is not card/1',
+    'forgotten': 'the session was forgotten (its records were deleted)',
+    'process_starting': 'the native process is starting',
+    'turn_in_progress': 'its own turn is in progress',
+    'self_started_turn': 'a turn the runtime started by itself is in progress',
+    'recovery_pending': 'a scheduled recovery is pending',
+    'process_unknown': 'process ownership is unknown',
+    'turn_unknown': 'the turn state is unknown',
+    'closed_turn_unsettled': 'the process closed with its turn never settled',
+    'closed_input_unsettled': 'the process closed with its input never settled',
+    'closed_episode_incomplete': 'the process closed without completing an episode',
+    'closed_work_unfinished': 'the process closed with background work or a wake unfinished',
+    'closed_work_unproved': 'the process closed with unproved work coverage',
+    'writer_behind': 'the stored card is behind its record',
+    'background_tasks_running': 'background tasks are running',
+    'wake_pending': 'a background wake-up turn is due',
+    'not_native_idle': 'the native runtime is not idle',
+    'episode_open': 'the episode is still open',
+    'work_coverage_unknown': 'which work is running is unknown',
+    'wake_unknown': 'whether a wake-up turn is due is unknown',
+    'episode_failed': 'the last episode failed',
+    'episode_interrupted': 'the last episode interrupted',
+}
+
+
+def _phase_prose(reason):
+    """One English line for one structured phase reason; display never re-reads the card."""
+    code, detail = reason['code'], reason.get('detail')
+    if code == 'writer_stalled':
+        tick = detail.get('tick_age_ms') if isinstance(detail, dict) else None
+        return f"the card's writer has not ticked for {tick} ms"
+    if code == 'closed_pending_inputs':
+        return f"the process closed with {_plural(_count(detail.get('count') if isinstance(detail, dict) else 0), 'input')} never settled"
+    if code == 'background_tasks_running':
+        return f"{_plural(_count(detail.get('count') if isinstance(detail, dict) else 0), 'background task')} running"
+    if code == 'pending_inputs':
+        return f"{_plural(_count(detail.get('count') if isinstance(detail, dict) else 0), 'input')} pending"
+    prose = _PHASE_PROSE.get(code)
+    if prose is not None:
+        return prose
+    fault = detail.get('fault') if isinstance(detail, dict) else None
+    return f'{code}: {fault}' if isinstance(fault, str) and fault else code
+
+
+def phase_reasons(card):
+    """The plain-words reasons for the rule :func:`phase` matched (``TurnEnd.reasons``); ``done`` has none.
+
+    Rendering reads only :func:`phase_reason_codes`; each reason's ``detail`` carries the numbers the prose shows.
+    """
+    return [_phase_prose(reason) for reason in phase_reason_codes(card)]
 
 
 # @beacon[
@@ -1104,7 +1261,7 @@ def collection_bound(card: dict | None, code: str | None) -> int | None:
     """The collection deadline's span, never an age read; unknown collection evidence uses the class grace."""
     card = card if isinstance(card, dict) else {}
     if code == 'own_turn':
-        if any(row.get('reason') == 'self_started_turn' and row.get('disposed') is None
+        if any(_reason_code(row) == 'self_started_turn' and row.get('disposed') is None
                for row in card.get('items') or ()):
             return None
         busy = (_get(card, 'turn', 'state') == 'in_progress'
@@ -1142,12 +1299,13 @@ def _settlement_blockers(card, watched_count):
         ('recovery', bool(_get(card, 'work', 'recovery'))),
         ('not_native_idle', _get(card, 'work', 'native_idle') is not True),
     ]
-    blockers = [code for code, fails in tests if fails]
-    blockers.extend(f'advisory:{code}' for code in _get(card, 'work', 'advisories', []) or ())
+    blockers = [reason_obj(code, allowed=BLOCK_CODES) for code, fails in tests if fails]
+    blockers.extend(reason_obj('advisory', subtype=code, allowed=BLOCK_CODES)
+                    for code in _get(card, 'work', 'advisories', []) or ())
     if _open_hold(card):
-        blockers.append('held')
+        blockers.append(reason_obj('held', allowed=BLOCK_CODES))
     if watched_count:
-        blockers.append('watched')
+        blockers.append(reason_obj('watched', allowed=BLOCK_CODES))
     return blockers
 
 
@@ -1175,7 +1333,7 @@ def _close_eligibility(card, context, watched_count):
 #   id=opc@assess,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Pure six-group assessment of thirteen orthogonal facts from card/1 and explicit context, including the card's launch prompt-drift labels as evidence; unknown coverage masks stored phase reasons while preserving writer currency reasons, never becomes idle or authorized, and reads no process or clock.,
+#   comment=Pure six-group assessment of thirteen orthogonal facts from card/1 and explicit context, including the card's launch prompt-drift labels as evidence; unknown coverage masks stored phase reasons while preserving writer currency reasons, never becomes idle or authorized, and reads no process or clock; send admission, settlement blockers and diagnostics are closed reason objects.,
 # ]
 def assess(card: dict | None, *, context: dict | None = None,
            observed_at: float | None = None, now: float | None = None) -> dict:
@@ -1203,7 +1361,8 @@ def assess(card: dict | None, *, context: dict | None = None,
     ph = 'unknown' if unknown else effective_phase(card, watched_count=watched)
     state, reason = (None, None) if unknown else lifecycle_state(
         card, archived=bool(ctx.get('archived')), fresh_socket_gone=bool(ctx.get('fresh_socket_gone')))
-    blockers = ['observation_unknown'] if unknown else _settlement_blockers(card, watched)
+    blockers = ([reason_obj('observation_unknown', allowed=BLOCK_CODES)] if unknown
+                else _settlement_blockers(card, watched))
     advisories = list(raw_advisories) if isinstance(raw_advisories, (list, tuple)) else []
     eligibility = ({'eligible': None, 'code': 'card_behind', 'advisory_detail': [], 'eligible_at': None}
                    if unknown else _close_eligibility(card, ctx, watched))
@@ -1211,7 +1370,8 @@ def assess(card: dict | None, *, context: dict | None = None,
     send = may_send(basis, only_if_idle=ctx.get('only_if_idle', True),
                     bg_prompt_supported=ctx.get('bg_prompt_supported'))
     send_status = ('admitted' if send['ok'] else 'busy' if send['code'] in (
-        'own_turn', 'pending_input', 'wake_due', 'retry', 'bg_rpc_open', 'episode_open') else f"refused:{send['code']}")
+        'own_turn', 'pending_input', 'wake_due', 'retry', 'bg_rpc_open', 'episode_open') else 'refused')
+    send_reason = None if send['code'] is None else reason_obj(send['code'], allowed=SEND_CODES)
     process = _get(c, 'process', 'state', 'unknown')
     process_kept = (None if unknown or process == 'unknown' else
                     True if process in ('starting', 'alive', 'draining') else
@@ -1231,9 +1391,19 @@ def assess(card: dict | None, *, context: dict | None = None,
             release['state'] = close_row['state']
     codes = []
     if eligibility['eligible'] is False and (bound is not None or eligibility['code'] == 'advisory'):
-        codes.append(f"collection_blocked:{eligibility['code']}")
-    codes += [f'writer_{key}' for key in ('stalled', 'behind') if writer.get(key) is True]
-    codes += [f['code'] for f in faults if isinstance(f, dict) and isinstance(f.get('code'), str)]
+        codes.append(reason_obj('collection_blocked', subtype=eligibility['code'], allowed=DIAG_CODES))
+    codes += [reason_obj('writer_' + key, detail={'tick_age_ms': writer.get('tick_age_ms')} if key == 'stalled' else None,
+                         allowed=DIAG_CODES)
+              for key in ('stalled', 'behind') if writer.get(key) is True]
+    codes += [reason_obj(f['code'], allowed=DIAG_CODES) for f in faults
+              if isinstance(f, dict) and isinstance(f.get('code'), str) and f['code'] in DIAG_CODES]
+    unique, seen = [], set()
+    for reason in codes:
+        identity = (reason['code'], reason['subtype'])
+        if identity not in seen:
+            seen.add(identity)
+            unique.append(reason)
+    codes = unique
     reasons = phase_reasons(None if malformed else card) if malformed or _not_current(card) or not unknown else []
     if coverage in ('silent', 'not_offered', 'not_indexed', 'unknown'):
         reasons.append(f'backend coverage is {coverage}')
@@ -1261,11 +1431,11 @@ def assess(card: dict | None, *, context: dict | None = None,
                  'settled': None if unknown else not blockers, 'settlement_blockers': blockers,
                  'advisories': advisories, 'watched_count': watched,
                  'recoverable': None if unknown else bool(_get(c, 'work', 'recovery')),
-                 'can_receive_now': {'status': send_status, **send},
+                 'can_receive_now': {'status': send_status, **send, 'reason': send_reason},
                  'authored_landing': copy.deepcopy(ctx.get('landing')) if isinstance(ctx.get('landing'), dict) else None},
         'collection': {'close_state': _get(c, 'close', 'state', 'unknown'), 'close_eligibility': eligibility,
                        'collection_bound': bound, 'close_admission': copy.deepcopy(admission), 'release': release},
-        'diagnostics': {'codes': list(dict.fromkeys(codes)), 'reasons': reasons,
+        'diagnostics': {'codes': codes, 'reasons': reasons,
                         'stuck': bool((admission or {}).get('state') in ('close_stuck', 'release_stuck')
                                       or release['state'] == 'release_stuck'),
                         'health': copy.deepcopy(ctx.get('holder')) if isinstance(ctx.get('holder'), dict) else None},
