@@ -243,6 +243,7 @@ from oc_client import (  # noqa: E402  — the one OpenCode client
 from oc_binding import row_session_id  # noqa: E402  — a registry row's binding, OpenCode or Claude (D4)
 from oc_claude_view import agy_messages, is_agy_id, is_claude_id, phase_note  # noqa: E402  — Claude/Neon sessions in OpenCode's shapes
 from oc_claude_view import messages as claude_messages  # noqa: E402
+from engine.store import ProgNotMigrated  # noqa: E402  — the prog cutover gate the card probe fails closed on
 from oc_ledger import counts as ledger_counts, has_ledger_tag  # noqa: E402  — the one Ledger reader, shared with `session ledgers`
 from workflowy_invocation import (  # noqa: E402
     REPLY_TOO_LARGE,
@@ -2545,7 +2546,12 @@ def main(argv: list[str] | None = None) -> None:
         and not args.verify_programs
     if args.program and not (args.wait_on or args.title or args.sid or args.recent or args.running):
         # A Manager fork's result page has its own view, found by title before the program path.
-        pages = asyncio.run(result_view_targets(args.program, no_workflowy=args.no_workflowy))
+        try:
+            pages = asyncio.run(result_view_targets(args.program, no_workflowy=args.no_workflowy))
+        except ProgNotMigrated:
+            # The card probe reads prog_records, which fails closed before the cutover: no page is named here, and
+            # the program path below answers the same gate with its own exit 75.
+            pages = []
         if pages:
             if len(pages) != len(args.program):
                 ap.error("a fork's result page is viewed on its own: name it without programs beside it")
