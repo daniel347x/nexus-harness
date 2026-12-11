@@ -64,7 +64,6 @@ FORK_BATCH = 3                        # [ap:1AJIEE] §6.6: the default fork_batc
 FORK_WAIT_S = 540                     # one bounded observation of a running fork or a busy base (the existing bound)
 ATTEMPTS = 2                          # §6.5: one automatic retry of a definite failed fork, never a third
 CLAUDE_VARIANTS = ("low", "medium", "high", "xhigh", "max")
-PAGE_LINE = re.compile(r"CONDUCTOR PAGE\s*·\s*(\[ap:[A-Za-z0-9]+\])")
 LAUNCHER = Path(__file__).resolve().parents[2] / "oc.sh"
 
 # Seams (production leaves every one None): the native and Workflowy reads a test controls by module attribute.
@@ -684,7 +683,7 @@ class ForkLane:
     #   id=engine-sb@ForkLane.step_action,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The handling action's chain (contract 1AJIEE §§6.4–6.6), one durable phase at a time in U2's child: packet, arm and proof, P2's door, one bounded observation of the fork, its CONDUCTOR PAGE validated by U1's own parser, U1's execute_step once, one keyed digest delta, the episodes settled (U2's warmth reconciler releasing a closed watch's claim and retaining the page's new ones) and the named or fork_batch wake; the packet is P4's packet_material against the base's recorded inventory; a queued action waits behind its program's head. Definite failures retry once, then go to the base; unknowns keep their identity.,
+    #   comment=The handling action's chain (contract 1AJIEE §§6.4–6.6), one durable phase at a time in U2's child: packet, arm and proof, P2's door, one bounded observation of the fork, its registered return page (`sb_actions.return_page_ap` via `fork-register-page`) read from the action row, U1's execute_step once, one keyed digest delta, the episodes settled (U2's warmth reconciler releasing a closed watch's claim and retaining the page's new ones) and the named or fork_batch wake; the packet is P4's packet_material against the base's recorded inventory; a queued action waits behind its program's head. Definite failures retry once, then go to the base; unknowns keep their identity.,
     # ]
     def step_action(self, row: dict, act, *, now=None) -> str:
         row = _row(self.store, row["id"]) or row
@@ -973,11 +972,13 @@ class ForkLane:
         calls = self._calls(native)
         self._attempt_update(row, attempt, call_ids=calls, call_ids_gap=None if calls is not None else
                              "unavailable: no paid-call join was read for this fork")
-        found = PAGE_LINE.findall(seen.get("final") or "")
-        if seen.get("phase") == "ended" and found:
-            self._phase(row, "page", page=found[-1], page_attempt=attempt)
-            return True, f"attempt {attempt} wrote {found[-1]}"
-        why = "the fork ended without a CONDUCTOR PAGE line" if seen.get("phase") == "ended" else \
+        fresh = _row(self.store, row["id"]) or row
+        registered = fresh.get("return_page_ap")
+        if seen.get("phase") == "ended" and registered:
+            page_attempt = fresh.get("return_page_attempt") or attempt
+            self._phase(row, "page", page=registered, page_attempt=page_attempt)
+            return True, f"attempt {attempt} registered {registered}"
+        why = "the fork ended without registering its return page via fork-register-page" if seen.get("phase") == "ended" else \
             f"the fork's turn {seen.get('phase')}: {(seen.get('final') or '').strip()[:160]}"
         return self._attempt_done(row, act, attempt, "failed", why)
 

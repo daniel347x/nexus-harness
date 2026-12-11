@@ -12,6 +12,8 @@
     oc.sh switchboard return-message --file ABSOLUTE_JSON_PATH          # the question boundary's digest snapshot
     oc.sh switchboard return-message-receipt --file ABSOLUTE_JSON_PATH  # its native outcome: take that snapshot
     oc.sh switchboard return-fork-proof --id ACTION_ID --attempt N --candidate KEY [--json]   # U3's return proof (internal)
+    oc.sh switchboard fork-register-page --action-id ACTION_ID --page "[ap:PAGE]" [--attempt N] [--session SID] [--json]
+        # a return-triggered fork registers the page it wrote; the same page again is a no-op, another page is refused
 
 U2's verbs (contract [ap:YTGG90] §5.3) exit 0 acknowledged (or an existing identical receipt) · 2 malformed or
 conflicting input (nothing written) · 3 an incomplete or unknown effect, its receipt naming what exists and that the
@@ -333,6 +335,12 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--json", action="store_true")
     manual = sub.add_parser("return-fork-manual", help="the adopted manual fork's internal engine boundary")
     manual.add_argument("--file", required=True, help="the manual door's request file")
+    frp = sub.add_parser("fork-register-page", help="register a return-triggered Conductor fork's written return page")
+    frp.add_argument("--action-id", required=True, type=int, help="the engine's action row id")
+    frp.add_argument("--page", required=True, help='the return page handle, "[ap:PAGE]"')
+    frp.add_argument("--attempt", type=int, help="optional attempt number (>= 1)")
+    frp.add_argument("--session", help="optional fork session id")
+    frp.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
     # W2-B P8: every board this CLI builds commits its wakes on the injected mailbox (Guard 2: the mailbox is
@@ -357,6 +365,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.verb == "return-fork-proof":
             return _return_fork_proof(sb, a)
+        if a.verb == "fork-register-page":
+            got = sb.register_fork_page(a.action_id, a.page, attempt=a.attempt, session=a.session)
+            if a.json:
+                print(json.dumps({"action_id": got["id"], "return_page_ap": got["return_page_ap"],
+                                  "return_page_attempt": got["return_page_attempt"],
+                                  "return_page_session": got["return_page_session"],
+                                  "return_page_at": got["return_page_at"]}, ensure_ascii=False, default=str))
+            else:
+                print(f"📄 action {got['id']} registered return page {got['return_page_ap']}")
+            return 0
         if a.verb == "return-status":
             got = sb.returns.status(a.program)
             print(json.dumps(got, ensure_ascii=False, default=str, indent=1) if a.json else

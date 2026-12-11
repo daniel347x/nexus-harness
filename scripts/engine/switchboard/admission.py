@@ -57,12 +57,12 @@ def _running(program: str, roles: list) -> int:
 #   id=engine-sb@admission,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Read commitment admission through SQLite-backed closure and line policy plus existing queue and band readers. Unknown authority fails without a keeper Workflowy closure read; helper selection still delegates to the launcher's shared step_down.,
+#   comment=Read commitment admission through SQLite-backed closure and line policy plus existing queue and band readers, with a helper's identity and model pin read strictly from its typed commitment columns (seat_kind, parent_seat, model_pinned, pinned_model: zero argv sniffing). Unknown authority fails without a keeper Workflowy closure read; helper selection still delegates to the launcher's shared step_down.,
 # ]
 def read(commitment: dict) -> tuple[bool, str]:
     """(ok, what it read) for one commitment (its ``program`` and ``agent``); any unreadable fact fails, named, the
     program's recorded allocator line included. A helper commitment reads the same by-room or closed-family rung its
-    start will choose, naming a move; an explicit --model is not an ordinary by-room request."""
+    start will choose, naming a move; an explicit pinned model is not an ordinary by-room request."""
     program, agent = commitment.get("program"), commitment.get("agent")
     from oc_posture import QUEUE_PAGE, parse_queue
     from oc_seat_posture import DEEPSEEK_POOLS, call_families, closed_families, family_of, read_bands, seat_model
@@ -97,8 +97,10 @@ def read(commitment: dict) -> tuple[bool, str]:
     bands, at, why = read_bands()
     if bands is None:
         return False, f"the families' bands could not be read ({why})"
-    command = commitment.get("command") or []
-    fixed = any(str(arg) == "--model" or str(arg).startswith("--model=") for arg in command)
+    fixed = bool(commitment.get("model_pinned"))
+    if fixed and commitment.get("pinned_model"):
+        model = str(commitment["pinned_model"])
+        family = family_of(model, call_families()) or family
     if _helper(commitment) and (named or family in DEEPSEEK_POOLS and (not fixed or company_facing(program))):
         try:
             rung = _step_down(agent, model, closure.families, program, bands=bands)
@@ -128,10 +130,8 @@ def read(commitment: dict) -> tuple[bool, str]:
 
 
 def _helper(commitment: dict) -> bool:
-    """A helper commitment: its command starts a quick helper (``--helper``, or ``--parent-seat`` naming its lead)."""
-    argv = commitment.get("command")
-    return isinstance(argv, list) and any(
-        str(a) in ("--helper", "--parent-seat") or str(a).startswith("--parent-seat=") for a in argv)
+    """A helper commitment, read strictly from its typed commitment columns."""
+    return commitment.get("seat_kind") == "helper" or bool(commitment.get("parent_seat"))
 
 
 def _step_down(agent: str | None, model: str | None, closed: set, program: str | None, *, bands=None):

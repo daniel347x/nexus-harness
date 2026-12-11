@@ -47,6 +47,8 @@ import time
 
 from ..meta.rules import (CAUSES, HUMAN_POINTER, MANAGER_SENDERS, NOTICE_SENDERS, PEER_SENDERS,  # noqa: F401
                           RESUME_KINDS, backend_of, cause, open_waits, reanchor)   # Meta's rules (VXED27 §6; U04)
+from anchor_ids import parse_handle
+from ..seats.address import parse_address
 from ..seats.policy import LOG_ONLY as LOG_ONLY_CLASS   # the delivery table's class: journalled, never rung
 from ..store import ProgNotMigrated, Store
 from . import death
@@ -72,6 +74,42 @@ SCHEMA = (
      "conductor_notice_id TEXT, "
      "conductor_notified_at REAL, "
      "manager_escalated_at REAL)",),
+    # 4 · W6-Engine-Typed P6: typed owner/target columns + unique live partial index + backfill
+    ("ALTER TABLE sb_watches ADD COLUMN owner_kind TEXT NULL "
+     "CHECK(owner_kind IS NULL OR owner_kind IN ('manager','program','session'))",
+     "ALTER TABLE sb_watches ADD COLUMN owner_ref TEXT NULL",
+     "ALTER TABLE sb_watches ADD COLUMN target_kind TEXT NULL "
+     "CHECK(target_kind IS NULL OR target_kind IN ('session','socket','series','program'))",
+     "ALTER TABLE sb_watches ADD COLUMN target_ref TEXT NULL",
+     "UPDATE sb_watches SET "
+     "owner_kind = CASE "
+     "WHEN lower(trim(owner)) = 'manager' THEN 'manager' "
+     "WHEN lower(trim(owner)) LIKE 'program:%' OR lower(trim(owner)) LIKE 'conductor:%' THEN 'program' "
+     "WHEN lower(trim(owner)) LIKE 'session:%' THEN 'session' "
+     "ELSE NULL END, "
+     "owner_ref = CASE "
+     "WHEN lower(trim(owner)) = 'manager' THEN 'manager' "
+     "WHEN lower(trim(owner)) LIKE 'program:%' THEN substr(trim(owner), 9) "
+     "WHEN lower(trim(owner)) LIKE 'conductor:%' THEN substr(trim(owner), 11) "
+     "WHEN lower(trim(owner)) LIKE 'session:%' THEN substr(trim(owner), 9) "
+     "ELSE NULL END, "
+     "target_kind = CASE "
+     "WHEN target LIKE 'ses_%' OR target LIKE 'cc-%' OR target LIKE 'agy-%' OR lower(trim(target)) LIKE 'session:%' THEN 'session' "
+     "WHEN lower(trim(target)) LIKE 'socket:%' OR target LIKE '[ap:%' THEN 'socket' "
+     "WHEN lower(trim(target)) LIKE 'series:%' THEN 'series' "
+     "WHEN lower(trim(target)) LIKE 'program:%' THEN 'program' "
+     "ELSE NULL END, "
+     "target_ref = CASE "
+     "WHEN lower(trim(target)) LIKE 'session:%' THEN substr(trim(target), 9) "
+     "WHEN lower(trim(target)) LIKE 'socket:%' THEN substr(trim(target), 8) "
+     "WHEN lower(trim(target)) LIKE 'series:%' THEN substr(trim(target), 8) "
+     "WHEN lower(trim(target)) LIKE 'program:%' THEN substr(trim(target), 9) "
+     "WHEN target LIKE 'ses_%' OR target LIKE 'cc-%' OR target LIKE 'agy-%' OR target LIKE '[ap:%' THEN trim(target) "
+     "ELSE NULL END "
+     "WHERE owner_kind IS NULL AND target_kind IS NULL",
+     "CREATE UNIQUE INDEX IF NOT EXISTS sb_watches_typed_live "
+     "ON sb_watches(owner_kind, owner_ref, target_kind, target_ref, COALESCE(rule,'')) "
+     "WHERE state <> 'closed' AND owner_kind IS NOT NULL AND target_kind IS NOT NULL"),
 )
 MANAGER = "manager"                  # the owner of unit 1's watches: the Manager on duty, resolved when one rings
 LIVE = ("open", "rang")              # waiting for its target's next turn end · its last turn end rang (a stop is out)
@@ -94,8 +132,55 @@ SAID = {"relay": "the inbox's relay of the primary's answer", "ask": "a question
         "dan": "Dan's ruling", "manager": "a Manager's steer", "resume": "a launch or resume",
         "notice": "a notice", "peer": "a message from its program", "unknown": "an input of unknown cause"}
 
+_TYPED = ("owner_kind", "owner_ref", "target_kind", "target_ref")   # P6's typed owner/target columns
+
 
 # ---------------------------------------------------------------------------------------------- the rows
+
+def _typed_watch_fields(owner, target) -> tuple[str | None, str | None, str | None, str | None]:
+    """The typed ``(owner_kind, owner_ref, target_kind, target_ref)`` of one watch, from ``H19``'s one address
+    parser: ``conductor:[ap:P]`` reads as the program's address and a bare session id as a session (``min_opencode_len=1``
+    keeps a fixture's short ``ses_x`` a session). Anything that names no canonical address stores NULL, so a clock,
+    job or short-cc fixture target never breaks registration."""
+    def address(text):
+        try:
+            return parse_address(text, min_opencode_len=1)
+        except (TypeError, ValueError):
+            return None
+
+    owner_kind = owner_ref = target_kind = target_ref = None
+    text = str(owner or "").strip()
+    if text.startswith("conductor:"):
+        core = _core(text[len("conductor:"):].strip())
+        text = f"program:[ap:{core}]" if core else text
+    if text:
+        parsed = address(text)
+        if parsed is not None and parsed.kind.value in ("manager", "program", "session"):
+            owner_kind, owner_ref = parsed.kind.value, parsed.value
+        else:
+            parsed = address(f"session:{text}")
+            if parsed is not None:
+                owner_kind, owner_ref = "session", parsed.value
+    text = str(target or "").strip()
+    if text:
+        if text.lower().startswith("series:"):
+            target_kind, target_ref = "series", text.partition(":")[2].strip()
+        else:
+            parsed = address(text)
+            if parsed is not None and parsed.kind.value in ("session", "socket", "program"):
+                target_kind, target_ref = parsed.kind.value, parsed.value
+            else:
+                parsed = address(f"session:{text}")
+                if parsed is not None:
+                    target_kind, target_ref = "session", parsed.value
+                else:
+                    try:
+                        handle = parse_handle(text)
+                    except (TypeError, ValueError):
+                        handle = None
+                    if handle is not None and handle.kind == "ap":
+                        target_kind, target_ref = "socket", handle.canonical
+    return owner_kind, owner_ref, target_kind, target_ref
 
 def ensure(store: Store) -> None:
     store.schema(SCHEMA_NAME, SCHEMA)
@@ -124,12 +209,14 @@ def _load(text):
 
 
 def view(row) -> dict:
-    """One row in the shape the inbox's verbs and the fork doorbell read (its body's fields spread in)."""
+    """One row in the shape the inbox's verbs and the fork doorbell read (its body's fields spread in); P6's typed
+    owner/target columns ride beside ``mode`` and ``rule``."""
     body = _load(row["body"]) or {}
-    extra = {k: row[k] for k in ("mode", "rule") if k in row.keys()}
+    extra = {k: row[k] for k in ("mode", "rule", *_TYPED) if k in row.keys()}
     return {**body, "id": row["id"], "key": row["key"], **{k: row[k] for k in _COLUMNS}, "group": row["grp"],
             "by": row["opened_by"], "added_at": row["opened_at"], "facts": _load(row["facts"]),
-            "mark": _load(row["mark"]) or {}, "mode": extra.get("mode") or "deliver", "rule": extra.get("rule")}
+            "mark": _load(row["mark"]) or {}, "mode": extra.get("mode") or "deliver", "rule": extra.get("rule"),
+            **{k: extra.get(k) for k in _TYPED}}
 
 
 def on_duty(w: dict) -> bool:
@@ -161,16 +248,19 @@ def find(store: Store, handle, *, live_only: bool = True) -> dict | None:
 
 
 def _write(tx, watch: dict, **fields) -> dict:
-    """Set columns and body fields of one row (by id) inside an open sb transaction → the updated view."""
+    """Set columns and body fields of one row (by id) inside an open sb transaction → the updated view. P6's typed
+    owner/target columns are recomputed from the row's own owner and target, never trusted from the merged view."""
     merged = {**watch, **fields}
-    body = {k: v for k, v in merged.items() if k not in _COLUMNS + ("id", "key", "group", "by", "added_at", "facts",
-                                                                     "mark", "grp", "opened_by")}
+    body = {k: v for k, v in merged.items() if k not in _COLUMNS + _TYPED + ("id", "key", "group", "by", "added_at",
+                                                                              "facts", "mark", "grp", "opened_by")}
+    owner_kind, owner_ref, target_kind, target_ref = _typed_watch_fields(merged.get("owner"), merged.get("target"))
     tx.execute("UPDATE sb_watches SET program=?, target=?, socket=?, owner=?, grp=?, opened_by=?, opened_at=?, state=?, "
-               "closed_at=?, facts=?, mark=?, body=? WHERE id=?",
+               "closed_at=?, facts=?, mark=?, body=?, owner_kind=?, owner_ref=?, target_kind=?, target_ref=? WHERE id=?",
                (merged.get("program"), merged.get("target"), merged.get("socket"), merged.get("owner") or MANAGER,
                 merged.get("group"), merged.get("by"), float(merged.get("opened_at") or merged.get("added_at") or 0),
                 merged.get("state") or "open", merged.get("closed_at"), _dump(merged.get("facts")),
-                _dump(merged.get("mark") or {}), _dump(body), merged["id"]))
+                _dump(merged.get("mark") or {}), _dump(body), owner_kind, owner_ref, target_kind, target_ref,
+                merged["id"]))
     return view(tx.execute("SELECT * FROM sb_watches WHERE id=?", (merged["id"],)).fetchone())
 
 
@@ -209,9 +299,11 @@ def register(store: Store, *, key: str, target: str | None, program: str | None,
                            mark=mark, reopened_at=now)
             return entry, False, True
         cursor = tx.execute("INSERT INTO sb_watches(key, program, target, socket, owner, opened_by, opened_at, state, "
-                            "body) VALUES (?,?,?,?,?,?,?,?,?)",
+                            "body, owner_kind, owner_ref, target_kind, target_ref) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (key, program, target, socket, owner, by, now, "open",
-                             _dump({"conductor": bool(conductor), "rings": 0})))
+                             _dump({"conductor": bool(conductor), "rings": 0}),
+                             *_typed_watch_fields(owner, target)))
         return view(tx.execute("SELECT * FROM sb_watches WHERE id=?", (cursor.lastrowid,)).fetchone()), False, False
 
 
@@ -234,8 +326,10 @@ def open_row(store: Store, *, target: str, program: str | None, owner: str, mode
         if found is not None:
             return view(found)
         rid = tx.execute("INSERT INTO sb_watches(key, program, target, owner, grp, opened_by, opened_at, state, body, "
-                         "mode, rule) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                         (key, program, target, owner, group, by, now, "open", _dump({}), mode, rule)).lastrowid
+                         "mode, rule, owner_kind, owner_ref, target_kind, target_ref) "
+                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (key, program, target, owner, group, by, now, "open", _dump({}), mode, rule,
+                          *_typed_watch_fields(owner, target))).lastrowid
         return view(tx.execute("SELECT * FROM sb_watches WHERE id=?", (rid,)).fetchone())
 
 
@@ -359,7 +453,7 @@ def derived(s: dict) -> str | None:
 
 
 # @beacon[
-#   id=engine-sb@finish,
+#   id=engine-sb@watches.finish,
 #   slice_labels=opc-engine,
 #   kind=ast,
 #   comment=A finish rings once ([ap:3TFNU7]): the finish a facts snapshot shows, as its identity (None: it shows none): the Result's handle, the card's Result part (its state and when it was written) and the Result socket's landing marker, None when the reading did not see a landing (Meta indexes a program's older sockets from its root's listing without reading their notes). Two readings are one finish when handle and card part agree and their markers do not both show and differ (a second landing on one socket moves its marker; a reading that saw no landing moves nothing). The watch holds the finish it said (held): a new one replaces it, the same one keeps the marker either reading saw, and a reading that shows none never unsays it.,
@@ -1103,9 +1197,11 @@ class Watches:
                     summary=got.get("summary"), delivery=verdict.cls, **({"said": said} if said else {}))
         if "halt" in found:   # told once (§6.7): its once key recorded right after the ring returned
             for i in untold:
-                with self.store.once(f"told:{i}:halt:{w['program']}") as act:
+                key = f"told:{i}:halt:{w['program']}"
+                with self.store.once(key) as act:
                     if act.intent is None:
-                        act.intend({"watch": w["id"], "at": now, "item": got.get("n")})
+                        act.intend({"watch": w["id"], "at": now, "item": got.get("n")},
+                                   owner_module="sb", intent_kind="watch_told", target_key=key)
                     if act.outcome is None:
                         act.done("told", {"item": got.get("n"), "kind": kind})
         self._stop(w, facts, snap, base, pending, turn, phase, world)
@@ -1248,9 +1344,11 @@ def migrate_apply(store: Store, rows: list[dict]) -> str:
         if held:
             return f"watches: the store already holds {held}: left as it is"
         tx.executemany("INSERT INTO sb_watches(key, program, target, socket, owner, opened_by, opened_at, state, facts, "
-                       "mark, body) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                       "mark, body, owner_kind, owner_ref, target_kind, target_ref) "
+                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        [(r["key"], r["program"], r["target"], r["socket"], MANAGER, r["opened_by"], r["opened_at"],
-                         r["state"], _dump(r["facts"]), _dump({}), _dump(r["body"])) for r in rows])
+                         r["state"], _dump(r["facts"]), _dump({}), _dump(r["body"]),
+                         *_typed_watch_fields(MANAGER, r["target"])) for r in rows])
     opened = sum(1 for r in rows if r["state"] == "open")
     return f"watches: {opened} open, {len(rows) - opened} resting (rang), owner {MANAGER}"
 
