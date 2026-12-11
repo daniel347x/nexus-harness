@@ -420,6 +420,59 @@ def test_desk_proxy_kill_between_session_create_and_send_recovers_first_input(db
     before = H.logical_dump(db)
     assert ask(d, cfg, collect=True) == 0
     assert H.logical_dump(db) == before and len(finished) == 1
+    from memory import store as memory_store
+
+    def collect_other(run_id):
+        args = oc_desk.build_parser().parse_args(["ask-proxy", "--run", run_id, "--collect", "--json"])
+        memory = memory_store.open_index(cfg["index_path"])
+        try:
+            return oc_desk.cmd_ask_proxy(args, cfg, desk=d, db=memory,
+                live_turns=lambda *a, **kw: [],
+                wait=lambda *a, **kw: pytest.fail("An unverified first-input recovery reached answer collection"),
+                caller_details=lambda: {"category": "terminal", "labels": {}, "run": None})
+        finally:
+            memory.close()
+
+    # Falsify each post-recovery return guard independently. The real completion
+    # owner really sends the exact input and obtains a receipt; only its returned
+    # seam value is made contradictory. Ignoring identity or state would now
+    # incorrectly dispatch despite the intentionally wrong completion result.
+    for number, (field, wrong) in enumerate((
+            ("session", "ses_000000000099abcdefghijklmn"),
+            ("message_id", "msg_000000000099abcdefghijklmn"),
+            ("state", "missing"), ("state", "uncertain"), ("state", "withheld")), 10):
+        run_id = RUN + f"-completion-{number}"
+        eid_bad = f"ses_{number:012x}abcdefghijklmn"
+        mid_bad = f"msg_{number:012x}abcdefghijklmn"
+        seed_run(d, run_id)
+        claim(d, run=run_id, eid=eid_bad, mid=mid_bad, claimant=dead_claimant(tmp_path))
+        native.sessions[eid_bad] = {"id": eid_bad, "model": {"providerID": "xai", "id": "grok-fixture"}}
+        native.messages[eid_bad] = {}
+        text = f"You are the proxy (session {eid_bad}).\n\n" + FIRST
+        oc_seat.record_first_input(eid_bad, "opencode", text, None, socket=None, message_id=mid_bad,
+                                  system_prompt="Fixture memory doctrine.", directory=str(tmp_path / "quick"))
+
+        def contradictory(sid, _field=field, _wrong=wrong, **kwargs):
+            completed = original(sid, **kwargs)
+            assert completed["sent"] and completed["state"] == "delivered"
+            return {**completed, _field: _wrong}
+
+        monkeypatch.setattr(oc_seat, "finish_first_input", contradictory)
+        assert collect_other(run_id) == 2
+        assert H.one(db, "SELECT state FROM desk_proxy_rounds WHERE run_id=?", (run_id,))["state"] == "claiming"
+        assert len(native.messages[eid_bad]) == 1
+    monkeypatch.setattr(oc_seat, "finish_first_input", finish)
+    run_id = RUN + "-body-conflict"
+    seed_run(d, run_id)
+    conflict_eid = "ses_000000000098abcdefghijklmn"
+    claim(d, run=run_id, eid=conflict_eid, claimant=dead_claimant(tmp_path))
+    native.sessions[conflict_eid] = {"id": conflict_eid}
+    native.messages[conflict_eid] = {H.I: {"id": H.I, "type": "user", "text": "A different admitted prompt.",
+                                         "payload": {"text": "A different admitted prompt."}}}
+    previous_sends = len([r for r in native.requests if r[0] == "POST"])
+    assert collect_other(run_id) == 3
+    assert H.one(db, "SELECT state FROM desk_proxy_rounds WHERE run_id=?", (run_id,))["state"] == "claiming"
+    assert len([r for r in native.requests if r[0] == "POST"]) == previous_sends
     # Retryable uncertain/withheld Claude receipts are real native observations,
     # not proof of dispatch. The existing finish owner never resends them.
     for receipt_state in ("uncertain", "withheld"):

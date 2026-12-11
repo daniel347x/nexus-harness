@@ -44,13 +44,15 @@ def test_act_intend_preserves_guard_once_cancelled(db):
 
 
 @pytest.mark.exclusive
-def test_old_snapshot_3col_insert_rejected_by_trigger_and_orphan_recovered(db, tmp_path):
+def test_old_snapshot_3col_insert_rejected_by_trigger_and_orphan_recovered(db, tmp_path, monkeypatch):
     sql = H.one(db, "SELECT sql FROM sqlite_master WHERE name='engine_once_require_typed'")["sql"]
     assert "BEFORE INSERT" in sql.upper()
     # A genuinely separate connection/process has none of the new Python argument validation.
     script = tmp_path / "old_child.py"
     script.write_text(
-        "import sqlite3, sys\n"
+        f"import sqlite3, sys, os, json\nsys.path.insert(0, {str(H.ROOT / 'scripts')!r})\n"
+        "from proc_witness import proc_witness\n"
+        "print(json.dumps(proc_witness(os.getpid())), flush=True)\n"
         "db = sqlite3.connect(sys.argv[1])\n"
         "try:\n"
         "    db.execute(\"INSERT INTO engine_once(key,intent,intent_at) VALUES (?,?,?)\", "
@@ -65,13 +67,55 @@ def test_old_snapshot_3col_insert_rejected_by_trigger_and_orphan_recovered(db, t
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 23, result.stdout + result.stderr
     assert "IntegrityError" in result.stdout and not effect.exists()
+    dead = json.loads(result.stdout.splitlines()[0])
+    from proc_witness import proc_witness
+    assert proc_witness(dead["pid"]) is None
     assert not db.read("SELECT * FROM engine_once WHERE key='sb:old-child'")
     with db.once("sb:backfilled-parent") as act:
-        act.intend({"kind": "wake"}, owner_module="sb", intent_kind="wake", target_key="sb:backfilled-parent")
+        act.intend({"kind": "route_return"}, owner_module="sb", intent_kind="route_return",
+                   target_key="sb:backfilled-parent")
     with db.write("engine") as tx:
         tx.execute("UPDATE engine_once SET intent_at=?", (H.T - 1000,))
-    seen = H.settle_fixture(db)
-    assert {key for key, _ in seen} == {"sb:backfilled-parent", "sb:orphan"}
+    from engine.keeper import Keeper
+    from engine.switchboard import Switchboard, actions, return_actions
+    import published_source
+    actions.ensure(db)
+    claim = {"pid": dead["pid"], "start": dead["start_ticks"], "boot_id": dead["boot_id"]}
+    with db.write("sb") as tx:
+        for number, key in enumerate(("sb:backfilled-parent", "sb:orphan"), 1):
+            tx.execute("INSERT INTO sb_actions(kind,event,program,key,state,would,intended_at,evidence) "
+                       "VALUES (?,?,?,?,?,?,?,?)",
+                       ("route_return", number, H.P, key, "intended", 0, H.T - 1000,
+                        json.dumps({"claim": claim})))
+    # Exercise actual Switchboard.settle -> return_actions.settle -> spawn.
+    # Its external executable is private; no live return action or model runs.
+    launcher = tmp_path / "fresh-snapshot" / "scripts" / "oc.sh"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("#!/bin/bash\nprintf 'Fresh settling child: %s\\n' \"$*\"\n", encoding="utf-8")
+    monkeypatch.setattr(return_actions, "LAUNCHER", str(launcher))
+    monkeypatch.setattr(published_source, "stable_entry", lambda *a, **kw: launcher)
+    children = []
+    native_popen = subprocess.Popen
+
+    def popen(argv, **kwargs):
+        assert argv[0] == "bash" and str(argv[1]) == str(launcher), argv
+        child = native_popen(argv, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(return_actions.subprocess, "Popen", popen)
+    keeper = Keeper.__new__(Keeper)
+    keeper.store = db
+    keeper.switchboard = Switchboard(db)
+    keeper.mail = H.NS(is_live=lambda: True)
+    keeper.door = H.NS()
+    keeper._settle(H.T)
+    for child in children:
+        assert child.wait(timeout=30) == 0
+    assert len(children) == 2, "Both the retained once row and the row orphaned by a trigger abort must progress"
+    rows = db.read("SELECT * FROM sb_actions ORDER BY id")
+    assert all(json.loads(r["evidence"])["spawn"]["pid"] in {c.pid for c in children} for r in rows)
+    assert not db.read("SELECT * FROM engine_once WHERE key='sb:orphan'")
 
 
 def test_zero_production_act_intend_omits_typed_fields():

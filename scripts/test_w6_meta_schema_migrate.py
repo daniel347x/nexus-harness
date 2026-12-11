@@ -192,6 +192,9 @@ class Migration:
         self.meta, self.records = G.install_external(monkeypatch, store, wf)
         self.proc_root = Path(proc_root)
         self.proc_root.mkdir(exist_ok=True)
+        self.required_ancestor = subprocess.run(
+            ["git", "-C", str(H.ROOT), "rev-parse", "HEAD"], check=True, capture_output=True,
+            text=True, timeout=30).stdout.strip()
         self.published = True
         self.checks = []
         name = next((n for n in ("active_old_writers", "_active_old_writers") if hasattr(self.module, n)), None)
@@ -199,7 +202,7 @@ class Migration:
         original = getattr(self.module, name)
 
         def real_cohort(*args, **kwargs):
-            return H.adapt(original, proc_root=str(self.proc_root), required_ancestor=BASE)
+            return H.adapt(original, proc_root=str(self.proc_root), required_ancestor=self.required_ancestor)
 
         monkeypatch.setattr(self.module, name, real_cohort)
         self.cohort = real_cohort
@@ -223,7 +226,7 @@ class Migration:
                             records=self.records, records_feed=self.records, feed=self.records,
                             wf=self.wf, workflowy=self.wf, source=self.records,
                             plan=plan, snapshot=plan, proc_root=str(self.proc_root),
-                            required_ancestor=BASE, now=H.T, at=H.T, clock=lambda: H.T))
+                            required_ancestor=self.required_ancestor, now=H.T, at=H.T, clock=lambda: H.T))
 
     def plan(self):
         return self.call("plan_typed_migration")
@@ -241,8 +244,8 @@ class Migration:
 def migration_world(db, tmp_path, monkeypatch, *, full=False):
     ensure_all(db)
     wf = G.documents(tmp_path, full=full)
-    H.seed_program(db, kind="full" if full else "quick")
-    H.seed_program(db, H.SIGNAL, root_id="87654321-0000-4000-8000-000000000002")
+    H.seed_program(db, kind="full" if full else "quick", root_id=G.node_uuid(H.P))
+    H.seed_program(db, H.SIGNAL, root_id=G.node_uuid(H.SIGNAL))
     return Migration(db, wf, monkeypatch, tmp_path / "proc")
 
 
@@ -265,6 +268,17 @@ def test_typed_migrate_fail_closed_active_vs_sealed_malformed(db, tmp_path, monk
 
 def test_typed_migrate_seeds_sample_swarm_and_idempotent(db, tmp_path, monkeypatch):
     m = migration_world(db, tmp_path, monkeypatch)
+    # The mandatory fail-closed seed cannot be replaced with a silent standard
+    # default if the external Sample Swarm source cannot be read.
+    m.wf.reload()
+    signal_node = m.wf.nodes.pop(H.SIGNAL)
+    m.wf.flush()
+    before = H.logical_dump(db)
+    with pytest.raises(m.module.TypedMigrationRefused):
+        m.apply()
+    assert H.logical_dump(db) == before
+    m.wf.nodes[H.SIGNAL] = signal_node
+    m.wf.flush()
     before = H.logical_dump(db)
     plan = m.plan()
     assert H.logical_dump(db) == before
@@ -399,23 +413,36 @@ def test_typed_migrate_admitted_shell_cohort_blocks_cutover_and_preserves_pause(
             assert H.data(m.verify())["verified"] is True
             answer = Room.over(db, meta=m.meta, clock=lambda: H.T + 2).program(H.P)
             assert answer["data"]["paused"] is True
-    # Stage 5 is explicitly a /proc fixture: never start a real Manager App.
+    # Stages 1, 4 and 5 are /proc fixtures: never start a real Manager App.
     folder = tmp_path / "stage-5"
     folder.mkdir()
     with Store.open(folder / "engine.sqlite3") as db:
         m = migration_world(db, folder, monkeypatch)
+        fixtures = (
+            ["bash", "/checkout/scripts/oc.sh", "oc_pause.py", H.P],
+            ["python3", "/checkout/scripts/oc_pause.py", H.P],
+            ["python3", "/old/runtime/opencode-companion/" + BASE + "/transcription-pane/server.py"],
+        )
+        for argv in fixtures:
+            pid = m.proc_root / "99123"
+            pid.mkdir()
+            (pid / "cmdline").write_bytes(b"\0".join(part.encode() for part in argv) + b"\0")
+            (pid / "cwd").symlink_to(folder, target_is_directory=True)
+            (pid / "status").write_text(
+                f"Name:\tpython3\nUid:\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\n")
+            assert m.cohort(), "The predicate missed an admitted writer fixture"
+            before = H.logical_dump(db)
+            with pytest.raises(m.module.TypedMigrationOldWriterActive):
+                m.apply()
+            with pytest.raises(m.module.TypedMigrationOldWriterActive):
+                m.verify()
+            assert H.logical_dump(db) == before
+            assert H.load("engine.prog.store").ProgRecords.engine_typed_verified_at(db) is None
+            for child in pid.iterdir():
+                child.unlink()
+            pid.rmdir()
         m.apply()
-        pid = m.proc_root / "99123"
-        pid.mkdir()
-        (pid / "cmdline").write_bytes(b"python3\0/old/runtime/opencode-companion/" +
-                                     BASE.encode() + b"/transcription-pane/server.py\0")
-        (pid / "cwd").symlink_to(folder, target_is_directory=True)
-        (pid / "status").write_text(f"Name:\tpython3\nUid:\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\n")
-        before = H.logical_dump(db)
-        with pytest.raises(m.module.TypedMigrationOldWriterActive):
-            m.verify()
-        assert H.logical_dump(db) == before
-        assert H.load("engine.prog.store").ProgRecords.engine_typed_verified_at(db) is None
+        assert H.data(m.verify())["verified"] is True
 
 
 def append_pause(wf):
@@ -467,6 +494,17 @@ def test_typed_migrate_external_source_freshness_and_late_old_writer_both_sides(
     check = H.data(m.verify())
     assert check["verified"] is False and check["late_external_writes"]
     assert prog.engine_typed_verified_at(db) is None
+    # The operator-facing exit code is also a contract, independent of the
+    # internal verification result shape. Both factories open separate handles
+    # so the real CLI's finally block cannot close this test's Store.
+    import oc_room
+    with monkeypatch.context() as cli_patch:
+        def command_room(cls, *args, **kwargs):
+            own = Store.open(db.path)
+            return Room.over(own, meta=H.meta_for(own, G.FileRecords(m.wf)), clock=lambda: H.T)
+        cli_patch.setattr(Room, "open", classmethod(command_room))
+        cli_patch.setattr(Room, "open_commands", classmethod(command_room))
+        assert G.run(oc_room.main(["typed-migrate", "--verify", "--json"])) == 5
     m.adopt()
     assert H.data(prog.pause(db, H.P))["body"]["why"] == "A later accepted external pause."
     assert H.data(prog.program_config(db, H.P))["body"]["stage_config_handle"] == G.STAGE

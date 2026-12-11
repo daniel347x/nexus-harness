@@ -21,7 +21,7 @@ def test_optimizer_primary_reason_uses_assignment_purpose_not_support_title():
     for purpose in ("implementation", "support", "audit", "spec", "conductor", "manager",
                     "helper", "housekeeping", "experiment", "research", "prose", None):
         session = {"sid": H.E, "socket": H.SOCKET, "assignment_purpose": purpose,
-                   "row": "IMPL.build" if purpose != "implementation" else "AUDIT",
+                   "row": "IMPL.primary" if purpose != "implementation" else "AUDIT",
                    "socket_title": result if purpose == "implementation" else ordinary}
         expected = purpose in ("implementation", "research", "prose", None)
         assert optimizer.primary_reason(session, None)[0] is expected, purpose
@@ -34,7 +34,7 @@ def test_optimizer_primary_reason_uses_assignment_purpose_not_support_title():
 def test_qualifying_optimizer_work_preserved():
     """Pure preservation case: deliberately green at the pre-W6 pin."""
     session = {"id": H.E, "program": H.P, "kind": "seat", "socket": H.SOCKET, "role": "IMPLEMENTER",
-               "facts": {"metadata": {"program": H.P, "kind": "seat", "row": "IMPL.build"},
+               "facts": {"metadata": {"program": H.P, "kind": "seat", "row": "IMPL.primary"},
                          "qualifying_assignments": [
                              {"input": H.I, "kind": "launch", "at": H.T, "socket": H.SOCKET},
                              {"input": H.I, "kind": "launch", "at": H.T, "socket": H.SOCKET}]}}
@@ -59,7 +59,7 @@ def test_leg_reopen_fences_omitted_seq_absent_index_and_same_episode_continuatio
     wf.add(H.SOCKET, "Implementation socket #prog-result",
            f"## Result\nResult execution: {H.E} · first input {H.I}\nDone.\n", H.P)
     meta, feed = G.install_external(monkeypatch, db, wf)
-    H.seed_program(db)
+    H.seed_program(db, root_id=G.node_uuid(H.P))
     land, reopen = H.need(meta, "land_leg"), H.need(meta, "reopen_leg")
     conflict, stale = H.need(meta_module, "MetaLegConflict"), H.need(meta_module, "MetaLegStaleEpisode")
     r1 = land(H.SOCKET, status="done", outcome="done", result_execution_id=H.E,
@@ -137,7 +137,7 @@ def test_room_session_projects_7_typed_columns_and_program_projects_8(db):
                       "repo_root": "/tmp/opencode/repo", "record_dock_uuid": "cccccccc-0000-4000-8000-000000000001",
                       "assignment_purpose": "implementation"}
     stamp = H.load("oc_stamp")
-    seat_role = H.need(stamp, "seat_role_id")("IMPL.build")
+    seat_role = H.need(stamp, "seat_role_id")("IMPL.primary")
     assert seat_role
     session_fields["seat_role_id"] = seat_role
     with db.write("meta") as tx:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import itertools
+import ast
 import json
 import sqlite3
 
@@ -139,4 +140,12 @@ def test_seats_deliveries_never_resurrected(db):
     assert "seats_deliveries" in module.RETIRED_TABLES
     assert not db.read("SELECT name FROM sqlite_master WHERE name='seats_deliveries'")
     for path in (H.ROOT / "scripts/engine/seats").glob("*.py"):
-        assert "seats_deliveries" not in path.read_text(encoding="utf-8"), path
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        # Historical prose naming the retired table is not a resurrection. This
+        # acceptance case checks executable SQL; P8 owns the broader C23 guards.
+        for call in ast.walk(tree):
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr in (
+                    "execute", "executemany", "read", "_run"):
+                for text in ast.walk(call):
+                    if isinstance(text, ast.Constant) and isinstance(text.value, str):
+                        assert "seats_deliveries" not in text.value, (path, call.lineno)

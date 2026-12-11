@@ -63,14 +63,49 @@ def test_sb_commitments_typed_admission_no_argv_sniff(db, monkeypatch):
     typed = H.one(db, "SELECT * FROM sb_commitments WHERE id=?", (row["id"],))
     assert typed["seat_kind"] == "helper" and typed["parent_seat"] == H.E
     assert typed["model_pinned"] == 0 and typed["pinned_model"] is None
-    # The existing helper predicate has an intentionally contradictory command.
-    helper = H.need(admission, "_helper")
-    assert helper({**row, "seat_kind": "helper", "parent_seat": H.E, "command": []})
-    assert not helper({**row, "seat_kind": "seat", "parent_seat": None,
-                       "command": ["quick", "--helper", "--parent-seat", H.E]})
-    source = inspect.getsource(admission)
-    for token in ("--helper", "--parent-seat", "--model"):
-        assert token not in source, f"Admission still sniffs the CLI token {token}"
+    # Run the production admission owner with deterministic external posture
+    # observations. A contradictory command must not override typed commitment
+    # facts. Keeping a particular private helper is not a public requirement.
+    import oc_seat_posture as posture
+    import oc_view_research
+    family = next(iter(posture.DEEPSEEK_POOLS))
+    closure = H.NS(state="active", lines_cap=1, families=set(), where={})
+    monkeypatch.setattr(admission, "_note", lambda *a: "")
+    monkeypatch.setattr(posture, "closed_families", lambda *a, **kw: closure)
+    monkeypatch.setattr(posture, "seat_model", lambda *a: "fixture/model")
+    monkeypatch.setattr(posture, "family_of", lambda *a: family)
+    monkeypatch.setattr(posture, "call_families", lambda: {})
+    monkeypatch.setattr(posture, "read_bands", lambda: ({family: "cold"}, "fixture", None))
+    monkeypatch.setattr(posture, "read_ladders", lambda: ({"roles": {"IMPL": "implementers"}}, "fixture"))
+    monkeypatch.setattr(oc_view_research, "company_facing", lambda *a, **kw: False)
+    if hasattr(admission, "_running"):
+        monkeypatch.setattr(admission, "_running", lambda *a: 0)
+    steps = []
+    def step(*args, **kwargs):
+        steps.append((args, kwargs))
+        return H.NS(agent=row["agent"], family=family)
+    if hasattr(admission, "_step_down"):
+        monkeypatch.setattr(admission, "_step_down", step)
+    else:
+        monkeypatch.setattr(posture, "step_down", step)
+    assert admission.read({**row, "seat_kind": "helper", "parent_seat": H.E, "model_pinned": False,
+                           "pinned_model": None, "command": ["quick", "--model", "misleading/model"]})[0]
+    assert len(steps) == 1, "An argv model flag incorrectly pinned an ordinary helper"
+    steps.clear()
+    assert admission.read({**row, "seat_kind": "helper", "parent_seat": H.E, "model_pinned": True,
+                           "pinned_model": "fixture/model", "command": []})[0]
+    assert not steps, "A typed pinned model was lost because argv had no model flag"
+    closure.families = {family}
+    closure.where = {family: ["fixture"]}
+    assert not admission.read({**row, "seat_kind": "seat", "parent_seat": None,
+                               "command": ["quick", "--helper", "--parent-seat", H.E]})[0]
+    tree = ast.parse(inspect.getsource(admission))
+    docstrings = {id(n.body[0].value) for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.Module))
+                  and n.body and isinstance(n.body[0], ast.Expr)
+                  and isinstance(n.body[0].value, ast.Constant) and isinstance(n.body[0].value.value, str)}
+    tokens = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant)
+              and isinstance(n.value, str) and id(n) not in docstrings}
+    assert not any(token.startswith(("--helper", "--parent-seat", "--model")) for token in tokens)
     with pytest.raises(sqlite3.IntegrityError):
         with db.write("sb") as tx:
             tx.execute("UPDATE sb_commitments SET model_pinned=2")

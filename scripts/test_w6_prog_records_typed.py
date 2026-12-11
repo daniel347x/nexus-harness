@@ -14,6 +14,7 @@ import inspect
 import json
 from pathlib import Path
 import sqlite3
+import uuid
 
 import pytest
 
@@ -26,6 +27,10 @@ KINDS = ("wait", "milestone", "stop", "resume", "seal", "seal_request", "pause",
          "archive_cut", "dev_artifact", "dev_artifact_cleanup", "curation_checkpoint", "tether",
          "carry_container", "launch_clearance")
 STATE, STAGE, STAGE_A = "[ap:STATE1]", "[ap:STAGE1]", "[ap:STAGE2]"
+
+
+def node_uuid(handle):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "w6-acceptance:" + handle))
 
 
 def run(value):
@@ -67,6 +72,7 @@ class FileWorkflowy(FakeDaemon):
 
     async def read_note_text(self, handle):
         self.reload()
+        handle = next((h for h in self.nodes if node_uuid(h) == handle), handle)
         if self.on_read:
             self.on_read(handle)
         return await super().read_note_text(handle)
@@ -77,14 +83,25 @@ class FileWorkflowy(FakeDaemon):
 
     async def call(self, family, verb, params):
         self.reload()
+        params = dict(params)
+        for key in ("node_handle", "root_handle"):
+            if key in params:
+                params[key] = next((h for h in self.nodes if node_uuid(h) == params[key]), params[key])
         if verb == "read":
             return await self.read_note_text(params["node_handle"])
         if verb == "resolve":
             handle = params["node_handle"]
-            return json.dumps({"success": True, "uuid": handle, "ap_id": handle})
+            return json.dumps({"success": True, "uuid": node_uuid(handle), "ap_id": handle})
         if verb in ("edit", "append_note") and self.on_edit:
             self.on_edit(params)
         answer = await super().call(family, verb, params)
+        if verb == "scry" and not params.get("output_file"):
+            document = json.loads(answer)
+            if document.get("root"):
+                document["root"]["id"] = node_uuid(document["root"]["id"])
+                for child in document.get("children", []):
+                    child["id"] = node_uuid(child["id"])
+                answer = json.dumps(document)
         if verb in ("edit", "append_note", "point.capture"):
             self.flush()
         return answer
@@ -98,12 +115,14 @@ class FileRecords(MemoryRecords):
 
     def refresh(self):
         self.wf.reload()
-        self.roots = {h: {"id": h, "name": h + " " + n["name"], "note": n["note"],
-                          "parent_id": n["parent"], "children": [], "registry": []}
+        self.roots = {h: {"id": node_uuid(h), "name": h + " " + n["name"], "note": n["note"],
+                          "parent_id": node_uuid(n["parent"]) if n["parent"] else None,
+                          "children": [], "registry": []}
                       for h, n in self.wf.nodes.items()}
 
     def root(self, handle, **kwargs):
         self.refresh()
+        handle = next((h for h in self.roots if node_uuid(h) == handle), handle)
         self.reads += 1
         if self.wf.on_read:
             self.wf.on_read(handle)
@@ -114,7 +133,8 @@ class FileRecords(MemoryRecords):
 
     def children(self, handle):
         self.refresh()
-        return [deepcopy(r) for r in self.roots.values() if r["parent_id"] == handle]
+        parent = node_uuid(handle) if handle in self.roots else handle
+        return [deepcopy(r) for r in self.roots.values() if r["parent_id"] == parent]
 
     async def read_note(self, handle):
         return await self.wf.read_note(handle)
@@ -232,6 +252,12 @@ def test_pause_rules_pause_now_parity_and_guarded_mirror_sync(db, tmp_path, monk
     before_fact = H.data(prog.pause(db, H.P))
     rules.pause_now(pause["body"], now=H.T + 100)
     assert H.data(prog.pause(db, H.P)) == before_fact, "Timed expiry never mutates immutable pause facts"
+    before = H.logical_dump(db)
+    conflict = H.load("engine.prog.store").ProgConflict
+    with pytest.raises(conflict):
+        prog.clear_pause(H.P, by="Dan", via="cli", unpaused_at=H.T + 10,
+                         expected_version=pause["version"] + 1)
+    assert H.logical_dump(db) == before
     # The first sync creates the absent one-way mirror and records its digest.
     assert sync_cli() == 0
     original = wf.note(H.P)
