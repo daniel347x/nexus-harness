@@ -7871,20 +7871,39 @@ def seat_return_evidence(target, *, program):
             "completion_id": idle["id"], "completion_call_id": own[-1]["id"], "completion_note": reason}
 
 
+def _relay_state(series, *, room=None):
+    """Read the migrated Room projection, borrowing a supplied Room and closing an owned reader."""
+    if room is None:
+        from engine.room import Room
+        from engine.store import Store
+        with Store.reader() as store:
+            return _relay_state(series, room=Room(store))
+    answer = room.relay_status(series)
+    if not answer.get("ok"):
+        error = answer.get("error") or {}
+        if error.get("code") == "not_found":
+            return None
+        raise BookkeepingError(
+            f"Room could not read relay {series}: {error.get('message') or error}",
+            code=error.get("code") or "relay_unreadable")
+    return answer["data"]
+
+
 # @beacon[
 #   id=conductor-bookkeeping@relay_return_evidence,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-program-core,opc-relay-series,
 #   kind=ast,
-#   comment=Read the existing relay terminal stop or a consumed interim report as one stable series episode; use its owner clock or the actual interim wait-observation clock without classifying ordinary seats by their titles.,
+#   comment=Read terminal and consumed interim evidence only through Room.relay_status on a read-only Store; preserve exact stop identities and real interim observation clocks, propagate migration pending and close only owned readers.,
 # ]
-def relay_return_evidence(series, *, program, observed_at=None):
-    """Use the relay owner's stop identity; an interim clock needs a real wait observation."""
-    from oc_relay import SeriesStore
-    state = SeriesStore(series).read()
+def relay_return_evidence(series, *, program, observed_at=None, room=None):
+    """Use SQLite's terminal stop identity; a consumed interim needs the actual wait observation clock."""
+    state = _relay_state(series, room=room)
+    if state is None:
+        return None
     outcome = state.get("outcome")
     if not outcome or not state.get("ended"):
         interim = state.get("interim_return") or {}
-        if interim.get("report") and interim.get("consumed") and observed_at:
+        if interim.get("report") and interim.get("consumed") is True and observed_at:
             return {"program": program, "return_id": _digest([program, series, interim["report"], "interim"]),
                     "returned_at": observed_at, "kind": "relay", "series": series,
                     "completion_report": interim["report"],
@@ -8170,15 +8189,15 @@ def _retained_anchor_order(nodes, events, root_id, program_ap, placements):
 #   id=conductor-bookkeeping@BookkeepingRuntime,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs (resolving self.launcher canonically via published_source.stable_entry); surface daemon scry refusals before inventory projection and retain existing self-resume dry run HTML registry and doubtful-launch evidence without a replacement or routing service; the return_loop boundaries hand an adopted program's waits (its own return_loop: adopted and stage 2 live) to the Switchboard through oc.sh switchboard, adopting no program themselves.,
+#   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs using stable launchers; relay reconciliation borrows Room or closes its own read-only Store without legacy state or relaunch. Preserve inventory refusals and native evidence; return_loop hands adopted waits to the Switchboard without adopting a program itself.,
 # ]
 class BookkeepingRuntime:
-    """Reuse existing step and stop owners; O(1) light reads and a bounded active-scope inventory."""
+    """Reuse step and stop owners, SQLite relay evidence and a bounded active-scope inventory."""
     # A real runtime is the one class the saga trusts with the engine authority; a test double
     # monkeypatched onto this module name never carries it, so the return lane keeps its old seam.
     _IS_REAL_BOOKKEEPING_RUNTIME = True
 
-    def __init__(self, wf, *, journal_directory=None, store=None, bookkeeping=None, room=None):
+    def __init__(self, wf=None, *, journal_directory=None, store=None, bookkeeping=None, room=None):
         from published_source import stable_entry
         self.wf = wf
         self.journal_directory = journal_directory
@@ -8465,7 +8484,14 @@ class BookkeepingRuntime:
         messages = await asyncio.to_thread(oc_messages, target)
         return next((m["id"] for m in reversed(messages) if msg_type(m) == "user"), None)
 
+    # @beacon[
+    #   id=conductor-bookkeeping@BookkeepingRuntime.reconcile_start,
+    #   slice_labels=opc-basic,opc-program-core,opc-relay-series,
+    #   kind=ast,
+    #   comment=Reconcile an explicit start without launching again; relay evidence comes only from Room.relay_status with verified owner liveness or a terminal outcome, while absent and dead owners remain unknown and migration pending propagates.,
+    # ]
     async def reconcile_start(self, compiled, *, journal, job, receipt):
+        """Read the native start evidence; a completed relay proves admission, not ongoing execution."""
         text = Path(receipt["output_path"]).read_text(encoding="utf-8", errors="replace") if receipt.get("output_path") else ""
         target = receipt.get("target") or _native_id(text, compiled)
         if not target:
@@ -8473,10 +8499,10 @@ class BookkeepingRuntime:
         if compiled["owner"] == "relay":
             # The relay owns its admission and detached owner. A terminal or live owner
             # for this explicit series is evidence, never another relay.start.
-            from oc_relay import SeriesStore, owner_alive
-            state = await asyncio.to_thread(SeriesStore(target).read)
+            state = await asyncio.to_thread(_relay_state, target, room=self.room)
             return {"status": "running", "target": target, "kind": "relay", "evidence": state} if (
-                owner_alive(state) or state.get("outcome")) else {"status": "unknown", "target": target, "kind": "relay"}
+                state is not None and (state.get("owner_alive") is True or state.get("outcome"))) else {
+                    "status": "unknown", "target": target, "kind": "relay"}
         socket = journal.data["produce"]["sockets"][job["key"]]
         if compiled["owner"] == "seat" and compiled["verb"] == "resume":
             proof = await asyncio.to_thread(_send_evidence, target, socket,
