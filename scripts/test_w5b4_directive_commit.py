@@ -9,10 +9,12 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
+import inspect
 import io
 import json
 import re
 import threading
+import textwrap
 
 import pytest
 
@@ -415,12 +417,16 @@ def test_a3_retired_conductor_is_refused_before_either_room_open(world, monkeypa
 
 
 def test_a3_in_transaction_conductor_fence_survives_a_passed_preflight(world, monkeypatch, capsys):
+    from test_w6_alloc_c1_track_a import meta_tables
+
     path, store, _ = world
+    meta_tables(store, programs=((P, "TE5SN4", "active", None),),
+                tenure_rows=((P, 1, "ses_successor_conductor", "open", None),))
     before = fingerprint(store)
     monkeypatch.setattr(oc_room, "_conductor_session", lambda room: "ses_retired_conductor")
     monkeypatch.setattr(Room, "open_commands", classmethod(lambda cls: Room.over(Store.open(path))))
     assert oc_room.main(["allocator", "directive", "commit", P, "--verb", "run", "--json"]) == 5
-    assert "no live tenure" in capsys.readouterr().out
+    assert "no longer holds the program" in capsys.readouterr().out
     assert fingerprint(store) == before
 
 
@@ -454,9 +460,10 @@ def test_a3_retired_lines_and_send_alias_are_not_available(world):
     _, store, _ = world
     with pytest.raises(ValueError):
         parsed("--lines", "2")
-    with pytest.raises(ValueError, match="unknown allocator subcommand: send"):
+    with pytest.raises(ValueError, match="expected allocator"):
         oc_room.dispatch(Room.over(store), oc_room.parser().parse_args(["allocator", "send", P]))
     assert parsed("--lines-cap", "2").lines_cap == 2
+    assert not rows(store, "msg_messages")
 
 
 @pytest.mark.parametrize("form", ["bare", "prefixed", "resolved"])
@@ -508,3 +515,43 @@ def test_allocator_bare_program_refusal_does_not_depend_on_resolver_availability
         assert steer(w, "--allocator", target=PROGRAM) == 2
         assert "oc.sh room allocator directive commit" in capsys.readouterr().err
         assert not rows(w.store, "msg_messages") and not w.captures
+
+
+def install_mutant(monkeypatch, owner, name, old, new, namespace):
+    """Plant one change in a production function in memory; never edit a source file or touch a live store."""
+    source = textwrap.dedent(inspect.getsource(getattr(owner, name)))
+    assert source.count(old) == 1
+    mutated = source.replace(old, new, 1)
+    scope = dict(namespace)
+    exec(compile(mutated, f"<w5b4-mutant-{name}>", "exec"), scope)
+    monkeypatch.setattr(owner, name, scope[name])
+
+
+def test_mutation_a1_raw_close_replacement_is_killed_by_the_real_policy_probe(world, monkeypatch):
+    install_mutant(monkeypatch, Allocator, "commit_directive_and_notify",
+                   "closed_families=policy_closed, add_closed=add_closed,",
+                   "closed_families=add_closed, add_closed=(),", vars(alloc_store))
+    with pytest.raises(AssertionError):
+        test_a1_policy_first_delta_preserves_existing_closure_and_renders_inside_tx(world, monkeypatch)
+
+
+def test_mutation_a2_writable_dry_run_is_killed_before_any_store_open(world, monkeypatch, capsys):
+    install_mutant(monkeypatch, oc_room, "_allocator_write",
+                   'if bool(getattr(args, "dry_run", False)):\n        return False',
+                   'if bool(getattr(args, "dry_run", False)):\n        return True', vars(oc_room))
+    with pytest.raises(AssertionError):
+        test_a2_both_dry_runs_use_a_strict_reader_with_zero_writes_or_ddl(
+            world, monkeypatch, capsys, "directive", 3, 0)
+
+
+def test_mutation_program_steer_bypass_is_killed_with_a_real_fixture_mailbox(tmp_path, monkeypatch):
+    import oc_steer
+    from test_w2b_steer_ask_dr015 import PROGRAM, cli_world, steer
+
+    with cli_world(tmp_path, monkeypatch) as w:
+        install_mutant(monkeypatch, oc_steer, "run",
+                       "if allocator:\n        target =",
+                       "if False and allocator:\n        target =", vars(oc_steer))
+        with pytest.raises(AssertionError):
+            assert steer(w, "--allocator", target=PROGRAM) == 2
+        assert len(rows(w.store, "msg_messages")) == 1, "The planted bypass actually committed fixture Mail"
