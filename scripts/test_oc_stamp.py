@@ -462,3 +462,152 @@ def test_relay_stamp_entries_are_additive_and_keep_the_family_order():
     assert S.role_row("STEP_UP_IMPLEMENTER") == "IMPL.step_up"
     stamp, warnings = S.launch_stamp(launcher="oc_relay", row="IMPL.step_up", row_by="override")
     assert stamp["row"] == "IMPL.step_up" and stamp["launcher"] == "oc_relay" and warnings == []
+
+
+# --- H04 closure remediation (WO-1 / WO-2): live views, one snapshot per helper, fail-closed parity -------------
+
+
+def _copy_live_registry(tmp_path, monkeypatch):
+    """Point oc_stamp at an editable copy of the real registry; returns (path, data)."""
+    source = Path(S.__file__).resolve().parents[1] / "config" / "stamp_rows.json"
+    path = tmp_path / "stamp_rows.json"
+    data = json.loads(source.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    monkeypatch.setattr(S, "DEFAULT_ROLE_CODES_PATH", path)
+    S.catalog()  # warm the stat-keyed cache on the temp path
+    return path, data
+
+
+def _rewrite_live_registry(path, data):
+    """Rewrite the copy and bump st_mtime_ns, so the stat-keyed cache reloads in this already-imported process."""
+    import os
+    before = path.stat().st_mtime_ns
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    after = path.stat()
+    os.utime(path, ns=(after.st_atime_ns, max(after.st_mtime_ns, before + 1_000_000)))
+
+
+def test_h04_no_import_time_snapshot_and_the_five_views_are_read_only():
+    from collections.abc import Mapping, Set
+    assert not hasattr(S, "_INITIAL")
+    for view in (S.T3_ROW_NAMES, S.ROLE_ROWS, S.AUDIT_ROLES):
+        assert isinstance(view, Mapping)
+        with pytest.raises(TypeError):
+            view["IMPL"] = "forbidden"
+        assert dict(view.items()) == dict(view)
+        assert view == dict(view)
+        assert view.get("IMPL") == dict(view).get("IMPL")
+    for view in (S.READER_ONLY_ROWS, S.AUTO_HELPER_ROWS):
+        assert isinstance(view, Set)
+        with pytest.raises(TypeError):
+            view["UNCLEAR"] = True
+        assert set(view) == frozenset(view)
+        assert view == set(view)
+        assert len(view) == len(set(view))
+    assert S.T3_ROW_NAMES.get("IMPL") == "Implementer"
+    assert set(S.READER_ONLY_ROWS) == {"UNCLEAR", "MANAGER.native_subagent"}
+    helpers = frozenset(f"HELPER.{name}" for name in dict.fromkeys(S.T3_ROW_NAMES.values()))
+    assert frozenset(S.AUTO_HELPER_ROWS) == helpers
+
+
+def test_h04_live_views_see_a_new_reader_only_row(tmp_path, monkeypatch):
+    path, data = _copy_live_registry(tmp_path, monkeypatch)
+    assert "IMPL.h04_reader" not in S.READER_ONLY_ROWS
+    data["rows"]["IMPL.h04_reader"] = {"label": "reader-only witness", "reader_only": True}
+    _rewrite_live_registry(path, data)
+    assert "IMPL.h04_reader" in S.READER_ONLY_ROWS
+    code, message = S.row_refusal("IMPL.h04_reader")
+    assert code is None and "reader-only" in message
+    stamp, warnings = S.launch_stamp(launcher="oc_seat.quick", row="IMPL.h04_reader")
+    assert stamp["row"] == "IMPL.h04_reader"
+    assert any("reader-only" in warning for warning in warnings)
+    assert ".h04_reader" not in S.row_options()
+    tagged = S.row_options(reader_only=True, verbose=True)
+    assert "IMPL.h04_reader" in tagged and "(reader-only: never passed)" in tagged
+
+
+def test_h04_live_t3_name_reaches_helper_views_and_rows(tmp_path, monkeypatch):
+    path, data = _copy_live_registry(tmp_path, monkeypatch)
+    assert "HELPER.Implementer" in S.AUTO_HELPER_ROWS
+    data["families"]["IMPL"]["t3_name"] = "H04 Implementer Witness"
+    _rewrite_live_registry(path, data)
+    assert S.T3_ROW_NAMES["IMPL"] == "H04 Implementer Witness"
+    assert "HELPER.H04 Implementer Witness" in S.AUTO_HELPER_ROWS
+    assert "HELPER.Implementer" not in S.AUTO_HELPER_ROWS
+    assert S.t3_helper_row("IMPL.primary") == "HELPER.H04 Implementer Witness"
+    assert S.t3_helper_row("IMPL.primary") != "HELPER.Implementer"
+    include_all = S.row_options(include_all=True)
+    assert ".H04 Implementer Witness" in include_all
+    assert ".Implementer" not in include_all
+
+
+def test_h04_live_role_words_and_audit_roles_reach_role_row_and_rules(tmp_path, monkeypatch):
+    import importlib
+    rules = importlib.import_module("engine.meta.rules")
+    path, data = _copy_live_registry(tmp_path, monkeypatch)
+    data["role_words"]["h04 witness implementer"] = "IMPL.step_up"
+    data["audit_roles"]["h04 verdict auditor"] = {"family": "AUDIT_WAVE", "position": "verdict_writer"}
+    _rewrite_live_registry(path, data)
+    assert S.ROLE_ROWS["h04 witness implementer"] == "IMPL.step_up"
+    assert S.AUDIT_ROLES["h04 verdict auditor"] == ("AUDIT_WAVE", "verdict_writer")
+    assert S.role_row("H04 WITNESS IMPLEMENTER") == "IMPL.step_up"
+    assert S.role_row("H04 VERDICT AUDITOR") == "AUDIT_WAVE.verdict_writer"
+    assert rules.word_row("H04 witness implementer") == "IMPL.step_up"
+    assert rules.word_row("H04 verdict auditor") == "AUDIT_WAVE.verdict_writer"
+
+
+def test_h04_allocator_block_loads_before_any_audit_fallback(tmp_path):
+    corrupt = tmp_path / "stamp_rows.json"
+    corrupt.write_text("{ not json", encoding="utf-8")
+    for code in ("AUDIT_IMPL.findings", "AUDIT_FUTURE.adjudicator", "AUDIT", "AUDIT_WAVE.verdict_writer"):
+        with pytest.raises(S.InvalidRoleCodesConfig):
+            S.allocator_block(code, path=corrupt)
+    with pytest.raises(S.InvalidRoleCodesConfig):
+        S.allocator_block("AUDIT_IMPL.findings", path=tmp_path / "missing" / "stamp_rows.json")
+    assert S.allocator_block(None) == "unknown" and S.allocator_block("  ") == "unknown"
+
+
+def test_h04_registered_audit_row_honours_an_explicit_allocator_block(tmp_path, monkeypatch):
+    import importlib
+    rules = importlib.import_module("engine.meta.rules")
+    path, data = _copy_live_registry(tmp_path, monkeypatch)
+    data["rows"]["AUDIT_IMPL.findings"]["allocator_block"] = "helpers"
+    _rewrite_live_registry(path, data)
+    assert S.catalog()["AUDIT_IMPL.findings"].allocator_block == "helpers"
+    assert S.allocator_block("AUDIT_IMPL.findings") == "helpers"
+    assert rules.role_block("AUDIT_IMPL.findings") == "helpers"
+    assert S.allocator_block("AUDIT_FUTURE.findings") == "findings"
+    assert S.allocator_block("AUDIT_FUTURE.adjudicator") == "deciding"
+
+
+def test_h04_registered_empty_telemetry_role_never_falls_through(tmp_path, monkeypatch):
+    path, data = _copy_live_registry(tmp_path, monkeypatch)
+    data["rows"]["IMPL.synthetic_empty"] = {"label": "explicitly silent", "telemetry_role": ""}
+    data["rows"]["AUDIT_IMPL.synthetic_empty"] = {"label": "explicitly silent audit", "telemetry_role": ""}
+    _rewrite_live_registry(path, data)
+    assert S.catalog()["IMPL.synthetic_empty"].telemetry_role is None
+    assert S.telemetry_role("IMPL.synthetic_empty") is None
+    assert S.catalog()["AUDIT_IMPL.synthetic_empty"].telemetry_role is None
+    assert S.telemetry_role("AUDIT_IMPL.synthetic_empty") is None
+    # Unregistered sub-rows keep the family and AUDIT-position fallbacks they had.
+    assert S.telemetry_role("IMPL.unlisted_h04_position") == "IMPLEMENTER"
+    assert S.telemetry_role("AUDIT_FUTURE.findings") == "FINDINGS AUDITOR"
+    assert S.telemetry_role("AUDIT_FUTURE.adjudicator") == "ADJUDICATOR"
+    assert S.telemetry_role("AUDIT_FUTURE.unlisted_h04_position") == "AUDITOR"
+
+
+def test_h04_catalog_telemetry_and_allocator_parity_across_all_rows():
+    catalog = S.catalog()
+    descriptor = S.descriptor_dict()
+    assert len(catalog) == 127
+    telemetry_mismatch = [(code, role.telemetry_role, S.telemetry_role(code))
+                          for code, role in catalog.items() if role.telemetry_role != S.telemetry_role(code)]
+    block_mismatch = [(code, role.allocator_block, S.allocator_block(code))
+                      for code, role in catalog.items() if role.allocator_block != S.allocator_block(code)]
+    descriptor_mismatch = [code for code, role in catalog.items()
+                           if descriptor["rows"][code]["telemetry_role"] != role.telemetry_role
+                           or descriptor["rows"][code]["allocator_block"] != role.allocator_block]
+    assert telemetry_mismatch == []
+    assert block_mismatch == []
+    assert descriptor_mismatch == []
+    assert list(descriptor["rows"]) == list(catalog)
