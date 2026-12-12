@@ -1133,13 +1133,22 @@ bash scripts/oc.sh html open --about "[ap:X]" --name "‹60 characters at most�
 bash scripts/oc.sh html land "[ap:‹ID›]" [--name "…"|--name-file F] [--human "[ap:…]" …] [--also "[ap:…]" …]
 ```
 
-An HTML report is one Anchor Point with one folder and one address; `oc.sh html` is its one door. `open` finds the
+An HTML report is one Anchor Point with one folder and one address; `oc.sh html` is its one door,
+and the truth about it is typed: one `prog_reports` row, its `prog_report_briefs` and its
+`prog_report_links`, all in `engine.sqlite3` (`ReportsStore`). The page, the card's Reports lines
+and the `For the human` lines are one-way projections of those rows; the page's own note is never
+read back as report state. **Identity comes first, meaning second:** `open` validates, then mints
+the page's AP-ID, then commits the row; nothing semantic is rendered before the row exists. Before
+the cards migration the door refuses with exit **75** (`cards_migration_pending`), before any page,
+folder or mirror. `open` finds the
 program X sits in (a sealed, archived or missing one needs `--under`), mints the report page (`🖼️ HTML report ·
 ‹name›`, `#prog-html`; its AP-ID is the identifier) with its head, the brief and the writer's briefing, makes its
 folder in nexus-data (`oc.sh export dir "[ap:‹ID›]"` prints it), shows it on the program's card as being written
 (`oc.sh card`'s Reports part), and prints the writer's start command and the `land` command. The brief is what only
 the taker holds: at a stop or a wave's end it may be left out, and one standing line takes its place; at discretion
-and on request or for `desk` it is required. `--reuse` takes a report up again (a dead writer's, or an update) and mints nothing.
+and on request or for `desk` it is required. `--reuse` takes a report up again (a dead writer's, or an update): it
+reads the committed row, appends a new brief and mints nothing; a page with no committed row is never taken
+as authority.
 The printed start and structured `report.start` both go through `seat quick` with row `RESEARCH.explain`.
 Opus xhigh remains the default. At launch, the program's allocator `prose worker` seat can replace that built-in
 choice; a different explicit `--agent` takes precedence over the overlay. Closed or walled families still step down
@@ -1157,17 +1166,24 @@ On every landing, `land` copies a usable `<section id="lead">` to `lead.json` be
 other reports without one land with a warning and no lead.
 
 `land` checks `index.html` (there, not empty, nothing over 5 MB, its own `[ap:‹ID›]` and a `<title>`; Mermaid
-without `deterministicIds` warns) and publishes nothing when a check fails. Then it commits the folder to nexus-data,
-marks the page landed, puts the landed line first on the card and above `Full record →` on each `For the human` page
-that can still be written, and checks the address, `https://workstation1.tailnet42a.ts.net:8505/r/‹ID›/`, served by
-`scripts/phone_links_server.py`. Run again, it repeats nothing already done. Exit 0 done (warnings included), 1
-refused or a failed check, 2 bad use.
+without `deterministicIds` warns) and publishes nothing when a check fails. Its two outcomes are separate facts.
+First the artifact: `lead.json` rides one durable `MemoryWriter` artifact request, committed only under
+`writer.lock`; a request still `Queued` after the wait exits **4** with nothing landed in the engine. Then the
+metadata: one CAS transaction in `prog_reports` records the artifact path, its SHA-256, the landing provenance,
+any new title and every `human_page` / `also_program` link; a conflict or a store error there is a refusal
+(exit 1) naming the artifact step that already finished, and running `land` again repairs it without bumping the
+artifact or a metadata version that already committed. Only then is the page rendered from the landed row (its head
+plus the one-way body, and a one-line Result only when the page carries none), the landed line put first on the card
+and above `Full record →` on each `For the human` page that can still be written, and the address checked,
+`https://workstation1.tailnet42a.ts.net:8505/r/‹ID›/`, served by `scripts/phone_links_server.py`. A repeated landing
+whose committed row already holds exactly this artifact, title, links and writer result writes nothing and repeats
+nothing. Exit 0 done (warnings included), 1 refused or a failed check, 2 bad use, 4 artifact queued, 75 pre-migration.
 
 A done stop names its report: `oc.sh card "[ap:ROOT]" --result-file F --report "[ap:‹ID›]"`, or says why there is
 none, `--no-report-file W`; while `program_cards.DONE_NEEDS_REPORT` is on, a done Result with neither is refused and
 nothing is written ([program cards](program-cards.md)). When a report is started and how its writer works: the
 Toolkit's guidance [ap:GHP6FU] §0 and the writer's clause [ap:JMH50D]; the folder and the commit:
-[nexus-data](nexus-data.md). Script-only activation: no restart.
+[nexus-data](nexus-data.md). Activation: the pane-server restart and the engine's cutover, as the release requires.
 
 ## Manager forks and forklifts
 

@@ -275,47 +275,66 @@ Sources: `scripts/engine/switchboard/conductor_forks.py:ForkLane._packet,ForkLan
 
 ---
 
-## Manager quick-forks, forklifts, and seat-role / launch-mode registries (current baseline)
+## Manager quick-forks, forklifts, and seat-role / launch-mode registries
 
-**Drawn from:** committed `origin/main` at `c7d57c6eb9ba0a3c35333d1cff6c30c40ff127e8` (tree
-`3cf368bad4eb606e8cf34e2819c6b9bd455775e7`). Alongside the Conductor's lane-3 return forks above,
-Manager quick-forks and forklifts (`oc.sh seat quick --fork-self`, `oc.sh seat report`,
-`oc.sh seat wait --fork`) and seat-role / launch-mode checks currently rely on scattered Python
-constants, Workflowy prose scraping, and local sidecar files — **no `seats_fork_reports` or
-`seats_fork_programs` SQLite tables and no `config/seat_roles.toml` or `config/launch_modes.toml`
-exist today**.
+Alongside the Conductor's lane-3 return forks above, Manager quick-forks and forklifts
+(`oc.sh seat quick --fork-self`, `oc.sh seat report`, `oc.sh seat wait --fork`) and seat-role /
+launch-mode checks use two Python-only TOML registries (`config/seat_roles.toml`,
+`config/launch_modes.toml` behind pure stdlib `scripts/seat_roles.py`, zero JSON twins) and two
+typed SQLite tables in `engine.sqlite3` (`SCHEMA_NAME = "seats.forks"` in
+`scripts/engine/seats/forks.py`: `seats_fork_reports`, `seats_fork_programs`). Workflowy
+`🍴 Result` / `🚜 Forklift` pages render strictly one-way from SQLite, and `oc_seat.fork_wait`
+decides strictly from `Room.fork_report` (failing closed non-zero with no ring if the committed
+row is absent). One-time pre-cutover in-flight fork receipt import is quarantined strictly inside
+`scripts/engine/seats/forks_migrate.py` (`oc.sh room fork import-inflight`); zero prose regexes
+or fallbacks remain in `scripts/oc_seat.py` or `scripts/oc_manager_fork.py`.
 
 ```mermaid
 flowchart LR
-    subgraph CONSTS["Scattered Python Role &amp; Mode Literals (Zero TOML Registries)"]
-        BE["scripts/oc_backend.py:L69-70<br/>SEAT_ROLES=('worker','helper','base')<br/>LAUNCH_ROLES=('conductor','worker','helper','base')"]
-        CAT["scripts/claude_headless/catalog/launch.py:L18<br/>SEAT_ROLES=('worker','helper','base') (duplicate literal)"]
-        CL["scripts/oc_claude.py:L58,425,1032,2085<br/>imports SEAT_ROLES &amp; LAUNCH_ROLES from oc_backend"]
-        AC["scripts/oc_allocator_compile.py:L225-270<br/>_launch_modes · _route_launch · _ladder_launch_mode · _cast_launch_mode<br/>inline 'quick' / 'conductor' string checks"]
+    subgraph REG["Single-Source Python-Only TOML Registries (Zero JSON Twins · MasterSpec §9:741)"]
+        SRT["config/seat_roles.toml (v1)<br/>SEAT_ROLES · LAUNCH_ROLES · conductor fork exclusion"]
+        LMT["config/launch_modes.toml (v1)<br/>modes · fork_doorbells · fork_kinds · route_kinds · dispositions"]
+        SRM["scripts/seat_roles.py (pure stdlib tomllib · python3 -I &amp; claude_host.sh safe)"]
+        BE["scripts/oc_backend.py &amp; oc_claude.py<br/>import SEAT_ROLES &amp; LAUNCH_ROLES"]
+        CAT["scripts/claude_headless/catalog/launch.py<br/>imports SEAT_ROLES (duplicate deleted)"]
+        AC["scripts/oc_allocator_compile.py<br/>uses seat_roles launch-mode helpers"]
+        SRT & LMT --> SRM --> BE & CAT & AC
     end
 
     subgraph FORKS["Manager Quick-Fork &amp; Forklift Flow (scripts/oc_seat.py &amp; oc_manager_fork.py)"]
-        START["oc_manager_fork.start (OpenCode)<br/>oc_seat.start_quick_fork / fork_receipt (L3273)<br/>Tags: sift-programs--expand + prog-fork-result | prog-forklift<br/>Local lock: manager-forks/&lt;manager&gt;.json + .lock"]
-        REP["oc_seat.cmd_report (L3322)<br/>Validates prose ROUTE: + PROGRAMS_BLOCK + 'For the human →'<br/>Appends to Workflowy receipt AP; calls retitle_launched (L3458)"]
-        RET["oc_seat.retitle_launched (L3458)<br/>Scrapes ^Worker: (cc-|ses_)\\S+ from report prose<br/>Checks launched_conductors() -&gt; renames 🚜 Forklift + re-tags"]
-        WAIT["oc_seat.fork_wait (L7037) &amp; ring_choice (L6860)<br/>Scrapes FORK_REPORT · PROGRAMS_BLOCK · RING_LINE (NOW|AT END)<br/>ROUTE: (STEERED|WAITING|ASK DAN) · Worker:.*forklift of"]
-        SIDECARS["Disk Sidecars (Outside engine.sqlite3)<br/>packages/seatbases.json · first-inputs/ · manager-forks/*.json"]
+        START["oc_manager_fork.start · oc_seat.start_quick_fork<br/>doorbells &amp; tags from seat_roles"]
+        REP["oc_seat.cmd_report<br/>1. ForkReports.record() commits SQLite FIRST<br/>2. one-way render_report_markdown() to Workflowy"]
+        RET["oc_seat.retitle_launched<br/>typed fork_kind / pending_program_ap + launched_conductors<br/>covers cc-, ses_, AND agy- (zero ^Worker: regex)"]
+        WAIT["oc_seat.fork_wait (A1 REQUIRED CUTOVER)<br/>reads committed row via Room.fork_report<br/>ring_mode='at_end'-&gt;program · 'now'-&gt;launch · route_kind + programs<br/>FAIL-CLOSED non-zero no-ring if row absent<br/>RING_LINE/PROGRAMS_BLOCK/FORK_REPORT/inline ROUTE: DELETED"]
+        SIDECARS["Retained Disk Sidecars (Outside engine.sqlite3)<br/>packages/seatbases.json · first-inputs/ · manager-forks/*.json"]
     end
 
-    BE & CAT --> CL
-    START --> REP --> RET --> WAIT
+    subgraph STORE["engine.sqlite3 · module 'seats' (SCHEMA_NAME='seats.forks')"]
+        FR["seats_fork_reports (CAS version · fork.reported event)<br/>ring_mode · ring_reason · route_kind · receipt_ap · human_page_ap"]
+        FP["seats_fork_programs (FK CASCADE · dispositions)"]
+        MIG["scripts/engine/seats/forks_migrate.py (quarantined one-time cutover)<br/>oc.sh room fork import-inflight (unsettled pre-cutover cohort only)"]
+        ROOM["Room.fork_report · Room.fork_reports (O(1) SQL)<br/>oc.sh room fork get|list|report|import-inflight"]
+        WF["Workflowy 🍴 Result / 🚜 Forklift (STRICTLY ONE-WAY mirror)<br/>(oc_view_find.page_facts remains compatible on rendered ROUTE:/Programs:)"]
+    end
+
+    SRM --> START & REP & WAIT
+    START --> REP --> RET
+    REP -->|"Store.write('seats')"| FR --> FP
+    MIG -.->|"one-time pre-cutover import"| FR
+    FR & FP --> ROOM --> WAIT
+    ROOM --> START
+    FR -.->|"one-way render_report_markdown()"| WF
     START -.-> SIDECARS
 ```
 
-### Ground-truth inventory of Manager fork scrapers & role constants (`@c7d57c6eb`)
+### Authoritative inventory of Manager fork stores & role registries
 
-| File | Symbol / constant (line) | Current `@c7d57c6eb` definition / behavior |
+| File | Symbol / surface | Authoritative post-cutover behavior |
 |---|---|---|
-| `scripts/oc_backend.py` | `SEAT_ROLES` (`L69`), `LAUNCH_ROLES` (`L70`) | `SEAT_ROLES = ("worker", "helper", "base")` (concurrency-capped roles, excluding Conductor forks via `conductor_fork()`); `LAUNCH_ROLES = ("conductor", "worker", "helper", "base")`. |
-| `scripts/claude_headless/catalog/launch.py` | `SEAT_ROLES` (`L18`), `check_launch` (`L92`) | Exact duplicate tuple `SEAT_ROLES = ("worker", "helper", "base")` checked inside host `Host.launch` under `seats_below` precondition (excluding `fork_source == "conductor"`). |
-| `scripts/oc_claude.py` | Role validation (`L58`, `L425`, `L1032`, `L2085`) | Imports `LAUNCH_ROLES` and `SEAT_ROLES` from `oc_backend` for CLI `--role` choices and quota/cap admission. |
-| `scripts/oc_allocator_compile.py` | `_launch_modes` (`L225`), `_route_launch` (`L244`), `_ladder_launch_mode` (`L257`), `_cast_launch_mode` (`L263`) | Hardcodes `"quick"` and `"conductor"` launch-mode normalization inline with no config file. *(Zero `plugins/*.ts` files reference `SEAT_ROLES`, `LAUNCH_ROLES`, or `launch_mode`.)* |
-| `scripts/oc_seat.py` | `FORK_DOORBELLS` (`L3195`), `DEFAULT_FORK_DOORBELL` (`L3199`), `RING_LINE` (`L3202`), `PROGRAMS_BLOCK` (`L3206`), `FORK_REPORT` (`L3209`), `RESULT_TAG` (`L3212`), `FORK_RESULT_TAG` (`L3214`), `FORKLIFT_TAG` (`L3216`) | Doorbell enum `("auto", "launch", "program")` (`default = "auto"`); tag constants `sift-programs--expand`, `prog-fork-result`, `prog-forklift`; prose regexes for `RING: (NOW\|AT END)`, `Programs:\n- ...`, and leading `[ap:...]\n`. |
-| `scripts/oc_seat.py` | `fork_receipt` (`L3273`), `cmd_report` (`L3322`), `retitle_launched` (`L3458`), `ring_choice` (`L6860`), `fork_wait` (`L7037`) | Writes fork reports straight to Workflowy (no `engine.sqlite3` table); `retitle_launched` scrapes `^Worker:\s*((?:cc-\|ses_)\S+)` (note: omits `agy-` prefix!) to detect launched Conductors; `fork_wait` scrapes `FORK_REPORT`, `PROGRAMS_BLOCK`, `RING_LINE`, `^ROUTE:\s*(STEERED\|WAITING\|ASK DAN)` (`L7175`), and `^Worker:.*·\s*forklift of\b` (`L7154`). |
-| `scripts/oc_manager_fork.py` | `start_lock` (`L34`), `start` (`L289`), `start_conductor` (`L393`), `start_conductor_return` (`L574`) | Uses `oc_seat.DEFAULT_FORK_DOORBELL` and per-Manager JSON+lock claim receipts under `~/.local/state/opencode-companion/manager-forks/<manager>.json`. |
-
+| `config/seat_roles.toml` · `config/launch_modes.toml` | `schema_version = 1` registries | Single-source Python-only TOML registries for `SEAT_ROLES`, `LAUNCH_ROLES`, conductor fork exclusion, launch modes, `fork_doorbells`, `fork_kinds` + receipt tags, `route_kinds`, and `program_dispositions` (zero JSON twins; verified 0 `plugins/*.ts` consumers). |
+| `scripts/seat_roles.py` | `SEAT_ROLES`, `LAUNCH_ROLES`, `normalize_launch_modes`, `ladder_launch_mode`, `cast_launch_mode`, `fork_doorbells`, `fork_receipt_tag` | Pure stdlib `tomllib` loader (stat-keyed cache, bare `python3 -I` & `claude_host.sh` safe, zero `engine.*` imports, fail-closed `InvalidSeatRolesConfig`/`InvalidLaunchModesConfig`). |
+| `scripts/oc_backend.py` · `scripts/claude_headless/catalog/launch.py` · `scripts/oc_claude.py` · `scripts/oc_allocator_compile.py` | Role/cap & launch-mode consumers | Import `SEAT_ROLES`, `LAUNCH_ROLES`, and launch-mode helpers from `seat_roles` (duplicate literals and inline `"quick"`/`"conductor"` checks deleted). |
+| `scripts/engine/seats/forks.py` | `SCHEMA_NAME = "seats.forks"`, `ForkReports.record`, `render_report_markdown` | Sole writer for `seats_fork_reports` (`ring_mode`, `ring_reason`, `route_kind`, `receipt_ap`, `human_page_ap`, CAS `version`) + `seats_fork_programs` + `"fork.reported"` event inside `Store.write("seats")`, plus deterministic one-way Workflowy renderer preserving `ROUTE:`/`Programs:` for historical `oc_view_find.page_facts`. |
+| `scripts/engine/seats/forks_migrate.py` | `import_inflight` (`oc.sh room fork import-inflight`) | Quarantined one-time idempotent pre-cutover cohort importer implementing the 5-way classifier (`already_imported`/`still_running`/`settled`/`crashed_unreported`/`unsettled`), deterministic mapping for real `ROUTE: PROCEED`/`PROCEED+NOTE`/restated/free-form `Programs:`/birth-metadata `manager_session`+`forked_from`, and 3-runtime native final-message `RING: AT END` precedence; skips `settled` & `crashed_unreported` non-fatally while failing loudly on `still_running`/unparseable unsettled receipts; zero runtime fallback in `oc_seat.py`. |
+| `scripts/oc_seat.py` | `cmd_report`, `retitle_launched`, `fork_wait` | `cmd_report` commits `ForkReports.record(...)` FIRST then renders Workflowy one-way; `retitle_launched` uses typed fork state + `launched_conductors` covering `cc-`, `ses_`, and `agy-`; `fork_wait` reads committed rows strictly via `Room.fork_report` (`ring_mode='at_end'→'program'`, `'now'→'launch'`, absent row fails closed `EXIT_ATTENTION` non-zero with no ring). All `RING_LINE`, `PROGRAMS_BLOCK`, `FORK_REPORT`, inline `ROUTE:`, `^Worker:.*forklift of`, and `^Worker:` regexes deleted; `ring_choice` deleted or pure over the committed row. |
+| `scripts/oc_manager_fork.py` | `start_lock`, `start`, `start_conductor`, `start_conductor_return` | Reads doorbells/modes from `seat_roles` and fork status/dispositions from `Room.fork_report`; retains per-Manager `manager-forks/<manager>.json` start claim lock, `packages/seatbases.json`, and `first-inputs/` outside `engine.sqlite3`. |

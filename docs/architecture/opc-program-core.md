@@ -185,7 +185,7 @@ K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses w
 | Orthogonal assessment (13 facts) | `session_card.assess` over `card/1` plus explicit context | `Room.session.assessment`, `Room` callers | One pure dict in six groups, with closed structured `ReasonObj`s (`reason_obj`, `phase_reason_codes`) | Each fact separately; never a coarse boolean or a second FSM |
 | Live-phase membership | `session_card.LIVE_PHASES` | `Room.sessions(running=True)`, `Room.program(running=True)` | Frozen set | Which phases are live; an unknown card is never live |
 | Holder authority | `Room.holds`: `rules.acting_conductor` for a program, standing tenures for a role | `oc.sh room holds`, mutating callers adopting Room | Typed `{ok: True/False/None, holder, refusal_code}` with `HOLD_REFUSAL_CODES` on every refusal | Whether a session still holds the scope; `None` when unreadable |
-| Pause, seal and card Result | Their existing owners; root, seal index, local card | Program Core status rules; `oc_pause.current` | Structured records and existing card grammar | Program-level intent / verdict; neither closes a native worker nor proves its report ingestion |
+| Pause, seal and card Result | Their existing owners; root, `prog_records` seal ledger, `prog_cards` (`CardsStore`) | Program Core status rules; `oc_pause.current`; `Room.card` | Typed SQLite records (`prog.records`, `prog.cards`) | Program-level intent / verdict; neither closes a native worker nor proves its report ingestion |
 
 Sources: `scripts/oc_binding.py:row_binding`;
 `scripts/engine/seats/tenures.py:bind,end,holder,history`; `scripts/engine/room.py:tenures`;

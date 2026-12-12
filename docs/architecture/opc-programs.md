@@ -34,7 +34,7 @@ flowchart LR
         CARDS["Handler._cards_route<br/>→ ClaudeList card map (<instance>.<rev>);<br/>foreign token at once, 503 on shutdown"]
         OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (Room membership/placement + running-program union +<br/>Conductor tenure + HTTP enrich + C6 observation, 8 s cache)<br/>/ .activity (1 s cache): native evidence + fresh Room projections + A7 unknown overlay"]
         PC["Handler._program_cards_route<br/>immutable snapshot by revision and page;<br/>unchanged envelope only when revision matches"]
-        Builder["one program-cards-builder thread (singleflight follower)<br/>Room.changes(PROGRAM_CARD_EVENT_KINDS) → Room.programs(handles=…);<br/>local card store, ★ SessionPins, canonical turn_live, quiet_since, pause and lifecycle;<br/>rebuild changed cores, publish cards and seals together"]
+        Builder["one program-cards-builder thread (singleflight follower)<br/>Room.changes(PROGRAM_CARD_EVENT_KINDS) → Room.programs(handles=…);<br/>Room.card/owed/reports (prog.cards/prog.reports, Dan-only Needs you), ★ SessionPins, canonical turn_live, quiet_since, pause and lifecycle;<br/>rebuild changed cores, publish cards and seals together"]
         Truth["Room + session_card.assess<br/>phase, turn_live, settled and activity;<br/>process_kept is list availability only"]
         MF["Handler._marks_route → ItemFavoritesKind.read<br/>ItemStars.page: own index cache and revision,<br/>at most 200 entries and their retained notes"]
         PS["Handler._program_seal_route<br/>SealQueue over prog_records/prog_meta + SealScan state;<br/>HTTP 503 prog_migration_pending until cutover"]
@@ -82,14 +82,14 @@ each event refreshes only the changed handles through `Room.programs(handles=…
 heartbeats cause no `Room.programs` call at all. `pauses()` answers from the builder's own
 snapshot, so `_EnginePauseCache`, `_engine_pause_cache` and `_seals_ledger_stamp` are gone,
 along with every `PRAGMA data_version` read of `engine.sqlite3`. Room names and kinds fill only
-missing display fields, preserving local `ProgramCards` authored sections and the 5-field
+missing display fields, joining typed `prog_cards`/`prog_owed`/`prog_reports` rows from `Room` (with Dan-only `Needs you` predicate) and the 5-field
 `PAUSE_FIELDS` shape with zero direct `meta_*` SQL. `universe.session_key` normalizes canonical three-runtime session
 keys across Claude, Neon and OpenCode. `/api/claude/glance` (`ClaudeGlance`) and
 `/api/claude/turns` keep their local JSONL/ledger fast paths and fall back to read-only
 `Room.turns` via `pane_room.py` on local miss.
 Program cards implementation: `1d4dbaf5` (P3 W2.4; [ap:CNEDRD]).
 
-Since W4-B the card's local sections (`stop`, `waits`, `milestones`, `resumed_at`/`resumed_how`) live in `engine.sqlite3` `prog_records` behind `ProgramCards`/`ProgRecords`, and `program-cards/CORE.json` is a rebuildable Workflowy card cache only. The builder's `_cards_mark`, `_seals_ledger_stamp` and `_queue_mark` are O(1) SQLite witnesses (`ProgRecords.change_witness` over `PRAGMA data_version`), so a SQLite-only `resume`/`stop`/`typed_wait`/`milestone`, a seal-ledger append or a SealQueue submission invalidates `_cards_cache`/`_seal_cache` immediately without touching `CORE.json`; each witness propagates `ProgNotMigrated` rather than answering an empty mark, and `/api/program-cards` (including `/progress` and `?core=`) answers HTTP `503` `prog_migration_pending` with `Retry-After: 5` until the one-time `oc.sh room prog migrate --apply` sets `prog_meta['records_migrated_at']`. `change_witness` is interim for W4-B and retires onto `Room.changes(kinds=…)` in W4-E.
+Since W4-B and Tail Packet 3, both card local sections (`prog_records`) and authored card/Owed/report sections (`prog_cards`, `prog_owed`, `prog_owed_owners`, `prog_reports`) live authoritatively in `engine.sqlite3` behind `CardsStore`/`ReportsStore` and read-only `Room` (`program-cards/CORE.json` is retired to one-time `oc.sh room cards migrate` input only). `SnapshotBuilder` follows `Room.changes(PROGRAM_CARD_EVENT_KINDS)` (`prog.card_changed`, `prog.owed_changed`, `prog.report_changed`, `prog.row_changed`), closes its `Room` reader at the end of every lap (`[ap:R8N6LO]`), and `progress()` executes a single batched read-only `Room.cards()` query; `/api/program-cards` fails closed (`HTTP 503`) until both `prog_meta['records_migrated_at']` and `prog_cards_meta['migrated_at']` are stamped.
 
 Item favourites keep `{schemaVersion,kind,revision,unchanged:true}` on a matching
 revision. A first or changed read walks `after` and `nextAfter` pages of at most 200

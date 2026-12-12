@@ -21,8 +21,10 @@ closed fourteen-pair `OUTBOX_WRITES`, and `desk_deliveries`, `seats_deliveries` 
 retired file stores (`asks/*.json`, `doorbells/*.json`, `desk-wakes/*.sh`, `strands/ledger.json`,
 `inbox-agent/log.jsonl`) have no live writer; a pre-cutover `log.jsonl` stays readable as history only. The W4-B
 program-records delta is woven below: `engine.sqlite3` `prog_records` + `prog_meta` behind `ProgRecords` are the truth
-for the card's local sections, the seal ledger and the Seal Queue, while `program-cards/CORE.json` is only a rebuildable
-Workflowy card cache and `program-seals.jsonl` and `seal-queue.json` are retired; the atomic seal's Docket leg joins
+for the card's local sections, the seal ledger and the Seal Queue; `prog.{cards,reports,rows}`, `seats.forks`, and module
+`relay` (16 tables) in `engine.sqlite3` are truth; `program-cards/CORE.json` and `relay/*.json`+`.lock` are retired
+one-time migration inputs; Workflowy cards/reports/fork receipts/relay pages render strictly one-way;
+`GET /api/app/metadata` serves all 12 App descriptor families. `program-seals.jsonl` and `seal-queue.json` are retired; the atomic seal's Docket leg joins
 W3-A's real `engine.dk`.
 The W4-C Boom cutover ([ap:0OECIY]) makes `prog_boom_*` the one standing-account, run, operation and waiter authority
 (`scripts/engine/prog/boom.py`), read through read-only `Room.boom*` and `BoomBridge` and written only by `Boom`,
@@ -81,7 +83,10 @@ flowchart LR
         MPROG[("engine.sqlite3 meta_programs (+8 typed cols; legacy policy frozen after cutover), meta_legs (rebuilt: reuses status)<br/>(rebuildable projection; tenures live in seats_tenures)")]
         TRUTH[("engine.sqlite3 meta_program_truth + meta_leg_landings<br/>(DURABLE: meta.records, OUTSIDE meta.index.TABLES, so oc.sh meta rebuild never erases it)<br/>sensitivity_class · job/card/SkyView/Brief/ProjectMap pointers · source_commit<br/>leg status/outcome/landing_seq (CAS) · result episode · note_revision")]
         SUMS[("engine.sqlite3 meta_program_summaries + engine_events kind_id<br/>(meta/ owner; per-program listing summaries with semantic<br/>coverage_fingerprint and dual next_transition_at; the change feed)")]
-        CARDS[("Library app-marks/program-cards/CORE.json<br/>(rebuildable Workflowy card cache only;<br/>zero local sections)")]
+        CARDS[["RETIRED: Library app-marks/program-cards/CORE.json<br/>(one-time oc.sh room cards migrate input; zero live writer)"]]
+        CARDSDB[("engine.sqlite3 prog.cards · prog.reports · prog.rows (truth):<br/>prog_cards + prog_owed/owed_owners + prog_reports* + prog_bookkeeping_rows/ledger_items<br/>CardsStore/ReportsStore/RowsStore CAS · migrated_at gates")]
+        FORKDB[("engine.sqlite3 seats.forks (truth): seats_fork_reports · seats_fork_programs<br/>ForkReports CAS · fork.reported event; Workflowy 🍴 Result/🚜 Forklift one-way mirrors")]
+        RELAYDB[("engine.sqlite3 relay (truth; 12th module): relay_* (16 tables) + relay_meta<br/>RelayStore CAS · relay/*.json + .lock RETIRED (one-time oc.sh relay migrate input)<br/>return_lanes.py · conductor_bookkeeping.py · plugins/relay-leg-guard.ts read Room.relay_status/roots")]
         PROGDB[("engine.sqlite3 prog_records + prog_meta (truth):<br/>15 closed kinds · program_config = sole policy authority · pause until→due_at ·<br/>CAS version · zero json_extract · records_migrated_at gate ·<br/>engine_typed_migrated_at/verified_at + cutover_digests · seal_queue_meta")]
         BKDB[("engine.sqlite3 SCHEMA prog.bookkeeping (W4-D truth):<br/>prog_bookkeeping_meta (migrated_at gate, exit 75) ·<br/>prog_conductor_state · prog_conductor_items ·<br/>prog_operation_journals · prog_bookkeeping_reclaim")]
         ND[("nexus-data Git programs/ (readable copy)")]
@@ -185,7 +190,7 @@ flowchart LR
     DESK --> RUL
     DESK --> RUNS
     DESK --> CLAIMS
-    APP --> CARDS
+    APP -.->|"Room.card* / owed / reports (Store.reader)"| CARDSDB
     APP -->|"SealQueue / card locals (ProgRecords)"| PROGREC
     APP --> BROWSER
     CLI -->|"oc.sh seal / room seal / card wait"| PROGREC
@@ -210,7 +215,11 @@ flowchart LR
     META -.->|"read-only Room / Store.reader (pane_room.py, oc_meta.py)"| APP
     MPROG -.->|"read-only Room / engine.meta.index (zero meta_* SQL)"| APP
     PROGDB -.->|"Room.policy / prog_records / seal* (Store.reader)"| ROOM
-    PROGDB -.->|"ProgRecords.card_locals on load/all"| APP
+    CARDSDB -.->|"read-only Room.card* / owed / reports (zero CORE.json reads)"| APP
+    CLI -->|"oc.sh seat report · room fork"| FORKDB
+    CLI -->|"oc.sh relay *"| RELAYDB
+    FORKDB -.->|"Room.fork_report / fork_reports"| ROOM
+    RELAYDB -.->|"Room.relay_*"| ROOM
     SUMS -.->|"read-only Room.programs page and Room.changes feed"| APP
     RUL -.-> IDX
     HISTDB -.-> IDX
@@ -223,8 +232,10 @@ name, note and saved/recent view lives in `engine.sqlite3` `mark_*` through ONE 
 (writes) and `Room` (reads). The Library `app-marks/` documents, `round-reads/`,
 `item-favorites/` and `app-marks/recovery/` are one-time import inputs only
 (`oc.sh room mark import-legacy` → `parity` → `--archive-legacy`); the four co-residents
-(`program-cards/`, `program-seals.jsonl`, `seal-queue.json`, `first-messages.json`) are not part
-of this cutover. Until the import records `mark_meta.migrated_at`, every live mark path fails
+(`program-cards/`, `program-seals.jsonl`, `seal-queue.json`, `first-messages.json`) were outside this cutover, and
+Tail Packet 3 now retires `program-cards/` too (`oc.sh room cards migrate` one-time input; `program-seals.jsonl` and
+`seal-queue.json` already moved into `prog_records`/`prog_cards`), leaving only `first-messages.json` outside
+`engine.sqlite3`. Until the import records `mark_meta.migrated_at`, every live mark path fails
 closed (CLI exit 75, App HTTP 503). W2–W4 tables are not claimed live here.
 
 ```mermaid
@@ -251,7 +262,7 @@ flowchart LR
         MS --> T1 & T2 & T3 & T4 & T5 & T6
         T1 & T2 & T3 & T4 & T5 & T6 --> RM
     end
-    MIG["One-Time Idempotent Import<br/>oc.sh room mark import-legacy → parity → --archive-legacy<br/>(excludes program-cards/, program-seals.jsonl, seal-queue.json, first-messages.json)"]
+    MIG["One-Time Idempotent Import<br/>oc.sh room mark import-legacy → parity → --archive-legacy<br/>(mark-only; program-cards/ retired separately by Tail Packet 3's oc.sh room cards migrate; first-messages.json stays)"]
     MK --> MS
     PINS --> MS
     RM --> HT & MN & PINS
@@ -514,19 +525,19 @@ flowchart LR
 | Turns | `claude-headless/rows.sqlite3` `rows`, `row_keys`, … | one Claude display row | derived (rebuilt) | host projector |
 | Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
 | Turns | `history/archive.sqlite3` `sessions`, `bodies`, `facts`, `units` | one archived conversation | truth after a trim | `oc_history.write_session` |
-| Programs | Workflowy program root (`program_interface.sessions` ≤2-row human mirror, `sessions_archive` parts, the `program_interface`/`policy`/`quick_state`/`program_pause` islands, ConductorState, card, seal note) | one program's one-way human mirror of the tenure, policy and pause authorities | mirror (islands via `engine.meta.islands`; never read back as authority after the typed cutover) | `tenures.bind` + `oc_registry.sync_root_mirror` (tenure rows), `oc_pause` / `oc_policy` / `oc_records_check --sync-mirrors` (islands), `oc_seal` |
+| Programs | Workflowy program root (`program_interface.sessions` ≤2-row human mirror, `sessions_archive` parts, the `program_interface`/`policy`/`quick_state`/`program_pause` islands, ConductorState, card, seal note; 📇 cards, 🖼️ HTML reports, bookkeeping/ledger rows and relay pages are one-way mirrors) | one program's one-way human mirror of the tenure, policy and pause authorities | mirror (islands via `engine.meta.islands`; never read back as authority after the typed cutover) | `tenures.bind` + `oc_registry.sync_root_mirror` (tenure rows), `oc_pause` / `oc_policy` / `oc_records_check --sync-mirrors` (islands), `oc_seal`, `oc_card`, `oc_html`, `conductor_bookkeeping`, relay renderers |
 | Programs | `engine/engine.sqlite3` `meta_programs`, `meta_legs`, `meta_sessions`, `meta_cursors`, and `seats_tenures` as the one tenure authority | one program / socket leg / session / Conductor tenure | rebuildable projection (`seats_tenures` projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; `meta_programs` carries the eight W1-F3 policy columns (five pinned by the cutover triggers) and its `session.context` fingerprint, while the policy authority is `prog_records(program_config)`; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step` (read-only toward `seats_tenures`); `ProgRecords.set_program_config` through `oc_policy` for the policy row |
-| Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored human notes plus the one-way islands | mirror (the typed authorities are SQLite) | `oc_launch`, `oc_registry`, Conductors, `oc_seal`; islands through `engine.meta.islands` |
 | Programs | `engine/engine.sqlite3` `meta_programs` (+8 typed columns; legacy policy columns frozen after cutover), `meta_legs` (rebuilt: reuses `status`), `meta_sessions` (+7 typed columns, `has_card1`), `meta_cursors` (typed bookmark columns), `meta_index_meta` (singleton; `meta_tenures` dropped at W4-A) | one program / socket leg / session / typed cursor / index singleton | rebuildable projection (read via read-only `Room` / `Store.reader` in `oc_meta.py` and `pane_room.py`, zero direct `meta_*` SQL in App readers) | `Meta.step` |
 | Listing summaries | `engine.sqlite3` `meta_program_summaries` (`meta.index`) | one program's listing summary, its semantic `coverage_fingerprint` and its dual-boundary `next_transition_at` | rebuildable (rebuilt by `Meta.step`; never migrated) | `Meta.step` / `engine/meta/index.py`; read by `Room.programs` only |
-| Events | `engine.sqlite3` `engine_events` (+ `engine_events_kind_id`) | one change-feed row (`program.changed`, `tenure.changed`, `prog.*`, `seat.*`) | durable change feed (RECORD_ONLY) | `Store.Tx.event`; read by `Room.changes` |
+| Events | `engine.sqlite3` `engine_events` (+ `engine_events_kind_id`) | one change-feed row (`program.changed`, `tenure.changed`, `prog.*` incl. `prog.card_changed`/`prog.owed_changed`/`prog.report_changed`/`prog.row_changed`, `fork.reported`, `relay.*`, `seat.*`) | durable change feed (RECORD_ONLY) | `Store.Tx.event`; read by `Room.changes` |
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` | one program policy / global or program look | truth after explicit legacy cutover | `Allocator` only; Room reads without migration |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
 | Programs | `engine/engine.sqlite3` `prog_records`, `prog_meta` | one program record (wait, milestone, stop, resume, pause, program_config, the seven extended kinds), one program's seal-ledger row, or one SealQueue entry / the cutover gate and queue counters | truth (15 closed kinds; `program_config` is the sole policy authority and `pause` carries `until` as `due_at`; CAS `version`, zero `json_extract`; `program-seals.jsonl` and `seal-queue.json` retired) | `ProgRecords` (sole `prog_*` writer); read by `ProgramCards`, `oc_seal_ledger`, `SealQueue`, `Room.prog_records`, `Room.policy`, `Room.program` and the pane witnesses |
 | Programs | `engine/engine.sqlite3` `meta_program_truth`, `meta_leg_landings` (`meta/records.py`, **outside** `meta.index.TABLES`) | one program's durable truth row / one socket's durable landing row | truth (survives `oc.sh meta rebuild`: sensitivity class, job/card/SkyView/Brief/ProjectMap pointers, source commit; leg status, outcome, landing source/sequence, episode ids, note revision) | `Meta.step`, `Meta.land_leg` / `Meta.reopen_leg`; read by `Room.program`, `Room.program_sensitivity` and `Room.leg` |
 | Programs | `engine/engine.sqlite3` `prog_bookkeeping_meta`, `prog_conductor_state`, `prog_conductor_items`, `prog_operation_journals`, `prog_bookkeeping_reclaim` (`SCHEMA_NAME = "prog.bookkeeping"`) | one program's cutover gate / Conductor baton / tracked item / operation journal row / queued terminal journal directory | truth for Conductor state and operation journals after cutover (90-day item and row retention; open items are never pruned) | `engine.prog.bookkeeping.Bookkeeping` (sole writer; `Bookkeeping.on_program_seal` runs inside `ProgRecords.seal`'s atomic transaction); the `Keeper` SQLite-only slots start at most one detached `oc.sh room bookkeeping reclaim` per store |
 | Programs | `engine/engine.sqlite3` plus Workflowy: `⚙️ ConductorState` (`<= 8 KiB`), `#pinned` `📁 Conductor history` Dock (`Conductor log ·` / `Conductor Report · NNN` / `Conductor run ·`, `<= 2 KiB` receipts), `Handoff facts` (`<= 512 B`) | one program's one-way human projections | mirror / projection only (SQLite is the authority once `migrated_at` is set) | `Bookkeeping.render_conductor_state` and the Phase-3 keyed projection; `render_handoff_facts`; the Dock is `#pinned` and connective, its frozen children archive individually |
-| Programs | `ManagerLibrary/app-marks/program-cards/<CORE>.json` | one card copy | rebuildable Workflowy card cache only (zero local sections) | `ProgramCards.write` / `sync` |
+| Programs | `engine/engine.sqlite3` `prog_cards`, `prog_owed`, `prog_owed_owners`, `prog_reports`, `prog_report_links`, `prog_report_briefs`, `prog_bookkeeping_rows`, `prog_ledger_items` (`prog.cards`/`prog.reports`/`prog.rows` beside `prog.records`/`prog.boom`/`prog.bookkeeping`) | one program card / Owed item and its owners / HTML report with links and briefs / bookkeeping row / ledger item | truth (CardsStore/ReportsStore/RowsStore CAS; `migrated_at` gates exit 75; no age deleter) | `CardsStore`/`ReportsStore`/`RowsStore` (`Store.write('prog')`); read by `Room.card*`/`owed`/`reports`/`bookkeeping_rows`/`ledger_items` |
+| Programs | `ManagerLibrary/app-marks/program-cards/<CORE>.json` | one card copy | **retired** (one-time `oc.sh room cards migrate` input only; zero live writer and zero live reader) | none |
 
 | Booms | `engine.sqlite3` `prog_boom_programs`, `prog_boom_aliases`, `prog_boom_accounts` | one Boom program identity / alias / standing or question account | truth | `Boom.register_program` / `Boom.publish_account` (sole writer; read via read-only `Room.boom`) |
 | Booms | `engine.sqlite3` `prog_boom_runs`, `prog_boom_operations`, `prog_boom_waiters`, `prog_boom_reclaim`, `prog_boom_meta` | one build run / operation / live waiter witness / queued reclaim path / the `migrated_v2_at` gate | truth (30-day run retention; a live waiter or `published_run_id` blocks pruning) | `Boom.*` (sole writer); `Boom.register_waiter`/`unregister_waiter`; `Keeper` → `Boom.reclaim_step` → `oc.sh boom reclaim` |
@@ -550,10 +561,13 @@ flowchart LR
 | Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_proxy_rounds`, `desk_proxy_answers`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / proxy round / proxy answer / mode / sequence witness / counter | truth (W2-C: `commit_ruling`/`finish_run` also commit the ruling's `msg_messages` row in ONE `("desk","msg")` transaction; `desk_rulings.delivery_state` mirrors the Mail state; `desk_deliveries` is dropped; `rounds/pending.json` is gone) | `engine.desk` (`oc_desk`), `oc-desk-sweep` |
 | Desk (pre-D-4 archive) | `nexus-data/memory/archive/rulings-pre-db/` and `desk-modes-pre-db.yaml` | one pre-cutover ruling file / the old modes file | read-only history | none (archived at the D-4 cutover) |
 | Marks | `engine.sqlite3` `mark_*` (`mark_marks`, `mark_tag_defs`, `mark_notes`, `mark_note_parts`, `mark_views`, `mark_history`, `mark_meta`) | one star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session name, note or saved/recent view | truth (no age deletion: an explicit clear/delete only; every version stays in `mark_history`) | `engine.mark.MarkStore` (writes) and `Room` (reads); the retired `ManagerLibrary/app-marks/*.json`, `round-reads/` and `item-favorites/` are one-time import inputs of `oc.sh room mark import-legacy` |
+| Manager App | `~/.local/state/opencode-companion/transcription-pane/opencode-managers.sqlite3` `operations`, `clock` | one OpenCode manager row — promoted typed columns `manager_ordinal`/`manager_sub_ordinal`/`intent_kind`/`target_session_id` beside the JSON value — or the durable counter | truth | `OpenCodeManagers._write` (H19 codecs, `BEGIN IMMEDIATE`); read by the App's OpenCode route and `app_metadata` |
 | Memory | `~/.cache/opencode-companion/memory/index.sqlite3`; `nexus-data/memory/claims/` | one indexed document, chunk, vector, edge / one claim | derived / truth | `oc.sh mem ingest`, claim writer |
 | Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` (with `seats_batch_replies` and `sb_unsettled_episodes` beside them) | one tenure (program Conductor or standing role) / duty / coverage / waited-on mark / Manager-answer reply / idle-unsettled episode | truth (every Seats message producer commits through the injected `seats.mail`, never a native Door send; `Seats.deliver` is deleted at W2-C) | `engine/seats/*`, `oc_managers.adopt_primary` |
+| Seats | `engine.sqlite3` `seats_fork_reports`, `seats_fork_programs` (`SCHEMA_NAME = "seats.forks"`) | one committed fork report (ring/route/receipt APs, CAS version) / one forked program disposition | truth (Workflowy 🍴 Result and 🚜 Forklift pages are strictly one-way mirrors; `fork.reported` event) | `ForkReports.record` (`Store.write('seats')`) via `oc_seat.cmd_report`; read by `Room.fork_report`/`fork_reports` |
 | Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
 | Decisions | `engine.sqlite3` `dk_decisions`, `dk_counters`, `dk_handover_watermarks` | one decision / counter / handover watermark | truth | `engine.dk.Docket`, `oc_desk`, `oc_inbox_agent`, `oc_room`, `Keeper` |
+| Relay | `engine.sqlite3` `relay_*` (16 tables) + `relay_meta` (module `relay`) | one series / standing line / piece / leg / attempt / unstarted leg / hand-up / evaluation / piece check / audit / work order / test run / acceptance recording / series order / the `migrated_at` gate | truth (`RelayStore` CAS; `~/.local/state/opencode-companion/relay/<CORE>.json` + `.lock` retired to one-time `oc.sh relay migrate` input; immutable format-3 evidence under `SCRATCH/relay/<CORE>/` by SHA-256) | `RelayStore` (`Store.write('relay')`) and `proc_witness`; read by `Room.relay_*`, `return_lanes.py`, `conductor_bookkeeping.py` and `plugins/relay-leg-guard.ts` (`Room.relay_roots`) |
 
 ## 5. What the slices select
 
@@ -591,6 +605,10 @@ flowchart LR
   and its read-only readers named above.
 
   and `oc_room.main`.
+- **Tail Packet 3 surfaces (post-cutover):** [Manager App metadata](opc-app-surface.md) (`opc-app-surface`),
+  [program cards, Owed, HTML reports and rows](opc-cards-reports.md) (`opc-cards-reports`),
+  [the Series Relay](opc-relay-series.md) (`opc-relay-series`), and
+  [Manager quick-forks and seat-role registries](opc-fork-lane.md) (`opc-fork-lane`).
 
 ## The W4-E component after-diagram
 

@@ -129,7 +129,8 @@ window.opcHelpContent = {
     + 'a live worker\'s page protecting what lies under and above it, the timer\'s run applying the sweep, and what is checked before the timer is installed, in words that hold whether that timer is off or on; against '
     + '`scripts/oc_freeze_sweep.py`, `oc_freeze.py` (`socket_overlap`), `oc_archive_cut.py` (`ripeness`), `oc_archive_schedule.py` (`run_archive`) and '
     + '`scripts/systemd/oc-archive-daily.service` on `main` at `5454ed74`, and MasterSpec [ap:NMAS6N] rev 5 (§6.2, §7.3 and §11).'
-    + ' 2026-12-03 · the prose flags: every free-text flag also takes a `-file` twin, `-` reads stdin, and words go in by file rather than inside a command\'s quotes. Taught once in the Conductors tab\'s reference aside, with a working `--purpose-file -` heredoc, and in the commands that carry words: quick, launch, steer, card, allocator_queue, inbox, freeze, release, view and claude follow-up; against `read_text_source` and `prose_flag` in `scripts/oc_common.py` and the parsers on `quick/free-text-funnel`.',
+    + ' 2026-12-03 · the prose flags: every free-text flag also takes a `-file` twin, `-` reads stdin, and words go in by file rather than inside a command\'s quotes. Taught once in the Conductors tab\'s reference aside, with a working `--purpose-file -` heredoc, and in the commands that carry words: quick, launch, steer, card, allocator_queue, inbox, freeze, release, view and claude follow-up; against `read_text_source` and `prose_flag` in `scripts/oc_common.py` and the parsers on `quick/free-text-funnel`.'
+    + ' 2026-12-12 · the typed pointers of the Tail Packet 3 cutover, and only those: the card read from `prog.cards` with its Workflowy note a one-way copy, Owed items typed (owners, kind, urgency, `--owed-item`/`--owed-json`/`--owed-close`, `--owed none`), *Needs you* counting open items that carry Dan; and the relay\'s typed verbs (`relay land`, `piece-check submit`, `audit finder-complete`, `audit verdict`, exit 75 before migration, `relay_*` tables in `engine.sqlite3`); plus the App\'s one `GET /api/app/metadata` payload; against `scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/engine/prog/cards.py`, `scripts/engine/prog/reports.py`, `scripts/engine/relay/`, `transcription-pane/app_metadata.py`, `pane_program_cards.py` and `static/app-metadata.js`.',
   glance: {
     title: 'At a glance',
     sub: 'what you say, what happens, what comes back: six questions',
@@ -987,6 +988,7 @@ window.opcHelpContent = {
             brief: [
               {title: 'Why so much in so little: the card', lines: [
                 'The heart of each block is the program\'s [[📇 Card]], printed whole: a very short summary that is already built into every program. It has four short fields, kept with `oc.sh card`: **Purpose** (a paragraph), **Progress** (its Conductor\'s one-line rough estimate), **Result** (a paragraph) and **Owed** (a few one-line items). Each field draws a warning past 700 characters and is refused past 1,400, so the card stays short by design. It is not the program\'s root note, which can run to hundreds of KB (Sample Swarm\'s is about 197 KB). Each paragraph prints as one line, so a line can run to about 1,000 characters.',
+                'The card is read from the engine\'s own records (`prog.cards` in `engine.sqlite3`), and its Workflowy note is a one-way copy of them: a hand edit to that note changes nothing, and the next write puts it back. Each Owed item is a typed record, not a sentence — owners (`--owed-owners`), a kind and an urgency — so *Needs you* counts the open items that carry Dan, while an item owed only to the Manager or a Conductor stays on the card and never moves the program.',
               ]},
               {title: 'What it is', lines: [
                 'The verbose boom with the account left out: everything else it shows, read straight from the sessions and the program\'s own records. No model is called, no agent is started or asked, no account is shown or built. So it comes back in seconds, every time, for every program at once.',
@@ -1709,6 +1711,7 @@ window.opcHelpContent = {
             ['`scripts/oc_view.py` · `oc_view_run.py` · `oc_view_cache.py` · `oc_view_summary.py`', 'The boom; its history (`show_asked`, `show_answer`, `keep_answer`); asked again (`question_action`); the question selector (`combine_questions`).'],
             ['`scripts/oc_view_find.py` · `scripts/oc_human.py`', 'Finding a program or a fork\'s page; printing a For the human page.'],
             ['`scripts/oc_steer.py`', 'Steers, their labels, and a question up to the Manager.'],
+            ['`transcription-pane/app_metadata.py` · `transcription-pane/server.py`', 'The App\'s one metadata payload: `GET /api/app/metadata` — twelve families from their owning registries, `schema_version: 1`, `If-None-Match` answering `304` — read once per page boot by `static/app-metadata.js`.'],
           ]},
         ],
       },
@@ -4402,9 +4405,9 @@ window.opcHelpContent = {
           {group: 'The legs', sub: 'the relay runs them', cat: 'ib-answer'},
           {
             id: 'ps-r-relay', cat: 'ib-batch', name: 'The relay', cmd: 'oc.sh relay start', tag: 'a script, no model',
-            in: 'Starts each leg on its seat, runs fixed checks on every landing (each with one action: flag, back, step up or stop), and at the series\' end runs the pre-screen and the audit pair. One background wait is the Conductor\'s only wake.',
+            in: 'Starts each leg on its seat, runs fixed checks on every landing (each with one action: flag, back, step up or stop), and at the series\' end runs the pre-screen and the audit pair. One background wait is the Conductor\'s only wake. Every fact is committed to the `relay_*` tables in `engine.sqlite3` by one typed verb — `relay land` for a leg\'s hand-up (including `--step-up`, `--doubts` and `--flag-detail`), `relay piece-check submit`, `relay audit finder-complete`, `relay audit verdict` — and the Workflowy sockets, pages and report are one-way copies; before the relay\'s migration every one of those writes exits 75 and nothing is written.',
             lives: 'No model: the seats are the lists it is armed with.',
-            back: 'Its code: `scripts/oc_relay.py` (`cast_from_args`, `start_with_fallback`, `next_seat`); the relay guidance [ap:24ZVP5].',
+            back: 'Its code: `scripts/oc_relay.py` (`record_submission`, `cast_from_args`, `start_with_fallback`, `next_seat`) over `scripts/engine/relay/store.py` (`RelayStore`); the relay guidance [ap:24ZVP5].',
           },
           {
             id: 'ps-r-down', cat: 'ib-answer', name: 'Step-down legs', tag: 'the legs\' default seat',
@@ -4432,8 +4435,8 @@ window.opcHelpContent = {
             back: 'The seat ladders [ap:UM3CSW], `implementers`; armed with `--implementer-agent`.',
           },
           {
-            id: 'ps-r-check', cat: 'ib-answer', name: 'Piece check', cmd: '--row AUDIT_IMPL.piece_check', tag: 'when the relay stops `check_due`',
-            in: 'A planned or doubted high-risk piece with pieces still to build on it stops the series; one GPT session checks that piece and ends with one line: accept, repair (cheap or frontier), or contract.',
+            id: 'ps-r-check', cat: 'ib-answer', name: 'Piece check', cmd: 'oc.sh relay piece-check submit', tag: 'when the relay stops `check_due`',
+            in: 'A planned or doubted high-risk piece with pieces still to build on it stops the series; one GPT session checks that piece and ends with one line: accept, repair (cheap or frontier), or contract. The checker commits that line itself through `oc.sh relay piece-check submit` — a typed row, never a title the relay reads.',
             lives: 'GPT-6.1 Sol · max, never the series\' finder\'s session.',
             back: 'The seat ladders [ap:UM3CSW], `findings` (role `piece checker`); the relay guidance [ap:24ZVP5], *The piece check*.',
           },
@@ -4445,14 +4448,14 @@ window.opcHelpContent = {
             back: 'Its code: `scripts/oc_relay.py` (`build_prescreen`); the relay template [ap:L3WEGW], *The series audit*.',
           },
           {
-            id: 'ps-r-finder', cat: 'ib-sort', name: 'Finder, blind-first',
-            in: 'Starts in the blind worktree (the head with the series\' test changes undone), writes and runs its own tests of the contract, and only then reads the legs\' tests and story.',
+            id: 'ps-r-finder', cat: 'ib-sort', name: 'Finder, blind-first', cmd: 'oc.sh relay audit finder-complete',
+            in: 'Starts in the blind worktree (the head with the series\' test changes undone), writes and runs its own tests of the contract, and only then reads the legs\' tests and story. It commits its finish through `oc.sh relay audit finder-complete`; only then does the adjudicator start.',
             lives: 'GPT-6.1 Sol · max; the same in a company-facing program.',
             back: 'The seat ladders [ap:UM3CSW], `findings`; FINDINGS AUDITOR [ap:0D68PV] §2a; armed with `--finder-agent`.',
           },
           {
-            id: 'ps-r-adj', cat: 'ib-sort', name: 'Adjudicator',
-            in: 'Rules on every finding and every departure and marks each repair cheap or frontier. GO: the next series. AMEND: a remediation chain, whose rounds may run as short series of their own.',
+            id: 'ps-r-adj', cat: 'ib-sort', name: 'Adjudicator', cmd: 'oc.sh relay audit verdict',
+            in: 'Rules on every finding and every departure and marks each repair cheap or frontier. GO: the next series. AMEND: a remediation chain, whose rounds may run as short series of their own. Its verdict, confidence and Work Order items are one typed row — `--verdict`, `--confidence` and `--work-order-json` — and its page title is a copy of them.',
             lives: 'Claude Opus 5.5 · max.',
             back: 'The seat ladders [ap:UM3CSW], `deciding`; ADJUDICATOR [ap:7NE7MN] §2a; armed with `--adjudicator-agent`.',
             fields: [
@@ -5697,12 +5700,13 @@ window.opcHelpContent = {
               ['`oc.sh steer "[ap:ROOT]" --rules | --asks --file F`', 'A message into the Conductor\'s conversation.', 'The Manager'],
               ['`oc.sh steer --manager --asks --file F`', 'A question to the Manager on duty.', 'The Conductor; a worker'],
               ['`oc.sh ask "[ap:ROOT]" --max 540 --when-idle 300`', 'A worker\'s question to its Conductor, which waits for the answer.', 'A worker'],
-              ['`oc.sh card "[ap:ROOT]" --result-file F`', 'Writes the Result and Owed on the program\'s 📇 Card, at a done or halted stop.', 'The Conductor'],
+              ['`oc.sh card "[ap:ROOT]" --result-file F`', 'Writes the Result on the program\'s 📇 Card, at a done or halted stop; Owed goes beside it as typed items (`--owed-item` with `--owed-owners`, or `--owed-json`), and `--owed-close ID` closes one. The card\'s Workflowy note is a one-way copy of the engine\'s `prog.cards` rows; an unmigrated engine refuses with exit 75 and nothing written.', 'The Conductor'],
+              ['`oc.sh card "[ap:ROOT]" --owed-item T --owed-owners dan`', 'Adds one open Owed item to the program\'s 📇 Card: `--owed-owners` names who owes it (`dan` by default, comma-separated), `--owed-kind` and `--owed-urgency` its kind and pace. Only open items that carry Dan count in *Needs you*; `--owed none` clears them all as withdrawn, and prose `Dan:` lines are no longer parsed.', 'The Conductor; the Manager on Dan\'s word'],
               ['`oc.sh card "[ap:ROOT]" --progress-file F`', 'Writes the program\'s rough progress on its 📇 Card at each worker return (an unchanged line is not rewritten). A finished line reads `100% · done — ‹the Conductor\'s one-sentence account of the outcome›`; with no explicit Progress, a done Result supplies its opening sentence, shortened, as a best-effort fallback. Older finished cards get that fallback on read, including a bare `100% · done`; halted leaves the estimate alone. Running and Recently finished show it under the program\'s name: a small bar and the number when it starts with a percentage, then the words, ellipsized; hover for the whole line.', 'The Conductor'],
               ['`context_status`', 'How full the caller is, and its own target. A tool, not a command.', 'Every agent'],
             ],
           }},
-          {note: "**Words never go inside a command's quotes.** Anything longer than a short phrase, or carrying $, a backtick or a quote, goes in by file: `--purpose-file F`, or `--purpose-file -` with a quoted heredoc (`<<'EOF'` … `EOF`). Short uncomplicated one-line argv values remain allowed. Exactly two named exceptions stay inline: the Manager self-fork title and the Conductor self-fork note, short and one line in single quotes (apostrophe: `'\\''`), never a file or heredoc. Their unchanged caller proofs refuse if Bash changes the words (Desk-031, [ap:X0ML97]). Every other prose flag has a file twin; repeated owed files each hold one item, with the same limits and none sentinels. One stdin source per command."},
+          {note: "**Words never go inside a command's quotes.** Anything longer than a short phrase, or carrying $, a backtick or a quote, goes in by file: `--purpose-file F`, or `--purpose-file -` with a quoted heredoc (`<<'EOF'` … `EOF`). Short uncomplicated one-line argv values remain allowed. Exactly two named exceptions stay inline: the Manager self-fork title and the Conductor self-fork note, short and one line in single quotes (apostrophe: `'\\''`), never a file or heredoc. Their unchanged caller proofs refuse if Bash changes the words (Desk-031, [ap:X0ML97]). Every other prose flag has a file twin, and the card's Owed flags have theirs (`--owed-item-file`, `--owed-json-file`, each one item or one array per file); `--owed` itself takes only `none` now, the explicit clear. One stdin source per command."},
           {code: [
             '# A holds Dan\'s words, written first; the Purpose comes on stdin, so it is the one stdin source',
             'oc.sh quick --parent "[ap:SESS]" --title "Seat cost check" --job job.md --route scouted --row CODE --authority-file A --purpose-file - <<\'EOF\'',
@@ -5722,6 +5726,7 @@ window.opcHelpContent = {
               ['Waits: `--max 540` in the foreground, `--max 3000` in the background', '⚡ QUICK PROGRAM [ap:XUWU84], *For the Conductor*; SEATS [ap:H7FOFB] §7.'],
               ['About 200K tokens for a full Conductor\'s start-up reads', '⚡ QUICK PROGRAM [ap:XUWU84], *Promotion to the full procedure*, step 5: an estimate, not a limit.'],
               ['A quick pre-pass lands below about 0.3 of its window; a question to the boom takes about 12 to 25 minutes', 'BOOM-FED AUTHOR [ap:A1WY8J] §1 and §2.'],
+              ['The App\'s own names, colours, marks, model lists and id grammars', '`GET /api/app/metadata`: one payload built from the owning registries by `transcription-pane/app_metadata.py` (twelve families, `schema_version: 1`, a commit-pinned ETag) and read once per page boot by `static/app-metadata.js`. No browser file keeps a copy of its own.'],
             ],
           }},
           {group: 'Code', cat: 'cd-code'},
@@ -7321,7 +7326,7 @@ window.opcHelpContent = {
         {term: 'ConductorState', text: 'A full program\'s state record, kept by its Conductor: what is in flight, the last decision, the next step.'},
         {term: '`quick_state`', also: ['quick_state'], text: 'A quick program\'s state record, in its root\'s note: running, done or halted; its workers; the newest Result; and, when halted, the one question for you.'},
         {term: 'Policy', also: ['StageConfiguration'], text: 'A program\'s settings, in its root\'s note. A quick program\'s holds its profile (`quick`), its job, route, Project Maps and worker agent; it has no cap on how many workers it may start in turn. Its formal name is StageConfiguration. The allocator reads a program\'s cast here, with its Brief, and never binds a seat the program rules out.'},
-        {term: '📇 Card', also: ['Card'], text: 'A program\'s summary for you, shown in the App: its Purpose, its Conductor\'s rough Progress, its Result, and what is Owed. Its Reports section and the 📑 icon in Running, Recently finished and Programs list up to ten newest reports with full wrapping names and creation times labelled ET (or unavailable): hover or tap, open a name in a new Tailscale tab, choose View for its record, or tap an identifier to copy it; a missing address stays visible.'},
+        {term: '📇 Card', also: ['Card'], text: 'A program\'s summary for you, shown in the App: its Purpose, its Conductor\'s rough Progress, its Result, and what is Owed — typed items with owners, each written and closed, so only open items that carry Dan count in Needs you. Its Reports section and the 📑 icon in Running, Recently finished and Programs list up to ten newest reports with full wrapping names and creation times labelled ET (or unavailable): hover or tap, open a name in a new Tailscale tab, choose View for its record, or tap an identifier to copy it; a missing address stays visible.'},
         {term: 'SkyView', text: 'A program\'s page on what you want from it: what you are trying to get, how you will use the result, and at what scale.'},
         {term: 'Brief', also: ['Briefs', 'current Briefs'], text: 'A program\'s written assignment for its Conductor. Each Conductor\'s row in the registry lists the Briefs it works from; the current Briefs are the current Conductor\'s.'},
         {term: 'Continuation', also: ['leg', 'continuation leg'], text: 'A leg is one stretch of work on a job by one worker. When a quick program\'s worker stops with more to do, its Conductor starts a continuation leg on a new socket: the same worker if it has room, else a fresh one.'},
@@ -7468,7 +7473,7 @@ window.opcHelpContent = {
         {term: 'Verdict', also: ['GO', 'AMEND'], text: 'An audit\'s one ruling: GO (the work stands) or AMEND (repairs first, through a remediation chain).'},
         {term: 'Blind-first', text: 'The finder\'s mode for a cheap implementer\'s work: it writes and runs its own tests of the contract, with the legs\' test changes undone, before it reads their tests or story.'},
         {term: 'Remediation chain', also: ['remediation', 'chain'], text: 'The repairs after an AMEND: rounds of fixes, each closed by a focused recheck, at soft targets of five chains and six rounds a chain.'},
-        {term: 'Relay series', also: ['series', 'oc.sh relay'], text: 'A unit\'s pieces built by cheap legs on one standing prompt, up to sixteen legs a series, with a script, `oc.sh relay`, starting and checking each leg and no Conductor between. Not the inbox\'s relay of an answer line.'},
+        {term: 'Relay series', also: ['series', 'oc.sh relay'], text: 'A unit\'s pieces built by cheap legs on one standing prompt, up to sixteen legs a series, with a script, `oc.sh relay`, starting and checking each leg and no Conductor between. Every fact of it is a `relay_*` row in `engine.sqlite3` (`RelayStore`), and its Workflowy sockets, pages and report are one-way copies. Not the inbox\'s relay of an answer line.'},
         {term: 'Standing prompt', text: 'A relay series\' one prompt, written by the series author and free of state, read by every leg of the series. No leg edits it; the relay checks its hash.'},
         {term: 'Series author', text: 'In a relay series, the one Claude seat that holds the unit\'s design from the first draft to the last series: a fork of the pre-pass that writes the spec, the standing prompt and every test and audit prompt, and answers every report.'},
         {term: 'Pre-screen', text: '`oc.sh relay prescreen`: the facts at a series\' end, gathered by script before any auditor reads, with no model. Evidence, never a verdict.'},
