@@ -26,7 +26,6 @@ from test_switchboard_return_lanes import arm_request, claim_action
 
 P, COND = base.P, base.COND
 REAL_SEAT_EVIDENCE = B.seat_return_evidence
-REAL_RELAY_EVIDENCE = B.relay_return_evidence
 
 
 @pytest.fixture(autouse=True)
@@ -46,6 +45,35 @@ def completed(user="input-A", idle="idle-A"):
                       "time": {"created": 2000, "completed": 2500}},
                      {"id": idle, "type": "idle", "time": {"created": 3000}}],
         "idle": {"id": idle, "type": "idle"}})
+
+
+def _migrated_relay_series(lab, *, ended: float):
+    """One migrated relay series in the lab's own store, written through its typed owner (never a JSON file)."""
+    from engine.relay import schema as relay_schema
+    from engine.relay.store import RelayStore
+    relay_schema.ensure(lab.store)
+    with lab.store.write("relay") as tx:
+        tx.execute("INSERT OR REPLACE INTO relay_meta(key, value) VALUES ('migrated_at', ?)", (str(T0 - 100),))
+    relay = RelayStore(lab.store)
+    relay.create_series(
+        "[ap:SERIES]", program_ap=P, standing_prompt_ap="[ap:PROMPT]",
+        standing_prompt_sha256="a" * 64, worktree_path="/w/tree", scratch_path=None,
+        branch="erd/test", base_sha="1" * 40, head_sha="1" * 40, started_at=T0 - 100)
+    relay.finish_series("[ap:SERIES]", outcome_code=0, outcome_reason="completed", outcome_detail="Done",
+                        finished_at=ended)
+    return relay
+
+
+def _typed_relay_evidence(lab):
+    """U1's relay evidence over the typed projection: the stopped series' own outcome and ended clock."""
+    def evidence(series, *, program, observed_at=None):
+        state = return_lanes._series_state(series, store=lab.store)
+        if not state.get("outcome") or not state.get("ended"):
+            return None
+        return {"program": program, "return_id": B._digest([program, state["series"], state["ended"], state["outcome"]]),
+                "returned_at": B._utc(state["ended"]), "kind": "relay", "series": series,
+                "completion_basis": "The relay owner's terminal outcome and ended clock"}
+    return evidence
 
 
 class Lab:
@@ -249,29 +277,26 @@ def test_p4chk_03_durable_owner_survives_before_owned_record(lab, monkeypatch):
 
 
 def test_p4chk_04_real_relay_owner_shape_is_consumed(lab, monkeypatch):
-    state = {"series": "[ap:SERIES]", "outcome": "completed", "ended": 1796256000}
-    monkeypatch.setattr("oc_relay.SeriesStore", lambda series: SimpleNamespace(read=lambda: dict(state)))
-    monkeypatch.setattr(B, "relay_return_evidence", REAL_RELAY_EVIDENCE)
+    _migrated_relay_series(lab, ended=1796256000)
+    monkeypatch.setattr(B, "relay_return_evidence", _typed_relay_evidence(lab))
     request = arm_request(targets=[{"kind": "relay", "series": "[ap:SERIES]", "job": "main", "label": "job:main"}])
     watch = lab.sb.returns.arm(request, by=COND, now=T0)["watches"][0]
-    lab.sb.world.update(series_state=lambda series: dict(state), series_owner_alive=lambda state: False)
     lab.sb.step(T0 + 60)
     lab.run(lab.spawns[-1])
-    expected = REAL_RELAY_EVIDENCE("[ap:SERIES]", program=P)
-    assert lab.watch(watch)["episode"].get("return_id") == expected["return_id"], "The real terminal shape was rejected."
+    expected = B.relay_return_evidence("[ap:SERIES]", program=P)
+    assert lab.watch(watch)["episode"].get("return_id") == expected["return_id"], "The typed terminal shape was rejected."
 
 
 def test_p4chk_01b_rearmed_relay_keeps_both_terminal_episodes(lab, monkeypatch):
-    state = {"series": "[ap:SERIES]", "outcome": "completed", "ended": 1796256000}
-    monkeypatch.setattr("oc_relay.SeriesStore", lambda series: SimpleNamespace(read=lambda: dict(state)))
-    # Isolate generation custody from P4CHK-04's separate shape defect at the checked production bytes.
-    # The unchanged U1 id and terminal basis come from the real owner; only its obsolete consumer fields are added.
-    monkeypatch.setattr(B, "relay_return_evidence", lambda series, *, program, observed_at=None: {
-        **REAL_RELAY_EVIDENCE(series, program=program), "ended": state["ended"], "outcome": state["outcome"]})
+    series = "[ap:SERIES]"
+    first = 1796256000.0
+    relay = _migrated_relay_series(lab, ended=first)
+    # U1's id and clock are the same typed terminal basis the lane itself reads: series, outcome and ended.
+    monkeypatch.setattr(B, "relay_return_evidence", _typed_relay_evidence(lab))
     monkeypatch.setattr(return_lanes, "_series_owner_alive", lambda state: False)
-    targets = [{"kind": "relay", "series": "[ap:SERIES]", "job": "main", "label": "job:main"}]
+    targets = [{"kind": "relay", "series": series, "job": "main", "label": "job:main"}]
     watch = lab.sb.returns.arm(arm_request(operation="relay-A", targets=targets), by=COND, now=T0)["watches"][0]
-    owner = lab.owner(watch, REAL_RELAY_EVIDENCE("[ap:SERIES]", program=P)["return_id"])
+    owner = lab.owner(watch, B.relay_return_evidence(series, program=P)["return_id"])
     lab.policy = {}
     monkeypatch.setattr(return_lanes, "PROVIDER_LOADER", lambda sb: SimpleNamespace(
         route=lambda context: {"route": "owned", "action": owner}))
@@ -279,21 +304,22 @@ def test_p4chk_01b_rearmed_relay_keeps_both_terminal_episodes(lab, monkeypatch):
     lab.run(lab.spawns[-1])
     original = copy.deepcopy(lab.watch(watch)["episode"])
     count = len(lab.spawns)
-    state["ended"] += 30
+    relay.finish_series(series, outcome_code=0, outcome_reason="completed", finished_at=first + 30)
     lab.sb.step(T0 + 70)
     assert len(lab.spawns) == count
     assert lab.sb.returns.arm(arm_request(operation="relay-B", targets=targets), by=COND,
                               now=T0 + 80)["watches"] == [watch]
-    state["ended"] += 30
+    relay.finish_series(series, outcome_code=0, outcome_reason="completed", finished_at=first + 60)
     lab.reopen()
     lab.policy = {"conductor_fork": "off"}
     lab.sb.step(T0 + 90)
     assert len(lab.spawns) == count + 1, "The old owned relay episode swallowed a newly armed terminal stop."
     lab.run(lab.spawns[-1], now=T0 + 92)
     episode = lab.watch(watch)["episode"]
-    assert episode["return_id"] == REAL_RELAY_EVIDENCE("[ap:SERIES]", program=P)["return_id"]
+    state = return_lanes._series_state(series, store=lab.store)
+    assert episode["return_id"] == B.relay_return_evidence(series, program=P)["return_id"]
     assert episode["snapshot"]["identity"] == {
-        "kind": "relay", "series": "[ap:SERIES]", "outcome": "completed", "ended": state["ended"]}
+        "kind": "relay", "series": series, "outcome": state["outcome"], "ended": state["ended"]}
     assert original in (lab.watch(watch).get("return_episodes") or {}).values()
     assert len(lab.adapter.sent) == 1
 

@@ -3634,3 +3634,100 @@ def test_followup_relay_step_down_with_every_deepseek_pool_closed_refuses(monkey
                        r"no DeepSeek pool on the helpers ladder \[ap:UM3CSW\] is open.*nothing started"):
         R.Runtime().start_leg("quick-ds41go-flash", "[ap:SOCKET]", "[ap:PROG]", "step-down implementer")
     assert started == []
+
+
+@pytest.fixture
+def typed_submission_db(tmp_path, monkeypatch):
+    """A private Engine store and empty legacy home; never the live migration."""
+    from engine.relay.schema import ensure
+    from engine.store import Store
+
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "empty_home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "empty_state"))
+    path = tmp_path / "engine.sqlite3"
+    with Store.open(path) as store:
+        ensure(store)
+    return path
+
+
+@pytest.mark.parametrize("command", [
+    ["land", "--series", "[ap:CLI801]", "--leg", "1", "--landing", "next",
+     "--confidence", "med", "--head", "2" * 40, "--next-step-file", "/missing/next-step"],
+    ["piece-check", "submit", "--series", "[ap:CLI801]", "--check-id", "check-1",
+     "--verdict", "accept", "--note-file", "/missing/note"],
+    ["audit", "finder-complete", "--series", "[ap:CLI801]", "--audit-id", "finder-1"],
+    ["audit", "verdict", "--series", "[ap:CLI801]", "--audit-id", "adjudicator-1",
+     "--verdict", "GO", "--confidence", "high", "--work-order-json", "/missing/work-order"],
+])
+def test_t3_structured_submission_migration_gate_precedes_payload_reads(
+        typed_submission_db, command, capsys):
+    from engine.store import Store
+
+    assert R.main([*command, "--json"]) == 75
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["ok"] is False and answer["error"]["code"] == "relay_migration_pending"
+    with Store.reader(typed_submission_db) as store:
+        assert not store.read("SELECT * FROM relay_series")
+    assert not (typed_submission_db.parent / "empty_state" / "opencode-companion" / "relay").exists()
+
+
+def test_t3_structured_handup_refs_nullable_scratch_and_exact_text(typed_submission_db, tmp_path, capsys):
+    from engine.relay.migrate import migrate
+    from engine.relay.store import RelayStore
+    from engine.store import Store
+
+    with Store.open(typed_submission_db) as store:
+        migrate(store, relay_dir=tmp_path / "empty_legacy", apply=True)
+        writer = RelayStore(store)
+        writer.create_series(
+            "[ap:CLI801]", program_ap="[ap:PRG801]", standing_prompt_ap="[ap:PRM801]",
+            standing_prompt_sha256="a" * 64, worktree_path=str(tmp_path / "wt"), scratch_path=None,
+            branch="feat/cli", base_sha="1" * 40, head_sha="1" * 40,
+            pieces=[{"piece_id": "P1", "risk": "low", "route": None}])
+        writer.open_leg(
+            "[ap:CLI801]", leg_num=1, role="STEP_DOWN_IMPLEMENTER", socket_ap="[ap:SCK801]",
+            session_id="ses_cli", own_sessions=["ses_previous"], agent="fixture", base_sha="1" * 40)
+    next_step = tmp_path / "next-step.txt"
+    next_step.write_bytes(b"Run the next piece.\r\nKeep this final newline.\r\n")
+    assert R.main([
+        "land", "--series", "[ap:CLI801]", "--leg", "1", "--landing", "next",
+        "--confidence", "med", "--head", "2" * 40, "--pieces-done", "P1",
+        "--stale-line", "S4=Review this standing line", "--departure", "P1=Used the other adapter",
+        "--next-step-file", str(next_step), "--json",
+    ]) == 0
+    answer = json.loads(capsys.readouterr().out)
+    row = answer["data"]
+    assert answer["ok"] is True and row["confidence"] == "medium"
+    assert row["base_sha"] == "1" * 40 and row["head_sha"] == "2" * 40
+    assert json.loads(row["pieces_done_json"]) == ["P1"]
+    assert row["next_step"].encode() == next_step.read_bytes()
+    with Store.reader(typed_submission_db) as store:
+        refs = [dict(row) for row in store.read(
+            "SELECT ref_kind, line_id, piece_id, detail FROM relay_leg_refs ORDER BY seq")]
+        assert refs == [
+            {"ref_kind": "stale_line", "line_id": "S4", "piece_id": None, "detail": "Review this standing line"},
+            {"ref_kind": "departure", "line_id": None, "piece_id": "P1", "detail": "Used the other adapter"},
+        ]
+        assert store.read("SELECT scratch_path FROM relay_series")[0][0] is None
+        assert store.read("SELECT route FROM relay_pieces")[0][0] is None
+        assert store.read("SELECT role FROM relay_legs")[0][0] == "step_down_implementer"
+    assert not (tmp_path / "empty_state" / "opencode-companion" / "relay").exists()
+
+
+def test_t3_migrate_cli_empty_isolated_home_supports_apply_and_verify(typed_submission_db, capsys):
+    from engine.relay.store import RelayStore
+    from engine.store import Store
+
+    assert R.main(["migrate", "--dry-run", "--json"]) == 0
+    dry = json.loads(capsys.readouterr().out)["data"]
+    assert dry["applied"] is False and dry["series_count"] == 0 and dry["migrated"] is False
+    with Store.reader(typed_submission_db) as store:
+        assert RelayStore.is_migrated(store) is False
+    assert R.main(["migrate", "--apply", "--verify", "--json"]) == 0
+    applied = json.loads(capsys.readouterr().out)["data"]
+    assert applied["applied"] is True and applied["series_count"] == 0
+    assert R.main(["migrate", "--verify", "--json"]) == 0
+    verified = json.loads(capsys.readouterr().out)["data"]
+    assert verified["applied"] is False and verified["migrated"] is True
+    assert not (typed_submission_db.parent / "empty_state" / "opencode-companion" / "relay").exists()
