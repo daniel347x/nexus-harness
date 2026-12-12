@@ -429,7 +429,7 @@ def _drain_room_programs(room) -> dict[str, dict] | None:
     never published. Room read errors propagate to the caller."""
     out, cursor = {}, None
     while True:
-        page = room.programs(limit=100, cursor=cursor, include_sealed=True)
+        page = room.programs(limit=_DRAIN_PAGE, cursor=cursor, include_sealed=True)
         _raise_if_migration_pending(page)
         if not pane_room.drain_ok(page):
             return None

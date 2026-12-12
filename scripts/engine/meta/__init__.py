@@ -989,15 +989,16 @@ class Meta:
         plan = _Plan()
         if not changed:
             return plan
+        catalog = session_kinds.catalog()
         before = {r["id"]: r for r in index.sessions(self.store, ids=list(changed))}
-        owners = self._owners(changed)
+        owners = self._owners(changed, catalog=catalog)
         holds = self._holds()
         watched = set(_quiet(self.watched) or ())
         owned = _owned_reader(self)   # the open Switchboard watches each session owns: one read a pass, never a row's
         input_reads = 0
         for sid, row in changed.items():
             old = before.get(sid)
-            _own(row, owners.owner(sid), holds.get(sid), watched)
+            _own(row, owners.owner(sid), holds.get(sid), watched, catalog=catalog)
             row["updated_at"] = now
             for keep in ("phase", "phase_at", "line", "leg", "assignment", "assignment_at"):
                 row.setdefault(keep, (old or {}).get(keep))
@@ -1477,6 +1478,44 @@ class Meta:
             if root is not None:
                 self.last_mirror_observations[handle] = _feeds.raw_mirror_rows(root.get("note") or "")
 
+    def ineligible_mirror_conflict_scopes(self) -> list[str]:
+        """The ``program:<handle>`` scopes whose stored mirror conflicts can never clear: sealed or archived programs.
+
+        A sealed or archived program's root keeps its last mirror as history, so a conflict recorded there is stale
+        residue forever (the live failure this answers: a sealed program warned about on every listing). Archived is
+        read from the ⚠️ node name alone, which is safe even when the seal index cannot be read; sealed is read only
+        when ``self._seals()`` answered (``_SEALS_FAILED`` fails CLOSED: no scope is called sealed on an unread seal
+        index, so a live program is never pruned). Read-only: the caller (``seats.mirror.reconcile_mirror``) owns the
+        one delete, and that module never imports Meta or names a ``meta_*`` table (Guard #1–#2)."""
+        if not self.store.table_exists("seats_mirror_conflicts"):
+            return []
+        rows = self.store.read("SELECT scope FROM seats_mirror_conflicts WHERE scope LIKE 'program:%' ORDER BY scope")
+        if not rows:
+            return []
+        handles = [str(r["scope"])[len("program:"):] for r in rows]
+        progs = {p["handle"]: p for p in index.programs(self.store)}
+        summaries = index.program_summaries_by_handles(self.store, handles)
+        seals = self._seals()
+        port = self.feeds.get("records")
+        out = []
+        for handle in handles:
+            prog = progs.get(handle) or {}
+            summary = summaries.get(handle) or {}
+            archived = (str(prog.get("name") or "").lstrip().startswith("⚠️")
+                        or str(summary.get("name") or "").lstrip().startswith("⚠️"))
+            sealed = False
+            if seals is not _SEALS_FAILED:
+                if seals is not None and isinstance(seals, Mapping):
+                    seal_line = seals.get(_core(handle)) or seals.get(handle)
+                else:
+                    seal_line = _quiet(port.seal, handle) if hasattr(port, "seal") else None
+                sealed = (prog.get("status") == "sealed"
+                          or summary.get("status") == "sealed"
+                          or rules.lifecycle(seal_line, (prog.get("records") or {}).get("seal"), None)["sealed"])
+            if archived or sealed:
+                out.append(f"program:{handle}")
+        return sorted(set(out))
+
     # @beacon[
     #   id=engine-meta@_owners,
     #   slice_labels=opc-engine,
@@ -1484,11 +1523,12 @@ class Meta:
     #   comment=Build the shared ownership ladder from open seats_tenures bindings, typed launch metadata and linked ancestors. Cold reads may fetch missing ancestors through the bounded link walk using this Meta's feeds and pure stored-card row converter, never a per-row live watch reader; indexed passes do not. Conflicting facts remain problems, and titles never establish program ownership.,
     # ]
     def _owners(self, rows: dict[str, dict], *, roots: dict[str, list] | None = None,
-                fetch: bool = False) -> rules.RunningOwners:
+                fetch: bool = False, catalog=None) -> rules.RunningOwners:
         """The ownership ladder over ``rows`` (``{id: row}``), their linked ancestors (the index's; with ``fetch``, read
         from their backend when the index lacks them) and every program's registry bindings: the index's, overlaid by
         ``roots`` (``{handle: registry rows}`` read now). The step and cold reads judge a session by it alike; fetched
-        rows use this Meta's feeds and the pure stored-card converter, not a per-row live watch reader."""
+        rows use this Meta's feeds and the pure stored-card converter, not a per-row live watch reader. ``catalog``:
+        one hoisted session-kind catalog for the whole ladder (no stat per member)."""
         sessions = {sid: row.get("facts") or {} for sid, row in rows.items()}
         pending = {p for f in sessions.values() for p in rules.links(f)} - set(sessions)
         for _ in range(LINK_DEPTH):
@@ -1529,15 +1569,17 @@ class Meta:
         return rules.RunningOwners([{**f, "id": sid} for sid, f in sessions.items()], {
             handle: {"validated": True, "name": name, "registry_rows": registry,
                      "registry": [s for s in (rules.row_session_id(r) for r in registry) if s]}
-            for handle, (name, registry) in registries.items()})
+            for handle, (name, registry) in registries.items()}, catalog=catalog)
 
     def _rebind(self, plan: "_Plan", now: float) -> None:
         """A registry read this pass binds its sessions now, not only when they next change (§4: the registry binding
         is the ladder's first rung): each indexed session a newly read registry binds is judged again by the one
         ladder with this pass's registries, and moves when its answer did. No event: a binding learned is not a
         session started; the programs it leaves or joins are touched."""
+        catalog = session_kinds.catalog()
         roots = {h: row.get("registry") or [] for h, row in plan.programs.items() if h in plan.tenures}
-        bound = {s for registry in roots.values() for s in (rules.row_session_id(r) for r in registry) if s}
+        bound = ({s for registry in roots.values() for s in (rules.row_session_id(r) for r in registry) if s}
+                 | {t["session"] for h in roots for t in (plan.tenures.get(h) or ()) if t.get("session")})
         if not bound:
             return
         # Include descendants (parent links) of newly bound sessions so a Conductor's
@@ -1555,10 +1597,11 @@ class Meta:
         rows.update({sid: dict(plan.sessions[sid]) for sid in bound & set(plan.sessions)})
         if not rows:
             return
-        owners, holds, watched = self._owners(rows, roots=roots), self._holds(), set(_quiet(self.watched) or ())
+        owners, holds, watched = (self._owners(rows, roots=roots, catalog=catalog), self._holds(),
+                                  set(_quiet(self.watched) or ()))
         for sid, row in rows.items():
             was = (row.get("program"), row.get("place"), tuple(row.get("problems") or ()))
-            _own(row, owners.owner(sid), holds.get(sid), watched)
+            _own(row, owners.owner(sid), holds.get(sid), watched, catalog=catalog)
             if (row["program"], row["place"], tuple(row["problems"])) == was:
                 continue
             row["updated_at"] = now
@@ -2296,7 +2339,7 @@ class Meta:
     #   id=engine-meta@sessions,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Read many session views from the index in chunks, with coverage and standing holders gathered once and the legs, close rows, every program's tenures and every session's primary Manager tenure read in one grouped read each (none per session, none per program); rows= projects a listing's already-read index rows without a second read (W4-E, Room.sessions_by_id). Non-fresh reads never cold-fetch missing ids. Fresh batches share OpenCode active and shell reads but fetch Claude and Antigravity cards individually for every requested id; unavailable backend evidence remains unknown. Fresh patches affect this answer only, not the SQLite index.,
+    #   comment=Read many session views from the index in chunks, with coverage and standing holders gathered once and the legs, close rows, every program's tenures and every session's primary Manager tenure read in one grouped read each (none per session, none per program); rows= projects a listing's already-read index rows without a second read (W4-E, Room.sessions_by_id). One session-kind catalog is hoisted for the whole batch, so its members cost no per-session stat. Non-fresh reads never cold-fetch missing ids. Fresh batches share OpenCode active and shell reads but fetch Claude and Antigravity cards individually for every requested id; unavailable backend evidence remains unknown. Fresh patches affect this answer only, not the SQLite index.,
     # ]
     def sessions(self, ids, *, fresh: bool = False, rows: dict | None = None) -> dict[str, SessionView]:
         """``session(id)`` for each of ``ids`` at once, from the index: ``{id: SessionView}`` in the order asked. One
@@ -2324,11 +2367,12 @@ class Meta:
         by_prog = index.tenures_by_program(self.store) if programs else {}
         tenures = {p: by_prog.get(p, []) for p in programs}
         primary_tenures = self._primary_tenures_for(list(read))
+        catalog = session_kinds.catalog()
         out = {}
         for sid in wanted:
             row = read.get(sid)
             out[sid] = self._session_view(row, holds.get(sid), coverage, tenures, legs=legs, closes=closes,
-                                          primary_tenures=primary_tenures) if row \
+                                          primary_tenures=primary_tenures, catalog=catalog) if row \
                 else SessionView(
                     sid, rules.backend_of(sid), UNKNOWN, None, None, None, None, None, None, None, Reading(UNKNOWN, None),
                     None, None, _holding(holds.get(sid)), (),
@@ -2991,7 +3035,7 @@ class Meta:
 
     def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None, *,
                       legs: dict | None = None, closes: dict | None = None,
-                      primary_tenures: Mapping[str, dict] | None = None) -> SessionView:
+                      primary_tenures: Mapping[str, dict] | None = None, catalog=None) -> SessionView:
         """One indexed (or cold-read) row with birth attribution and its orthogonal assessment.
         ``tenures`` ({program: its tenures}): a batch's cache,
         so its Conductor number reads each program's tenures once (``sessions``). ``legs`` ({socket: its leg}) and
@@ -3000,6 +3044,7 @@ class Meta:
         from this answer's row, including fresh rows, never a reverse mapping of the legacy Reading. A History prune
         is terminal evidence from History itself, independent of the live backend's current availability. P3b projects
         the card's generation, account, manager_session, display, prompt_drift and (deep-copied) context beside it."""
+        catalog = session_kinds.catalog() if catalog is None else catalog
         facts = row.get("facts") or {}
         evidence = {"history": coverage.get("history")} if row.get("history") == "pruned" else coverage
         state = _lifecycle_read(row, evidence)
@@ -3013,7 +3058,8 @@ class Meta:
         if program and tenures is not None and program not in tenures:
             tenures[program] = index.tenures_for(self.store, program)
         bound = (tenures.get(program) if tenures is not None else index.tenures_for(self.store, program)) if program else ()
-        tenure, is_conductor, conductor_n, kind, fork_source = _conductor_identity(row, facts, program, bound)
+        tenure, is_conductor, conductor_n, kind, fork_source = _conductor_identity(row, facts, program, bound,
+                                                                                   catalog=catalog)
         owner, watched = _accounting_owner(row), _watched(row)
         # P3b §6.6.3: the card's projected display facts, strictly additive beside W1-F2b's Conductor identity. The
         # assess call keeps the raw card (None stays None); the extraction reads a dict copy-or-empty.
@@ -3075,13 +3121,14 @@ class Meta:
                            tenure=tenure, is_conductor=is_conductor, fork_source=fork_source,
                            generation=generation, account=account, manager_session=manager_session,
                            display=display, prompt_drift=prompt_drift, context=context,
-                           fork_at=rules.fork_boundary_epoch((facts or row) if isinstance(facts, dict) else row))
+                           fork_at=rules.fork_boundary_epoch((facts or row) if isinstance(facts, dict) else row,
+                                                             catalog=catalog))
 
     # @beacon[
     #   id=engine-meta@_program_view,
     #   slice_labels=opc-program-core,opc-optimizer-clock,opc-engine,
     #   kind=ast,
-    #   comment=Project one program snapshot with the F1 orthogonal execution bundle and accepted optimizer work plus the single clock-pass projection. One immutable kind catalog serves pause and optimizer rules; retired Conductors stay outside active execution and unread feeds remain explicit coverage. W4-E: a lean listing skips work facts, clock passes and the waits hand-in; one batch seals map and tenure-session map replace per-program reads; now drives pause and the Row 6 scheduled_wait projection below Rows 4-5. W4-A: the tenure holder's unknown_reason is decided O(1) from this answer's rows and batch mirror conflicts, and an absent OpenCode process projects the resumable closed state.,
+    #   comment=Project one program snapshot with the F1 orthogonal execution bundle and accepted optimizer work plus the single clock-pass projection. One immutable kind catalog serves pause and optimizer rules; retired Conductors stay outside active execution and unread feeds remain explicit coverage. W4-E: a lean listing skips work facts, clock passes and the waits hand-in; one batch seals map and tenure-session map replace per-program reads; now drives pause and the Row 6 scheduled_wait projection below Rows 4-5. W4-A: the tenure holder's unknown_reason is decided O(1) from this answer's rows and batch mirror conflicts, and an absent OpenCode process projects the resumable closed state. Conductor membership is the seats_tenures tenures, never the root's two-row mirror, so a historical Conductor bound here is neither warned about nor spilled into support.,
     # ]
     def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False,
                       sessions: bool = False, include_work_facts: bool = True, seals: Any = None,
@@ -3142,13 +3189,14 @@ class Meta:
                     "end_reason": c.get("end_reason")}
             item["unknown_reason"] = None if item["live"] is not None else unknown_reason(item, c)
             return item
-        tenures = tuple(tenure(t) for t in tenures_rows)
+        tenures = tuple(sorted((tenure(t) for t in tenures_rows),
+                               key=lambda t: (int(t.get("number") or 0), str(t.get("sub_ordinal") or ""))))
         newest = max((int(t.get("number") or 0) for t in tenures if t.get("session")), default=0)
         current_ids = {t["session"] for t in tenures if t.get("session") and int(t.get("number") or 0) == newest}
         retired = {t["session"] for t in tenures if t.get("session")
                    and int(t.get("number") or 0) < newest} - current_ids
         problems = []
-        registry = {rules.row_session_id(r) for r in (row.get("registry") or []) if rules.row_session_id(r)}
+        registry = {t["session"] for t in tenures if t.get("session")}
         for m in members:
             md = rules.metadata(m.get("facts") or {})
             named = md.get("conductor_sid")
@@ -3448,7 +3496,18 @@ class Meta:
         rows = {**{r["id"]: r for r in index.sessions(self.store, program=handle)}, **rows}
         # its registry as read now; with its records silent, the index's (as its tenures and legs fall back below)
         registry = row.get("registry") or (index.program(self.store, handle) or {}).get("registry") or []
-        for sid in (rules.row_session_id(r) for r in registry):
+        # its authority tenures: the root read's when it read one, else the one bounded read (never a live RPC fan-out
+        # across every historical Conductor: only the open, else newest, session is fetched below)
+        tenures_now = (plan.tenures.get(handle) if handle in plan.tenures
+                       else self._read_seats_tenures(scope=f"program:{handle}", role="conductor"))
+        active_ids = [t["session"] for t in tenures_now if t.get("session") and t.get("state") == "open"]
+        if not active_ids and tenures_now:
+            newest_t = max((t for t in tenures_now if t.get("session")),
+                           key=lambda t: (int(t.get("number") or 0), str(t.get("sub_ordinal") or "")), default=None)
+            if newest_t:
+                active_ids = [newest_t["session"]]
+        fetch_ids = list(dict.fromkeys([*(rules.row_session_id(r) for r in registry), *active_ids]))
+        for sid in fetch_ids:
             backend = rules.backend_of(sid)
             if not sid or sid in selected or is_silent(read.get(backend)) or is_not_offered(read.get(backend)):
                 continue
@@ -3498,7 +3557,7 @@ class Meta:
                     leg["noted"] = now       # this answer read it (nothing is written)
         # its Conductor is decided by the view (``_program_view``), over these members and this read's coverage
         legs = sorted(legs.values(), key=lambda leg: (leg.get("dispatched_at") or 0, leg["socket"]))
-        return {"row": row, "legs": legs, "tenures": plan.tenures.get(handle) or [],
+        return {"row": row, "legs": legs, "tenures": tenures_now,
                 "members": list(members.values()), "read": read}
 
     # ------------------------------------------------------------------ coverage
@@ -3834,7 +3893,7 @@ def _tenure_number(value) -> int | None:
 
 
 def _conductor_identity(row: dict, facts: dict, program: str | None,
-                        bound) -> tuple[dict | None, bool, int | None, str | None, str | None]:
+                        bound, *, catalog=None) -> tuple[dict | None, bool, int | None, str | None, str | None]:
     """A session's Conductor identity (W1-F2b P1), decided from typed facts and its program's registry tenures only.
 
     Its own tenure row when the registry binds it (``current`` is the newest bound number, registry order, never
@@ -3853,7 +3912,8 @@ def _conductor_identity(row: dict, facts: dict, program: str | None,
     number = rules.conductor_number(session, bound or (), row.get("conductor"))
     if (facts.get("fork_source") == "conductor" or typed.get("fork_source") == "conductor"
             or typed.get("kind") == "fork" or typed.get("fork") is True
-            or rules.has_trait(row.get("kind"), "is_fork") or rules.has_trait(typed.get("kind"), "is_fork")):
+            or rules.has_trait(row.get("kind"), "is_fork", catalog=catalog)
+            or rules.has_trait(typed.get("kind"), "is_fork", catalog=catalog)):
         return None, False, number, row.get("kind"), fork_source
     if program:
         mine = [t for t in bound or () if t.get("session") == row.get("id")]
@@ -3866,7 +3926,7 @@ def _conductor_identity(row: dict, facts: dict, program: str | None,
             return ({"role": "conductor", "scope": f"program:{program}", "number": own_n,
                      "sub_ordinal": str(own.get("sub_ordinal") or ""),
                      "current": current}, True, own_n, "conductor", fork_source)
-        if rules.is_conductor_session(session):
+        if rules.is_conductor_session(session, catalog=catalog):
             return None, True, number, "conductor", fork_source
     return None, False, (None if program is None else number), row.get("kind"), fork_source
 
@@ -4000,17 +4060,18 @@ def _not_offered(why) -> bool:
 
 # ---------------------------------------------------------------------- small helpers
 
-def _own(row: dict, owner: rules.Owner, holds: str | None = None, watched=()) -> dict:
+def _own(row: dict, owner: rules.Owner, holds: str | None = None, watched=(), *, catalog=None) -> dict:
     """One session's answers from the ladder's Owner, on every path one way (``Meta._owners``): its program (a program
     owner's identity), its problems, its place, the Conductor it names (its stamp's; itself when it is a program's
-    Conductor by its title) and whether the step tracks it. → the row, filled in place."""
+    Conductor by its title) and whether the step tracks it. ``catalog``: a caller's one hoisted session-kind catalog.
+    → the row, filled in place."""
     facts = row.get("facts") or {}
     md = rules.metadata(facts)
     row["program"] = owner.identity if owner.kind == "program" else None
     row["problems"] = [owner.problem] if owner.problem else []
-    row["place"] = rules.place(facts, owner, holds)
+    row["place"] = rules.place(facts, owner, holds, catalog=catalog)
     row["conductor"] = md.get("conductor_sid") or md.get("conductor") or (
-        row.get("id") if row["program"] and rules.is_conductor_session(facts) else None)
+        row.get("id") if row["program"] and rules.is_conductor_session(facts, catalog=catalog) else None)
     row["tracked"] = 1 if (row["program"] or row["place"] != "UNPLACED" or row.get("id") in watched) else 0
     return row
 

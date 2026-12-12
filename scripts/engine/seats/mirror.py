@@ -450,19 +450,31 @@ def _observed(observations, program: str, scope: str) -> list[dict]:
 #   id=engine-seats@reconcile_mirror,
 #   slice_labels=opc-engine,opc-program-core,
 #   kind=ast,
-#   comment=The Keeper's one-way reconciliation of program root human mirrors: inspect only observed programs plus scopes with an unsynced post-backfill tenure mutation (never untouched backfilled history), adopt unmirrored bound rows strictly above MAX(number) through tenures.bind(source='workflowy_adopted') with the injected four-list notice builder (none when absent or empty), persist 'mirror_conflict' in seats_mirror_conflicts and leave every tenure unchanged when a row at or below MAX disagrees (tolerating only handoff predecessor lag and an unsynced latest ended row, never reviving a row already synced as stopped), and repair only roots whose observed rows disagree with render_mirror_rows(stored) or whose post-backfill tenure differs from seats_mirror_synced — running all repairs for the pass inside ONE asyncio event loop and ONE Workflowy client session under PassDeadline (zero Workflowy calls when already canonical), recording seats_mirror_synced after verified sync and never touching frozen sessions_archive parts.,
+#   comment=The Keeper's one-way reconciliation of program root human mirrors: prune seats_mirror_conflicts for sealed and archived scopes the caller names (Meta computes them; this module neither imports Meta nor names one of its tables) so their stale residue never re-persists, then inspect only observed programs plus scopes with an unsynced post-backfill tenure mutation (never untouched backfilled history), adopt unmirrored bound rows strictly above MAX(number) through tenures.bind(source='workflowy_adopted') with the injected four-list notice builder (none when absent or empty), persist 'mirror_conflict' in seats_mirror_conflicts and leave every tenure unchanged when a row at or below MAX disagrees (tolerating only handoff predecessor lag and an unsynced latest ended row, never reviving a row already synced as stopped), and repair only roots whose observed rows disagree with render_mirror_rows(stored) or whose post-backfill tenure differs from seats_mirror_synced — running all repairs for the pass inside ONE asyncio event loop and ONE Workflowy client session under PassDeadline (zero Workflowy calls when already canonical), recording seats_mirror_synced after verified sync and never touching frozen sessions_archive parts.,
 # ]
 def reconcile_mirror(store, roles, meta=None, wf=None, observations=None, *, mail_send=None,
-                     notice_builder=None, now=None) -> MirrorResult:
+                     notice_builder=None, now=None, prune_scopes=None) -> MirrorResult:
     """Adopt forward, refuse revival, persist conflicts, and repair only roots that need it in one async batch."""
-    _ = meta
     tenures.ensure(store)
     ensure(store)
     at = time.time() if now is None else float(now)
     result = MirrorResult()
+    # A sealed or archived program's root keeps its last mirror as history, so a conflict recorded there can never
+    # clear: its stored rows are pruned before the pass and its scope is skipped below. The scopes are the caller's
+    # (Meta owns the seal index and the program index; this module neither imports Meta nor names one of its tables).
+    raw_prune = prune_scopes
+    if raw_prune is None and meta is not None:
+        finder = getattr(meta, "ineligible_mirror_conflict_scopes", None)
+        if callable(finder):
+            raw_prune = finder()
+    pruned = {_scope_of(item) for item in (raw_prune or ()) if item}
+    for scope in sorted(pruned):
+        _clear(store, scope)
     pending_repairs: list[tuple[str, str, list]] = []
     for program in _programs(store, observations):
         scope = _scope_of(program)
+        if scope in pruned:
+            continue
         canonical_program = scope[len("program:"):]
         result.programs.append(canonical_program)
         stored = tenures.history(store, scope, role="conductor")

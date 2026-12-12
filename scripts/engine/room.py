@@ -592,12 +592,16 @@ class Room:
                 "next_cursor": cursor, "error": {"code": code, "message": message} if code else None}
 
     def _standing(self, *, role=None, session=None):
-        """The explicitly permitted standing-tenure read, including stores with no standing schema."""
-        cols = {r["name"] for r in self.store.read("PRAGMA table_info(seats_tenures)")}
-        if not cols:
+        """The explicitly permitted standing-tenure read, including stores with no standing schema.
+
+        The store's one per-snapshot table census gives the CREATE statement, so no ``PRAGMA table_info`` runs per
+        call and a store without the table still answers []."""
+        ddl = self.store.table_sql("seats_tenures")
+        if not ddl:
             return []
+        low = ddl.lower()
         where, args = [], []
-        if "scope" in cols:
+        if re.search(r"\bscope\b", low):
             where.append("scope=''")
 
         if role is not None:
@@ -606,7 +610,7 @@ class Room:
         if session is not None:
             where.append("session=?")
             args.append(session)
-        order = "number DESC, sub_ordinal DESC" if "sub_ordinal" in cols else "number DESC"
+        order = "number DESC, sub_ordinal DESC" if re.search(r"\bsub_ordinal\b", low) else "number DESC"
         return [dict(r) for r in self.store.read(
             "SELECT * FROM seats_tenures" + (" WHERE " + " AND ".join(where) if where else "")
             + f" ORDER BY {order}", args)]

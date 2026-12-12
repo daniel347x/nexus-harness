@@ -1477,6 +1477,8 @@ def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print
         out("--- diagnostics ---")
         out(f"native id {record.get('native_session_id') or 'unknown'} · socket {record.get('socket')} · "
             f"generation {record.get('generation')} · cwd {record.get('cwd')}")
+        if isinstance(drift, (list, tuple)) and drift:
+            out(f"prompt_drift: {', '.join(str(x) for x in drift)}")
         for key in ("choices", "hook_coverage", "last_input_uuid", "pending_message_uuids", "work", "usage"):
             out(f"{key}: {json.dumps(record.get(key), ensure_ascii=False)}")
         report = record.get("delivery")
