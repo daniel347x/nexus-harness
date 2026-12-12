@@ -69,6 +69,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -250,6 +251,9 @@ class Keeper:
         self.carried = {name: said for name, said in (beat["errors"] if beat else {}).items() if name != health.TABLE}
         self.ready, self.waiting = False, None
         self.next_ready = self.next_recovery = 0.0
+        # The one detached reclaim child this keeper started (WO-11's single flight): None, or the Popen whose exit
+        # frees the next launch.
+        self._alloc_reclaim_proc = None
         self._hk_slots = self._build_housekeeping_slots()
         self._hk_cursor = 0
         self.pass_started_at, self.step_now = None, None   # what a capture of this keeper reads (capture_context)
@@ -424,7 +428,7 @@ class Keeper:
     #   id=engine@Keeper._alloc_step,
     #   slice_labels=opc-engine,opc-allocator,
     #   kind=ast,
-    #   comment=One allocator reconcile inside a keeper pass: read only local indexed SQLite (sealed programs from meta_programs, card resumes when a local card table exists, mailbox states for pending steer messages), hand them to Allocator.reconcile_step, and return no line when all four counts are zero so a quiet pass keeps its exact step list. Zero Workflowy HTTP, zero subprocesses.,
+    #   comment=One allocator reconcile inside a keeper pass: read only local indexed SQLite (sealed programs from meta_programs, card resumes from meta_programs.records' own resumed_at — top level or under its card — decoded in Python, and mailbox states for pending steer messages), hand them to Allocator.reconcile_step, and return no line when all four counts are zero so a quiet pass keeps its exact step list. Zero Workflowy HTTP, zero disk I/O, zero json_extract over alloc_*.,
     # ]
     def _alloc_step(self, now: float) -> list:
         """Advance the allocator's quiet-system states from local SQLite only; [] when nothing moved."""
@@ -439,12 +443,30 @@ class Keeper:
             except Exception:  # noqa: BLE001 — an unreadable index means no program is called sealed here
                 sealed = set()
         resumes = {}
-        if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_cards'"):
+        if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_programs'"):
             try:
-                for row in self.store.read("SELECT program, MAX(resumed_at) AS resumed_at FROM meta_cards "
-                                           "WHERE resumed_at IS NOT NULL GROUP BY program"):
-                    if row["program"]:
-                        resumes[row["program"]] = row["resumed_at"]
+                columns = {row["name"] for row in self.store.read("PRAGMA table_info(meta_programs)")}
+                if "records" in columns:
+                    # The program root's own records are the resume authority; they are decoded here, in Python,
+                    # because the allocator row's JSON columns are the only ones this store selects through SQL.
+                    for row in self.store.read("SELECT handle, core, records FROM meta_programs "
+                                               "WHERE records IS NOT NULL"):
+                        records = row["records"]
+                        records = json.loads(records) if isinstance(records, str) else records
+                        if not isinstance(records, dict):
+                            continue
+                        resumed = records.get("resumed_at")
+                        if resumed is None and isinstance(records.get("card"), dict):
+                            resumed = records["card"].get("resumed_at")
+                        if isinstance(resumed, bool) or not isinstance(resumed, (int, float)) \
+                                or not math.isfinite(resumed):
+                            continue
+                        text = str(row["handle"] or row["core"] or "").strip()
+                        if not text:
+                            continue
+                        core = text[4:-1] if text.upper().startswith("[AP:") and text.endswith("]") else text
+                        prog = f"[ap:{core.upper()}]"
+                        resumes[prog] = max(resumes.get(prog, float(resumed)), float(resumed))
             except Exception:  # noqa: BLE001 — no readable resume stamps: resume holds wait for the next pass
                 resumes = {}
         mail_states = {}
@@ -578,18 +600,30 @@ class Keeper:
         """One allocator retention step; eligible artifact files are reclaimed by ONE detached launcher, never here."""
         from .alloc import Allocator
         result = Allocator(self.store).prune_step(now, after=after, limit=50)
+        # Single flight: while the child this keeper started is still running there is nothing to start again.
+        proc = self._alloc_reclaim_proc
+        if proc is not None:
+            if proc.poll() is None:
+                return result
+            self._alloc_reclaim_proc = None
         try:
-            eligible = self.store.read("SELECT 1 FROM alloc_artifacts WHERE reclaim_eligible=1 LIMIT 1")
+            from .alloc.store import _artifact_root
+            root = _artifact_root().resolve()
+            # Only rows whose file the reclaim verb can actually unlink are a trigger: a row outside the allocator
+            # state directory would be left there for ever, so it never starts a child on every pass.
+            rows = self.store.read("SELECT path FROM alloc_artifacts WHERE reclaim_eligible=1 LIMIT 64")
+            eligible = any(root in Path(row["path"]).expanduser().resolve().parents for row in rows)
         except Exception:  # noqa: BLE001 — the prune itself already reported; eligibility is a courtesy trigger
-            eligible = []
+            eligible = False
         if eligible:
             try:
                 from published_source import stable_entry
                 launcher = stable_entry("scripts/oc.sh", origin=__file__)
-                subprocess.Popen(["/bin/bash", str(launcher), "room", "allocator", "reclaim-artifacts",
-                                  "--limit", "32", "--budget-s", "10"],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                                 start_new_session=True)
+                self._alloc_reclaim_proc = subprocess.Popen(
+                    ["/bin/bash", str(launcher), "room", "allocator", "reclaim-artifacts",
+                     "--limit", "32", "--budget-s", "10"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                    start_new_session=True)
             except Exception:  # noqa: BLE001 — a launcher that will not start never fails the retention step
                 pass
         return result
@@ -627,7 +661,7 @@ class Keeper:
     #   id=engine@Keeper._housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=Stepped engine retention and isolated hourly pieces: runs at most one retention step or one hourly piece per keeper pass in round-robin. Each retention table (seats_recoveries, meta_sessions, engine_once, engine_events, mail:retention and alloc:retention) deletes a bounded set, sleeping an hour after a zero-delete cycle; alloc:retention is pure SQLite and only marks artifact rows, then starts at most ONE detached `oc.sh room allocator reclaim-artifacts` child (start_new_session=True) when any is reclaim-eligible, never unlinking in the pass. Role queue/policy/offer pruning, Switchboard.housekeeping, Meta._history_facts, and stepped Meta kinds-and-carriers each run in their own pass; errors stay on the heartbeat.,
+    #   comment=Stepped engine retention and isolated hourly pieces: runs at most one retention step or one hourly piece per keeper pass in round-robin. Each retention table (seats_recoveries, meta_sessions, engine_once, engine_events, mail:retention and alloc:retention) deletes a bounded set, sleeping an hour after a zero-delete cycle; alloc:retention is pure SQLite and only marks artifact rows, then starts at most ONE detached `oc.sh room allocator reclaim-artifacts` child (start_new_session=True) when an eligible row's file lies beneath the allocator state directory and no child it already started is still running — never unlinking in the pass. Role queue/policy/offer pruning, Switchboard.housekeeping, Meta._history_facts, and stepped Meta kinds-and-carriers each run in their own pass; errors stay on the heartbeat.,
     # ]
     def _housekeeping(self, now: float) -> dict:
         """Run the next ready retention step or hourly piece (at most one per pass); errors stay on the heartbeat."""
