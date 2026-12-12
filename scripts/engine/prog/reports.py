@@ -8,12 +8,18 @@ What a caller learns:
   unmigrated store raises ``CardsNotMigrated`` (``cards_migration_pending``, exit 75) instead of answering empty.
 - Every mutation is one literal ``"prog"`` transaction with a compare-and-set ``version`` (``ProgConflict``) and its
   ``prog.report_changed`` fact in the same transaction.
+- ``land_report`` records landing provenance in that same transaction: the first landing stamps an immutable
+  ``landed_at`` (``updated_at`` stays null), a relanding preserves ``landed_at`` and stamps ``updated_at``; an optional
+  ``landed_by``, ``title``, ``links`` and the latest brief's ``writer_result_text`` commit atomically with it.
+- ``get_briefs``, ``get_report`` and ``list_reports`` are the gated read-only readers (brief order, report links,
+  optional ``also_program`` membership); none of them scans Workflowy.
 - ``render_report_head`` is the deterministic one-way head of one report and its links, never a reader of Workflowy.
 """
 from __future__ import annotations
 
 import re
 import time
+from collections.abc import Mapping
 from typing import Any, Callable, Sequence
 
 from ..store import ProgConflict, ProgInvalidRecord, ProgNotFound, Store, WriteRefused
@@ -21,7 +27,7 @@ from .cards import CardsStore, _optional_epoch, _optional_text, _positive_limit,
 
 SCHEMA_NAME = "prog.reports"
 
-TRIGGER_KINDS: tuple[str, ...] = ("program", "desk", "manual")
+TRIGGER_KINDS: tuple[str, ...] = ("stop", "wave", "discretion", "request", "desk")
 REPORT_STATES: tuple[str, ...] = ("open", "writing", "landed", "archived")
 LINK_KINDS: tuple[str, ...] = ("human_page", "also_program", "card_result")
 
@@ -35,13 +41,18 @@ REPORTS_SCHEMA: tuple = (
         "home_program TEXT NULL CHECK(home_program IS NULL OR ("
         + _AP_CHECK.format(column="home_program") + ")), "
         "about_ref TEXT, "
-        "trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('program', 'desk', 'manual')), "
+        "trigger_kind TEXT NOT NULL CHECK(trigger_kind IN "
+        "('stop', 'wave', 'discretion', 'request', 'desk')), "
         "state TEXT NOT NULL CHECK(state IN ('open', 'writing', 'landed', 'archived')), "
         "artifact_path TEXT, "
         "html_sha256 TEXT, "
         "created_at REAL NOT NULL, "
         "landed_at REAL, "
-        "version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1))",
+        "landed_by TEXT NULL CHECK(landed_by IS NULL OR length(trim(landed_by)) > 0), "
+        "updated_at REAL NULL, "
+        "version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1), "
+        "CHECK(landed_at IS NOT NULL OR (landed_by IS NULL AND updated_at IS NULL)), "
+        "CHECK(state != 'landed' OR landed_at IS NOT NULL))",
 
         "CREATE INDEX IF NOT EXISTS prog_reports_program_idx ON prog_reports(home_program, created_at DESC)",
 
@@ -78,6 +89,31 @@ def _optional_choice(value: Any, field: str, allowed: Sequence[str]) -> str | No
     return None if value is None else _choice(value, field, allowed)
 
 
+def _link_pairs(links: Sequence[tuple[str, str] | Mapping[str, str]] | None) -> list[tuple[str, str]]:
+    """Validate every link pair or exact mapping (``target_ap``, ``link_kind``) before a transaction opens."""
+    if links is None:
+        return []
+    if isinstance(links, (str, bytes, Mapping)):
+        raise ProgInvalidRecord("links must be a sequence of link pairs or mappings")
+    try:
+        entries = iter(links)
+    except TypeError:
+        raise ProgInvalidRecord("links must be a sequence of link pairs or mappings") from None
+    pairs: list[tuple[str, str]] = []
+    for item in entries:
+        if isinstance(item, Mapping):
+            if set(item.keys()) != {"target_ap", "link_kind"}:
+                raise ProgInvalidRecord(
+                    f"link mapping must carry exactly target_ap and link_kind, not {[repr(key) for key in item]}")
+            target, link_kind = item["target_ap"], item["link_kind"]
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            target, link_kind = item
+        else:
+            raise ProgInvalidRecord(f"link must be a (target_ap, link_kind) pair or mapping, not {item!r}")
+        pairs.append((anchor_point(target, "target_ap"), _choice(link_kind, "link_kind", LINK_KINDS)))
+    return pairs
+
+
 def ensure(store: Store) -> int:
     """Apply ``prog.reports``; on a ``Store.reader()`` verify the version and never write."""
     if getattr(store, "read_only", False):
@@ -92,10 +128,11 @@ def ensure(store: Store) -> int:
 #   id=engine-prog@ReportsStore,
 #   slice_labels=opc-cards-reports,opc-engine,opc-html-report,
 #   kind=ast,
-#   comment=Sole CAS SQLite writer for prog_reports, prog_report_links, and prog_report_briefs with one-way head rendering.,
+#   comment=Sole CAS SQLite authority for prog_reports, prog_report_links, and prog_report_briefs with one-transaction landing provenance plus gated report, brief, and also-program readers.,
 # ]
 class ReportsStore:
-    """One report, its links and its briefs on one engine store."""
+    """One report, its links, its landing provenance and its briefs on one engine store; the one CAS writer and the
+    gated readers."""
 
     def __init__(self, store: Store, *, clock: Callable[[], float] = time.time):
         self.store = store
@@ -111,11 +148,11 @@ class ReportsStore:
     # ------------------------------------------------------------------ writers
 
     def open_report(self, report_ap: str, *, title: str, home_program: str | None = None,
-                    about_ref: str | None = None, trigger_kind: str = "program", state: str = "open",
+                    about_ref: str | None = None, trigger_kind: str = "stop", state: str = "open",
                     brief_text: str | None = None, opened_by: str | None = None,
                     words_since_at: float | None = None, now: float | None = None,
                     expected_version: int | None = None) -> dict[str, Any]:
-        """Create one report row (and its first brief when the caller supplies one); ``prog.report_changed``."""
+        """Create a report and optional first brief, or append a reuse brief while preserving landing provenance."""
         CardsStore.require_migrated(self.store)
         handle = anchor_point(report_ap, "report_ap")
         title = _required_text(title, "title")
@@ -151,7 +188,7 @@ class ReportsStore:
                     (title, program, reference, trigger_kind, state, handle, current),
                 )
                 version = current + 1
-            if brief is not None or opened is not None:
+            if brief is not None or opened is not None or (existing is not None and state == "writing"):
                 seq = int(tx.execute(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM prog_report_briefs WHERE report_ap = ?",
                     (handle,)).fetchone()[0])
@@ -185,15 +222,22 @@ class ReportsStore:
                 "inserted": bool(cursor.rowcount), "version": int(report["version"])}
 
     def land_report(self, report_ap: str, *, artifact_path: str, html_sha256: str,
+                    landed_by: str | None = None, title: str | None = None,
+                    links: Sequence[tuple[str, str] | Mapping[str, str]] | None = None,
                     writer_result_text: str | None = None, now: float | None = None,
                     expected_version: int | None = None) -> dict[str, Any]:
-        """Commit a landed report: its artifact, its digest, ``state='landed'`` and one ``prog.report_changed``."""
+        """Land one report in one CAS transaction: artifact, digest, provenance, optional title/links/writer result and
+        one ``prog.report_changed``. The first landing stamps ``landed_at``; a relanding preserves it and stamps
+        ``updated_at``."""
         CardsStore.require_migrated(self.store)
         handle = anchor_point(report_ap, "report_ap")
         path = _required_text(artifact_path, "artifact_path")
         digest = _required_text(html_sha256, "html_sha256")
         if not _SHA256.fullmatch(digest):
             raise ProgInvalidRecord(f"html_sha256 must be 64 lowercase hex characters, not {html_sha256!r}")
+        new_title = _optional_text(title, "title")
+        new_landed_by = _optional_text(landed_by, "landed_by")
+        link_pairs = _link_pairs(links)
         writer_text = _optional_text(writer_result_text, "writer_result_text")
         stamp = float(self.clock()) if now is None else _optional_epoch(now, "now")
 
@@ -204,10 +248,18 @@ class ReportsStore:
                 raise ProgConflict(
                     f"report version conflict for {handle}: expected {int(expected_version)}, found {current}")
             tx.execute(
-                "UPDATE prog_reports SET state = 'landed', artifact_path = ?, html_sha256 = ?, landed_at = ?, "
-                "version = version + 1 WHERE report_ap = ? AND version = ?",
-                (path, digest, stamp, handle, current),
+                "UPDATE prog_reports SET state = 'landed', artifact_path = ?, html_sha256 = ?, "
+                "title = COALESCE(?, title), landed_at = COALESCE(landed_at, ?), "
+                "updated_at = CASE WHEN landed_at IS NULL THEN NULL ELSE ? END, "
+                "landed_by = COALESCE(?, landed_by), version = version + 1 "
+                "WHERE report_ap = ? AND version = ?",
+                (path, digest, new_title, stamp, stamp, new_landed_by, handle, current),
             )
+            for target, link_kind in link_pairs:
+                tx.execute(
+                    "INSERT OR IGNORE INTO prog_report_links(report_ap, target_ap, link_kind) VALUES (?, ?, ?)",
+                    (handle, target, link_kind),
+                )
             if writer_text is not None:
                 latest = tx.execute(
                     "SELECT MAX(seq) FROM prog_report_briefs WHERE report_ap = ?", (handle,)).fetchone()[0]
@@ -224,8 +276,17 @@ class ReportsStore:
     # ------------------------------------------------------------------ readers
 
     @staticmethod
-    def get_report(store: Store, report_ap: str) -> dict[str, Any] | None:
-        """One report row with its links, or ``None``; zero writes."""
+    def get_briefs(store: Store, report_ap: str) -> list[dict[str, Any]]:
+        """Every brief of one report, oldest first; zero writes."""
+        CardsStore.require_migrated(store)
+        handle = anchor_point(report_ap, "report_ap")
+        rows = store.read(
+            "SELECT * FROM prog_report_briefs WHERE report_ap = ? ORDER BY seq ASC", (handle,))
+        return [row for row in (_row(row) for row in rows) if row is not None]
+
+    @staticmethod
+    def get_report(store: Store, report_ap: str, *, include_briefs: bool = True) -> dict[str, Any] | None:
+        """One report row with its links and, by default, its briefs (three fixed indexed queries); zero writes."""
         CardsStore.require_migrated(store)
         handle = anchor_point(report_ap, "report_ap")
         rows = store.read("SELECT * FROM prog_reports WHERE report_ap = ?", (handle,))
@@ -239,19 +300,32 @@ class ReportsStore:
                 "SELECT target_ap, link_kind FROM prog_report_links WHERE report_ap = ? "
                 "ORDER BY link_kind ASC, target_ap ASC", (handle,))
         ]
+        if include_briefs:
+            report["briefs"] = [
+                row for row in (_row(row) for row in store.read(
+                    "SELECT * FROM prog_report_briefs WHERE report_ap = ? ORDER BY seq ASC", (handle,)))
+                if row is not None]
         return report
 
     @staticmethod
-    def list_reports(store: Store, *, home_program: str | None = None, state: str | None = None,
-                     limit: int = 20) -> list[dict[str, Any]]:
-        """Reports, newest creation first; zero writes."""
+    def list_reports(store: Store, *, home_program: str | None = None, include_also: bool = False,
+                     state: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        """Reports, newest creation first; ``include_also`` also matches ``also_program`` links; zero writes."""
         CardsStore.require_migrated(store)
         count = _positive_limit(limit)
         where: list[str] = []
         args: list[Any] = []
         if home_program is not None:
-            where.append("home_program = ?")
-            args.append(anchor_point(home_program, "home_program"))
+            home = anchor_point(home_program, "home_program")
+            if include_also:
+                where.append(
+                    "(home_program = ? OR EXISTS (SELECT 1 FROM prog_report_links l "
+                    "WHERE l.report_ap = prog_reports.report_ap AND l.target_ap = ? "
+                    "AND l.link_kind = 'also_program'))")
+                args.extend((home, home))
+            else:
+                where.append("home_program = ?")
+                args.append(home)
         if state is not None:
             where.append("state = ?")
             args.append(_choice(state, "state", REPORT_STATES))

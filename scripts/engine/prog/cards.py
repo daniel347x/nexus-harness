@@ -12,7 +12,8 @@ What a caller learns:
   ``prog.card_changed`` / ``prog.owed_changed`` fact in the same transaction.
 - The readers are static and SQL-only: ``needs_you_owed`` selects open Owed items that have a ``dan`` owner, and no
   statement here extracts a value out of a JSON column (every queried field is a typed column).
-- ``render_card_markdown`` is the deterministic one-way presenter of one card and its Owed lines, never a reader.
+- Passive Seal requests are one all-or-none group on the card, never operational ``prog_records`` queue entries.
+- ``project_card`` attaches that group without SQL; ``render_card_markdown`` presents it between Result and Owed.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ import math
 import re
 import sqlite3
 import time
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from actors_vocab import format_owed_prefix, normalize_owed_owners
 from anchor_ids import parse_handle
@@ -70,9 +71,19 @@ CARDS_SCHEMA: tuple = (
         "result_no_report_reason TEXT, "
         "result_at REAL, "
         "result_by TEXT, "
+        "seal_request_why TEXT NULL, "
+        "seal_request_at REAL NULL, "
+        "seal_request_by TEXT NULL, "
         "last_rendered_sha256 TEXT, "
         "updated_at REAL NOT NULL, "
-        "version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1))",
+        "version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1), "
+        "CHECK("
+        "(seal_request_why IS NULL AND seal_request_at IS NULL AND seal_request_by IS NULL) "
+        "OR ("
+        "seal_request_why IS NOT NULL AND length(trim(seal_request_why)) > 0 "
+        "AND seal_request_at IS NOT NULL "
+        "AND seal_request_by IS NOT NULL AND length(trim(seal_request_by)) > 0"
+        ")))",
 
         "CREATE TABLE IF NOT EXISTS prog_owed ("
         "program TEXT NOT NULL REFERENCES prog_cards(program) ON DELETE CASCADE, "
@@ -182,6 +193,25 @@ def _positive_limit(value: Any, field: str = "limit") -> int:
     return int(value)
 
 
+def _seal_request_columns(value: Any) -> dict[str, Any]:
+    """Validate the grouped passive Seal part for both live writes and the one-time importer."""
+    if value is None:
+        return {"seal_request_why": None, "seal_request_at": None, "seal_request_by": None}
+    if not isinstance(value, Mapping) or set(value) != {"why", "at", "by"}:
+        raise ProgInvalidRecord("seal_request must be None or a mapping with exactly why, at, and by")
+    text = {}
+    for field in ("why", "by"):
+        raw = value[field]
+        normalized = _required_text(raw, f"seal_request.{field}")
+        if "\n" in raw or "\r" in raw:
+            raise ProgInvalidRecord(f"seal_request.{field} must be a single line")
+        text[field] = normalized
+    at = _optional_epoch(value["at"], "seal_request.at")
+    if at is None:
+        raise ProgInvalidRecord("seal_request.at must be a finite epoch-seconds number, not None")
+    return {"seal_request_why": text["why"], "seal_request_at": at, "seal_request_by": text["by"]}
+
+
 def _row(row: Any) -> dict[str, Any] | None:
     return None if row is None else {key: row[key] for key in row.keys()}
 
@@ -197,10 +227,10 @@ def _open_owners(tx: Any, program: str, owed_id: str) -> list[str]:
 #   id=engine-prog@CardsStore,
 #   slice_labels=opc-cards-reports,opc-engine,opc-program-core,
 #   kind=ast,
-#   comment=Sole CAS SQLite writer for prog_cards, prog_owed, and prog_owed_owners with Dan-only Needs you SQL and fail-closed prog_cards_meta.migrated_at gate.,
+#   comment=Sole CAS SQLite writer and pure passive Seal projection for prog_cards and prog_owed owners; all-or-none seal_request stays separate from the operational Seal Queue and Dan-only Needs you SQL remains gated on migration.,
 # ]
 class CardsStore:
-    """The program cards, their Owed items and those items' owners on one engine store."""
+    """CAS program cards with grouped passive Seal requests, Owed owners, and SQL-only readers."""
 
     MIGRATED_KEY = MIGRATED_KEY
 
@@ -252,12 +282,14 @@ class CardsStore:
                     progress_by: Any = _UNSET, result_state: Any = _UNSET, result_text: Any = _UNSET,
                     result_report_ap: Any = _UNSET, result_no_report_reason: Any = _UNSET,
                     result_at: Any = _UNSET, result_by: Any = _UNSET, last_rendered_sha256: Any = _UNSET,
+                    seal_request: Any = _UNSET,
                     updated_at: float | None = None, expected_version: int | None = None) -> dict[str, Any]:
         """Insert or update one card; ``expected_version`` is the compare-and-set guard.
 
         An optional argument left unpassed keeps its stored value on an update; passing it (even ``None``) writes
         that value. The row's ``version`` starts at 1 and is bumped by every update, and one ``prog.card_changed``
-        fact commits in the same transaction.
+        fact commits in the same transaction. ``seal_request`` follows the same preserve / clear semantics, with
+        its ``why``, ``at`` and ``by`` validated and written as one indivisible passive group.
         """
         CardsStore.require_migrated(self.store)
         handle = program_handle(program)
@@ -295,6 +327,8 @@ class CardsStore:
             values["result_by"] = _optional_text(result_by, "result_by")
         if last_rendered_sha256 is not _UNSET:
             values["last_rendered_sha256"] = _optional_text(last_rendered_sha256, "last_rendered_sha256")
+        if seal_request is not _UNSET:
+            values.update(_seal_request_columns(seal_request))
         stamp = float(self.clock()) if updated_at is None else _optional_epoch(updated_at, "updated_at")
 
         with self.store.write("prog") as tx:
@@ -325,7 +359,7 @@ class CardsStore:
                      body={"version": version, "kind": values["kind"]})
             card = _row(tx.execute("SELECT * FROM prog_cards WHERE program = ?", (handle,)).fetchone())
         assert card is not None
-        return card
+        return CardsStore.project_card(card)
 
     # ------------------------------------------------------------------ Owed writers
 
@@ -420,6 +454,15 @@ class CardsStore:
     # ------------------------------------------------------------------ readers
 
     @staticmethod
+    def project_card(row: Mapping[str, Any]) -> dict[str, Any]:
+        """Preserve every flat column and attach the grouped passive Seal request; zero SQL."""
+        card = dict(row)
+        card["seal_request"] = (
+            {"why": card["seal_request_why"], "at": float(card["seal_request_at"]), "by": card["seal_request_by"]}
+            if card.get("seal_request_why") is not None else None)
+        return card
+
+    @staticmethod
     def needs_you_owed(store: Store, program: str) -> list[dict[str, Any]]:
         """Dan's ``Needs you`` items: open Owed rows of ``program`` that carry a ``dan`` owner, oldest first."""
         CardsStore.require_migrated(store)
@@ -446,14 +489,14 @@ class CardsStore:
 
     @staticmethod
     def get_card(store: Store, program: str) -> dict[str, Any] | None:
-        """One card row, or ``None``; zero writes."""
+        """One card with its pure Seal projection, or ``None``; zero writes."""
         CardsStore.require_migrated(store)
         rows = store.read("SELECT * FROM prog_cards WHERE program = ?", (program_handle(program),))
-        return _row(rows[0]) if rows else None
+        return CardsStore.project_card(rows[0]) if rows else None
 
     @staticmethod
     def list_cards(store: Store, *, kind: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
-        """Cards, newest update first; zero writes."""
+        """Cards with their pure Seal projection, newest update first; zero writes."""
         CardsStore.require_migrated(store)
         count = _positive_limit(limit)
         if kind is None:
@@ -464,7 +507,7 @@ class CardsStore:
                 "SELECT * FROM prog_cards WHERE kind = ? ORDER BY updated_at DESC, program ASC LIMIT ?",
                 (_choice(kind, "kind", CARD_KINDS), count),
             )
-        return [row for row in (_row(row) for row in rows) if row is not None]
+        return [CardsStore.project_card(row) for row in rows]
 
     @staticmethod
     def list_owed(store: Store, *, program: str | None = None, state: str | None = None,
@@ -522,7 +565,7 @@ class CardsStore:
     @staticmethod
     def render_card_markdown(card: dict[str, Any], owed_items: Sequence[dict[str, Any]] = (),
                              reports: Sequence[dict[str, Any]] = ()) -> str:
-        """One card as its deterministic Markdown note; Owed lines carry ``format_owed_prefix(owners)``."""
+        """One-way Markdown, with a passive Seal line between Result and Owed only when requested."""
         lines = [f"📇 Card · {card.get('program')} · {card.get('kind')}"]
         if card.get("purpose_text"):
             revision = f" rev {int(card['purpose_rev'])}" if card.get("purpose_rev") else ""
@@ -533,6 +576,8 @@ class CardsStore:
         if card.get("result_state") or card.get("result_text"):
             result = " · ".join(part for part in (card.get("result_state"), card.get("result_text")) if part)
             lines.append(f"Result: {result}")
+        if seal := card.get("seal_request"):
+            lines.append(f"Seal: {seal['why']} · {seal['by']} · at {float(seal['at']):g}")
         if owed_items:
             lines.append("Owed:")
             for item in owed_items:

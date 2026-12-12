@@ -2936,10 +2936,11 @@ class Room:
     @_query
     @_listing
     def card(self, program: str) -> dict:
-        """A typed program card with Owed owners and its ten newest reports, gated on card migration."""
+        """A migrated card with pure passive Seal projection, Owed owners, and its ten newest reports."""
         card = CardsStore.get_card(self.store, program)
         if card is None:
             return self._answer(error=("not_found", f"program card not found: {program}"))
+        card = CardsStore.project_card(card)
         owed = CardsStore.list_owed(self.store, program=card["program"], limit=100)
         reports = (ReportsStore.list_reports(self.store, home_program=card["program"], limit=10)
                    if self._has_table("prog_reports") else [])
@@ -2949,13 +2950,13 @@ class Room:
     #   id=engine-room@Room.program_cards,
     #   slice_labels=opc-room-api,opc-engine,opc-cards-reports,
     #   kind=ast,
-    #   comment=Read migrated program cards in one bounded SQL query with optional kind and batched program filters; explicit limits are honored without a ceiling.,
+    #   comment=Read migrated program cards with pure passive Seal projection and optional kind or batched program filters; projection adds zero SQL and explicit limits have no ceiling.,
     # ]
     @_query
     @_listing
     def program_cards(self, *, kind: str | None = None, programs: Sequence[str] | None = None,
                       limit: int = 20) -> dict:
-        """Typed program cards, newest first, separate from Desk ruling cards."""
+        """Typed program cards with passive Seal projection, newest first, separate from Desk ruling cards."""
         _limit(limit)
         CardsStore.require_migrated(self.store)
         where, args = [], []
@@ -2969,7 +2970,7 @@ class Room:
             where.append("program IN (" + ",".join("?" for _ in handles) + ")" if handles else "0")
             args.extend(handles)
         clause = " WHERE " + " AND ".join(where) if where else ""
-        items = [dict(row) for row in self.store.read(
+        items = [CardsStore.project_card(row) for row in self.store.read(
             "SELECT * FROM prog_cards" + clause + " ORDER BY updated_at DESC, program ASC LIMIT ?", (*args, limit))]
         return self._answer(data={"count": len(items), "items": items, "kind": kind}, items=items)
 
@@ -2977,13 +2978,13 @@ class Room:
     #   id=engine-room@Room.cards,
     #   slice_labels=opc-room-api,opc-engine,opc-cards-reports,opc-desk-rulings,
     #   kind=ast,
-    #   comment=Select migrated program cards by default while retaining explicit program and cursor Desk reads; kind or programs selects program_cards, and unmigrated program-only stores fail closed.,
+    #   comment=Select migrated program cards with zero-query passive Seal projection through program_cards while retaining explicit program and cursor Desk reads; unmigrated program-only stores fail closed.,
     # ]
     @_query
     @_listing
     def cards(self, *, kind: str | None = None, program: str | None = None,
               programs: Sequence[str] | None = None, limit: int = 20, cursor: str | None = None) -> dict:
-        """Program cards after cutover; the established program/cursor Desk interface remains available."""
+        """Projected program cards after cutover; the established program/cursor Desk interface remains available."""
         _limit(limit)
         if kind is not None or programs is not None:
             return self.program_cards(kind=kind, programs=programs, limit=limit)
@@ -3007,14 +3008,33 @@ class Room:
                                      exclude_action_kinds=exclude_action_kinds, limit=limit)
         return self._answer(data={"count": len(items), "items": items}, items=items)
 
+    # @beacon[
+    #   id=engine-room@Room.report,
+    #   slice_labels=opc-room-api,opc-engine,opc-cards-reports,opc-html-report,
+    #   kind=ast,
+    #   comment=Read one migrated report with its links and ordered brief history through fixed indexed queries on the strict reader; an absent report answers not_found.,
+    # ]
+    @_query
+    @_listing
+    def report(self, report_ap: str) -> dict:
+        """One migrated report, its links, and ordered brief history; zero writes."""
+        CardsStore.require_migrated(self.store)
+        row = ReportsStore.get_report(self.store, report_ap, include_briefs=True)
+        if row is None:
+            return self._answer(error=("not_found", f"report not found: {report_ap}"))
+        return self._answer(data=row)
+
     @_query
     @_listing
     def reports(self, *, home_program: str | None = None, program: str | None = None,
+                include_also: bool = False, include_briefs: bool = False,
                 state: str | None = None, limit: int = 20) -> dict:
-        """Reports and their links in one page query and one batched link query."""
+        """Reports with optional also-program membership and batched links / briefs; constant SQL count."""
+        CardsStore.require_migrated(self.store)
         _limit(limit)
         target = home_program if home_program is not None else program
-        items = ReportsStore.list_reports(self.store, home_program=target, state=state, limit=limit)
+        items = ReportsStore.list_reports(
+            self.store, home_program=target, include_also=include_also, state=state, limit=limit)
         if items and self._has_table("prog_report_links"):
             by_report = {item["report_ap"]: [] for item in items}
             marks = ",".join("?" for _ in items)
@@ -3025,6 +3045,16 @@ class Room:
                     {"target_ap": row["target_ap"], "link_kind": row["link_kind"]})
             for item in items:
                 item["links"] = by_report[item["report_ap"]]
+        if items and include_briefs:
+            by_report = {item["report_ap"]: [] for item in items}
+            marks = ",".join("?" for _ in items)
+            for row in self.store.read(
+                    "SELECT report_ap, seq, opened_at, opened_by, words_since_at, brief_text, writer_result_text "
+                    "FROM prog_report_briefs WHERE report_ap IN (" + marks +
+                    ") ORDER BY report_ap ASC, seq ASC", tuple(by_report)):
+                by_report[row["report_ap"]].append(dict(row))
+            for item in items:
+                item["briefs"] = by_report[item["report_ap"]]
         return self._answer(data={"count": len(items), "items": items}, items=items)
 
     @_query
