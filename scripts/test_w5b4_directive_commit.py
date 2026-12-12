@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import replace
 import hashlib
 import io
 import json
@@ -18,7 +17,7 @@ import threading
 import pytest
 
 import oc_room
-from engine.alloc import Allocator, ConflictError, DirectiveRecord, UNSET, read_policy
+from engine.alloc import Allocator, ConflictError, UNSET, read_policy
 from engine.alloc import render as alloc_render
 from engine.alloc import store as alloc_store
 from engine.msg import InvalidEnvelope, Mail
@@ -68,8 +67,8 @@ def world(tmp_path, monkeypatch):
         writer = Allocator(store)
         Mail.ensure(store)
         with store.write("msg") as tx:
-            tx.execute("INSERT INTO msg_counters(key,value,text_value,updated_at) "
-                       "VALUES ('cutover_state',1,'live',?)", (NOW,))
+            tx.execute("UPDATE msg_counters SET value=1,text_value='live',updated_at=? "
+                       "WHERE key='cutover_state'", (NOW,))
         for version in range(3):
             writer.set_policy(P, closed_families=["claude"], lines_cap=7, line_summary="Existing summary",
                               source="seed", updated_by="fixture", now=NOW + version)
@@ -157,6 +156,7 @@ def test_c16_identical_retry_is_stable_after_an_intervening_policy_edit(world):
     ("--audit-level", "thorough"), ("--wait-until", "1797033600"),
     ("--wait-reason", "Reset time"), ("--wait-account", "claude:main"), ("--why", "A different reason"),
     ("--verb", "pause"), ("--expect-version", "4"),
+    ("--look-id", "another-look"), ("--slot", "3"),
 ])
 def test_c16_reused_directive_id_with_any_changed_policy_flag_conflicts(world, change):
     _, store, _ = world
@@ -491,5 +491,20 @@ def test_allocator_manager_notices_still_commit_mail(tmp_path, monkeypatch, mana
         messages = rows(w.store, "msg_messages")
         assert len(messages) == 1
         assert messages[0]["sender"] == "role:allocator"
-        assert messages[0]["recipient"] == f"role:{manager}"
+        # Existing allocator notices to the Manager enter the inbox; they are not program policy lines.
+        assert messages[0]["recipient"] == "role:inbox"
         assert not w.native.calls
+
+
+def test_allocator_bare_program_refusal_does_not_depend_on_resolver_availability(tmp_path, monkeypatch, capsys):
+    import oc_steer
+    from test_w2b_steer_ask_dr015 import PROGRAM, cli_world, steer
+
+    with cli_world(tmp_path, monkeypatch) as w:
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("Resolver unavailable")
+
+        monkeypatch.setattr(oc_steer, "_seats_resolve_fresh", unavailable)
+        assert steer(w, "--allocator", target=PROGRAM) == 2
+        assert "oc.sh room allocator directive commit" in capsys.readouterr().err
+        assert not rows(w.store, "msg_messages") and not w.captures

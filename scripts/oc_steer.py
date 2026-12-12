@@ -1969,16 +1969,20 @@ async def run(args: argparse.Namespace) -> int:
     if allocator:
         target = str(args.sid or args.program or "").strip()
         program_target = target.lower().startswith("program:")
-        if not program_target and not args.sid and not (
+        if target and not program_target and not args.sid and not (
                 target.lower().startswith("session:") or re.fullmatch(r"(?:cc-|agy-|ses_).+", target)):
             try:
                 allocator_resolved = _seats_resolve_fresh(
                     target, fallback_program=getattr(args, "fallback_program", None))
             except RuntimeError as error:
-                print(f"REFUSED: {target}: {error}. Nothing sent.", file=sys.stderr)
-                return 1
-            program_target = (allocator_resolved.kind == "program"
-                              or str(allocator_resolved.canonical or "").lower().startswith("program:"))
+                if _program_handle(target):
+                    program_target = True
+                else:
+                    print(f"REFUSED: {target}: {error}. Nothing sent.", file=sys.stderr)
+                    return 1
+            else:
+                program_target = (allocator_resolved.kind == "program"
+                                  or str(allocator_resolved.canonical or "").lower().startswith("program:"))
         if program_target:
             handle = (_program_handle(target) or (
                 _program_handle(allocator_resolved.canonical) if allocator_resolved else None) or target)
