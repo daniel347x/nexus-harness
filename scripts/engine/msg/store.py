@@ -203,7 +203,7 @@ def _should_return_unlive(resolved: address.Resolved) -> bool:
 #   id=msg@Mail,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-    #   comment=The durable mailbox core over one Store: canonical envelopes and keyed admission, atomic settlement with declared mirrors, schema healing and the live cutover gate, bounded keeper maintenance and retention that keeps key tombstones. Mail.step launches through Mail.launch_worker: the live default always uses the system oc-mail units, with no user-unit or process fallback; only explicit isolated stores may launch detached test workers. Address-resolving transactions apply Seats schemas before opening their msg transaction.,
+#   comment=The durable mailbox core over one Store: canonical envelopes and keyed admission, atomic settlement with declared mirrors, schema healing and the live cutover gate, bounded keeper maintenance and retention that keeps key tombstones. Mail.step launches through Mail.launch_worker: the live default always uses the system oc-mail units, with no user-unit or process fallback; only explicit isolated stores may launch detached test workers. Address-resolving transactions apply Seats schemas before opening their msg transaction.,
 # ]
 class Mail:
     """The mailbox over one engine store: every message, attempt, record and handover review lives in it."""
