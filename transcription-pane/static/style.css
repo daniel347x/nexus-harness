@@ -262,8 +262,8 @@ body.column-dragging { cursor: col-resize; user-select: none; }
 body.claude-mode #claude-viewer { display: flex; min-width: 0; min-height: 600px; }
 #claude-sessions-frame { display: block; width: 100%; height: 100%; min-height: 600px; border: 0; background: var(--bg); }
 /* The header's pane toggles (app.js paneToggles), Claude mode only: body.hide-‹pane› hides that pane by CSS, never
-   remounting it, with its divider; the rest take its room. ☰ Programs, 💬 Conversation, 🔔 Rounds, ★ Starred and 📄 View are the
-   sessions frame's columns, left to right in the toggles' order (sessions.css html.hide-*, rounds-on, stars-on, view-on); with all five
+   remounting it, with its divider; the rest take its room. ☰ Programs, 💬 Conversation, 🔔 Rounds and 📄 View are the
+   sessions frame's columns, left to right in the toggles' order (sessions.css html.hide-*, rounds-on, view-on); with all four
    off that frame goes, as does the editor with ✎ and ⚙ off. */
 /* All seven stay available in a narrow CodeNomad split too: wrap the buttons, never widen the page or hide an action. */
 .pane-toggles { display: inline-flex; flex-wrap: wrap; max-width: 100%; gap: 3px; }
@@ -307,9 +307,9 @@ body.claude-mode #tool-inspector > .pane-title { margin: -6px -8px 0; padding: 3
 body.claude-mode.hide-dictation #editor-main, body.claude-mode.hide-dictation #tool-divider,
 body.claude-mode.hide-tool #tool-column, body.claude-mode.hide-tool #tool-divider,
 body.claude-mode.hide-dictation.hide-tool #pane-editor, body.claude-mode.hide-dictation.hide-tool #main-divider,
-body.claude-mode.hide-sidebar.hide-conversation.hide-rounds.hide-view.hide-stars #claude-viewer, body.claude-mode.hide-sidebar.hide-conversation.hide-rounds.hide-view.hide-stars #main-divider { display: none; }
+body.claude-mode.hide-sidebar.hide-conversation.hide-rounds.hide-view #claude-viewer, body.claude-mode.hide-sidebar.hide-conversation.hide-rounds.hide-view #main-divider { display: none; }
 body.claude-mode.hide-dictation #tool-column { flex: 1 1 0; }
-body.claude-mode.hide-dictation.hide-tool #pane-layout, body.claude-mode.hide-sidebar.hide-conversation.hide-rounds.hide-view.hide-stars #pane-layout { grid-template-columns: minmax(0, 1fr); }
+body.claude-mode.hide-dictation.hide-tool #pane-layout, body.claude-mode.hide-sidebar.hide-conversation.hide-rounds.hide-view #pane-layout { grid-template-columns: minmax(0, 1fr); }
 /* Usage (app.js usageToggle) keeps the compact account widgets together. Detail and account comparisons open in
    their own sheets, not in header flow. A narrow split still wraps; a hidden group's Claude switch marks Usage. */
 .account-usage { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; min-width: 0; max-width: 100%; }

@@ -144,12 +144,6 @@ html.hide-sidebar main,html.hide-conversation main { grid-template-columns:minma
    of it, View takes the conversation's place beside the list, sized by the list's own divider. */
 #view-divider,#desktop-view { display:none; }
 html.view-on main > #desktop-view { display:flex; }
-/* ★ Starred: a column of its own right of the conversation, left of View, with its own divider, shown only while the root
-   carries stars-on, so without it the page is exactly as before. Beside it the other columns give way evenly down to the
-   room they need; a conversation (or ★ Starred in its place) keeps 150px. With nothing left of it but the list, it takes the
-   conversation's place as View does (View, when shown, keeping its own width at the right), and alone it takes the page. */
-#stars-divider,#stars-pane { display:none; }
-html.stars-on main > #stars-pane { display:flex; }
 #rounds-divider,#rounds-pane { display:none; }
 html.rounds-on body.embedded main > #rounds-pane { display:flex; }
 @media(min-width:641px) {
@@ -159,39 +153,20 @@ html.rounds-on body.embedded main > #rounds-pane { display:flex; }
   html.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(0,1fr); }
   html.view-on:not(.hide-conversation) main > #view-divider { display:block; }
   html.view-on.hide-conversation:not(.hide-sidebar) main > #sessions-divider { display:block; }
-  html.stars-on main { --list:minmax(0,clamp(200px,var(--side-width,34%),75%)); --stars:minmax(0,clamp(200px,var(--stars-width,34%),75%));
-    --view:minmax(0,clamp(200px,var(--view-width,40%),75%)); grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--stars); }
-  html.stars-on.view-on main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--stars) 8px var(--view); }
-  html.stars-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--stars); }
-  html.stars-on.view-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--stars) 8px var(--view); }
-  html.stars-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(0,1fr); }
-  html.stars-on.view-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--view); }
-  html.stars-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(0,1fr); }
-  html.stars-on.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--view); }
-  html.stars-on:not(.hide-conversation) main > #stars-divider,html.stars-on.view-on main > #view-divider { display:block; }
-  html.stars-on.hide-conversation:not(.hide-sidebar) main > #sessions-divider { display:block; }
-  /* The third optional right column. The first visible right-hand pane takes the conversation's flexible place when
+  /* Unified Rounds & Starred right column. The first visible right-hand pane takes the conversation's flexible place when
      Conversation is hidden; only dividers between visible columns show. Existing layouts with Rounds off are unchanged. */
   html.rounds-on main { --list:minmax(0,clamp(200px,var(--side-width,34%),75%)); --rounds:minmax(0,clamp(200px,var(--rounds-width,34%),75%));
-    --stars:minmax(0,clamp(200px,var(--stars-width,34%),75%)); --view:minmax(0,clamp(200px,var(--view-width,40%),75%));
+    --view:minmax(0,clamp(200px,var(--view-width,40%),75%));
     grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--rounds); }
   html.rounds-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--rounds); }
   html.rounds-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(0,1fr); }
   html.rounds-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(0,1fr); }
-  html.rounds-on.stars-on main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--rounds) 8px var(--stars); }
-  html.rounds-on.stars-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--rounds) 8px var(--stars); }
-  html.rounds-on.stars-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--stars); }
-  html.rounds-on.stars-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--stars); }
   html.rounds-on.view-on main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--rounds) 8px var(--view); }
   html.rounds-on.view-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--rounds) 8px var(--view); }
   html.rounds-on.view-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--view); }
   html.rounds-on.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--view); }
-  html.rounds-on.stars-on.view-on main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--rounds) 8px var(--stars) 8px var(--view); }
-  html.rounds-on.stars-on.view-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--rounds) 8px var(--stars) 8px var(--view); }
-  html.rounds-on.stars-on.view-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--stars) 8px var(--view); }
-  html.rounds-on.stars-on.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--stars) 8px var(--view); }
   html.rounds-on:not(.hide-conversation) main > #rounds-divider,
-  html.rounds-on.stars-on main > #stars-divider,html.rounds-on.view-on main > #view-divider,
+  html.rounds-on.view-on main > #view-divider,
   html.rounds-on.hide-conversation:not(.hide-sidebar) main > #sessions-divider { display:block; }
 }
 aside,section { min-width:0; }
@@ -206,7 +181,7 @@ button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focu
   font:800 var(--pane-title-fs)/14px var(--font); letter-spacing:.09em; text-transform:uppercase; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; user-select:none; }
 /* In a bordered pane it spans the box under its top border, its text at the box's inset; every title's text and rule stand
    at the same height, here and in the editor beside this frame. */
-:is(#desktop-view,#stars-pane,#rounds-pane) > .pane-title { margin:0; padding:3px 8px 2px; }
+:is(#desktop-view,#rounds-pane) > .pane-title { margin:0; padding:3px 8px 2px; }
 
 /* ------------------------------------------------------------------ sidebar */
 /* overflow-anchor:none: the list keeps its own reading position across redraws (sessions.js listAnchor); iOS WebKit has no native one. */
@@ -750,6 +725,7 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 body.side-dragging .v2-pane-frame { pointer-events:none; }
 aside.v2-active > :not(.pane-title):not(#v2-programs-toggle):not(#v2-programs-frame) { display:none !important; }
 #history.v2-active > :not(.pane-title):not(#v2-conversation-toggle):not(#v2-conversation-frame) { display:none !important; }
+#rounds-pane.v2-active > :not(.pane-title):not(#v2-rounds-toggle):not(#v2-rounds-frame) { display:none !important; }
 /* When V2 Conversation opens V1's existing New Manager / Sub-session box, overlay only #history-new-slot above the iframe. */
 #history.v2-active > #history-topbar:has(#history-new-slot :is(#claude-new-manager-form:not([hidden]),#claude-new-sub-form:not([hidden]),#claude-new-status:not(:empty))) { display:block !important; position:absolute; top:var(--pane-title-room); left:0; right:0; height:0; overflow:visible; z-index:20; }
 #history.v2-active > #history-topbar > :not(#history-new) { display:none !important; }
@@ -789,7 +765,7 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-topbar > #history-activity:not([data-offer=true]) {
   block-size:calc(1lh + 14px); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
 }
-html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-activity:not([data-offer=true]) {
+html.hide-sidebar:not(.rounds-on,.view-on) #history-topbar > #history-activity:not([data-offer=true]) {
   flex-basis:0;
 }
 #history-activity::before { content:""; position:absolute; left:10px; top:calc(50% - 4px); width:8px; height:8px; border-radius:50%; background:var(--activity-dot-unknown); }
@@ -913,7 +889,7 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
 #history-rounds[hidden] { display:none; }
 /* Docked: the very same element and controls under the pane title, not a dialog or an overlay. Only the header toggle
    hides it; the pop-up's heading and close button give way to the pane's title and toggle. */
-#rounds-pane { flex-direction:column; min-height:0; overflow:hidden; border:1px solid var(--line); border-radius:6px; background:var(--bg); }
+#rounds-pane { position:relative; flex-direction:column; min-height:0; overflow:hidden; border:1px solid var(--line); border-radius:6px; background:var(--bg); }
 #rounds-pane > #history-rounds { position:static; inset:auto; z-index:auto; flex:1; min-height:0; border:0; border-radius:0; box-shadow:none; padding:5px 10px 10px; }
 #rounds-pane :is(#history-rounds-title,#history-rounds-close) { display:none; }
 #history-rounds .rounds-head { flex:none; display:flex; align-items:baseline; gap:10px; }
@@ -1157,7 +1133,7 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
 .history-event.turn-user:has(> .event-prose[data-rendering="desk"]), #history-rounds-list [data-desk="true"] {
   --you-bg:var(--desk-bg); --you-accent:var(--desk-accent); --you-border:var(--desk-border); --you-label:var(--desk-label);
 }
-:is(#item-stars,#stars-pane) .opc-stars-item[data-desk="true"] { background:var(--desk-bg); border-left-color:var(--desk-accent); }
+#item-stars .opc-stars-item[data-desk="true"] { background:var(--desk-bg); border-left-color:var(--desk-accent); }
 .turn-user .event-role { color:var(--you-label); }
 /* 2 · final answers: red */
 .history-event.turn-final { background:var(--message-bg,var(--final-bg)); border-left:4px solid var(--message-accent,var(--final-accent)); box-shadow:inset 0 0 0 1px var(--message-border,var(--final-border)); border-radius:0 6px 6px 0; padding-left:9px; }
@@ -1255,7 +1231,7 @@ html.hide-sidebar:not(.rounds-on,.stars-on,.view-on) #history-topbar > #history-
 .tool-size[data-tier=huge] { font-size:calc(var(--size-huge-fs) + var(--tool-size-lift,0px) * var(--size-lift-scale)); font-weight:750; background:var(--size-huge-bg); padding:0 5px; border-radius:3px; }
 
 .tools-only .event-prose,.tools-only .event-thinking { display:none; } .tools-only .history-event:not(.has-tools) { display:none; }
-@media(max-width:640px) { main { grid-template-columns:minmax(0,1fr); height:auto; } .side-divider { display:none; } aside { max-height:240px; } #history-viewport { height:60vh; flex:none; } #desktop-view,#stars-pane,#rounds-pane { height:70vh; } }
+@media(max-width:640px) { main { grid-template-columns:minmax(0,1fr); height:auto; } .side-divider { display:none; } aside { max-height:240px; } #history-viewport { height:60vh; flex:none; } #desktop-view,#rounds-pane { height:70vh; } }
 @media(forced-colors:active) { .tool-size { color:CanvasText; } .tool-bar.accepted { border-left-color:Highlight; } }
 /* The same component embedded in the Claude pane needs no second-tab chrome. */
 body.embedded > header { display: none; }
@@ -1274,152 +1250,105 @@ body.embedded > header { display: none; }
 .reveal-flash:not(.turn-user, .turn-final, .turn-mid, .tool-bar) { border-radius: 8px; }
 .reveal-flash.turn-user { animation-name: opc-you-flash; } .reveal-flash.turn-final { animation-name: opc-final-flash; } .reveal-flash.turn-mid { animation-name: opc-mid-flash; }
 .tool-bar.reveal-flash { animation-name: opc-tool-flash; } .tool-bar.running.reveal-flash { animation-name: opc-running-flash; }
-/* ★ Starred: the shared list (item-stars.js openList) in its pane (#stars-pane) and its large reader over the page
-   (#item-stars, lent to ⤢ Expand and a rounds row's whole message; a click outside or Escape closes it). */
+/* ★ Large whole-message reader overlay (#item-stars, lent to ⤢ Expand and a V1 rounds row's whole message;
+   desktop ★ Starred column was absorbed into V2's unified Rounds pane). */
 #item-stars { position:fixed; inset:0; z-index:85; display:flex; align-items:flex-start; justify-content:center; padding:6vh 20px 20px; background:rgba(0,0,0,.45); }
 #item-stars[hidden] { display:none; }
-#stars-pane { flex-direction:column; min-width:0; min-height:0; border:1px solid var(--line); border-radius:6px; background:var(--bg); overflow:hidden; }
-/* The list mounts under the pane's title (sessions.html #stars-list), whose title it is: the list's own ★ Starred heading
-   (the phone's) does not show twice. */
-#stars-list { flex:1 1 auto; display:flex; flex-direction:column; min-width:0; min-height:0; }
-#star-notice { flex:none; margin:0 10px 8px; overflow-wrap:anywhere; font-size:var(--fs-micro); color:var(--text-2); }
-#star-notice[hidden] { display:none; }
-#stars-pane .opc-stars-title { display:none; }
-#stars-pane .opc-stars-panel { flex:1 1 auto; display:flex; flex-direction:column; gap:8px; min-height:0; padding:5px 10px 10px; }
-:is(#item-stars,#stars-pane) .opc-stars-top { flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
-:is(#item-stars,#stars-pane) .opc-stars-title { font-size:16px; }
-:is(#item-stars,#stars-pane) .opc-stars-count { flex:1 0 auto; font-size:var(--fs-small,12px); color:var(--text-dim); }
-#stars-pane :is(.opc-stars-scopes, .opc-stars-kinds) { display:flex; gap:2px; padding:2px; border:1px solid var(--line); border-radius:7px; }
-:is(#item-stars,#stars-pane) :is(button, input, select) { font:inherit; font-size:13px; color:var(--text); border:1px solid var(--line-strong); border-radius:6px; background:var(--surface-3); padding:3px 10px; cursor:pointer; }
-#stars-pane :is(.opc-stars-scopes, .opc-stars-kinds) button { border:0; background:transparent; color:var(--text-2); }
-#stars-pane .opc-stars-scopes button[aria-checked=true],#stars-pane .opc-stars-kinds button[aria-pressed=true] { background:var(--surface-hi,#2d3a4f); color:var(--text); font-weight:600; }
-/* This conversation names it on a very small second line (item-stars.js paintHere), never wider than its own label:
-   the name's start gives way with an ellipsis, its last characters never do. */
-#stars-pane .opc-stars-scope-here { padding-block:1px; line-height:1.15; }
-#stars-pane .opc-stars-scope-label { display:block; font-size:12px; }
-#stars-pane .opc-stars-scope-name { display:flex; justify-content:center; width:0; min-width:100%; font-size:10px; font-weight:400; color:var(--text-dim); }
-#stars-pane .opc-stars-scope-name[hidden] { display:none; }
-#stars-pane .opc-stars-scopes button[aria-checked=true] .opc-stars-scope-name { color:var(--text-2); }
-#stars-pane .opc-stars-scope-name-head { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:pre; }
-#stars-pane .opc-stars-scope-name-tail { flex:none; white-space:pre; }
-:is(#item-stars,#stars-pane) .opc-stars-filter { flex:1 1 200px; min-width:0; cursor:text; background:var(--surface-2); }
-#stars-pane .opc-stars-sort { flex:0 1 auto; min-width:0; max-width:100%; font-size:12px; padding:3px 5px; }
+#item-stars .opc-stars-top { flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
+#item-stars .opc-stars-title { font-size:16px; }
+#item-stars .opc-stars-count { flex:1 0 auto; font-size:var(--fs-small,12px); color:var(--text-dim); }
+#item-stars :is(button, input, select) { font:inherit; font-size:13px; color:var(--text); border:1px solid var(--line-strong); border-radius:6px; background:var(--surface-3); padding:3px 10px; cursor:pointer; }
+#item-stars .opc-stars-filter { flex:1 1 200px; min-width:0; cursor:text; background:var(--surface-2); }
 /* paintList owns the reading anchor, including while cached readers move through its fragment. */
-:is(#item-stars,#stars-pane) .opc-stars-items { flex:1 1 auto; min-height:0; margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:6px; overflow-y:auto; overscroll-behavior:contain; overflow-anchor:none; }
-:is(#item-stars,#stars-pane) .opc-stars-item { flex:none; padding:6px 10px 8px; border:1px solid var(--line); border-left:4px solid #ffd75e; border-radius:0 8px 8px 0; background:var(--surface-2); }
-:is(#item-stars,#stars-pane) .opc-stars-item[data-unstarred=true] { border-left-color:var(--line); opacity:.7; }
-:is(#item-stars,#stars-pane) .opc-stars-head { display:flex; flex-direction:column; gap:2px; width:100%; padding:0; text-align:left; border:0; background:transparent; }
-/* Sibling buttons, one shared top row (Show ↗, then the entry's ⋯ menu); excerpt/place still use the whole width of the
-   head's three-row grid. A heading keeps those three columns until its entry can be read aloud: then 🔊 stands between
-   Show ↗ and ⋯ in a column of its own, and a heading whose list is narrower than 384 px gives the 🔊 way to the ⋯'s
-   first action, so the row never loses its one line. */
-:is(#item-stars,#stars-pane) .opc-stars-heading { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:2px 6px; }
-:is(#item-stars,#stars-pane) .opc-stars-heading > .opc-stars-head { grid-area:1 / 1 / 4 / 4; display:grid; grid-template-columns:subgrid; grid-template-rows:subgrid; min-width:0; }
-:is(#item-stars,#stars-pane) .opc-stars-heading > .opc-stars-entry-more { grid-area:1 / 3; align-self:center; z-index:1; min-width:24px; padding-inline:2px; }
-:is(#item-stars,#stars-pane) .opc-stars-heading > .opc-stars-entry-listen { grid-area:1 / 3; align-self:center; z-index:1; min-width:24px; padding-inline:2px; }
-:is(#item-stars,#stars-pane) .opc-stars-heading > .opc-stars-entry-listen[hidden] { display:none; }
-:is(#item-stars,#stars-pane) .opc-stars-heading:has(> .opc-stars-entry-listen:not([hidden])) { grid-template-columns:minmax(0,1fr) auto auto auto; }
-:is(#item-stars,#stars-pane) .opc-stars-heading:has(> .opc-stars-entry-listen:not([hidden])) > .opc-stars-head { grid-area:1 / 1 / 4 / 5; }
-:is(#item-stars,#stars-pane) .opc-stars-heading:has(> .opc-stars-entry-listen:not([hidden])) > .opc-stars-entry-more { grid-area:1 / 4; }
-#stars-pane .opc-stars-items { container-type:inline-size; }
-/* The entry adds 10 + 10 px of padding and 4 + 1 px of border around a 360 px heading: 384 px of list, and below it a
-   narrow ★ column keeps the pin's three columns with 🔊 out of the row. */
-@container (max-width:384px) {
-  :is(#item-stars,#stars-pane) .opc-stars-heading > .opc-stars-entry-listen { display:none; }
-  :is(#item-stars,#stars-pane) .opc-stars-heading:has(> .opc-stars-entry-listen:not([hidden])) { grid-template-columns:minmax(0,1fr) auto auto; }
-  :is(#item-stars,#stars-pane) .opc-stars-heading:has(> .opc-stars-entry-listen:not([hidden])) > .opc-stars-head { grid-area:1 / 1 / 4 / 4; }
-  :is(#item-stars,#stars-pane) .opc-stars-heading:has(> .opc-stars-entry-listen:not([hidden])) > .opc-stars-entry-more { grid-area:1 / 3; }
-}
-/* A finger held on a head (item-stars.js holdEntries): no text selection or iOS callout for that press; once held, the
-   entry lights until the lift opens its ⋯ menu. */
-:is(#item-stars,#stars-pane) .opc-stars-head[data-stars-press] { -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
-:is(#item-stars,#stars-pane) .opc-stars-item[data-held] { background:var(--surface-hi,#2d3a4f); }
-:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-line { grid-area:1 / 1; align-self:center; }
-:is(#item-stars,#stars-pane) .opc-stars-heading :is(.opc-stars-excerpt, .opc-stars-where) { grid-column:1 / -1; }
-:is(#item-stars,#stars-pane) .opc-stars-heading > .opc-stars-show { grid-area:1 / 2; align-self:center; z-index:1; white-space:nowrap; padding-inline:8px; }
-:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-when { flex:none; white-space:nowrap; }
-:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-what { display:flex; align-items:baseline; gap:4px; }
-:is(#item-stars,#stars-pane) .opc-stars-heading :is(.opc-stars-speaker,.opc-stars-conversation) { min-width:0; overflow:hidden; text-overflow:ellipsis; }
-/* In a narrow column a call's tool and status give way before the Manager-Session prefix; the number never does. */
-:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-speaker { flex-shrink:12; }
-:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-conversation { display:flex; }
-:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-conversation-prefix { min-width:0; overflow:hidden; text-overflow:ellipsis; }
-:is(#item-stars,#stars-pane) .opc-stars-heading :is(.opc-stars-index,.opc-stars-what[data-you] .opc-stars-speaker) { flex:none; }
-:is(#item-stars,#stars-pane) :is(.opc-stars-conversation-short,.opc-stars-date-short) { display:none; }
-:is(#item-stars,#stars-pane) .opc-stars-line { display:flex; align-items:baseline; gap:8px; min-width:0; }
-:is(#item-stars,#stars-pane) .opc-stars-what { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-:is(#item-stars,#stars-pane) :is(.opc-stars-when, .opc-stars-where) { font-size:var(--fs-small,12px); color:var(--text-dim); overflow-wrap:anywhere; }
-:is(#item-stars,#stars-pane) .opc-stars-excerpt { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; overflow-wrap:anywhere; color:var(--text-2); }
-/* The expanded note. Its own disclosure is independent of the saved-copy reader. */
-:is(#item-stars,#stars-pane) .opc-stars-note { display:flex; align-items:flex-start; gap:6px; margin-top:3px; color:#ffe3a3; cursor:text; user-select:text; }
-:is(#item-stars,#stars-pane) .opc-stars-note::before { content:'📝'; flex:none; }
-:is(#item-stars,#stars-pane) .opc-stars-note-text { flex:1 1 auto; min-width:0; }
-:is(#item-stars,#stars-pane) .opc-stars-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
-:is(#item-stars,#stars-pane) .opc-stars-actions > button { flex:none; white-space:nowrap; padding-inline:8px; }
-:is(#item-stars,#stars-pane) .opc-stars-actions > :is(.opc-stars-more,.opc-stars-collapse) { min-width:28px; padding-inline:4px; }
-:is(#item-stars,#stars-pane) .opc-stars-outgoing { font-size:.85em; }
-/* The row's own native popover paints above the scroller, and leaves only when its row leaves. A conversation entry's or
-   rounds row's ⋯ menu (item-stars.js itemMenu, .opc-item-menu) is the same menu, looking the same in the row it mounts in. */
-:is(#item-stars,#stars-pane) .opc-stars-menu,.opc-item-menu { position:fixed; inset:auto; margin:0; min-width:150px; max-width:calc(100vw - 16px); padding:4px;
+#item-stars .opc-stars-items { flex:1 1 auto; min-height:0; margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:6px; overflow-y:auto; overscroll-behavior:contain; overflow-anchor:none; }
+#item-stars .opc-stars-item { flex:none; padding:6px 10px 8px; border:1px solid var(--line); border-left:4px solid #ffd75e; border-radius:0 8px 8px 0; background:var(--surface-2); }
+#item-stars .opc-stars-item[data-unstarred=true] { border-left-color:var(--line); opacity:.7; }
+#item-stars .opc-stars-head { display:flex; flex-direction:column; gap:2px; width:100%; padding:0; text-align:left; border:0; background:transparent; }
+#item-stars .opc-stars-heading { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:2px 6px; }
+#item-stars .opc-stars-heading > .opc-stars-head { grid-area:1 / 1 / 4 / 4; display:grid; grid-template-columns:subgrid; grid-template-rows:subgrid; min-width:0; }
+#item-stars .opc-stars-heading > .opc-stars-entry-more { grid-area:1 / 3; align-self:center; z-index:1; min-width:24px; padding-inline:2px; }
+#item-stars .opc-stars-heading > .opc-stars-entry-listen { grid-area:1 / 3; align-self:center; z-index:1; min-width:24px; padding-inline:2px; }
+#item-stars .opc-stars-heading > .opc-stars-entry-listen[hidden] { display:none; }
+#item-stars .opc-stars-heading:has(> .opc-stars-entry-listen:not([hidden])) { grid-template-columns:minmax(0,1fr) auto auto auto; }
+#item-stars .opc-stars-heading:has(> .opc-stars-entry-listen:not([hidden])) > .opc-stars-head { grid-area:1 / 1 / 4 / 5; }
+#item-stars .opc-stars-heading:has(> .opc-stars-entry-listen:not([hidden])) > .opc-stars-entry-more { grid-area:1 / 4; }
+#item-stars .opc-stars-head[data-stars-press] { -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
+#item-stars .opc-stars-item[data-held] { background:var(--surface-hi,#2d3a4f); }
+#item-stars .opc-stars-heading .opc-stars-line { grid-area:1 / 1; align-self:center; }
+#item-stars .opc-stars-heading :is(.opc-stars-excerpt, .opc-stars-where) { grid-column:1 / -1; }
+#item-stars .opc-stars-heading > .opc-stars-show { grid-area:1 / 2; align-self:center; z-index:1; white-space:nowrap; padding-inline:8px; }
+#item-stars .opc-stars-heading .opc-stars-when { flex:none; white-space:nowrap; }
+#item-stars .opc-stars-heading .opc-stars-what { display:flex; align-items:baseline; gap:4px; }
+#item-stars .opc-stars-heading :is(.opc-stars-speaker,.opc-stars-conversation) { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+#item-stars .opc-stars-heading .opc-stars-speaker { flex-shrink:12; }
+#item-stars .opc-stars-heading .opc-stars-conversation { display:flex; }
+#item-stars .opc-stars-heading .opc-stars-conversation-prefix { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+#item-stars .opc-stars-heading :is(.opc-stars-index,.opc-stars-what[data-you] .opc-stars-speaker) { flex:none; }
+#item-stars :is(.opc-stars-conversation-short,.opc-stars-date-short) { display:none; }
+#item-stars .opc-stars-line { display:flex; align-items:baseline; gap:8px; min-width:0; }
+#item-stars .opc-stars-what { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#item-stars :is(.opc-stars-when, .opc-stars-where) { font-size:var(--fs-small,12px); color:var(--text-dim); overflow-wrap:anywhere; }
+#item-stars .opc-stars-excerpt { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; overflow-wrap:anywhere; color:var(--text-2); }
+#item-stars .opc-stars-note { display:flex; align-items:flex-start; gap:6px; margin-top:3px; color:#ffe3a3; cursor:text; user-select:text; }
+#item-stars .opc-stars-note::before { content:'📝'; flex:none; }
+#item-stars .opc-stars-note-text { flex:1 1 auto; min-width:0; }
+#item-stars .opc-stars-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+#item-stars .opc-stars-actions > button { flex:none; white-space:nowrap; padding-inline:8px; }
+#item-stars .opc-stars-actions > :is(.opc-stars-more,.opc-stars-collapse) { min-width:28px; padding-inline:4px; }
+#item-stars .opc-stars-outgoing { font-size:.85em; }
+#item-stars .opc-stars-menu,.opc-item-menu { position:fixed; inset:auto; margin:0; min-width:150px; max-width:calc(100vw - 16px); padding:4px;
   border:1px solid var(--line-strong); border-radius:8px; background:var(--surface-3); color:var(--text); box-shadow:0 6px 24px #0009; }
 .opc-item-menu { font:400 var(--fs-base)/1.45 var(--font); letter-spacing:normal; overflow-wrap:normal; text-align:left; cursor:default; }
-:is(#item-stars,#stars-pane) .opc-stars-menu:popover-open,.opc-item-menu:popover-open { display:flex; flex-direction:column; gap:3px; }
-:is(#item-stars,#stars-pane) .opc-stars-menu button,.opc-item-menu button { padding:7px 12px; border:0; background:transparent; text-align:left; }
-:is(#item-stars,#stars-pane) .opc-stars-menu button:is(:hover,:focus-visible),.opc-item-menu button:is(:hover,:focus-visible) { background:var(--surface-hi); }
-:is(#item-stars,#stars-pane) .opc-stars-menu :is(.opc-stars-note-delete,.opc-stars-menu-delete),.opc-item-menu .opc-stars-menu-delete { color:#ffbdad; }
-/* An opened entry: its saved copy's reader (item-stars.js savedReader, through the tool inspector's tool-reading.js), the
-   toggles on top (Readable · Pretty · Raw or Rendered · Source, Wrap, Copy, ⤢ Expand), then the entry's own buttons. */
-:is(#item-stars,#stars-pane) .opc-stars-reading { display:flex; flex-direction:column; gap:5px; min-width:0; margin-top:6px; }
-:is(#item-stars,#stars-pane) .opc-stars-saved-note { margin:0; color:var(--running-text,#f0d39a); font-size:var(--fs-small,12px); }
-:is(#item-stars,#stars-pane) .opc-stars-tools { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
-:is(#item-stars,#stars-pane) .opc-stars-tools-end { display:flex; gap:6px; margin-left:auto; }
-:is(#item-stars,#stars-pane) .opc-stars-modes { display:inline-flex; border:1px solid var(--line-strong); border-radius:6px; overflow:hidden; }
-:is(#item-stars,#stars-pane) .opc-stars-modes button { border:0; border-radius:0; color:var(--text-2); }
-:is(#item-stars,#stars-pane) .opc-stars-modes button + button { border-left:1px solid var(--line-strong); }
-:is(#item-stars,#stars-pane) :is(.opc-stars-modes button, .opc-stars-wrap)[aria-pressed=true] { background:#283d5b; color:var(--text); font-weight:600; }
-:is(#item-stars,#stars-pane) .opc-stars-regions { display:flex; flex-direction:column; gap:4px; min-width:0; }
-:is(#item-stars,#stars-pane) .opc-stars-region-head { display:flex; align-items:center; gap:8px; margin-top:2px; font-size:var(--fs-small,12px); color:var(--text-dim); }
-:is(#item-stars,#stars-pane) .opc-stars-region-label { font-weight:650; letter-spacing:.04em; text-transform:uppercase; color:var(--text-2); }
-:is(#item-stars,#stars-pane) .opc-stars-region-size { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-:is(#item-stars,#stars-pane) .opc-stars-region-head button { padding:1px 8px; font-size:12px; }
-:is(#item-stars,#stars-pane) .opc-stars-caption { font-size:11.5px; color:var(--text-faint); }
-:is(#item-stars,#stars-pane) .opc-stars-caption:empty { display:none; }
-/* Saved readers keep their offsets; native anchoring must not advance them when their pane resumes. */
-:is(#item-stars,#stars-pane) .opc-stars-reader { display:block; margin:0; max-height:40vh; overflow:auto; overscroll-behavior:contain; overflow-anchor:none; padding:7px 8px; border:1px solid var(--line); border-radius:5px; background:#0e1219; font:12px/1.45 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; }
-:is(#item-stars,#stars-pane) .opc-stars-reader[data-missing=true] { color:var(--text-dim); font-family:var(--font); }
-/* tool-reading.js's blocks (the editor's style.css draws them in the inspector; this frame draws its own) */
-:is(#item-stars,#stars-pane) .inspector-document { display:block; margin:4px 0 4px 10px; padding:7px 9px; border:1px solid var(--line); border-radius:5px; background:#161e2c; white-space:pre-wrap; overflow-wrap:anywhere; }
-:is(#item-stars,#stars-pane) .inspector-document-index { color:var(--text-faint); font-size:10.5px; user-select:none; }
-:is(#item-stars,#stars-pane) .inspector-md-modes { float:right; display:inline-flex; gap:2px; margin:-4px -6px 2px 8px; user-select:none; }
-:is(#item-stars,#stars-pane) .inspector-md-mode { padding:1px 7px; font:11px/1.2 var(--font); border-color:transparent; border-radius:4px; background:transparent; color:var(--text-dim); }
-:is(#item-stars,#stars-pane) .inspector-md-mode[aria-pressed=true] { color:var(--text); border-color:#4a6ea8; background:#23375a; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered { white-space:normal; font:13.5px/1.45 var(--font); overflow-wrap:anywhere; }
-:is(#item-stars,#stars-pane) :is(.inspector-md-rendered, .inspector-md-source)[hidden] { display:none; }
-:is(#item-stars,#stars-pane) .inspector-md-head { white-space:pre-wrap; font:11px/1.4 var(--mono); color:var(--text-dim); padding-bottom:6px; margin-bottom:6px; border-bottom:1px solid var(--line); }
-:is(#item-stars,#stars-pane) .inspector-md-head:empty { display:none; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered > :first-child { margin-top:0; } :is(#item-stars,#stars-pane) .inspector-md-rendered > :last-child { margin-bottom:0; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered p { margin:.6em 0; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered :is(h1,h2,h3,h4,h5,h6) { margin:1em 0 .4em; line-height:1.25; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered h1 { font-size:1.45em; } :is(#item-stars,#stars-pane) .inspector-md-rendered h2 { font-size:1.25em; } :is(#item-stars,#stars-pane) .inspector-md-rendered h3 { font-size:1.1em; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered :is(ul,ol) { padding-left:1.7em; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered blockquote { margin:.7em 0; padding:.2em .9em; border-left:3px solid #8392aa; color:#cad8ee; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered code { font:.9em/1.45 var(--mono); background:var(--bg); padding:.1em .3em; border-radius:3px; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered pre { white-space:pre; overflow:auto; max-width:100%; padding:10px; background:var(--bg); border:1px solid var(--line); border-radius:4px; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered pre code { padding:0; background:transparent; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered table { display:block; overflow:auto; max-width:100%; border-collapse:collapse; margin:.8em 0; }
-/* As on the phone, anywhere wrapping needs a readable floor before automatic layout shares the remaining room. */
-:is(#item-stars,#stars-pane) .inspector-md-rendered :is(th,td) { min-width:8ch; border:1px solid var(--line-strong); padding:5px 9px; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered th { background:var(--surface-hi); font-weight:650; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered hr { border:0; border-top:1px solid var(--line-strong); margin:1em 0; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered a { color:#9ac3ff; }
-/* A message is one Markdown body, read as the conversation reads it: no block frame; Source is the toggle on top. */
-:is(#item-stars,#stars-pane) .opc-stars-reader[data-prose=whole] > .inspector-markdown { margin:0; padding:0; border:0; background:none; }
-:is(#item-stars,#stars-pane) .opc-stars-reader[data-prose=whole] .inspector-md-modes { display:none; }
-:is(#item-stars,#stars-pane) .opc-stars-reader[data-prose=whole] .inspector-md-rendered { font-size:var(--fs-prose,14.5px); }
-/* Wrap off: lines stay whole and scroll sideways inside their reader; rendered Markdown still flows. */
-:is(#item-stars,#stars-pane) [data-wrap=off] :is(.opc-stars-reader, .inspector-document) { white-space:pre; overflow-wrap:normal; word-break:normal; }
-:is(#item-stars,#stars-pane) [data-wrap=off] .inspector-document { width:max-content; min-width:calc(100% - 12px); }
-:is(#item-stars,#stars-pane) [data-wrap=off] .inspector-markdown[data-view=rendered] { white-space:normal; width:auto; min-width:0; }
+#item-stars .opc-stars-menu:popover-open,.opc-item-menu:popover-open { display:flex; flex-direction:column; gap:3px; }
+#item-stars .opc-stars-menu button,.opc-item-menu button { padding:7px 12px; border:0; background:transparent; text-align:left; }
+#item-stars .opc-stars-menu button:is(:hover,:focus-visible),.opc-item-menu button:is(:hover,:focus-visible) { background:var(--surface-hi); }
+#item-stars .opc-stars-menu :is(.opc-stars-note-delete,.opc-stars-menu-delete),.opc-item-menu .opc-stars-menu-delete { color:#ffbdad; }
+#item-stars .opc-stars-reading { display:flex; flex-direction:column; gap:5px; min-width:0; margin-top:6px; }
+#item-stars .opc-stars-saved-note { margin:0; color:var(--running-text,#f0d39a); font-size:var(--fs-small,12px); }
+#item-stars .opc-stars-tools { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+#item-stars .opc-stars-tools-end { display:flex; gap:6px; margin-left:auto; }
+#item-stars .opc-stars-modes { display:inline-flex; border:1px solid var(--line-strong); border-radius:6px; overflow:hidden; }
+#item-stars .opc-stars-modes button { border:0; border-radius:0; color:var(--text-2); }
+#item-stars .opc-stars-modes button + button { border-left:1px solid var(--line-strong); }
+#item-stars :is(.opc-stars-modes button, .opc-stars-wrap)[aria-pressed=true] { background:#283d5b; color:var(--text); font-weight:600; }
+#item-stars .opc-stars-regions { display:flex; flex-direction:column; gap:4px; min-width:0; }
+#item-stars .opc-stars-region-head { display:flex; align-items:center; gap:8px; margin-top:2px; font-size:var(--fs-small,12px); color:var(--text-dim); }
+#item-stars .opc-stars-region-label { font-weight:650; letter-spacing:.04em; text-transform:uppercase; color:var(--text-2); }
+#item-stars .opc-stars-region-size { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#item-stars .opc-stars-region-head button { padding:1px 8px; font-size:12px; }
+#item-stars .opc-stars-caption { font-size:11.5px; color:var(--text-faint); }
+#item-stars .opc-stars-caption:empty { display:none; }
+#item-stars .opc-stars-reader { display:block; margin:0; max-height:40vh; overflow:auto; overscroll-behavior:contain; overflow-anchor:none; padding:7px 8px; border:1px solid var(--line); border-radius:5px; background:#0e1219; font:12px/1.45 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; }
+#item-stars .opc-stars-reader[data-missing=true] { color:var(--text-dim); font-family:var(--font); }
+#item-stars .inspector-document { display:block; margin:4px 0 4px 10px; padding:7px 9px; border:1px solid var(--line); border-radius:5px; background:#161e2c; white-space:pre-wrap; overflow-wrap:anywhere; }
+#item-stars .inspector-document-index { color:var(--text-faint); font-size:10.5px; user-select:none; }
+#item-stars .inspector-md-modes { float:right; display:inline-flex; gap:2px; margin:-4px -6px 2px 8px; user-select:none; }
+#item-stars .inspector-md-mode { padding:1px 7px; font:11px/1.2 var(--font); border-color:transparent; border-radius:4px; background:transparent; color:var(--text-dim); }
+#item-stars .inspector-md-mode[aria-pressed=true] { color:var(--text); border-color:#4a6ea8; background:#23375a; }
+#item-stars .inspector-md-rendered { white-space:normal; font:13.5px/1.45 var(--font); overflow-wrap:anywhere; }
+#item-stars :is(.inspector-md-rendered, .inspector-md-source)[hidden] { display:none; }
+#item-stars .inspector-md-head { white-space:pre-wrap; font:11px/1.4 var(--mono); color:var(--text-dim); padding-bottom:6px; margin-bottom:6px; border-bottom:1px solid var(--line); }
+#item-stars .inspector-md-head:empty { display:none; }
+#item-stars .inspector-md-rendered > :first-child { margin-top:0; } #item-stars .inspector-md-rendered > :last-child { margin-bottom:0; }
+#item-stars .inspector-md-rendered p { margin:.6em 0; }
+#item-stars .inspector-md-rendered :is(h1,h2,h3,h4,h5,h6) { margin:1em 0 .4em; line-height:1.25; }
+#item-stars .inspector-md-rendered h1 { font-size:1.45em; } #item-stars .inspector-md-rendered h2 { font-size:1.25em; } #item-stars .inspector-md-rendered h3 { font-size:1.1em; }
+#item-stars .inspector-md-rendered :is(ul,ol) { padding-left:1.7em; }
+#item-stars .inspector-md-rendered blockquote { margin:.7em 0; padding:.2em .9em; border-left:3px solid #8392aa; color:#cad8ee; }
+#item-stars .inspector-md-rendered code { font:.9em/1.45 var(--mono); background:var(--bg); padding:.1em .3em; border-radius:3px; }
+#item-stars .inspector-md-rendered pre { white-space:pre; overflow:auto; max-width:100%; padding:10px; background:var(--bg); border:1px solid var(--line); border-radius:4px; }
+#item-stars .inspector-md-rendered pre code { padding:0; background:transparent; }
+#item-stars .inspector-md-rendered table { display:block; overflow:auto; max-width:100%; border-collapse:collapse; margin:.8em 0; }
+#item-stars .inspector-md-rendered :is(th,td) { min-width:8ch; border:1px solid var(--line-strong); padding:5px 9px; }
+#item-stars .inspector-md-rendered th { background:var(--surface-hi); font-weight:650; }
+#item-stars .inspector-md-rendered hr { border:0; border-top:1px solid var(--line-strong); margin:1em 0; }
+#item-stars .inspector-md-rendered a { color:#9ac3ff; }
+#item-stars .opc-stars-reader[data-prose=whole] > .inspector-markdown { margin:0; padding:0; border:0; background:none; }
+#item-stars .opc-stars-reader[data-prose=whole] .inspector-md-modes { display:none; }
+#item-stars .opc-stars-reader[data-prose=whole] .inspector-md-rendered { font-size:var(--fs-prose,14.5px); }
+#item-stars [data-wrap=off] :is(.opc-stars-reader, .inspector-document) { white-space:pre; overflow-wrap:normal; word-break:normal; }
+#item-stars [data-wrap=off] .inspector-document { width:max-content; min-width:calc(100% - 12px); }
+#item-stars [data-wrap=off] .inspector-markdown[data-view=rendered] { white-space:normal; width:auto; min-width:0; }
 /* ⤢ Expand: the same reader in a large panel over the list; a press outside it, Close or Escape returns to the list.
    It exists only while open (created and removed, never left [hidden] to cover the frame). */
 #item-stars .opc-stars-expanded { position:absolute; inset:0; z-index:1; display:flex; justify-content:center; padding:3vh 24px; background:rgba(0,0,0,.5); }
@@ -1435,7 +1364,5 @@ body.embedded > header { display: none; }
 #item-stars .opc-stars-expanded :is(.opc-whole-star, .opc-whole-note-add) { flex:none; padding:1px 8px; font-size:16px; color:var(--text-dim); opacity:1; }
 #item-stars .opc-stars-expanded .opc-whole-star.opc-starred { color:#ffd75e; }
 #item-stars .opc-stars-expanded .opc-whole-note { flex:none; max-height:30vh; overflow-y:auto; }
-:is(#item-stars,#stars-pane) .opc-stars-empty { margin:2px; color:var(--text-dim); }
-/* ★ Starred's 📝 group (item-stars.js paintList): unstarred items whose note lives on, under their own heading. */
-:is(#item-stars,#stars-pane) .opc-stars-group { list-style:none; margin:8px 2px 2px; padding-top:6px; border-top:1px solid var(--line); color:var(--text-2); font-size:var(--fs-small,12px); font-weight:650; }
-#history-ribbon #ribbon-stars { color:#ffd75e; }
+#item-stars .opc-stars-empty { margin:2px; color:var(--text-dim); }
+#item-stars .opc-stars-group { list-style:none; margin:8px 2px 2px; padding-top:6px; border-top:1px solid var(--line); color:var(--text-2); font-size:var(--fs-small,12px); font-weight:650; }

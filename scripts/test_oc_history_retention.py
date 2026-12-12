@@ -1,4 +1,4 @@
-"""Reviewed-r5 gate b: bounded stdout and sole-writer plan retention, synthetic only."""
+"""Bounded stdout and trim-enabled sole-writer plan retention, synthetic only."""
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -39,7 +39,8 @@ def isolated(tmp_path, monkeypatch, _scratch_history_settings):
 
 
 def settings(*, enabled=True, keep=3):
-    return replace(h.oc_history_settings.load(), retention_rules_enabled=enabled, trim_plans_keep=keep)
+    return replace(h.oc_history_settings.load(), trim_enabled=enabled,
+                   retention_rules_enabled=False, trim_plans_keep=keep)
 
 
 def plan(number):
@@ -221,7 +222,7 @@ def test_other_verb_stdout_keeps_full_baseline_shape(monkeypatch, capsys, verb, 
 
 
 @pytest.mark.parametrize('enabled,keep,expected', [(False, 3, 7), (True, 3, 3), (True, 0, 1), (True, -5, 1)])
-def test_plan_rule_switch_exact_grammar_keep_zero_and_unchanged_bytes(enabled, keep, expected):
+def test_plan_trim_switch_exact_grammar_keep_zero_and_unchanged_bytes(enabled, keep, expected):
     cfg = settings(enabled=enabled, keep=keep)
     folder = Path(cfg.archive_path).parent
     seed(folder)
@@ -247,7 +248,7 @@ def test_plan_rule_switch_exact_grammar_keep_zero_and_unchanged_bytes(enabled, k
 def test_off_uses_baseline_writer_without_listing_or_new_settings_fields(monkeypatch):
     cfg = settings(enabled=False)
     def forbidden(*args, **kwargs):
-        raise AssertionError('disabled rule must not enumerate')
+        raise AssertionError('disabled trim must not enumerate')
     monkeypatch.setattr(h.os, 'scandir', forbidden)
     old = SimpleNamespace(archive_path=cfg.archive_path)
     path = t._write_plan(plan(0), old)

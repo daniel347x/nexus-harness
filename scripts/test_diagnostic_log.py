@@ -142,10 +142,23 @@ def test_start_stop_restart_keep_server_pid_and_quiet_gate(tmp_path):
     log = DiagnosticLog(args[-1])""")
     assert "COLLECTOR_PIDS" in logger, "fixture did not instrument the log collector"
     (scripts / "diagnostic_log.py").write_text(logger)
-    (pane / "server.py").write_text("""import os, sys, time
-print('stdout startup', flush=True)
-sys.stderr.write('stderr startup\\n'); sys.stderr.flush()
-os.write(1, b'x' * (5 * 1024 * 1024) + b'\\nnewest server diagnostic\\n')
+    (pane / "server.py").write_text("""import argparse, os, pathlib, sys, time
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
+import diagnostic_log
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--log-file', required=True)
+args, _ = parser.parse_known_args()
+dlog = diagnostic_log.DiagnosticLog(pathlib.Path(args.log_file))
+
+def emit(text):
+    stamp = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+    dlog.write(''.join(f'{stamp} {line}\\n' for line in text.splitlines()))
+
+emit('stdout startup')
+emit('stderr startup')
+dlog.write(b'x' * (5 * 1024 * 1024) + b'\\n')
+emit('newest server diagnostic')
 while True: time.sleep(.05)
 """)
     (tools / "pane_quiet.py").write_text("""import os, pathlib, sys
@@ -155,22 +168,28 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
     home = tmp_path / "home"
     env = dict(os.environ, HOME=str(home), QUIET_CALLS=str(tmp_path / "quiet"),
                REFUSE=str(tmp_path / "refuse"), COLLECTOR_PIDS=str(tmp_path / "collectors"),
+               CC_CONTEXT_BINDING="fake-cc-binding", AGY_CONTEXT_BINDING="fake-agy-binding",
                PATH=f"{tmp_path}/bin:" + os.environ.get("PATH", "/usr/bin:/bin"))
     state = home / ".local/state/opencode-companion"
     state.mkdir(parents=True)
     log = state / "transcription-pane.log"
     log.write_bytes(b"old\n" * (D.MAX_BYTES // 2) + b"previous diagnostic\n")
     pidfile = state / "transcription-pane.pid"
+    lock_file = tmp_path / "caller-owner.lock"
+    lock_file.write_text("lock", encoding="utf-8")
+    raw_fd = os.open(str(lock_file), os.O_RDWR)
+    os.set_inheritable(raw_fd, True)
     servers, reapers = [], []
 
     def call(*args):
         return subprocess.run(["bash", str(pane / "start.sh"), *args], env=env,
-                              capture_output=True, text=True, timeout=15)
+                              pass_fds=(raw_fd,), capture_output=True, text=True, timeout=15)
 
     def adopt_server():
         pid = int(pidfile.read_text())
         servers.append(pid)
-        assert b"server.py" in Path(f"/proc/{pid}/cmdline").read_bytes()
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+        assert b"server.py" in cmdline and b"--log-file" in cmdline
         thread = threading.Thread(target=lambda: os.waitpid(pid, 0), daemon=True)
         thread.start()
         reapers.append(thread)
@@ -181,6 +200,13 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
         assert started.returncode == 0, (started.stdout, started.stderr)
         first = adopt_server()
         assert "running" in call("status").stdout
+        # Pipe-free detached launch: zero inherited caller FDs, zero pipe FDs, zero leaked binding env vars!
+        proc_env = Path(f"/proc/{first}/environ").read_bytes()
+        assert b"CC_CONTEXT_BINDING=" not in proc_env
+        assert b"AGY_CONTEXT_BINDING=" not in proc_env
+        fd_targets = [os.readlink(e.path) for e in os.scandir(f"/proc/{first}/fd")]
+        assert not any("caller-owner.lock" in t for t in fd_targets), fd_targets
+        assert not any(t.startswith("pipe:") for t in fd_targets), fd_targets
         assert log.stat().st_size <= D.MAX_BYTES
         assert log.read_bytes().endswith(b"newest server diagnostic\n")
         assert re.fullmatch(
@@ -202,8 +228,10 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
         ]
         assert call("stop").returncode == 0
         assert not pidfile.exists()
-        assert len(set(Path(env["COLLECTOR_PIDS"]).read_text().splitlines())) == 2
+        # Zero external diagnostic_log pipe collectors spawned across start and restart (only --trim ran).
+        assert not Path(env["COLLECTOR_PIDS"]).exists()
     finally:
+        os.close(raw_fd)
         for pid in {*servers, *(int(p) for p in ([pidfile.read_text().strip()] if pidfile.exists() else []) if p.isdigit())}:
             try:
                 os.kill(pid, 15)
@@ -212,14 +240,3 @@ sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
         for thread in reapers:
             thread.join(5)
             assert not thread.is_alive()
-        if Path(env["COLLECTOR_PIDS"]).exists():
-            for pid in map(int, Path(env["COLLECTOR_PIDS"]).read_text().splitlines()):
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    if os.waitpid(pid, os.WNOHANG)[0]:
-                        break
-                    time.sleep(.01)
-                else:
-                    os.kill(pid, 15)
-                    os.waitpid(pid, 0)
-                    raise AssertionError("log collector did not exit on server EOF")

@@ -40,17 +40,30 @@ mkdir -p "$STATE"
 running() { [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; }
 start_server() {
   python3 "$HERE/../scripts/diagnostic_log.py" --trim "$LOG" || return $?
-  # Keep $! as the server PID: the EOF-owned pipe readers format and bound its diagnostics.
+  # Spawn directly via Popen(close_fds=True, start_new_session=True) with zero external awk/pipe
+  # helpers: server.py logs directly through timestamped DiagnosticLog (--log-file), inherits zero
+  # caller FDs (e.g. Antigravity owner.lock), and strips caller session env vars via service_env.
   local host_launch="$HERE/../scripts/memory_cap_host.py"
-  local -a server_cmd=(python3 "$HERE/server.py")
+  local -a server_cmd=(python3 "$HERE/server.py" --log-file "$LOG")
   if [ -n "$NEXUS_COMMIT" ]; then
     server_cmd+=(--nexus-commit "$NEXUS_COMMIT")
   fi
-  setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/service_env.py" --service manager-app "${server_cmd[@]}" \
-    3> >(exec setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/diagnostic_log.py" "$LOG" >/dev/null 2>&1) \
-    > >(exec setsid nohup python3 "$host_launch" awk '{print strftime("%Y-%m-%dT%H:%M:%S%z"), $0; fflush()}' >&3 3>&- 2>/dev/null) \
-    3>&- 2>&1 < /dev/null &
-  echo $! > "$PID"
+  local -a launch_cmd=(python3 "$host_launch" python3 "$HERE/../scripts/service_env.py" --service manager-app "${server_cmd[@]}")
+  python3 - "$LOG" "$PID" "${launch_cmd[@]}" <<'EOF'
+import subprocess, sys
+log_path, pid_path, *cmd = sys.argv[1:]
+with open(log_path, "ab") as log_fh:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        close_fds=True,
+        start_new_session=True,
+    )
+with open(pid_path, "w", encoding="utf-8") as fh:
+    fh.write(f"{proc.pid}\n")
+EOF
   sleep 1
   if running; then echo "started (pid $(cat "$PID")): http://127.0.0.1:9911"; else echo "failed to start; see $LOG"; tail -5 "$LOG"; exit 1; fi
 }
