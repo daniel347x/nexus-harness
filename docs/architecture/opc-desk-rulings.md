@@ -31,6 +31,26 @@ and the cleared design [ap:3TBSI8] rev 9.
   `engine/desk/migrate.py`): `commit_ruling`/`finish_run` commit the ruling's `msg_messages`
   row in the same literal `("desk","msg")` outbox transaction as their Desk rows, and
   `desk_rulings.delivery_state` mirrors the Mail state; `MailWorker` is the only native sender.
+- **One ruling identity across Mail and the Desk.** `_ruling_id_from_mail(about, key)` in
+  `mirror_mail`, `delivery_valid` and `adapt_desk_valid` resolves a W3-A ruling's Mail row
+  (its `about = D-n` / `about = DR-…` / `key = 'desk:ruling:' || rid`) to the Desk row, so
+  delivery, withdrawal, moot settlement and program seal all converge one
+  `desk_rulings.delivery_state` (never a second truth in `msg_messages`). `Docket.instruction_valid`
+  and the mailbox's `desk_valid` both reject `withdrawn`/`closed` and a
+  `closing in ("withdrawn", "wiped", "program_sealed", "moot")` fate.
+- **One atomic moot.** `oc.sh room decide close <D-n|DR-…> --closing moot` settles both
+  `state IN ('active','confirmed')` rulings and any `state IN ('pending','held')` Mail row in
+  one `("dk","desk","msg")` transaction: all seven `CLOSINGS` map CHECK-safely onto
+  `desk_ruling_fates` (including `wiped` and `program_sealed`), Dan > Manager > Desk rank
+  (with `legacy_fate`) decides, `by='engine'` is never written into `authority_actor`/`actor_kind`,
+  and a repeat is idempotent. `Desk.record_fate` withdraws any full fate, including
+  `docket=None`/`decision_id=None` (`mirror_desk=False`), and `Mail.withdraw` refuses
+  `state IN ('active','confirmed')` Desk rulings (C13) instead of splitting truth.
+- **One seal convergence.** `ProgRecords.seal` opens `("prog","seats","msg","dk","desk")`;
+  `Mail.return_for_seal` routes unaddressable senders safely (`engine`/`system`/`program:…`
+  skipped, `dan`/`desk`/non-canonical senders to `manager`), and `Docket.close_for_seal`
+  supersedes exactly the program-bound `outcome IN ('settled','going-ahead','decided','returned')`
+  rulings 1:1, leaving open `to-dan`/`to-manager` cards untouched and stranding no `'pending'`.
 - **Invariants kept.** `Store.write(module)` single-module-per-transaction isolation and
   `Store.read_snapshot()`; Program Core (`meta_*`) strictly read-only; `ProgramCards` the
   sole local card writer; no blind resend, and a pending Mail row a fate supersedes is
@@ -140,6 +160,35 @@ sequenceDiagram
     D->>API: Store.read_snapshot(): partial index desk_rulings_settled (written_at_ms >= cutoff) -> COMMIT
     C->>D: oc.sh mem ingest --levels 5
     I->>API: Store.read_snapshot(): verify (store_id, desk_seq_log[l5_seq].chain_hash) -> SELECT WHERE updated_seq > l5_desk_seq ORDER BY updated_seq LIMIT B
+```
+
+### Moot settlement and seal convergence (one ruling identity)
+
+Every path that ends a ruling's life writes the same `desk_rulings.delivery_state` in the same transaction as its
+Mail row and its Docket fate; nothing is left for a sweeper to reconcile, and a repeat is a no-op.
+
+```mermaid
+flowchart LR
+    subgraph CALLERS["One command family · one rank"]
+        MOOT["oc.sh room decide close<br/>D-n | DR-… --closing moot"]
+        SEAL["ProgRecords.seal<br/>oc_seal / oc_room / App SealQueue"]
+        FATE["oc.sh desk fate<br/>close · confirm · overrule · wipe"]
+        WD["oc.sh room withdraw M-n"]
+    end
+    subgraph TX["engine.sqlite3 · one BEGIN IMMEDIATE"]
+        DK["Docket.close / close_for_seal<br/>('dk','desk','msg')<br/>active+confirmed · all 7 CLOSINGS<br/>Dan &gt; Manager &gt; Desk · idempotent"]
+        DR[("desk_rulings.delivery_state<br/>'withdrawn' · 'superseded' · 'returned'")]
+        MSG[("msg_messages state<br/>pending/held withdrawal (mirror_desk=False)<br/>returned routing skips engine/system/program:")]
+        FATES[("desk_ruling_fates<br/>CHECK-safe mapping<br/>by='engine' never an actor")]
+    end
+    LOOK["Instruction validity<br/>Docket.instruction_valid + desk_valid<br/>reject closed/moot/withdrawn"]
+    MOOT --> DK
+    SEAL --> DK
+    FATE -->|"full fate, docket=None allowed"| DR
+    WD -->|"C13: refuses active/confirmed Desk ruling"| MSG
+    DK --> DR & MSG & FATES
+    DR --> LOOK
+    MSG --> LOOK
 ```
 
 ## The curated slice (`opc-desk-rulings`)

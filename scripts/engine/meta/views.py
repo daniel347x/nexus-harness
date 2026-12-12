@@ -273,6 +273,11 @@ class SessionView:
     seat_role_id: str | None = None
     record_dock_uuid: str | None = None
     assignment_purpose: str | None = None
+    # W5-B.6: lightweight display facts, projected without a consumer reading private index rows.
+    agent: str | None = None
+    model: str | None = None
+    archived: bool = False
+    forgotten: bool = False
 
 
 @dataclass(frozen=True)

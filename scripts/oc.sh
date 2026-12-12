@@ -214,7 +214,9 @@ if [ "$_OC_NAME" = "qrun" ] || [ "$_OC_NAME" = "telemetry" ] || [ "$_OC_NAME" = 
   if [ "$_OC_NAME" = "allocator" ] && [ -z "${OC_PY:-}" ] && [ -x "$HOME/.local/share/opencode-companion/allocator-venv/bin/python" ]; then
     _OC_FAST_PY="$HOME/.local/share/opencode-companion/allocator-venv/bin/python"
   fi
-  exec "$_OC_FAST_PY" -X utf8 "$_OC_SCRIPT" "$@"
+  # W5-B.6: the CLI-only stale-build seam. An unhandled StaleBuildError becomes one stderr line and exit 75;
+  # every other exception and explicit SystemExit is unchanged. No sys.excepthook is installed anywhere.
+  exec "$_OC_FAST_PY" -X utf8 "$_OC_HERE/_oc_cli_run.py" "$_OC_SCRIPT" "$@"
 fi
 
 _OC_CALLER_PWD="$PWD"
@@ -226,13 +228,13 @@ cd "$_OC_CALLER_PWD"
 if [ "$_OC_MISSING" = "1" ]; then
   unset _OC_MISSING
   set +e
-  "$PY" -X utf8 "$_OC_SCRIPT" "$@"
+  "$PY" -X utf8 "$_OC_HERE/_oc_cli_run.py" "$_OC_SCRIPT" "$@"
   _oc_rc=$?
   set -e
-  if [ "$_oc_rc" -ne 0 ]; then
+  if [ "$_oc_rc" -ne 0 ] && [ "$_oc_rc" -ne 75 ]; then
     echo "oc.sh: companion venv is not built; run: oc.sh venv build" >&2
   fi
   exit "$_oc_rc"
 fi
 unset _OC_MISSING
-exec "$PY" -X utf8 "$_OC_SCRIPT" "$@"
+exec "$PY" -X utf8 "$_OC_HERE/_oc_cli_run.py" "$_OC_SCRIPT" "$@"

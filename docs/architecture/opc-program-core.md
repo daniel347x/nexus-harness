@@ -535,6 +535,8 @@ flowchart LR
         RP["Room.programs(handles/keyset · 1 read_snapshot)<br/>check semantic coverage_fingerprint first (0 stale positive fields)<br/>1 SQL page &lt;2 ms + &lt;5 s read-only overlay for un-folded prog.*/tenure.*<br/>&amp; due boundaries (pause.until, due_at, due_at+QUIET_GRACE)"]
         RC["Room.changes(since, limit, kinds)<br/>head cursor on 0 matches · reset on prune"]
         RS["Room.program(sessions=True) batched<br/>Room._session_data['fork_at']<br/>Meta._seals _SEALS_FAILED (LG-106)"]
+        RSESS["Room.sessions(since= · programs= · launched_by=)<br/>500-chunked k-way merge · include_history<br/>live ∪ History pruned (dedup, kind != 'warm')"]
+        RREACH["Room.program_reach(handles)<br/>1 archive.sqlite3 open · exact live ∪ archive ids"]
         SUM --> RP
         EV --> RP & RC
     end
@@ -544,9 +546,25 @@ flowchart LR
         VW["view_writer.managers → Room.sessions(kind='manager')<br/>server.py:3757 → Room.session['fork_at']"]
         RC --> SB & OCP
         RP --> SB
-        RS --> VW
+        RS & RSESS & RREACH --> VW
     end
 ```
+
+## The W5-B.6 batched reads and holder parity
+
+`meta.index` adds the partial index `meta_sessions_launched_by` (`min_writer_version=0`, `min_reader_version=0`) and one
+`index.sessions(since=, programs=, launched_by=)` read: every 500-value cohort partition carries the same global
+`(COALESCE(recency, created, 0), id)` keyset and limit before one exact descending k-way merge, and no stored `phase`
+filter is added to a lifecycle projection. `Meta`'s `LibraryHistory` gains `pruned_for_programs(handles)` and
+`program_members_summary(handles)` — one `archive.sqlite3` open each, `COALESCE(kind, '') != 'warm'`, the exact
+`live_ids | archive_ids` union — which `Room.sessions(include_history=True)` and `Room.program_reach(handles)` merge,
+and `SessionView` carries `agent`, `model`, `launched_by`, `archived` and `forgotten` without a per-row read.
+
+`program_data` selects `open_tenure` once for all three answers: `Room.program`, `Room.holder` and
+`Room.resolve("program:P")` return the same five statuses — `live` (the open tenure's holder and session), `not_live`
+(open tenure metadata, no live session), `NO_ROW` and `SEALED` (clean `None` fields, never borrowed ended tenures),
+and `UNKNOWN` (fail-closed, open-tenure metadata preserved). `PROGRAM_SUMMARIES_SCHEMA_VERSION = 3` marks that parity
+change, so cached `NO_ROW` holders converge at Meta's one-time startup refresh in under 100 ms.
 
 ## The Workflowy snapshot reads: the hourly kinds-and-carriers cycle and the births pass
 

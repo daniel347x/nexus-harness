@@ -569,6 +569,30 @@ class MemoryHistory:
     def pruned(self, handle: str) -> list[dict]:
         return list(self.rows.get(_handle(handle)) or [])
 
+    def pruned_for_programs(self, handles) -> dict[str, list[dict]]:
+        """The same batched History port as LibraryHistory, backed by deterministic in-memory rows."""
+        return {handle: self.pruned(handle) for handle in dict.fromkeys(handles)}
+
+    def program_members_summary(self, handles) -> dict[str, dict]:
+        """Exact non-warm member sets, including archive facts which have not been pruned."""
+        wanted = list(dict.fromkeys(handles))
+        out = {handle: {"ids": set(), "first_created_at": None} for handle in wanted}
+        for handle in wanted:
+            records = [*self.pruned(handle), *(
+                {"id": sid, **row, "created": float(row["created_at"]) / 1000.0
+                 if row.get("created_at") is not None else None}
+                for sid, row in self.archive.items() if _handle(row.get("program_core")) == _handle(handle))]
+            for row in records:
+                if not row.get("id") or row.get("kind") == "warm":
+                    continue
+                group = out[handle]
+                group["ids"].add(row["id"])
+                if row.get("created") is not None:
+                    created = float(row["created"])
+                    previous = group["first_created_at"]
+                    group["first_created_at"] = created if previous is None else min(previous, created)
+        return out
+
     def session(self, sid: str) -> dict | None:
         return self.archive.get(sid)
 
@@ -1081,25 +1105,85 @@ class WorkflowyRecords:
 #   id=engine-meta@LibraryHistory,
 #   slice_labels=opc-engine,opc-history,
 #   kind=ast,
-#   comment=Meta's History adapter (spec VXED27 §5 M8, §30.8): the sessions History pruned from their backends (pruned_at set, not restored), each under the program History archived it under, read-only from the Library's History archive; the members of a program no backend can list any more. Also one session's record (session) and the captures and prunes past a time (changes), E7O4O0 §3.3's History facts. An archive absent or unreadable raises: the caller's coverage reads history silent.,
+#   comment=Read-only History adapter for pruned members, exact batched program reach, one session and capture or prune changes. Each batched read opens archive.sqlite3 once and chunks program scopes at 500; reach includes unpruned retained members and excludes warm bases. Missing or unreadable archives raise so Room reports honest coverage.,
 # ]
 class LibraryHistory:
     """History's archive in the Manager Library (``oc_history``, opened read-only, never migrated)."""
 
     def pruned(self, handle: str) -> list[dict]:
+        """One program's pruned members through the same batched archive reader."""
+        return self.pruned_for_programs([handle]).get(handle, [])
+
+    # @beacon[
+    #   id=engine-meta@LibraryHistory.pruned_for_programs,
+    #   slice_labels=opc-engine,opc-history,opc-room-api,
+    #   kind=ast,
+    #   comment=Read all requested programs' pruned session metadata in 500-handle chunks on one read-only archive connection; return grouped canonical handles with seconds-based clocks and no source writes.,
+    # ]
+    def pruned_for_programs(self, handles) -> dict[str, list[dict]]:
+        """Pruned members of a cohort, using one archive open rather than one open per program."""
         import oc_history
         import oc_history_settings
-        core = _core(handle)
+        wanted = list(dict.fromkeys(handles))
+        out = {handle: [] for handle in wanted}
+        if not wanted:
+            return out
+        cores = {_core(handle): handle for handle in wanted}
         con = oc_history.open_archive(oc_history_settings.load().archive_path, readonly=True)
         if con is None:
             raise FileNotFoundError("History's archive is absent")
         try:
-            rows = con.execute("SELECT id, backend, kind, title, created_at, pruned_at FROM sessions WHERE "
-                               "program_core=? AND pruned_at IS NOT NULL AND id IS NOT NULL", (core,)).fetchall()
+            names = list(cores)
+            for at in range(0, len(names), 500):
+                chunk = names[at:at + 500]
+                rows = con.execute(
+                    "SELECT program_core, id, backend, kind, title, created_at, pruned_at FROM sessions WHERE "
+                    "program_core IN (" + ",".join("?" * len(chunk)) + ") "
+                    "AND pruned_at IS NOT NULL AND id IS NOT NULL", chunk).fetchall()
+                for r in rows:
+                    out[cores[r[0]]].append(
+                        {"id": r[1], "backend": r[2], "kind": r[3], "title": r[4],
+                         "created": (r[5] or 0) / 1000 or None, "pruned_at": (r[6] or 0) / 1000 or None})
         finally:
             con.close()
-        return [{"id": r[0], "backend": r[1], "kind": r[2], "title": r[3], "created": (r[4] or 0) / 1000 or None,
-                 "pruned_at": (r[5] or 0) / 1000 or None} for r in rows]
+        return out
+
+    # @beacon[
+    #   id=engine-meta@LibraryHistory.program_members_summary,
+    #   slice_labels=opc-engine,opc-history,opc-room-api,
+    #   kind=ast,
+    #   comment=Read exact non-warm archive member ID sets and earliest birth times for a program cohort on one read-only archive connection; include unpruned rows so live index retention never undercounts reach.,
+    # ]
+    def program_members_summary(self, handles) -> dict[str, dict]:
+        """Exact archive identities for union with live members, never an additive count approximation."""
+        import oc_history
+        import oc_history_settings
+        wanted = list(dict.fromkeys(handles))
+        out = {handle: {"ids": set(), "first_created_at": None} for handle in wanted}
+        if not wanted:
+            return out
+        cores = {_core(handle): handle for handle in wanted}
+        con = oc_history.open_archive(oc_history_settings.load().archive_path, readonly=True)
+        if con is None:
+            raise FileNotFoundError("History's archive is absent")
+        try:
+            names = list(cores)
+            for at in range(0, len(names), 500):
+                chunk = names[at:at + 500]
+                rows = con.execute(
+                    "SELECT program_core, id, created_at FROM sessions WHERE program_core IN ("
+                    + ",".join("?" * len(chunk)) + ") AND id IS NOT NULL AND COALESCE(kind, '') != 'warm'",
+                    chunk).fetchall()
+                for core, sid, created_ms in rows:
+                    group = out[cores[core]]
+                    group["ids"].add(sid)
+                    if created_ms is not None:
+                        created = float(created_ms) / 1000.0
+                        previous = group["first_created_at"]
+                        group["first_created_at"] = created if previous is None else min(previous, created)
+        finally:
+            con.close()
+        return out
 
     _FACTS = "SELECT id, backend, program_core, archived_at, pruned_at, archive_version FROM sessions"
 

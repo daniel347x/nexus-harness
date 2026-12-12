@@ -311,7 +311,7 @@ def _open_docket_and_mail(d):
     """Compose the one Docket and Mail over a writable Desk's store, ensuring both schemas first."""
     Mail.ensure(d.store)
     Docket.ensure(d.store)
-    mail = getattr(d, "mail", None) or Mail(d.store, Seats(d.store))
+    mail = getattr(d, "mail", None) or Mail(d.store, Seats(d.store), desk_mirror=mirror_mail)
     return Docket(d.store, mail=mail, desk=d), mail
 
 
@@ -782,7 +782,7 @@ def cmd_wake(args, cfg):
     opened = Store.open(cfg.get("engine_store_path"))
     try:
         Mail.ensure(opened)
-        mail = Mail(opened, Seats(opened))
+        mail = Mail(opened, Seats(opened), desk_mirror=mirror_mail)
         mail.require_live()
         mail.send(key=f"desk:wake:{recipient}:{int(not_before)}:{digest}", kind="wake", when="now",
                   not_before=not_before, sender="desk", recipient=recipient, program=program, body=body,
@@ -2077,10 +2077,11 @@ def build_parser():
 #   id=opc-memory@desk_main,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Dispatches every live Desk handler onto engine.desk, plus the additive offline import-legacy with optional Step 4 Manager transition witnesses and the protocol-gated sweep. Keeps existing exits and maps both a Desk that is not live (CutoverNotLive) and a Mail authority that is not live (MailNotLive) to 75 and CutoverBlocked to 1; no legacy Git or Store 3 read precedes a command's own work.,
+#   comment=Dispatches every live Desk handler onto engine.desk, plus the additive offline import-legacy with optional Step 4 Manager transition witnesses and the protocol-gated sweep. Keeps existing exits and maps both a Desk that is not live (CutoverNotLive) and a Mail authority that is not live (MailNotLive) to 75, a stale breaking-epoch build (StaleBuildError) to structured JSON {"ok": false, "error": {"code": "stale_build"}} and exit 75, and CutoverBlocked to 1; no legacy Git or Store 3 read precedes a command's own work.,
 # ]
 def main(argv=None):
     from engine.desk import CutoverNotLive, CutoverBlocked
+    from engine.store import StaleBuildError
     args = build_parser().parse_args(argv)
     try:
         cfg = config.load()
@@ -2090,6 +2091,9 @@ def main(argv=None):
               "wake": cmd_wake, "import-legacy": cmd_import_legacy, "sweep": cmd_sweep}.get(
                   args.command, cmd_fate)
         return fn(args, cfg)
+    except StaleBuildError as error:
+        print(json.dumps({"ok": False, "error": {"code": "stale_build", "message": str(error)}}))
+        return 75
     except (CutoverNotLive, MailNotLive) as error:
         print("NOT LIVE: " + str(error), file=sys.stderr)
         return 75

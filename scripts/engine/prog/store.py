@@ -1143,7 +1143,7 @@ class ProgRecords:
     #   id=prog@ProgRecords.seal,
     #   slice_labels=opc-program-core,opc-engine,
     #   kind=ast,
-    #   comment=The one atomic four-module seal (Store.write(("prog","seats","msg","dk"))): record the seal row, close every open wait, run the on_seal hooks, end the open conductor tenure through tenures.end, return pending messages through Mail.return_for_seal and close open decisions through Docket.close_for_seal with one Desk notice — any fault rolls all four modules back together.,
+    #   comment=The one atomic five-module seal (Store.write(("prog","seats","msg","dk","desk")) when desk_rulings exists, else ("prog","seats","msg","dk")): record the seal row, close every open wait, run the on_seal hooks, end the open conductor tenure through tenures.end, return pending messages through Mail.return_for_seal (whose Desk mirror converges desk_rulings to returned) and close open decisions through Docket.close_for_seal (which withdraws and supersedes their bound Mail and rulings) with one Desk notice — any fault rolls every module back together.,
     # ]
     def seal(self, program: str, *, outcome: str = "completed", seal_ap: str | None = None, by: str = "oc_seal",
              via: str | None = None, now: float | None = None,
@@ -1156,7 +1156,9 @@ class ProgRecords:
             raise ProgInvalidRecord(f"a seal's handle is an [ap:CORE] handle or None, not {seal_ap!r}")
         stamp = float(self.clock()) if now is None else float(now)
         millis = int(stamp * 1000)
-        with self.store.write(("prog", "seats", "msg", "dk")) as tx:
+        scope = (self.store.write(("prog", "seats", "msg", "dk", "desk"))
+                 if self.store.table_exists("desk_rulings") else self.store.write(("prog", "seats", "msg", "dk")))
+        with scope as tx:
             prior = self._row(tx, handle, "seal", "current")
             already_sealed = prior is not None and prior["ending"] == "sealed"
             sealed = self.record_seal_entry(handle, sealed_at_ms=millis, seal_ap=seal_ap, by=by, via=via,

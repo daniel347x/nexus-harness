@@ -31,6 +31,7 @@ import marks_bridge
 import reader as v2reader
 import tool_fetch
 import updater as v2updater
+from engine.store import StaleBuildError  # noqa: E402  (the W5-B.6 breaking-epoch gate; marks_bridge put scripts/ on sys.path)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9912
@@ -325,7 +326,7 @@ def inspect_process_fds(engine_db_path: Path | str | None = None) -> dict[str, i
 #   id=opc-v2@V2Handler,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, dynamic engine.store.default_path() FD health checks, and loud 500/error reporting serving universal /v2/<asset> direct-mount JS/CSS modules plus /api/v2/{health,programs,managers,rounds,decisions/<ruling_id>,notes/<kind>/<id>,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, on-demand Room lookups (tenures, sessions, turns, decision, note, marks, notes), and MarkStore writes.,
+#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, dynamic engine.store.default_path() FD health checks, and loud 500/error reporting serving universal /v2/<asset> direct-mount JS/CSS modules plus /api/v2/{health,programs,managers,rounds,decisions/<ruling_id>,notes/<kind>/<id>,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, on-demand Room lookups (tenures, sessions, turns, decision, note, marks, notes), and MarkStore writes. An uncaught breaking-epoch StaleBuildError answers 503 stale_build.,
 # ]
 class V2Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -440,6 +441,16 @@ class V2Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             if hasattr(self.server, "record_client_disconnect"):
                 self.server.record_client_disconnect()
+        except StaleBuildError as exc:
+            # W5-B.6: this V2 build is older than a breaking epoch the store records: 503, never a partial answer.
+            if not self._headers_sent:
+                try:
+                    self._json(503, {"ok": False, "error": "stale_build", "detail": str(exc)},
+                               close_connection=True)
+                except _CLIENT_GONE:
+                    self.close_connection = True
+            else:
+                self.close_connection = True
         except Exception as exc:  # noqa: BLE001
             cmd = getattr(self, "command", "-") or "-"
             path = getattr(self, "path", "-") or "-"

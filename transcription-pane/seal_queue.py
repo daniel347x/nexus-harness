@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -46,7 +47,7 @@ if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
 from engine.prog import ProgRecords  # noqa: E402  (the one program-records writer/reader)
-from engine.store import ProgNotMigrated, Store  # noqa: E402  (the engine's one SQLite store; never a bare sqlite3 connection)
+from engine.store import ProgNotMigrated, StaleBuildError, Store  # noqa: E402  (the engine's one SQLite store; never a bare sqlite3 connection)
 
 from app_room_hub import HubUnavailableError, get_hub  # noqa: E402  (the App's one published engine reader)
 
@@ -155,7 +156,7 @@ def _child(argv, deadline):
 #   id=opc-pane@SealQueue,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The Manager App's one persisted queue for Seal, Unseal, Release, Revoke release and (U03) ⏸ Pause / ▶ Unpause, stored in the engine's prog_records(kind='seal_request') and prog_meta('seal_queue_meta') through ProgRecords.queue_mutate (one SQLite transaction, zero queue file, zero flock, fail-closed ProgNotMigrated before records_migrated_at), and its one worker thread: every idle recover()/_next() read comes from the App Room Hub's frozen seal_queue in RAM (zero SQLite poll; a custom injected store keeps its own read in tests), and only a running recovery or a due queued entry opens Store.open()/BEGIN IMMEDIATE. A startup recovery deferred by a pre-cutover gate or an unavailable Hub stays unrecovered and retries, never inferring an empty queue, then runs oc.sh seal, release or pause --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. The idle wait is the next due not_before from RAM or five seconds, whichever is sooner, and a Hub publication that changes the seal queue wakes it immediately. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Pause and Unpause take one program, never a batch, and run oc.sh pause CORE --by Dan (--undo to unpause), the pause record's one writer, whose reply carries the seal's classes. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, an entry running at a restart is looked at again, and queued_at stays monotonic so the persisted order is the press order. Every write captures this thread's committed event id (last_committed_event_id) before its store closes so the App route can wait on the Hub's own cursor. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a killed pane leaves no orphan.,
+#   comment=The Manager App's one persisted queue for Seal, Unseal, Release, Revoke release and (U03) ⏸ Pause / ▶ Unpause, stored in the engine's prog_records(kind='seal_request') and prog_meta('seal_queue_meta') through ProgRecords.queue_mutate (one SQLite transaction, zero queue file, zero flock, fail-closed ProgNotMigrated before records_migrated_at), and its one worker thread: every idle recover()/_next() read comes from the App Room Hub's frozen seal_queue in RAM (zero SQLite poll; a custom injected store keeps its own read in tests), and only a running recovery or a due queued entry opens Store.open()/BEGIN IMMEDIATE. A startup recovery deferred by a pre-cutover gate or an unavailable Hub stays unrecovered and retries, never inferring an empty queue, then runs oc.sh seal, release or pause --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. The idle wait is the next due not_before from RAM or five seconds, whichever is sooner, and a Hub publication that changes the seal queue wakes it immediately. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Pause and Unpause take one program, never a batch, and run oc.sh pause CORE --by Dan (--undo to unpause), the pause record's one writer, whose reply carries the seal's classes. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, an entry running at a restart is looked at again, and queued_at stays monotonic so the persisted order is the press order. Every write captures this thread's committed event id (last_committed_event_id) before its store closes so the App route can wait on the Hub's own cursor. A breaking-epoch StaleBuildError logs once and pauses the drain, leaving every entry durable for the next start instead of crashing the pane. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a killed pane leaves no orphan.,
 # ]
 class SealQueue:
     def __init__(self, *, store=None, runner=None, clock=time.time, gap=GAP, deadline=DEADLINE,
@@ -400,6 +401,15 @@ class SealQueue:
                 break
             except ValueError:
                 continue
+        if code == 75 and (((reply or {}).get('error') or {}).get('code') == 'stale_build'
+                           or 'stale build' in str(err or '').lower()):
+            # The CLI met the same epoch fence as this process would. Do not turn the
+            # still-durable running request into a refusal or spend its retry budget.
+            logging.getLogger(__name__).warning(
+                'seal queue paused (stale build): child exited 75; the request stays durable for restart')
+            self._stop.set()
+            self._wake.set()
+            return None
         return self._change(lambda data: self._finish(data, entry['id'], code, reply, err))
 
     def _finish(self, data, entry_id, code, reply, err):
@@ -506,6 +516,15 @@ class SealQueue:
         while not self._stop.is_set():
             try:
                 done = self.run_one()
+            except StaleBuildError as error:
+                # W5-B.6: this App build is older than the store's breaking epoch. Pause the drain (never crash the
+                # pane): every queued entry stays durable in prog_records for the next start, after the cutover order
+                # has restarted V1/V2. Logged once; the process never retries against a store it cannot write.
+                logging.getLogger(__name__).warning(
+                    'seal queue paused (stale build): %s; queued entries stay durable for the next start', error)
+                self._stop.set()
+                self._wake.set()
+                return
             except Exception:  # noqa: BLE001 — a broken entry never kills the worker; the next tick tries again
                 self._wake.wait(timeout=self.lock_seconds)
                 self._wake.clear()

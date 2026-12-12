@@ -33,6 +33,7 @@ CLI's.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -46,7 +47,7 @@ import pane_room  # its import puts scripts/ on sys.path, before the engine impo
 import agent_catalog  # the one config/agents.toml reader for registered agent identity and status
 from app_room_hub import HubUnavailableError
 from engine.prog.boom import Boom, BoomAnswerError, BoomNotMigrated
-from engine.store import Store, StoreError
+from engine.store import StaleBuildError, Store, StoreError
 
 REPO = Path(__file__).resolve().parents[1]
 OC_SH = REPO / 'scripts' / 'oc.sh'
@@ -105,6 +106,10 @@ def _touch_bg(db_path, program_uuid, account_key, at, clock):
     try:
         with Store.open(db_path) as store:
             Boom(store, clock=clock).touch(program_uuid, account_key, at=at)
+    except StaleBuildError as error:
+        # W5-B.6: the build is older than the store's breaking epoch. Skip before the blanket handler below: the
+        # answer already stands, the touch is only a sweep hint, and the cutover order restarts this App shortly.
+        logging.getLogger(__name__).warning("boom touch skipped (stale build): %s", error)
     except Exception:  # noqa: BLE001 — the answer already stands; a lost touch only risks one idle sweep later
         pass
 

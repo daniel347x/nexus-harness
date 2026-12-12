@@ -1016,8 +1016,6 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
                     phase = ("unknown" if oc_meta._room_status_token(answer) == "unknown" else
                              "gone" if (answer.get("error") or {}).get("code") == "not_found" else
                              data.get("phase") or "unknown")
-                    if oc_meta._room_watch_wait(room, data):
-                        phase = "waiting"
             except Exception:  # noqa: BLE001 — unknown evidence is not a running default
                 phase = "unknown"
         via = item["via"]
@@ -1174,8 +1172,6 @@ def main(argv=None, *, environ=None):
                     phases[sid] = ("unknown" if token == "unknown" else
                                    "gone" if (answer.get("error") or {}).get("code") == "not_found" else
                                    data.get("phase") or "unknown")
-                    if oc_meta._room_watch_wait(room, data):
-                        phases[sid], token = "waiting", "bg-wait"
                     if token in ("busy", "starting", "recovering", "bg-wait"):
                         active.add(sid)
                 cov = oc_meta._room_typed_coverage(room, pages, listing=True)

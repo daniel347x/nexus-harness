@@ -10,7 +10,9 @@ import copy
 from contextlib import contextmanager, nullcontext
 from functools import wraps
 import hashlib
+import heapq
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -22,7 +24,8 @@ from proc_witness import boot_id, witness_matches
 import session_card
 import session_ids
 from anchor_ids import ap_core
-from .meta import (Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, _SEALS_FAILED, calling_session, index,
+from .meta import (Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, _SEALS_FAILED, _history_session_row,
+                   calling_session, index,
                    program_data, records as record_kinds, rules, semantic_coverage_fingerprint,
                    sensitivity_program)
 from .meta import closes as close_state
@@ -39,7 +42,7 @@ from .seats.health import LATE_AFTER, STALE_AFTER
 from .seats.roles import ADDRESS_RULES, ELECT_FALLBACK
 from .seats.tenures import Hold, _tenure
 from .prog import ProgConflict, ProgInvalidRecord, ProgNotFound, ProgRecords
-from .store import ProgNotMigrated, Store, StoreError
+from .store import ProgNotMigrated, StaleBuildError, Store, StoreError
 from .seats.tenures import Hold, Tenure
 from .store import PROG_KINDS, SEATS_KINDS, ProgNotMigrated, Store, StoreError
 
@@ -100,7 +103,14 @@ def _query(method):
     @wraps(method)
     def read(self, *args, **kwargs):
         try:
+            # holds owns its three-valued refusal body, including unavailable-store failures.
+            # Its identical floor check runs inside that method's existing error boundary.
+            if method.__name__ != "holds":
+                self.store.check_reader_floors()
             return method(self, *args, **kwargs)
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         except MarkMigrationPendingError as error:
             return self._answer(error=("mark_migration_pending", str(error)))
         except MarkNotFoundError as error:
@@ -268,7 +278,10 @@ def _session_data(view):
             "state": view.lifecycle_state or "unknown", "phase": view.phase,
             "state_at": view.state_at, "state_source": view.state_source,
             "closed_at": view.closed_at, "ended_at": view.ended_at, "end_reason": view.end_reason,
-            "decider": view.decider, "created": view.started, "recency": view.recency, "title": view.title,
+             "decider": view.decider, "created": view.started, "recency": view.recency, "title": view.title,
+            "agent": getattr(view, "agent", None), "model": getattr(view, "model", None),
+            "launched_by": view.launcher, "archived": bool(getattr(view, "archived", False)),
+            "forgotten": bool(getattr(view, "forgotten", False)),
             "problems": list(view.problems), "accounting_owner": view.accounting_owner,
             "turn_live": work.get("turn_live"), "settled": work.get("settled"),
             "process_kept": lifecycle.get("process_kept"), "socket_occupied": lifecycle.get("socket_occupied", True),
@@ -556,6 +569,23 @@ class Room:
         """Only command entry points select Store.open; Room.open remains a strict reader."""
         return cls(Store.open(path))
 
+    # @beacon[
+    #   id=engine-room@Room.coverage,
+    #   slice_labels=opc-room-api,opc-engine,opc-addressing,
+    #   kind=ast,
+    #   comment=Expose Meta's typed source observation through Room without reading session membership: preserve reasons, clocks, never-read evidence, optional listing backfill floors and linked-index coverage. Consumers no longer reach into room.meta or reconstruct completeness from display prose.,
+    # ]
+    @_query
+    @_listing
+    def coverage(self, *, listing: bool = False, linked: bool = False) -> dict:
+        """The public boundary for typed provenance, delegated to its existing Meta owner."""
+        rich = self.meta._coverage()
+        sources = self.meta._listing(dict(rich)) if listing else dict(rich)
+        if linked:
+            sources["linked"] = self.meta._linked(rich)
+        return self._answer(data={"sources": copy.deepcopy(sources), "index_present": index.present(self.store)},
+                            coverage=sources)
+
     @contextmanager
     def _command(self):
         if getattr(self.store, "read_only", False):
@@ -738,7 +768,7 @@ class Room:
     #   id=engine-room@Room.me,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read caller identity and address from Meta, granting primary role authority only to a root tenure; independent primary sub-sessions retain their own socket or session address. Returns not_found when the process names no calling session.,
+    #   comment=Read caller identity, kind, lifetime and tenure from Meta, granting primary role authority only to a root tenure; independent primary sub-sessions retain their own socket or session address. CLI settlement attests this answer rather than scanning private standing rows. Returns not_found when the process names no calling session.,
     # ]
     @_query
     def me(self, *, env=None, fresh: bool = False, index_only: bool | None = None) -> dict:
@@ -760,6 +790,7 @@ class Room:
                    f"program:{s['program']}" if s["role"] == "conductor" and s["program"] else f"session:{sid}")
         answer["data"] = {"session": sid, "backend": s["backend"], "address": address,
                           **{k: s[k] for k in ("program", "socket", "lifetime_class", "state", "phase")},
+                          "kind": s.get("kind"), "tenure": s.get("tenure"),
                           "role": held["role"] if held else s["role"]}
         return answer
 
@@ -767,7 +798,7 @@ class Room:
     #   id=engine-room@Room.resolve,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Resolve any logical or concrete address (manager, role:*, program:*, conductor:*, socket:*, session:*, or AP/UUID handle) into canonical status, holder, lifecycle, and coverage without writes.,
+    #   comment=Resolve logical or concrete addresses without writes; program targets use the canonical five-status holder projection shared with program and holder, retaining only open-tenure metadata for not_live or unknown and clean null identity on no_row or sealed.,
     # ]
     @_query
     def resolve(self, address: str, *, fresh: bool = False, index_only: bool = False,
@@ -783,15 +814,19 @@ class Room:
             coverage = self.meta._coverage()
             view = self.meta.session(held["session"], fresh=fresh, index_only=index_only) if held else None
             state, ph = (view.lifecycle_state, view.phase) if view else (None, None)
-            status = "unknown" if view and state is None else "live" if held else "unheld"
+            status = ("unknown" if view and state is None else
+                      "live" if held and state in ("starting", "open", "closed") else
+                      "not_live" if held else "unheld")
             data = {"address": address, "canonical": f"role:{role}", "kind": "role", "status": status,
                     "session": held["session"] if held else None, "state": state or "unknown",
                     "phase": ph or "unknown", "role": role, "program": None, "socket": None,
                     "leg_id": None,
-                    "reason_code": "holder_unknown" if status == "unknown" else None if held else "unheld",
+                    "reason_code": ("holder_unknown" if status == "unknown" else
+                                    "holder_not_live" if status == "not_live" else None if held else "unheld"),
                     "redirect": f"{address} → role:{role}" if low == "manager" else None,
-                    "reason": "holder lifecycle is unknown" if status == "unknown" else "" if held else
-                    f"nobody holds the {role}", "state_at": view.state_at if view else None,
+                    "reason": ("holder lifecycle is unknown" if status == "unknown" else
+                               "holder session is not live" if status == "not_live" else "" if held else
+                               f"nobody holds the {role}"), "state_at": view.state_at if view else None,
                     "state_source": view.state_source if view else None, "end_reason": view.end_reason if view else None}
             if held:
                 data.update(number=held["number"], backend=held["backend"], page=held["page"], since=held["started_at"])
@@ -806,6 +841,19 @@ class Room:
         resolved = self.seats.resolve(address, meta=self.meta, fresh=fresh, index_only=index_only,
                                       fallback_program=fallback_program)
         coverage = self.meta._coverage()
+        if resolved.kind == "program" and resolved.program:
+            view = self.meta.program(resolved.program, fresh=fresh, index_only=index_only, sessions=False)
+            holder = program_data(view)["holder"]
+            data = {"address": address, "canonical": resolved.canonical, "kind": "program",
+                    "role": "conductor", "program": resolved.program, "socket": None,
+                    "leg_id": None, "redirect": resolved.redirect, **holder,
+                    "reason": holder["why"], "reason_code": resolved.reason_code}
+            unknown = holder["status"] == "unknown"
+            missing = holder["status"] == "no_row"
+            return self._answer(data=data, coverage=view.coverage,
+                stale=[holder["why"]] if unknown else [],
+                error=("unknown_coverage", holder["why"]) if unknown else (
+                    ("not_found", holder["why"]) if missing else None))
         state, phase = resolved.holder_state, resolved.holder_phase
         # A standing tenure names its holder independently of the runtime's liveness.
         if resolved.kind == "role" and resolved.session:
@@ -962,9 +1010,13 @@ class Room:
     def policy(self, program: str, *, fresh: bool = False, index_only: bool = False) -> dict:
         """Read the typed policy authority; fresh/index_only stay accepted and never change the reading."""
         try:
+            self.store.check_reader_floors()
             return self._policy(program, fresh=fresh, index_only=index_only)
         except ValueError:
             raise
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         except (StoreError, sqlite3.Error, OSError) as error:
             return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
                                 stale=[f"store: {error}"], error=("unknown_coverage", str(error)))
@@ -1797,13 +1849,14 @@ class Room:
     #   id=engine-room@Room.holder,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read the current holder of a program or standing role through a single program read or Room.resolve, returning canonical status, session, tenure number, backend, lifecycle and reason; standing roles (primary included) also carry title, sub_ordinal, dock_ap, record_dock_uuid, version, page and since from their open seats_tenures row.,
+    #   comment=Read a program or standing holder with the canonical five-status program projection: no_row and sealed have null identity and state, while not_live and unknown retain open-tenure metadata only. Standing holders preserve root-tenure title, sub-ordinal, Dock identity and version.,
     # ]
     @_query
     def holder(self, target: str, *, fresh: bool = False, index_only: bool = False) -> dict:
         # A qualified program holder needs only one program read, not resolution followed by a second fresh walk.
         fields = ("canonical", "status", "session", "number", "backend", "state", "phase", "page", "since",
-                  "title", "sub_ordinal", "dock_ap", "record_dock_uuid", "version", "reason")
+                  "title", "sub_ordinal", "dock_ap", "record_dock_uuid", "version", "reason", "why",
+                  "tenure_state", "state_at", "state_source", "end_reason", "unknown_reason", "turn_live")
         if str(target).lower().startswith(("program:", "conductor:")):
             p = _handle(str(target).split(":", 1)[1])
             answer = self.program(p, fresh=fresh, index_only=index_only)
@@ -1817,13 +1870,7 @@ class Room:
         if answer["data"] is None:
             return answer
         d = answer["data"]
-        if d["kind"] == "program":
-            page = self.program(d["program"], fresh=fresh, index_only=index_only)
-            if page["data"] is not None:
-                h = page["data"]["holder"]
-                answer = page
-                d = {**d, **h}
-        elif d.get("kind") == "role" and d.get("role") in self.seats.roles.roles:
+        if d.get("kind") == "role" and d.get("role") in self.seats.roles.roles:
             held = self._standing_holder(d["role"])
             if held is not None:
                 d = {**d, "title": held.get("title"), "sub_ordinal": held.get("sub_ordinal"),
@@ -1951,15 +1998,26 @@ class Room:
     #   id=engine-room@Room.sessions,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page indexed sessions through live lifecycle projections with optional any-generation release-stuck filtering; each page projects its own already-read rows in one batched view read (legs and close rows read grouped, never per session), so a large limit drains a whole inventory in one call. Ended scans stored closed and ended rows for A1 reclassification; archived and fresh socket loss stay concrete and filtered keyset pages retain exact order.,
+    #   comment=Page indexed session cohorts by since, programs and launcher IDs through batched canonical lifecycle projection. All 500-value partitions share one global recency and ID cursor; optional History-pruned members are deduplicated against live IDs and merged exactly in one read snapshot. No stored phase filter or per-session reconstruction.,
     # ]
     @_query
     @_listing
     def sessions(self, *, running: bool = False, program: str | None = None, kind: str | None = None,
                  state: str | None = None, lifetime_class: str | None = None, backend: str | None = None,
-                 release_stuck: bool = False, limit: int = 20, cursor: str | None = None) -> dict:
-        """Page projected lifecycle and optional durable release facts without writing the index."""
+                 release_stuck: bool = False, limit: int = 20, cursor: str | None = None,
+                 since: float | None = None, programs: Sequence[str] | None = None,
+                 launched_by: Sequence[str] | None = None, include_history: bool = False) -> dict:
+        """One exact live plus optional History page, with indexed cohort filters and no source writes."""
         _limit(limit)
+        if program is not None and programs is not None:
+            raise ValueError("program and programs are mutually exclusive")
+        if include_history and program is None and programs is None:
+            raise ValueError("include_history requires program or programs")
+        if since is not None:
+            since = float(since)
+            if not math.isfinite(since):
+                raise ValueError("since must be a finite epoch timestamp")
+        after_key = index.session_after(cursor)
         if state is not None and state not in (*rules.SESSION_STATES, "unknown"):
             raise ValueError("state must be starting, open, closed, ended or unknown")
         if backend is not None and backend not in ("claude", "opencode", "antigravity"):
@@ -1968,63 +2026,156 @@ class Room:
             raise ValueError("invalid lifetime class")
         if program is not None:
             program = _handle(program)
-        coverage = self.meta._listing(self.meta._coverage())
-        if running and state not in (None, "starting", "open"):
-            return self._answer(items=[], coverage=coverage)
-        rows, after = [], cursor
-        stuck_ids = close_state.release_stuck_sessions(self.store) if release_stuck else None
-        # Running and concrete states exclude unknown evidence, even when a stored state was retained.
-        while len(rows) <= limit:
-            batch = index.sessions(self.store, program=program, state=(("starting", "open") if state is None else state)
-                                   if running else (
-                None if state == "unknown" else ("closed", "ended") if state == "ended" else state),
-                kind=kind, lifetime_class=(
-                None if lifetime_class == "unknown" else lifetime_class), backend=backend, limit=limit + 1, cursor=after)
-            if not batch:
-                break
-            for row in batch:
-                if stuck_ids is not None and row["id"] not in stuck_ids:
-                    continue
-                entry = coverage.get(row["backend"])
-                projected = rules.session_state((row.get("facts") or {}).get("card1"),
-                                                archived=bool(row.get("archived")),
-                                                fresh_socket_gone=row.get("end_reason") == "fresh_socket_gone")[0]
-                unknown = coverage_state(entry) in ("silent", "not_offered") or projected is None
-                watched = (row.get("facts") or {}).get("watched", 0)
-                ph = "unknown" if unknown else session_card.effective_phase(
-                    (row.get("facts") or {}).get("card1"), watched_count=watched)
-                if running and (unknown or ph not in session_card.LIVE_PHASES):
-                    continue
-                if state == "unknown" and not unknown:
-                    continue
-                if state in rules.SESSION_STATES and (unknown or projected != state):
-                    continue
-                if lifetime_class == "unknown" and row.get("lifetime_class") is not None:
-                    continue
-                rows.append(row)
-                if len(rows) > limit:
+        if programs is not None:
+            programs = list(dict.fromkeys(_handle(p) for p in programs))
+        if launched_by is not None:
+            launched_by = list(dict.fromkeys(_sid(sid) for sid in launched_by))
+        with self.store.read_snapshot():
+            coverage = self.meta._listing(self.meta._coverage())
+            if programs == [] or launched_by == [] or (running and state not in (None, "starting", "open")):
+                return self._answer(items=[], coverage=coverage)
+            rows, after = [], cursor
+            stuck_ids = close_state.release_stuck_sessions(self.store) if release_stuck else None
+            # Running and concrete states exclude unknown evidence, even when a stored state was retained.
+            while len(rows) <= limit:
+                batch = index.sessions(
+                    self.store, program=program, programs=programs, since=since, launched_by=launched_by,
+                    state=(("starting", "open") if state is None else state) if running else (
+                        None if state == "unknown" else ("closed", "ended") if state == "ended" else state),
+                    kind=kind, lifetime_class=None if lifetime_class == "unknown" else lifetime_class,
+                    backend=backend, limit=limit + 1, cursor=after)
+                if not batch:
                     break
-            if len(rows) > limit or len(batch) < limit + 1:
-                break
-            after = index.session_cursor(batch[-1])
-        more = len(rows) > limit
-        selected = rows[:limit]
-        views = self.meta.sessions([r["id"] for r in selected], rows={r["id"]: r for r in selected})
-        items = [_session_data(views[r["id"]]) for r in selected]
-        return self._answer(items=items, coverage=coverage, more=more,
-                            cursor=index.session_cursor(selected[-1]) if more else None)
+                for row in batch:
+                    if stuck_ids is not None and row["id"] not in stuck_ids:
+                        continue
+                    entry = coverage.get(row["backend"])
+                    projected = rules.session_state((row.get("facts") or {}).get("card1"),
+                        archived=bool(row.get("archived")),
+                        fresh_socket_gone=row.get("end_reason") == "fresh_socket_gone")[0]
+                    unknown = coverage_state(entry) in ("silent", "not_offered") or projected is None
+                    watched = (row.get("facts") or {}).get("watched", 0)
+                    ph = "unknown" if unknown else session_card.effective_phase(
+                        (row.get("facts") or {}).get("card1"), watched_count=watched)
+                    if running and (unknown or ph not in session_card.LIVE_PHASES):
+                        continue
+                    if state == "unknown" and not unknown:
+                        continue
+                    if state in rules.SESSION_STATES and (unknown or projected != state):
+                        continue
+                    if lifetime_class == "unknown" and row.get("lifetime_class") is not None:
+                        continue
+                    rows.append(row)
+                    if len(rows) > limit:
+                        break
+                if len(rows) > limit or len(batch) < limit + 1:
+                    break
+                after = index.session_cursor(batch[-1])
+            if include_history:
+                handles = [program] if program is not None else programs
+                port = self.meta.feeds.get("history")
+                try:
+                    if port is None:
+                        raise StoreError("History's batched archive reader is unavailable")
+                    pruned = port.pruned_for_programs(handles)
+                except Exception as error:
+                    return self._answer(data={"state": "unknown"},
+                        coverage={**coverage, "history": coverage_entry("silent", why=str(error))},
+                        error=("unknown_coverage", f"History members are unreadable: {error}"))
+                coverage = {**coverage, "history": coverage_entry("ok")}
+                history_rows = {r["id"]: _history_session_row(r, p, now=self.clock())
+                                for p, members in pruned.items() for r in members if r.get("id")}
+                # Only History candidates are checked against live identity. A live row wins even
+                # if it is outside this page or does not satisfy the optional display filters.
+                history_ids = list(history_rows)
+                for at in range(0, len(handles), 500):
+                    chunk = handles[at:at + 500]
+                    for pos in range(0, len(history_ids), 500):
+                        ids = history_ids[pos:pos + 500]
+                        found = self.store.read("SELECT id FROM meta_sessions WHERE program IN ("
+                            + ",".join("?" * len(chunk)) + ") AND id IN (" + ",".join("?" * len(ids)) + ")",
+                            (*chunk, *ids))
+                        for row in found:
+                            history_rows.pop(row["id"], None)
+                history = []
+                for row in history_rows.values():
+                    if running or (state not in (None, "ended")) or launched_by is not None or release_stuck:
+                        continue
+                    if kind is not None and row.get("kind") != kind:
+                        continue
+                    if backend is not None and row.get("backend") != backend:
+                        continue
+                    if lifetime_class not in (None, "unknown"):
+                        continue
+                    key = index.session_sort_key(row)
+                    if (after_key is not None and key >= after_key) or (since is not None and key[0] < since):
+                        continue
+                    history.append(row)
+                history.sort(key=index.session_sort_key, reverse=True)
+                rows = list(heapq.merge(rows, history[:limit + 1], key=index.session_sort_key, reverse=True))[:limit + 1]
+            more = len(rows) > limit
+            selected = rows[:limit]
+            views = self.meta.sessions([r["id"] for r in selected], rows={r["id"]: r for r in selected},
+                                       coverage=coverage)
+            items = [_session_data(views[r["id"]]) for r in selected]
+            return self._answer(items=items, coverage=coverage, more=more,
+                                cursor=index.session_cursor(selected[-1]) if more else None)
+
+    # @beacon[
+    #   id=engine-room@Room.program_reach,
+    #   slice_labels=opc-room-api,opc-engine,opc-history,
+    #   kind=ast,
+    #   comment=Read non-warm live member ID sets and program kinds in one snapshot, then union with one batched read-only History archive summary. Exact identity union prevents double counts and retains members aged out of the live index; unavailable history fails closed.,
+    # ]
+    @_query
+    @_listing
+    def program_reach(self, handles: Sequence[str], *, include_history: bool = True) -> dict:
+        """Exact per-program session reach without projecting or draining every session."""
+        wanted = list(dict.fromkeys(_handle(handle) for handle in handles))
+        with self.store.read_snapshot():
+            live = index.program_session_ids(self.store, wanted)
+            kinds = {}
+            for at in range(0, len(wanted), 500):
+                chunk = wanted[at:at + 500]
+                kinds.update((row["handle"], row["kind"]) for row in self.store.read(
+                    "SELECT handle, kind FROM meta_programs WHERE handle IN (" + ",".join("?" * len(chunk)) + ")",
+                    chunk))
+            coverage = {"store": "ok"}
+            archive = {}
+            if include_history and wanted:
+                try:
+                    port = self.meta.feeds.get("history")
+                    if port is None:
+                        raise StoreError("History's batched archive reader is unavailable")
+                    archive = port.program_members_summary(wanted)
+                except Exception as error:
+                    return self._answer(data={"state": "unknown"},
+                        coverage={**coverage, "history": coverage_entry("silent", why=str(error))},
+                        error=("unknown_coverage", f"History reach is unreadable: {error}"))
+                coverage["history"] = coverage_entry("ok")
+            programs = {}
+            for handle in wanted:
+                member = live.get(handle) or {}
+                old = archive.get(handle) or {}
+                live_ids, archive_ids = set(member.get("ids") or ()), set(old.get("ids") or ())
+                times = [at for at in (member.get("first_created_at"), old.get("first_created_at")) if at is not None]
+                programs[handle] = {"session_count": len(live_ids | archive_ids),
+                    "first_created_at": min(times) if times else None, "kind": kinds.get(handle),
+                    "history_count": len(archive_ids), "history_first_at": old.get("first_created_at")}
+            return self._answer(data={"programs": programs}, coverage=coverage)
 
     # @beacon[
     #   id=engine-room@Room.sessions_by_id,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read many exact session ids in one batched view read (a display path's ids, never one session() call per id): the same canonical data session(id, index_only=True) answers, absent for an id the index does not hold.,
+    #   comment=Read many exact session IDs in one batched view read, with the same canonical data as index-only session reads and absence only for IDs the index lacks. Check the live reader floor before touching rows; this dict-shaped API raises StaleBuildError for its caller's existing coverage boundary rather than changing its return shape.,
     # ]
     @_listing
     def sessions_by_id(self, ids) -> dict:
         """``session(id, index_only=True)`` data for each of ``ids`` at once: ``{id: data}`` in one batched read, and
         only ids the index holds (an absent id is the caller's to answer for). A store failure raises
-        ``StoreError``/``sqlite3.Error``: the caller's coverage decision, as ``_query``'s."""
+         ``StoreError``/``sqlite3.Error``: the caller's coverage decision, as ``_query``'s."""
+        self.store.check_reader_floors()
         wanted = [sid for sid in dict.fromkeys(ids or ()) if isinstance(sid, str) and sid]
         if not wanted:
             return {}
@@ -2159,6 +2310,7 @@ class Room:
                 "refusal_code": None}
         coverage = {"store": "silent"}
         try:
+            self.store.check_reader_floors()
             coverage = self.meta._coverage()
             text = str(scope or "").strip()
             low = text.lower()
@@ -2225,6 +2377,8 @@ class Room:
             answer = self._answer(data=data, coverage=coverage)
             data["coverage"] = dict(answer["coverage"])
             return answer
+        except StaleBuildError as error:
+            return self._holds_unknown(data, {"store": "stale_build"}, str(error))
         except (StoreError, sqlite3.Error, OSError) as error:
             return self._holds_unknown(data, {"store": "silent"}, str(error))
 
@@ -2532,10 +2686,11 @@ class Room:
     #   id=engine-room@Room.mail_health,
     #   slice_labels=opc-room-api,opc-engine-check,
     #   kind=ast,
-    #   comment=One read snapshot reports overdue non-legacy now messages with a live recipient holder, stuck sending attempts and overdue scheduled uncertain probes. Parked or future uncertainty is a distinct informational message count, never an alarm; no schema admission or writes.,
+    #   comment=The sole Mail and Desk delivery-health oracle in one read snapshot, scoped by sender and kinds and excluding legacy mail. Resolve holders once per recipient and program; halted programs with no tenure and sealed returns are informational, while live or dead holders, unheld roles and non-sealed returns remain explicit alarms. Unreadable holder coverage fails closed.,
     # ]
     @_query
-    def mail_health(self, *, now=None, overdue_pending_s=900.0, stuck_sending_s=600.0,
+    def mail_health(self, *, now=None, sender: str | None = None, kinds: Sequence[str] | None = None,
+                    overdue_pending_s=900.0, stuck_sending_s=600.0,
                     unresolved_uncertain_s=600.0) -> dict:
         """Read mailbox liveness in one snapshot; durable uncertainty alone is not a fault.
 
@@ -2543,45 +2698,86 @@ class Room:
         inventing a second routing predicate. Lists contain envelope/attempt facts, never message bodies.
         """
         at = float(self.clock() if now is None else now)
+        empty = {"available": False, "overdue_pending": [], "stuck_sending": [], "actionable_uncertain": [],
+                 "returned": [], "active_work_count": 0, "waiting_no_holder_count": 0,
+                 "durable_uncertain_count": 0, "sealed_returned_count": 0}
         with self.store.read_snapshot() as snap:
-            overdue = []
+            if not self._has_table("msg_messages"):
+                return self._answer(data=empty, coverage={})
+            conditions, scope_args = ["m.legacy = 0"], []
+            if sender is not None:
+                conditions.append("m.sender = ?")
+                scope_args.append(sender)
+            if kinds is not None:
+                kinds = list(dict.fromkeys(kinds))
+                if not kinds:
+                    return self._answer(data={**empty, "available": True}, coverage={})
+                conditions.append("m.kind IN (" + ",".join("?" * len(kinds)) + ")")
+                scope_args.extend(kinds)
+            scope = " AND ".join(conditions)
+            overdue, waiting = [], 0
             holders = {}
             candidates = snap.read(
-                'SELECT id, recipient, program, created_at FROM msg_messages '
-                'WHERE legacy = 0 AND state = \'pending\' AND "when" = \'now\' AND created_at < ? ORDER BY id',
-                (at - overdue_pending_s,))
+                'SELECT m.id, m.recipient, m.program, m.created_at, m.not_before FROM msg_messages m WHERE '
+                + scope + ' AND m.state = \'pending\' AND m."when" = \'now\' '
+                'AND COALESCE(m.not_before, m.created_at) < ? ORDER BY m.id',
+                (*scope_args, at - overdue_pending_s))
             for row in candidates:
                 recipient = row["recipient"]
-                if recipient not in holders:
+                key = (recipient, row["program"])
+                if key not in holders:
                     resolved = self.resolve(recipient, index_only=True, fallback_program=row["program"])
-                    if (resolved.get("error") or {}).get("code") == "unknown_coverage":
+                    if ((resolved.get("error") or {}).get("code") == "unknown_coverage"
+                            or (resolved.get("data") or {}).get("status") == "unknown"):
                         return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
                                             error=("unknown_coverage", "mail recipient holder is unreadable"))
-                    holders[recipient] = resolved.get("data") or {}
-                held = holders[recipient]
-                if held.get("status") == "live" and held.get("session") and held.get("state") in ("open", "closed"):
+                    holders[key] = resolved.get("data") or {}
+                held = holders[key]
+                status = held.get("status")
+                canonical = str(held.get("canonical") or recipient)
+                is_program = canonical.lower().startswith(("program:", "conductor:"))
+                is_role = canonical.lower().startswith("role:") or canonical.lower() == "manager"
+                if is_program and status == "no_row":
+                    waiting += 1
+                elif ((status == "live" and held.get("session") and held.get("state") in ("starting", "open", "closed"))
+                      or status == "not_live" or (is_role and status == "unheld")):
                     overdue.append({"id": int(row["id"]), "mail_id": f"M-{row['id']}", "recipient": recipient,
-                                    "age_s": at - float(row["created_at"])})
-            sending = [dict(row) for row in snap.read(
-                "SELECT id, message, session, adapter, taken_at, write_started_at FROM msg_attempts "
-                "WHERE state = 'sending' AND COALESCE(write_started_at, taken_at) < ? ORDER BY id",
-                (at - stuck_sending_s,))]
-            uncertain = [dict(row) for row in snap.read(
-                "SELECT id, message, session, adapter, next_look_at FROM msg_attempts "
-                "WHERE state = 'uncertain' AND next_look_at IS NOT NULL AND next_look_at + ? < ? ORDER BY id",
-                (unresolved_uncertain_s, at))]
+                                    "age_s": at - float(row["not_before"] if row["not_before"] is not None
+                                                        else row["created_at"]), "holder_status": status})
+            sending, uncertain, durable = [], [], 0
+            if self._has_table("msg_attempts"):
+                sending = [dict(row) for row in snap.read(
+                    "SELECT a.id, a.message, a.session, a.adapter, a.taken_at, a.write_started_at "
+                    "FROM msg_attempts a JOIN msg_messages m ON m.id = a.message WHERE " + scope
+                    + " AND a.state = 'sending' AND COALESCE(a.write_started_at, a.taken_at) < ? ORDER BY a.id",
+                    (*scope_args, at - stuck_sending_s))]
+                uncertain = [dict(row) for row in snap.read(
+                    "SELECT a.id, a.message, a.session, a.adapter, a.next_look_at "
+                    "FROM msg_attempts a JOIN msg_messages m ON m.id = a.message WHERE " + scope
+                    + " AND a.state = 'uncertain' AND a.next_look_at IS NOT NULL "
+                    "AND a.next_look_at + ? < ? ORDER BY a.id", (*scope_args, unresolved_uncertain_s, at))]
             # Count messages, not both the message and its attempt. An uncertain envelope with no uncertain
             # attempt is also parked; a due probe inside its grace window is neither overdue nor future.
-            durable = int(snap.read(
-                "SELECT COUNT(*) FROM ("
-                "SELECT message FROM msg_attempts WHERE state = 'uncertain' "
-                "AND (next_look_at IS NULL OR next_look_at > ?) "
-                "UNION SELECT id FROM msg_messages m WHERE m.state = 'uncertain' "
-                "AND NOT EXISTS (SELECT 1 FROM msg_attempts a WHERE a.message = m.id AND a.state = 'uncertain'))",
-                (at,))[0][0])
+                durable = int(snap.read(
+                    "SELECT COUNT(*) FROM (SELECT a.message FROM msg_attempts a "
+                    "JOIN msg_messages m ON m.id = a.message WHERE " + scope
+                    + " AND a.state = 'uncertain' AND (a.next_look_at IS NULL OR a.next_look_at > ?) "
+                    "UNION SELECT m.id FROM msg_messages m WHERE " + scope + " AND m.state = 'uncertain' "
+                    "AND NOT EXISTS (SELECT 1 FROM msg_attempts a WHERE a.message = m.id AND a.state = 'uncertain'))",
+                    (*scope_args, at, *scope_args))[0][0])
+            counts = snap.read(
+                "SELECT SUM(state IN ('pending','delivering','uncertain')) AS active, "
+                "SUM(state = 'returned' AND why = 'program_sealed') AS sealed FROM msg_messages m WHERE " + scope,
+                scope_args)[0]
+            returned = [dict(row) for row in snap.read(
+                "SELECT id, recipient, program, kind, about, why, settled_at FROM msg_messages m WHERE " + scope
+                + " AND state = 'returned' AND COALESCE(why, '') != 'program_sealed' ORDER BY id", scope_args)]
             return self._answer(
-                data={"overdue_pending": overdue, "stuck_sending": sending, "actionable_uncertain": uncertain,
-                      "durable_uncertain_count": durable}, coverage={})
+                data={"available": True, "overdue_pending": overdue, "stuck_sending": sending,
+                      "actionable_uncertain": uncertain, "returned": returned,
+                      "active_work_count": int(counts["active"] or 0), "waiting_no_holder_count": waiting,
+                      "durable_uncertain_count": durable, "sealed_returned_count": int(counts["sealed"] or 0)},
+                coverage={})
 
     @_query
     def mail_by_record(self, record_ap: str, *, limit: int = 20, cursor: str | None = None) -> dict:

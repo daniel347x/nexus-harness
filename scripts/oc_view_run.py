@@ -2215,7 +2215,7 @@ async def _tool_ceiling(cache, run, current, build, handoff, *, ceiling, trim, w
 #   id=oc-view-run@_members_now,
 #   slice_labels=opc-room-api,opc-boom,
 #   kind=ast,
-#   comment=Refresh selected boom members through fresh Room session evidence on a worker thread. Project ended lifecycle, gone phase or not_found to gone, preserve canonical busy and unknown states without independent backend status readers, and retain only known-done recorded-watch waiting; an unavailable opener adds no fabricated idle label.,
+#   comment=Refresh selected boom members through fresh Room session evidence on a worker thread. Project ended lifecycle, gone phase or not_found to gone, preserve canonical busy and unknown states without independent backend status readers; background waiting is already the canonical phase's own bg-wait token, and an unavailable opener adds no fabricated idle label.,
 # ]
 def _members_now(members):
     """Give selected boom members fresh canonical state, preserving terminal readings and complete-copy metadata."""
@@ -2229,8 +2229,6 @@ def _members_now(members):
                 answer = room.session(str(member.get("id") or ""), fresh=True, index_only=False)
                 data = answer.get("data") or {}
                 token = oc_meta._room_status_token(answer)
-                if token != "unknown" and oc_meta._room_watch_wait(room, data):
-                    token = "bg-wait"
                 member["status"] = (token if token is not None else
                                     "gone" if data.get("state") == "ended" or data.get("phase") == "gone" or
                                     (answer.get("error") or {}).get("code") == "not_found" else "idle")

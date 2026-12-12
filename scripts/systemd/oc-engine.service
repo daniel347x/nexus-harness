@@ -17,6 +17,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/bin/bash "@OC_SH@" engine run
 Restart=always
 RestartSec=10
+RestartPreventExitStatus=75
 Nice=5
 ProtectSystem=full
 

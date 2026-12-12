@@ -28,7 +28,7 @@ from engine.prog.bookkeeping import (Bookkeeping, BookkeepingConflict, Bookkeepi
 from engine.room import Room, _handle, _mail_summary, _parse_mail_id
 from engine.seats import Seats
 from engine.seats.tenures import TenureConflict, TenureNotFound
-from engine.store import ProgNotMigrated, Store, StoreError
+from engine.store import ProgNotMigrated, StaleBuildError, Store, StoreError
 
 
 class _Parser(argparse.ArgumentParser):
@@ -195,6 +195,10 @@ def parser():
         if name == "sessions":
             p.add_argument("--running", action="store_true")
             p.add_argument("--release-stuck", action="store_true")
+            p.add_argument("--since", type=float)
+            p.add_argument("--programs", nargs="*")
+            p.add_argument("--launched-by", nargs="*")
+            p.add_argument("--include-history", action="store_true")
             for flag in ("program", "kind", "lifetime-class", "backend"):
                 p.add_argument(f"--{flag}")
         if name == "turns":
@@ -563,23 +567,42 @@ def _refs(values):
 
 
 def _caller_identity(room):
-    """The calling session and the standing role it holds now (primary and inbox read as ``manager``)."""
+    """Attest the calling actor through Room.me, never a private tenure scan or a supplied label."""
     sid = calling_session()
+    if not sid:
+        return None, None
+    answer = room.me(index_only=True)
+    if answer.get("error"):
+        raise UnauthorizedAction("cannot attest this agent through Room.me")
+    data = answer.get("data") or {}
+    tenure = data.get("tenure") or {}
+    sub_session = tenure.get("role") == "primary" and bool(tenure.get("sub_ordinal"))
+    root_manager = data.get("address") in ("role:primary", "role:inbox")
+    manager_kind = data.get("kind") == "manager" or data.get("lifetime_class") == "manager"
+    if not sub_session and (root_manager or manager_kind):
+        return sid, "manager"
+    if data.get("address") == "role:desk":
+        return sid, "desk"
+    return sid, f"session:{sid}"
+
+
+def _settlement_actor(room, args):
+    """An agent cannot spoof --by; Dan's direct terminal remains an unrestricted attested terminal."""
+    sid, actor = _caller_identity(room)
     if sid:
-        held = next((row for row in room._standing(session=sid) if row["ended_at"] is None), None)
-        if held is not None:
-            if held["role"] in ("primary", "inbox"):
-                return sid, "manager"
-            return sid, held["role"]
-    return sid, None
+        if args.get("by") is not None and args["by"] != actor:
+            raise UnauthorizedAction(f"--by must match this agent's attested actor ({actor})")
+        return actor
+    return args.get("by") or "dan"
 
 
 @contextmanager
 def _mailbox(room):
     """The writable store this Room was read through, with one Mail bound to the same Meta and clock."""
     with (Store.open(room.store.path) if room.store.path is not None else nullcontext(room.store)) as store:
+        from engine.desk.store import mirror_mail
         Mail.ensure(store)
-        yield Mail(store, Seats(store), meta=room.meta, clock=room.clock)
+        yield Mail(store, Seats(store), meta=room.meta, clock=room.clock, desk_mirror=mirror_mail)
 
 
 def _mail_line(row):
@@ -1039,6 +1062,8 @@ def dispatch(room, args):
     if verb == "sessions":
         return room.sessions(**{k: a[k] for k in (
             "running", "program", "kind", "state", "lifetime_class", "backend", "release_stuck")},
+                             **{k: a[k] for k in ("since", "programs", "launched_by", "include_history")
+                                if a.get(k) is not None and a[k] is not False},
                              **page)
     if verb == "socket":
         return room.socket(a["target"], **page, **modes)
@@ -1046,9 +1071,13 @@ def dispatch(room, args):
         return room.turns(a["target"], **{k: a[k] for k in (
             "last", "around", "grep", "body", "include_tool_bodies", "tool_name_filter", "original")}, **page)
     if verb == "mail":
+        sub = a.get("sub")
+        if sub != "resolve-handover" and (a.get("as_resolution") or a.get("evidence_file")):
+            raise ValueError("--as and --evidence-file are only valid with mail resolve-handover. "
+                "Use 'oc.sh room withdraw M-<n> --why-file F' or "
+                "'oc.sh room decide close <D-n|DR-...> --closing moot --why-file F'.")
         if a.get("record_ap"):
             return room.mail_by_record(a["record_ap"], **page)
-        sub = a.get("sub")
         if sub == "pending":
             return room.mail_pending(to=a.get("to"), program=a.get("program"), sender=a.get("sender"), **page)
         if sub == "asks":
@@ -1120,8 +1149,9 @@ def _prog_records(store, clock):
     """
     import engine.prog as prog
     from engine.dk import Docket
+    from engine.desk.store import mirror_mail
     from engine.seats import load as load_roles, tenures
-    mail = Mail(store)
+    mail = Mail(store, desk_mirror=mirror_mail)
     prog.ensure(store)
     Mail.ensure(store)
     tenures.ensure(store)
@@ -1130,7 +1160,7 @@ def _prog_records(store, clock):
 
 
 def _seal_program(room, args):
-    """Seal one program through the atomic four-module transaction, after the cutover gate and the hold guard."""
+    """Seal one program through the atomic program, seats, Mail, Docket and Desk transaction."""
     p = _program_handle(args["target"])
     ProgRecords.require_migrated(room.store)   # exit 75 before any write or the W3-A import below
     sid = calling_session()
@@ -1218,8 +1248,7 @@ def _mail_withdraw(room, args):
     """Withdraw one message, by the caller's role when --by is not given."""
     mid = _parse_mail_id(args["target"])
     why = _read_text_arg(args["why_file"]).strip()
-    caller_sid, caller_role = _caller_identity(room)
-    by = args.get("by") or caller_role or caller_sid or "manager"
+    by = _settlement_actor(room, args)
     with _mailbox(room) as mail:
         row = mail.withdraw(mid, by=by, why=why)
     return room._answer(data=_mail_summary(row, now=float(room.clock())))
@@ -1367,6 +1396,7 @@ def _mail_resolve_handover(room, args):
 def _decide(room, args):
     """One docket command on this Room's writable store: open, answer, applied, close or the activation backfill."""
     from engine.desk import Desk
+    from engine.desk.store import mirror_mail
     from engine.dk import (DecisionConflict, DecisionNotFound, Docket, StaleHolderOrRevError,
                            UnknownAuthorityError)
     action = args["action"]
@@ -1374,7 +1404,7 @@ def _decide(room, args):
     store = room.store
     Mail.ensure(store)
     Docket.ensure(store)
-    mail = Mail(store, room.seats, meta=room.meta, door=room.door, clock=room.clock)
+    mail = Mail(store, room.seats, meta=room.meta, door=room.door, clock=room.clock, desk_mirror=mirror_mail)
     docket = Docket(store, mail=mail, desk=Desk(store), meta=room.meta, seats=room.seats, clock=room.clock,
                     holds_fn=lambda scope, **kw: room.holds(scope, **kw)["data"])
     try:
@@ -1396,8 +1426,9 @@ def _decide(room, args):
             return room._answer(data=docket.applied(args["target"], rev=rev, caller_session=caller))
         if action == "close":
             why = _read_text_arg(args["why_file"]).strip() if args.get("why_file") else ""
-            caller, role = _caller_identity(room)
-            by = args.get("by") or role or caller or "manager"
+            by = _settlement_actor(room, args)
+            if by not in ("dan", "manager", "desk"):
+                raise UnauthorizedAction("closing a decision requires an attested Manager, Desk or Dan")
             return room._answer(data=docket.close(args["target"], closing=args["closing"], by=by, why=why))
         applied_mode = bool(args.get("apply"))
         return room._answer(data=docket.backfill_cohort(dry_run=not applied_mode))
@@ -2506,7 +2537,9 @@ def exit_code(answer, verb=None):
 
 
     code = (answer.get("error") or {}).get("code")
-    if code in ("mail_not_live", "mark_migration_pending", "prog_migration_pending",
+    if (answer.get("coverage") or {}).get("store") == "stale_build":
+        return 75
+    if code in ("stale_build", "mail_not_live", "mark_migration_pending", "prog_migration_pending",
                 "boom_migration_pending", "bookkeeping_migration_pending"):
         return 75
     if code == "cutover_blocked":
@@ -2605,7 +2638,8 @@ def present(answer, verb):
     if verb == "record" and data and answer.get("items") is None:
         lines.append(f"{data.get('kind') or '?'} {data.get('id') or '?'} · {data.get('program') or '?'}"
                      f" · v{data.get('version')} · as of {at}")
-    holder = data.get("holder") if verb == "program" else data if verb == "holder" else None
+    holder = data.get("holder") if verb == "program" else (
+        data if verb == "holder" or (verb == "resolve" and data.get("kind") == "program") else None)
     if verb == "boom" and data:
         lines.append(f"{data.get('program') or '?'} · {data.get('program_uuid') or '?'}"
                      f" · via {data.get('source') or '?'} · as of {at}")
@@ -2815,10 +2849,17 @@ def present(answer, verb):
                          f" · waits {data.get('waits_created')}/{data.get('waits_found')}")
     elif holder is not None:
         number = holder.get("number")
+        status = holder.get("status")
+        why = holder.get("why") or holder.get("reason") or ""
         name = f"Conductor -{number:03d}" if number is not None and (
             verb == "program" or str(data.get("canonical") or "").startswith("program:")) else (
                 data.get("canonical") or data.get("target") or "holder")
-        lines.append(f"holder session:{holder.get('session') or 'none'} · {name} · {_state(holder)} · as of {at}")
+        if status in ("no_row", "sealed"):
+            lines.append(f"holder none · {status} ({why}) · as of {at}")
+        elif status == "not_live" and number is not None:
+            lines.append(f"holder session:none · Conductor -{number:03d} · not_live ({holder.get('state')}) · as of {at}")
+        else:
+            lines.append(f"holder session:{holder.get('session') or 'none'} · {name} · {_state(holder)} · as of {at}")
         if holder.get("unknown_reason"):
             lines.append(f"unknown_reason={holder['unknown_reason']}")
     elif data and verb in _MAIL_RENDER_VERBS and _is_mail_data(data):
@@ -3002,6 +3043,8 @@ def main(argv=None):
         answer = dispatch(room, args)
     except SystemExit as exc:   # conductor_fence's require_conductor_hold refuses with SystemExit(5)
         return int(exc.code) if isinstance(exc.code, int) else 1
+    except StaleBuildError as error:
+        answer = _failure("stale_build", str(error), coverage={"store": "stale_build"})
     except ProgNotMigrated as error:
         answer = _failure("prog_migration_pending", str(error), coverage={"prog": "migration_pending"})
     except ProgNotFound as error:

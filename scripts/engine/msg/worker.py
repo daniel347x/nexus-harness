@@ -45,7 +45,7 @@ from ..seats import address
 from ..seats.address import Resolved, ResolveStatus
 from ..store import ProgNotMigrated, Store, Tx
 from .store import (Mail, WorkerWitness, ensure_seats_read_schemas, _should_return_unlive,
-                    _checker_takes_tx, _call_validity_checker)
+                    _checker_takes_tx, _call_validity_checker, _validity_checkers)
 from .vocab import InvalidRecipient
 
 RUNTIMES = frozenset({"claude", "opencode", "antigravity"})
@@ -194,7 +194,9 @@ class MailWorker:
             self.door = door if door is not None else Door(store)
             seats = Seats(store, door=self.door)
             meta_reader = engine_meta.Meta(store)
-            self.mail = Mail(store, seats, meta=meta_reader, door=self.door, clock=clock)
+            from ..desk import mirror_mail
+            self.mail = Mail(store, seats, meta=meta_reader, door=self.door, clock=clock,
+                             desk_mirror=mirror_mail)
         # The accepted write mark (deliver's Step B) and the OpenCode retake re-resolve the holder INSIDE BEGIN
         # IMMEDIATE; address.resolve reads the Seats read-path schemas lazily, so those one-time schema writes must
         # land here, before any mailbox transaction opens (a widening write inside one is refused).
@@ -258,15 +260,14 @@ class MailWorker:
 
         The source validity predicates run with the accepting transaction when one is open (the docket's
         ``instruction_valid`` fence, called ``(tx, message)``); a predicate that needs a transaction and meets none
-        here is left to the in-transaction re-check in :meth:`take`."""
+        here is left to the in-transaction re-check in :meth:`take`. A W3-A Desk ruling carrier (``about='D-n'`` with
+        a ``desk:ruling:<DR-…>`` key) must pass BOTH the docket fence and the Desk ruling's delivery validity."""
         if msg["not_before"] is not None and float(msg["not_before"]) > ts:
             return "not_before", "not_before in future"
         about = msg["about"] or ""
-        checker = self.mail.desk_valid if about.startswith(("DR-", "desk:", "run:")) else (
-            self.mail.instruction_valid if about.startswith(("D-", "dk:")) else None)
-        if checker is not None and tx is None and _checker_takes_tx(checker):
-            checker = None   # a transaction-scoped fence is re-checked inside the accepting transaction
-        if checker is not None:
+        for checker in _validity_checkers(self.mail, msg):
+            if tx is None and _checker_takes_tx(checker):
+                continue   # a transaction-scoped fence is re-checked inside the accepting transaction
             try:
                 ok, reason = _call_validity_checker(checker, tx, dict(msg))
             except Exception as exc:  # noqa: BLE001 — a failed validity read fails closed, pending for review

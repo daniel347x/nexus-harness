@@ -9,6 +9,8 @@ import json
 import sqlite3
 import time
 import base64
+import heapq
+from itertools import islice, product
 from typing import Any, Collection, Mapping, Sequence
 
 from ..store import (RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, RetentionStep, StoreError,
@@ -256,11 +258,14 @@ SCHEMA = (
         "DELETE FROM meta_cursors WHERE feed IN ('sessions.version','index.identity','listing.programs',"
         "'listing.sessions','holds','seatbases','program_summaries')",
     ),
+    # 12 · W5-B.6: an additive lookup for the small cohort launched by forklift leads.
+    ("CREATE INDEX IF NOT EXISTS meta_sessions_launched_by ON meta_sessions(launched_by) "
+     "WHERE launched_by IS NOT NULL",),
 )
 VERSION = "sessions.version"     # meta_index_meta: the last version a session row was written at
 IDENTITY = "index.identity"      # meta_index_meta: this index's identity (a new one whenever the index is emptied)
 PROGRAM_SUMMARIES_CURSOR = "program_summaries"   # meta_index_meta: the materialized summaries' event cursor (W4-E)
-PROGRAM_SUMMARIES_SCHEMA_VERSION = 2             # canonical status and display-only card_summary (W5-B.5a)
+PROGRAM_SUMMARIES_SCHEMA_VERSION = 3             # five-status holder parity, never borrowing an ended tenure
 LISTING_PROGRAMS = "listing.programs"             # meta_index_meta: the programs listing's revision witness
 LISTING_SESSIONS = "listing.sessions"             # meta_index_meta: the sessions listing's revision witness
 # The seven singleton feeds Step 11 moved out of meta_cursors: set_cursor routes them, and cursors() projects the two
@@ -553,30 +558,70 @@ def socket_handle(value) -> str | None:
 
 def session_cursor(row) -> str:
     """Opaque keyset continuation in recency and ID order."""
-    return base64.urlsafe_b64encode(json.dumps([row.get("recency") or row.get("created") or 0, row["id"]])
-                                    .encode()).decode().rstrip("=")
+    return base64.urlsafe_b64encode(json.dumps(list(session_sort_key(row)))
+                                     .encode()).decode().rstrip("=")
 
 
+def session_sort_key(row) -> tuple[float, str]:
+    """The SQL COALESCE order, including a real zero recency rather than borrowing created."""
+    age = row.get("recency")
+    if age is None:
+        age = row.get("created")
+    return (float(age if age is not None else 0), str(row["id"]))
+
+
+def session_after(cursor) -> tuple[float, str] | None:
+    """Decode the one session keyset cursor shared by live and History pages."""
+    if cursor is None:
+        return None
+    try:
+        age, sid = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+        if not isinstance(age, (float, int)) or isinstance(age, bool) or not isinstance(sid, str):
+            raise ValueError
+        return (float(age), sid)
+    except (ValueError, TypeError, UnicodeError):
+        raise ValueError("invalid session cursor") from None
+
+
+# @beacon[
+#   id=engine-meta-index@sessions,
+#   slice_labels=opc-room-api,opc-engine,
+#   kind=ast,
+#   comment=Read indexed session cohorts with since and program or launcher scopes; each 500-value chunk uses the same global keyset cursor and limit before an exact descending k-way merge. No stored phase filter is introduced for lifecycle projections.,
+# ]
 def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=None, phase=None,
              parents=None, state=None, lifetime_class=None, kind=None, backend=None, limit=None,
-             cursor=None) -> list[dict]:
-    """Read indexed sessions; state accepts a scalar or a sequence, with unchanged keyset paging."""
+             cursor=None, since=None, programs=None, launched_by=None) -> list[dict]:
+    """Read an exact globally ordered page, chunking every potentially large IN cohort at 500."""
+    if program is not None and programs is not None:
+        raise ValueError("program and programs are mutually exclusive")
+    scopes = [(column, list(dict.fromkeys(values))) for column, values in (
+        ("id", ids), ("parent", parents), ("program", programs), ("launched_by", launched_by))
+        if values is not None]
+    if any(not values for _, values in scopes):
+        return []
+    # A Cartesian partition is required when both program and launcher filters are chunked:
+    # every matching row belongs to exactly one partition, with an identical cursor and limit.
+    partitions = [[(column, values[at:at + 500]) for at in range(0, len(values), 500)]
+                  for column, values in scopes]
+    if any(len(chunks) > 1 for chunks in partitions):
+        pages = []
+        for partition in product(*partitions):
+            selections = {{"id": "ids", "parent": "parents", "program": "programs"}.get(column, column): values
+                          for column, values in partition}
+            pages.append(sessions(
+                store, program=program, socket=socket, tracked=tracked, busy=busy, phase=phase,
+                state=state, lifetime_class=lifetime_class, kind=kind, backend=backend, limit=limit,
+                cursor=cursor, since=since, **selections))
+        merged = heapq.merge(*pages, key=session_sort_key, reverse=True)
+        return list(merged) if limit is None else list(islice(merged, int(limit)))
     where, args = [], []
     if phase is not None:
         where.append("phase=?")
         args.append(phase)
-    if ids is not None:
-        ids = list(ids)
-        if not ids:
-            return []
-        where.append(f"id IN ({','.join('?' * len(ids))})")
-        args.extend(ids)
-    if parents is not None:      # the sessions these ones started (each row's parent link)
-        parents = list(parents)
-        if not parents:
-            return []
-        where.append(f"parent IN ({','.join('?' * len(parents))})")
-        args.extend(parents)
+    for column, values in scopes:
+        where.append(f"{column} IN ({','.join('?' * len(values))})")
+        args.extend(values)
     if program is not None:
         where.append("program=?")
         args.append(program)
@@ -601,13 +646,11 @@ def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=N
     if busy is not None:
         where.append("busy=?")
         args.append(1 if busy else 0)
+    if since is not None:
+        where.append("COALESCE(recency, created, 0) >= ?")
+        args.append(float(since))
     if cursor is not None:
-        try:
-            age, sid = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
-            if not isinstance(age, (float, int)) or not isinstance(sid, str):
-                raise ValueError
-        except (ValueError, TypeError, UnicodeError):
-            raise ValueError("invalid session cursor") from None
+        age, sid = session_after(cursor)
         where.append("(COALESCE(recency, created, 0), id) < (?, ?)")
         args.extend((age, sid))
     sql = ("SELECT * FROM meta_sessions" + (f" WHERE {' AND '.join(where)}" if where else "")
@@ -868,6 +911,10 @@ def tenures_by_program(store, programs: Collection[str] | None = None) -> dict[s
         return out
     if not _has_table(store, "seats_tenures"):
         return out
+    if wanted is not None and len(wanted) > 500:
+        for at in range(0, len(wanted), 500):
+            out.update(tenures_by_program(store, programs=wanted[at:at + 500]))
+        return out
     sql = "SELECT * FROM seats_tenures WHERE role='conductor'"
     args = ()
     if wanted is None:
@@ -880,6 +927,23 @@ def tenures_by_program(store, programs: Collection[str] | None = None) -> dict[s
         item = _tenure_row(r)
         if item.get("program"):
             out.setdefault(item["program"], []).append(item)
+    return out
+
+
+def program_session_ids(store, handles) -> dict[str, dict]:
+    """Only non-warm member IDs and birth times, grouped for exact live plus archive reach."""
+    wanted = list(dict.fromkeys(handles))
+    out = {handle: {"ids": set(), "first_created_at": None} for handle in wanted}
+    for at in range(0, len(wanted), 500):
+        chunk = wanted[at:at + 500]
+        for row in _read(store, "SELECT program, id, created FROM meta_sessions WHERE program IN ("
+                         + ",".join("?" * len(chunk)) + ") AND COALESCE(kind, '') != 'warm'", chunk):
+            group = out[row["program"]]
+            group["ids"].add(row["id"])
+            created = row["created"]
+            if created is not None:
+                previous = group["first_created_at"]
+                group["first_created_at"] = float(created) if previous is None else min(previous, float(created))
     return out
 
 

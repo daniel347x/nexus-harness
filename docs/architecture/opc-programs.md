@@ -321,6 +321,29 @@ only for the three separate stores above. App mutations keep `Store.open()` and 
 for their own committed cursor; a failed wait is a no-store HTTP 503 with the receipt,
 not a misleading stale 200.
 
+### One Room for a program page: exact sessions and History reach (W5-B.6)
+
+A program page and the NOW view no longer walk sessions one at a time. The batched read uses one read-only `Room`,
+exact indexed windows and one History open: `Room.sessions(programs=[…], include_history=True)` chunks programs at 500
+under one global `(COALESCE(recency, created, 0), id)` cursor and merges live rows with History-pruned rows through
+`LibraryHistory.pruned_for_programs` (deduplicated by id, `COALESCE(kind, '') != 'warm'`); `Room.program_reach([…])`
+answers each program's all-age reach with one `archive.sqlite3` open. The holder projection is one five-status
+selection shared by `Room.program`, `Room.holder` and `Room.resolve` — `NO_ROW` and `SEALED` answer clean `None`
+fields, `NOT_LIVE` and `UNKNOWN` keep the open tenure's metadata, and a live holder carries its session — and
+`PROGRAM_SUMMARIES_SCHEMA_VERSION = 3` refreshes cached `NO_ROW` holders at Meta's one-time startup pass in under
+100 ms.
+
+```mermaid
+flowchart LR
+    REQ["program page · oc.sh view · pane_programs"] --> P["Room.programs(handles=[…])"]
+    REQ --> S["Room.sessions(programs=[…], include_history=True)"]
+    REQ --> R["Room.program_reach([…], include_history=True)"]
+    S -->|"500-handle chunks · one global<br/>(COALESCE(recency,created,0), id) cursor"| ENG[("engine.sqlite3<br/>meta_sessions_age · meta_sessions_program<br/>partial meta_sessions_launched_by")]
+    S -->|"live ∪ pruned, dedup by id<br/>COALESCE(kind,'') != 'warm'"| HIS[("history/archive.sqlite3<br/>one read-only open per call")]
+    R --> HIS
+    P --> TEN["open_tenure (5 statuses)<br/>live · not_live · NO_ROW · SEALED · UNKNOWN"]
+```
+
 ## Where cost grows with programs and sessions
 
 - `ClaudeHostObserver._membership` re-runs `universe()` over its RAM evidence and closes

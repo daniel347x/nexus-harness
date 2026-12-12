@@ -247,20 +247,24 @@ def _scheduled_wait(card_locals: Mapping[str, Any] | None, now: float) -> dict[s
 #   id=engine-meta@program_data,
 #   slice_labels=opc-program-core,opc-engine,
 #   kind=ast,
-#   comment=The canonical program dict shared by Room detail, listings and meta_program_summaries v2: execution facts, canonical status and display-only card_summary, with scheduled_wait when present. Summary text participates in the semantic hash and program.changed; volatile as_of never does.,
+#   comment=The canonical program dict shared by Room detail, listings and summary version 3: select only the open tenure for not_live or unknown holders and clear every holder identity on no_row or sealed. Execution and display-only card_summary share the same semantic hash; volatile as_of never does.,
 # ]
 def program_data(view: "ProgramView") -> dict[str, Any]:
-    """Present canonical execution and card_summary identically in detail, listing and summary-v2 answers."""
+    """Present execution, five-status holder facts and card_summary identically in every program answer."""
     reading = rules.acting_conductor(view)
-    latest = max((t for t in view.tenures if t.get("session")),
-                 key=lambda t: (t.get("tenure_state") == "open", int(t.get("number") or 0),
-                                str(t.get("sub_ordinal") or "")), default={})
-    current = reading.tenure or latest
-    ph = current.get("phase") or "unknown"
+    open_tenure = max((t for t in view.tenures if t.get("session")
+                       and t.get("tenure_state", t.get("state")) == "open"),
+                      key=lambda t: (int(t.get("number") or 0), str(t.get("sub_ordinal") or "")), default=None)
+    current = (reading.tenure if reading.status == rules.ConductorStatus.LIVE else
+               open_tenure if reading.status in (rules.ConductorStatus.NOT_LIVE, rules.ConductorStatus.UNKNOWN)
+               else None) or {}
+    ph = (current.get("phase") or "unknown") if current else None
     holder = {"session": reading.tenure.get("session") if reading.tenure else None,
               "number": current.get("number"),
-              "backend": rules.backend_of(current.get("session")) if current.get("session") else None,
-              "state": current.get("lifecycle_state") or "unknown", "phase": ph,
+              "backend": current.get("backend") or (
+                  rules.backend_of(current.get("session")) if current.get("session") else None),
+              "state": (current.get("lifecycle_state") or "unknown") if current else None, "phase": ph,
+              "tenure_state": "open" if current else None,
               "state_at": current.get("state_at"), "state_source": current.get("state_source"),
               "status": reading.status.value, "why": reading.why, "end_reason": current.get("end_reason"),
               "since": current.get("since") or current.get("started_at"), "page": current.get("page"),
@@ -284,6 +288,19 @@ def program_data(view: "ProgramView") -> dict[str, Any]:
     if isinstance(wait, Mapping):
         data["scheduled_wait"] = dict(wait)
     return data
+
+
+def _history_session_row(record, handle, *, prior=None, now=None):
+    """The one History-prune projection shared by program detail and batched Room session pages."""
+    sid = record["id"]
+    backend = record.get("backend") or rules.backend_of(sid)
+    return _lifecycle({**(prior or {}), "id": sid, "backend": backend, "program": handle,
+        "kind": record.get("kind"), "title": record.get("title"), "created": record.get("created"),
+        "archived": 1, "busy": 0, "phase": "gone", "phase_at": record.get("pruned_at"), "history": "pruned",
+        "facts": {"title": record.get("title"), "card1": _gone_card(
+            sid, backend, at=_epoch(record.get("pruned_at")),
+            by=decider("history", f"pruned_at:{int(_num(record.get('pruned_at')) or 0)}"))}},
+        prior=prior, now=now)
 
 
 # @beacon[
@@ -2652,7 +2669,7 @@ class Meta:
     #   id=engine-meta@Meta.session,
     #   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,opc-addressing,
     #   kind=ast,
-    #   comment=Read one session without writing: preserve Reading and project canonical lifecycle and orthogonal assessment with birth-stamped accounting owner and owned watches. Fresh reads use current source metadata; missing or silent cards remain unknown and no atomic snapshot is claimed.,
+    #   comment=Read one session without writing: preserve Reading, canonical lifecycle, display metadata and orthogonal assessment. Fresh reads use current source metadata; unreadable cards remain unknown, while ValueError propagates as an argument error rather than poisoning backend coverage.,
     # ]
     def session(self, id: str | None = None, *, fresh: bool = False, index_only: bool = False) -> SessionView:  # noqa: A002 — §3's name
         if fresh and index_only:
@@ -2689,6 +2706,8 @@ class Meta:
                                                        fresh=True)
                 return self._session_view(row or {"id": sid, "backend": backend, "place": UNKNOWN, "facts": {}},
                                           self._holds().get(sid), coverage)
+            except ValueError:
+                raise
             except Exception as error:  # noqa: BLE001 — its backend unread: an answer with its coverage (§3)
                 coverage = {**coverage, backend: coverage_entry("silent", why=type(error).__name__, fresh=True)}
                 if row is None:
@@ -2732,6 +2751,8 @@ class Meta:
                             "index": coverage_entry("not_indexed", why="its backend does not offer this feed", fresh=True)}
                 return self._session_view({"id": sid, "backend": backend, "place": UNKNOWN, "facts": {}},
                                           self._holds().get(sid), coverage)
+            except ValueError:
+                raise
             except Exception as error:  # noqa: BLE001 — its backend unread: an answer with its coverage (§3)
                 coverage = {**coverage, backend: coverage_entry("silent", why=type(error).__name__, fresh=True),
                             "index": coverage_entry("not_indexed", why="its backend could not be read now", fresh=True)}
@@ -2749,9 +2770,10 @@ class Meta:
     #   id=engine-meta@sessions,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Batch session views with coverage, holders, legs and close rows gathered once; Conductor tenures are scoped to this cohort's distinct programs rather than the whole table. rows= reuses listing rows and one session-kind catalog serves the batch. Non-fresh reads never cold-fetch missing ids; fresh backend failures remain unknown and never write the index.,
+    #   comment=Batch session views with coverage, holders, legs and close rows gathered once; Conductor tenures are scoped to the cohort's programs. rows= reuses listing rows and coverage= preserves a caller's just-read History observation without mutating the index. One kind catalog serves the batch; missing non-fresh IDs never trigger native reads.,
     # ]
-    def sessions(self, ids, *, fresh: bool = False, rows: dict | None = None) -> dict[str, SessionView]:
+    def sessions(self, ids, *, fresh: bool = False, rows: dict | None = None,
+                 coverage: dict | None = None) -> dict[str, SessionView]:
         """``session(id)`` for each of ``ids`` at once, from the index: ``{id: SessionView}`` in the order asked. One
         read of the coverage and of the standing holders for the whole batch, the index in chunks, and the batch's legs
         and durable close rows in one grouped read each (never one query per session). An id the index does
@@ -2761,7 +2783,8 @@ class Meta:
         OpenCode's active set, a Claude session by id; one the index lacks, whole by id, its place UNKNOWN and ended
         when no backend has it), the coverage naming each backend's read (``ok: read now`` or ``silent: why``)."""
         wanted = [sid for sid in dict.fromkeys(ids or ()) if sid]
-        coverage, holds, read = self._coverage(), self._holds(), dict(rows or {})
+        coverage = self._coverage() if coverage is None else dict(coverage)
+        holds, read = self._holds(), dict(rows or {})
         for at in range(0, len(wanted), BATCH):
             missing = [sid for sid in wanted[at:at + BATCH] if sid not in read]
             if missing:
@@ -3245,15 +3268,7 @@ class Meta:
             prior = members.get(sid)
             if prior and rules.session_state(_card(prior))[0] != "ended":
                 continue
-            members[sid] = _lifecycle({**(prior or {}),
-             "id": sid, "backend": r.get("backend") or rules.backend_of(sid), "program": handle,
-             "kind": r.get("kind"), "title": r.get("title"), "created": r.get("created"), "archived": 1, "busy": 0,
-             "phase": "gone", "phase_at": r.get("pruned_at"), "history": "pruned",
-             "facts": {"title": r.get("title"),
-                       "card1": _gone_card(r["id"], r.get("backend") or rules.backend_of(r["id"]),
-                                           at=_epoch(r.get("pruned_at")),
-                                           by=decider("history", f"pruned_at:{int(_num(r.get('pruned_at')) or 0)}"))}},
-                       prior=prior, now=self.clock())
+            members[sid] = _history_session_row(r, handle, prior=prior, now=self.clock())
         snapshot["members"] = list(members.values())
         return coverage_entry("ok")
 
@@ -3456,7 +3471,7 @@ class Meta:
     #   id=engine-meta@_session_view,
     #   slice_labels=opc-program-core,opc-engine,
     #   kind=ast,
-    #   comment=Project one index or cold-read row into the canonical SessionView every listing and card reads: birth class and accounting owner, orthogonal assessment, card phase, Conductor tenure from seats_tenures (a primary-role tenure's title then number naming manager_session, ahead of a card label) and the kept legacy Reading beside it, with the batch's grouped legs, closes and tenures reused so a page is never one query per session. W6-Engine-Typed: the seven typed meta_sessions columns (has_card1, job_root_ap, worktree_path, repo_root, seat_role_id, record_dock_uuid, assignment_purpose) are projected beside them, with safe defaults on a row read before the cutover.,
+    #   comment=Project one index or cold-read row into SessionView with canonical lifecycle and assessment, birth attribution, typed location fields and lightweight agent, model, archived and forgotten display facts. Reuse grouped legs, closes and tenures so a listing never reconstructs each session separately; primary tenure identity precedes card labels.,
     # ]
     def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None, *,
                       legs: dict | None = None, closes: dict | None = None,
@@ -3560,7 +3575,11 @@ class Meta:
                            job_root_ap=row.get("job_root_ap"), worktree_path=row.get("worktree_path"),
                            repo_root=row.get("repo_root"), seat_role_id=row.get("seat_role_id"),
                            record_dock_uuid=row.get("record_dock_uuid"),
-                           assignment_purpose=row.get("assignment_purpose"))
+                            assignment_purpose=row.get("assignment_purpose"),
+                            agent=facts.get("agent") or labels.get("agent"),
+                            model=facts.get("model") or (display or {}).get("actual_model") or labels.get("model"),
+                            archived=bool(row.get("archived") or facts.get("archived")),
+                            forgotten=bool(facts.get("forgotten") or shown.get("forgotten")))
 
     # @beacon[
     #   id=engine-meta@_typed_program_authority,
