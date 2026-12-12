@@ -95,7 +95,7 @@ def manager_role(inbox_state: str | None) -> str:
 
 
 def tenure_of(store, handle: str) -> Tenure | None:
-    """The tenure a page or session names (the latest, for a session that held a role more than once), or None."""
+    """The root tenure a page or session names; primary sub-sessions retain their own Meta routing."""
     from . import tenures
     if not getattr(store, "read_only", False):
         tenures.ensure(store)
@@ -107,25 +107,25 @@ def tenure_of(store, handle: str) -> Tenure | None:
     if text.lower().startswith(SESSION_PREFIX):
         text = text[len(SESSION_PREFIX):].strip()
     if _SESSION.match(text) or text.startswith(("cc-", "ses_", "agy-")):
-        rows = store.read("SELECT * FROM seats_tenures WHERE session=? "
-                          "ORDER BY (state = 'open') DESC, number DESC, sub_ordinal DESC LIMIT 1", (text,))
+        rows = store.read("SELECT * FROM seats_tenures WHERE session=? AND sub_ordinal='' "
+                          "ORDER BY (state = 'open') DESC, number DESC LIMIT 1", (text,))
     else:
         key = _page_key(text)
         if key is None:
             return None
-        rows = [r for r in store.read("SELECT * FROM seats_tenures WHERE page IS NOT NULL "
-                                      "ORDER BY (state = 'open') DESC, number DESC, sub_ordinal DESC")
+        rows = [r for r in store.read("SELECT * FROM seats_tenures WHERE page IS NOT NULL AND sub_ordinal='' "
+                                      "ORDER BY (state = 'open') DESC, number DESC")
                 if _page_key(r["page"]) == key][:1]
     return tenures._tenure(rows[0]) if rows else None
 
 
 def _tenure_of_session(store, sid: str) -> Tenure | None:
-    """The newest tenure naming one session, read without admitting a schema (resolution never writes)."""
+    """The newest root tenure naming a session, without schema admission or primary sub-session redirection."""
     from . import tenures
     if not store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
         return None
-    rows = store.read("SELECT * FROM seats_tenures WHERE session=? "
-                      "ORDER BY (state = 'open') DESC, number DESC, sub_ordinal DESC LIMIT 1", (sid,))
+    rows = store.read("SELECT * FROM seats_tenures WHERE session=? AND sub_ordinal='' "
+                      "ORDER BY (state = 'open') DESC, number DESC LIMIT 1", (sid,))
     return tenures._tenure(rows[0]) if rows else None
 
 
@@ -133,12 +133,12 @@ def _tenure_of_session(store, sid: str) -> Tenure | None:
 #   id=engine-seats@address_resolve,
 #   slice_labels=opc-engine,opc-addressing,opc-data-questions,
 #   kind=ast,
-#   comment=Sole unified resolver across all 7 address forms, with additive holder lifecycle phase and provenance, canonical Resolved.leg_id ("line:leg" / "leg" / None) and 3-way socket deliverability: program Conductors and standing roles come from open seats_tenures rows, an ended Conductor's page or session redirects to the current open holder with its exact line and is never revived, an open leg stays LIVE and resumable, a landed leg (open_leg False) redirects an owned socket to its program's open Conductor or is LANDED for a standalone/no-redirect socket and is never woken, and an ended newest holder never revives a predecessor. Silent coverage is UNKNOWN, and socket or retired Conductor redirects retain canonical addresses. Default UNRESOLVED; LIVE iff session is not None; LANDED always carries session=None.,
+#   comment=Sole resolver across all 7 address forms: only root standing tenures redirect to role holders, so primary sub-session IDs and pages keep their own Meta route; retains lifecycle provenance, leg identity, retired Conductor redirects, landed socket handling and fail-closed silent coverage.,
 # ]
 def resolve(seats, address: str, *, meta=None, fresh: bool = False, index_only: bool = False,
             inbox_health: str | None = None, fallback_program: str | None = None,
             wake_landed: bool = False, no_redirect: bool = False) -> Resolved:
-    """Resolve an address to its current holder, lifecycle provenance and typed status; LIVE includes resumable closed.
+    """Resolve root role addresses and independent primary sub-sessions; LIVE includes resumable closed sessions.
 
     ``fresh`` and ``index_only`` are mutually exclusive and forwarded to Meta (when supplied). Without ``meta``,
     non-standing addresses return ``ResolveStatus.UNRESOLVED`` with ``session=None`` (never ``LIVE``).
@@ -177,7 +177,7 @@ def resolve(seats, address: str, *, meta=None, fresh: bool = False, index_only: 
     # Step 3: standing tenure page or session (bare or session:<id>)
     if not low.startswith((PROGRAM_PREFIX, CONDUCTOR_PREFIX, SOCKET_PREFIX)):
         named = tenure_of(seats.store, stripped)
-        if named is not None and named.role in seats.roles.roles:
+        if named is not None and named.role in seats.roles.roles and (named.sub_ordinal or "") == "":
             holder = seats.holder(named.role)
             ended_named = None if (holder is not None and holder.number == named.number) else named
             base = Resolved(

@@ -37,10 +37,10 @@ KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries 
 #   id=engine-seats@Seats,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds by scope (a program:[ap:P] Conductor tenure and '' standing roles; the elected watch falls back to the inbox), address resolution and role delivery with guard=None forwarded to every Door intent, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices, the coverage reading taking the injected index holder liveness (never a host read). Both prune_queue and housekeeping pass the same Store to queue.prune so untransferred Desk offers survive age pruning. Watch dispositions keep their existing holder refusal and classed ingress (oc_steer's program relay, the classifying Manager alert). W2-B P5 injects the mailbox as seats.mail (None by default) for the migrated Seats senders; W2-C P3 retires the legacy delivery seam entirely.,
+#   comment=Seats' Python interface over Store, Door and declarations: root holder and holds authority, root handovers with adopted Dock metadata, dedicated bind_sub_session and end_sub_session without role handover or sibling retirement, address resolution, duty health, recovery and retention; Mail remains injected and elected roles retain their declared fallback.,
 # ]
 class Seats:
-    """The standing seats on one store, as the declarations name them."""
+    """Declared root standing seats and independently reconciled primary sub-sessions on one Store."""
 
     def __init__(self, store: Store, roles: Roles | None = None, door: Door | None = None, *, mail=None):
         self.store = store
@@ -73,11 +73,27 @@ class Seats:
 
     def hand_over(self, role: str, *, to: str | None = None, page: str | None = None, title: str | None = None,
                   agent: str | None = None, carry: str | None = None, expect: int | None = None,
-                  ending: str = "handover", starter=None, tell: bool = True, now: float | None = None) -> Handover:
-        """End the role's tenure and open the next (prepared from the ladder and the template unless ``to`` is
-        given), then tell the predecessor. → the Handover (its new tenure's fields read through it)."""
+                  ending: str = "handover", starter=None, tell: bool = True, now: float | None = None,
+                  number: int | None = None, dock_ap: str | None = None, record_dock_uuid: str | None = None,
+                  source: str = "handover") -> Handover:
+        """Reconcile a root role tenure, forwarding adopted Dock metadata; sub-sessions use their dedicated writer."""
         return handover.hand_over(self, role, to=to, page=page, title=title, agent=agent, carry=carry, expect=expect,
-                                  ending=ending, starter=starter, tell=tell, now=now)
+                                  ending=ending, starter=starter, tell=tell, now=now, number=number, dock_ap=dock_ap,
+                                  record_dock_uuid=record_dock_uuid, source=source)
+
+    def bind_sub_session(self, number: int, sub_ordinal: str, *, to: str | None = None, title: str | None = None,
+                         page: str | None = None, dock_ap: str | None = None, record_dock_uuid: str | None = None,
+                         source: str = "workflowy_adopted", now: float | None = None) -> Tenure:
+        """Reconcile one primary sub-session directly, including a page with no conversation yet."""
+        return tenures.bind(self.store, self.roles, scope="", role="primary", to=to, number=number,
+                            sub_ordinal=sub_ordinal, title=title, page=page, dock_ap=dock_ap,
+                            record_dock_uuid=record_dock_uuid, ending="adopted", source=source, now=now)
+
+    def end_sub_session(self, number: int, sub_ordinal: str, *, ending: str = "ended",
+                        now: float | None = None) -> Tenure:
+        """End one exact primary sub-session without handing over the root role."""
+        return tenures.end(self.store, self.roles, scope="", role="primary", number=number,
+                           sub_ordinal=sub_ordinal, ending=ending, now=now)
 
     def stand_down(self, role: str, *, now: float | None = None, tell: bool = True) -> Tenure:
         """End the role's tenure with no successor (the Manager's stop) → the ended tenure."""
