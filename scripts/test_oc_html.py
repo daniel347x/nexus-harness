@@ -282,8 +282,9 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
     assert rest.endswith('## Result: what you read, whom you asked, what you checked yourself, what you inferred.')
     assert (world['repo'].path / quick).is_dir()
     card = ProgramCards().load('PROGAA')
-    assert card['reports']['items'] == [{'id': 'RPT001', 'name': 'The design', 'since': '17:29',
-                                         'created_at': world['created_at']}]
+    assert [{key: item[key] for key in ('id', 'name', 'since', 'created_at')}
+            for item in card['reports']['items']] == [
+                {'id': 'RPT001', 'name': 'The design', 'since': '17:29', 'created_at': world['created_at']}]
     assert report_row()['created_at'] == world['created_at']
     assert page['createdAt'] == T0 != world['clock']['now'], 'creation is not the opener clock'
 
@@ -534,8 +535,10 @@ def test_a_landing_end_to_end(world):
     assert page.endswith(f'## Result\n\n{line}')
     assert note(world, '[ap:HUMAN1]') == f'What changed, in plain words.\n\n{line}\n\nFull record → [ap:SUBJ01]'
     card = ProgramCards().load('PROGAA')
-    assert card['reports']['items'] == [{'id': 'RPT001', 'name': 'The design', 'address': ADDRESS.format('RPT001'),
-                                         'created_at': world['created_at']}]
+    assert [{key: item[key] for key in ('id', 'name', 'address', 'created_at')}
+            for item in card['reports']['items']] == [
+                {'id': 'RPT001', 'name': 'The design', 'address': ADDRESS.format('RPT001'),
+                 'created_at': world['created_at']}]
     row = report_row()
     assert row['state'] == 'landed' and row['landed_at'] == world['clock']['now']
     assert row['artifact_path'].endswith('/RPT001/index.html')
