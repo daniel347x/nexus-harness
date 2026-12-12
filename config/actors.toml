@@ -26,3 +26,17 @@ values = [
     "steer", "ruling", "directive", "halt", "resume", "escalation",
     "handover", "offer", "notice", "reminder", "wake", "note", "ask", "answer",
 ]
+
+# Additive extension (H18): closed atomic Owed-item owner vocabulary (every value MUST be in [actors].values).
+[owed_actors]
+values = ["dan", "manager", "conductor", "desk", "worker", "allocator", "watch"]
+human_attention_actor = "dan"
+
+[owed_actors.display]
+dan = "Dan"
+manager = "Manager"
+conductor = "Conductor"
+desk = "Desk"
+worker = "Worker"
+allocator = "Allocator"
+watch = "Watch"

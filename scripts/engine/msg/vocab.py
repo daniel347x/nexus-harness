@@ -1,7 +1,8 @@
 """The mailbox's closed vocabulary (W2-A §6.3 item 1): one actor file, canonical recipients and envelopes.
 
-``config/actors.toml`` is read once through a cached loader and exposed as immutable frozensets, so an unknown
-authority, sender actor, sender class, author kind or policy kind is refused before any row is written.
+``config/actors.toml`` is read once through a cached loader and exposed as immutable collections (the authorities as
+their ordered tuple, every other table as a frozenset), so an unknown authority, sender actor, sender class, author
+kind or policy kind is refused before any row is written.
 ``parse_recipient`` is the mailbox's canonical-address gate: exactly five forms (``manager``, ``role:<name>``,
 ``program:[ap:<CORE>]``, ``socket:[ap:<CORE>]`` and ``session:<full id>``), never a bare UUID and never a shortened
 session id. ``validate_envelope`` checks every closed field and returns the normalized values ``Mail.send`` stores.
@@ -15,6 +16,7 @@ from pathlib import Path
 import re
 from typing import Any, Iterable
 
+from actors_vocab import load_actors_vocab
 from anchor_ids import parse_handle
 from session_ids import parse_session_id
 
@@ -53,43 +55,29 @@ class CutoverBlocked(MailError):
 ACTORS_FILE = Path(__file__).resolve().parents[3] / "config" / "actors.toml"
 
 
-def _values(payload: dict, table: str) -> tuple[str, ...]:
-    section = payload.get(table)
-    if not isinstance(section, dict) or not isinstance(section.get("values"), list):
-        raise ValueError(f"{ACTORS_FILE}: [{table}] values must be a list of strings")
-    values = tuple(section["values"])
-    if not all(isinstance(value, str) and value for value in values):
-        raise ValueError(f"{ACTORS_FILE}: [{table}] values must be non-empty strings")
-    return values
-
-
 # @beacon[
 #   id=engine-msg-vocab@_load_vocabulary,
 #   slice_labels=opc-cards-reports,opc-mail,
 #   kind=ast,
-#   comment=Cached loader for config/actors.toml's 5 live mailbox tables (authorities, actors, sender_classes, author_kinds, policy_kinds); currently has no [owed_actors] table.,
+#   comment=Cached loader for config/actors.toml's 5 live mailbox tables (authorities, actors, sender_classes, author_kinds, policy_kinds), delegated to actors_vocab.load_actors_vocab so the additive [owed_actors] tables are validated once in the shared stdlib loader.,
 # ]
 @functools.lru_cache(maxsize=1)
 def _load_vocabulary() -> dict[str, Any]:
-    import tomllib
-    with ACTORS_FILE.open("rb") as handle:
-        payload = tomllib.load(handle)
-    authorities = payload.get("authorities")
-    order = authorities.get("order") if isinstance(authorities, dict) else None
-    if not isinstance(order, list) or not all(isinstance(item, str) and item for item in order):
-        raise ValueError(f"{ACTORS_FILE}: [authorities] order must be a list of strings")
+    vocabulary = load_actors_vocab(path=ACTORS_FILE)
     return {
-        "order": tuple(order),
-        "actors": frozenset(_values(payload, "actors")),
-        "sender_classes": frozenset(_values(payload, "sender_classes")),
-        "author_kinds": frozenset(_values(payload, "author_kinds")),
-        "policy_kinds": frozenset(_values(payload, "policy_kinds")),
+        "order": tuple(vocabulary["authorities_order"]),
+        "actors": frozenset(vocabulary["actors"]),
+        "sender_classes": frozenset(vocabulary["sender_classes"]),
+        "author_kinds": frozenset(vocabulary["author_kinds"]),
+        "policy_kinds": frozenset(vocabulary["policy_kinds"]),
     }
 
 
 _VOCABULARY = _load_vocabulary()
 AUTHORITIES_ORDER: tuple[str, ...] = tuple(_VOCABULARY["order"])
-AUTHORITIES: frozenset[str] = frozenset(_VOCABULARY["order"])
+# The ordered tuple, never a frozenset: AT-T3-08 compares ``tuple(AUTHORITIES)`` to the file's own order, and
+# ``_closed`` only ever asks membership. ``AUTHORITIES_ORDER`` remains the canonical name for the same sequence.
+AUTHORITIES: tuple[str, ...] = AUTHORITIES_ORDER
 ACTORS: frozenset[str] = _VOCABULARY["actors"]
 SENDER_CLASSES: frozenset[str] = _VOCABULARY["sender_classes"]
 AUTHOR_KINDS: frozenset[str] = _VOCABULARY["author_kinds"]
