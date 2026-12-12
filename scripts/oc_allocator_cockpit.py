@@ -723,13 +723,14 @@ def _read_json(path, notes):
 #   id=oc-allocator-cockpit@latest,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Reads the newest committed look through Room alone: one allocator_report/1 envelope for the loop state and typed notices, then the look_snapshot artifact its generation names, opened and verified by Room.allocator_artifacts; a missing store or artifact is said, never filled from a sidecar.,
+#   comment=Reads the newest committed look through Room alone: one allocator_report/1 envelope for the loop state and typed notices, then the look_snapshot artifact its generation names, opened and verified by Room.allocator_artifacts; a missing store or artifact is said, never filled from a sidecar; a tampered or deleted registered artifact raises CoverageError (exit 5).,
 # ]
 def _latest(directory):
     """The newest committed look from engine.sqlite3 and its registered artifact; no legacy file is read."""
     notes = []
     report, look = {}, {}
     rows = []
+    from engine.alloc import CoverageError
     from engine.room import Room
     room = None
     try:
@@ -745,6 +746,8 @@ def _latest(directory):
             if not rows:
                 rows = ((room.allocator_artifacts(artifact_kind="look_snapshot", limit=1).get("data") or {})
                         .get("items") or [])
+        except CoverageError:  # a tampered or deleted registered artifact fails closed, never a sidecar
+            raise
         except Exception as error:  # noqa: BLE001 — an unreadable report is reported, never guessed at
             notes.append(f"the allocator report is unreadable: {error}")
             rows = []
@@ -762,6 +765,8 @@ def _latest(directory):
     try:
         from oc_allocator_loop import _load_loop_state
         state = _load_loop_state()
+    except CoverageError:  # an unimported or corrupt store stays a typed failure in the cockpit
+        raise
     except Exception as error:  # noqa: BLE001 — the cockpit still renders the recorded look
         notes.append(f"the loop state is unreadable: {error}")
         state = {}
@@ -854,6 +859,7 @@ def _record_view(record, allocation):
 # ]
 def status(args):
     """Show the latest decision and its resolved demand, writing only the local cockpit."""
+    from engine.alloc import CoverageError
     from allocator_status import _read_status_inputs, build_status
     from oc_allocator import _ledger_settings
     inputs, notes = _read_status_inputs(args)
@@ -867,6 +873,8 @@ def status(args):
             programs = copy.deepcopy(programs)
             try:
                 problem = _problem(record, path)
+            except CoverageError:
+                raise
             except (OSError, ValueError):
                 # An unavailable sidecar must not hide the saved compiled block.
                 problem = record.get("problem") or {}
@@ -1002,6 +1010,7 @@ def _gate(module, verb, gate):
 
 def _problem(record, path):
     """The look's own problem input: its registered artifact when present, else the recorded copy."""
+    from engine.alloc import CoverageError
     look_id = record.get("look_id") or (record.get("allocation") or {}).get("look_id")
     if look_id:
         try:
@@ -1013,6 +1022,8 @@ def _problem(record, path):
             try:
                 rows = ((room.allocator_artifacts(look_id=look_id, artifact_kind="problem_input",
                                                  limit=1).get("data") or {}).get("items") or [])
+            except CoverageError:  # a tampered or deleted registered artifact fails closed, never the copy
+                raise
             except Exception:  # noqa: BLE001 — an unverified artifact is not used
                 rows = []
             finally:
@@ -1297,7 +1308,7 @@ def correction(args):
 #   id=oc-allocator-cockpit@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Parses cockpit verbs with useful help and why --all for every saved reading and selected seat; lazy gates still open no Workflowy client.,
+#   comment=Parses cockpit verbs with useful help and why --all for every saved reading and selected seat; a CoverageError from a tampered or missing registered artifact or an unimported store exits 5 with its diagnostic on stderr, and lazy gates still open no Workflowy client.,
 # ]
 def main(argv=None):
     """Give each cockpit verb its own help description without importing its handler's dependencies."""
@@ -1338,7 +1349,12 @@ def main(argv=None):
     for command in (pin, never, hold, setting):
         command.set_defaults(handler=correction)
     args = parser.parse_args(argv)
-    return args.handler(args)
+    from engine.alloc import CoverageError
+    try:
+        return args.handler(args)
+    except CoverageError as error:
+        print(f"oc.sh allocator {args.verb}: {error}", file=sys.stderr)
+        return 5
 
 
 if __name__ == "__main__":
