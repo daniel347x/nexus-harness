@@ -74,6 +74,13 @@ from oc_view import (  # noqa: E402  — the boom is the reference Workflowy plu
     _mcp_url,
 )
 from workflowy_invocation import CANCEL_GRACE, RPCFailure, TransportFailure  # noqa: E402
+import anchor_ids  # noqa: E402  — the one AP codec
+from manager_session_ids import (  # noqa: E402  — the one Manager-Session codec
+    ManagerSessionId,
+    extract_from_dock_name,
+    format_short_stamp,
+    parse_manager_session,
+)
 
 __all__ = [
     "AP_RE", "OPENCODE_BASE", "Workflowy", "WorkflowyHTTP", "cached_children", "cached_note", "ago", "extract_yaml_block", "oc_get", "oc_sessions", "oc_status",
@@ -224,7 +231,7 @@ _registry_compat_failures = set()
 #   id=oc-common@extract_yaml_block,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Compatibility seam for the unchanged allocator's program-interface reader: only migrated roots project full registry history, history=False stays raw for writers, and unavailable history warns once per revision then returns live rows. Remove the default projection when the allocator explicitly calls the shared registry reader.,
+#   comment=Plain YAML parsing, except that a `program_interface` root carrying an archive pointer also projects its archived registry history, so the allocator's Conductor-model read still sees closed rows; history=False stays raw for writers, and an unreadable history warns once per revision then returns the live rows.,
 # ]
 def extract_yaml_block(note: str, key: str, *, history: bool = True) -> dict | None:
     """Plain YAML parsing except the unchanged allocator's migrated-root read.
@@ -257,8 +264,8 @@ def extract_yaml_block(note: str, key: str, *, history: bool = True) -> dict | N
 
 
 def ap_core(handle: str) -> str | None:
-    m = AP_RE.search(handle or "")
-    return m.group(1) if m else None
+    """The uppercase AP core of a handle, through the one AP codec (an explicit `[ap:CORE]` or `ap:CORE`)."""
+    return anchor_ids.ap_core(handle)
 
 
 # @beacon[
@@ -602,25 +609,24 @@ def save_config(d: dict) -> None:
 MANAGER_SESSIONS_DOCK = "adee3c89-5cf4-4c77-8887-a7c08b28f5cf"   # 🛰️ MANAGER SESSIONS (global Dock)
 CONFIG_SOURCE = "scripts/.oc_config.json"
 STAMP_CHECK_TIMEOUT_S = 20
-_SESSION_DOCK_RE = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?Manager-Session-(\d{1,4})(?!\d)")
-
 # A SUB-SESSION (Dan, Manager-Session-083/084; spec [ap:5GCCXZ]; script oc_session.py) is a second chat working inside a
 # primary session: its stamp is the parent's number, a hyphen and a letter, e.g. `084-b`. A sub-session never writes
 # .oc_config.json (the primary owns it); it passes `--session 084-b` explicitly, so the check below treats it as a
 # deliberate number and never rewrites it. Accepted spellings: 84b · 084-b · 084.b · Manager-Session-084-b.
-_SESSION_ID_RE = re.compile(r"^\s*(?:Manager-Session-)?(\d{1,4})(?:\s*[-.]?\s*([A-Za-z]))?\s*$")
 
 
 def parse_session_id(raw: Any) -> tuple[str, str | None]:
     """'84' → ('084', None) · '084-b' / '84b' / '084.B' → ('084', 'b'). Raises ValueError on anything else."""
-    m = _SESSION_ID_RE.match(str(raw).strip().lstrip("-")) if raw is not None else None
-    if not m:
-        raise ValueError(f"not a Manager session number: {raw!r} (expected NNN or NNN-x, e.g. 084 or 084-b)")
-    return f"{int(m.group(1)):03d}", (m.group(2).lower() if m.group(2) else None)
+    try:
+        msid = parse_manager_session(raw, allow_bare=True)
+    except ValueError as error:
+        raise ValueError(f"not a Manager session number: {raw!r} (expected NNN or NNN-x, e.g. 084 or 084-b)") from error
+    return f"{msid.ordinal:03d}", (msid.sub_ordinal or None)
 
 
 def format_session_id(nnn: str, letter: str | None) -> str:
-    return f"{nnn}-{letter}" if letter else nnn
+    """The canonical stamp for a Manager-Session number and its sub-session letter ('084', '084-b')."""
+    return format_short_stamp(parse_manager_session(f"{nnn}{letter or ''}", allow_bare=True))
 
 
 def normalize_session_id(raw: Any) -> str:
@@ -631,18 +637,14 @@ def normalize_session_id(raw: Any) -> str:
 def newest_session_index(names: Any) -> int | None:
     """Highest NNN among names that START with `Manager-Session-NNN` (an AP-ID prefix is tolerated;
     ARCHIVES, Residue, the Board and the canonicals never match). None when there is none."""
-    nums = []
-    for n in names:
-        m = _SESSION_DOCK_RE.match(n or "")
-        if m:
-            nums.append(int(m.group(1)))
-    return max(nums) if nums else None
+    parsed = [msid.ordinal for msid in (extract_from_dock_name(n or "") for n in names) if msid is not None]
+    return max(parsed) if parsed else None
 
 
 def newest_session_row(rows: Any) -> tuple[int, dict] | None:
     """Pure. (NNN, row) of the newest `Manager-Session-NNN` Dock among child rows (newest_session_index's rule)."""
-    found = [(int(m.group(1)), r) for r in rows or [] if isinstance(r, dict)
-             for m in [_SESSION_DOCK_RE.match(r.get("name") or "")] if m]
+    found = [(msid.ordinal, r) for r in rows or [] if isinstance(r, dict)
+             for msid in [extract_from_dock_name(r.get("name") or "")] if msid is not None]
     return max(found, key=lambda pair: pair[0]) if found else None
 
 
@@ -738,25 +740,37 @@ async def verify_manager_session(nnn: str, source: str, *, wf: Workflowy | None 
 # Used by oc_steer, oc_seal and oc_session. NOT by oc_seat, which conductors and lead seats run too.
 
 SUB_SESSIONS_CONTAINER = "1a58a7e3-7783-412d-a275-3a794527ed72"   # 🧩 SUB-SESSIONS (local Dock at the root)
-_SUB_PAGE_RE = re.compile(r"^\s*(?:\[ap:([A-Z0-9]+)\]\s*)?(🟢|🔚)\s*Sub-session\s+(\d{3,4})-([a-z])\b")
+# Only the page-name label is this reader's own grammar; the leading AP and the ordinal are codec identities.
+_SUB_PAGE_LABEL = re.compile(r"^(🟢|🔚)\s+Sub-session\s+([0-9]+(?:[.\-][A-Za-z])?)")
 
 
 def sub_session_pages(rows: Any) -> list[dict]:
     """Pure. Container rows → one {id, state: open|closed, parent, page, uuid, topic} per 🟢 or 🔚 page not completed
-    (a completed page is folded), sorted by id. The one page reader of the guard below and of oc_managers."""
+    (a completed page is folded), sorted by id. The one page reader of the guard below and of oc_managers.
+
+    The leading AP is read by the one handle codec and the ``<num>-<letter>`` ordinal is validated and formatted by the
+    one Manager-Session codec; this reader keeps neither a second AP grammar nor a fourth-digit ordinal cap."""
     out = []
     for r in rows or []:
         if not isinstance(r, dict) or r.get("completed"):
             continue
         name = r.get("name") or ""
-        m = _SUB_PAGE_RE.match(name)
-        if m:
-            ap, emoji, nnn, letter = m.groups()
-            parent = f"{int(nnn):03d}"
-            topic = name.split(" — ", 1)[1] if " — " in name else ""
-            out.append({"id": f"{parent}-{letter}", "state": "open" if emoji == "🟢" else "closed", "parent": parent,
-                        "page": f"[ap:{ap}]" if ap else r.get("uuid"), "uuid": r.get("uuid"),
-                        "topic": re.sub(r"\s+#\S+", "", topic).strip()})
+        leading = anchor_ids.leading_ap(name)
+        rest = name[leading.end():] if leading is not None else name
+        match = _SUB_PAGE_LABEL.match(rest.lstrip())
+        if match is None:
+            continue
+        try:
+            msid = parse_manager_session(match.group(2), allow_bare=True)
+        except ValueError:
+            continue
+        if not msid.sub_ordinal:
+            continue
+        parent = format_short_stamp(ManagerSessionId(msid.ordinal))
+        topic = name.split(" — ", 1)[1] if " — " in name else ""
+        out.append({"id": f"{parent}-{msid.sub_ordinal}", "state": "open" if match.group(1) == "🟢" else "closed",
+                    "parent": parent, "page": f"[ap:{leading[1]}]" if leading is not None else r.get("uuid"),
+                    "uuid": r.get("uuid"), "topic": re.sub(r"\s+#\S+", "", topic).strip()})
     return sorted(out, key=lambda p: p["id"])
 
 
@@ -1111,27 +1125,37 @@ def _unused() -> None:  # keep static checkers quiet about the re-exported names
 
 # ----------------------------------------------------------------------------- context profiles
 
-CONTEXT_PROFILE_FILE = Path(__file__).resolve().parent.parent / "plugins" / "context-status.ts"
+CONTEXT_PROFILE_FILE = Path(__file__).resolve().parent.parent / "config" / "context_profiles.json"
 
 
 # @beacon[
 #   id=oc-common@context_profiles,
 #   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Regex-scrapes the JSON CONTEXT_PROFILE_DATA block between context-profiles markers in plugins/context-status.ts for Python callers.,
+#   comment=Reads the per-model context profiles from config/context_profiles.json on every call, validating schema context-profiles/1 fail-closed so a corrupt or missing table never reads as an empty one.,
 # ]
 def context_profiles() -> list[dict]:
-    """The per-model context profiles, read from the ONE table: the JSON block between the
-    `// <context-profiles>` markers in plugins/context-status.ts (the context_status tool's own source)."""
-    txt = CONTEXT_PROFILE_FILE.read_text(encoding="utf-8")
-    m = re.search(r"//\s*<context-profiles>\s*const CONTEXT_PROFILE_DATA\s*=\s*(\[.*?\])\s*//\s*</context-profiles>", txt, re.S)
-    if not m:
-        raise RuntimeError(f"no <context-profiles> block in {CONTEXT_PROFILE_FILE}")
-    return json.loads(m.group(1))
+    """The per-model context profiles from config/context_profiles.json (the context_status tool's own table).
+
+    Read on every call, never cached, so an edited file is followed immediately; a missing, corrupt or
+    wrong-schema file raises instead of yielding an empty table.
+    """
+    try:
+        data = json.loads(CONTEXT_PROFILE_FILE.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise RuntimeError(f"cannot read {CONTEXT_PROFILE_FILE}: {exc}") from exc
+    except ValueError as exc:
+        raise RuntimeError(f"{CONTEXT_PROFILE_FILE} is not JSON: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schema") != "context-profiles/1":
+        raise RuntimeError(f"{CONTEXT_PROFILE_FILE}: schema must be 'context-profiles/1'")
+    profiles = data.get("profiles")
+    if not isinstance(profiles, list) or not profiles:
+        raise RuntimeError(f"{CONTEXT_PROFILE_FILE}: profiles must be a non-empty list")
+    return profiles
 
 
 def match_context_profile(rows: list[dict], model_id: str, provider: str | None = None) -> dict | None:
-    """Match a model against CONTEXT_PROFILE_DATA: exact `ids` first, then case-insensitive `match` fallback."""
+    """Match a model against the profiles table: exact `ids` first, then case-insensitive `match` fallback."""
     model = (model_id or "").strip()
     full = f"{provider}/{model}" if provider and model else model
     candidates = {c.lower() for c in (full, model) if c}

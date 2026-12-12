@@ -12,8 +12,9 @@ import json
 import time
 
 import session_card
+import session_ids
 
-from . import index
+from . import index, rules
 from .holds import decider as make_decider, is_decider
 from .views import coverage_state
 
@@ -89,7 +90,10 @@ def _row(value):
 
 
 def _runtime(sid):
-    return "claude" if sid.startswith("cc-") else "neon" if sid.startswith("agy-") else "opencode"
+    """The close engine's runtime name, decided strictly by the shared id codec (no prefix sniff, no OpenCode
+    catch-all): a malformed id raises ``ValueError`` before any close row is written."""
+    backend = session_ids.parse_session_id(sid, min_opencode_len=1).backend
+    return "neon" if backend == "antigravity" else backend
 
 
 def _generation(card):
@@ -538,9 +542,17 @@ class Close:
     def _seed(self, row, card, assessment, now):
         work = card.get("work") or {}
         blockers = assessment["work"]["settlement_blockers"]
+        # H19 P5: the one advisory is a structured reason (code 'advisory', subtype 'background_level_unknown');
+        # its identity is never a colon-packed string and is never rebuilt from one.
+        single_advisory = (
+            isinstance(blockers, builtins.list) and len(blockers) == 1
+            and isinstance(blockers[0], dict)
+            and blockers[0].get("code") == "advisory"
+            and blockers[0].get("subtype") == "background_level_unknown"
+        )
         if (card.get("runtime") != "claude" or (card.get("episode") or {}).get("state") != "none"
                 or work.get("advisories") != ["background_level_unknown"]
-                or blockers != ["advisory:background_level_unknown"]):
+                or not single_advisory):
             return False
         generation = _generation(card)
         revision = card.get("work_revision", work.get("revision", card.get("version")))

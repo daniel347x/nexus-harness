@@ -81,10 +81,14 @@ class Rig:
         self.code = root / "proxy"
         self.code.mkdir()
         stage_host_launcher(root / "scripts")
-        for name in ("published_source.py", "allocator_providers.py"):
+        for name in ("published_source.py", "allocator_providers.py", "transport_routes.py"):
             shutil.copyfile(ROOT / "scripts" / name, root / "scripts" / name)
         (root / "config").mkdir(exist_ok=True)
-        shutil.copyfile(ROOT / "config" / "allocator-providers.json", root / "config" / "allocator-providers.json")
+        # The proxy reads its routes, its wire contract and the lifetime-class vocabulary from committed config; the
+        # isolated snapshot needs the same three files for the same reasons the real checkout does.
+        for name in ("allocator-providers.json", "transport_routes.json", "proxy_wire_contract.json",
+                     "session_metadata.schema.json"):
+            shutil.copyfile(ROOT / "config" / name, root / "config" / name)
         # The proxy's start line builds its own environment: the inventory and the module beside it.
         shutil.copyfile(ROOT / "scripts" / "service_env.py", root / "scripts" / "service_env.py")
         shutil.copyfile(ROOT / "scripts" / "native_surface.py", root / "scripts" / "native_surface.py")
@@ -115,7 +119,11 @@ class Rig:
         (self.code / "oc_payload_proxy.py").write_text(
             "import os\nimport implementation as p\n"
             "if os.environ.get('TEST_START_FAILURE'): raise SystemExit(17)\n"
-            "p.ROUTES['openai'] = os.environ['OC_PROXY_UPSTREAM']\n"
+            "_route = p.route\n"
+            "def _routed(path):\n"
+            "    _name, _origin, _up_path = _route(path)\n"
+            "    return (_name, os.environ['OC_PROXY_UPSTREAM'], _up_path) if _name == 'openai' else (_name, _origin, _up_path)\n"
+            "p.route = _routed\n"
             "p.FEATURES['retry'].update(initial_s=1, factor=1, max_wait_s=1)\n"
             "if os.environ.get('TEST_LEGACY_LISTENER') or os.environ.get('TEST_NO_FD_BROKER'):\n"
             " if os.environ.get('TEST_LEGACY_LISTENER'): p.HandoffServer.allow_reuse_port = False\n"

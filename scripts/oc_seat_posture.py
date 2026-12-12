@@ -91,6 +91,12 @@ def family_of(model: str | None, families: dict[str, str]) -> str | None:
     return families.get(model.split("/", 1)[0])
 
 
+# @beacon[
+#   id=oc-seat-posture@read_bands,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Runs one posture reading as a subprocess (`--json --no-view --no-queue`) and returns {family: band} with the reading's UTC time; a failed, timed-out or unparseable run returns None with its reason, which a start treats as unknown rather than a wall.,
+# ]
 def read_bands(timeout: float = POSTURE_TIMEOUT_S) -> tuple[dict[str, str | None] | None, str | None, str | None]:
     """(family → band, the reading's UTC time, None) from one posture run, or (None, None, why it failed)."""
     try:
@@ -142,6 +148,12 @@ def read_ladders() -> tuple[dict | None, str]:
 _DEFAULT_READ_LADDERS = read_ladders
 
 
+# @beacon[
+#   id=oc-seat-posture@read_ladder_policy,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reads the seat-ladders page once (else the allocator's compiled statements.json) and compresses it through `ladder_policy` into the ladders, the roles map, `no_chinese` and the effective cash routes a start uses; an unreadable page returns None with its source, and no program's cached closure is consulted.,
+# ]
 def read_ladder_policy(agents: Path = AGENTS) -> tuple[dict | None, str]:
     """(allocator ladder_policy dict, source): one read of [ap:UM3CSW] (or cached statements), respecting test mocks
     of read_ladders() so offline callers never hit Workflowy."""
@@ -223,7 +235,7 @@ class StandingSeat:
 
 # @beacon[
 #   id=oc-seat-posture@pick_standing,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
 #   comment=Pick a standing role's launchable quick file by tier and room while always excluding Neon aliases and models even in edited or cached ladders. Name skipped rungs; unknown families are not guessed and Kimi and all other non-Neon routes remain allowed.,
 # ]

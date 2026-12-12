@@ -2,7 +2,7 @@
 """Dry-run check that a subscription provider is fully hooked up: `oc.sh provider_check PROVIDER`.
 
 PROVIDER is an OpenCode provider id (`opencode-go`, `zai-coding-plan` …). The check reads the
-repository's config, proxy routes, agent files and context profiles, OpenCode 2.3's model catalog
+repository's config, transport routes, agent files and context profiles, OpenCode 2.3's model catalog
 (the v2 feed, snapshot-cached, with the legacy v1 file only as a warned fallback), the
 subscriptions registry and the usage database, and says for each piece of the recipe
 (docs/subscription-providers.md) whether it is in place. `--live` also reads OpenCode's public
@@ -12,7 +12,6 @@ Exit 0 when nothing required is missing, 1 otherwise.
 from __future__ import annotations
 
 import argparse
-import ast
 import json
 import os
 import re
@@ -27,9 +26,11 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 
-PROXY_ORIGIN = "http://127.0.0.1:4097"
-TIMEOUT_MS = 3600000
-DIRECT_ON_PURPOSE = {"xai": "direct on purpose: a used-up Grok pool must reach the Sol fallback at once"}
+import oc_common  # noqa: E402
+import transport_routes as tr  # noqa: E402
+
+PROXY_ORIGIN = tr.load_routes()["proxy_origin"]
+TIMEOUT_MS = tr.load_routes()["default_timeout_ms"]
 MARK = {"ok": "✅", "warn": "⚠️", "fail": "❌", "info": "·"}
 
 
@@ -57,15 +58,6 @@ def _live_providers() -> list[str]:
     return [row["id"] for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)]
 
 
-def _proxy_routes(path: Path | None = None) -> dict[str, str]:
-    """ROUTES from the proxy's source, read without importing (the proxy has start-up side effects)."""
-    tree = ast.parse((path or REPO / "proxy/oc_payload_proxy.py").read_text(encoding="utf-8"))
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "ROUTES" for t in node.targets):
-            return ast.literal_eval(node.value)
-    return {}
-
-
 def _agents(provider: str, folder: Path | None = None) -> list[tuple[str, str]]:
     """(agent name, model id) for every agent file whose model line names this provider."""
     found = []
@@ -74,13 +66,6 @@ def _agents(provider: str, folder: Path | None = None) -> list[tuple[str, str]]:
         if match and match.group(1).startswith(provider + "/"):
             found.append((path.stem, match.group(1)[len(provider) + 1:].split("#", 1)[0]))
     return found
-
-
-def _profiles(path: Path | None = None) -> list[dict]:
-    text = (path or REPO / "plugins/context-status.ts").read_text(encoding="utf-8")
-    match = re.search(r"//\s*<context-profiles>\s*const CONTEXT_PROFILE_DATA\s*=\s*(\[.*?\])\s*//\s*</context-profiles>",
-                      text, re.S)
-    return json.loads(match.group(1)) if match else []
 
 
 def _readers(provider: str) -> list[str]:
@@ -134,7 +119,7 @@ def _usage_rows(provider: str, db: Path) -> tuple[int, int] | None:
 #   id=oc-provider-check@check_provider,
 #   slice_labels=opc-basic,opc-provider-billing,opc-proxy-plugins,
 #   kind=ast,
-#   comment=One row per OpenCode provider recipe piece including config/opencode.json settings, AST-parsed proxy ROUTES with DIRECT_ON_PURPOSE, agent files, regex-scraped context-status.ts profiles with distinct Conductor primary and worker targets, subscriptions, and usage rows; reads the OpenCode 2.3 v2 model catalog and stays file-only without --live.,
+#   comment=One row per OpenCode provider recipe piece including config/opencode.json settings, transport routes and the direct-on-purpose map from config/transport_routes.json, agent files, context profiles from config/context_profiles.json with distinct Conductor primary and worker targets, subscriptions, and usage rows; reads the OpenCode 2.3 v2 model catalog, checks config/route parity on a real run, and stays file-only without --live.,
 # ]
 def check_provider(provider: str, *, config: dict | None = None, catalog: dict | None = None,
                    routes: dict | None = None, agents: list | None = None, profiles: list | None = None,
@@ -145,9 +130,14 @@ def check_provider(provider: str, *, config: dict | None = None, catalog: dict |
     def add(level: str, piece: str, message: str) -> None:
         rows.append({"level": level, "piece": piece, "message": message})
 
+    if config is None and routes is None:
+        findings = tr.check_opencode_config_parity(REPO / "config/opencode.json")
+        if findings:
+            add("fail", "parity", "; ".join(findings))
     config = config if config is not None else json.loads((REPO / "config/opencode.json").read_text(encoding="utf-8"))
     catalog = catalog if catalog is not None else _catalog()
-    routes = routes if routes is not None else _proxy_routes()
+    routes = routes if routes is not None else {r["route_id"]: r["upstream_base"] for r in tr.load_routes()["routes"]}
+    direct_on_purpose = tr.direct_on_purpose_map()
     entry = (config.get("providers") or {}).get(provider)
     canonical = (entry or {}).get("canonical")
     source = catalog.get(canonical or provider) or {}
@@ -184,8 +174,8 @@ def check_provider(provider: str, *, config: dict | None = None, catalog: dict |
     base = settings.get("baseURL")
     upstream = None
     if entry is not None and not base:
-        add("info" if provider in DIRECT_ON_PURPOSE else "warn", "route",
-            DIRECT_ON_PURPOSE.get(provider, "no baseURL: calls go direct, with no proxy backoff, request log or cache control"))
+        add("info" if provider in direct_on_purpose else "warn", "route",
+            direct_on_purpose.get(provider, "no baseURL: calls go direct, with no proxy backoff, request log or cache control"))
     elif base and base.startswith(PROXY_ORIGIN + "/"):
         rest = base[len(PROXY_ORIGIN):]
         prefix = rest.lstrip("/").split("/", 1)[0]
@@ -196,8 +186,8 @@ def check_provider(provider: str, *, config: dict | None = None, catalog: dict |
             upstream = "https://api.anthropic.com" + rest
             add("ok", "route", "unprefixed proxy route (Anthropic's default upstream)")
         else:
-            add("fail", "route", f"no proxy ROUTES entry {prefix!r}: an unmatched path goes to Anthropic with this "
-                                 f"provider's headers; add it to ROUTES in proxy/oc_payload_proxy.py")
+            add("fail", "route", f"no transport route entry {prefix!r}: an unmatched path goes to Anthropic with this "
+                                 f"provider's headers; add it to config/transport_routes.json")
     elif base:
         add("warn", "route", f"baseURL {base} bypasses the proxy (no backoff, request log or cache control)")
     expected = source.get("api")
@@ -220,7 +210,7 @@ def check_provider(provider: str, *, config: dict | None = None, catalog: dict |
         by_model.setdefault(model, []).append(name)
     catalog_models = source.get("models") or {}
     config_models = (entry or {}).get("models") or {}
-    profiles = profiles if profiles is not None else _profiles()
+    profiles = profiles if profiles is not None else oc_common.context_profiles()
     from oc_common import match_context_profile, profile_target
     from usage_db_prices import LIST_PRICES
     for model, names in by_model.items():

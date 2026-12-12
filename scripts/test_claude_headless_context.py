@@ -115,12 +115,11 @@ def test_role_target_and_source_are_explicit(model, conductor, primary, worker, 
 
 def test_native_report_rereads_the_authoritative_table_on_every_call(tmp_path, monkeypatch):
     import oc_common
-    table = tmp_path / 'context-status.ts'
+    table = tmp_path / 'context_profiles.json'
     monkeypatch.setattr(oc_common, 'CONTEXT_PROFILE_FILE', table)
     for fraction in (.70, .75):
-        table.write_text('// <context-profiles>\nconst CONTEXT_PROFILE_DATA = ' +
-                         json.dumps([{'name': 'fixture', 'match': '.*', 'conductor': fraction,
-                                      'handoff': .60, 'land_by': .65}]) + '\n// </context-profiles>')
+        table.write_text(json.dumps({'schema': 'context-profiles/1', 'profiles': [
+            {'name': 'fixture', 'match': '.*', 'conductor': fraction, 'handoff': .60, 'land_by': .65}]}))
         result = normalize(measured_row('conductor'), BODY, {})
         assert result['target']['fraction'] == fraction
 

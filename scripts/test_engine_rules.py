@@ -29,7 +29,7 @@ def test_program_status_eight_rows(lifecycle, pause, open_work, card, quick, wan
     (1, "launch_blocked", {}, ("closed", None)),
 ])
 def test_lifecycle_failed_launch_matrix(generation, code, detail, want):
-    card = make_card1("cc-failure", owner_gone=True, generation=generation,
+    card = make_card1("cc-81818181-8181-4181-8181-00000000000b", owner_gone=True, generation=generation,
                       faults=[{"code": code, "detail": detail}])
     assert rules.session_state(card) == session_card.lifecycle_state(card) == want
 
@@ -39,14 +39,14 @@ def test_lifecycle_failed_launch_matrix(generation, code, detail, want):
 def test_lifecycle_neon_attachment_and_live_precedence(phase, native_id):
     # Only closed native owners are absence evidence; live phases always win.
     gone = phase in ("done", "attention")
-    card = make_card1("agy-one", phase=phase, native_id=native_id, owner_gone=gone)
+    card = make_card1("agy-92929292-9292-4292-8292-00000000000c", phase=phase, native_id=native_id, owner_gone=gone)
     want = (("ended", "no_native_id") if native_id is None else ("closed", None)) if gone else (
         ("starting", None) if phase == "starting" else ("open", None))
     assert rules.session_state(card) == session_card.lifecycle_state(card) == want
 
 
 def test_lifecycle_fixture_defaults_and_direct_delegation(monkeypatch):
-    assert rules.session_state(make_card1("agy-one", owner_gone=True)) == ("closed", None)
+    assert rules.session_state(make_card1("agy-92929292-9292-4292-8292-00000000000c", owner_gone=True)) == ("closed", None)
     assert make_card1("ses_one")["generation"] is None
     calls = []
 
@@ -57,3 +57,12 @@ def test_lifecycle_fixture_defaults_and_direct_delegation(monkeypatch):
     monkeypatch.setattr(session_card, "lifecycle_state", lifecycle)
     assert rules.session_state(None, archived=True, fresh_socket_gone=True) == ("ended", "fixture")
     assert calls == [(None, {"archived": True, "fresh_socket_gone": True})]
+
+
+def test_h19_rules_backend_of_refuses_malformed_prefixed_ids_and_bare_uuids():
+    """WO-2/F3: the meta layer's backend classifier is the one session codec, with no OpenCode catch-all."""
+    for bad in ("cc-not-a-uuid", "agy-not-a-uuid", "264034ef-5869-4883-96a3-67129eb9dfbe"):
+        with pytest.raises(ValueError):
+            rules.backend_of(bad)
+    assert rules.backend_of("ses_a") == "opencode"
+    assert rules.backend_of("cc-12345678-1234-4234-8234-1234567890ab") == "claude"

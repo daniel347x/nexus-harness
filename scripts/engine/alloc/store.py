@@ -257,6 +257,12 @@ class Allocator:
                 wake_landed=False, tx=tx)
             return policy, message
 
+    # @beacon[
+    #   id=engine-alloc@Allocator.record_look,
+    #   slice_labels=opc-allocator,opc-engine,
+    #   kind=ast,
+    #   comment=Writes one look's closure rows: the global scope's hard and watch accounts with no closed routes, then each program's own hard accounts, closed routes and watch accounts, with the same version CAS and event receipt as a policy write; Room.allocator reads them at every start, so a refused write refuses the look.,
+    # ]
     def record_look(self, scope, *, hard_accounts, closed_routes, watch_accounts, look_at, expect_version=None):
         scope = _scope(scope)
         fields = {"hard_accounts": _strings(hard_accounts, "hard_accounts"),

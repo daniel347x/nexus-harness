@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from ..store import Store, StoreError
 from .schema import DESK_SCHEMA, PROTOCOL_VERSION, ensure
+from memory import ids  # the one Desk/Memory id codec (stdlib-only)
 
 FATE_STATES = {"close": "answered", "confirm": "confirmed", "overrule": "overruled", "wipe": "wiped"}
 MAX_AUTO_RETRIES = 3   # the sweep's own retry ceiling (imported by desk/sweep.py)
@@ -698,7 +699,7 @@ class Desk:
             if item is None or item["accepted"] != 1:
                 raise ValueError(f"accepted Desk item not found: {run_id} / {item_ref}")
             day = datetime.fromtimestamp(at / 1000, timezone.utc).strftime("%Y%m%d")
-            rid = f"DR-{day}-{self._counter(tx, 'DR-' + day, at):03d}"
+            rid = ids.format_id("DR", day, self._counter(tx, 'DR-' + day, at))
             seq = tx.execute("SELECT value FROM desk_counters WHERE key='ruling_seq'").fetchone()[0] + 1
             p = ruling_payload
             _insert(tx, "desk_rulings", dict(ruling_id=rid, run_id=run_id, item_ref=item_ref,

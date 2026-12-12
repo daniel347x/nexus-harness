@@ -1144,9 +1144,15 @@ def check_up11(rep: Report, src: SourceTree) -> None:
         'const resource = "https://api.openai.com/v1"',
         "baseURL: resource",
     ))
-    proxy = src.read("proxy/oc_payload_proxy.py", root="repo") or ""
-    c.need('"openai": "https://api.openai.com"' in proxy,
-           "proxy/oc_payload_proxy.py: ROUTES openai no longer maps to https://api.openai.com")
+    routes_text = src.read("config/transport_routes.json", root="repo") or ""
+    try:
+        route_rows = json.loads(routes_text).get("routes") or []
+    except (ValueError, AttributeError):     # unreadable config: the same failure, said once
+        route_rows = []
+    openai_route = next((row for row in route_rows
+                         if isinstance(row, dict) and row.get("route_id") == "openai"), None)
+    c.need(openai_route is not None and openai_route.get("upstream_base") == "https://api.openai.com",
+           "config/transport_routes.json: ROUTES openai no longer maps to https://api.openai.com")
     config = src.read("config/opencode.json", root="repo") or ""
     c.need(f'"baseURL": "{PROXY_ORIGIN}/openai/v1"' in config,
            f'config/opencode.json: openai provider baseURL is no longer "{PROXY_ORIGIN}/openai/v1"')

@@ -2697,7 +2697,7 @@ def summary_headline(rows, needs):
 #   id=oc-allocator-loop@compose_steer,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Composes the one locked ALLOCATOR grammar by role and carries sensitive-piece payloads losslessly as JSON; it never sends a message.,
+#   comment=Composes the one locked ALLOCATOR grammar by role, carrying sensitive-piece payloads losslessly as JSON; the only writer of a steer's text, and it never sends a message.,
 # ]
 def compose_steer(change):
     """Canonical §6.8 change dictionary; parse_steer is its exact inverse.
@@ -2731,7 +2731,7 @@ def compose_steer(change):
 #   id=oc-allocator-loop@parse_steer,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Parses every locked field including lossless sensitive-piece JSON back to the canonical change dictionary without acting on it.,
+#   comment=Parses every locked field including lossless sensitive-piece JSON back to the canonical change dictionary without acting on it; the exact inverse of compose_steer, exercised by the grammar's round-trip tests.,
 # ]
 def parse_steer(line):
     match = re.fullmatch(

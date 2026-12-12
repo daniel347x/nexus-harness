@@ -6,7 +6,6 @@ import base64
 import json
 import os
 import queue
-import re
 import secrets
 import shutil
 import signal
@@ -22,6 +21,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / "plugins/readable-prose.ts"
+PROMPT_RULES = REPO / "config/prompt_rules.json"
 HOST = "127.0.0.1"
 MODEL = "gpt-6.1-sol"
 PROMPT = "Reply with the single word ok."
@@ -31,12 +31,35 @@ class ProbeError(RuntimeError):
     """The probe could not establish the expected wire evidence."""
 
 
-def plugin_text(source, name):
-    """Decode the plugin's exported JSON-compatible TypeScript string literal."""
-    match = re.search(rf'(?m)^export const {name}\s*=\s*("(?:\\.|[^"\\\n])*")', source)
-    if match is None or not (text := json.loads(match[1])):
-        raise ProbeError(f"could not read {name} from {PLUGIN.name}")
-    return text
+def load_prompt_rules(path: Path = PROMPT_RULES) -> tuple[str, str]:
+    """The rule and its late reminder from config/prompt_rules.json; a gpt_match key is refused."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ProbeError(f"cannot read {path}: {exc}") from exc
+    except ValueError as exc:
+        raise ProbeError(f"{path} is not JSON: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schema") != "prompt-rules/1":
+        raise ProbeError(f"{path}: schema must be 'prompt-rules/1'")
+
+    def walk(value, prefix=""):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                here = f"{prefix}.{key}" if prefix else key
+                if key == "gpt_match":
+                    raise ProbeError(f"{path}: forbidden key {here} (prompt-rules owns no model match)")
+                walk(item, here)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                walk(item, f"{prefix}[{index}]")
+
+    walk(data)
+    prose = data.get("readable_prose")
+    rule = prose.get("rule") if isinstance(prose, dict) else None
+    reminder = prose.get("reminder") if isinstance(prose, dict) else None
+    if not isinstance(rule, str) or not rule or not isinstance(reminder, str) or not reminder:
+        raise ProbeError(f"{path}: readable_prose.rule and readable_prose.reminder must be non-empty strings")
+    return rule, reminder
 
 
 def message_texts(item):
@@ -140,7 +163,10 @@ def wait_for_server(proc, port, password):
 def capture_turn(root, args, capture):
     cfg = root / "config/opencode"
     (cfg / "plugins").mkdir(parents=True)
-    shutil.copyfile(PLUGIN, cfg / "plugins" / PLUGIN.name)
+    for name in (PLUGIN.name, "companion-schema.ts", "source-context.ts"):
+        shutil.copyfile(REPO / "plugins" / name, cfg / "plugins" / name)
+    (cfg / "config").mkdir(parents=True)
+    shutil.copyfile(PROMPT_RULES, cfg / "config" / "prompt_rules.json")
     repo_config = json.loads((REPO / "config/opencode.json").read_text(encoding="utf-8"))
     model = repo_config["providers"]["openai"]["models"][MODEL]
     base_url = f"http://{HOST}:{capture.server_port}/openai/v1"
@@ -205,7 +231,7 @@ def capture_turn(root, args, capture):
 #   id=oc-prose-probe@main,
 #   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Runs a throwaway OpenCode GPT turn into a loopback recorder and checks both supported wire locations for the plugin rule and the late user reminder without using the live service or any login.,
+#   comment=Runs a throwaway OpenCode GPT turn into a loopback recorder, reading the rule and reminder from config/prompt_rules.json, and checks both supported wire locations for that rule and the late user reminder without using the live service or any login.,
 # ]
 def main():
     """Report one pass or failure line and clean up unless captures were requested."""
@@ -226,9 +252,7 @@ def main():
         with socket.socket() as sock:
             sock.bind((HOST, args.port))  # Do not send even a readiness request to a port already in use.
 
-        source = PLUGIN.read_text(encoding="utf-8")
-        rule = plugin_text(source, "READABLE_PROSE_RULE")
-        reminder = plugin_text(source, "READABLE_PROSE_REMINDER")
+        rule, reminder = load_prompt_rules()
         root = Path(tempfile.mkdtemp(prefix="oc-prose-"))
         with ThreadingHTTPServer((HOST, args.capture_port), CaptureHandler) as capture:
             capture.captures = queue.Queue()

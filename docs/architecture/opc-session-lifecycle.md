@@ -57,7 +57,11 @@ stays `unknown`/`None`. Its single-rule companions are:
 - `session_card.effective_phase(card, watched_count=…)` is the sole owner of the
   `done` + owned-watches → `waiting` promotion.
 - `session_card.lifecycle_state(card, archived=…, fresh_socket_gone=…)` is the sole
-  card/1 lifecycle truth table, and `rules.session_state` delegates to it. It includes
+  card/1 lifecycle truth table, and `rules.session_state` delegates to it. H19's K1 latch
+  ordering keeps unknown ownership (`process == 'unknown'` while `forgotten` is falsy) and
+  stale observation (`_not_current`) fail-closed `(None, None)` strictly before the
+  `operator_force_closed` and `archived` endings, while an alive or draining process whose
+  work phase is unknown still reads `('open', None)`. It includes
   A1 Fix 1: an unspawned Claude `launch_failed` (`generation == 0`, `has_run_dir` not
   `True`) reads `ended/launch_failed`, and an absent unoccupied Neon `done`/`attention`
   card with `native_id is None` reads `ended/no_native_id`.
@@ -68,6 +72,21 @@ stays `unknown`/`None`. Its single-rule companions are:
   schedules, advisories, never-started jobs and holds. It bypasses only scheduled
   recovery, background waits and the settlement/grace clock. Database/RPC `force`
   remains distinct from the historical card mode `forced`.
+
+**Closed structured reasons (H19).** Every live reason is one closed object
+`{'code', 'subtype', 'detail'}` built only by `session_card.reason_obj`: `code` is a member
+of `SEND_CODES`, `CLOSE_CODES`, `CLOSE_ELIGIBILITY_CODES`, `BLOCK_CODES` or `DIAG_CODES`
+by call site and never carries a colon; `subtype` is the optional closed parameter
+(`own_turn`, `background_level_unknown`); `detail` is a small JSON value. A `card/1` item's
+key is the 3-slot `[subject, generation, {'code', 'subtype'}]`; `phase_reason_codes`
+produces the structured `DIAG_CODES` reasons that `phase_reasons` renders into display
+prose; the `_REASON` regex is deleted; and `normalize_legacy_reason` /
+`normalize_legacy_item` are isolated to reading pre-cutover historical snapshots, forbidden
+on every live path by the C23 static guards in `scripts/test_engine_guards.py`. A close
+projects `collection_blocked` as `{'code': 'collection_blocked', 'subtype': <code>,
+'detail': None}`, and `engine/meta/closes.py:_seed` starts its one-shot seed readback on one
+structured `ReasonObj` with `code == 'advisory'` and `subtype == 'background_level_unknown'`,
+never on a colon-string equality.
 
 Unknown is never idle: a missing or malformed card, a non-current writer
 (`writer.stalled`/`writer.behind`), or `silent`/`not_offered`/`not_indexed` backend
@@ -82,7 +101,7 @@ watches stays live while unknown cards and silent feeds stay excluded.
 flowchart LR
     TOML["config/session_kinds.toml"] --> SK["session_kinds.catalog() · _DEFAULT_RAW fast path · MappingProxyType"]
     SK -->|"1 stat / worked_at"| RULES["engine/meta/rules.py · program_work / worked_at / program_status / session_state"]
-    CW["claude_headless/card_writer.py · claude_card (+has_run_dir)"] --> SC["session_card.py · LIVE_PHASES · effective_phase · lifecycle_state · collection_bound · assess (13 facts)"]
+    CW["claude_headless/card_writer.py · claude_card (+has_run_dir)"] --> SC["session_card.py · LIVE_PHASES · effective_phase · lifecycle_state (unknown ownership fails closed before force-close and archived) · collection_bound · assess (13 facts) · reason_obj · phase_reason_codes · closed SEND/CLOSE/BLOCK/DIAG code sets"]
     SC --> RULES
     RULES --> META["engine/meta · Meta.programs / _program_view / _session_view / _lifecycle_fix1_reclassify"]
     META --> ROOM["engine/room.py (Store.reader only) · programs / program(running=) / sessions(running=) / session(+accounting_owner,+assess) / holds / health"]
@@ -116,8 +135,10 @@ fields, and `session_card.prompt_drift_of(card)` is the one reader of the launch
 deterministic JSON at `CONTEXT_MAX_BYTES = 512`; `card_writer._claude_context` sums input +
 cache read + cache creation (output excluded), while `_neon_context` projects Neon's report,
 forces `cache_creation = 0`, and flips compaction to `state = 'unknown'`. `lifecycle_state`
-is the 13-step orthogonal table: an alive or draining process reads `('open', None)` before
-any `ph == 'unknown'` check, and `_not_current` reads `(None, None)`. `may_close(mode='handover')`
+is the 13-step orthogonal table: unknown ownership (`process == 'unknown'` while `forgotten`
+is falsy) and `_not_current` read `(None, None)` before the `operator_force_closed` and
+`archived` endings, while an alive or draining process with unknown work reads
+`('open', None)`. `may_close(mode='handover')`
 admits a retired Conductor's lingering waits, stale retired own turn and historically
 compacted pre-invocation receipts while an active non-retired turn stays protected.
 `catalog/cards.py:CARD_FORMAT = 5` makes the warm restart restage `card1.context`; the
@@ -196,15 +217,18 @@ futures, bounded 64-row pages at a time, and never waits for a native exit.
 Automatic admission requires a current witness, complete work
 (`assessment.work.settled`), the class grace, no holds, watches or active close.
 An ineligible resident session whose code has a `collection_bound` is projected
-as `collection_blocked:<code>` with that bound, never `stalled:<code>`; a code
+as the structured reason `{'code': 'collection_blocked', 'subtype': <code>, 'detail': None}`
+with that bound, never a `stalled` item; a code
 with its own item and an unknown witness are left to their owners. A current
 card with unknown work can have no cached lifecycle value on a cold
 index. The bounded candidate page includes those unread lifecycle rows for
 honest collection diagnostics, without inferring settlement or bypassing the
 pure admission gates. A never-tasked
-Claude session whose only blocker is `background_level_unknown` gets one
-`Door.seed_readback` per work revision (at most four per pass), taking no
-termination slot. At 60 seconds a wedged teardown becomes `close_stuck` and
+Claude session whose only blocker is the one structured `ReasonObj`
+`{'code': 'advisory', 'subtype': 'background_level_unknown', 'detail': None}` gets one
+`Door.seed_readback` per work revision when `Close._seed`'s other guards hold (at most four
+per pass), taking no termination slot, and never through a colon-string equality. At 60
+seconds a wedged teardown becomes `close_stuck` and
 frees its slot; outstanding release after 300 seconds becomes `release_stuck`.
 Release completes only after witnessed absence, an empty checklist and a
 witnessed `released_at`. Witness `watches` is normalized to stored `syncer_watch`.
@@ -241,7 +265,7 @@ after admission. An OpenCode session settles logically in every non-handover
 mode, with no shell deletion; only `handover` retires its shells, and
 `oc_launch` post-bind calls that retirement directly.
 An already-absent exact generation also durably ends its obsolete host
-collector `stalled:*` causes through the existing item owner. Meta's normal
+collector items whose structured reason has `code == 'stalled'` through the existing item owner. Meta's normal
 card intake then clears inherited stayed watch rows instead of reopening an
 unclosable cause. This sends no OS signal, changes no other generation's
 causes, and does not migrate the retained legacy wrappers.
@@ -299,8 +323,8 @@ Those paths keep their host-side native effects and write no `meta_session_close
 row; `Close.step` refuses automatic or handover admission for a card already
 `closing`, so they are a compatibility boundary rather than a second authority.
 
-Sources: `scripts/engine/meta/closes.py:Close,Close.step,health_summary`;
-`scripts/session_card.py:may_close,collection_bound`; `scripts/engine/keeper.py:_close_pass`;
+Sources: `scripts/session_card.py:may_close,collection_bound,reason_obj,phase_reason_codes,SEND_CODES,CLOSE_CODES,CLOSE_ELIGIBILITY_CODES,BLOCK_CODES,DIAG_CODES,lifecycle_state`;
+`scripts/engine/meta/closes.py:Close,Close.step,health_summary,_seed`; `scripts/engine/keeper.py:_close_pass`;
 `scripts/engine/door.py:Door.close_session,Door.retire_session,Door.begin_close`;
 `scripts/claude_headless/host.py:Host.close_session,Host.seed_readback`;
 `scripts/claude_headless/antigravity.py:Runtime.close`;
@@ -375,7 +399,7 @@ flowchart TD
 | Who decides `only_if_idle` admission | `session_card.may_send` over `claude_card` in `NativeSession.send` (N1); caller `claude_gate` | `session_card.may_send` over `neon_card` via `idle_blocker`, linearized in `Native.writer()`'s synchronous `pre_write_gate()` (zero `await`s before `stdin.write`); caller `agy_gate` | OpenCode's server admits; `run_opencode`'s own refusals are policy (an idle worker), never turn state |
 | A mid-turn message | admitted as a steer (`steer=True, only_if_idle=False`, native queue, next tool step); `only_if_idle=True` refuses `own_turn` | refused `own_turn` (`turn.state == 'in_progress'`) | admitted (`delivery: steer`, next step boundary) |
 | A background wait after the model's turn | admitted (`primary_turn_open` is false -> `turn.state == 'idle'`, episode closed) | `NEON_BG_PROMPT_SUPPORTED = True`: an idle own turn with consumed inputs and background work can admit another prompt while an earlier RPC remains open; wake/retry/readiness/currency gates still apply. An explicit `bg_prompt_supported=False` retains `bg_rpc_open`, but is not the default | admitted |
-| A wedged open episode with no background work | refused `episode_open` | refused `episode_open` (never `own_turn`; the close side projects `collection_blocked:own_turn` with `collection_bound`, 900 s quiet or 10 800 s busy, and writes no `stalled:` item) | n/a |
+| A wedged open episode with no background work | refused `episode_open` | refused `episode_open` (never `own_turn`; the close side projects the structured reason `{'code': 'collection_blocked', 'subtype': 'own_turn'}` with `collection_bound`, 900 s quiet or 10 800 s busy, and writes no `stalled` item) | n/a |
 | An unconsumed input | refused `pending_input` (`unconsumed_inputs > 0`, fail-closed on legacy cards lacking `unconsumed_inputs`) | refused `pending_input` (`unconsumed_inputs > 0` or `episode.consumed is False`, fail-closed on pre-H4 cards/records) | queued |
 | Pre-write wake or exit race | refused pre-input inside `command_lock` | caught by `Native.writer()`'s synchronous `pre_write_gate()` after the final `durable()` with zero `await`s before `stdin.write(raw)`: rolls back `receipt` & `control` (`not admitted, write_intent=False, possible_write=False`), writes zero stdin bytes, raises typed `SendBusy` (`own_turn`/`gone`/`closing`), and re-admits exact-match retries cleanly | n/a |
 
