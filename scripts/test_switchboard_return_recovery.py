@@ -47,6 +47,13 @@ def completed(user="input-A", idle="idle-A"):
         "idle": {"id": idle, "type": "idle"}})
 
 
+def native_turn_seam(monkeypatch, lab):
+    """U1's real seat-return owner reads the shared turn adapter, not the retired ``oc_seat.wait_phase``: the seam is
+    ``seat_turn.turn_end`` (the same one positional target) and it answers the test's current ``lab.turn``."""
+    import seat_turn
+    monkeypatch.setattr(seat_turn, "turn_end", lambda target, **kw: lab.turn)
+
+
 def _migrated_relay_series(lab, *, ended: float):
     """One migrated relay series in the lab's own store, written through its typed owner (never a JSON file)."""
     from engine.relay import schema as relay_schema
@@ -328,7 +335,7 @@ def test_p4chk_05_authored_input_beats_two_agreeing_later_reads(lab, monkeypatch
     watch = lab.arm(input_id="input-X")
     lab.turn = completed("input-Y", "idle-Y")
     monkeypatch.setattr(B, "seat_return_evidence", REAL_SEAT_EVIDENCE)
-    monkeypatch.setattr("oc_seat.wait_phase", lambda session: ("done", lab.turn.evidence["messages"], "Own idle."))
+    native_turn_seam(monkeypatch, lab)
     monkeypatch.setattr("oc_client.oc_get", lambda path: {"time": {"created": 1000}})
     lab.policy = {}
     owner = lab.owner(watch, REAL_SEAT_EVIDENCE("ses_worker", program=P)["return_id"])
@@ -346,7 +353,7 @@ def test_p4chk_06_snapshot_precedes_identity_and_replay_keeps_clock(lab, monkeyp
     watch = lab.arm()
     seen = []
     real_owner = REAL_SEAT_EVIDENCE
-    monkeypatch.setattr("oc_seat.wait_phase", lambda session: ("done", lab.turn.evidence["messages"], "Own idle."))
+    native_turn_seam(monkeypatch, lab)
     monkeypatch.setattr("oc_client.oc_get", lambda path: {"time": {"created": 1000}})
 
     def owner(session, *, program):
@@ -379,7 +386,7 @@ def test_p4chk_06_snapshot_precedes_identity_and_replay_keeps_clock(lab, monkeyp
 def replay_native_episode(lab, monkeypatch):
     watch = lab.arm()
     monkeypatch.setattr(B, "seat_return_evidence", REAL_SEAT_EVIDENCE)
-    monkeypatch.setattr("oc_seat.wait_phase", lambda session: ("done", lab.turn.evidence["messages"], "Own idle."))
+    native_turn_seam(monkeypatch, lab)
     monkeypatch.setattr("oc_client.oc_get", lambda path: {"time": {"created": 1000}})
     route = lab.event()
     with monkeypatch.context() as m:
