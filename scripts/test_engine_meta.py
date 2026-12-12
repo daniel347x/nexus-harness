@@ -19,10 +19,10 @@ T0 = 1_800_000_000.0
 
 def test_w1_f1_historical_lifecycle_projects_before_step_and_reclassifies_once():
     from fixtures.w1_fixtures import make_card1, make_meta_store
-    cards = [make_card1("cc-unspawned", owner_gone=True, generation=0,
+    cards = [make_card1("cc-0a0a0a0a-0a0a-4a0a-8a0a-000000000001", owner_gone=True, generation=0,
                         faults=[{"code": "launch_failed", "detail": {}}]),
-             make_card1("agy-4540416c", owner_gone=True, native_id=None),
-             make_card1("agy-resumable", owner_gone=True, native_id="native-ok")]
+             make_card1("agy-4540416c-0b0b-4b0b-8b0b-000000000002", owner_gone=True, native_id=None),
+             make_card1("agy-0c0c0c0c-0c0c-4c0c-8c0c-000000000003", owner_gone=True, native_id="native-ok")]
     store = make_meta_store(sessions=cards)
     with store.write("meta") as tx:
         for c in cards:
@@ -30,14 +30,14 @@ def test_w1_f1_historical_lifecycle_projects_before_step_and_reclassifies_once()
         index.set_cursor(tx, "sessions.lifecycle6", "done", now=T0)
     _, feeds, _ = build(registry=[])
     meta = Meta(store, feeds=feeds, clock=lambda: T0)
-    assert meta.session("cc-unspawned", index_only=True).lifecycle_state == "ended"
-    assert meta.session("cc-unspawned", index_only=True).end_reason == "launch_failed"
-    assert meta.session("agy-4540416c", index_only=True).lifecycle_state == "ended"
-    assert index.session(store, "agy-4540416c")["state"] == "closed"
+    assert meta.session("cc-0a0a0a0a-0a0a-4a0a-8a0a-000000000001", index_only=True).lifecycle_state == "ended"
+    assert meta.session("cc-0a0a0a0a-0a0a-4a0a-8a0a-000000000001", index_only=True).end_reason == "launch_failed"
+    assert meta.session("agy-4540416c-0b0b-4b0b-8b0b-000000000002", index_only=True).lifecycle_state == "ended"
+    assert index.session(store, "agy-4540416c-0b0b-4b0b-8b0b-000000000002")["state"] == "closed"
     assert meta.step(T0)["errors"] == []
-    for sid, reason in (("cc-unspawned", "launch_failed"), ("agy-4540416c", "no_native_id")):
+    for sid, reason in (("cc-0a0a0a0a-0a0a-4a0a-8a0a-000000000001", "launch_failed"), ("agy-4540416c-0b0b-4b0b-8b0b-000000000002", "no_native_id")):
         assert (index.session(store, sid)["state"], index.session(store, sid)["end_reason"]) == ("ended", reason)
-    assert index.session(store, "agy-resumable")["state"] == "closed"
+    assert index.session(store, "agy-0c0c0c0c-0c0c-4c0c-8c0c-000000000003")["state"] == "closed"
     assert index.cursors(store)["sessions.lifecycle_a1_fix1"]["cursor"] == "done"
     versions = {c["id"]: index.session(store, c["id"])["version"] for c in cards}
     statements = []
@@ -50,7 +50,7 @@ def test_w1_f1_historical_lifecycle_projects_before_step_and_reclassifies_once()
 def test_w1_f1_reclassification_resumes_committed_cursor_after_crash(monkeypatch):
     import engine.meta as module
     from fixtures.w1_fixtures import make_card1, make_meta_store
-    store = make_meta_store(sessions=[make_card1(f"agy-{n}", owner_gone=True, native_id=None) for n in range(3)])
+    store = make_meta_store(sessions=[make_card1(f"agy-0d0d0d0d-0d0d-4d0d-8d0d-{n:012d}", owner_gone=True, native_id=None) for n in range(3)])
     with store.write("meta") as tx:
         tx.execute("UPDATE meta_sessions SET state='closed', end_reason=NULL, ended_at=NULL")
         index.set_cursor(tx, "sessions.lifecycle6", "done", now=T0)
@@ -70,14 +70,14 @@ def test_w1_f1_reclassification_resumes_committed_cursor_after_crash(monkeypatch
     monkeypatch.setattr(index, "set_cursor", cursor)
     with pytest.raises(RuntimeError, match="simulated keeper crash"):
         meta.step(T0)
-    assert index.cursors(store)["sessions.lifecycle_a1_fix1"]["cursor"] == "agy-0"
-    first_version = index.session(store, "agy-0")["version"]
-    assert index.session(store, "agy-1")["state"] == "closed"
+    assert index.cursors(store)["sessions.lifecycle_a1_fix1"]["cursor"] == "agy-0d0d0d0d-0d0d-4d0d-8d0d-000000000000"
+    first_version = index.session(store, "agy-0d0d0d0d-0d0d-4d0d-8d0d-000000000000")["version"]
+    assert index.session(store, "agy-0d0d0d0d-0d0d-4d0d-8d0d-000000000001")["state"] == "closed"
     monkeypatch.setattr(index, "set_cursor", original)
     assert meta.step(T0 + 5)["errors"] == []
     assert index.cursors(store)["sessions.lifecycle_a1_fix1"]["cursor"] == "done"
-    assert index.session(store, "agy-0")["version"] == first_version
-    assert all(index.session(store, f"agy-{n}")["state"] == "ended" for n in range(3))
+    assert index.session(store, "agy-0d0d0d0d-0d0d-4d0d-8d0d-000000000000")["version"] == first_version
+    assert all(index.session(store, f"agy-0d0d0d0d-0d0d-4d0d-8d0d-{n:012d}")["state"] == "ended" for n in range(3))
 
 
 def test_w1_f1_program_execution_excludes_retired_conductor_and_shared_listing(monkeypatch):
@@ -152,25 +152,25 @@ def test_w1_lifecycle_backfill_is_bounded_once_and_preserves_state_at():
     meta, feeds, clock = build(registry=[])
     store = meta.store
     store.schema(index.SCHEMA_NAME, index.SCHEMA[:5])
-    card1 = make_card1("cc-quiet", owner_gone=True, lifetime_class="conductor")
+    card1 = make_card1("cc-0e0e0e0e-0e0e-4e0e-8e0e-000000000004", owner_gone=True, lifetime_class="conductor")
     with store.write("meta") as tx:
         tx.execute("INSERT INTO meta_sessions(id,backend,socket,phase_at,updated_at,facts) VALUES (?,?,?,?,?,?)",
-                   ("cc-quiet", "claude", "abc123", T0 - 10, T0 - 5, index.dump({"card1": card1})))
+                   ("cc-0e0e0e0e-0e0e-4e0e-8e0e-000000000004", "claude", "abc123", T0 - 10, T0 - 5, index.dump({"card1": card1})))
         tx.execute("INSERT INTO meta_sessions(id,backend,updated_at,facts) VALUES (?,?,?,?)",
-                   ("cc-unknown", "claude", T0 - 5, index.dump({"card1": make_card1("cc-unknown", phase="unknown")})))
+                   ("cc-0f0f0f0f-0f0f-4f0f-8f0f-000000000005", "claude", T0 - 5, index.dump({"card1": make_card1("cc-0f0f0f0f-0f0f-4f0f-8f0f-000000000005", phase="unknown")})))
         tx.execute("INSERT INTO meta_sessions(id,backend,updated_at,facts) VALUES (?,?,?,?)",
-                   ("cc-cardless", "claude", T0 - 5, "{}"))
+                   ("cc-1a1a1a1a-1a1a-4a1a-8a1a-000000000006", "claude", T0 - 5, "{}"))
     assert meta.step(T0)["errors"] == []
-    row = index.session(store, "cc-quiet")
+    row = index.session(store, "cc-0e0e0e0e-0e0e-4e0e-8e0e-000000000004")
     assert row["state"] == "closed" and row["state_at"] == T0 - 10
     assert row["state_source"]["stale"] is True
     assert row["socket"] == "[ap:ABC123]"
-    for sid in ("cc-unknown", "cc-cardless"):
+    for sid in ("cc-0f0f0f0f-0f0f-4f0f-8f0f-000000000005", "cc-1a1a1a1a-1a1a-4a1a-8a1a-000000000006"):
         unknown = index.session(store, sid)
         assert unknown["state"] is unknown["state_at"] is unknown["state_source"] is None
     version = row["version"]
     assert meta.step(T0 + 5)["errors"] == []
-    again = index.session(store, "cc-quiet")
+    again = index.session(store, "cc-0e0e0e0e-0e0e-4e0e-8e0e-000000000004")
     assert again["version"] == version
     assert {k: again[k] for k in LIFECYCLE_COLUMNS} == {k: row[k] for k in LIFECYCLE_COLUMNS}
 
@@ -178,16 +178,16 @@ def test_w1_lifecycle_backfill_is_bounded_once_and_preserves_state_at():
 def test_w1_session_state_truth_table_without_held_k1():
     from fixtures.w1_fixtures import make_card1
     assert rules.SESSION_STATES == ("starting", "open", "closed", "ended")
-    for runtime, sid in (("claude", "cc-one"), ("opencode", "ses_one"), ("neon", "agy-one")):
+    for runtime, sid in (("claude", "cc-2b2b2b2b-2b2b-4b2b-8b2b-000000000007"), ("opencode", "ses_one"), ("neon", "agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008")):
         for phase, want in (("starting", "starting"), ("running", "open"), ("waiting", "open"),
                             ("recovering", "open"), ("unknown", None), ("gone", "ended")):
             card1 = make_card1(sid, runtime=runtime, phase=phase)
             assert rules.session_state(card1)[0] == want, (runtime, phase)
-    closed = make_card1("agy-one", owner_gone=True)
+    closed = make_card1("agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008", owner_gone=True)
     assert rules.session_state(closed) == ("closed", None)
     assert rules.session_state(closed, fresh_socket_gone=True) == ("ended", "fresh_socket_gone")
     assert rules.session_state(closed, archived=True) == ("ended", "archived")
-    trimmed = make_card1("agy-one", forgotten=True, decider={"kind": "history", "ref": None, "attested": False})
+    trimmed = make_card1("agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008", forgotten=True, decider={"kind": "history", "ref": None, "attested": False})
     assert rules.session_state(trimmed) == ("ended", "trimmed")
 
 
@@ -204,8 +204,8 @@ def test_w1_lifecycle_transition_retains_prior_state_on_unknown():
     ended = _lifecycle({**row, "facts": {"card1": make_card1("ses_one", forgotten=True)}},
                        prior=first, now=T0 + 3)
     assert ended["state_at"] == ended["ended_at"] == T0 + 3
-    collected = _lifecycle({"id": "cc-quiet", "backend": "claude",
-                            "facts": {"card1": make_card1("cc-quiet", owner_gone=True),
+    collected = _lifecycle({"id": "cc-0e0e0e0e-0e0e-4e0e-8e0e-000000000004", "backend": "claude",
+                            "facts": {"card1": make_card1("cc-0e0e0e0e-0e0e-4e0e-8e0e-000000000004", owner_gone=True),
                                       "close_reason": "collected"}}, now=T0)
     assert collected["decider"]["kind"] == "collector"
 
@@ -226,19 +226,20 @@ def test_k1_shared_card_fixture_forwards_optional_latch():
     from fixtures.w1_fixtures import make_card1
     latch = {"decider": {"kind": "manager", "ref": None, "attested": True},
              "generation": 1, "mode": "forced", "at": T0}
-    assert make_card1("agy-one", operator_force_closed=latch)["operator_force_closed"] == latch
-    assert "operator_force_closed" not in make_card1("agy-one")
+    assert make_card1("agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008", operator_force_closed=latch)["operator_force_closed"] == latch
+    assert "operator_force_closed" not in make_card1("agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008")
 
 
 def test_k1_session_state_latch_is_after_unknown_and_before_other_endings():
     from fixtures.w1_fixtures import make_card1
     latch = {"decider": {"kind": "dan", "ref": None, "attested": True},
              "generation": 1, "mode": "forced", "at": T0}
-    card1 = {**make_card1("agy-one", forgotten=True), "operator_force_closed": latch}
+    card1 = {**make_card1("agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008", forgotten=True), "operator_force_closed": latch}
     assert rules.session_state(card1, archived=True) == ("ended", "force_closed")
     assert rules.session_state(card1, fresh_socket_gone=True) == ("ended", "fresh_socket_gone")
-    unknown = {**make_card1("agy-one", phase="unknown"), "operator_force_closed": latch}
+    unknown = {**make_card1("agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008", phase="unknown"), "operator_force_closed": latch}
     assert rules.session_state(unknown) == (None, None)
+    assert rules.session_state({**card1, "writer": {"stalled": True}}) == (None, None)
     assert rules.session_state({**card1, "format": "card/old"}) == (None, None)
 
 
@@ -315,6 +316,16 @@ def build(*, registry=None, note=QUICK_NOTE, children=None, **meta_kw):
          "registry": registry if registry is not None else
          [{"number": 1, "execution": {"backend": "claude", "id": C1}}],
          "children": children or []})
+    # W4-A: ``seats_tenures`` is the one tenure authority and the index reads it (``tenures_for`` and
+    # ``tenures_by_program``), never the root's human mirror: a case's records registry rows are seeded there, as a
+    # pre-cutover root's rows were backfilled.
+    reg = feeds["records"].roots[P]["registry"]
+    if reg:
+        from engine.seats import tenures as seated
+        from fixtures.w1_fixtures import put_tenures
+        seated.ensure(store)
+        with store.write("seats") as tx:
+            put_tenures(tx, P, reg, now=T0)
     clock = {"now": T0}
     meta = Meta(store, None, feeds=feeds, clock=lambda: clock["now"], **meta_kw)
     return meta, feeds, clock
@@ -330,13 +341,14 @@ def _registry_rows_are_the_authority(monkeypatch):
 
     def read(self, *, scope=None, session=None, role=None):
         rows = real(self, scope=scope, session=session, role=role)
-        if rows:
-            return rows
-        out = []
         records = (getattr(self, "feeds", None) or {}).get("records")
         if getattr(records, "registry_silent", False):
-            return []
+            return rows
+        stored = {row["scope"] for row in real(self)}     # per scope: the store's own rows win
+        out = []
         for handle, root in (getattr(records, "roots", {}) or {}).items():
+            if f"program:{handle}" in stored:
+                continue
             if not isinstance(root, dict):
                 continue
             for row in root.get("registry") or []:
@@ -359,7 +371,7 @@ def _registry_rows_are_the_authority(monkeypatch):
                             "authority": row.get("authority"), "entry_action": row.get("entry_action"),
                             "human_present": row.get("human_present"), "model": execution.get("model"),
                             "variant": execution.get("variant")})
-        return [row for row in out if role is None or row["role"] == role]
+        return rows + [row for row in out if role is None or row["role"] == role]
 
     monkeypatch.setattr(Meta, "_read_seats_tenures", read)
 
@@ -390,6 +402,36 @@ def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0, history=
         with store.write("seats") as tx:
             for handle, rows in tenures.items():
                 put_tenures(tx, handle, rows, now=now)
+    elif "records" not in silent:
+        # W4-A: a case that describes a program by its records feed (no ``tenures=``) has those registry rows in the
+        # authority too, since the index reads ``seats_tenures`` and never the mirror. Each row keeps its own state
+        # (``running``/``open`` is open, ``stopped``/``ended`` is ended), which is what the authority reads.
+        from engine.seats import tenures as seated
+        from fixtures.w1_fixtures import put_tenures
+        seeded = {rules.program_handle(h) or h: r["registry"] for h, r in (roots or {}).items()
+                  if isinstance(r, dict) and r.get("registry")}
+        if seeded:
+            seated.ensure(store)
+            for handle, rows in seeded.items():
+                with store.write("seats") as tx:
+                    put_tenures(tx, handle, rows, now=now)
+                    # ``put_tenures`` opens only the newest bound row overall; the schema allows one open Conductor
+                    # per program, and a case's registry rows carry their own state: the newest row that is not
+                    # stopped/ended is open, every other bound row ended.
+                    bound = []
+                    for row in rows:
+                        execution = row.get("execution") if isinstance(row.get("execution"), dict) else {}
+                        sid = row.get("session") or execution.get("id") or row.get("opencode_session_id")
+                        if str(sid or "").strip() in ("", "null", "~"):
+                            continue
+                        live = str(row.get("state") or "").strip().lower() not in ("stopped", "ended")
+                        bound.append((int(row.get("number") or 0), sid, live))
+                    newest_live = max((number for number, _, live in bound if live), default=None)
+                    for number, sid, live in bound:
+                        opened = live and number == newest_live
+                        tx.execute("UPDATE seats_tenures SET state=?, ending=? WHERE scope=? AND session=?",
+                                   ("open" if opened else "ended", None if opened else "unknown_backfill",
+                                    f"program:{handle}", sid))
 
     def down(*_, **__):
         raise ConnectionError("this source is down")
@@ -692,7 +734,7 @@ def test_a_sessions_conductor_number_and_parent_are_metas_answers_for_the_apps_t
     got = {sid: (v.program, v.conductor_n, v.started_by) for sid, v in views.items()}
     assert got == {C1: (P, 1, LAUNCHER), C2: (P, 2, None), C3: (P, 3, None), W1: (P, 2, C2), H1: (P, 2, W1),
                    W2: (P, None, None), "ses_seat": (P, 1, C1), "ses_never": (None, None, None)}
-    assert rules.conductor_number({"id": "cc-9", "title": f"{P}-009 · Demo", "role": "conductor"}) is None
+    assert rules.conductor_number({"id": "cc-4d4d4d4d-4d4d-4d4d-8d4d-000000000009", "title": f"{P}-009 · Demo", "role": "conductor"}) is None
     assert (meta.session(H1).conductor_n, meta.session(H1).started_by) == (2, W1)     # question 1 alone: the same
 
 
@@ -782,7 +824,9 @@ def test_sources_that_disagree_become_a_problem_never_a_silent_pick():
     assert "conflicting registry bindings" in " ".join(meta.session(C1).problems)
     assert meta.session(C1).program is None                      # never a pick between the two
     sock = meta.socket("[ap:SOCKX1]")
-    assert sock.program is None and "name different programs" in sock.problems[0]
+    assert sock.program is None
+    assert sock.problems[0]["code"] == "conflicting_programs"
+    assert "name different programs" in sock.problems[0]["detail"]["message"]
 
 
 def test_one_ladder_on_both_paths_an_unstamped_registry_bound_session_is_a_member():
@@ -1027,6 +1071,10 @@ def test_a_journal_line_re_reads_the_registry_and_the_socket_once():
     start = meta.changes().cursor
     f["records"].sockets["[ap:SOCK01]"] = {"name": socket_name("SOCK01", "build", 1), "note": "task\n## Result\nok"}
     f["records"].roots[P]["registry"].append({"number": 2, "execution": {"backend": "claude", "id": C2}})
+    from fixtures.w1_fixtures import put_tenures
+    with meta.store.write("seats") as tx:                 # the authority follows the registry the root now carries
+        tx.execute("DELETE FROM seats_tenures WHERE scope=?", (f"program:{P}",))
+        put_tenures(tx, P, f["records"].roots[P]["registry"], now=T0 + 5)
     f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "sock-uuid", "parent": None})
     f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "sock-uuid", "parent": None})
     f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "root-uuid", "parent": None})
@@ -1040,6 +1088,31 @@ def test_a_journal_line_re_reads_the_registry_and_the_socket_once():
 
 
 QUICK_RESULT = ("```yaml\npolicy:\n  profile: quick\nquick_state:\n  state: running\n  result: '[ap:SOCK01]'\n```\n")
+
+
+def test_program_view_checks_conductor_membership_against_seats_tenures_not_the_two_row_mirror():
+    """A1: a program's Conductor membership is the ``seats_tenures`` authority, never the root's two-row human
+    mirror. A historical Conductor bound there but absent from the mirror is not reported as a warning, and its own
+    member session is not spilled into ``support``; an id nothing binds still warns."""
+    unknown = "cc-99999999-0000-0000-0000-000000000099"
+    mirror = _claude_rows((2, C2, "running"), (3, C3, "running"))
+    meta, f, _ = build(registry=mirror)
+    from fixtures.w1_fixtures import put_tenures
+    with meta.store.write("seats") as tx:            # the authority keeps every Conductor; the mirror keeps two rows
+        put_tenures(tx, P, [{"number": 1, "session": C1, "state": "ended",
+                             "started_at": T0 - 1000, "ended_at": T0 - 500}], now=T0)
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", role="conductor", labels={"kind": "conductor"}))
+    f["opencode"].write({"id": "ses_member_c1", "title": "a member naming -001",
+                         "time": {"created": T0 * 1000, "updated": T0 * 1000},
+                         "metadata": {"program": P, "kind": "seat", "conductor_sid": C1, "conductor_n": 1}})
+    f["opencode"].write({"id": "ses_member_zz", "title": "a member naming nobody",
+                         "time": {"created": T0 * 1000, "updated": T0 * 1000},
+                         "metadata": {"program": P, "kind": "seat", "conductor_sid": unknown, "conductor_n": 9}})
+    assert meta.step(T0)["errors"] == []
+    view = meta.program(P)
+    assert not any(f"names a Conductor {C1}" in problem for problem in view.problems)
+    assert C1 not in view.support
+    assert any(f"names a Conductor {unknown} the registry lacks" in problem for problem in view.problems)
 
 
 def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_step_re_reads():
@@ -1285,7 +1358,7 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
     # Docket; the coarse lifecycle facts (U05, [ap:E7O4O0] §3.3) are the state machine's records: the inbox's log shows
     # none of them (oc_inbox_agent.RECORD_ONLY: render_journal answers None), so nothing new reaches the Manager; nor
     # the hold step's acts and orphan (P3 [ap:Y1I5DT] E1.5: hold.admitted, released, refused, orphaned)
-    records = {"pause.changed", "session.closed", "session.captured", "session.forgotten",
+    records = {"pause.changed", "session.closed", "session.captured", "session.forgotten", "session.context",
                "hold.admitted", "hold.released", "hold.refused", "hold.orphaned",
                # W4-E's change signals (program.changed, tenure.changed, session.changed) are RECORD_ONLY: meta changes
                # and the App followers read them, the Manager's inbox log shows none.
@@ -1295,7 +1368,12 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
     # records of their own tables, never inbox-log lines (render_journal answers None for each).
     not_lines = {"alloc.policy_changed", "alloc.look_recorded", "mail.sent", "mail.delivered", "mail.withdrawn",
                  "mail.returned", "mail.held", "mail.resolved", "mail.answered", "mail.handover_opened",
-                 "mail.handover_resolved", "review_presentation_retry", "strand.recorded"}
+                 "mail.handover_resolved", "review_presentation_retry", "strand.recorded",
+                 # the Docket's and the program record's own records: their tables and the Desk's card carry them,
+                 # never the Manager's inbox log (render_journal answers None for each, as for the mail kinds above).
+                 "decision.opened", "decision.answered", "decision.applied", "decision.closed",
+                 "decision.resume_paid", "prog.sealed", "prog.reopened", "prog.record_changed",
+                 "prog.seal_request_changed", "prog.wait_changed"}
     assert all(lines.values()) and set(lines) == set(rules_kinds()) - {"steer.arrived", "socket.landed", "seat.halted",
                                                                        "seat.gone", "seat.failed", "seat.rested",
                                                                        "seat.stalled", "seat.waiting",

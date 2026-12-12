@@ -339,8 +339,54 @@ def test_a_promotion_makes_one_commit_of_renames_only(world):
     assert out.commits == 2 and "/quick/" not in out.folder
     move = repo.git("log", "--format=%H", f"{head}..HEAD").split()[-1]
     status = repo.git("show", "--format=", "--name-status", "-M", move).split("\n")
-    assert status and all(line.startswith("R100") for line in status if line)
+    assert status and all(line.startswith("R100") for line in status if line and "manifest.json" not in line)
+    assert {line.split("\t")[-1] for line in status if "manifest.json" in line} == {"manifest.json", out.folder + "/manifest.json"}
     assert "Moved-From: " + first.folder in repo.git("log", "-1", "--format=%B", move)
+
+
+def test_a_promotion_keeps_carried_over_records_and_docks_in_the_manifest(world):
+    """WO-2: promote() commits the remapped manifest, so publish_manifests must carry it forward — never forget
+    the non-live records and docks that are still tracked in Git after they left Workflowy."""
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    program(src)
+    world["ex"].settings.cap = 10                        # chaptered: per-record files and a dock folder
+    src.add(uid(20), "📁 Working notes #wfy-ns--local", parent=uid(1), note="where the work lives")
+    src.add(uid(21), "[ap:HELPER] ⚡ HELPER · H1 · the composer", parent=uid(20), note="found", created=T0 + 300)
+    src.add(uid(31), "[ap:FROZ01] 📨 Steer · finished #frozen", parent=uid(1), created=T0 + 500)
+    first = export(world)
+    assert first.error is None and "/quick/" in first.folder
+    quick = json.loads((repo.path / first.folder / "manifest.json").read_text(encoding="utf-8"))
+    frozen = next(record for record in quick["records"] if record["ap_id"] == "[ap:FROZ01]")
+    helper = next(record for record in quick["records"] if record["ap_id"] == "[ap:HELPER]")
+    dock = next(entry for entry in quick["docks"] if entry["path"].endswith("/working-notes--00000014"))
+    for node_id in (uid(31), uid(20), uid(21)):          # gone from Workflowy: carried over in Git and the manifest
+        src.nodes.pop(node_id)
+    before = repo.head()
+    src.nodes[uid(1)]["note"] = POLICY_FULL
+    src.nodes[uid(1)]["name"] = "[ap:EU5RD2] PROGRAM · Program data on disk: a policy #wfy-ns--local #prog-root"
+    out = export(world)
+    assert out.error is None and out.commits == 2 and "/quick/" not in out.folder
+    made = repo.git("log", "--format=%H", f"{before}..HEAD").split()
+    assert len(made) == 2
+    applied, promotion = made[0], made[1]
+
+    def remap(path: str) -> str:
+        return out.folder + path[len(first.folder):]
+
+    for sha in (promotion, applied):
+        unit = json.loads(repo.git("show", f"{sha}:{out.folder}/manifest.json"))
+        by_path = {record["path"]: record for record in unit["records"]}
+        for old in (frozen, helper):
+            path = remap(old["path"])
+            assert path in by_path and "/quick/" not in path
+            assert by_path[path]["export_state"] == old["export_state"]
+            assert by_path[path]["record_kind"] == old["record_kind"]
+            assert by_path[path]["node_uuid"] == old["node_uuid"]
+        assert [entry["path"] for entry in unit["docks"]] == [remap(dock["path"])]
+        assert unit["folder"] == out.folder and unit["program_profile"] == "full"
+    files = repo.ls_files(out.folder)
+    assert remap(frozen["path"]) in files and remap(helper["path"]) in files   # the files themselves stay
+    assert not repo.ls_files(first.folder)
 
 
 # ----------------------------------------------------------------------------- policy
@@ -620,8 +666,9 @@ def test_commit_artifact_commits_one_folder_and_carries_the_cursor(world, monkey
     sha = ex.commit_artifact(path, title="The design:\n edge cases", reason="oc.sh html land")
     assert sha == repo.head() and commits(repo) == before + 1
     rel = str(path.relative_to(repo.path))
-    assert sorted(repo.git("show", "--format=", "--name-only", sha).split()) == [f"{rel}/index.html",
-                                                                                f"{rel}/pictures/map.svg"]
+    expected = [f"{rel}/index.html", f"{rel}/pictures/map.svg", "manifest.json",
+                rel.split("/artifacts/", 1)[0] + "/manifest.json"]
+    assert sorted(repo.git("show", "--format=", "--name-only", sha).split()) == sorted(expected)
     message = repo.head_message()
     assert message.startswith("RPT001 · HTML report · The design: edge cases\n\n")
     assert f"a  {rel}/index.html" in message and "Reason: oc.sh html land" in message
@@ -688,6 +735,75 @@ def test_commit_artifact_takes_only_an_artifact_folder_inside_the_repository(wor
             ex.commit_artifact(folder, title="x", reason="x")
 
 
+# ----------------------------------------------------------------------------- manifests fail closed
+
+def test_a_pre_manifest_repository_with_export_content_is_refused_not_read_as_empty(world):
+    import oc_export_manifest as M
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    # A genuinely empty repository is the one that still bootstraps.
+    assert ex._load_index() == M.empty_index_manifest(ex._load_index()["updated_at"])
+    with repo.bulk():
+        legacy = "programs/2026/11/28--OLD001--legacy/README.md"
+        repo.write(legacy, b"# [ap:OLD001] A pre-manifest program\n")
+        repo.add([legacy])
+        repo.commit("Pre-manifest export content\n")
+    with pytest.raises(M.ManifestMissingError, match="manifest-backfill"):
+        ex._load_index()
+    # No unit is exported as if the repository were empty: the root manifest would shadow the old units.
+    program(src)
+    out = export(world)
+    assert out.error and "ManifestMissingError" in out.error and "manifest-backfill" in out.error
+    assert not (repo.path / "manifest.json").exists()
+
+
+def test_a_missing_advertised_unit_manifest_is_a_named_migration_error(world):
+    import oc_export_manifest as M
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    program(src)
+    first = export(world)
+    assert first.error is None, first.error
+    with repo.bulk():
+        repo.remove([first.folder + "/manifest.json"])
+        repo.commit("Lose an advertised unit manifest\n")
+    again = export(world)
+    assert again.error and "ManifestMissingError" in again.error and "manifest-backfill" in again.error
+    assert not repo.staged()
+    folder = repo.path / first.folder / "artifacts/RPT001"
+    folder.mkdir(parents=True)
+    (folder / "index.html").write_text("<title>A report</title>", encoding="utf-8")
+    with pytest.raises(M.ManifestMissingError, match="manifest-backfill"):
+        ex.commit_artifact(folder, title="A report", reason="artifact")
+    assert not repo.staged() and "artifacts/RPT001/index.html" not in repo.ls_files(first.folder)
+
+
+def test_manifest_backfill_takes_record_kind_from_the_raw_heading_tags(world):
+    import oc_export_manifest as M
+    repo = world["repo"]
+    folder = "programs/2026/12/11--KIND11--historical-records"
+    header = ("---\nnode: 11111111-2222-4333-8444-555555555555\nap: KIND11\nprogram: KIND11\n"
+              "created: 2026-12-11T12:00:00Z\nstate: live\n---\n\n")
+    files = {
+        f"{folder}/README.md": header + "# [ap:KIND11] Historical records #prog-root\n\nThe index.\n",
+        f"{folder}/spec.md": header + "# [ap:SPEC11] Specification #prog-spec\n\nA durable spec.\n",
+        f"{folder}/decision.md": header + "# [ap:DEC111] Decision #prog-decision\n\nA durable decision.\n",
+        f"{folder}/human.md": header + "# [ap:HUMA11] 🗣️ For the human · the result #prog-human\n\nReadable.\n",
+        f"{folder}/recon.md": header + "# [ap:RECO11] Recon #prog-recon\n\nA socket's recon note.\n",
+        f"{folder}/plain.md": header + "# A plain chapter with no tags\n\nUntagged prose.\n",
+    }
+    with repo.bulk():
+        for path, text in files.items():
+            repo.write(path, text.encode())
+        repo.add(sorted(files))
+        repo.commit("Pre-manifest historical records\n")
+    M.backfill_from_git(repo)
+    unit = M.load_unit_manifest(repo.path, folder)
+    kinds = {record["path"].rsplit("/", 1)[-1]: record["record_kind"] for record in unit["records"]}
+    assert kinds == {"spec.md": "spec", "decision.md": "decision", "human.md": "human",
+                     "recon.md": "socket", "plain.md": "page"}
+    # The human-readable title still drops the AP-ID and the trailing tags.
+    assert unit["title"] == "Historical records"
+
+
 # ----------------------------------------------------------------------------- phase 3: Docks by tag
 
 def tagged_dock(src, dock=uid(60), name="[ap:DOCKAA] 📚 Research Notes Demo docs #wfy-ns #git--nexus"):
@@ -710,7 +826,7 @@ def test_a_tagged_dock_is_kept_under_docks_by_the_same_file_rule(world):
     outcomes = run(ex.now(dock, "the first now"))
     assert [o.folder for o in outcomes] == ["docks/DOCKAA--research-notes-demo"]
     files = repo.ls_files("docks")
-    assert files == ["docks/DOCKAA--research-notes-demo/PROGRAM.md"]            # a book; no card for a Dock
+    assert files == ["docks/DOCKAA--research-notes-demo/PROGRAM.md", "docks/DOCKAA--research-notes-demo/manifest.json"]
     assert L.parse_header((repo.path / files[0]).read_text(encoding="utf-8"))["program"] == "DOCKAA"
     assert ex.units()[dock].kind == "dock"
 

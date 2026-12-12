@@ -849,6 +849,44 @@
         "start": "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/manager-v2/start.sh start"
       }
     }
+,
+    "P": {
+      "title": "Memory claims database",
+      "description": "Durable L4 memory claims, quotes, program links, claim-writer runs, and S10 render ledger (memory/claims.sqlite3); authoritative over one-way nexus-data/memory/claims/*.md.",
+      "criticality": "critical",
+      "retention_domain": "memory",
+      "shrink_policy": "strict",
+      "kind": "sqlite",
+      "source": ".local/state/opencode-companion/memory/claims.sqlite3",
+      "folder": "claims",
+      "level": 1,
+      "required": true,
+      "tiers": [
+        "6h",
+        "daily"
+      ],
+      "retention": {
+        "6h": 4,
+        "daily": 14,
+        "weekly": 4
+      },
+      "restore": {
+        "in_place_enabled": true,
+        "units": [
+          "oc-mem-claims.service",
+          "oc-mem-claims.timer",
+          "oc-mem-ingest.service",
+          "oc-mem-ingest.timer"
+        ],
+        "restore_marker": ".local/state/opencode-companion/memory/claims-restore-marker.json",
+        "locks": [
+          ".local/state/opencode-companion/memory/claims/run.lock",
+          ".local/state/opencode-companion/memory/ingest.lock"
+        ],
+        "stop": "systemctl --user stop oc-mem-claims.timer oc-mem-claims.service oc-mem-ingest.timer oc-mem-ingest.service",
+        "start": "systemctl --user start oc-mem-claims.timer oc-mem-ingest.timer"
+      }
+    }
   },
   "gzip_workers": 8,
   "parallel_gzip_min_bytes": 268435456,

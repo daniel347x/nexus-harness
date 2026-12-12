@@ -107,6 +107,10 @@ class W4EWorld:
         index.ensure(self.store)
         tenures.ensure(self.store)
         close_state.ensure(self.store)
+        # The mark gate fails closed until a store records its migrated_at; this fixture store is seeded, never
+        # imported from a legacy mark file (the App's own follower reads marks on every cold lap).
+        from engine.mark.store import MarkStore
+        MarkStore(self.store).admit_fresh(ts=self.clock())
         self.seats = Seats(self.store)
         self.prog = None
         prog_type = None
@@ -126,9 +130,6 @@ class W4EWorld:
         self.ids = []
         self.sockets = [f"[ap:S{n:05d}]" for n in range(programs)]
         session_rows, tenure_rows = [], []
-        tenure_ddl = self.store.read(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='seats_tenures'")
-        wide = bool(tenure_ddl) and "scope" in tenure_ddl[0]["sql"].lower()
         prefix = {"opencode": "ses_", "claude": "cc-", "antigravity": "agy-"}[backend]
         with self.store.write("meta") as tx:
             for number, handle in enumerate(self.handles):
@@ -167,19 +168,11 @@ class W4EWorld:
                     program.update(conductor=current, conductor_n=2)
                     index.put_program(tx, program)
                     for num, sid, ended in ((1, f"{prefix}pruned{number:05d}", True), (2, current, False)):
-                        if wide:
-                            tenure_rows.append((f"program:{handle}", "conductor", num, "",
-                                                f"Conductor {num}", sid, backend,
-                                                "ended" if ended else "open", T0 - 1200,
-                                                T0 - 1100 if ended else None,
-                                                "ended" if ended else None, "backfill"))
-                        else:
-                            # The old producer exists only on the intentionally red baseline.
-                            index.put_tenures(tx, handle, [
-                                {"program": handle, "number": 1, "session": f"{prefix}pruned{number:05d}",
-                                 "state": "ended", "since": T0 - 1200, "until": T0 - 1100},
-                                {"program": handle, "number": 2, "session": current,
-                                 "state": "open", "since": T0 - 1000, "until": None}])
+                        tenure_rows.append((f"program:{handle}", "conductor", num, "",
+                                            f"Conductor {num}", sid, backend,
+                                            "ended" if ended else "open", T0 - 1200,
+                                            T0 - 1100 if ended else None,
+                                            "ended" if ended else None, "backfill"))
                 index.put_leg(tx, {"socket": self.sockets[number], "program": handle, "line": "Build", "leg": 1,
                                    "title": "Fixture socket", "status": "running" if state == "running" else "landed",
                                    "dispatched_at": T0 - 1000, "started_at": T0 - 1000,
@@ -821,5 +814,89 @@ def test_lg106_seals_failure_sentinel_lg104_lg105_and_program_index_only_skip(tm
             tx.execute("DELETE FROM engine_events WHERE id < ?", (head,))
         reset = world.room.changes(since=1, kinds=("program.changed",))
         assert reset["data"]["reset"] is True and int(reset["next_cursor"]) == head
+    finally:
+        world.close()
+
+
+def test_concurrent_seal_and_reopen_arriving_mid_step_are_never_lost(tmp_path, monkeypatch):
+    """WO-C2-1: a prog.sealed / prog.reopened committed after the pre-I/O seals probe is never cursored past.
+
+    ``_observe_mirror_roots`` probes the seal index once, then reads roots; a transition committed inside that read
+    window is invisible to the probe. Reusing it would materialize the pre-seal lifecycle and advance the summary
+    cursor past the event, losing the transition until an unrelated change. The pass must re-probe once inside its
+    ``Store.write("meta")`` transaction, while an idle pass (nothing after the probe) still spends exactly one probe.
+    """
+    require_core()
+    world = W4EWorld(tmp_path, monkeypatch, programs=2, members=1)
+    try:
+        target, other = world.handles
+        assert world.step()["errors"] == []
+        assert summary_rows(world)[target]["status"] == "running"
+
+        def mid_step(hook):
+            """Patch the port's root read (after _seals(), before the meta tx) and run hook on its first call."""
+            original = world.records.root
+            fired = []
+
+            def root(handle):
+                if not fired:
+                    fired.append(handle)
+                    hook()
+                return original(handle)
+
+            return root, fired
+
+        def transition(state=None):
+            world.prog.record_seal_entry(
+                target, sealed_at_ms=int(world.clock() * 1000),
+                seal_ap=None if state == "reopened" else "[ap:SEAL01]",
+                by="acceptance", outcome="completed", state=state)
+
+        def assert_listing_matches():
+            """The listed summary and Room.program's canonical detail agree on every published field."""
+            item = world.room.programs(handles=[target], include_sealed=True)["items"][0]
+            detail = world.room.program(target, index_only=True)["data"]
+            assert item == room_module._program_data(world.room.meta.program(target, index_only=True))
+            assert all(detail[key] == value for key, value in item.items()), item
+
+        # A seal committed mid-step: the pre-I/O probe cannot see it; the in-tx re-probe must.
+        root, fired = mid_step(transition)
+        with monkeypatch.context() as patch:
+            patch.setattr(world.records, "root", root)
+            batch_before = world.records.batch_calls
+            assert world.step()["errors"] == []
+        assert fired == [target], "the hook must run inside _observe_mirror_roots"
+        assert world.records.batch_calls == batch_before + 2, "one pass probe and exactly one in-tx re-probe"
+        row = summary_rows(world)[target]
+        assert (row["status"], row["is_running"]) == ("sealed", 0)
+        assert_listing_matches()
+
+        # The next idle pass neither repairs nor churns it: the summary already agrees with the canonical view.
+        assert world.step()["errors"] == []
+        assert summary_rows(world)[target] == row
+        assert_listing_matches()
+
+        # The symmetric reopen: the target is sealed now, so the hook rides ANOTHER program's root read.
+        root, fired = mid_step(lambda: transition("reopened"))
+        with monkeypatch.context() as patch:
+            patch.setattr(world.records, "root", root)
+            assert world.step()["errors"] == []
+        assert fired == [other], "a sealed program is not observed; the reopen still lands mid-step"
+        row = summary_rows(world)[target]
+        assert (row["status"], row["is_running"]) == ("running", 1)
+        assert_listing_matches()
+
+        # Requirement 3: no transition after the probe -> exactly ONE probe per pass, 20 for 20 idle passes.
+        world.clock.now += 5
+        world.beat()
+        assert world.step()["errors"] == []
+        settled = summary_rows(world)
+        batch_before = world.records.batch_calls
+        for _ in range(20):
+            world.clock.now += 5
+            world.beat()
+            assert world.step()["errors"] == []
+        assert world.records.batch_calls == batch_before + 20
+        assert summary_rows(world) == settled
     finally:
         world.close()

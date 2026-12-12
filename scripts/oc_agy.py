@@ -17,6 +17,7 @@ from typing import Callable
 import oc_backend
 from oc_backend import SeatError, EXIT_ERROR, EXIT_RUNNING, EXIT_ATTENTION, EXIT_UNKNOWN, EXIT_NO_HOST
 from seat_turn import LIVE_PHASES, PHASES, TurnEnd
+import session_ids  # the one runtime-session codec
 
 HINT = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh"
 # The host's "stored card not yet published" reasons on a phase unknown ([ap:NQ6Z23] §5.7): not a verdict.
@@ -133,10 +134,12 @@ def select(host, by: str, value: str) -> list[dict]:
 
 
 def exact_id(handle: str) -> str | None:
+    """The exact lower-case `agy-<uuid>` execution id when the handle is one, else None (session_ids decides)."""
     h = str(handle or "").strip().strip("`'\"").lower()
-    if h.startswith("agy-") and oc_backend._CANONICAL.fullmatch(h[4:]):
-        return h
-    return None
+    try:
+        return "agy-" + session_ids.parse_agy_id(h)
+    except ValueError:
+        return None
 
 
 # @beacon[
@@ -150,10 +153,14 @@ def resolve_id(handle: str, host) -> str:
     if eid := exact_id(handle):
         return eid
     h = str(handle or "").strip().strip("`'\"").lower()
-    flat = h[4:].replace("-", "") if h.startswith("agy-") else ""
-    if not re.fullmatch(r"[0-9a-f]{8,}", flat):
-        raise SeatError(f"❌ {handle!r}: use an exact agy- host id or agy- plus at least 8 hex characters",
+    if not h.startswith("agy-"):
+        raise SeatError(f"❌ {handle!r}: use an exact agy- host id or agy- plus 8 to 32 hex characters",
                         code="invalid_handle")
+    try:
+        flat = session_ids.parse_agy_prefix(h)
+    except ValueError as error:
+        raise SeatError(f"❌ {handle!r}: use an exact agy- host id or agy- plus 8 to 32 hex characters",
+                        code="invalid_handle") from error
     return call(host, "resolve", prefix=flat)["execution_id"]
 
 
@@ -1477,6 +1484,8 @@ def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print
         out("--- diagnostics ---")
         out(f"native id {record.get('native_session_id') or 'unknown'} · socket {record.get('socket')} · "
             f"generation {record.get('generation')} · cwd {record.get('cwd')}")
+        if isinstance(drift, (list, tuple)) and drift:
+            out(f"prompt_drift: {', '.join(str(x) for x in drift)}")
         for key in ("choices", "hook_coverage", "last_input_uuid", "pending_message_uuids", "work", "usage"):
             out(f"{key}: {json.dumps(record.get(key), ensure_ascii=False)}")
         report = record.get("delivery")

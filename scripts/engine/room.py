@@ -20,6 +20,7 @@ from typing import Sequence
 
 from proc_witness import boot_id, witness_matches
 import session_card
+import session_ids
 from .meta import (Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, _SEALS_FAILED, calling_session, index,
                    program_data, rules, semantic_coverage_fingerprint)
 from .meta import closes as close_state
@@ -67,6 +68,24 @@ SESSION_EVENT_KINDS: tuple[str, ...] = (
     "tenure.changed",
     "program.changed",
 )
+
+
+# H19 P5: Room's closed machine vocabularies. An error code, a hold refusal and a policy error are one of these
+# codes on every failure path; the answer's display prose is never the machine identity.
+ROOM_ERROR_CODES: tuple[str, ...] = (
+    "invalid_argument", "not_found", "unknown_coverage", "copy_unavailable", "operation_failed",
+    "mark_migration_pending", "mail_not_live", "conflict", "unauthorized", "invalid_transition",
+)
+HOLD_REFUSAL_CODES: tuple[str, ...] = (
+    "unknown_coverage", "sealed", "retired", "not_live", "unheld", "not_holder",
+)
+POLICY_ERROR_CODES: tuple[str, ...] = (
+    "not_indexed", "workflowy_unreadable", "stage_config_missing", "stage_config_unparseable",
+    "root_policy_unparseable", "stale_workflowy_unreadable",
+)
+# W4-B (prog_records) and W4-C (Boom) fail closed before their own cutovers; these two answers are internal to the
+# engine's migration gates, so _answer admits them beside the closed public vocabulary above.
+_INTERNAL_ERROR_CODES = frozenset({"prog_migration_pending", "boom_migration_pending"})
 
 
 def _query(method):
@@ -144,10 +163,10 @@ def _handle(value):
 
 
 def _sid(value):
+    """One prefixed runtime session id (H19): the shared codec is the sole parser, so a malformed ``cc-``/``agy-``
+    string and a bare UUID are refused with ``ValueError`` exactly as the codec refuses them (no prefix fallback)."""
     text = str(value or "").removeprefix("session:")
-    if not text.startswith(("cc-", "ses_", "agy-")) or text in ("cc-", "ses_", "agy-"):
-        raise ValueError("expected a prefixed session ID")
-    return text
+    return session_ids.parse_session_id(text, min_opencode_len=1).canonical_id
 
 
 def _cursor(kind, value):
@@ -296,6 +315,7 @@ def _policy_data(program: str, record: dict, *, status: str, coverage: dict) -> 
             "superseded_root_policy_present": bool(record.get("superseded_root_policy")),
             "policy_revision": record.get("policy_revision"), "policy_as_of": record.get("policy_as_of"),
             "policy_coverage": record.get("policy_coverage"), "policy_last_error": error,
+            "policy_error_code": (cov if (cov := record.get("policy_coverage")) in POLICY_ERROR_CODES else None),
             "observation": {"status": status, "as_of": record.get("policy_as_of"), "coverage": coverage}}
 
 # ----------------------------------------------------------------------------- Boom read facade (W4-C §5.4)
@@ -456,7 +476,7 @@ def _read_permanent_questions(program_uuid: str) -> list[dict]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,opc-data-questions,opc-mail,
 #   kind=ast,
-#   comment=Canonical read-only Room questions over Meta facts, the seats_tenures tenure authority, SQLite allocator policy and the prog_boom_* Boom facade (resolve_boom_program, boom, boom_run, boom_runs; strictly Store.read_snapshot, retry eligibility and owner/waiter witnesses projected, boom_migration_pending before migrated_v2_at) and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; Room.changes is the one change feed App followers page; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting, inherited_reviews, open_decisions and resume_owed. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists. The docket questions (decisions, decision, cards) read the decision facts and Desk cards fail-closed with zero writes: a store without the docket's or Desk's tables answers unknown coverage and never admits a schema.,
+#   comment=Canonical read-only Room questions over Meta facts, the seats_tenures tenure authority, SQLite allocator policy and the prog_boom_* Boom facade (resolve_boom_program, boom, boom_run, boom_runs; strictly Store.read_snapshot, retry eligibility and owner/waiter witnesses projected, boom_migration_pending before migrated_v2_at) and declaration-driven authority plus explicit writable close and hold commands. H19 P5: every failure carries one closed code from ROOM_ERROR_CODES (an unregistered error code is refused; the two migration gates prog_migration_pending and boom_migration_pending are internal additions), Room.holds answers a closed refusal_code from HOLD_REFUSAL_CODES, and Room.policy exposes policy_error_code from POLICY_ERROR_CODES. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; Room.changes is the one change feed App followers page; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting, inherited_reviews, open_decisions and resume_owed. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists. The docket questions (decisions, decision, cards) read the decision facts and Desk cards fail-closed with zero writes: a store without the docket's or Desk's tables answers unknown coverage and never admits a schema.,
 
 # ]
 class Room:
@@ -550,7 +570,8 @@ class Room:
             answer = command.door.hold_session(sid, ref=ref, hold_class=hold_class, expiry=expiry, decider=told)
             command.meta.record_hold_command(sid, ref=ref, action="hold", answer=answer, decider=told)
             return command._answer(data=answer, error=None if answer.get("ok", True) else
-                                   (answer.get("code") or "operation_failed", str(answer.get("error"))))
+                                   (answer.get("code") if answer.get("code") in ROOM_ERROR_CODES
+                                    else "operation_failed", str(answer.get("error"))))
 
     # @beacon[
     #   id=engine-room@Room.release_hold,
@@ -565,7 +586,8 @@ class Room:
             answer = command.door.release_session_hold(sid, ref=ref, decider=told)
             command.meta.record_hold_command(sid, ref=ref, action="release", answer=answer, decider=told)
             return command._answer(data=answer, error=None if answer.get("ok", True) else
-                                   (answer.get("code") or "operation_failed", str(answer.get("error"))))
+                                   (answer.get("code") if answer.get("code") in ROOM_ERROR_CODES
+                                    else "operation_failed", str(answer.get("error"))))
 
     def _answer(self, *, data=None, items=None, coverage=None, stale=(), more=False, cursor=None, error=None):
         raw = self.meta._coverage() if coverage is None else coverage
@@ -587,17 +609,23 @@ class Room:
                     isinstance(entry, dict) and entry.get("incomplete")):
                 reasons.append(f"{source}: {format_coverage(entry)}")
         code, message = error if error else (None, None)
+        if code is not None and code not in ROOM_ERROR_CODES and code not in _INTERNAL_ERROR_CODES:
+            raise ValueError(f"unregistered Room error code: {code!r}")
         return {"ok": code in (None, "unknown_coverage"), "as_of": float(self.clock()), "coverage": cov,
                 "stale": list(dict.fromkeys(reasons)), "data": data, "items": items, "has_more": bool(more),
                 "next_cursor": cursor, "error": {"code": code, "message": message} if code else None}
 
     def _standing(self, *, role=None, session=None):
-        """The explicitly permitted standing-tenure read, including stores with no standing schema."""
-        cols = {r["name"] for r in self.store.read("PRAGMA table_info(seats_tenures)")}
-        if not cols:
+        """The explicitly permitted standing-tenure read, including stores with no standing schema.
+
+        The store's one per-snapshot table census gives the CREATE statement, so no ``PRAGMA table_info`` runs per
+        call and a store without the table still answers []."""
+        ddl = self.store.table_sql("seats_tenures")
+        if not ddl:
             return []
+        low = ddl.lower()
         where, args = [], []
-        if "scope" in cols:
+        if re.search(r"\bscope\b", low):
             where.append("scope=''")
 
         if role is not None:
@@ -606,7 +634,7 @@ class Room:
         if session is not None:
             where.append("session=?")
             args.append(session)
-        order = "number DESC, sub_ordinal DESC" if "sub_ordinal" in cols else "number DESC"
+        order = "number DESC, sub_ordinal DESC" if re.search(r"\bsub_ordinal\b", low) else "number DESC"
         return [dict(r) for r in self.store.read(
             "SELECT * FROM seats_tenures" + (" WHERE " + " AND ".join(where) if where else "")
             + f" ORDER BY {order}", args)]
@@ -703,6 +731,7 @@ class Room:
                     "session": held["session"] if held else None, "state": state or "unknown",
                     "phase": ph or "unknown", "role": role, "program": None, "socket": None,
                     "leg_id": None,
+                    "reason_code": "holder_unknown" if status == "unknown" else None if held else "unheld",
                     "redirect": f"{address} → role:{role}" if low == "manager" else None,
                     "reason": "holder lifecycle is unknown" if status == "unknown" else "" if held else
                     f"nobody holds the {role}", "state_at": view.state_at if view else None,
@@ -733,6 +762,7 @@ class Room:
                 "status": resolved.status.value, "session": resolved.session, "state": state or "unknown",
                 "phase": phase or "unknown", "role": resolved.role, "program": resolved.program,
                 "socket": resolved.socket, "leg_id": resolved.leg_id,
+                "reason_code": resolved.reason_code,
                 "redirect": resolved.redirect, "reason": resolved.reason,
                 "state_at": resolved.holder_state_at, "state_source": resolved.holder_state_source,
                 "end_reason": resolved.end_reason}
@@ -1646,7 +1676,8 @@ class Room:
             raise ValueError("session is required when this process names no calling session")
         sid = _sid(caller)
         data = {"ok": None, "scope": "", "role": role, "session": sid, "holder_session": None,
-                "holder_number": None, "ended_reason": None, "coverage": {}, "refusal": None}
+                "holder_number": None, "ended_reason": None, "coverage": {}, "refusal": None,
+                "refusal_code": None}
         coverage = {"store": "silent"}
         try:
             coverage = self.meta._coverage()
@@ -1669,6 +1700,15 @@ class Room:
                             ended_reason=None if hold.ok else (mine.get("ending") if mine else
                                                                "not_holder" if current else "unheld"),
                             refusal=hold.refusal)
+                if hold.ok:
+                    data["refusal_code"] = None
+                elif mine is not None and current is not None and (
+                        mine.get("session") != current.get("session") or mine.get("ending")):
+                    data["refusal_code"] = "retired"
+                elif current is not None:
+                    data["refusal_code"] = "not_holder"
+                else:
+                    data["refusal_code"] = "unheld"
             else:
                 if role != "conductor":
                     raise ValueError("program scopes check the conductor role")
@@ -1684,19 +1724,22 @@ class Room:
                     return self._holds_unknown(data, coverage, reading.why)
                 data.update(holder_session=holder.get("session") if holder else None, holder_number=number)
                 if reading.status == rules.ConductorStatus.SEALED:
-                    data.update(ok=False, ended_reason="sealed", refusal=f"Program {p} is sealed; end your turn.")
+                    data.update(ok=False, ended_reason="sealed", refusal_code="sealed",
+                                refusal=f"Program {p} is sealed; end your turn.")
                 elif holder and holder.get("session") == sid:
                     data["ok"] = True
-                elif holder and self.meta._read_seats_tenures(scope=f"program:{p}", role="conductor", session=sid):
-                    data.update(ok=False, ended_reason="handed_over",
+                elif holder and any(t.get("session") == sid and int(t.get("number") or 0) < int(number or 0)
+                                    for t in view.tenures):
+                    data.update(ok=False, ended_reason="handed_over", refusal_code="retired",
                                 refusal=f"You are retired: Conductor -{number:03d} holds {p}; end your turn.")
                 elif reading.status == rules.ConductorStatus.NOT_LIVE:
-                    data.update(ok=False, ended_reason="not_live",
+                    data.update(ok=False, ended_reason="not_live", refusal_code="not_live",
                                 refusal=f"Conductor authority is not live for {p} ({reading.why}); nothing changed.")
                 elif reading.status == rules.ConductorStatus.NO_ROW:
-                    data.update(ok=False, ended_reason="unheld", refusal=f"No Conductor holds {p}; nothing changed.")
+                    data.update(ok=False, ended_reason="unheld", refusal_code="unheld",
+                                refusal=f"No Conductor holds {p}; nothing changed.")
                 else:
-                    data.update(ok=False, ended_reason="not_holder",
+                    data.update(ok=False, ended_reason="not_holder", refusal_code="not_holder",
                                 refusal=f"You do not hold Conductor for {p} (Conductor -{number:03d} holds {p}); nothing changed.")
             answer = self._answer(data=data, coverage=coverage)
             data["coverage"] = dict(answer["coverage"])
@@ -1705,7 +1748,8 @@ class Room:
             return self._holds_unknown(data, {"store": "silent"}, str(error))
 
     def _holds_unknown(self, data, coverage, why):
-        data.update(ok=None, holder_session=None, holder_number=None, ended_reason=None)
+        data.update(ok=None, holder_session=None, holder_number=None, ended_reason=None,
+                    refusal_code="unknown_coverage")
         data["refusal"] = data["refusal"] or f"holder authority unknown: {why}"
         answer = self._answer(data=data, coverage=coverage, stale=[why], error=("unknown_coverage", why))
         data["coverage"] = dict(answer["coverage"])

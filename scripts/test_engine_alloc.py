@@ -304,3 +304,47 @@ def test_allocator_cli_import_reports_malformed_active_yaml(store, monkeypatch, 
     answer = dispatch(room, parser().parse_args(["allocator", "import-legacy", "--dry-run", "--json"]))
     assert exit_code(answer) == 2 and answer["data"]["errors"]
     assert read_policy(store, P) is None
+
+
+def test_allocator_cli_set_dry_run_makes_zero_sqlite_writes(store, monkeypatch, tmp_path):
+    """A2: ``allocator set --dry-run`` answers the exact policy a write would store from ANY store — the CLI's strict
+    ``Store.reader()`` included — opening no transaction, running no DDL and writing no row; a wrong
+    ``--expect-version`` still raises ``ConflictError``."""
+    import conductor_fence
+    import oc_seat_posture
+    import oc_room
+    from oc_room import dispatch, exit_code, parser
+    monkeypatch.setattr(oc_seat_posture, "neon_validation_closed", lambda: None)
+    monkeypatch.setattr(conductor_fence, "require_conductor_hold", lambda p: None)
+    room = Room.over(store)
+    Allocator(store)                               # the schema a real store already carries; the dry run adds none
+    writes = ("INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "BEGIN")
+    statements = []
+    store.db.set_trace_callback(statements.append)
+    argv = ["allocator", "set", P, "--close", "go", "--seat", "worker=sol61-xhigh", "--source", "allocator_seat",
+            "--expect-version", "0", "--dry-run", "--json"]
+    answer = dispatch(room, parser().parse_args(argv))
+    assert answer["ok"] is True and exit_code(answer) == 0
+    data = answer["data"]
+    assert data["dry_run"] is True and data["action"] == "set" and data["before"] is None
+    assert data["closed_families"] == ["go"] and data["policy_version"] == 1
+    assert data["role_seats"] == {"worker": "sol61-xhigh"}
+    assert not store.read("SELECT * FROM alloc_program_policy") and not store.read("SELECT * FROM engine_events")
+    assert not [s for s in statements if s.lstrip().upper().startswith(writes)]
+    text = oc_room.present(answer, "allocator")
+    assert "dry run" in text and "policy version 1" in text and "· closed: go" in text
+    with pytest.raises(ConflictError):
+        dispatch(room, parser().parse_args(["allocator", "set", P, "--close", "go", "--source", "allocator_seat",
+                                            "--expect-version", "9", "--dry-run"]))
+    # The CLI's own store is a strict reader: the whole dry run answers from it, and still writes nothing.
+    with Store.open(tmp_path / "engine.sqlite3") as writer:
+        Allocator(writer)
+    reader = Store.reader(tmp_path / "engine.sqlite3")
+    try:
+        statements.clear()
+        reader.db.set_trace_callback(statements.append)
+        preview = dispatch(Room.over(reader), parser().parse_args(argv))
+        assert preview["ok"] is True and preview["data"]["policy_version"] == 1
+        assert not [s for s in statements if s.lstrip().upper().startswith(writes)]
+    finally:
+        reader.close()

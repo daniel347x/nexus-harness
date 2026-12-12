@@ -27,7 +27,9 @@ L1_SEARCHES = (
     "memory",
     "Manager-Session-227",
 )
-TABLES = ("meta", "docs", "chunks", "edges", "embedding_docs", "vec")
+TABLES = ("index_manifest", "ingest_watermarks", "source_watermarks", "docs", "chunks",
+          "edges", "embedding_docs", "vec")
+_META_TABLES = frozenset({"index_manifest", "ingest_watermarks", "source_watermarks"})
 BATCH_ROWS = 1000
 
 
@@ -36,6 +38,8 @@ def reader(path, cfg=None):
                          uri=True, factory=store.Index)
     db.row_factory = sqlite3.Row
     db.config, db.live_info = cfg or {}, {"on": False, "reason": "copy proof"}
+    db.read_only = True
+    db.execute("PRAGMA query_only = ON")
     return db
 
 
@@ -67,7 +71,7 @@ def measure(db):
 
 def counts(db):
     return {table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-            for table in TABLES if table != "meta"}
+            for table in TABLES if table not in _META_TABLES}
 
 
 def level_counts(db, level: int) -> dict:
@@ -117,11 +121,17 @@ def copy_rows(source, target, table, *, excluded_doc_ids=frozenset(), excluded_d
               excluded_chunk_ids=frozenset()):
     columns = [row["name"] for row in source.execute(f"PRAGMA table_info({table})")]
     sql = f"INSERT OR REPLACE INTO {table}({','.join(columns)}) VALUES(" + ",".join("?" for _ in columns) + ")"
+    source_encoding = store.get_manifest(source)["vector_encoding"] if table == "vec" else None
     cursor = source.execute(f"SELECT * FROM {table}")
     copied = 0
     while rows := cursor.fetchmany(BATCH_ROWS):
-        if table == "meta":
-            rows = [row for row in rows if row["key"] not in ("schema_version", "vector_encoding")]
+        if table == "index_manifest":
+            values = dict(rows[0]) if rows else None
+            if values:
+                values["schema_version"] = store.SCHEMA_VERSION
+                values["vector_encoding"] = codec.ENCODING
+                values["updated_ts"] = int(time.time() * 1000)
+                rows = [tuple(values[column] for column in columns)]
         elif table == "docs" and excluded_doc_ids:
             rows = [row for row in rows if row["doc_id"] not in excluded_doc_ids]
         elif table == "chunks" and excluded_doc_ids:
@@ -129,9 +139,10 @@ def copy_rows(source, target, table, *, excluded_doc_ids=frozenset(), excluded_d
             for row in rows:
                 if row["doc_id"] in excluded_doc_ids:
                     continue
-                if row["canonical_ref"] and _doc_key_of(row["canonical_ref"]) in excluded_doc_keys:
+                if row["canonical_doc_id"] is not None and row["canonical_doc_id"] in excluded_doc_ids:
                     values = dict(row)
-                    values["canonical_ref"] = None
+                    values["canonical_doc_id"] = None
+                    values["canonical_chunk_index"] = None
                     filtered.append(tuple(values[column] for column in columns))
                 else:
                     filtered.append(row)
@@ -153,7 +164,7 @@ def copy_rows(source, target, table, *, excluded_doc_ids=frozenset(), excluded_d
                 values = dict(row)
                 space = SPACES.get(row["space"])
                 dimensions = (space.dimensions if space else 1024 if row["space"] == "pplx-ctx-1024"
-                              else len(row["v"]) * 2 if store.get_meta(source, "vector_encoding") == codec.ENCODING
+                              else len(row["v"]) * 2 if source_encoding == codec.ENCODING
                               else len(row["v"]) // 2)
                 values["v"] = codec.pack(row["v"], dimensions)
                 encoded.append(tuple(values[column] for column in columns))
@@ -169,7 +180,7 @@ def copy_rows(source, target, table, *, excluded_doc_ids=frozenset(), excluded_d
 #   id=opc-memory@build_compact_copy,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Copies in-window levels in batches into a new incremental-vacuum file, leaving out aged-out documents above level 1 whole, re-encodes vectors and rebuilds external-content FTS; quick_check, unwindowed-level preservation and fixed level-one searches precede atomic publication.,
+#   comment=Copies the schema-v3 metadata tables, documents, chunks, edges and vectors in batches into a new incremental-vacuum file, leaving out aged-out documents above level 1 whole, nulling an integer canonical pair whose document is excluded, re-encoding vectors and rebuilding external-content FTS; PRAGMA foreign_key_check, quick_check, unwindowed-level preservation and fixed level-one searches precede atomic publication, and the copy's vector generation is bumped once.,
 # ]
 def build_copy(source, destination, cfg, *, now_ms: int | None = None):
     """Prove a new compact windowed file while leaving the read-only source untouched."""
@@ -202,13 +213,20 @@ def build_copy(source, destination, cfg, *, now_ms: int | None = None):
                         excluded_chunk_ids.add(row["chunk_id"])
             copied_counts = {}
             with closing(store.open_index(temporary, cfg=cfg)) as new:
+                # A whole-table copy can name a chunk a later batch inserts, so the copy
+                # runs unenforced and PRAGMA foreign_key_check proves the finished file.
+                new.execute("PRAGMA foreign_keys=OFF")
                 for table in TABLES:
                     n = copy_rows(old, new, table, excluded_doc_ids=excluded_doc_ids,
                                   excluded_doc_keys=excluded_doc_keys,
                                   excluded_chunk_ids=excluded_chunk_ids)
-                    if table != "meta":
+                    if table not in _META_TABLES:
                         copied_counts[table] = n
-                store.set_meta(new, "vec_generation", int(store.get_meta(old, "vec_generation", "0")) + 1)
+                new.execute("PRAGMA foreign_keys=ON")
+                broken = new.execute("PRAGMA foreign_key_check").fetchall()
+                if broken:
+                    raise ValueError(f"converted index violates {len(broken)} foreign key(s)")
+                store.bump_vec_generation(new)
                 for level in range(1, 7):
                     new.execute(f"INSERT INTO fts_l{level}(fts_l{level}) VALUES('rebuild')")
                     new.execute(f"INSERT INTO fts_l{level}(fts_l{level}) VALUES('optimize')")

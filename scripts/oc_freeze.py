@@ -30,7 +30,7 @@ import sys
 from zoneinfo import ZoneInfo
 
 import oc_history_settings
-from oc_archive_inventory import (CONDUCTOR_HISTORY, DOCK_TAGS, WORKING, decode_record, inventory_row,
+from oc_archive_inventory import (CONDUCTOR_HISTORY, WORKING, decode_record, inventory_row,
                                   is_conductor_history, leading_ap, title, unix_time)
 from oc_common import cap_line, cap_list, prose_flag
 
@@ -919,7 +919,7 @@ async def read_rows(wf, program):
         for line in buf.getvalue().splitlines():
             if line.startswith("WARN:") and not line.startswith("WARN: keystone identification"):
                 print(line, file=sys.stderr)
-    inventory = inventory_from_scry(reply, DOCK_TAGS, terrain=terrain)
+    inventory = inventory_from_scry(reply, terrain=terrain)
     return inventory["root"], inventory["rows"]
 
 

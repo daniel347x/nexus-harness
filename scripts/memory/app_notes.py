@@ -168,7 +168,8 @@ def resolve_roots(db, notes, *, resolver=None):
     handles = set(note.root_handle for note in notes if note.root_handle)
     resolved, pending = {}, []
     for handle in handles:
-        cached = store.get_meta(db, "app_note_root:" + handle)
+        cached_row = store.get_source_watermark(db, "app_note_root", handle)
+        cached = cached_row.get("signature") if cached_row else None
         if cached:
             resolved[handle] = cached
         else:
@@ -189,7 +190,7 @@ def resolve_roots(db, notes, *, resolver=None):
         for handle, root in roots.items():
             if isinstance(root, dict) and not root.get("error") and root.get("id"):
                 resolved[handle] = "wf:" + root["id"]
-                store.set_meta(db, "app_note_root:" + handle, resolved[handle])
+                store.set_source_watermark(db, "app_note_root", handle, signature=resolved[handle])
     for note in notes:
         if note.root_handle:
             note.target = resolved.get(note.root_handle) or view_target(db, note.root_handle)
@@ -391,8 +392,9 @@ def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=No
     for note in notes:
         if not note.target:
             counts["unresolved_targets"].append(note.source)
-        previous = store.get_meta(db, coverage_key(note.source))
-        previous = json.loads(previous) if previous else {}
+        previous_row = store.get_source_watermark(db, "app_notes", coverage_key(note.source))
+        previous = (json.loads(previous_row["payload_json"])
+                    if previous_row and previous_row.get("payload_json") else {})
         fingerprint = store.digest(store.json_text({"sha": note.sha, "date": note.date, "target": note.target,
                                                     "session": note.session, "path": note.path}))
         coverage[note.source] = fingerprint
@@ -502,9 +504,13 @@ def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=No
             counts["flagged"].append({"source": note.source,
                                       "why": partition["verification"]["failure"], "stage": "verification"})
         # Coverage stores offsets and exact text, not merely a model assertion.
-        store.set_meta(db, coverage_key(note.source), store.json_text(
-            {"version": note_parts.VERSION, "sha": note.sha, "fingerprint": coverage[note.source],
-             "flagged": partition["flagged"], "failure": partition.get("failure"), "partition": partition}))
+        store.set_source_watermark(
+            db, "app_notes", coverage_key(note.source),
+            signature=coverage[note.source],
+            payload_json=store.json_text(
+                {"version": note_parts.VERSION, "sha": note.sha, "fingerprint": coverage[note.source],
+                 "flagged": partition["flagged"], "failure": partition.get("failure"),
+                 "partition": partition}))
         db.commit()
     present = {refs.note_ref(note.source, part) for note in notes for part in ("dan", "summary")}
     for row in db.execute("SELECT key FROM docs WHERE substr(key,1,9)='app-note:'").fetchall():
@@ -516,7 +522,7 @@ def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=No
     if counts["migration"]["copies_rebuilt"]:
         edges.copy_of(db)
     counts["after"] = inventory(db)
-    store.set_meta(db, "app_notes_scan_at", int(time.time() * 1000))
-    store.set_meta(db, "app_notes_last", store.json_text(counts))
+    store.set_watermark(db, "app_notes", scan_ts=int(time.time() * 1000),
+                        last_counts_json=store.json_text(counts))
     db.commit()
     return counts

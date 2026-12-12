@@ -117,21 +117,13 @@ def _seed(world, sessions, *, conductor=None):
 
 
 def _bind_conductor(world, sid, *, number=2):
-    """A real `seats_tenures` program-scope Conductor row: W4-A's widened shape, or the pin's meta_tenures rows."""
-    ddl = world.store.read("SELECT sql FROM sqlite_master WHERE type='table' AND name='seats_tenures'")
-    wide = bool(ddl) and "scope" in (ddl[0]["sql"] or "").lower()   # parameterized read PRAGMAs are owner-only
-    if wide:
-        with world.store.write("seats") as tx:
-            tx.execute(
-                "INSERT INTO seats_tenures(scope, role, number, sub_ordinal, title, session, backend, state, "
-                "started_at, ended_at, ending, source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (f"program:{PROGRAM}", "conductor", number, "", f"Conductor {number}", sid, "claude",
-                  "open", T0 - 1200, None, None, "backfill"))
-    else:
-        # The pin's producer (W4-B's own fixture takes the same branch until W4-A's widened registry lands).
-        with world.store.write("meta") as tx:
-            index.put_tenures(tx, PROGRAM, [{"program": PROGRAM, "number": number, "session": sid,
-                                             "state": "open", "since": T0 - 1200, "until": None}])
+    """A real `seats_tenures` program-scope Conductor row (W4-A's widened, single authority shape)."""
+    with world.store.write("seats") as tx:
+        tx.execute(
+            "INSERT INTO seats_tenures(scope, role, number, sub_ordinal, title, session, backend, state, "
+            "started_at, ended_at, ending, source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (f"program:{PROGRAM}", "conductor", number, "", f"Conductor {number}", sid, "claude",
+             "open", T0 - 1200, None, None, "backfill"))
 
 
 def _bounds(store):

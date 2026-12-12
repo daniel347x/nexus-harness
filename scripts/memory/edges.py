@@ -14,9 +14,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-STAMP = re.compile(r"\[desk:(DR-\d{8}-\d{3})\]")
-MENTION = re.compile(r"\[ap:[A-Z0-9]{4,8}\]|(?:CLM|DR)-\d{8}-\d{3}|"
-                     r"Manager-Session-\d{3,4}(?:-[a-z])?")
+import anchor_ids  # the one AP-handle codec
+import manager_session_ids  # the one Manager-Session codec
+from memory import ids  # the one Desk/Memory id codec
+
+# Only the bracket label is this module's own grammar: the identity inside it is the codec's, validated below.
+_STAMP_OPEN = re.compile(r"\[desk:([^\]]+)\]")
 RELATIONS = frozenset(("quotes", "relays", "rests_on", "copy_of", "supersedes",
                        "answers", "confirms", "overrules", "replies_to", "child_of",
                        "mentions", "owns", "for_item", "see_also", "appears_in", "about",
@@ -25,41 +28,57 @@ HOW_VALUES = frozenset(("mechanical", "explicit", "declared", "verified"))
 
 
 def cut_stamps(text: str, doc_key: str, level: int | None = None) -> tuple[str, list[dict]]:
-    """Cut each stamped span, or the rest of its paragraph if its close is absent."""
+    """Cut each stamped span, or the rest of its paragraph if its close is absent; an id that is not a real
+    ruling is left in the text and makes no edge."""
     result, edges, pos = [], [], 0
-    while match := STAMP.search(text, pos):
+    while match := _STAMP_OPEN.search(text, pos):
+        try:
+            ruling = ids.parse_id(match.group(1), expected_kind="DR")
+        except ValueError:
+            result.append(text[pos:match.end()])   # not a stamp: keep the text exactly as it came
+            pos = match.end()
+            continue
         result.append(text[pos:match.start()])
-        close = "[/desk:" + match.group(1) + "]"
+        close = "[/desk:" + ruling.canonical + "]"
         end = text.find(close, match.end())
         if end >= 0:
             pos = end + len(close)
         else:
             paragraph_end = re.search(r"\n[ \t]*\n", text[match.end():])
             pos = match.end() + paragraph_end.start() if paragraph_end else len(text)
-        edges.append({"src": "ruling:" + match.group(1), "rel": "appears_in",
+        edges.append({"src": "ruling:" + ruling.canonical, "rel": "appears_in",
                       "dst": doc_key, "src_level": 5, "dst_level": level, "how": "mechanical"})
     result.append(text[pos:])
     return "".join(result), edges
 
 
 def mentions(text: str, src: str, level: int | None = None, ts=None) -> list[dict]:
-    result = []
-    for target in dict.fromkeys(m.group() for m in MENTION.finditer(text)):
-        dst = ("program:" + target if target.startswith("[ap:") else
-               "claim:" + target if target.startswith("CLM-") else
-               "ruling:" + target if target.startswith("DR-") else "session:" + target)
-        result.append({"src": src, "rel": "mentions", "dst": dst,
-                       "src_level": level, "how": "mechanical", "ts": ts})
-    return result
+    """Every cited AP, Desk/Memory id and Manager-Session mention, each through its one codec.
+
+    The codecs own the token boundary, so ``DR-20261211-1000abc`` is no id at all rather than a truncated one."""
+    targets: list[str] = ["program:" + citation for citation in anchor_ids.find_ap_citations(text)]
+    targets += [("claim:" if found.kind == "CLM" else "ruling:") + found.canonical
+                for found in ids.find_ids(text) if found.kind in ("CLM", "DR")]
+    targets += ["session:" + stamp for stamp in manager_session_ids.find_manager_sessions(text)]
+    return [{"src": src, "rel": "mentions", "dst": target,
+             "src_level": level, "how": "mechanical", "ts": ts}
+            for target in dict.fromkeys(targets)]
 
 
 def fate_edges(text: str, src: str, level: int = 1, ts=None) -> list[dict]:
-    result = []
-    for match in re.finditer(r"(?:CLM|DR)-\d{8}-\d{3}", text):
-        prefix = re.split(r"\n[ \t]*\n", text[:match.start()])[-1]
+    """Desk/Memory fate edges from the one id scanner, located by its canonical spelling for the verb prefix."""
+    result, cursor = [], 0
+    for found in ids.find_ids(text):
+        if found.kind not in ("CLM", "DR"):
+            continue
+        start = text.find(found.canonical, cursor)
+        if start < 0:
+            continue
+        cursor = start + len(found.canonical)
+        prefix = re.split(r"\n[ \t]*\n", text[:start])[-1]
         rel = ("overrules" if re.search(r"\boverrule(?:s|d)?\b", prefix, re.I) else
                "confirms" if re.search(r"\bconfirm(?:s|ed)?\b", prefix, re.I) else "answers")
-        target = ("claim:" if match.group().startswith("CLM") else "ruling:") + match.group()
+        target = ("claim:" if found.kind == "CLM" else "ruling:") + found.canonical
         result.append({"src": src, "rel": rel, "dst": target, "src_level": level,
                        "dst_level": 4 if target.startswith("claim:") else 5,
                        "how": "mechanical", "ts": ts})
@@ -89,16 +108,17 @@ def copy_of(db, doc_key: str | None = None) -> list[dict]:
     written = []
     from memory.store import add_edges
     for sha in hashes:
-        rows = db.execute("""SELECT c.chunk_id,c.seq,c.level,d.key FROM chunks c JOIN docs d USING(doc_id)
+        rows = db.execute("""SELECT c.chunk_id,c.doc_id,c.seq,c.level,d.key FROM chunks c JOIN docs d USING(doc_id)
             WHERE c.norm_sha=? AND c.retrievable=1 ORDER BY c.level,d.event_ts,d.key,c.seq""", (sha,)).fetchall()
         if not rows:
             continue
         canonical = f"{rows[0]['key']}¶{rows[0]['seq']}"
+        target = (rows[0]["doc_id"], rows[0]["seq"]) if len(rows) > 1 else (None, None)
         for row in rows:
             ref = f"{row['key']}¶{row['seq']}"
             db.execute("DELETE FROM edges WHERE src=? AND rel='copy_of'", (ref,))
-            db.execute("UPDATE chunks SET canonical_ref=? WHERE chunk_id=?",
-                       (canonical if len(rows) > 1 else None, row["chunk_id"]))
+            db.execute("""UPDATE chunks SET canonical_doc_id=?,canonical_chunk_index=?
+                          WHERE chunk_id=?""", (*target, row["chunk_id"]))
             if ref != canonical:
                 written.append({"src": ref, "rel": "copy_of", "dst": canonical,
                                 "src_level": row["level"], "dst_level": rows[0]["level"],

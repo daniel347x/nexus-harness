@@ -6,16 +6,15 @@ the last resort: explicit evidence survives a cut out of a live program tree.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
 import html
-from pathlib import Path
 import re
-import tomllib
+
+import record_kinds
 
 from anchor_ids import leading_ap, own_ap
 
 
-LIST_PATH = Path(__file__).resolve().parents[3] / "config/record_kinds.toml"
+LIST_PATH = record_kinds.DEFAULT_PATH
 RULE_ORDER = ("tag", "title", "gate", "note_key", "position")
 
 
@@ -30,18 +29,19 @@ class KindList:
 #   id=engine-meta-kinds@load_kinds,
 #   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
-#   comment=Load the versioned AP record vocabulary and the disjoint Docket entry vocabulary once per path; artifact kind is separate from session kind program mode and completion state.,
+#   comment=Load the versioned AP record vocabulary and the disjoint Docket entry vocabulary through record_kinds.catalog's single stat-keyed source and return the KindList facade; artifact kind is separate from session kind program mode and completion state.,
 # ]
-@lru_cache
 def load_kinds(path=None) -> KindList:
-    """Load ``record_kinds.toml`` once per path; tests may supply their own list."""
-    with Path(path or LIST_PATH).open("rb") as stream:
-        data = tomllib.load(stream)
-    records, entries = data["records"], data["entries"]
-    overlap = set(records) & set(entries)
-    if overlap:
-        raise ValueError("record and Docket kinds overlap: " + ", ".join(sorted(overlap)))
-    return KindList(data["list_version"], records, entries)
+    """Load the one record catalog and return the ``KindList`` facade; tests may supply their own list."""
+    loaded = record_kinds.catalog(path=path)
+    records = {}
+    for name, spec in loaded.records.items():
+        row = {"family": spec.family, "test": spec.test}
+        if spec.tags:
+            row["tags"] = tuple(spec.tags)
+        records[name] = row
+    entries = {name: {"test": spec.test} for name, spec in loaded.entries.items()}
+    return KindList(loaded.list_version, records, entries)
 
 
 # These are artifact titles, not icon-to-kind guesses. The broad note marks are
@@ -246,7 +246,8 @@ def classify(node, ancestors=(), *, catalog=None) -> dict:
     """
     catalog = catalog or load_kinds()
     ancestors = list(ancestors)
-    root = next((row for row in (node, *ancestors) if "prog-root" in tags_of(row)), None)
+    root_tag = record_kinds.program_root_tag()
+    root = next((row for row in (node, *ancestors) if root_tag in tags_of(row)), None)
     program = own_ap(root.get("name")) if root is not None else None
     votes = evidence(node, catalog)
     rule = next((key for key in RULE_ORDER if key in votes), None)

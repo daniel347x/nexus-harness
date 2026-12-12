@@ -20,7 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from memory import edges, labels, vectors
 from memory.quote import normalize
-from memory.store import JOINED, chunk_by_ref, get_meta, row_dict
+from memory.store import (JOINED, chunk_by_doc_seq, chunk_by_ref, get_all_watermarks,
+                          get_manifest, row_dict)
 
 NY = ZoneInfo("America/New_York")
 STOPWORDS = set("""a about above after again against all am an and any are aren't as at be because
@@ -169,10 +170,10 @@ def passes(hit: dict, query: Query, cfg, now_ms: int) -> bool:
         wanted = query.session if query.session.startswith("Manager-Session-") else "Manager-Session-" + query.session
         if hit.get("session") != wanted:
             return False
-    if level == 4 and not query.history and hit.get("state") in ("superseded", "revoked"):
+    if level == 4 and not query.history and hit.get("adjudication_state") in ("superseded", "revoked"):
         return False
     if level == 5:
-        if hit.get("state") == "wiped":
+        if hit.get("adjudication_state") == "wiped":
             return False
         if not (query.history or query.for_ == "precedent") and (
                 now_ms - ts) / 86400000 > cfg.get("ruling_everyday_days", 30):
@@ -260,7 +261,8 @@ def carried_into(db, hit):
         target = chunk_by_ref(db, edge["src"])
         if target:
             found[target["ref"]] = {"ref": target["ref"], "level": target["level"],
-                                    "state": target.get("state"), "via": edge["rel"]}
+                                    "state": (target.get("adjudication_state")
+                                              or target.get("export_state")), "via": edge["rel"]}
     return list(found.values())
 
 
@@ -268,7 +270,7 @@ def carried_into(db, hit):
 #   id=opc-memory@attach_context,
 #   slice_labels=opc-memory-time,
 #   kind=ast,
-#   comment=Enriches selected hits with current source context evidence climbs carry links and claim freshness; these attachments have no search date window.,
+#   comment=Enriches selected hits with current source context evidence climbs carry links and claim freshness, reading adjudication_state for level 4-5 decisions and export_state for level 3-6 documents instead of one legacy state column; these attachments have no search date window.,
 # ]
 def attach_context(db, hit, now_ms):
     if hit["level"] == 1:
@@ -303,7 +305,7 @@ def attach_context(db, hit, now_ms):
     else:
         hit["climbs_to"] = climb(db, hit)
         if hit["level"] != 5 and any(c["verified"] and c["class"] == "said" for c in hit["climbs_to"]) and not (
-                hit["level"] == 4 and (hit.get("state") != "active" or hit["stale"]
+                hit["level"] == 4 and (hit.get("adjudication_state") != "active" or hit["stale"]
                                       or hit.get("meta", {}).get("unverified"))):
             hit["effective_level"] = 1
             hit["verified"] = True
@@ -312,7 +314,8 @@ def attach_context(db, hit, now_ms):
             for edge in linked_rows(db, [hit["doc_key"]], rels=("appears_in",)):
                 target = chunk_by_ref(db, edge["dst"])
                 hit["carried_into"].append({"ref": edge["dst"], "level": target["level"] if target else edge["dst_level"],
-                    "state": target.get("state") if target else None, "via": "appears_in",
+                    "state": ((target.get("adjudication_state") or target.get("export_state"))
+                              if target else None), "via": "appears_in",
                     "ap": target.get("ap") if target else None, "program": target.get("program") if target else None})
     return hit
 
@@ -321,7 +324,7 @@ def attach_context(db, hit, now_ms):
 #   id=opc-memory@search,
 #   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Searches indexed source versions with an event-since lower bound then RRF copies recency live turns and current evidence context; no upper bound or historical version selection.,
+#   comment=Searches indexed source versions with an event-since lower bound then RRF copies recency live turns and current evidence context; equal chunks collapse through the integer canonical pair while its target still passes the filters, and the footer prints the typed manifest embed mode with the six ingest marks; no upper bound or historical version selection.,
 # ]
 def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
     """Search current indexed sources; event-since selection is not historical availability."""
@@ -393,8 +396,12 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
             ranks.setdefault(other, {"keyword": None, "meaning": None, "live": False})
     collapsed = {}
     for cid, hit in rows.items():
-        canonical = hit.get("canonical_ref") or hit["ref"]
-        primary = chunk_by_ref(db, canonical) if canonical != hit["ref"] else hit
+        canon_doc, canon_seq = hit.get("canonical_doc_id"), hit.get("canonical_chunk_index")
+        if canon_doc is not None and canon_seq is not None:
+            primary = chunk_by_doc_seq(db, canon_doc, canon_seq)
+            canonical = primary["ref"] if primary is not None else hit["ref"]
+        else:
+            primary, canonical = hit, hit["ref"]
         if primary is None or primary["level"] not in levels or not passes(primary, query, cfg, now_ms):
             primary, canonical = hit, hit["ref"]
         entry = collapsed.setdefault(canonical, {**primary, "score": 0, "ranks": {
@@ -445,7 +452,7 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
     for level in levels:
         candidates = [h for h in collapsed.values() if h["level"] == level]
         def ordering(hit):
-            state = (0 if hit.get("state") in (None, "active") and not hit["stale"] else
+            state = (0 if hit.get("adjudication_state") in (None, "active") and not hit["stale"] else
                      1 if hit["stale"] else 2) if level == 4 else 0
             exact = bool(exact_question and exact_question in normalize(hit["text"]))
             event = now_ms if hit.get("meta", {}).get("date_unknown") else hit["event_ts"]
@@ -474,7 +481,8 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
                   and not (h["level"] == 1 and h["class"] not in ("said", "relayed"))]
         joined = ", ".join(str(n) for n in bar)
         newest = max((h["date"][:10] for h in at_bar if h["date"]), default="date unknown")
-        claim_count = sum(h["level"] == 4 and h.get("state") == "active" for h in at_bar)
+        claim_count = sum(h["level"] == 4 and (h.get("adjudication_state") or h.get("state")) == "active"
+                          for h in at_bar)
         if at_bar:
             line = f"AT THE BAR (levels {joined}): {len(at_bar)} hits, newest {newest} · {claim_count} claim active"
         else:
@@ -486,14 +494,24 @@ def search(db, query: Query | dict, cfg: dict | None = None) -> Answer:
     footer = {"searched": levels, "keyword": True, "meaning": bool(meaning_lists),
               "meaning_model": (meaning or {}).get("model"),
               "meaning_reason": None if meaning_lists else reason,
-              "embed_mode": (meaning or {}).get("mode") or get_meta(db, "embed_mode", "not built yet"),
-              "live": live_info, "index": {key: get_meta(db, key) for key in (
-                  "l1_archived_at", "l2_scan_at", "l3_commit", "l3_history_archived_at", "l45_commit")},
+              "embed_mode": (meaning or {}).get("mode") or get_manifest(db)["embed_mode"],
+              "live": live_info, "index": _index_marks(db),
               "elapsed_s": round(time.monotonic() - started, 3)}
     answer = Answer(query={**asdict(query), "levels": levels}, levels=blocks, bar=bar_result, footer=footer)
     answer._headers = headers
     answer._details = details
     return answer
+
+
+def _index_marks(db) -> dict:
+    """The six ingest marks a footer prints, read from the typed v3 tables."""
+    marks = get_all_watermarks(db)
+    return {"l1_archived_at": (marks.get("l1_history") or {}).get("cursor_int"),
+            "l2_scan_at": (marks.get("l2_sessions") or {}).get("scan_ts"),
+            "l3_commit": (marks.get("l3_nexus") or {}).get("cursor_text"),
+            "l3_history_archived_at": (marks.get("l3_history") or {}).get("cursor_int"),
+            "l4_claims_seq": (marks.get("l4_claims") or {}).get("cursor_int"),
+            "l45_commit": (marks.get("l4_claims") or {}).get("cursor_text")}
 
 
 def render_json(answer: Answer) -> str:
