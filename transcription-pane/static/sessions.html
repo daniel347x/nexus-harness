@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<script src="/app-metadata.js"></script>
 <title>Managers and stored history · Manager App</title><link rel="stylesheet" href="/sessions.css"><link rel="stylesheet" href="/program-reports.css"><link rel="stylesheet" href="/conversation-presenter.css"><link rel="stylesheet" href="/read-aloud.css"><link rel="stylesheet" href="/note-editor.css"><link rel="stylesheet" href="/model-picker.css"></head>
 <body>
 <header><h1>Managers and stored history</h1><a href="/" target="pane-editor">Open the existing editor</a>
@@ -147,17 +148,21 @@
 </main>
 <!-- The large reader over this page (item-stars.js openBig): an entry's ⤢ Expand, a rounds row's whole message; a click outside or Escape closes it. -->
 <div id="item-stars" class="opc-stars-host" role="dialog" aria-modal="true" aria-label="The large reader" hidden></div>
+<link rel="stylesheet" href="/dictation-flow.css">
+<link rel="stylesheet" href="/view-frame.css">
+<template data-opc-defer>
 <script src="/tool-record-text.js"></script><script src="/tool-preview-core.js"></script>
 <!-- 🧱 The Edit Note window's structure pass (noteStructure, Leg 15): read only as a window opens, so it may load before its own dependencies. -->
 <script src="/structure-pass.js"></script>
-<link rel="stylesheet" href="/dictation-flow.css">
+
 <script src="/dictation.js"></script>
 <script src="/dictation-flow.js"></script>
 <script src="/composer-core.js"></script>
 <script src="/composer.js"></script>
 <script src="/composer-view.js"></script>
 <script src="/page-source.js"></script>
-<link rel="stylesheet" href="/view-frame.css"><script src="/view-frame.js"></script>
+<script src="/view-frame.js"></script>
 <!-- U59 loads A4 for native long-source admission, not a live View opener. -->
 <script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/tool-reading.js"></script><script src="/refine-defaults.js"></script><script src="/refine-core.js"></script><script src="/refine-settings.js"></script><script src="/context-service.js"></script><script src="/edit-records.js"></script><script src="/note-editor.js"></script><script src="/marks.js"></script><script src="/item-stars.js"></script><script src="/item-tags.js"></script><script src="/seen-latest.js"></script><script src="/quota-halt.js"></script><script src="/manager-order.js"></script><script src="/read-aloud-doc.js"></script><script src="/read-aloud.js"></script><script src="/conversation-row.js"></script><script src="/conversation-reader.js"></script><script src="/conversation.js"></script><script src="/conversation-selection.js"></script><script src="/conversation-rounds.js"></script><script src="/conversation-presenter.js"></script><script src="/sessions.js"></script><script src="/sessions-quota.js"></script><script src="/standing-agents.js"></script><script src="/handle-links.js"></script>
+</template>
 </body></html>

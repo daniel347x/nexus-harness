@@ -181,6 +181,7 @@ from engine.store import ProgNotMigrated  # noqa: E402  (the fail-closed program
 import published_source  # noqa: E402
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 from glimpse_client import GlimpseClient, GlimpseError  # noqa: E402  (oc_view owns daemon URL/token lookup)
+import app_metadata
 from claude_live import ClaudeFacade, HistoryRequestGone, _card_to_record, host_row_fields, normalize_agy_record  # noqa: E402
 import session_card  # noqa: E402
 from claude_glance import ClaudeGlance  # noqa: E402
@@ -1444,6 +1445,22 @@ class ToolError(Exception):
         self.code = code
 
 
+def structured_http_error(code, payload):
+    """Normalize an HTTP failure without discarding its existing status, receipts or diagnostic fields."""
+    if not isinstance(payload, dict) or "error" not in payload or (not payload["error"] and code < 400):
+        return payload
+    error = payload["error"]
+    if isinstance(error, dict):
+        error = {**error, "code": str(error.get("code") or payload.get("code") or payload.get("status") or f"http_{code}"),
+                 "severity": error.get("severity") if error.get("severity") in ("error", "warning") else "error",
+                 "message": str(error.get("message") or "Request failed"),
+                 "details": error.get("details") if isinstance(error.get("details"), dict) else {}}
+    else:
+        error = {"code": str(payload.get("code") or payload.get("status") or f"http_{code}"),
+                 "severity": "error", "message": str(error or "Request failed"), "details": {}}
+    return {**payload, "ok": False, "message": error["message"], "error": error}
+
+
 def strict_json(raw):
     def pairs(items):
         result = {}
@@ -2222,9 +2239,8 @@ def glimpse_catalog_rows(result, key):
 
 
 def glimpse_notices(reply):
-    """The daemon finalizer's status lines on a row envelope, in its order: the archived-node banner, each corrected
-    handle, the archives-left-out footer (a plain Markdown reply carries them in its text already)."""
-    lines = []
+    """Preserve explicit notices plus finalizer status lines beside the exact row-envelope Markdown."""
+    lines = list(reply["notices"]) if isinstance(reply.get("notices"), list) else []
     warning = reply.get("archive_warning")
     if isinstance(warning, str):
         lines += [line for line in warning.split("\n") if line.strip()]
@@ -2239,10 +2255,10 @@ def glimpse_notices(reply):
 
 
 def glimpse_archives_left_out(reply):
-    """How many archived subtrees the daemon left out of a row envelope's render (its footer's count), else None:
+    """How many archived subtrees the daemon left out (a typed count or the row envelope's footer count), else None:
     View offers include_archives in one tap from it."""
     left_out = reply.get("archives_left_out")
-    count = left_out.get("count") if isinstance(left_out, dict) else None
+    count = left_out.get("count") if isinstance(left_out, dict) else left_out
     return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else None
 
 
@@ -3368,10 +3384,14 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._json,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Serialize JSON and selected OpenCode tool envelopes with separate recorded diff and the final 16 MiB wire bound; escape lone surrogates only for OpenCode selections and forward operational state wire verbatim.,
+    #   comment=Serialize JSON and selected OpenCode tool envelopes with separate recorded diff and the final 16 MiB wire bound; escape lone surrogates only for OpenCode selections and forward operational state wire verbatim. Backup, Boom, Send and View HTTP failures share the typed error envelope while retaining existing status and receipt fields.,
     # ]
     def _json(self, code: int, obj, cors: bool | str = False, headers: dict | None = None):
-        """Preserve selected OpenCode UTF-16 strings/state wire and bound its enlarged envelope."""
+        """Preserve selected OpenCode wire bodies and normalize the App's typed HTTP failures."""
+        path = urlsplit(getattr(self, "path", "")).path
+        if (path.startswith(("/api/glimpse/", "/api/backup/")) or
+                path in ("/api/app/metadata", "/api/boom", "/api/send", "/api/claude/send", "/api/opencode/send")):
+            obj = structured_http_error(code, obj)
         if isinstance(obj, WireRecord):
             # One part, not a duplicate escaped copy of its potentially large body.
             # Only the outer envelope is projected: a tool input key/string named
@@ -4754,10 +4774,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._boom_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=POST /api/boom behind the shared loopback/Serve origin guard. The bridge owns the cutover gate, the in-process Engine Room reads and the fixed CLI routes: before prog_boom_meta's migrated_v2_at every mode answers HTTP 503 with Retry-After: 5 and code boom_migration_pending; after it, program, operation, questions and answer come from read-only Room with no child, while list and the deliberate rebuild/ask run one fixed-argv child under PaneActivity. Bounded same-origin JSON goes in and the existing final-wire convention goes out, including 202 operation acknowledgements. A gone page stops waiting without cancelling its child.,
+    #   comment=POST /api/boom behind the shared origin guard retains the bridge's migration gate, read-only Room reads, fixed CLI routes and 202 receipts. Failures use structured error objects; migration pending retains HTTP 503 with Retry-After: 5. A gone page stops waiting without cancelling its child.,
     # ]
     def _boom_route(self, query):
-        """💥 Boom: the browser's body only; argv, checkout, Room reads and children belong to boom_bridge."""
+        """💥 Boom keeps its bridge ownership and returns the shared structured HTTP failure envelope."""
         try:
             self._claude_origin()
             if self.command != 'POST':
@@ -4770,19 +4790,9 @@ class Handler(BaseHTTPRequestHandler):
                 return None  # nobody is listening any more; the child keeps its payload for the next ask
             return self._glimpse_json(*reply)
         except boom_bridge.BoomMigrationPending as error:
-            # The one answer with a header, so write it directly: Retry-After tells the page to come back after the
-            # cutover instead of treating the refusal as a lost operation.
-            body = json.dumps({'schemaVersion': 1, 'status': 'error', 'code': error.detail_code,
-                               'error': str(error)}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-            self.send_response(503)
-            self.send_header('Content-Type', 'application/json; charset=utf-8')
-            self.send_header('Content-Length', str(len(body)))
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('Retry-After', '5')
-            self.end_headers()
-            if self.command != 'HEAD':
-                self.wfile.write(body)
-            return None
+            # Retain Retry-After through the shared serializer: the migration refusal is not a lost operation.
+            return self._json(503, {'schemaVersion': 1, 'status': 'error', 'code': error.detail_code,
+                                    'error': str(error)}, headers={'Retry-After': '5'})
         except boom_bridge.BoomError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': 'error', 'error': str(error)})
         except (ReaderError, ToolError) as error:
@@ -6441,14 +6451,49 @@ class Handler(BaseHTTPRequestHandler):
             return fail(502, "read-failure", "read aloud failed: " + type(e).__name__)
 
     # @beacon[
+    #   id=opc-pane@Handler._app_metadata_route,
+    #   slice_labels=opc-app-surface,opc-pane,opc-marks,
+    #   kind=ast,
+    #   comment=The one same-origin GET metadata surface builds all twelve registry families fail-closed, preserves the model projection and sends commit-pinned strong ETags with empty conditional 304 replies. Bare test servers resolve HEAD through the builder; no duplicate route or fallback registry exists.,
+    # ]
+    def _app_metadata_route(self, query):
+        """Serve the authoritative metadata representation, or a source-specific structured failure."""
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ToolError(405, "App metadata is GET only")
+            if query:
+                raise ToolError(400, "App metadata takes no query parameters")
+            source = getattr(self.server, "companion_source", None)
+            commit = source.get("commit") if isinstance(source, dict) else None
+            payload = app_metadata.build_metadata(commit=commit)
+            etag = app_metadata.etag_for(payload)
+            validators = [value.strip().removeprefix("W/").strip()
+                          for value in self.headers.get("If-None-Match", "").split(",")]
+            headers = {"ETag": etag}
+            if etag in validators or "*" in validators:
+                return self._send(304, b"", cache_control="no-cache", headers=headers)
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return self._send(200, body, cache_control="no-cache", headers=headers)
+        except (ReaderError, ToolError) as error:
+            return self._json(error.code, structured_http_error(error.code, {
+                "status": getattr(error, "status", "request"), "error": str(error)}))
+        except Exception as error:
+            return self._json(500, {"ok": False, "error": {
+                "code": "metadata_unavailable", "severity": "error", "message": str(error),
+                "details": {"source": getattr(error, "source", "app_metadata"),
+                            "reason": getattr(error, "reason", str(error))}}})
+
+    # @beacon[
     #   id=opc-pane@Handler._glimpse_route,
     #   slice_labels=opc-pane,opc-view,opc-app-surface,
     #   kind=ast,
-    #   comment=Retains guarded finite render catalog ancestors and writer dispatch; the independent refresh-activity GET reads broker-local observation without MCP initialization and advances only this response age. All origin method and query guards precede client construction; no status cache or rendering gate.,
+    #   comment=The guarded View funnel validates discriminated render requests, returns typed resolutions and notices, and shares structured HTTP failures. Legacy parcel callers retain their exact reads. Catalog supports the injected owner and request-local factory; independent refresh observation still bypasses MCP initialization without a cache or rendering gate.,
     # ]
     def _glimpse_route(self, path, query):
-        """Guarded reads, with independent broker observation and unchanged render ownership."""
-        from glimpse_client import view_timing, advance_refresh_activity, unavailable_refresh_activity
+        """Typed View reads retain the existing render owner and independent broker observation."""
+        from glimpse_client import (view_timing, advance_refresh_activity, unavailable_refresh_activity,
+                                    validate_render_request, normalize_view_resolution)
 
         timing = view_timing(path)
         self._view_timing_trace = timing.__enter__()
@@ -6464,6 +6509,7 @@ class Handler(BaseHTTPRequestHandler):
             if query:
                 raise ToolError(400, "glimpse routes take no query parameters")
             factory = getattr(self.server, "glimpse_client_factory", GlimpseClient)
+            glimpse_override = getattr(self.server, "glimpse", None)
             if path == "/api/glimpse/refresh-activity":
                 try:
                     response, point = factory().read_refresh_activity()
@@ -6473,7 +6519,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._glimpse_json(200, response)
             now = lambda: datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
             if path.endswith("catalog"):
-                response = {"schemaVersion": 1, "groups": [], "docks": [], "errors": []}
+                if glimpse_override is not None:
+                    return self._glimpse_json(200, glimpse_override.catalog())
+                response = {"schemaVersion": 1, "ok": True, "groups": [], "docks": [], "errors": [], "notices": []}
                 for key, family, verb, params in (("groups", "slice_group", "list", {"detail": "full"}),
                                                  ("docks", "anchor", "dock.list", {"detail": "full", "favorites_only": True})):
                     try:
@@ -6485,11 +6533,33 @@ class Handler(BaseHTTPRequestHandler):
                         if "client" in locals() and hasattr(client, "safe_error"):
                             detail = client.safe_error(detail)
                         response["errors"].append({"source": key, "error": NO_GLIMPSE_TAB + " " + detail})
+                        response["notices"].append({"code": "catalog_unavailable", "severity": "warning",
+                                                    "message": NO_GLIMPSE_TAB + " " + detail})
                 response["readAt"] = now()
                 return self._glimpse_json(200, response)
             if self.headers.get_content_type() != "application/json":
                 raise ToolError(400, "glimpse POST requires application/json")
             data = self._bounded_json(TOOL_PART_LIMIT)
+            render_request = None
+            if path.endswith("/render") and isinstance(data, dict) and "render_request" in data:
+                if set(data) != {"render_request"}:
+                    raise ToolError(400, "render takes one render_request")
+                render_request = validate_render_request(data["render_request"])
+                options = glimpse_options(render_request.get("options", {}))
+                if glimpse_override is not None:
+                    return self._glimpse_json(200, glimpse_override.render(render_request))
+                kind = render_request["kind"]
+                if kind == "estate":
+                    # A single parcel is also an estate. include_rows selects its existing run funnel,
+                    # preserving formal specs and focused row occurrences without a second wire grammar.
+                    data = {"kind": "parcel" if options.get("include_rows") else "estate",
+                            "value": render_request["ref"], "options": options}
+                elif kind in ("tags", "symbols"):
+                    data = {"kind": "parcel", "value": {kind: render_request[kind], "root": render_request["root"]},
+                            "options": options}
+                else:
+                    value = "modal" if kind == "modal" else {kind: render_request["ref"]}
+                    data = {"kind": "parcel", "value": value, "options": options}
             if path.endswith("cache-refresh"):
                 if data != {}:
                     raise ToolError(400, "cache-refresh requires an empty JSON object")
@@ -6555,7 +6625,8 @@ class Handler(BaseHTTPRequestHandler):
             value = data["value"]
             if not isinstance(value, (str, dict)):
                 raise ToolError(400, "value must be a string or object; estate arrays use a JSON string")
-            validate_glimpse_value(value, estate=data["kind"] == "estate")
+            if not (render_request is not None and render_request["kind"] == "modal"):
+                validate_glimpse_value(value, estate=data["kind"] == "estate")
             # Arrays are an estate JSON-string form in the daemon's public handle grammar.
             if data["kind"] == "estate":
                 if "include_rows" in options:
@@ -6625,6 +6696,14 @@ class Handler(BaseHTTPRequestHandler):
                 response["notices"] = notices
             if left_out:
                 response["archivesLeftOut"] = left_out
+            if render_request is not None:
+                response.update(ok=True, view_resolution=normalize_view_resolution(render_request, reply),
+                                rows=rows, root_summary=reply.get("root_summary", rows[0] if rows else None)
+                                if isinstance(reply, dict) else None,
+                                archives_left_out=left_out or 0,
+                                notices=[line if isinstance(line, dict) else {
+                                            "code": "render_notice", "severity": "warning", "message": line}
+                                         for line in notices])
             return self._glimpse_json(200, response)
         except ReaderError as error:
             return self._glimpse_json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
@@ -6632,17 +6711,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._glimpse_json(error.code, {"schemaVersion": 1, "status": "request", "error": str(error)})
         except GlimpseError as error:
             return self._glimpse_json(502, {"schemaVersion": 1, "status": "daemon", "error": str(error)})
-        except (ValueError, TypeError, UnicodeError, RecursionError):
-            return self._glimpse_json(400, {"schemaVersion": 1, "status": "request", "error": "invalid glimpse request or UTF-8 text"})
+        except (ValueError, TypeError, UnicodeError, RecursionError) as error:
+            return self._glimpse_json(400, {"schemaVersion": 1, "status": "request",
+                                          "error": str(error) or "invalid glimpse request or UTF-8 text"})
         finally:
             timing.__exit__(*sys.exc_info())
             self._view_timing_trace = None
 
     def _glimpse_json(self, code, response):
-        """Apply the existing 16 MiB final-wire convention without altering _json's splice."""
+        """Apply typed failures and the existing 16 MiB final-wire convention without altering _json's splice."""
         from glimpse_client import _view_timing_event
 
         _view_timing_event("App response encoding start", status=code)
+        path = urlsplit(getattr(self, "path", "")).path
+        if path.startswith("/api/glimpse/") or path == "/api/boom":
+            response = structured_http_error(code, response)
         raw = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         _view_timing_event("App response encoding end", status=code, wire_bytes=len(raw))
         if len(raw) > TOOL_UPSTREAM_LIMIT:
@@ -7041,12 +7124,15 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._dispatch,
     #   slice_labels=opc-pane,opc-runtime-code,opc-v2,opc-v2-toggle,
     #   kind=ast,
-    #   comment=Desktop HTTP dispatch sends paths under /oc/, /v2/*, /api/v2/* and JSON /api/send through the existing _claude_origin policy before upstream access; forwards /v2/* and /api/v2/* statelessly via _v2_proxy to 127.0.0.1:9912; HTML routes select the newest compatible published snapshot via _page_source_plan (holding paired C0/N0 with restart-required meta when server Python and browser/NEXUS assets both changed, and honoring compatible materialized ?_c=&_n= iframe pins) and stamp /src/companion/<commit>/ and /src/nexus/<commit>/ via asset_document, exposes startup and additive page_source identity on /api/pane-quiet, routes deliberate Neon and Claude session counts to their read-only census funnels, keeps other specialized routes on their own funnels and keeps the CodeNomad watcher local.,
+    #   comment=Desktop dispatch adds the one App metadata route beside existing specialized funnels. OpenCode, Send and Manager v2 preserve the same-origin policy and v2 proxy. HTML keeps compatible published snapshot selection, commit-addressed assets and pane-quiet source identity through _page_source_plan; census readers and the local CodeNomad watcher retain their owners.,
     # ]
     def _dispatch(self):
+        """Route the one metadata surface without changing the v2 proxy or published-page selection."""
         parsed = urlsplit(self.path)
         if parsed.path == "/v2" or parsed.path.startswith(("/v2/", "/api/v2/")):
             return self._v2_proxy(parsed)
+        if parsed.path == "/api/app/metadata":
+            return self._app_metadata_route(parsed.query)
         if parsed.path.startswith("/api/glimpse/"):
             return self._glimpse_route(parsed.path, parsed.query)
         if parsed.path.startswith("/src/nexus/"):
@@ -7208,6 +7294,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         path = urlsplit(self.path).path
+        if path == "/api/app/metadata":
+            return self._json(403, structured_http_error(403, {"status": "origin",
+                               "error": "App metadata grants no cross-origin preflight"}))
         if self._cloudflare_bound():
             return self._json(403, envelope(status="origin", error="the Cloudflare door grants no cross-origin preflight"))
         if path == "/v2" or path.startswith(("/v2/", "/api/v2/")):

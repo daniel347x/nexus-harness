@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+<script src="app-metadata.js"></script>
     <title>🎙️ Manager App · OpenCode / Claude</title>
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="model-picker.css">
@@ -351,9 +352,11 @@
     <iframe id="tokens-frame" title="Tokens: where every subscription's tokens go"></iframe>
   </section>
 
+  <link rel="stylesheet" href="/view-frame.css">
+  <template data-opc-defer>
   <script src="titlebar-item.js"></script>
   <script src="page-source.js"></script>
-  <link rel="stylesheet" href="/view-frame.css"><script src="/view-frame.js"></script>
+  <script src="/view-frame.js"></script>
   <script src="refine-defaults.js"></script>
   <script src="refine-core.js"></script>
   <script src="structure-pass.js"></script>
@@ -403,5 +406,6 @@
   <script src="running-gauges.js"></script>
   <script src="program-shape.js"></script>
   <script src="running-strip.js"></script>
+  </template>
 </body>
 </html>
