@@ -82,6 +82,10 @@ def mode():
 @asynccontextmanager
 async def hosted(root):
     host = Host(root / 'state', root / 'host.sock', builder, auth, stdio_proof={'ok': True})
+    # Phase 1 drops row_sets before Phase 3 retires the legacy Projector. These journal/durability
+    # proofs do not execute that unavailable component or its failed-build retry loop.
+    host.serve_parts.remove(host.projector)
+    host.projector = None
     serving = asyncio.create_task(host.serve())
     await until(lambda: host.supervisor_task is not None)  # bound (an old socket file proves nothing)
     try:
