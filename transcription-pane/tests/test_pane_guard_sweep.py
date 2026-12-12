@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -88,8 +89,11 @@ class ReconnectAgreement(unittest.TestCase):
         self.assertFalse(row.get('capabilities', facade._capabilities(dead(protocol_attention=True)))['reconnect'])
         self.assertIn('old reconnect rule', row['reconnectBlocked'])
         ref = facade._ref('archive', (EX, 1))
-        with self.assertRaises(ReaderError) as refused:
-            facade.reconnect(ref, EX, 1)
+        # This agreement check supplies a legacy record's metadata at the existing state seam.
+        # The current compact card carrier deliberately does not carry those unstamped legacy flags.
+        with patch.object(facade, '_card_state', return_value=dead(protocol_attention=True)):
+            with self.assertRaises(ReaderError) as refused:
+                facade.reconnect(ref, EX, 1)
         self.assertEqual(refused.exception.code, 409)
         self.assertIn('protocol_attention', str(refused.exception))
         self.assertNotIn('reconnect', host.calls)                      # refused before the host
