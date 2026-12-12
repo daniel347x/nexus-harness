@@ -227,10 +227,10 @@ def _open_owners(tx: Any, program: str, owed_id: str) -> list[str]:
 #   id=engine-prog@CardsStore,
 #   slice_labels=opc-cards-reports,opc-engine,opc-program-core,
 #   kind=ast,
-#   comment=Sole CAS SQLite writer and pure passive Seal projection for prog_cards and prog_owed owners; all-or-none seal_request stays separate from the operational Seal Queue and Dan-only Needs you SQL remains gated on migration.,
+#   comment=Sole CAS SQLite writer for cards and Owed owners with one atomic multi-mutation commit and shared transaction helpers; all inputs validate before BEGIN, conflicts roll back rows and events, and passive Seal projection and Dan-only Needs you remain migration-gated.,
 # ]
 class CardsStore:
-    """CAS program cards with grouped passive Seal requests, Owed owners, and SQL-only readers."""
+    """CAS cards and Owed owners, individually or atomically, with passive Seal and SQL-only readers."""
 
     MIGRATED_KEY = MIGRATED_KEY
 
@@ -293,6 +293,26 @@ class CardsStore:
         """
         CardsStore.require_migrated(self.store)
         handle = program_handle(program)
+        values = self._card_values(
+            kind=kind, card_ap=card_ap, purpose_text=purpose_text, purpose_rev=purpose_rev,
+            purpose_why=purpose_why, purpose_at=purpose_at, purpose_by=purpose_by, progress_text=progress_text,
+            progress_at=progress_at, progress_by=progress_by, result_state=result_state, result_text=result_text,
+            result_report_ap=result_report_ap, result_no_report_reason=result_no_report_reason,
+            result_at=result_at, result_by=result_by, last_rendered_sha256=last_rendered_sha256,
+            seal_request=seal_request)
+        stamp = float(self.clock()) if updated_at is None else _optional_epoch(updated_at, "updated_at")
+        with self.store.write("prog") as tx:
+            return self._upsert_card_tx(tx, handle, values, stamp, expected_version)
+
+    @staticmethod
+    def _card_values(*, kind: str, card_ap: Any = _UNSET, purpose_text: Any = _UNSET,
+                     purpose_rev: Any = _UNSET, purpose_why: Any = _UNSET, purpose_at: Any = _UNSET,
+                     purpose_by: Any = _UNSET, progress_text: Any = _UNSET, progress_at: Any = _UNSET,
+                     progress_by: Any = _UNSET, result_state: Any = _UNSET, result_text: Any = _UNSET,
+                     result_report_ap: Any = _UNSET, result_no_report_reason: Any = _UNSET,
+                     result_at: Any = _UNSET, result_by: Any = _UNSET, last_rendered_sha256: Any = _UNSET,
+                     seal_request: Any = _UNSET) -> dict[str, Any]:
+        """Validate supplied card fields in memory; omitted fields preserve their stored values."""
         values: dict[str, Any] = {"kind": _choice(kind, "kind", CARD_KINDS)}
         if card_ap is not _UNSET:
             values["card_ap"] = None if card_ap is None else anchor_point(card_ap, "card_ap")
@@ -329,35 +349,36 @@ class CardsStore:
             values["last_rendered_sha256"] = _optional_text(last_rendered_sha256, "last_rendered_sha256")
         if seal_request is not _UNSET:
             values.update(_seal_request_columns(seal_request))
-        stamp = float(self.clock()) if updated_at is None else _optional_epoch(updated_at, "updated_at")
+        return values
 
-        with self.store.write("prog") as tx:
-            existing = tx.execute("SELECT * FROM prog_cards WHERE program = ?", (handle,)).fetchone()
-            if existing is None:
-                if expected_version is not None:
-                    raise ProgConflict(f"no card for {handle} at version {int(expected_version)}")
-                columns = {"program": handle, **values, "updated_at": stamp, "version": 1}
-                tx.execute(
-                    "INSERT INTO prog_cards(" + ", ".join(columns) + ") "
-                    "VALUES (" + ", ".join("?" for _ in columns) + ")",
-                    tuple(columns.values()),
-                )
-                version = 1
-            else:
-                current = int(existing["version"])
-                if expected_version is not None and int(expected_version) != current:
-                    raise ProgConflict(
-                        f"card version conflict for {handle}: expected {int(expected_version)}, found {current}")
-                assignments = ", ".join(f"{column} = ?" for column in values)
-                tx.execute(
-                    f"UPDATE prog_cards SET {assignments}, updated_at = ?, version = version + 1 "
-                    "WHERE program = ? AND version = ?",
-                    (*values.values(), stamp, handle, current),
-                )
-                version = current + 1
-            tx.event("prog.card_changed", program=handle, subject=handle,
-                     body={"version": version, "kind": values["kind"]})
-            card = _row(tx.execute("SELECT * FROM prog_cards WHERE program = ?", (handle,)).fetchone())
+    @staticmethod
+    def _upsert_card_tx(tx, handle, values, stamp, expected_version):
+        existing = tx.execute("SELECT * FROM prog_cards WHERE program = ?", (handle,)).fetchone()
+        if existing is None:
+            if expected_version is not None:
+                raise ProgConflict(f"no card for {handle} at version {int(expected_version)}")
+            columns = {"program": handle, **values, "updated_at": stamp, "version": 1}
+            tx.execute(
+                "INSERT INTO prog_cards(" + ", ".join(columns) + ") "
+                "VALUES (" + ", ".join("?" for _ in columns) + ")",
+                tuple(columns.values()),
+            )
+            version = 1
+        else:
+            current = int(existing["version"])
+            if expected_version is not None and int(expected_version) != current:
+                raise ProgConflict(
+                    f"card version conflict for {handle}: expected {int(expected_version)}, found {current}")
+            assignments = ", ".join(f"{column} = ?" for column in values)
+            tx.execute(
+                f"UPDATE prog_cards SET {assignments}, updated_at = ?, version = version + 1 "
+                "WHERE program = ? AND version = ?",
+                (*values.values(), stamp, handle, current),
+            )
+            version = current + 1
+        tx.event("prog.card_changed", program=handle, subject=handle,
+                 body={"version": version, "kind": values["kind"]})
+        card = _row(tx.execute("SELECT * FROM prog_cards WHERE program = ?", (handle,)).fetchone())
         assert card is not None
         return CardsStore.project_card(card)
 
@@ -370,6 +391,15 @@ class CardsStore:
         """Insert or update one Owed item and replace its owner rows; one ``prog.owed_changed`` fact."""
         CardsStore.require_migrated(self.store)
         handle = program_handle(program)
+        values = self._owed_values(
+            owed_id, action_kind=action_kind, text=text, owners=owners, state=state, urgency=urgency,
+            source_ref=source_ref, created_at=created_at, now=now)
+        with self.store.write("prog") as tx:
+            return self._put_owed_tx(tx, handle, values, expected_version)
+
+    def _owed_values(self, owed_id, *, action_kind, text, owners, state="open", urgency="batch",
+                     source_ref=None, created_at=None, now=None):
+        """Validate one Owed upsert in memory using the individual writer's existing rules."""
         identity = _required_text(owed_id, "owed_id")
         action_kind = _choice(action_kind, "action_kind", OWED_ACTION_KINDS)
         body_text = _required_text(text, "text")
@@ -379,43 +409,48 @@ class CardsStore:
         reference = _optional_text(source_ref, "source_ref")
         stamp = float(self.clock()) if now is None else _optional_epoch(now, "now")
         first_seen = stamp if created_at is None else _optional_epoch(created_at, "created_at")
+        return dict(owed_id=identity, action_kind=action_kind, text=body_text, state=state, urgency=urgency,
+                    owners=list(normalized), source_ref=reference, created_at=first_seen, updated_at=stamp)
 
-        with self.store.write("prog") as tx:
-            existing = tx.execute(
-                "SELECT * FROM prog_owed WHERE program = ? AND owed_id = ?", (handle, identity)).fetchone()
-            if existing is None:
-                if expected_version is not None:
-                    raise ProgConflict(f"no Owed item {handle}/{identity} at version {int(expected_version)}")
-                tx.execute(
-                    "INSERT INTO prog_owed(program, owed_id, action_kind, text, state, urgency, source_ref, "
-                    "created_at, updated_at, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
-                    (handle, identity, action_kind, body_text, state, urgency, reference, first_seen, stamp),
-                )
-                version = 1
-            else:
-                current = int(existing["version"])
-                if expected_version is not None and int(expected_version) != current:
-                    raise ProgConflict(
-                        f"Owed version conflict for {handle}/{identity}: expected {int(expected_version)}, "
-                        f"found {current}")
-                tx.execute(
-                    "UPDATE prog_owed SET action_kind = ?, text = ?, state = ?, urgency = ?, source_ref = ?, "
-                    "updated_at = ?, version = version + 1 WHERE program = ? AND owed_id = ? AND version = ?",
-                    (action_kind, body_text, state, urgency, reference, stamp, handle, identity, current),
-                )
-                version = current + 1
-            tx.execute("DELETE FROM prog_owed_owners WHERE program = ? AND owed_id = ?", (handle, identity))
-            for actor in normalized:
-                tx.execute(
-                    "INSERT INTO prog_owed_owners(program, owed_id, actor) VALUES (?, ?, ?)",
-                    (handle, identity, actor),
-                )
-            tx.event("prog.owed_changed", program=handle, subject=identity,
-                     body={"owed_id": identity, "state": state, "owners": list(normalized), "version": version})
-            stored = _row(tx.execute(
-                "SELECT * FROM prog_owed WHERE program = ? AND owed_id = ?", (handle, identity)).fetchone())
+    @staticmethod
+    def _put_owed_tx(tx, handle, values, expected_version):
+        identity, stamp = values["owed_id"], values["updated_at"]
+        existing = tx.execute(
+            "SELECT * FROM prog_owed WHERE program = ? AND owed_id = ?", (handle, identity)).fetchone()
+        if existing is None:
+            if expected_version is not None:
+                raise ProgConflict(f"no Owed item {handle}/{identity} at version {int(expected_version)}")
+            tx.execute(
+                "INSERT INTO prog_owed(program, owed_id, action_kind, text, state, urgency, source_ref, "
+                "created_at, updated_at, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                (handle, identity, values["action_kind"], values["text"], values["state"], values["urgency"],
+                 values["source_ref"], values["created_at"], stamp),
+            )
+            version = 1
+        else:
+            current = int(existing["version"])
+            if expected_version is not None and int(expected_version) != current:
+                raise ProgConflict(
+                    f"Owed version conflict for {handle}/{identity}: expected {int(expected_version)}, found {current}")
+            tx.execute(
+                "UPDATE prog_owed SET action_kind = ?, text = ?, state = ?, urgency = ?, source_ref = ?, "
+                "updated_at = ?, version = version + 1 WHERE program = ? AND owed_id = ? AND version = ?",
+                (values["action_kind"], values["text"], values["state"], values["urgency"], values["source_ref"],
+                 stamp, handle, identity, current),
+            )
+            version = current + 1
+        tx.execute("DELETE FROM prog_owed_owners WHERE program = ? AND owed_id = ?", (handle, identity))
+        for actor in values["owners"]:
+            tx.execute(
+                "INSERT INTO prog_owed_owners(program, owed_id, actor) VALUES (?, ?, ?)",
+                (handle, identity, actor),
+            )
+        tx.event("prog.owed_changed", program=handle, subject=identity,
+                 body={"owed_id": identity, "state": values["state"], "owners": values["owners"], "version": version})
+        stored = _row(tx.execute(
+            "SELECT * FROM prog_owed WHERE program = ? AND owed_id = ?", (handle, identity)).fetchone())
         assert stored is not None
-        stored["owners"] = list(normalized)
+        stored["owners"] = list(values["owners"])
         return stored
 
     def close_owed(self, program: str, owed_id: str, *, state: str = "done", now: float | None = None,
@@ -428,28 +463,86 @@ class CardsStore:
         stamp = float(self.clock()) if now is None else _optional_epoch(now, "now")
 
         with self.store.write("prog") as tx:
-            existing = tx.execute(
-                "SELECT * FROM prog_owed WHERE program = ? AND owed_id = ?", (handle, identity)).fetchone()
-            if existing is None:
-                raise ProgNotFound(f"no Owed item {handle}/{identity}")
-            current = int(existing["version"])
-            if expected_version is not None and int(expected_version) != current:
-                raise ProgConflict(
-                    f"Owed version conflict for {handle}/{identity}: expected {int(expected_version)}, "
-                    f"found {current}")
-            tx.execute(
-                "UPDATE prog_owed SET state = ?, updated_at = ?, version = version + 1 "
-                "WHERE program = ? AND owed_id = ? AND version = ?",
-                (state, stamp, handle, identity, current),
-            )
-            owners = _open_owners(tx, handle, identity)
-            tx.event("prog.owed_changed", program=handle, subject=identity,
-                     body={"owed_id": identity, "state": state, "owners": owners, "version": current + 1})
-            stored = _row(tx.execute(
-                "SELECT * FROM prog_owed WHERE program = ? AND owed_id = ?", (handle, identity)).fetchone())
+            return self._close_owed_tx(tx, handle, identity, state, stamp, expected_version)
+
+    @staticmethod
+    def _close_owed_tx(tx, handle, identity, state, stamp, expected_version):
+        existing = tx.execute(
+            "SELECT * FROM prog_owed WHERE program = ? AND owed_id = ?", (handle, identity)).fetchone()
+        if existing is None:
+            raise ProgNotFound(f"no Owed item {handle}/{identity}")
+        current = int(existing["version"])
+        if expected_version is not None and int(expected_version) != current:
+            raise ProgConflict(
+                f"Owed version conflict for {handle}/{identity}: expected {int(expected_version)}, found {current}")
+        tx.execute(
+            "UPDATE prog_owed SET state = ?, updated_at = ?, version = version + 1 "
+            "WHERE program = ? AND owed_id = ? AND version = ?",
+            (state, stamp, handle, identity, current),
+        )
+        owners = _open_owners(tx, handle, identity)
+        tx.event("prog.owed_changed", program=handle, subject=identity,
+                 body={"owed_id": identity, "state": state, "owners": owners, "version": current + 1})
+        stored = _row(tx.execute(
+            "SELECT * FROM prog_owed WHERE program = ? AND owed_id = ?", (handle, identity)).fetchone())
         assert stored is not None
         stored["owners"] = owners
         return stored
+
+    # @beacon[
+    #   id=engine-prog@CardsStore.commit_card,
+    #   slice_labels=opc-cards-reports,opc-engine,
+    #   kind=ast,
+    #   comment=Validate the complete Card and observed Owed mutation plan before one prog transaction; shared CAS helpers commit the card, withdrawals, puts, closes, owners and events together or roll everything back without Workflowy I/O.,
+    # ]
+    def commit_card(self, program: str, *, kind: str, clear_open_owed: Sequence[Mapping[str, Any]] = (),
+                    owed_puts: Sequence[Mapping[str, Any]] = (), owed_closes: Sequence[Mapping[str, Any]] = (),
+                    updated_at: float | None = None, expected_version: int | None = None,
+                    **card_fields: Any) -> dict[str, Any]:
+        """Atomically commit a Card and its complete Owed plan, returning the stored Card.
+
+        ``clear_open_owed`` carries the caller's observed open rows as ``owed_id`` / ``expected_version``
+        mappings; those rows become withdrawn before puts and done closes. All field validation is in memory
+        before BEGIN. Missing rows, stale CAS, or any error roll back rows, owners and events together.
+        """
+        CardsStore.require_migrated(self.store)
+        handle = program_handle(program)
+        expected_version = _optional_positive_int(expected_version, "expected_version")
+        stamp = _optional_epoch(self.clock() if updated_at is None else updated_at, "updated_at")
+        try:
+            values = self._card_values(kind=kind, **card_fields)
+            puts, clears, closes = [], [], []
+            for items, prepared, clear in ((clear_open_owed, clears, True), (owed_closes, closes, False)):
+                if isinstance(items, (str, bytes, Mapping)) or not isinstance(items, Sequence):
+                    raise ProgInvalidRecord("Owed closes must be a sequence of mappings")
+                for item in items:
+                    if not isinstance(item, Mapping) or set(item) - {"owed_id", "expected_version"}:
+                        raise ProgInvalidRecord("an Owed close needs owed_id and optional expected_version")
+                    identity = _required_text(item.get("owed_id"), "owed_id")
+                    version = _optional_positive_int(item.get("expected_version"), "expected_version")
+                    if clear and version is None:
+                        raise ProgInvalidRecord("an open Owed withdrawal needs its observed expected_version")
+                    prepared.append((identity, version))
+            if isinstance(owed_puts, (str, bytes, Mapping)) or not isinstance(owed_puts, Sequence):
+                raise ProgInvalidRecord("owed_puts must be a sequence of mappings")
+            for item in owed_puts:
+                if not isinstance(item, Mapping):
+                    raise ProgInvalidRecord("an Owed put must be a mapping")
+                fields = dict(item)
+                version = _optional_positive_int(fields.pop("expected_version", None), "expected_version")
+                fields.setdefault("now", stamp)
+                puts.append((self._owed_values(**fields), version))
+        except (TypeError, ValueError) as error:
+            raise ProgInvalidRecord(str(error)) from None
+        with self.store.write("prog") as tx:
+            card = self._upsert_card_tx(tx, handle, values, stamp, expected_version)
+            for identity, version in clears:
+                self._close_owed_tx(tx, handle, identity, "withdrawn", stamp, version)
+            for item, version in puts:
+                self._put_owed_tx(tx, handle, item, version)
+            for identity, version in closes:
+                self._close_owed_tx(tx, handle, identity, "done", stamp, version)
+        return card
 
     # ------------------------------------------------------------------ readers
 

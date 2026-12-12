@@ -17,7 +17,7 @@ from engine.prog import ProgRecords
 from engine.prog.cards import CardsStore
 from engine.room import PROGRAM_CARD_EVENT_KINDS
 from engine.store import ProgNotMigrated, Store
-from program_cards import GROUPS, QUIET_GRACE, core_of, group, room_items, typed_card
+from program_cards import GROUPS, QUIET_GRACE, core_of, group, index_reports, room_items, typed_card
 
 PAUSE_FIELDS = ('since', 'by', 'via', 'why', 'underlying')   # the cards answer's pauses block (U03 2UPBBM §6.8)
 _CARD_FILE = re.compile(r'[A-Z0-9]{6}\.json')
@@ -1093,10 +1093,10 @@ class SnapshotBuilder:
 #   id=opc-pane@pane_program_cards.progress,
 #   slice_labels=opc-cards-reports,opc-programs,opc-pane,
 #   kind=ast,
-#   comment=One batched read-only Room.cards question for every listed core plus one batched Room.reports read, projected with typed_card; both progress(cores) and progress(cards, cores) share this typed path with no per-core ProgramCards.load, no N+1 Store.reader open and no JSON or prose fallback.,
+#   comment=One batched read-only Room.cards question plus one Room.reports batch indexed by home and also_program links without duplicates; both progress call shapes share typed_card with no per-core load, N+1 reader open, JSON or prose fallback.,
 # ]
 def progress(cards, cores=None):
-    """Read the listed programs' progress lines and report items in one typed batch.
+    """Read progress and home or secondary reports without duplicates in one typed batch.
 
     ``progress(cores)`` (the App acceptance shape) and ``progress(cards, cores)`` (the server's call)
     are one implementation: Room.cards selects every requested core with an explicit limit sized for
@@ -1118,9 +1118,7 @@ def progress(cards, cores=None):
         CardsStore.require_migrated(room.store)
         handles = [f'[ap:{core}]' for core in wanted]
         rows = room_items(room.cards(programs=handles, limit=max(1, len(handles))))
-        reports = {}
-        for item in room_items(room.reports(include_briefs=True, limit=_ALL_ROWS)):
-            reports.setdefault(item.get('home_program'), []).append(item)
+        reports = index_reports(room_items(room.reports(include_briefs=True, limit=_ALL_ROWS)))
         for row in rows:
             core = core_of(row['program'])
             card = typed_card(row, owed=[], reports=reports.get(row['program'], []))

@@ -205,6 +205,21 @@ def room_items(answer):
     return answer.get('items') if answer.get('items') is not None else data.get('items', [])
 
 
+def index_reports(items):
+    """Index one report batch by home and also_program links, once per program and report AP."""
+    indexed, seen = {}, set()
+    for item in items:
+        programs = {item['home_program']} if item.get('home_program') is not None else set()
+        programs.update(link['target_ap'] for link in item.get('links') or ()
+                        if link.get('link_kind') == 'also_program')
+        for program in programs:
+            key = (program, item['report_ap'])
+            if key not in seen:
+                indexed.setdefault(program, []).append(item)
+                seen.add(key)
+    return indexed
+
+
 # @beacon[
 #   id=program-cards@typed_card,
 #   slice_labels=opc-cards-reports,opc-basic,opc-pane,
@@ -989,7 +1004,7 @@ def _ending(value, what):
 #   id=program-cards@ProgramCards,
 #   slice_labels=opc-basic,opc-pane,opc-data-map,opc-cards-reports,
 #   kind=ast,
-#   comment=Extend the existing Card owner over CardsStore SQLite writes and read-only Room projections; Owed and reports are typed facts and Workflowy and JSON are one-way mirrors, while ProgRecords keeps all local sections and caller-bound Conductor holds remain unchanged.,
+#   comment=Own atomic Card and Owed writes through CardsStore and fixed-count Room projections including home and secondary reports; Workflowy and JSON remain one-way mirrors, while ProgRecords local sections and caller-bound Conductor holds are unchanged.,
 # ]
 class ProgramCards:
     """One typed Card door; mirrors may fail without rolling back committed facts."""
@@ -1044,7 +1059,7 @@ class ProgramCards:
             os.close(fd)
 
     def load(self, root, *, strict=False, room=None):
-        """Read typed truth, preserving precise clocks and ProgRecords local sections; never read JSON."""
+        """Read typed truth including secondary reports, precise clocks and local sections; never read JSON."""
         from engine.room import Room
         core = core_of(root)
         opened = Room.open() if room is None else None
@@ -1054,7 +1069,8 @@ class ProgramCards:
             if raw is None:
                 return None
             owed = room_items(room.owed(program=f'[ap:{core}]', limit=_ALL_ROWS))
-            reports = room_items(room.reports(program=f'[ap:{core}]', include_briefs=True, limit=_ALL_ROWS))
+            reports = room_items(room.reports(program=f'[ap:{core}]', include_also=True,
+                                              include_briefs=True, limit=_ALL_ROWS))
             _Store, ProgRecords = self._store()
             card = {**typed_card(raw, owed=owed, reports=reports),
                     **ProgRecords.card_locals(room.store, f'[ap:{core}]')}
@@ -1086,7 +1102,7 @@ class ProgramCards:
         return self.load(root, strict=True)
 
     def all(self, cores=None, *, room=None):
-        """Read cards, owners, reports and local sections in fixed-count read-only batches."""
+        """Read cards, owners, home and secondary reports, and local sections in fixed-count batches."""
         from engine.room import Room
         opened = Room.open() if room is None else None
         room = room or opened
@@ -1097,9 +1113,7 @@ class ProgramCards:
             owed = {}
             for item in room_items(room.owed(limit=_ALL_ROWS)):
                 owed.setdefault(item['program'], []).append(item)
-            reports = {}
-            for item in room_items(room.reports(include_briefs=True, limit=_ALL_ROWS)):
-                reports.setdefault(item.get('home_program'), []).append(item)
+            reports = index_reports(room_items(room.reports(include_briefs=True, limit=_ALL_ROWS)))
             _Store, ProgRecords = self._store()
             locals_many = ProgRecords.card_locals_many(room.store, [r['program'] for r in rows])
             return {core_of(r['program']): display_card({
@@ -1150,12 +1164,12 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,opc-cards-reports,
     #   kind=ast,
-    #   comment=Commit Card and Owed with observed CAS versions before one-way mirrors; acknowledged AP identities survive late root inventories and UUID exports, and only post-commit compatibility publication errors are tagged recoverable so pre-commit I/O never acknowledges an old Card as a new write.,
+    #   comment=Commit Card and all accompanying Owed mutations atomically under observed CAS before one-way mirrors; metadata stamps follow Workflowy I/O, acknowledged AP identities survive late inventories, and only post-commit compatibility publication errors carry a committed witness.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None,
                     why='revised', kind=None, report_add=None, report=None, no_report=None, seal_request=None,
                     owed_close=None, expected_version=None):
-        """The existing write door, now SQLite first and one-way mirrors second.
+        """The existing write door: one atomic Card and Owed commit, then one-way mirrors.
 
         A committed mutation survives a failed mirror. A retry discovers the same
         Card child or uses its committed AP, never blindly repeating capture.
@@ -1229,34 +1243,37 @@ class ProgramCards:
                 values['seal_request'] = updated['seal_request']
             engine = _engine_store()
             writer = CardsStore(engine, clock=self.clock)
-            stored = writer.upsert_card(f'[ap:{core}]', kind=kind or observed_kind or (previous or {}).get('kind') or 'full',
-                                        updated_at=stamp, expected_version=expected_version if expected_version is not None
-                                        else (previous or {}).get('version'), **values)
             current_owed = {i['owed_id']: i for i in ((previous or {}).get('owed') or {}).get('items', [])}
+            clear_open_owed, owed_puts, owed_closes = [], [], []
             # A non-empty update upserts named rows only. Only explicit clear
             # closes every open item; omitting Owed never closes anything.
             if owed == []:
                 for item in current_owed.values():
                     if item['state'] == 'open':
-                        current_owed[item['owed_id']] = writer.close_owed(
-                            stored['program'], item['owed_id'], state='withdrawn', now=stamp,
-                            expected_version=item['version'])
+                        clear_open_owed.append({'owed_id': item['owed_id'], 'expected_version': item['version']})
+                        current_owed[item['owed_id']] = {**item, 'version': item['version'] + 1}
             else:
                 supplied_items = (updated.get('owed') or {}).get('items', []) if (
                     owed is not None or updated.get('owed') != parts.get('owed')) else []
                 for item in supplied_items:
                     old = current_owed.get(item['owed_id'])
-                    current_owed[item['owed_id']] = writer.put_owed(
-                        stored['program'], item['owed_id'], action_kind=item['action_kind'],
-                        text=item['text'], state=item['state'], owners=item['owners'],
-                        urgency=item.get('urgency', 'batch'), source_ref=item.get('source_ref'),
-                        now=stamp, expected_version=item.get('version', (old or {}).get('version')))
+                    owed_puts.append(dict(
+                        owed_id=item['owed_id'], action_kind=item['action_kind'], text=item['text'],
+                        state=item['state'], owners=item['owners'], urgency=item.get('urgency', 'batch'),
+                        source_ref=item.get('source_ref'), expected_version=item.get('version', (old or {}).get('version'))))
+                    current_owed[item['owed_id']] = {**item, 'version': (old or {}).get('version', 0) + 1}
             for closing in owed_close or ():
                 item_id = closing['owed_id'] if isinstance(closing, dict) else closing
                 old = current_owed.get(item_id)
-                writer.close_owed(stored['program'], item_id, now=stamp,
-                                  expected_version=closing.get('version', (old or {}).get('version'))
-                                  if isinstance(closing, dict) else (old or {}).get('version'))
+                owed_closes.append({
+                    'owed_id': item_id,
+                    'expected_version': closing.get('version', (old or {}).get('version'))
+                    if isinstance(closing, dict) else (old or {}).get('version')})
+            stored = writer.commit_card(
+                f'[ap:{core}]', kind=kind or observed_kind or (previous or {}).get('kind') or 'full',
+                updated_at=stamp, expected_version=expected_version if expected_version is not None
+                else (previous or {}).get('version'), clear_open_owed=clear_open_owed,
+                owed_puts=owed_puts, owed_closes=owed_closes, **values)
             committed = self.load(core, strict=True)
             from oc_seal_status import parse_root
             problem = parse_root(identity.get('note'))['identity_error']

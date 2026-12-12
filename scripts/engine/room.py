@@ -2930,13 +2930,13 @@ class Room:
     @_query
     @_listing
     def card(self, program: str) -> dict:
-        """A migrated card with pure passive Seal projection, Owed owners, and its ten newest reports."""
+        """A migrated card with Seal, Owed owners, and its ten newest home or also_program reports."""
         card = CardsStore.get_card(self.store, program)
         if card is None:
             return self._answer(error=("not_found", f"program card not found: {program}"))
         card = CardsStore.project_card(card)
         owed = CardsStore.list_owed(self.store, program=card["program"], limit=100)
-        reports = (ReportsStore.list_reports(self.store, home_program=card["program"], limit=10)
+        reports = (ReportsStore.list_reports(self.store, home_program=card["program"], include_also=True, limit=10)
                    if self._has_table("prog_reports") else [])
         return self._answer(data={**card, "owed": {"items": owed}, "reports": reports})
 
