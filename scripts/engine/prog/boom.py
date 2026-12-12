@@ -202,14 +202,21 @@ BOOM_DDL: tuple[str, ...] = (
     ON prog_boom_reclaim(queued_at)""",
 )
 
-# One migration step: ``store.schema`` returns 1 for this schema.
-BOOM_SCHEMA: list = [BOOM_DDL]
+# A separate additive step also upgrades databases that already admitted version 1.
+BOOM_INDEX_DDL: tuple[str, ...] = (
+    """CREATE INDEX IF NOT EXISTS prog_boom_accounts_record_id
+    ON prog_boom_accounts(program_uuid, record_id) WHERE record_id IS NOT NULL""",
+    """CREATE INDEX IF NOT EXISTS prog_boom_accounts_published_run
+    ON prog_boom_accounts(program_uuid, published_run_id) WHERE published_run_id IS NOT NULL""",
+)
+BOOM_SCHEMA: list = [BOOM_DDL, BOOM_INDEX_DDL]
 
 __all__ = [
-    "AliasConflictError", "BOOM_SCHEMA", "Boom", "BoomConflictError", "BoomError", "BoomNotMigrated",
+    "AliasConflictError", "BOOM_SCHEMA", "Boom", "BoomAnswerError", "BoomConflictError", "BoomError", "BoomNotMigrated",
     "FAILED_COOLDOWN_SECONDS", "FAILED_STAGES", "IDLE_SWEEP_SECONDS", "MAX_PUBLISH_RETRIES", "MIGRATED_KEY",
     "OC_SH", "OWNER_START_GRACE_S", "OperationConflictError", "PRUNE_BATCH_LIMIT", "RUN_RETENTION_SECONDS",
     "SCHEMA_NAME", "STEP_SCAN_LIMIT", "TERMINAL_STATES", "TOUCH_DEBOUNCE_SECONDS", "request_sha256",
+    "read_question_record", "verify_question_record",
 ]
 
 
@@ -220,6 +227,63 @@ class BoomError(ProgError):
 class BoomNotMigrated(ProgNotMigrated, BoomError):
     """Boom state is not migrated yet (``prog_boom_meta['migrated_v2_at']`` unset): every writer refuses with zero
     side effects, never an empty answer (CLI exit 75, Manager App HTTP 503)."""
+
+    code = "boom_not_migrated"
+
+
+class BoomAnswerError(BoomError):
+    """A typed answer-read failure; callers use ``code``, never the display message."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def verify_question_record(record: Any) -> dict:
+    """Pure validation of one permanent question and every present, non-empty answer checksum.
+
+    Legacy records without a checksum remain readable. A malformed record or a mismatched checksum never becomes
+    an empty or apparently ready answer. No file, SQLite or lock access occurs here.
+    """
+    if not isinstance(record, dict) or not all(
+            isinstance(record.get(field), str) for field in ("runId", "question", "answer")):
+        raise BoomAnswerError("blob_corrupt", "The stored question record is malformed.")
+    try:
+        digest = hashlib.sha256(record["answer"].encode("utf-8")).hexdigest()
+    except UnicodeError as error:
+        raise BoomAnswerError("blob_corrupt", "The stored question answer is not valid UTF-8 text.") from error
+    for field in ("sha256", "answerSha256", "answer_sha256"):
+        stored = record.get(field)
+        if stored is not None and stored != "" and (
+                not isinstance(stored, str) or stored.lower() != digest):
+            raise BoomAnswerError("question_sha_mismatch", f"The stored question {field} does not match its answer.")
+    return record
+
+
+def _answer_bytes(path: Any, expected_sha256: str | None = None) -> bytes:
+    """Off-lock content read, distinguishing absence from unreadable or checksum-corrupt bytes."""
+    if not path:
+        raise BoomAnswerError("blob_missing", "The published answer has no stored blob path.")
+    try:
+        raw = Path(path).read_bytes()
+    except FileNotFoundError as error:
+        raise BoomAnswerError("blob_missing", f"The stored answer blob is missing: {path}") from error
+    except (OSError, UnicodeError, ValueError) as error:
+        raise BoomAnswerError("blob_corrupt", f"The stored answer blob could not be read: {path}") from error
+    if expected_sha256 is not None and (
+            not expected_sha256 or hashlib.sha256(raw).hexdigest() != str(expected_sha256).lower()):
+        raise BoomAnswerError("blob_corrupt", f"The stored answer blob SHA-256 does not match: {path}")
+    return raw
+
+
+def read_question_record(path: Path) -> dict:
+    """Read a permanent question off-lock and apply the shared pure shape/checksum verifier."""
+    raw = _answer_bytes(path)
+    try:
+        record = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError) as error:
+        raise BoomAnswerError("blob_corrupt", f"The stored question JSON is corrupt: {path}") from error
+    return verify_question_record(record)
 
 
 class OperationConflictError(BoomError):
@@ -279,10 +343,9 @@ def _store_of(target: Any) -> Any:
 
 def _migrated_stamp(target: Any) -> float | None:
     store = _store_of(target)
-    try:
-        rows = store.read("SELECT value FROM prog_boom_meta WHERE key = ?", (MIGRATED_KEY,))
-    except sqlite3.OperationalError:
+    if not store.table_exists("prog_boom_meta"):
         return None
+    rows = store.read("SELECT value FROM prog_boom_meta WHERE key = ?", (MIGRATED_KEY,))
     if not rows:
         return None
     try:
@@ -295,11 +358,14 @@ def _migrated_stamp(target: Any) -> float | None:
 #   id=prog-boom@Boom,
 #   slice_labels=opc-boom,opc-engine,
 #   kind=ast,
-#   comment=Boom's sole writer over the eight prog_boom_* tables: a fail-closed migrated_v2_at gate on every command, one BEGIN IMMEDIATE transaction (plus CAS version and the (started_at, run_id) total order) per state change, atomic program/alias identity with a rename cascade, durable operation_id binding (record_operation) and typed owner-witness handoff (attach_owner replace_dead), publication supersession fencing, terminal monotonicity, a 1h debounced non-standing touch, waiter witnesses, zero-I/O step/prune/sweep steps and the off-keeper path-confined reclaim; no SQL JSON-extraction predicate anywhere.,
+#   comment=Boom's sole SQLite authority: gated CAS writes and indexed record_id/published_run_id/run_id answer metadata reads, split from off-lock SHA-256 verification of body/cut and permanent question checksums. Step 2 adds answer indexes to existing stores; typed read failures never become empty ready bodies. Publication and failure fencing, durable operations, debounced touch, waiter witnesses and zero-I/O keeper steps remain unchanged.,
 # ]
 class Boom:
-    """One store's Boom authority.  ``clock`` is the time source (tests), ``spawner`` the detached child launcher,
-    ``root``/``scratch`` the confined content roots (default: ``oc_view_cache.ROOT`` / ``SCRATCH``, read per call)."""
+    """One store's Boom authority, with SQLite-only metadata and separate off-lock content verification.
+
+    ``clock`` is the time source (tests), ``spawner`` the detached child launcher, and ``root``/``scratch`` the
+    confined content roots (default: ``oc_view_cache.ROOT`` / ``SCRATCH``, read per call).
+    """
 
     def __init__(self, store: Store, *, clock=time.time, spawner=None,
                  root: Path | None = None, scratch: Path | None = None):
@@ -315,7 +381,7 @@ class Boom:
 
     @classmethod
     def ensure(cls, store: Store) -> int:
-        """Apply the one-step ``prog.boom`` schema; → its version (``1``)."""
+        """Apply ``prog.boom`` through the additive answer-index step; return version ``2``."""
         return store.schema(SCHEMA_NAME, BOOM_SCHEMA)
 
     def is_migrated(store_or_self: Any) -> bool:  # noqa: N805 — dual instance/class call by design
@@ -341,6 +407,186 @@ class Boom:
             with self.store.write("prog") as cur:
                 cur.execute(sql, args)
         return stamp
+
+    # ------------------------------------------------------------------ answer reads (metadata first, disk afterwards)
+
+    @staticmethod
+    def _answer_program(store: Any, program: str) -> str:
+        """Resolve registered aliases, UUIDs, handles and unique dashed or compact hex prefixes in SQLite alone."""
+        norm = str(program).strip().lower()
+        rows = store.read("SELECT program_uuid FROM prog_boom_aliases WHERE alias_norm = ?", (norm,))
+        if not rows:
+            rows = store.read(
+                "SELECT program_uuid FROM prog_boom_programs WHERE program_uuid = ? OR lower(program) = ?",
+                (norm, norm))
+        compact = norm.replace("-", "")
+        if not rows and 8 <= len(compact) <= 32 and all(c in "0123456789abcdef" for c in compact):
+            rows = store.read(
+                "SELECT program_uuid FROM prog_boom_programs WHERE replace(program_uuid, '-', '') LIKE ?",
+                (compact + "%",))
+        ids = {row["program_uuid"] for row in rows}
+        if len(ids) > 1:
+            raise BoomAnswerError("ambiguous_boom_answer_key", f"More than one Boom program matches {program!r}.")
+        if not ids:
+            raise BoomAnswerError("boom_answer_not_found", f"No registered Boom program matches {program!r}.")
+        return ids.pop()
+
+    @staticmethod
+    def _answer_meta(account: dict | None, run: dict | None, key: str) -> dict:
+        """Detach plain answer metadata from SQLite rows; no content read occurs."""
+        source = account or run
+        assert source is not None
+        return {
+            "program_uuid": source["program_uuid"], "program": source["program"],
+            "account_key": source["account_key"], "is_standing": int(source["is_standing"]),
+            "key": key, "record_id": account.get("record_id") if account is not None else (run or {}).get("record_id"),
+            "run_id": (run or {}).get("run_id"),
+            "published_run_id": (account or {}).get("published_run_id"),
+            "effective_record_id": (account or {}).get("record_id") or (run or {}).get("record_id") or key,
+            "body_path": (account or {}).get("body_path"), "body_sha256": (account or {}).get("body_sha256"),
+            "cut_path": (account or {}).get("cut_path"), "cut_sha256": (account or {}).get("cut_sha256"),
+            "last_used_at": (account or {}).get("last_used_at"), "account_row": account, "run_row": run,
+        }
+
+    # @beacon[
+    #   id=prog-boom@Boom.read_account_meta,
+    #   slice_labels=opc-boom,opc-room-api,
+    #   kind=ast,
+    #   comment=SQLite-only answer resolution after require_migrated: indexed record_id or published_run_id, then run_id and its account or retained permanent record identity. Detects cross-account ambiguity, supports registered aliases, dashed or compact UUID prefixes and global CLI lookups, and returns detached metadata with zero blob I/O for the Room snapshot and App Hub lock boundary.,
+    # ]
+    @staticmethod
+    def read_account_meta(store: Any, program: str | None, key: str) -> dict:
+        """Resolve an answer with three indexed key arms; safe inside a SQLite snapshot or Hub I/O lock."""
+        Boom.require_migrated(store)
+        programs = ([Boom._answer_program(store, program)] if program is not None else
+                    [row["program_uuid"] for row in store.read("SELECT program_uuid FROM prog_boom_programs")])
+        matches: dict[tuple[str, str], dict] = {}
+        for puuid in programs:
+            # Explicit indexed UNION is the two-arm OR: unlike SQLite's optional OR optimization it cannot
+            # choose a scan of all accounts for a program. UNION also deduplicates a row matching both keys.
+            rows = store.read(
+                "SELECT * FROM prog_boom_accounts INDEXED BY prog_boom_accounts_record_id "
+                "WHERE program_uuid = ? AND record_id = ? UNION "
+                "SELECT * FROM prog_boom_accounts INDEXED BY prog_boom_accounts_published_run "
+                "WHERE program_uuid = ? AND published_run_id = ?", (puuid, key, puuid, key))
+            for row in rows:
+                account = dict(row)
+                matches[(puuid, account["account_key"])] = account
+        if len(matches) > 1:
+            raise BoomAnswerError("ambiguous_boom_answer_key", f"More than one Boom account matches {key!r}.")
+        if matches:
+            account = next(iter(matches.values()))
+            run = Boom.read_run(store, account["published_run_id"]) if account["published_run_id"] else None
+            return Boom._answer_meta(account, run, key)
+        # run_id is a primary key, including when the program is omitted. Do not scan question directories.
+        run = Boom.read_run(store, key)
+        if run is not None and run["program_uuid"] in programs:
+            rows = store.read(
+                "SELECT * FROM prog_boom_accounts WHERE program_uuid = ? AND account_key = ?",
+                (run["program_uuid"], run["account_key"]))
+            return Boom._answer_meta(dict(rows[0]) if rows else None, run, key)
+        raise BoomAnswerError("boom_answer_not_found", f"No stored Boom answer matches {key!r}.")
+
+    # @beacon[
+    #   id=prog-boom@Boom.verify_and_load_answer,
+    #   slice_labels=opc-boom,opc-room-api,
+    #   kind=ast,
+    #   comment=Off-lock content seam with zero SQLite calls: verifies standing body and optional cut against stored SHA-256, or loads questions/effective_record_id.json through the shared pure shape and answer checksum verifier; absence, corruption and question checksum mismatch retain their distinct typed errors.,
+    # ]
+    @staticmethod
+    def verify_and_load_answer(meta: dict, *, root: Path | None = None) -> dict:
+        """Load only verified content, strictly after the caller has released its snapshot and Hub I/O lock."""
+        if meta["is_standing"]:
+            raw = _answer_bytes(meta.get("body_path"), meta.get("body_sha256") or "")
+            try:
+                text = raw.decode("utf-8")
+                payload = {**meta, "text": text, "body": text}
+                if meta.get("cut_path") or meta.get("cut_sha256"):
+                    cut = json.loads(_answer_bytes(meta.get("cut_path"), meta.get("cut_sha256") or "").decode("utf-8"))
+                    if not isinstance(cut, dict):
+                        raise ValueError("The stored cut is not an object.")
+                    payload["cut"] = cut
+                return payload
+            except (UnicodeError, ValueError) as error:
+                raise BoomAnswerError("blob_corrupt", "The stored answer body or cut is malformed.") from error
+        import oc_view_cache
+        record_id = meta["effective_record_id"]
+        if not oc_view_cache.RECORD_ID.fullmatch(str(record_id or "")):
+            raise BoomAnswerError("blob_corrupt", "The stored question record id is malformed.")
+        path = Path(oc_view_cache.ROOT if root is None else root) / meta["program_uuid"] / "questions" / f"{record_id}.json"
+        return {**meta, "record": read_question_record(path)}
+
+    @staticmethod
+    def read_account_entry(store: Any, program_uuid: str, account_key: str, *,
+                           verify_blobs: bool = True, root: Path | None = None) -> dict | None:
+        """Read an account row, release SQLite, then verify its published body/cut; never fabricate ready text."""
+        Boom.require_migrated(store)
+        rows = store.read("SELECT * FROM prog_boom_accounts WHERE program_uuid = ? AND account_key = ?",
+                          (program_uuid, account_key))
+        if not rows:
+            return None
+        row = dict(rows[0])
+        if verify_blobs and any(row.get(field) for field in (
+                "body_path", "body_sha256", "cut_path", "cut_sha256", "published_run_id")):
+            # Internal cadence entries need their body/cut even for a question account. The question history
+            # itself is verified by verify_and_load_answer on an explicit answer open.
+            verified = Boom.verify_and_load_answer({**Boom._answer_meta(row, None, account_key), "is_standing": 1},
+                                                  root=root)
+            row["text"] = verified["text"]
+            if "cut" in verified:
+                row["cut"] = verified["cut"]
+        return row
+
+    @staticmethod
+    def read_program_accounts(store: Any, program_uuid: str) -> list[dict]:
+        """SQLite-only account rows for one program, with the same fail-closed migration gate."""
+        Boom.require_migrated(store)
+        return [dict(row) for row in store.read("SELECT * FROM prog_boom_accounts WHERE program_uuid = ?",
+                                               (program_uuid,))]
+
+    @staticmethod
+    def read_run(store: Any, run_id: str) -> dict | None:
+        """SQLite-only run by primary key, preserving all typed columns and diagnostic detail."""
+        Boom.require_migrated(store)
+        rows = store.read("SELECT * FROM prog_boom_runs WHERE run_id = ?", (run_id,))
+        return dict(rows[0]) if rows else None
+
+    @staticmethod
+    def list_recent_runs(store: Any, program_uuid: str, account_key: str | None = None, *,
+                         limit: int = 20) -> list[dict]:
+        """SQLite-only recent runs in total publication order for one program or account."""
+        Boom.require_migrated(store)
+        where, args = "program_uuid = ?", [program_uuid]
+        if account_key is not None:
+            where += " AND account_key = ?"
+            args.append(account_key)
+        return [dict(row) for row in store.read(
+            "SELECT * FROM prog_boom_runs WHERE " + where + " ORDER BY started_at DESC, run_id DESC LIMIT ?",
+            (*args, limit))]
+
+    @staticmethod
+    def account_published_run(store: Any, program_uuid: str, account_key: str) -> str | None:
+        """SQLite-only published run identity for the cached-operation binding path."""
+        Boom.require_migrated(store)
+        rows = store.read("SELECT published_run_id FROM prog_boom_accounts WHERE program_uuid = ? AND account_key = ?",
+                          (program_uuid, account_key))
+        return rows[0]["published_run_id"] if rows else None
+
+    @staticmethod
+    def has_recoverable_publish(store: Any, program_uuid: str, account_key: str, *,
+                                config_model: str, config_effort: str, config_policy: str,
+                                no_chinese: bool = False, refresh: bool = False) -> str | None:
+        """SQLite-only kind of the newest unpublished completed generation compatible with this request."""
+        Boom.require_migrated(store)
+        sql = ("SELECT kind FROM prog_boom_runs WHERE program_uuid = ? AND account_key = ? "
+               "AND writer_state = 'completed' AND publication_state = 'pending' "
+               "AND generation_sha256 IS NOT NULL AND state IN ('failed','generated','publishing') ")
+        args: list[Any] = [program_uuid, account_key]
+        if not refresh:
+            sql += "AND config_model = ? AND config_effort = ? AND config_policy = ? AND (no_chinese = 1 OR ? = 0) "
+            args.extend([config_model, config_effort, config_policy, int(no_chinese)])
+        rows = store.read(sql + "ORDER BY started_at DESC, run_id DESC LIMIT 1", tuple(args))
+        return rows[0]["kind"] if rows else None
 
     # ------------------------------------------------------------------ identity
 

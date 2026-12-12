@@ -29,7 +29,7 @@ from .meta import closes as close_state
 from .meta.holds import decider as make_decider, is_decider
 from .meta.views import coverage_entry, coverage_state, format_coverage
 from .mark import MarkAddressError, MarkMigrationPendingError, MarkNotFoundError
-from .prog.boom import Boom, BoomNotMigrated
+from .prog.boom import Boom, BoomAnswerError, BoomNotMigrated, verify_question_record
 from .prog.bookkeeping import (Bookkeeping, BookkeepingConflict, BookkeepingInvalid, BookkeepingNotFound,
                                normalize_outcome)
 from .seats import Seats, ResolveStatus, queue
@@ -85,9 +85,12 @@ POLICY_ERROR_CODES: tuple[str, ...] = (
     "not_indexed", "workflowy_unreadable", "stage_config_missing", "stage_config_unparseable",
     "root_policy_unparseable", "stale_workflowy_unreadable",
 )
-# W4-B (prog_records) and W4-C (Boom) fail closed before their own cutovers; these two answers are internal to the
-# engine's migration gates, so _answer admits them beside the closed public vocabulary above.
-_INTERNAL_ERROR_CODES = frozenset({"prog_migration_pending", "boom_migration_pending"})
+# Internal migration and verified-answer failures extend the envelope without changing H19's public vocabulary.
+_INTERNAL_ERROR_CODES = frozenset({
+    "prog_migration_pending", "boom_migration_pending",
+    "boom_not_migrated", "boom_answer_not_found", "ambiguous_boom_answer_key",
+    "blob_missing", "blob_corrupt", "question_sha_mismatch", "store_unavailable",
+})
 
 
 def _query(method):
@@ -104,6 +107,8 @@ def _query(method):
         except BoomNotMigrated as error:   # subclasses ProgNotMigrated, itself a StoreError: caught first
             return self._answer(coverage={"prog": "migration_pending"},
                                 error=("boom_migration_pending", str(error)))
+        except BoomAnswerError as error:
+            return self._answer(coverage={"prog": "ok"}, error=(error.code, str(error)))
         except ProgNotMigrated as error:
             # Fail closed before the store clause: a prog answer that is not migrated is never "unknown coverage".
             return self._answer(
@@ -502,19 +507,16 @@ def _read_permanent_questions(program_uuid: str) -> list[dict]:
     for path in sorted(folder.glob("*.json")):
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, UnicodeError, ValueError):
             record = None
-        if not isinstance(record, dict) or not all(
-                isinstance(record.get(key), str) for key in ("runId", "question", "answer")):
-            rows.append({"runId": path.stem, "program": program_uuid, "question": None, "answer": None,
-                         "answeredAt": 0, "error": f"corrupt question record: {path.name}"})
-            continue
-        for field in ("sha256", "answerSha256", "answer_sha256"):
-            stored = record.get(field)
-            if isinstance(stored, str) and stored and stored.lower() != hashlib.sha256(
-                    record["answer"].encode("utf-8")).hexdigest():
+        try:
+            verify_question_record(record)
+        except BoomAnswerError as error:
+            if error.code == "question_sha_mismatch":
                 record = {**record, "error": "checksum_mismatch"}
-                break
+            else:
+                record = {"runId": path.stem, "program": program_uuid, "question": None, "answer": None,
+                          "answeredAt": 0, "error": f"corrupt question record: {path.name}"}
         rows.append(record)
     rows.sort(key=lambda row: (_boom_answer_at(row.get("answeredAt")), str(row.get("runId") or "")), reverse=True)
     return rows
@@ -3059,12 +3061,12 @@ class Room:
     #   id=engine-room@Room.boom,
     #   slice_labels=opc-room-api,opc-boom,
     #   kind=ast,
-    #   comment=One program's Boom state in a single read snapshot: its program record, standing account, latest standing run, exact retry_eligibility, optional verified body_path text (SHA-256 checked read-only; a mismatch answers corrupt_blob and never returns bytes), up to 20 recent runs with live owner and waiter witnesses, and the permanent questions/<record_id>.json history that outlives reclaimed account rows and pruned runs.,
+    #   comment=One program's Boom metadata in a single read snapshot, including standing account, latest run, retry eligibility and recent run witnesses. Optional standing body and cut use indexed answer metadata followed by off-snapshot SHA-256 verification with typed blob errors; permanent question history uses the shared shape and checksum verifier and preserves per-row error reporting.,
     # ]
     @_query
     def boom(self, handle: str, *, include_runs: bool = False, include_questions: bool = False,
              body: bool = False) -> dict:
-        """One program's standing account, latest run, optional recent runs, verified body and permanent questions."""
+        """One program's standing state; optional answer verification and permanent history run off-snapshot."""
         Boom.require_migrated(self.store)
         now = float(self.clock())
         cur_boot = boot_id()
@@ -3092,17 +3094,16 @@ class Room:
                         "SELECT * FROM prog_boom_waiters WHERE run_id IN (" + marks + ")",
                         tuple(item["run_id"] for item in recent)):
                     waiters_by_run.setdefault(waiter["run_id"], []).append(waiter)
+            answer_meta = None
+            if body and standing_rows and standing_rows[0]["published_run_id"]:
+                answer_meta = Boom.read_account_meta(snapshot, program_uuid, standing_rows[0]["published_run_id"])
         standing = standing_rows[0] if standing_rows else None
         body_text = None
-        if body is True and standing is not None and standing["body_path"]:
+        if answer_meta is not None:
             try:
-                raw = Path(standing["body_path"]).read_bytes()
-            except OSError:
-                raw = None
-            if raw is None or hashlib.sha256(raw).hexdigest() != standing["body_sha256"]:
-                return self._answer(coverage={"prog": "ok"}, error=(
-                    "corrupt_blob", f"body sha256 mismatch or missing for {standing['published_run_id']}"))
-            body_text = raw.decode("utf-8")
+                body_text = Boom.verify_and_load_answer(answer_meta)["body"]
+            except BoomAnswerError as error:
+                return self._answer(coverage={"prog": "ok"}, error=(error.code, str(error)))
         data = {"program_uuid": program_uuid, "program": resolved["program"], "aliases": resolved["aliases"],
                 "source": resolved["source"],
                 "program_record": dict(programs[0]) if programs else None,
@@ -3207,3 +3208,26 @@ class Room:
         next_cursor = _cursor("boom_runs", [items[-1]["started_at"], items[-1]["run_id"]]) if more else None
         return self._answer(data={"program_uuid": resolved["program_uuid"], "program": resolved["program"]},
                             items=items, coverage={"prog": "ok"}, more=more, cursor=next_cursor)
+
+    # @beacon[
+    #   id=engine-room@Room.boom_answer,
+    #   slice_labels=opc-room-api,opc-boom,
+    #   kind=ast,
+    #   comment=Resolve one standing or question answer by record_id, published_run_id or run_id through SQLite-only Boom metadata in one read snapshot, then release the snapshot before any body/cut or permanent-question SHA-256 read. Migration, ambiguity, missing/corrupt content and store failure retain typed errors; no disk scan or fallback exists.,
+    # ]
+    def boom_answer(self, program: str | None, key: str, *, root: Path | None = None) -> dict:
+        """One indexed answer envelope, with every disk read strictly outside the SQLite snapshot."""
+        try:
+            with self.store.read_snapshot() as snapshot:
+                meta = Boom.read_account_meta(snapshot, program, key)
+        except BoomNotMigrated as error:
+            return self._answer(coverage={"prog": "migration_pending"}, error=("boom_not_migrated", str(error)))
+        except BoomAnswerError as error:
+            return self._answer(coverage={"prog": "ok"}, error=(error.code, str(error)))
+        except (StoreError, sqlite3.Error) as error:
+            return self._answer(coverage={"store": "silent"}, error=("store_unavailable", str(error)))
+        try:
+            verified = Boom.verify_and_load_answer(meta, root=root)
+        except BoomAnswerError as error:
+            return self._answer(coverage={"prog": "ok"}, error=(error.code, str(error)))
+        return self._answer(data=verified, coverage={"prog": "ok"})

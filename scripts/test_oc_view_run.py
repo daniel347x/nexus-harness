@@ -60,7 +60,10 @@ class FixtureCache(C.Cache):
         return R._run_get(self, run_id)
 
     def runs(self):
-        rows = R._store_rows("SELECT * FROM prog_boom_runs WHERE program_uuid=?", (self.program_uuid,))
+        from engine.prog.boom import Boom
+        from engine.store import Store
+        with Store.reader() as store:
+            rows = Boom.list_recent_runs(store, self.program_uuid, limit=10000)
         return [R._run_view(row) for row in rows]
 
     def load_program(self):
@@ -2859,9 +2862,11 @@ def test_meta_only_program_auto_registers_offline_and_claims_run(cache, monkeypa
         raise AssertionError("a Meta-only program must resolve locally: zero Workflowy I/O")
 
     monkeypatch.setattr(R, "_resolve", forbidden)
-    assert R._store_rows("SELECT program_uuid FROM prog_boom_programs WHERE program_uuid=?", (meta_uuid,)) == []
+    with Store.reader() as store:
+        assert store.read("SELECT program_uuid FROM prog_boom_programs WHERE program_uuid=?", (meta_uuid,)) == []
     assert R.canonical_program(meta_handle) == meta_uuid
-    assert R._store_rows("SELECT program_uuid FROM prog_boom_programs WHERE program_uuid=?", (meta_uuid,))
+    with Store.reader() as store:
+        assert store.read("SELECT program_uuid FROM prog_boom_programs WHERE program_uuid=?", (meta_uuid,))
     local = FixtureCache(meta_uuid, root=cache.directory.parent, scratch=cache.scratch)
     run = R.request(local, key=C.account_key(meta_uuid, None), configuration=CONFIG,
                     row={"handle": meta_handle, "title": "Meta-only program", "card": row().card, "members": [],
