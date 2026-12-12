@@ -3491,7 +3491,7 @@ def parser():
     trim.add_argument('--dry-run', action='store_true', help='report only; JSON beside the archive')
     trim.add_argument('--key', type=_restore_key, help='trim one recorded conversation with the shared rule')
     trim.add_argument('--now', action='store_true', help='with --key, set aside age only; every other hold remains')
-    hprune = verbs.add_parser('host-prune', help='prune closed, History-verified host sessions (Neon agy_records and Claude orphan/sealed/free events) via Host.forget')
+    hprune = verbs.add_parser('host-prune', help='prune closed, History-verified host sessions (Neon typed controls and Claude orphan/sealed/free events) via Host.forget')
     hprune.add_argument('--dry-run', action='store_true', help='report candidates and holds without writing originals or calling Host.forget')
     hprune.add_argument('--wait', action='store_true', help='wait for the host background deleter to finish and stamp pruned_at')
     hprune.add_argument('--limit', type=int, default=None, help='maximum sessions to admit in this run')

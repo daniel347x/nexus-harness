@@ -313,18 +313,16 @@ def snapshot_fork_provenance(store, source_record: dict, child_host_uuid: str) -
 
 
 def _select_records(store, kind: str, sid: str, clause: str, args: tuple, predicate):
-    """Select matching record keys via SQLite (plus ShadowStore overlay) and decode only matches."""
+    """Select typed control matches and overlay writes without JSON predicates or a legacy body query."""
+    from . import agy_reads
     db = getattr(store, 'db', None)
     if db is None:
         return [r for r in store.agy_records(kind, sid) if predicate(r)]
     overlay = getattr(store, 'overlay', None) or {}
-    sql = (f"SELECT rowid, record_key FROM agy_records WHERE kind=? AND host_uuid=? AND ({clause}) "
-           'ORDER BY rowid')
     matched = []
-    for rowid, key in db.execute(sql, (kind, sid, *args)).fetchall():
+    for rowid, _owner, key, rec in agy_reads.record_rows(db, kind, sid, clause=clause, args=args):
         if (kind, sid, key) in overlay:
             continue
-        rec = store.agy_get(kind, sid, key)
         if rec is not None and predicate(rec):
             matched.append((rowid, rec))
     if overlay:
@@ -342,7 +340,7 @@ def _select_records(store, kind: str, sid: str, clause: str, args: tuple, predic
 #   id=opc@reconcile_history_on_attach,
 #   slice_labels=opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=Verify the prior committed prefix without replaying native rows, seed the new generation at the prior offset and step with capture_base_offset, observe only post-attach bytes, and reconcile unsettled prior receipts and delivery incrementally.,
+#   comment=Verify the prior prefix, seed typed source metadata at its exact frontier and observe only post-attach bytes; reconcile typed unsettled Sends and delivery pointers without replaying or copying native bodies.,
 # ]
 def reconcile_history_on_attach(store, record: dict, prior_gen: int, new_gen: int, *, mode: str,
                                 prefix_verification: dict | None = None) -> dict:
@@ -359,7 +357,7 @@ def reconcile_history_on_attach(store, record: dict, prior_gen: int, new_gen: in
     prior_unsettled: list[str] = []
     unsettled_receipts = _select_records(
         store, 'receipt', sid,
-        "json_extract(body,'$.generation')=? AND COALESCE(json_extract(body,'$.completed'),0)=0",
+        'generation=? AND completed=0',
         (prior_gen,),
         lambda r: r.get('generation') == prior_gen and not r.get('completed'),
     )
@@ -375,7 +373,7 @@ def reconcile_history_on_attach(store, record: dict, prior_gen: int, new_gen: in
     # Snapshot prior non-delivered required results so attachment alone can never promote them.
     non_delivered_rows = _select_records(
         store, 'result', sid,
-        "json_extract(body,'$.required')=1 AND json_extract(body,'$.state') IN ('incomplete','unknown','compacted')",
+        "state IN ('incomplete','unknown','compacted')",
         (),
         lambda r: bool(r.get('required')) and r.get('state') in ('incomplete', 'unknown', 'compacted'),
     )
@@ -496,14 +494,7 @@ def reconcile_history_on_attach(store, record: dict, prior_gen: int, new_gen: in
         attached_prior_offset=prior_offset,
         attached_prior_last_step=prior_last_step,
     )
-    if new_entries:
-        with store.batch(defer_sync=True):
-            for entry in new_entries:
-                entry['observed_at_attach'] = True
-                store.agy_put('native', sid, entry, entry['normalized']['cursor'])
-            store.agy_put('source', sid, source, new_gen)
-    else:
-        store.agy_put('source', sid, source, new_gen)
+    store.agy_put('source', sid, source, new_gen)
 
     # Reconcile prior delivery incrementally against post-attach rows; never promote already-broken deliveries.
     delivery = Delivery(store, record, create=True)
@@ -532,7 +523,7 @@ def reconcile_history_on_attach(store, record: dict, prior_gen: int, new_gen: in
     # Any prior-gen prepared/emitted result still unaccepted after actual history check is visibly uncertain.
     unaccepted_prior = _select_records(
         store, 'result', sid,
-        "json_extract(body,'$.generation')=? AND json_extract(body,'$.state') IN ('prepared','emitted')",
+        "generation=? AND state IN ('prepared','emitted')",
         (prior_gen,),
         lambda r: r.get('generation') == prior_gen and r.get('state') in ('prepared', 'emitted'),
     )

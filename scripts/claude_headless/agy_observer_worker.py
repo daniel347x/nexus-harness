@@ -29,7 +29,7 @@ import sys
 import time
 
 import service_env
-from . import host_enums
+from . import agy_control, host_enums
 
 _PREFIX = struct.Struct('>II')
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -84,8 +84,9 @@ def _write_all(fd, data):
 
 
 def encode_frame(base, frame):
-    """Encode typed or legacy five-field puts without introducing promoted v2 columns."""
+    """Carry worker-prepared typed columns and native byte facts without decoding bodies on apply."""
     parts, header = [], dict(base, type='frame')
+    header['order'] = frame.get('order', [])
     raw = frame['raw']
     if raw is not None:
         path, offset, data = raw
@@ -101,10 +102,13 @@ def encode_frame(base, frame):
     for entry in frame['puts']:
         if isinstance(entry, host_enums.AgyEncodedPut):
             kind, host_uuid, key, text, facts = entry.kind, entry.host_uuid, entry.key, entry.text, entry.facts
+            cols = entry.cols
         else:
             kind, host_uuid, key, text, facts = entry
+            item = agy_control.encode(kind, host_uuid, key, json.loads(text))
+            text, facts, cols = item.text, item.facts, item.cols
         data = text.encode('utf-8')
-        header['puts'].append([kind, host_uuid, key, len(data), list(facts) if facts is not None else None])
+        header['puts'].append([kind, host_uuid, key, len(data), list(facts) if facts is not None else None, cols])
         parts.append(data)
     header['keys'] = []
     for key, old, value in frame['keys']:
@@ -117,7 +121,7 @@ def encode_frame(base, frame):
 
 
 def decode_frame(header, payload):
-    """Typed v1 puts with cols=None, decoded as UTF-8 text without body JSON work."""
+    """Decode UTF-8 text and already prepared typed columns, without body JSON work."""
     view, at = memoryview(payload), 0
 
     def take(size):
@@ -132,10 +136,10 @@ def decode_frame(header, payload):
         raw = (path, offset, bytes(take(size)))
     files = [(path, bytes(take(size))) for path, size in header['files']]
     puts = [host_enums.AgyEncodedPut(kind, host_uuid, key, str(take(size), 'utf-8'),
-                                   tuple(facts) if facts is not None else None)
-            for kind, host_uuid, key, size, facts in header['puts']]
+                                   tuple(facts) if facts is not None else None, cols)
+            for kind, host_uuid, key, size, facts, cols in header['puts']]
     keys = [(key, old, None if size is None else bytes(take(size))) for key, old, size in header['keys']]
-    return {'raw': raw, 'files': files, 'puts': puts, 'keys': keys}
+    return {'raw': raw, 'files': files, 'puts': puts, 'keys': keys, 'order': header.get('order', [])}
 
 
 def take_stat(path):

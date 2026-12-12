@@ -959,31 +959,23 @@ def _source_scalars(source_path, native, source, include_checkpoints):
 #   id=oc-usage-neon@_native_rows,
 #   slice_labels=opc-neon-usage,
 #   kind=ast,
-#   comment=Project each host-observed Neon source row's committed complete-line prefix through the shared pure transcript adapter, verifying supplied file identity, prefix SHA-256 and tail SHA-256 witnesses and memoizing by actual file identity, size, mtime_ns and byte frontier. Unknown usage and continuity failures surface as read_calls' existing issue path; no stored native body rows, record-set versions or SQLite triggers are read.,
+#   comment=Project typed agy_sources frontiers through the shared transcript adapter, verifying file identity, prefix and tail witnesses and memoizing by actual identity, size, mtime and frontier; resolve native ownership only from agy_sessions, with no legacy table, trigger or body-row read.,
 # ]
 def _native_rows(db, path, include_checkpoints):
     """Read host source metadata, then verified adapter rows for each committed prefix."""
-    executions = {}
-    for host, raw_body in db.execute("SELECT host_uuid, body FROM agy_records WHERE kind='execution'"):
-        try:
-            body = json.loads(raw_body)
-        except (TypeError, ValueError):
-            continue
-        if isinstance(body, dict) and isinstance(body.get("native_session_id"), str):
-            executions[host] = body["native_session_id"]
+    from claude_headless import agy_control
+    executions = dict(db.execute('SELECT host_uuid,native_session_id FROM agy_sessions '
+                                 'WHERE native_session_id IS NOT NULL'))
     sources = []
-    for host, record_key, raw_body in db.execute(
-            "SELECT host_uuid, record_key, body FROM agy_records WHERE kind='source'"):
+    columns = agy_control.COLUMNS['source']
+    for typed in db.execute(f"SELECT {','.join(columns)} FROM agy_sources"):
         try:
-            row = json.loads(raw_body)
+            values = dict(zip(columns, typed))
+            row = agy_control.decode('source', values)
+            row.setdefault('generation', values['generation'])
         except (TypeError, ValueError):
             continue
-        if not isinstance(row, dict):
-            continue
-        if (isinstance(record_key, str) and record_key.isdigit() and int(record_key) >= 1
-                and str(int(record_key)) == record_key):
-            row = {**row, "generation": row.get("generation", int(record_key))}
-        sources.append((host, row))
+        sources.append((values['host_uuid'], row))
     rows = []
     for host, source in sources:
         native = source.get("native_session_id")
@@ -1006,11 +998,11 @@ def _native_rows(db, path, include_checkpoints):
 #   id=oc-usage-neon@read_calls,
 #   slice_labels=opc-basic,opc-neon-usage,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Read the exact usage snapshot with native scalar projections projected from host source metadata and the shared adapter's committed complete-line prefixes, and transcript suffixes verified against their previous prefix. Source classification and possible-generation completeness stay unchanged; partial recovery never becomes a strict quota estimate.,
+#   comment=Read exact usage from typed Neon sessions, write-intent Sends and source witnesses plus the shared adapter's verified complete-line prefixes; no body-table SQL or fallback remains, and partial recovery never becomes a strict quota estimate.,
 # ]
 def read_calls(path, cache, *, partial=False, include_executions=False, include_checkpoints=False):
     """Read one exact usage snapshot incrementally; preserve strict and partial source semantics."""
-    from claude_headless import agy_context
+    from claude_headless import agy_context, agy_control
 
     calls, stored, sources, seen_sources = {}, {}, [], set()
     executions, possible_generations, classified_by_host = {}, {}, {}
@@ -1023,31 +1015,27 @@ def read_calls(path, cache, *, partial=False, include_executions=False, include_
 
     with closing(sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=3)) as db:
         db.execute("BEGIN")
-        for host, encoded in db.execute(
-                "SELECT host_uuid, json_extract(body, '$.native_session_id', '$.native_tier.name', "
-                "'$.execution_id', '$.model', '$.effort', '$.agent', '$.program', '$.socket', "
-                "'$.parent', '$.labels', '$.first_launched_at') "
-                "FROM agy_records WHERE kind='execution'"):
+        for host, *values in db.execute(
+                'SELECT host_uuid,native_session_id,native_tier_name,execution_id,model,effort,agent,program,'
+                'socket,parent,labels_json,first_launched_at FROM agy_sessions'):
             fields = ("native", "tier", "execution_id", "model", "effort", "agent", "program",
                       "socket", "parent", "labels", "first_launched_at")
-            executions[host] = dict(zip(fields, json.loads(encoded)))
+            values[-2] = json.loads(values[-2])
+            executions[host] = dict(zip(fields, values))
         for host, gen in db.execute(
-                "SELECT DISTINCT host_uuid, json_extract(body, '$.generation') "
-                "FROM agy_records WHERE kind='receipt' "
-                "AND json_extract(body,'$.write_intent')=1 "
-                "AND json_extract(body,'$.status') IS NOT 'not admitted'"):
+                "SELECT DISTINCT host_uuid,generation FROM agy_sends "
+                "WHERE write_intent=1 AND status != 'not admitted'"):
             possible_generations.setdefault(host, set()).add(gen)
-        for host, record_key, raw_body in db.execute(
-                "SELECT host_uuid, record_key, body FROM agy_records WHERE kind='source'"):
+        columns = agy_control.COLUMNS['source']
+        for typed in db.execute(f"SELECT {','.join(columns)} FROM agy_sources"):
+            values = dict(zip(columns, typed))
+            host = values['host_uuid']
             try:
-                row = json.loads(raw_body)
+                row = agy_control.decode('source', values)
+                row.setdefault('generation', values['generation'])
             except (TypeError, ValueError):
                 issue(host, api.ProviderError("A host-observed Neon source record is corrupt: invalid JSON"))
                 continue
-            if (isinstance(row, dict) and "generation" not in row
-                    and isinstance(record_key, str) and record_key.isdigit()
-                    and int(record_key) >= 1 and str(int(record_key)) == record_key):
-                row = dict(row, generation=int(record_key))
             status = agy_context.classify_source(
                 row, execution_native=(executions.get(host) or {}).get("native"))
             if status.cohort == "corrupt":

@@ -239,7 +239,7 @@ def retained_reference(payload, *, arguments_modified=None):
 #   id=opc@AgyDelivery,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own per-call originals plans and proofs from the completed native prefix with per-turn delivery scoping (earlier turns stay visible history without latching attention on later compaction), intact-prefix preservation of proven deliveries on suffix step gaps, and native-transcript inline verification when a PostToolUse hook is missed; create=False provides the same stored report without filesystem work.,
+#   comment=Own typed delivery pointers and active-generation batch plans, with originals and manifests on disk; reconcile only source-verified native prefixes, preserve per-turn historical proofs and inline missing-hook verification, and never retain duplicated tool arguments or callback payloads.,
 # ]
 class Delivery:
     """The insertion part of one existing host-owned Antigravity execution."""
@@ -253,54 +253,14 @@ class Delivery:
         return self.store.agy_records('result', self.sid)
 
     def _results_where(self, clause, args, predicate):
-        """Select matching result keys via SQLite + ShadowStore overlay, reading each match through agy_get."""
-        db = getattr(self.store, 'db', None)
-        if db is None:
-            return [r for r in self.results() if predicate(r)]
-        overlay = getattr(self.store, 'overlay', None) or {}
-        sql = (f"SELECT rowid, record_key FROM agy_records WHERE kind='result' AND host_uuid=? AND ({clause}) "
-               'ORDER BY rowid')
-        matched = []
-        for rowid, key in db.execute(sql, (self.sid, *args)).fetchall():
-            if ('result', self.sid, key) in overlay:
-                continue
-            rec = self.store.agy_get('result', self.sid, key)
-            if rec is not None and predicate(rec):
-                matched.append((rowid, rec))
-        if overlay:
-            base = 1 << 62
-            for (kind, owner, key), (pos, text) in overlay.items():
-                if kind == 'result' and owner == self.sid:
-                    rec = json.loads(text)
-                    if predicate(rec):
-                        matched.append((base + pos, rec))
-        matched.sort(key=lambda item: item[0])
-        return [rec for _, rec in matched]
+        """Use typed delivery columns and the existing observer overlay; residual flags stay Python facts."""
+        from .agy_lifecycle import _select_records
+        return _select_records(self.store, 'result', self.sid, clause, args, predicate)
 
     def _batches_where(self, clause, args, predicate):
-        """Select matching batch keys via SQLite + ShadowStore overlay, reading each match through agy_get."""
-        db = getattr(self.store, 'db', None)
-        if db is None:
-            return [b for b in self.store.agy_records('batch', self.sid) if predicate(b)]
-        overlay = getattr(self.store, 'overlay', None) or {}
-        sql = (f"SELECT rowid, record_key FROM agy_records WHERE kind='batch' AND host_uuid=? AND ({clause}) "
-               'ORDER BY rowid')
-        matched = []
-        for rowid, key in db.execute(sql, (self.sid, *args)).fetchall():
-            if ('batch', self.sid, key) in overlay:
-                continue
-            rec = self.store.agy_get('batch', self.sid, key)
-            if rec is not None and predicate(rec):
-                matched.append((rowid, rec))
-        if overlay:
-            base = 1 << 62
-            for (kind, owner, key), (pos, text) in overlay.items():
-                if kind == 'batch' and owner == self.sid:
-                    rec = json.loads(text)
-                    if predicate(rec):
-                        matched.append((base + pos, rec))
-        matched.sort(key=lambda item: item[0])
-        return [rec for _, rec in matched]
+        """Only active-generation batches exist; select their small residual state in Python."""
+        from .agy_lifecycle import _select_records
+        return _select_records(self.store, 'batch', self.sid, '1', (), predicate)
 
     # @beacon[
     #   id=opc-neon-host@Delivery.put,
@@ -411,10 +371,11 @@ class Delivery:
     #   id=opc-neon-host@Delivery.retain,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain exact tool-result bytes and identity before returning a compact pointer stub; large Workflowy results commit immutable frame_version=2 chunk manifests at DEFAULT_BUDGET, while native previews and conflicting sources keep their separate delivery qualifications.,
+    #   comment=Retain exact result bytes and pinned manifests before returning a pointer; compare repeated native boundaries with a small tool-argument digest, never a duplicate argument body, so identical hooks stay idempotent and real conflicts retain their existing qualifications.,
     # ]
     def retain(self, payload, cursor, *, arguments_modified=None):
-        """Commit exact original bytes and a version-pinned plan before the compact pointer."""
+        """Commit original bytes and pinned plans; preserve boundary identity with only an argument digest."""
+        from .agy_control import argument_digest
         call = payload.get('toolCall') or {}
         native = self.record.get('native_session_id')
         if not call.get('id') or payload.get('conversationId') != native:
@@ -436,9 +397,11 @@ class Delivery:
         rid = 'result-' + str(uuid.uuid5(uuid.NAMESPACE_URL, canonical(source_key)))
         prior = self.store.agy_get('result', self.sid, rid)
         if prior is not None:
-            identity = {'tool_name': call.get('name'), 'tool_args': call.get('args'),
-                        'original_error': original_error(payload), 'native_step_index': payload.get('stepIdx'),
-                        'generation': self.record['generation']}
+            identity = {'tool_name': call.get('name'),
+                         'original_error': original_error(payload), 'native_step_index': payload.get('stepIdx'),
+                         'generation': self.record['generation']}
+            if prior.get('tool_args_sha256') is not None:
+                identity['tool_args_sha256'] = argument_digest(call.get('args'))
             if any(prior.get(key) != value for key, value in identity.items()):
                 prior.update(state='unknown', residency='unknown',
                              reason='matching source bytes arrived with a conflicting native tool boundary',
@@ -452,7 +415,8 @@ class Delivery:
         result = {
             'result_id': rid, 'source_key': source_key, 'native_session_id': native,
             'tool_call_id': call['id'], 'tool_name': call.get('name'),
-            'tool_args': call.get('args'), 'original_error': original_error(payload),
+            'tool_args_sha256': argument_digest(call.get('args')),
+            'original_error': original_error(payload),
             'source_bytes': len(raw), 'source_sha256': digest, 'artifact_path': str(artifact),
             'native_reference': uri, 'artifact_root': payload.get('artifactDirectoryPath'),
             'transcript_reference': payload.get('transcriptPath'),
@@ -465,8 +429,7 @@ class Delivery:
             'reason': 'original retained; native acceptance and consuming invocation are not yet observed'}
         # A second source for one completed call is a visible conflict, not a replacement.
         conflicts = self._results_where(
-            "json_extract(body,'$.tool_call_id')=? AND json_extract(body,'$.native_session_id')=? "
-            "AND json_extract(body,'$.source_sha256') IS NOT NULL AND json_extract(body,'$.source_sha256')!=?",
+            'tool_call_id=? AND native_session_id=? AND source_sha256 IS NOT NULL AND source_sha256!=?',
             (call['id'], native, digest),
             lambda r: (r.get('tool_call_id') == call['id'] and r.get('native_session_id') == native
                        and r.get('source_sha256') not in (None, digest)),
@@ -574,7 +537,7 @@ class Delivery:
     #   id=opc-neon-host@Delivery.prepare,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=At PreInvocation verify continuous native step ranges across accounted same-epoch USER_EXPLICIT and GENERIC MODEL interleavings, refusing unaccounted gaps before any chunk injection; commit ordered retained ranges at their pinned frame version and manifest before returning injectSteps; late results and pending frontiers stay queued, and preparation is not native acceptance.,
+    #   comment=Verify accounted same-epoch native ranges before chunk injection and persist only the active generation's compact batch plan and exact response, never its duplicated callback payload; keep pinned manifests, late-result queues and preparation versus acceptance semantics.,
     # ]
     def prepare(self, payload, callback_id, *, continuity, watermark):
         """Verify interleaved step continuity and commit a version/manifest-pinned batch, never injecting across gaps."""
@@ -587,7 +550,7 @@ class Delivery:
         after -= 1
         eligible = sorted(
             self._results_where(
-                "json_extract(body,'$.state')='retained' AND json_extract(body,'$.route')='injected'",
+                "state='retained' AND route='injected'",
                 (),
                 lambda r: (r['state'] == 'retained' and r['route'] == 'injected'
                            and r['completion_cursor'] <= watermark
@@ -677,7 +640,7 @@ class Delivery:
         response = {'injectSteps': [{'userMessage': text} for text in messages]}
         batch = {'batch_id': callback_id, 'native_session_id': self.record['native_session_id'],
                  'generation': self.record['generation'], 'context_epoch': self.record.get('context_epoch', 0),
-                 'callback': payload, 'after_step': after, 'native_prefix': continuity,
+                 'after_step': after, 'native_prefix': continuity,
                  'watermark': watermark, 'result_ids': [r['result_id'] for r in selected],
                  'response': response, 'response_sha256': sha(canonical(response).encode()),
                  'state': 'prepared', 'reason': 'exact response committed; hook emission is not acceptance'}
@@ -819,7 +782,7 @@ class Delivery:
     #   id=opc-neon-host@Delivery.reconcile,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Reconcile delivery incrementally on new rows and non-terminal results/batches (or full rows for direct callers); a checkpoint after proved consumption changes residency to summary only while keeping delivered state, whereas compaction before consumption remains unresolved. Preserve qualified historical proofs through later frontiers.,
+    #   comment=Reconcile typed delivery candidates and active-generation batches through verified source ranges, using typed scalar SQL and Python residual facts instead of JSON body predicates; preserve consumed delivery across later checkpoints while pre-consumption compaction stays unresolved.,
     # ]
     def reconcile(self, rows, continuity, *, incremental=False, prev_through_step=None,
                   through_step=None, prev_source=None):
@@ -872,9 +835,8 @@ class Delivery:
         if pending:
             cur_reason = continuity['reason']
             to_stamp = self._results_where(
-                "json_extract(body,'$.observation_pending') IS NOT 1 "
-                "OR json_extract(body,'$.observation_reason') IS NOT ?",
-                (cur_reason,),
+                '1',
+                (),
                 lambda r: r.get('observation_pending') is not True or r.get('observation_reason') != cur_reason,
             )
             for result in to_stamp:
@@ -889,8 +851,7 @@ class Delivery:
                     newly_seen_inline.append(result['result_id'])
         else:
             to_clear = self._results_where(
-                "json_extract(body,'$.observation_pending') IS NOT 0 "
-                "OR json_extract(body,'$.observation_reason') IS NOT NULL",
+                '1',
                 (),
                 lambda r: r.get('observation_pending') is not False or 'observation_reason' in r,
             )
@@ -916,7 +877,7 @@ class Delivery:
             for batch in self.store.agy_records('batch', self.sid):
                 self._reconcile_batch(batch, [], continuity, False)
             inline_all = self._results_where(
-                "json_extract(body,'$.route')='inline'",
+                "route='inline'",
                 (),
                 lambda r: r.get('route') == 'inline',
             )
@@ -924,10 +885,10 @@ class Delivery:
             return awaiting
 
         # 3. Batches: non-terminal batches always; delivered batches on CHECKPOINT, recovery, or cleared pending.
-        batch_clause = "COALESCE(json_extract(body,'$.state'),'') NOT IN ('delivered','compacted')"
+        batch_clause = '1'
         batch_args = ()
         if max_checkpoint is not None or recovered:
-            batch_clause = "COALESCE(json_extract(body,'$.state'),'') != 'compacted'"
+            batch_clause = '1'
         batches = self._batches_where(
             batch_clause, batch_args,
             lambda b: b.get('state') not in (('compacted',) if (max_checkpoint is not None or recovered)
@@ -966,8 +927,7 @@ class Delivery:
         for rid in sorted(cleared_inline_ids):
             add_candidate(rid)
         for result in self._results_where(
-            "json_extract(body,'$.route')='inline' AND json_extract(body,'$.state')='retained' "
-            "AND json_extract(body,'$.native_step_index') > ?",
+            "route='inline' AND state='retained' AND step_index > ?",
             (prev_step,),
             lambda r: (r.get('route') == 'inline' and r.get('state') == 'retained'
                        and type(r.get('native_step_index')) is int and r['native_step_index'] > prev_step),
@@ -975,8 +935,7 @@ class Delivery:
             add_candidate(result['result_id'])
         if max_checkpoint is not None:
             for result in self._results_where(
-                "json_extract(body,'$.route')='inline' AND json_extract(body,'$.state')='delivered' "
-                "AND json_extract(body,'$.native_step_index') < ?",
+                "route='inline' AND state='delivered' AND step_index < ?",
                 (max_checkpoint,),
                 lambda r: (r.get('route') == 'inline' and r.get('state') == 'delivered'
                            and type(r.get('native_step_index')) is int and r['native_step_index'] < max_checkpoint),
@@ -984,7 +943,7 @@ class Delivery:
                 add_candidate(result['result_id'])
         if recovered:
             for result in self._results_where(
-                "json_extract(body,'$.route')='inline' AND json_extract(body,'$.state') IN ('unknown','delivered')",
+                "route='inline' AND state IN ('unknown','delivered')",
                 (),
                 lambda r: r.get('route') == 'inline' and r.get('state') in ('unknown', 'delivered'),
             ):
@@ -1094,7 +1053,7 @@ class Delivery:
         # 5. Pending residency qualification: only results whose residency is not yet set to unverified.
         if pending:
             unqualified = self._results_where(
-                "COALESCE(json_extract(body,'$.residency'),'') != 'unverified beyond the completed native prefix'",
+                '1',
                 (),
                 lambda r: r.get('residency') != 'unverified beyond the completed native prefix',
             )

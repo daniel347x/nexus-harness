@@ -77,6 +77,16 @@ def utc() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def typed_execution(row) -> dict:
+    """One typed Neon execution row rehydrated through its codec; no legacy body-table fallback."""
+    import sys
+    scripts = Path(__file__).resolve().parents[1]
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    from claude_headless.agy_control import decode
+    return decode("execution", row) if row is not None else {}
+
+
 def write_json(path: Path, value) -> None:
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
 
@@ -595,9 +605,8 @@ class Probe:
             return self.host("Owned Claude record", "state", execution_id=session)["value"] or {}
         # L5 needs stored ownership, not Neon's observing state read.
         with sqlite3.connect((self.sampler.root / "host.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
-            row = db.execute("SELECT body FROM agy_records WHERE kind='execution' "
-                             "AND host_uuid=? AND record_key=''", (session[4:],)).fetchone()
-        return json.loads(row[0]) if row else {}
+            row = db.execute("SELECT * FROM agy_sessions WHERE host_uuid=?", (session[4:],)).fetchone()
+        return typed_execution(row)
 
     def remember_owned(self, session: str, backend: str) -> None:
         with self.sampler.lock:
@@ -612,10 +621,9 @@ class Probe:
             if backend == "claude":
                 rows = db.execute("SELECT record FROM sessions WHERE json_extract(record,'$.socket')=?",
                                   (socket,))
-            else:
-                rows = db.execute("SELECT body FROM agy_records WHERE kind='execution' AND record_key='' "
-                                  "AND json_extract(body,'$.socket')=?", (socket,))
-            return [json.loads(row[0]) for row in rows]
+                return [json.loads(row[0]) for row in rows]
+            rows = db.execute("SELECT * FROM agy_sessions WHERE socket=?", (socket,))
+            return [typed_execution(row) for row in rows]
 
     def discover_owned_launches(self) -> None:
         for launch in self.launch_candidates:

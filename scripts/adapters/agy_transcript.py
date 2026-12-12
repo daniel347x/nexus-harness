@@ -264,7 +264,7 @@ def resolve_sources(execution_id, *, record=None, runs_root=None, brain_root=Non
 #   id=opc@agy_synthetic_steps,
 #   slice_labels=opc-neon-host,opc-history,opc-memory,
 #   kind=ast,
-#   comment=Read automated Send attribution directly through a read-only host SQLite connection; native-session and consumption-step keys plus unwrapped original hashes work across generations and forgotten executions without any host IPC.,
+#   comment=Read automated attribution only from typed agy_sends and agy_sources in one read-only snapshot; native-session and consumption-step keys plus original hashes work across generations and forgotten sessions without host IPC or a body-table fallback.,
 # ]
 def read_synthetic_steps(host_db_path, host_uuid):
     """Return native step identities and original hashes, never a host receipt request."""
@@ -276,18 +276,16 @@ def read_synthetic_steps(host_db_path, host_uuid):
     with closing(sqlite3.connect("file:" + quote(str(path.resolve())) + "?mode=ro",
                                 uri=True, timeout=3)) as db:
         db.execute("BEGIN")
-        rows = db.execute("SELECT body FROM agy_records WHERE kind='receipt' AND host_uuid=?",
-                          (host_uuid,)).fetchall()
-        sources = []
-        for key, text in db.execute(
-                "SELECT record_key, body FROM agy_records WHERE kind='source' AND host_uuid=?", (host_uuid,)):
-            source = json.loads(text)
-            if source.get("generation") is None and str(key).isdigit():
-                source["generation"] = int(key)
-            sources.append(source)
-    receipts = [json.loads(row[0]) for row in rows]
-    native_by_generation = {row.get("generation"): row.get("native_session_id") for row in sources
-                            if row.get("native_session_id")}
+        rows = db.execute(
+            "SELECT generation,stamp_sender_kind,consumption_step,consumed,original,body_sha256,body_json "
+            "FROM agy_sends WHERE host_uuid=?", (host_uuid,)).fetchall()
+        native_by_generation = dict(db.execute(
+            "SELECT generation,native_session_id FROM agy_sources WHERE host_uuid=? "
+            "AND native_session_id IS NOT NULL", (host_uuid,)))
+    receipts = [{**json.loads(raw), "generation": gen, "stamp_sender_kind": sender,
+                 "consumption_step": step, "consumed": bool(consumed), "original": original,
+                 "body_sha256": body_sha}
+                for gen, sender, step, consumed, original, body_sha, raw in rows]
     receipts = [{**row, "native_session_id": row.get("native_session_id") or
                   native_by_generation.get(row.get("generation"))} for row in receipts]
     natives = {row.get("native_session_id") for row in receipts if row.get("native_session_id")}

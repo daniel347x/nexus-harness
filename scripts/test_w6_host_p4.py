@@ -139,12 +139,14 @@ def test_acp_log_append_is_seen_without_directory_mtime_change(tmp_path):
 
 
 def receipt_db(path, rows):
-    db = sqlite3.connect(path)
-    db.execute("CREATE TABLE agy_records(kind TEXT, host_uuid TEXT, body TEXT, record_key TEXT DEFAULT '')")
-    db.executemany("INSERT INTO agy_records(kind,host_uuid,body) VALUES ('receipt',?,?)",
-                   [(HOST, json.dumps(row)) for row in rows])
-    db.commit()
-    db.close()
+    from claude_headless.store import Store
+    store = Store(path.parent)
+    try:
+        for index, row in enumerate(rows):
+            mid = str(uuid.UUID(int=index + 1))
+            store.agy_put("receipt", HOST, {**row, "message_uuid": mid}, mid)
+    finally:
+        store.db.close()
 
 
 def test_synthetic_attribution_is_read_only_and_cross_generation(tmp_path):
@@ -171,10 +173,13 @@ def test_legacy_receipts_take_native_identity_from_generation_keyed_sources(tmp_
     receipt_db(database, [{"generation": gen, "consumed": True, "consumption_step": 0,
                            "stamp": {"sender_kind": "engine"}, "original": f"Generation {gen}"}
                           for gen in (1, 2)])
-    with sqlite3.connect(database) as db:
-        db.executemany("INSERT INTO agy_records(kind,host_uuid,record_key,body) VALUES ('source',?,?,?)",
-                       [(HOST, str(gen), json.dumps({"native_session_id": native}))
-                        for gen, native in ((1, NATIVE), (2, other))])
+    from claude_headless.store import Store
+    store = Store(database.parent)
+    try:
+        for generation, identity in ((1, NATIVE), (2, other)):
+            store.agy_put("source", HOST, {"native_session_id": identity}, generation)
+    finally:
+        store.db.close()
     result = agy.read_synthetic_steps(database, HOST)
     assert result["steps"] == {(NATIVE, 0), (other, 0)}
     assert not result["step_index"] and not result["hashes"]
@@ -635,7 +640,6 @@ def test_phase_four_b_v1_byte_index_migration_seeds_idle_scalar_cache_without_na
             cursor = entry["normalized"]["cursor"]
             store.db.execute("INSERT INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?)",
                              (HOST, 1, index, 0, NATIVE, entry["normalized"]["step_index"], 1, cursor, cursor))
-        store.db.execute("UPDATE agy_records SET body=? WHERE kind='native'", ('{"dead":"Do not read or migrate"}',))
         store.db.commit()
     finally:
         store.db.close()
@@ -644,8 +648,422 @@ def test_phase_four_b_v1_byte_index_migration_seeds_idle_scalar_cache_without_na
         source = reopened.agy_get("source", HOST, 1)
         assert source["last_model_invocation_json"]["input_tokens"] == 10
         assert source["last_model_invocation_json"]["normalized"]["content_texts"] == []
-        assert reopened.db.execute("SELECT COUNT(*) FROM agy_records WHERE kind='native' AND body=?",
-                                   ('{"dead":"Do not read or migrate"}',)).fetchone()[0] == 2
+        assert not reopened.db.execute("SELECT 1 FROM sqlite_master WHERE name='agy_records'").fetchone()
         assert reopened.db.execute("SELECT COUNT(*) FROM agy_event_order WHERE type IS NOT NULL").fetchone()[0] == 2
     finally:
         reopened.db.close()
+
+
+def legacy_controls(root, rows, *, dead_bytes=0):
+    """A genuine v1 database: no typed table exists before the atomic startup transfer."""
+    root.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(root / "host.sqlite3") as db:
+        db.execute("CREATE TABLE agy_records(kind TEXT NOT NULL,host_uuid TEXT NOT NULL,record_key TEXT NOT NULL,"
+                   "body TEXT NOT NULL,PRIMARY KEY(kind,host_uuid,record_key))")
+        db.execute("CREATE TABLE agy_versions(host_uuid TEXT PRIMARY KEY,version INTEGER NOT NULL,updated_at REAL,"
+                   "program TEXT,socket TEXT,parent TEXT,records_version INTEGER NOT NULL DEFAULT 0)")
+        db.execute("INSERT INTO agy_versions(host_uuid,version) VALUES (?,1)", (HOST,))
+        for suffix, action in (("insert", "INSERT"), ("update", "UPDATE"), ("delete", "DELETE")):
+            db.execute(f"CREATE TRIGGER agy_records_version_{suffix} AFTER {action} ON agy_records "
+                       "BEGIN UPDATE agy_versions SET records_version=records_version+1; END")
+        for kind, owner, key, body in rows:
+            db.execute("INSERT INTO agy_records VALUES (?,?,?,?)",
+                       (kind, owner, str(key), body if isinstance(body, str) else json.dumps(body)))
+        for index in range(dead_bytes // 32768):
+            db.execute("INSERT INTO agy_records VALUES ('native',?,?,?)", (HOST, str(index), "X" * 32768))
+
+
+def transfer_rows():
+    session = {"host_uuid": HOST, "execution_id": EID, "generation": 2, "state": "ready", "owner": "owned",
+               "system_prompt": "Large immutable prompt " * 2500, "labels": {"kind": "quick"},
+               "run_dir": "/scratch/generation-2", "role": "worker", "first_launched_at": 100}
+    rows = [("execution", HOST, "", session),
+            ("receipt", HOST, "send-1", {"message_uuid": "send-1", "generation": 1, "accepted_at": 1,
+                "original": "Original exact words", "submitted": "Original exact words", "status": "written",
+                "write_intent": True, "consumed": True, "completed": False}),
+            ("source", HOST, "1", {"generation": 1, "native_session_id": NATIVE, "offset": 0, "prefix_ok": True,
+                                  "last_model_invocation_json": {"input_tokens": 10}}),
+            ("result", HOST, "result-1", {"result_id": "result-1", "generation": 1, "state": "delivered",
+                "native_step_index": 4, "completion_cursor": 11, "tool_args": {"large": "Not retained"},
+                "artifact_path": "/scratch/results/result-1/original.bin", "source_bytes": 20,
+                "source_sha256": "a" * 64}),
+            ("native", HOST, "broken", "This dead row is not even JSON"),
+            ("call.native_update", HOST, "broken", "Nor is this dead row")]
+    for kind in ("control", "hook", "hook_sha", "batch", "call"):
+        body = {"generation": 2, "state": "prepared", "status": "pending"}
+        if kind == "batch":
+            body["callback"] = {"transcript": "Discard this callback"}
+        if kind == "call":
+            body["native_update"] = {"raw": "Discard native copy"}
+        rows.extend([(kind, HOST, f"2:{kind}", body),
+                     (kind, HOST, f"1:{kind}", {**body, "generation": 1})])
+    return rows
+
+
+def test_phase_four_c_atomic_transfer_only_control_kinds_and_direct_drop(tmp_path, monkeypatch):
+    from claude_headless.store import Store
+    root = tmp_path / "legacy"
+    legacy_controls(root, transfer_rows())
+    original_connect, statements = sqlite3.connect, []
+    def connect(*args, **kwargs):
+        db = original_connect(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    store = Store(root)
+    try:
+        tables = {row[0] for row in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "agy_records" not in tables
+        for table in ("agy_sessions", "agy_sends", "agy_sources", "agy_delivery"):
+            assert store.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 1
+        assert store.db.execute("SELECT COUNT(*) FROM agy_live").fetchone()[0] == 5
+        assert {row[0] for row in store.db.execute("SELECT DISTINCT generation FROM agy_live")} == {2}
+        assert not store.db.execute("SELECT 1 FROM sqlite_master WHERE name LIKE 'agy_records_version_%'").fetchall()
+        for table in ("agy_sessions", "agy_sends", "agy_sources", "agy_delivery", "agy_live"):
+            raw = "\n".join(str(tuple(row)) for row in store.db.execute(f"SELECT * FROM {table}"))
+            assert "Large immutable prompt" not in raw
+        assert "tool_args" not in store.agy_get("result", HOST, "result-1")
+        assert store.agy_get("result", HOST, "result-1")["tool_args_sha256"] == agy.sha(
+            agy.canonical({"large": "Not retained"}).encode())
+        assert "callback" not in store.agy_get("batch", HOST, "2:batch")
+        assert "native_update" not in store.agy_get("call", HOST, "2:call")
+        assert store.agy_get("result", HOST, "result-1")["completion_cursor"] == 11
+        drop = next(index for index, sql in enumerate(statements) if sql == "DROP TABLE agy_records")
+        begin = max(index for index, sql in enumerate(statements[:drop]) if sql == "BEGIN")
+        assert "COMMIT" not in statements[begin:drop]
+        assert any(sql.startswith("SELECT COUNT(*) FROM agy_sends") for sql in statements[begin:drop])
+        assert not any("FROM agy_records WHERE kind='native'" in sql for sql in statements)
+        assert not any("FROM agy_records WHERE kind='call.native_update'" in sql for sql in statements)
+    finally:
+        store.db.close()
+
+
+def test_phase_four_c_transfer_keeps_only_an_existing_open_active_generation(tmp_path):
+    from claude_headless.store import Store
+    root = tmp_path / "legacy"
+    rows = [("execution", HOST, "", {"host_uuid": HOST, "generation": 2, "state": "ready", "owner": "owned"}),
+            ("execution", NATIVE, "", {"host_uuid": NATIVE, "generation": 1, "state": "closed", "owner": "gone"}),
+            ("hook_sha", HOST, "1:prior", {"callback_id": "old"}),
+            ("hook_sha", HOST, "2:current", {"callback_id": "current"}),
+            ("call", NATIVE, "closed", {"generation": 1, "native_update": {"dead": True}}),
+            ("hook", "orphan", "missing", {"generation": 1})]
+    legacy_controls(root, rows)
+    store = Store(root)
+    try:
+        assert [(row[0], row[1], row[2]) for row in store.db.execute(
+            "SELECT host_uuid,generation,record_key FROM agy_live")] == [(HOST, 2, "2:current")]
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize("legacy,canonical", [
+    ("setup failed", "setup_failed"), ("closing failed start", "closing_failed_start"),
+    ("observer gap", "observer_gap"), ("unknown native boundary", "unknown_native_boundary")])
+def test_phase_four_c_legacy_states_normalize_into_strict_typed_checks(tmp_path, legacy, canonical):
+    from claude_headless.store import Store
+    root = tmp_path / "legacy"
+    legacy_controls(root, [("execution", HOST, "", {"host_uuid": HOST, "execution_id": EID, "state": legacy})])
+    store = Store(root)
+    try:
+        assert store.agy_get("execution", HOST)["state"] == canonical
+        assert store.db.execute("SELECT state FROM agy_sessions").fetchone()[0] == canonical
+        with pytest.raises(sqlite3.IntegrityError):
+            store.db.execute("UPDATE agy_sessions SET state=?", (legacy,))
+        store.db.rollback()
+        sql = "\n".join(row[0] for row in store.db.execute(
+            "SELECT sql FROM sqlite_master WHERE name LIKE 'agy_%' AND sql IS NOT NULL"))
+        assert "json_extract" not in sql
+        assert "state IN ('closing','setup_failed')" in sql
+    finally:
+        store.db.close()
+
+
+def test_phase_four_c_count_mismatch_rolls_back_transfer_and_keeps_v1(tmp_path, monkeypatch):
+    from claude_headless.store import Store
+    root = tmp_path / "legacy"
+    legacy_controls(root, transfer_rows())
+    original = Store._agy_insert
+    def lose_receipt(self, item):
+        if item.kind != "receipt":
+            original(self, item)
+    monkeypatch.setattr(Store, "_agy_insert", lose_receipt)
+    with pytest.raises(ValueError, match="count mismatch for receipt"):
+        Store(root)
+    with sqlite3.connect(root / "host.sqlite3") as db:
+        assert db.execute("SELECT COUNT(*) FROM agy_records").fetchone()[0] == len(transfer_rows())
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='agy_sessions'").fetchone()
+        assert len(db.execute("SELECT 1 FROM sqlite_master WHERE name LIKE 'agy_records_version_%'").fetchall()) == 3
+
+
+def test_phase_four_c_failure_at_drop_rolls_back_every_transferred_control(tmp_path, monkeypatch):
+    from claude_headless.store import Store
+    root = tmp_path / "legacy"
+    legacy_controls(root, transfer_rows())
+    original = sqlite3.connect
+    def connect(*args, **kwargs):
+        db = original(*args, **kwargs)
+        db.set_authorizer(lambda action, name, *_: sqlite3.SQLITE_DENY
+                          if action == sqlite3.SQLITE_DROP_TABLE and name == "agy_records" else sqlite3.SQLITE_OK)
+        return db
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    with pytest.raises(sqlite3.DatabaseError):
+        Store(root)
+    with original(root / "host.sqlite3") as db:
+        assert db.execute("SELECT COUNT(*) FROM agy_records").fetchone()[0] == len(transfer_rows())
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='agy_sessions'").fetchone()
+        assert len(db.execute("SELECT 1 FROM sqlite_master WHERE name LIKE 'agy_records_version_%'").fetchall()) == 3
+
+
+@pytest.mark.parametrize("distinct", [False, True])
+def test_phase_four_c_exact_send_ipc_rehydration_and_all_desk_flags(tmp_path, distinct):
+    from claude_headless import agy_reads
+    from claude_headless.store import Store
+    store = Store(tmp_path / "host")
+    original = "Exact $ words\nUnicode: café 😃\r\n"
+    submitted = original + " changed" if distinct else original
+    body = {"message_uuid": "send-1", "generation": 1, "accepted_at": 1, "status": "cancelled",
+            "original": original, "submitted": submitted, "write_intent": True, "withheld": True,
+            "acknowledged": True, "delivered": True, "started": True, "completed": True,
+            "admitted": True, "written": True, "possible_write": True, "responded": True,
+            "consumed": True, "consumption_unknown": False, "stamp": {"sender_kind": "desk"}}
+    try:
+        store.agy_put("receipt", HOST, body, "send-1")
+        raw = store.db.execute("SELECT original,submitted,body_sha256,body_json FROM agy_sends").fetchone()
+        assert raw["original"] == original
+        assert raw["submitted"] == (submitted if distinct else None)
+        assert original not in raw["body_json"] and submitted not in raw["body_json"]
+        result = agy_reads.answer(store.db, "receipt", execution_id=EID, message_uuid="send-1")
+        assert result == {**body, "body_sha256": hashlib.sha256(original.encode()).hexdigest()}
+        assert store.agy_records("receipt", HOST) == [result]
+        before = store.commit_seq, store.agy_version(), store.agy_records_version(HOST)
+        store.agy_put("receipt", HOST, result, "send-1")
+        assert (store.commit_seq, store.agy_version(), store.agy_records_version(HOST)) == before
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize("flag,expected", [
+    (None, "absent"), ("acknowledged", "accepted"), ("delivered", "accepted"),
+    ("started", "accepted"), ("completed", "accepted")])
+def test_phase_four_c_each_desk_acceptance_flag_survives_the_receipt_boundary(tmp_path, monkeypatch, flag, expected):
+    import oc_claude
+    from engine.seats.batch import _host_receipt
+    from claude_headless import agy_reads
+    from claude_headless.store import Store
+    store = Store(tmp_path / "host")
+    body = {"message_uuid": "send", "original": "Exact Desk offer", "submitted": "Exact Desk offer",
+            "generation": 1, "status": "withheld", "withheld": True}
+    if flag:
+        body[flag] = True
+    try:
+        store.agy_put("receipt", HOST, body, "send")
+        class Host:
+            def call(self, method, **params):
+                assert method == "receipt" and params.pop("wait") is False
+                return agy_reads.answer(store.db, "receipt", **params)
+        monkeypatch.setattr(oc_claude, "connect", lambda **kwargs: Host())
+        assert _host_receipt(EID, "send") == expected
+    finally:
+        store.db.close()
+
+
+def test_phase_four_c_prompt_is_an_immutable_file_not_a_per_frame_sqlite_copy(tmp_path):
+    from claude_headless.antigravity import system_prompt_for
+    from claude_headless.store import Store
+    run = tmp_path / "antigravity" / HOST / "generation-1"
+    run.mkdir(parents=True)
+    prompt = "Immutable prompt words " * 3000
+    (run / "system-prompt.txt").write_text(prompt, encoding="utf-8")
+    store = Store(tmp_path / "host")
+    record = {"execution_id": EID, "host_uuid": HOST, "generation": 1, "state": "ready",
+              "owner": "owned", "run_dir": str(run), "system_prompt": prompt}
+    try:
+        store.agy_put("execution", HOST, record)
+        persisted = store.agy_get("execution", HOST)
+        assert "system_prompt" not in persisted and system_prompt_for(persisted) == prompt
+        for index in range(3):
+            store.agy_put("execution", HOST, {**persisted, "stdout_offset": index})
+        body = store.db.execute("SELECT body_json FROM agy_sessions").fetchone()[0]
+        assert len(body) < 2000 and "Immutable prompt words" not in body
+    finally:
+        store.db.close()
+
+
+def test_phase_four_c_argument_digest_preserves_existing_json_value_equality():
+    from claude_headless.agy_control import argument_digest
+    assert argument_digest({"limit": 1, "nested": [False, 2.0]}) == argument_digest(
+        {"nested": [0.0, 2], "limit": True})
+    assert argument_digest({"limit": 1}) != argument_digest({"limit": 2})
+    assert argument_digest([]) != argument_digest({})
+
+
+def test_phase_four_c_synthetic_attribution_does_not_refuse_a_forgotten_session(tmp_path, monkeypatch):
+    from claude_headless import agy_reads
+    from claude_headless.store import Store
+    store = Store(tmp_path / "host")
+    try:
+        store.agy_put("execution", HOST, {"host_uuid": HOST, "state": "closed", "owner": "gone",
+                                        "generation": 2, "forgotten": {"pending": False}})
+        store.agy_put("receipt", HOST, {"generation": 2, "original": "Engine input",
+            "native_session_id": NATIVE, "consumed": True, "consumption_step": 1,
+            "stamp": {"sender_kind": "engine"}}, "send")
+        def forbidden(*args, **kwargs):
+            raise AssertionError("Native attribution may not enter a host forgotten-session refusal")
+        monkeypatch.setattr(agy_reads, "refuse_forgotten", forbidden)
+        assert agy.read_synthetic_steps(store.root / "host.sqlite3", HOST)["steps"] == {(NATIVE, 1)}
+    finally:
+        store.db.close()
+
+
+def test_phase_four_c_all_named_sql_consumers_have_no_runtime_body_table_fallback():
+    import ast
+    import inspect
+    import re
+    import oc_vitals
+    from claude_headless import agy_reads, reader
+    from claude_headless.store import Store
+    root = Path(__file__).resolve().parents[1]
+    paths = [
+        "scripts/adapters/agy_transcript.py", "scripts/oc_usage_neon.py",
+        "scripts/claude_headless/agy_reads.py", "scripts/claude_headless/agy_shadow.py",
+        "scripts/claude_headless/agy_observer_worker.py", "scripts/claude_headless/agy_lifecycle.py",
+        "scripts/claude_headless/agy_delivery.py", "scripts/claude_headless/antigravity.py",
+        "scripts/oc_telemetry.py", "scripts/engine/mark/migrate.py", "transcription-pane/server.py",
+        "scripts/lifecycle_probes/neon_read_load.py", "scripts/lifecycle_probes/neon_probe.py",
+        "scripts/lifecycle_probes/claude_probe.py",
+    ]
+    pattern = re.compile(r"\b(?:FROM|JOIN|UPDATE|INTO)\s+agy_records\b", re.IGNORECASE)
+    for relative in paths:
+        tree = ast.parse((root / relative).read_text(encoding="utf-8"))
+        assert not [(node.lineno, node.value) for node in ast.walk(tree)
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    and pattern.search(node.value)], relative
+    assert "agy_sources" in inspect.getsource(Store.agy_order_schema)
+    assert "agy_records" not in inspect.getsource(Store.agy_order_schema)
+    assert not {"events", "tool_step"} & set(agy_reads.OPERATIONS)
+    assert not {"events", "tool_step"} & set(reader.NEON_READER_OPERATIONS)
+    assert not {"antigravity.events", "antigravity.tool_step"} & oc_vitals.STORED_NEON_READ_OPS
+    for name in ("events_page", "tool_step_read", "_step_evidence", "_step_call", "_event_row"):
+        assert not hasattr(agy_reads, name)
+
+
+def test_phase_four_c_typed_json_boolean_and_live_kind_checks_are_enforced(tmp_path):
+    from claude_headless.store import Store
+    store = Store(tmp_path / "host")
+    try:
+        store.agy_put("execution", HOST, {"host_uuid": HOST, "generation": 1, "state": "ready"})
+        for kind, key in (("receipt", "send"), ("source", "1"), ("result", "result"), ("call", "call")):
+            store.agy_put(kind, HOST, {"generation": 1}, key)
+        for table in ("agy_sessions", "agy_sends", "agy_sources", "agy_delivery", "agy_live"):
+            with pytest.raises(sqlite3.IntegrityError):
+                store.db.execute(f"UPDATE {table} SET body_json='not JSON'")
+            store.db.rollback()
+        for table, column in (("agy_sessions", "forgotten"), ("agy_sends", "write_intent"),
+                              ("agy_sends", "consumed"), ("agy_sends", "completed")):
+            with pytest.raises(sqlite3.IntegrityError):
+                store.db.execute(f"UPDATE {table} SET {column}=2")
+            store.db.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            store.db.execute("UPDATE agy_sources SET last_model_invocation_json='not JSON'")
+        store.db.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            store.db.execute("UPDATE agy_live SET kind='native'")
+        store.db.rollback()
+    finally:
+        store.db.close()
+
+
+def test_phase_four_c_zero_commit_noop_and_plus_k_versions_without_triggers(tmp_path):
+    from claude_headless import agy_control
+    from claude_headless.store import Store
+    store = Store(tmp_path / "host")
+    try:
+        items = [agy_control.encode("execution", sid, "", {"host_uuid": sid, "state": "ready", "generation": 1})
+                 for sid in (HOST, NATIVE)]
+        before = store.commit_seq, store.agy_version()
+        assert store.agy_put_encoded(items) == 2
+        assert store.commit_seq == before[0] + 1 and store.agy_version() == before[1] + 2
+        assert [store.agy_records_version(sid) for sid in (HOST, NATIVE)] == [1, 1]
+        committed = store.commit_seq, store.agy_version()
+        assert store.agy_put_encoded(items) == 0
+        assert (store.commit_seq, store.agy_version()) == committed
+        changed = agy_control.encode("execution", HOST, "", {"host_uuid": HOST, "state": "closing", "generation": 1})
+        assert store.agy_put_encoded([changed, items[0]]) == 2
+        assert store.agy_records_version(HOST) == 3
+        assert store.agy_get("execution", HOST)["state"] == "ready"
+    finally:
+        store.db.close()
+
+
+def test_phase_four_c_live_generation_exit_wipe_and_forget_ownership(tmp_path):
+    from claude_headless.store import Store, NEON_FORGET_TABLES
+    store = Store(tmp_path / "host")
+    record = {"execution_id": EID, "host_uuid": HOST, "generation": 1, "state": "ready", "owner": "owned"}
+    try:
+        store.agy_put("execution", HOST, record)
+        for kind in ("control", "hook", "hook_sha", "batch", "call"):
+            store.agy_put(kind, HOST, {"generation": 1, "native_update": {"body": "Never copied"},
+                                      "callback": {"body": "Never copied"}}, f"1:{kind}")
+        assert store.db.execute("SELECT COUNT(*) FROM agy_live").fetchone()[0] == 5
+        store.agy_put("execution", HOST, {**record, "owner": "gone", "state": "closed"})
+        assert store.db.execute("SELECT COUNT(*) FROM agy_live").fetchone()[0] == 0
+        store.agy_put("call", HOST, {"generation": 1}, "late")
+        assert store.db.execute("SELECT COUNT(*) FROM agy_live").fetchone()[0] == 0
+        store.agy_put("execution", HOST, {**record, "generation": 2})
+        store.agy_put("call", HOST, {"generation": 2}, "active")
+        assert store.db.execute("SELECT COUNT(*) FROM agy_live").fetchone()[0] == 1
+        store.agy_put("execution", HOST, {**record, "generation": 3})
+        assert store.db.execute("SELECT COUNT(*) FROM agy_live").fetchone()[0] == 0
+        assert NEON_FORGET_TABLES == ("agy_sends", "agy_sources", "agy_delivery", "agy_live",
+                                     "agy_events", "agy_event_order")
+        assert store.agy_get("execution", HOST) and store.agy_records_version(HOST) > 0
+    finally:
+        store.db.close()
+
+
+def test_phase_four_c_send_ttl_is_thirty_days_after_close_not_admission(tmp_path):
+    from claude_headless.store import Store
+    store = Store(tmp_path / "host")
+    day, now = 86400, 100 * 86400
+    cases = [(HOST, now - 30 * day, "gone"), (NATIVE, now - 29 * day, "gone"),
+             ("99999999-2222-4333-8444-555555555555", now - 50 * day, "owned")]
+    try:
+        for sid, closed, owner in cases:
+            store.agy_put("execution", sid, {"host_uuid": sid, "generation": 1, "owner": owner,
+                "state": "closed" if owner == "gone" else "ready", "close": {"closed_at": closed}})
+            store.agy_put("receipt", sid, {"generation": 1, "accepted_at": 1, "original": "Retained Send"}, "send")
+        for _ in range(4):
+            store.expire_control_step(now)
+        assert store.agy_get("receipt", HOST, "send") is None
+        assert store.agy_get("receipt", NATIVE, "send") is not None
+        assert store.agy_get("receipt", cases[2][0], "send") is not None
+        assert store.agy_get("execution", HOST) is not None
+    finally:
+        store.db.close()
+
+
+def test_phase_four_c_guarded_compact_store_vacuums_a_post_transfer_scratch_database(tmp_path, monkeypatch):
+    from claude_headless import restart_state
+    from test_claude_working_store_compaction import _make_guarded_harness, _invoke_guarded
+    h = _make_guarded_harness(tmp_path, monkeypatch, "neon-control")
+    path = Path(h.state_root) / "host.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE agy_records(kind TEXT,host_uuid TEXT,record_key TEXT,body TEXT)")
+        db.executemany("INSERT INTO agy_records VALUES ('native',?,?,?)",
+                       [(HOST, str(index), "Dead body " * 4000) for index in range(64)])
+    with restart_state.journal(h.state_root) as owner:
+        assert not owner.store.db.execute("SELECT 1 FROM sqlite_master WHERE name='agy_records'").fetchone()
+        owner.store.agy_put("receipt", HOST, {"generation": 1, "original": "One compact Send",
+                                            "submitted": "One compact Send"}, "send")
+        owner.store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        assert owner.store.db.execute("PRAGMA freelist_count").fetchone()[0] > 0
+        before = path.stat().st_size
+    result = _invoke_guarded(h, compact_store=True)
+    assert result["request"]["compact_store"] is True
+    assert result["service"]["state"] == "ready" and result["requested_transition"] == "succeeded"
+    compact = result["compaction"]
+    assert compact["state"] == "completed" and compact["host"]["after"]["integrity_ok"]
+    assert compact["host"]["after"]["db_bytes"] < before
+    with restart_state.journal(h.state_root) as owner:
+        assert not owner.store.db.execute("SELECT 1 FROM sqlite_master WHERE name='agy_records'").fetchone()
+        assert owner.store.agy_get("receipt", HOST, "send")["submitted"] == "One compact Send"

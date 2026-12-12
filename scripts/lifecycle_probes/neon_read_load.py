@@ -14,9 +14,9 @@ The load, ten minutes, all concurrent, each request on its own connection throug
 this probe's caller label (``neon_read_load``):
 
     20 waiters            state on 20 stored executions, one each per 5 s
-    3 App-like readers    state + events page + state on one execution each, per 0.6 s
+    3 App-like readers    state + verified native conversation projection + state on one execution each, per 0.6 s
     1 keeper feed         changes, pages of 200, per 5 s
-    History catch-up      changes from 0, then every execution's events to the end and inputs, as fast as answers come
+    History catch-up      changes from 0, then every execution's verified native conversation and inputs, as fast as answers come
     memory ingest         the same reads over the Manager-role executions (select by role), continuous
     inventory reads       list by socket + select by program, 2 a minute
     prefix resolves       resolve, 10 a minute; a host that does not advertise it gets today's client path instead
@@ -26,6 +26,11 @@ this probe's caller label (``neon_read_load``):
                           after its last Stop (one delayed-evidence candidate)
     one real Claude seat  its state (Reader) and health (core), per second: the control
     one broad test run    the full suite by the standing recipe, from minute 0, stopped at minute 10 if still running
+
+The App-like readers and the History and memory callers also project each execution's verified native conversation
+through the shared on-disk adapter (``claude_headless.agy_context.native_entries_range`` over
+``adapters.agy_transcript``): the typed source row's committed offset and file identity are checked against the raw
+``transcript_full.jsonl`` before any entry is read. That projection stays in the caller and never enters the host.
 
 Readings: the scratch host's health every 10 s (loop lag, slow steps with their operation and caller, busy time, the
 verbs by operation and by caller, health.reader, health.antigravity's reads_on, observer, backfill and
@@ -77,9 +82,9 @@ sys.path.insert(0, str(SCRIPTS))
 LABEL = 'neon_read_load'
 RUN_S = 600
 MIB = 1 << 20
-STORED_OPERATIONS = ('state', 'card', 'list', 'changes', 'select', 'inputs', 'events', 'turn_reply', 'receipt',
+STORED_OPERATIONS = ('state', 'card', 'list', 'changes', 'select', 'inputs', 'turn_reply', 'receipt',
                      'resolve', 'delivery')
-PAGED_OPERATIONS = ('list', 'changes', 'select', 'inputs', 'events')
+PAGED_OPERATIONS = ('list', 'changes', 'select', 'inputs')
 SESSION_NAMES = ('CLAUDE', 'CC_CONTEXT_', 'AGY_CONTEXT_')
 NEON_SYSTEM = ('You are a lifecycle test fixture on a scratch host, not a repository worker. Follow each user message '
                'exactly, use only the tools it names, do nothing else, and never read or write Workflowy.')
@@ -213,9 +218,9 @@ def populate(source, root):
             db.execute(f'INSERT INTO main.{name}({columns}) SELECT {columns} FROM src.{name}')
             copied[name] = db.execute(f'SELECT count(*) FROM main.{name}').fetchone()[0]
         inert = db.execute(
-            "UPDATE main.agy_records SET body=json_set(body, '$.run_dir', ? || host_uuid, '$.pid', json('null'), "
-            "'$.process_witness', json('null'), '$.channels', json('null')) WHERE kind='execution' AND record_key=''",
-            (str(runs) + '/',)).rowcount
+            "UPDATE main.agy_sessions SET run_dir=? || host_uuid, "
+            "body_json=json_set(body_json, '$.pid', json('null'), '$.process_witness', json('null'), "
+            "'$.channels', json('null'))", (str(runs) + '/',)).rowcount
         db.commit()
         db.execute('DETACH DATABASE src')
     finally:
@@ -236,24 +241,58 @@ def store_version(root):
     return int(row[0]) if row else 0
 
 
+def typed_row(kind: str, row) -> dict:
+    """One typed Neon control row rehydrated through its codec; no legacy body-table fallback."""
+    from claude_headless import agy_control
+    return agy_control.decode(kind, row) if row is not None else {}
+
+
+def typed_get(path: Path, host_uuid: str, kind: str, key: str = "") -> dict:
+    """One typed control row from the scratch host's store, or {}."""
+    from claude_headless import agy_control
+    table, where, args = agy_control.location(kind, host_uuid, key)
+    with sqlite3.connect(f"file:{Path(path)}?mode=ro", uri=True, timeout=5) as db:
+        return typed_row(kind, db.execute(f"SELECT * FROM {table} WHERE {where}", args).fetchone())
+
+
+class ReadOnlyStore:
+    """The one Store read the source-verified native projection needs, on the scratch host's read-only store."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def agy_get(self, kind, host_uuid, key=''):
+        from claude_headless import agy_control
+        table, where, args = agy_control.location(kind, host_uuid, key)
+        with sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=5) as db:
+            return typed_row(kind, db.execute(f"SELECT * FROM {table} WHERE {where}", args).fetchone())
+
+
+def native_entries(path: Path, record: dict | None) -> list[dict]:
+    """One execution's verified native conversation entries from the shared on-disk adapter."""
+    if not record:
+        return []
+    from claude_headless.agy_context import native_entries_range
+    return native_entries_range(ReadOnlyStore(path), record)
+
+
 def sample_population(root, seed=7):
     """Executions to read: 20 for the waiters, 3 for the App-like readers, sockets and programs for the inventory,
     all from the copied store."""
     with sqlite3.connect(f"file:{root / 'host.sqlite3'}?mode=ro", uri=True) as db:
         ids = ['agy-' + h for (h,) in db.execute(
-            "SELECT host_uuid FROM agy_records WHERE kind='execution' AND record_key='' ORDER BY host_uuid")]
-        with_events = {'agy-' + h for (h,) in db.execute('SELECT DISTINCT host_uuid FROM agy_records '
-                                                          "WHERE kind='native'")}
+            "SELECT host_uuid FROM agy_sessions ORDER BY host_uuid")]
+        with_sources = {'agy-' + h for (h,) in db.execute('SELECT DISTINCT host_uuid FROM agy_sources')}
         sockets = [s for (s,) in db.execute('SELECT socket FROM agy_versions WHERE socket IS NOT NULL '
                                             'GROUP BY socket ORDER BY count(*) DESC LIMIT 20')]
         programs = [p for (p,) in db.execute('SELECT program FROM agy_versions WHERE program IS NOT NULL '
                                              'GROUP BY program ORDER BY count(*) DESC LIMIT 20')]
     rng = random.Random(seed)
-    rich = sorted(with_events & set(ids)) or ids
+    rich = sorted(with_sources & set(ids)) or ids
     pick = rng.sample(rich, min(23, len(rich)))
     while len(pick) < 23 and ids:
         pick.append(rng.choice(ids))
-    return {'executions': len(ids), 'with_native_rows': len(with_events), 'waiters': pick[:20], 'app': pick[20:23],
+    return {'executions': len(ids), 'with_source_rows': len(with_sources), 'waiters': pick[:20], 'app': pick[20:23],
             'sockets': sockets, 'programs': programs, 'all': ids}
 
 
@@ -273,6 +312,7 @@ class Load:
         self.steps = []
         self.claude = {'execution_id': None, 'error': None}
         self.neon = {'execution_id': None, 'turns': [], 'error': None, 'idle_since': None, 'background_done_at': None}
+        self.native = {'reads': 0, 'rows': 0, 'errors': 0}
         self.broad = {}
         self.mutations = []
 
@@ -302,10 +342,23 @@ class Load:
         while self.due(5.0, phase):
             self.host.ask('waiter', 'antigravity', operation='state', execution_id=eid)
 
+    def native_read(self, eid, tally=None):
+        """One execution's verified native conversation through the shared adapter (the caller-side read)."""
+        try:
+            record = typed_get(self.root / 'host.sqlite3', eid[4:], 'execution')
+            rows = native_entries(self.root / 'host.sqlite3', record)
+        except (OSError, ValueError, sqlite3.Error, KeyError):
+            rows, self.native['errors'] = [], self.native['errors'] + 1
+        self.native['reads'] += 1
+        self.native['rows'] += len(rows)
+        if tally is not None:
+            tally['native_rows'] = tally.get('native_rows', 0) + len(rows)
+        return rows
+
     def app_reader(self, eid, phase):
         while self.due(0.6, phase):
             self.host.ask('app', 'antigravity', operation='state', execution_id=eid)
-            self.host.ask('app', 'antigravity', operation='events', execution_id=eid, offset=0, limit=100)
+            self.native_read(eid)
             self.host.ask('app', 'antigravity', operation='state', execution_id=eid)
 
     def keeper(self):
@@ -316,15 +369,10 @@ class Load:
                 since = page['version']
 
     def drain(self, kind, eid, tally):
-        offset = 0
-        while not self.stop.is_set():
-            ok, page = self.host.ask(kind, 'antigravity', operation='events', execution_id=eid, offset=offset,
-                                     limit=200)
-            tally['pages'] = tally.get('pages', 0) + 1
-            if not ok or not isinstance(page, dict) or not page.get('has_more'):
-                break
-            offset = page.get('next_offset') or offset + len(page.get('rows') or [])
+        """One execution's verified native conversation through the adapter, then its stored inputs."""
+        self.native_read(eid, tally)
         self.host.ask(kind, 'antigravity', operation='inputs', execution_id=eid)
+        tally['pages'] = tally.get('pages', 0) + 1
 
     def history_catch_up(self):
         h = self.history
@@ -501,18 +549,17 @@ class Load:
         return None
 
     def neon_record(self):
-        with sqlite3.connect(f"file:{self.root / 'host.sqlite3'}?mode=ro", uri=True, timeout=5) as db:
-            row = db.execute("SELECT body FROM agy_records WHERE kind='execution' AND host_uuid=? AND record_key=''",
-                             (self.neon['execution_id'][4:],)).fetchone()
-        return json.loads(row[0]) if row else None
+        return typed_get(self.root / 'host.sqlite3', self.neon['execution_id'][4:], 'execution')
 
     def neon_hooks(self):
         with sqlite3.connect(f"file:{self.root / 'host.sqlite3'}?mode=ro", uri=True, timeout=5) as db:
             arrivals = db.execute("SELECT time, body FROM agy_events WHERE host_uuid=? AND kind='native hook' "
                                   'ORDER BY seq', (self.neon['execution_id'][4:],)).fetchall()
-            kept = {key: json.loads(body) for key, body in db.execute(
-                "SELECT record_key, body FROM agy_records WHERE kind='hook' AND host_uuid=?",
-                (self.neon['execution_id'][4:],))}
+            kept = {}
+            for row in db.execute("SELECT * FROM agy_live WHERE host_uuid=? AND kind='hook'",
+                                  (self.neon['execution_id'][4:],)):
+                hook = typed_row('hook', row)
+                kept[hook.get('callback_id') or row[3]] = hook
         rows = []
         for at, body in arrivals:
             detail = json.loads(body)
@@ -529,10 +576,10 @@ class Load:
 
     def neon_settled(self, mid, idle_blocker):
         with sqlite3.connect(f"file:{self.root / 'host.sqlite3'}?mode=ro", uri=True, timeout=5) as db:
-            row = db.execute("SELECT body FROM agy_records WHERE kind='receipt' AND host_uuid=? AND record_key=?",
+            row = db.execute("SELECT * FROM agy_sends WHERE host_uuid=? AND message_uuid=?",
                              (self.neon['execution_id'][4:], mid)).fetchone()
         stops = [h for h in self.neon_hooks() if h['event'] == 'Stop']
-        return bool(row and json.loads(row[0]).get('responded') and stops and stops[-1]['fully_idle'] is True
+        return bool(row and typed_row('receipt', row).get('responded') and stops and stops[-1]['fully_idle'] is True
                     and idle_blocker(self.neon_record(), include_tasks=True) is None)
 
     def neon_idle(self, idle_blocker):
@@ -697,6 +744,7 @@ def readings(load, wall0, wall_end, mode):
         'verbs_by_operation': _delta(first.get('verbs_by_operation'), last.get('verbs_by_operation')),
         'verbs_by_caller': _delta(first.get('verbs_by_caller'), last.get('verbs_by_caller')),
         'neon_seat': load.neon,
+        'native_reads': load.native,
         'mutations': load.mutations,
         'broad_test_run': load.broad,
         'probe_errors': [{k: r.get(k) for k in ('kind', 'op', 'code', 'error')} for r in rec.rows
@@ -790,7 +838,7 @@ def snapshot_facts(source):
         for block in iter(lambda: f.read(1 << 22), b''):
             digest.update(block)
     with sqlite3.connect(f'file:{source}?mode=ro', uri=True) as db:
-        executions = db.execute("SELECT count(*) FROM agy_records WHERE kind='execution' AND record_key=''").fetchone()[0]
+        executions = db.execute("SELECT count(*) FROM agy_sessions").fetchone()[0]
     return {'path': str(source), 'bytes': Path(source).stat().st_size, 'sha256': digest.hexdigest(),
             'mtime': utc(Path(source).stat().st_mtime), 'executions': executions}
 
@@ -845,7 +893,7 @@ def run(args):
         r = readings(load, wall0, wall_end, 'after' if args.assert_ else 'before')
         r['setup'] = {'reader_switch': switch if ok else {'refused': switch}, 'host_pid': host_pid,
                       'antigravity_operations': sorted(advertised), 'population': {
-                          k: population[k] for k in ('executions', 'with_native_rows')} | copied,
+                          k: population[k] for k in ('executions', 'with_source_rows')} | copied,
                       'population_rewrite': 'every copied execution record: run_dir into the scratch root; pid, '
                                             'process_witness and channels null (inert, stored only; Conductor Q&A '
                                             '[ap:MRFZ1P]); every other agy_* row copied as it is',
@@ -928,7 +976,7 @@ def bound_processes(binding):
 #   id=neon_read_load@main,
 #   slice_labels=opc-host-callers,
 #   kind=ast,
-#   comment=P1 section 7's load measurement on a scratch host populated from a copy of the live store (copied executions made inert): ten minutes of waiters, App readers, keeper, History, memory, inventory, resolves, the unfiltered list, one real Neon and one Claude control seat and a broad test run; writes one JSON verdict of T1 to T10, asserted only with --assert.,
+#   comment=P1 section 7's load measurement on a scratch host populated from a copy of the live store (copied executions made inert): ten minutes of waiters, App readers (state plus the verified native conversation projection), keeper, History, memory, inventory, resolves, the unfiltered list, one real Neon and one Claude control seat and a broad test run; writes one JSON verdict of T1 to T10, asserted only with --assert.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])

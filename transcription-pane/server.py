@@ -1310,11 +1310,12 @@ _claude_glance = ClaudeGlance(_claude_reader.history)  # expanded sidebar rows' 
 #   id=opc-pane@LaunchRows,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The programs pane's role line: each listed session's launch row, read-only and display only, as the listing's additive launchRow {code, label (oc_stamp.ROWS), source stamp|read}. The session's own launch stamp first (a Claude host record's labels in host.sqlite3, an OpenCode session's metadata in opencode.db, both through oc_stamp.read_launch_stamp), else the usage ledger's session_rows view (a stamped or backfilled read row). Never a title or a guess; every source mode=ro with a short busy bound; a missing file, a failed read or an unknown session adds nothing. Known rows are kept, misses read again after MISS_SECONDS. Writes nothing anywhere.,
+#   comment=The programs pane's role line: each listed session's launch row, read-only and display only, as the listing's additive launchRow {code, label (oc_stamp.ROWS), source stamp|read}. The session's own launch stamp first (a Claude host record's labels in host.sqlite3, a Neon execution's labels_json in agy_sessions, an OpenCode session's metadata in opencode.db, all through oc_stamp.read_launch_stamp), else the usage ledger's session_rows view (a stamped or backfilled read row). Never a title or a guess; every source mode=ro with a short busy bound; a missing file, a failed read or an unknown session adds nothing. Known rows are kept, misses read again after MISS_SECONDS. Writes nothing anywhere.,
 # ]
 class LaunchRows:
-    """Launch rows for listed sessions (``cc-…`` host executions, ``ses_…`` OpenCode sessions), from what the
-    launch-stamp program recorded: the session's own stamp, else the usage ledger. Never raises into a listing."""
+    """Launch rows for listed sessions (``cc-…`` host executions, ``agy-…`` Neon executions, ``ses_…`` OpenCode
+    sessions), from what the launch-stamp program recorded: the session's own stamp, else the usage ledger. Never
+    raises into a listing."""
     MISS_SECONDS = 300   # an unknown session is looked up again after five minutes
     BUSY_MS = 400        # each source's SQLite busy bound
     KEEP = 20000         # remembered sessions, oldest dropped first
@@ -1376,8 +1377,7 @@ class LaunchRows:
         found, complete = {}, True
         reads = (("host", "SELECT sid, json_extract(record, '$.labels') FROM sessions WHERE sid IN ({marks})",
                   [i[3:] for i in ids if i.startswith("cc-")], "cc-"),
-                 ("host", "SELECT host_uuid, json_extract(value, '$.labels') FROM agy_records "
-                          "WHERE kind = 'execution' AND record_key = '' AND host_uuid IN ({marks})",
+                 ("host", "SELECT host_uuid, labels_json FROM agy_sessions WHERE host_uuid IN ({marks})",
                   [i[4:] for i in ids if i.startswith("agy-")], "agy-"),
                  ("opencode", "SELECT id, metadata FROM session_v2 WHERE id IN ({marks})",
                   [i for i in ids if i.startswith("ses_")], ""))

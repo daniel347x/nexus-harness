@@ -3415,7 +3415,7 @@ class Host:
     #   id=opc-neon-host@Host.run_neon_forget,
     #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Background deleter's Neon branch: deletes non-execution agy_records and agy_events in measured Store.forget_batch slices, removes the execution run folder off-loop via remove_neon_files (leaving ~/.gemini untouched), then clears forgotten.pending via Store.agy_forget_finish and republishes the tombstone card (keeping the native conversation id). Also cleans up interrupted forgotten.reinstating half-restores without touching files.,
+    #   comment=Delete typed Neon control evidence, hook pointers and byte indexes in measured Store.forget_batch slices, remove the execution run folder off-loop while leaving native files untouched, then publish the completed typed session tombstone.,
     # ]
     async def run_neon_forget(self, host_uuid):
         """One admitted Neon forget, resumable from its tombstone at any point (P4 rev 2.8 §6.1 N1.2). ``pending`` stays
@@ -6121,10 +6121,10 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch existing native actuators, exact receipt reads and singular incident resolution; health exposes open escalation count and sessions, retired plural incidents/permission_receipt/subscribe have no route, and inline row mode is retired without changing Send or resolution admission policy.,
+    #   comment=Dispatch existing native actuators, exact receipts and singular incident resolution without changing admission policy; surviving Neon typed control reads remain routable during a stop, while its deleted events and tool_step verbs have no route.,
     # ]
     async def dispatch(self, packet, reply=None):
-        """Dispatch each runtime to its owner; native stored reads including events and tool_step remain available during a stop."""
+        """Dispatch each runtime to its owner; surviving typed Neon control reads remain available during a stop."""
         method, params = packet.get('method'), packet.get('params', {})
         if not isinstance(method, str):
             # A packet read off the wire is only checked for being a JSON object: a dict/list/number method used to
@@ -6137,7 +6137,7 @@ class Host:
             operation = params.get('operation')
             if self.stopping and not (
                     operation in (
-                        'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs', 'events', 'tool_step',
+                        'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs',
                         'turn_reply', 'card', 'resolve')
                     or (operation == 'neon_gate' and params.get('action') == 'status')):
                 raise RuntimeError('host stopping; mutating work not admitted')

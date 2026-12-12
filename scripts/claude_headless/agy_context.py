@@ -82,10 +82,10 @@ class SourceStatus(NamedTuple):
 #   id=agy-context@classify_source,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Total writer-owned classifier of one agy_records kind=source row into corrupt, unavailable, observed or awaiting_hook under P2 §5.3a; consumed by cross-generation external readers such as oc_usage_neon.read_calls (N11).,
+#   comment=Classify one typed agy_sources control dictionary into corrupt, unavailable, observed or awaiting_hook under P2 §5.3a; cross-generation usage readers retain the same completeness and continuity qualification without a body-store dependency.,
 # ]
 def classify_source(row, *, execution_native) -> SourceStatus:
-    """Classify one agy_records(kind='source') row totally under P2 [ap:DSXMTG] §5.3a.
+    """Classify one typed source dictionary totally under P2 [ap:DSXMTG] §5.3a.
 
     Five-step total order (first match wins, zero holes):
       1. corrupt
@@ -1011,7 +1011,7 @@ class Transcript:
     #   id=opc-neon-host@Transcript.observe,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Read the committed tail window plus new suffix bytes, or the whole prefix once to rebuild the exact full-prefix SHA-256 witness after a restart; verify file identity, size>=offset, full-prefix and tail SHA-256 (retained captures prove a legacy source without a prefix SHA), retain exact bytes, maintain the durable scalar last-model-invocation cache, capture tail and typed tool_names with observer page bounds, writer-clock transition and explicit continuity loss; admit every known terminal status for all five step types while a status outside the inventory returns unavailable with its committed prefix intact, one source['unrecognized_step'] marker and a live-register observation_blocked record, all healed on the next clean commit.,
+    #   comment=Verify committed native identity, full-prefix and tail witnesses, retain exact suffix bytes and append only body-free byte facts beside typed source and execution controls; preserve scalar invocation caching, observer page bounds, writer clocks and unknown-status healing without writing a native-body row.,
     # ]
     def observe(self, payload, *, arrival=None, max_rows=None, max_bytes=None):
         """Commit the exact settled suffix and typed tool names; seal async starts without settling their work.
@@ -1353,14 +1353,13 @@ class Transcript:
             # New rows or a changed continuity are unfinished until reconcile_owned's last write sets it true.
             source['reconciled'] = False
         with self.store.batch(defer_sync=True):
-            for entry in parsed:
-                self.store.agy_put('native', self.sid, entry, entry['normalized']['cursor'])
             self.store.agy_put('source', self.sid, source, self.generation)
             self.record['context_epoch'] = epoch
             # The observation unit's execution and source share this clock transition on live and shadow stores.
             from .antigravity import _settled_clock
             _settled_clock(self.record, source, monotonic=getattr(self, 'monotonic', None))
             self.store.agy_put('execution', self.sid, self.record)
+            self.store.agy_index_entries(self.sid, parsed)
         _remember_prefix_state(path, identity, end, new_prefix_sha256,
                                actual_size, after_stat.st_mtime_ns, full_hasher)
         self._last_observed_entries = parsed

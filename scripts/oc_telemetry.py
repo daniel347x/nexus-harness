@@ -1100,15 +1100,15 @@ def _probe_agy_usage_state(host=None) -> str:
         return "offline"
 
 
-# The execution record names only the latest run_dir. Every event generation
+# The typed execution row names only the latest run_dir. Every event generation
 # below it has its own file; both the reader and its probe use this inventory.
 def _agy_hook_inventory(con, s, path):
+    from claude_headless.agy_control import decode
     host = (s.get("record") or {}).get("host_uuid") or s["sid"].removeprefix(AGY_PREFIX)
-    row = con.execute("select body from agy_records where kind='execution' and host_uuid=? and record_key=''",
-                      (host,)).fetchone()
+    row = con.execute("select * from agy_sessions where host_uuid=?", (host,)).fetchone()
     try:
-        record = json.loads(row[0]) if row else {}
-    except (ValueError, TypeError):
+        record = decode("execution", row) if row else {}
+    except (ValueError, TypeError, KeyError):
         record = {}
     record = record if isinstance(record, dict) else {}
     root = Path(record["run_dir"]).parent if record.get("run_dir") else None
@@ -1131,7 +1131,7 @@ def _agy_hook_inventory(con, s, path):
     except sqlite3.OperationalError:
         order_epoch = None
     try:
-        v_row = con.execute("select version from agy_versions where host_uuid=?", (host,)).fetchone()
+        v_row = con.execute("select records_version from agy_versions where host_uuid=?", (host,)).fetchone()
         records_version = v_row[0] if v_row else None
     except sqlite3.OperationalError:
         records_version = None

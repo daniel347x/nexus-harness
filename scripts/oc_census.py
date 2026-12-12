@@ -1318,7 +1318,7 @@ def _newest_backup(group, config):
 #   id=oc-census@tables,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Measure dbstat only on the newest B/D/E/F/M backup copy, decompressed at idle priority into a private temporary census-cache folder and removed on success or failure. Report table and index bytes; the Sunday host-Neon step uses agy_records and never opens the live host store.,
+#   comment=Measure dbstat only on the newest B/D/E/F/M backup copy, decompressed at idle priority into a private temporary census-cache folder and removed on success or failure. Report table and index bytes; the Sunday host-Neon step measures the host store's Neon tables and never opens the live host store.,
 # ]
 def tables(line, *, backup_config=None, cache=None):
     config = backup_config or _backup_config()
