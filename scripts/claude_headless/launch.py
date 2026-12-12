@@ -961,6 +961,12 @@ low..max); an explicit name must be `claude-‹family›-N…`. A newer release 
 claude-fable-5-2) runs by its full id, never by the alias: see :data:`UNRECOGNIZED_MODEL_ENV`."""
 
 
+# @beacon[
+#   id=claude-headless@_validated_model,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Validates native Claude Max model aliases (hardcoded MAX_MODEL_FAMILIES: haiku, sonnet, opus, fable) and explicit claude-family-N names beside module-level EFFORT_LEVELS validation.,
+# ]
 def _validated_model(model: str) -> str:
     if not isinstance(model, str) or not _MODEL_RE.fullmatch(model):
         raise ValueError(f"model must be a plain model name or alias: {model!r}")
@@ -1036,9 +1042,9 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 
 # @beacon[
 #   id=claude-headless@build_launch,
-#   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,opc-runtime-compat,
+#   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Builds fixed native launches from bound settings and role policy; resumes and forks retain primary snapshots while migrating both the Workflowy URL and the context-tool script path in mcp.json to the running host's own tree, Manager agents regenerate per generation, and forks retain base agent/request bytes and original source provenance. The child environment starts from the host's own os.environ through sanitize_environment (service_env.child_environment: every runtime's inventory names dropped, then the Max-only removals), then takes the profile env, the forced gates, the request environment, the chosen login and the Workflowy bearer.,
+#   comment=Builds fixed native launches from bound settings and role policy; validates model and effort via _validated_model and _validated_effort; resumes and forks retain primary snapshots while migrating both the Workflowy URL and the context-tool script path in mcp.json to the running host's own tree, Manager agents regenerate per generation, and forks retain base agent/request bytes and original source provenance. The child environment starts from the host's own os.environ through sanitize_environment (service_env.child_environment: every runtime's inventory names dropped, then the Max-only removals), then takes the profile env, the forced gates, the request environment, the chosen login and the Workflowy bearer.,
 # ]
 def build_launch(
     run_dir: Path,

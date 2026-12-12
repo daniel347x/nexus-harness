@@ -162,9 +162,9 @@
 
   // @beacon[
   //   id=opc-pane@resolveRefineSettings,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-agents-prompts,
   //   kind=ast,
-  //   comment=The one Refine settings resolution every surface delegates to (desktop main, phone, note, Reply, Read Aloud's rewrite): provider/model/thinking/output cap/history mode/budget/no-context/four parts from injected storage, one catalogue with Opus 5.5 defaults, explicit saved overrides honored, every invalid supplied value marked and run with its shared default — never a refusal, throw or clamp. The per-field pieces (catalogueFor/modelFor/thinkingFor/outputTokensFor/budgetFor) serve a surface's exact-question delegates.,
+  //   comment=The one Refine settings resolution every surface delegates to (desktop main, phone, note, Reply, Read Aloud's rewrite): provider/model/thinking/output cap/history mode/budget/no-context/four parts from injected storage against hardcoded PROVIDERS and DEFAULT_MODELS tables (Opus 5.5 defaults), explicit saved overrides honored, every invalid supplied value marked and run with its shared default — never a refusal, throw or clamp. The per-field pieces (catalogueFor/modelFor/thinkingFor/outputTokensFor/budgetFor) serve a surface's exact-question delegates.,
   // ]
   function resolveRefineSettings(storage, surface = 'app') {
     const invalidFields = {}, provenance = {};
@@ -224,9 +224,9 @@
 
   // @beacon[
   //   id=opc-pane@resolveWriterSettings,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-agents-prompts,
   //   kind=ast,
-  //   comment=The note/reply block writer's own model and thinking (the sealed subscription route, separate from Refine's browser API settings): saved choices validated against the one writer table, an invalid value marked and run with the writer default (Opus 5.5 at medium).,
+  //   comment=The note/reply block writer's own model and thinking (the sealed subscription route, separate from Refine's browser API settings): saved choices validated against hardcoded WRITER_MODEL_OPTIONS, WRITER_THINKING_OPTIONS and WRITER_DEFAULTS (Opus 5.5 at medium), with invalid values marked and substituted.,
   // ]
   function resolveWriterSettings(storage) {
     const invalidFields = {}, provenance = {};

@@ -652,7 +652,7 @@ def _marker(line: str) -> str | None:
 
 # @beacon[
 #   id=seat-prompt@strip_worker_only_spans,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
 #   comment=The Conductor's cut of one doctrine file: every closed worker-only span goes (start marker line through end marker line) and no other line changes; an unclosed or nested start, a stray end, an inline marker or no span at all keeps the text whose span is in doubt and is one loud DOCTRINE DRIFT marker fault each.,
 # ]
@@ -713,7 +713,7 @@ def strip_worker_only_spans(text: str, *, path: Path) -> tuple[str, list[str], l
 
 # @beacon[
 #   id=seat-prompt@adapt,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
 #   comment=One doctrine file, first with its worker-only spans removed when a Conductor reads it (strip_worker_only_spans; a worker keeps the doctrine as written), then with its exact-anchor overrides applied; a marker fault or a missing or repeated anchor (doctrine drift) is one loud DOCTRINE DRIFT warning each, never a refused launch.,
 # ]
@@ -780,9 +780,9 @@ def drift_label(composed: dict) -> str | None:
 
 # @beacon[
 #   id=seat-prompt@compose_quick_worker_prompt,
-#   slice_labels=opc-claude-seats,opc-runtime-code,
+#   slice_labels=opc-claude-seats,opc-runtime-code,opc-agents-prompts,
 #   kind=ast,
-#   comment=Composes fresh Claude quick-worker prompts from the bound snapshot's agent body, live quick-worker/AGENTS.md (hash recorded) and canonical stable_entry launcher paths; never rewrites existing native launch snapshots.,
+#   comment=Composes fresh Claude quick-worker prompts from the bound snapshot's agent body (frontmatter stripped), live external quick-worker/AGENTS.md with six exact-anchor QUICK_OVERRIDES (hash recorded) and canonical stable_entry launcher paths; never rewrites existing native launch snapshots.,
 # ]
 def compose_quick_worker_prompt(agent: str, *, strict: bool = False, source: Path | None = None) -> dict:
     """The system prompt appended to Claude Code's own for one quick worker or helper.
@@ -804,7 +804,7 @@ def compose_quick_worker_prompt(agent: str, *, strict: bool = False, source: Pat
 
 # @beacon[
 #   id=seat-prompt@compose_cast_worker_prompt,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
 #   comment=The Claude system prompt of a fresh seat (oc_seat dispatch: an ordinary program worker or a fresh lead seat): top-level preamble · the cast agent's body · agents/AGENTS.md whole (its worker-only markers included) with its OpenCode-only passages replaced · the native cast runtime (cc- id, helpers forked or quick with --parent-seat cc-…) · the context binding. Doctrine drift skips that override with a loud warning.,
 # ]
@@ -824,7 +824,7 @@ def compose_cast_worker_prompt(agent: str, *, strict: bool = False, source: Path
 
 # @beacon[
 #   id=seat-prompt@compose_conductor_prompt,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
 #   comment=The Claude Conductor system prompt (role policy replace): preamble · conductor agent body · agents/AGENTS.md with the worker-only spans marked in the doctrine itself removed (strip_worker_only_spans) and OpenCode-only passages replaced · deduplicated native CONDUCTOR runtime · context binding. A malformed marker or a missing or repeated override anchor skips with a loud DOCTRINE DRIFT warning.,
 # ]
@@ -854,7 +854,7 @@ def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None
 
 # @beacon[
 #   id=seat-prompt@compose_agy_conductor_prompt,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
 #   comment=The native Antigravity Conductor systemPrompt.append overlay: concise coding-persona override preamble · conductor agent body · agents/AGENTS.md with the worker-only spans marked in the doctrine itself removed (strip_worker_only_spans) and Antigravity overrides applied · deduplicated Antigravity CONDUCTOR runtime. A malformed marker or a missing or repeated override anchor skips with a loud DOCTRINE DRIFT warning.,
 # ]

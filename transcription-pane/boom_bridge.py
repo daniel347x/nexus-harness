@@ -112,6 +112,12 @@ def _env_agent(role):
     return value if value and _registered_quick(value) else None
 
 
+# @beacon[
+#   id=boom-bridge@_cast_problem,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Checks quick-agent eligibility for Boom questions via _registered_quick, gpt62_launch_guard.gpt61_twin, non-Chinese checks, and _description_pointer scraping [NOT FOR USE and retired: markers from agents/agent/<agent>.md frontmatter.,
+# ]
 def _cast_problem(agent, *, chinese_ok):
     """Why this registered quick agent may not run in the question boom, or None when it may. Only Dan's standing
     model rulings refuse anything: GPT-6.2 for every role ([ap:TP7NN2], named by gpt62_launch_guard.gpt61_twin —

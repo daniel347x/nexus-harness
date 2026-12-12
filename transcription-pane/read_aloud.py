@@ -409,9 +409,9 @@ class ElevenLabsAccount:
 
 # @beacon[
 #   id=opc-pane@ReadAloudSettings,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-agents-prompts,
 #   kind=ast,
-#   comment=The 🔊 Read Aloud settings section's server half, shared by the phone and the desktop: the ElevenLabs key (stored only in elevenlabs.json, mode 600; the browser sees its last four characters), voice and TTS model, and the rewrite's provider/model and thinking-level overrides (read-aloud.json, independent of each other; none = Refine's). ElevenLabs is called only on test and catalog refresh; the voice/model lists are cached on disk per key.,
+#   comment=The Read Aloud settings section's server half shared by phone and desktop: ElevenLabs key (elevenlabs.json, mode 600; masked in responses), voice, hardcoded DEFAULTS, MP3_BITRATE, FALLBACK_TTS_MODELS, and rewrite provider/model/thinking overrides validated against hardcoded REWRITE_PROVIDERS and REWRITE_THINKING (read-aloud.json; none follows Refine). ElevenLabs is called only on test and catalog refresh; voice/model lists are cached on disk per key.,
 # ]
 class ReadAloudSettings:
     def __init__(self, config=None, account=None, path=SETTINGS_PATH, catalog_path=STATE_DIR / "elevenlabs-catalog.json"):

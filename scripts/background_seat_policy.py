@@ -62,7 +62,7 @@ def background_role(*, standing_role=None, row=None, launcher=None, role=None) -
 
 # @beacon[
 #   id=background-seat-policy@check_launch,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-agents-prompts,
 #   kind=ast,
 #   comment=Refuse Neon aliases and actual Antigravity models for standing and background role row or launcher stamps (inbox, allocator, watch, Desk/memory, automatic Desk report, boom finder/helper, sealed writer) before any launch effects; independent of posture closures and editable ladders. Boom gatherers and boom answerers (MGR_TOOL.boom, oc_view.research, oc_view.answer), wall-clock optimizers and Towers (ANALYST.wallclock, ANALYST.tower), ordinary program workers, Conductors and human Managers are allowed on Neon.,
 # ]

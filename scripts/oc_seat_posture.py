@@ -374,6 +374,12 @@ def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--ag
         return [f"🎛️ posture check failed ({str(e)[:160] or type(e).__name__}): seats not checked."]
 
 
+# @beacon[
+#   id=oc-seat-posture@model_of_agent,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Resolves an agent's provider/model#effort reference from oc_backend.native_quick_worker first, else regex-scrapes ^model: from agents/agent/<agent>.md; reused by posture step_down and oc_view_research._registered_quick.,
+# ]
 def model_of_agent(agent: str | None, agents: Path = AGENTS) -> str | None:
     """A quick agent's file or native registry model identity, never an invented installed agent."""
     if not agent:

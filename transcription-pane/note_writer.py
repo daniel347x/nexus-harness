@@ -57,9 +57,9 @@ class WriterError(Exception):
 
 # @beacon[
 #   id=note-writer@parse_choice,
-#   slice_labels=opc-pane,opc-boom,
+#   slice_labels=opc-pane,opc-boom,opc-agents-prompts,
 #   kind=ast,
-#   comment=Parse every sealed caller's shared Claude or crunch-enabled OpenCode model and effort grammar; preserve legacy levels and reject conflicting embedded effort without inventing a second writer selection rule.,
+#   comment=Parse every sealed caller's shared Claude (validated against hardcoded MODEL regex and five-item EFFORTS) or crunch-enabled OpenCode model and effort grammar; preserve legacy levels and reject conflicting embedded effort without inventing a second writer selection rule.,
 # ]
 def parse_choice(value, default_effort='high'):
     """The sealed writer's model grammar; the public OpenCode stopgap is crunch-gated."""
