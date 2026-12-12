@@ -399,6 +399,8 @@ def test_d4_06_manager_directory_collects_room_identity_not_only_runtime_roles(s
                                 "title": "Manager-Session-400",
                                 "facts": {**row["facts"], "role": "Manager", "labels": raw["labels"]}}])
     wire_sources(state, monkeypatch)
+    import oc_meta
+    monkeypatch.setattr(oc_managers, "_opened_room", oc_meta.open_room)
     monkeypatch.setattr(oc_managers, "_pane_readers", lambda notes: ({sid: "Manager-Session-400"},
                                                                   lambda path: None, {sid: "400"}))
     records = [deepcopy(raw)] if backend == "claude" else []

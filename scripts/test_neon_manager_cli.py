@@ -81,6 +81,13 @@ def room_of(monkeypatch, *records):
         return Meta(store, meta.seats, feeds=meta.feeds, clock=meta.clock)
 
     monkeypatch.setattr(oc_meta, "open_meta", open_meta)
+    # Manager and running-inventory readers now own separate Room openers; give both the same canonical fixture.
+    import oc_view_now
+    from engine.room import Room
+    inventory = oc_view_now.room_inventory
+    monkeypatch.setattr(oc_managers, "_opened_room", oc_meta.open_room)
+    monkeypatch.setattr(oc_view_now, "room_inventory",
+                        lambda cut_ms=None: inventory(cut_ms, room=Room.over(meta.store, meta=meta)))
     return meta
 
 
