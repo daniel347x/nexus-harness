@@ -352,23 +352,29 @@ class Delivery:
         self.put(result)
         return result
 
+    # @beacon[
+    #   id=opc-neon-host@Delivery.verify_without_post_hook,
+    #   slice_labels=opc-neon-host,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Verify a step-bound unhooked inline Workflowy result from the caller's source-verified native GENERIC row and later invocation, retaining bytes through the existing artifact seam without reading call.native_update or claiming a truncated reference as a full result.,
+    # ]
     def verify_without_post_hook(self, call, rows, cursor, *, existing_result_id=None):
-        """Verify an unhooked completed inline Workflowy call from committed native rows; never claims truncated reads."""
-        native_update = call.get('native_update') or {}
-        raw_output = native_update.get('rawOutput')
-        if not isinstance(raw_output, str):
+        """Verify one bound native inline step; the caller supplies source-verified rows."""
+        step = call.get('native_step_index')
+        if type(step) is not int:
             return False
+        boundary = next((row for row in rows if row['type'] == 'GENERIC' and row['source'] == 'MODEL'
+                         and row.get('status') == 'DONE' and row.get('step_index') == step), None)
+        if boundary is None:
+            return False
+        raw_output = '\n'.join(boundary.get('content_texts') or [])
         try:
-            if retained_reference({**native_update, 'result': raw_output}) is not None:
+            source = self.store.agy_get('source', self.sid, self.record['generation']) or {}
+            if retained_reference({'result': raw_output, 'conversationId': self.record.get('native_session_id'),
+                                   'stepIdx': step, 'artifactDirectoryPath': source.get('artifact_root')}) is not None:
                 return False  # Truncated output without PostToolUse was never injected; keep it unverified.
         except ValueError:
             return False
-        boundary = next((row for row in rows if row['type'] == 'GENERIC' and row['source'] == 'MODEL'
-                         and row.get('status') == 'DONE'
-                         and any(raw_output in value for value in row['content_texts'])), None)
-        if boundary is None:
-            return False
-        step = boundary['step_index']
         invocation = next((row for row in rows if row['step_index'] > step
                            and row['type'] == 'PLANNER_RESPONSE' and row['source'] == 'MODEL'
                            and row.get('status') == 'DONE'), None)

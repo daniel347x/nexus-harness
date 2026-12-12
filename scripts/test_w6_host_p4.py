@@ -484,3 +484,168 @@ def test_native_restore_owner_has_no_managed_execution_branch():
             continue
         assert call.args[0].value == "antigravity"
         assert next(keyword.value.value for keyword in call.keywords if keyword.arg == "operation") == "restore_native"
+
+
+def observed_host(tmp_path, rows):
+    """A real host source observation over scratch native files."""
+    from claude_headless.agy_context import Transcript
+    from claude_headless.store import Store
+    path, runs, brains, directory = files(tmp_path, rows)
+    store = Store(tmp_path / "host")
+    record = {"execution_id": EID, "host_uuid": HOST, "native_session_id": NATIVE, "generation": 1,
+              "run_dir": str(directory), "state": "ready", "owner": "owned", "context_epoch": 0}
+    store.agy_put("execution", HOST, record)
+    transcript = Transcript(store, record)
+    payload = {"conversationId": NATIVE, "transcriptPath": str(path),
+               "artifactDirectoryPath": str(brains / NATIVE)}
+    source = transcript.observe(payload)
+    assert source["prefix_ok"] is True and source["offset"] == path.stat().st_size
+    return store, record, transcript, path
+
+
+def test_phase_four_b_byte_index_has_no_body_or_legacy_record_keys(tmp_path):
+    store, record, transcript, path = observed_host(tmp_path, [
+        native(), native(1, "PLANNER_RESPONSE", "Answer", input_tokens=10, cache_read_tokens=20, output_tokens=3)])
+    try:
+        columns = {row[1] for row in store.db.execute("PRAGMA table_info(agy_event_order)")}
+        assert {"host_uuid", "ord", "generation", "native_session_id", "step_index",
+                "offset", "end", "type", "source", "status"} <= columns
+        assert not {"body", "body_json", "text", "cursor", "record_key"} & columns
+        raw = path.read_bytes()
+        rows = store.db.execute("SELECT step_index,offset,end,type,source,status FROM agy_event_order ORDER BY ord").fetchall()
+        assert len(rows) == 2
+        for step, offset, end, kind, source, status in rows:
+            original = json.loads(raw[offset:end])
+            assert (step, kind, source, status) == tuple(original[key] for key in ("step_index", "type", "source", "status"))
+    finally:
+        store.db.close()
+
+
+def test_phase_four_b_order_rebuild_and_sweep_use_only_byte_metadata(tmp_path):
+    from claude_headless import agy_reads
+    from claude_headless.agy_context import native_entries_range
+    from claude_headless.store import agy_order_facts
+    store, record, transcript, path = observed_host(tmp_path, [native(), native(1, "PLANNER_RESPONSE", "Answer")])
+    try:
+        statements = []
+        store.db.set_trace_callback(statements.append)
+        # An earlier source can arrive after an identity was first indexed.
+        store.db.execute("UPDATE agy_event_order SET generation=2")
+        with store.batch(defer_sync=True):
+            for entry in native_entries_range(store, record):
+                store._agy_order_put(HOST, entry["normalized"]["cursor"], agy_order_facts(entry))
+        plan = agy_reads.order_plan(store.db, HOST)
+        assert all(fact.generation == 1 for fact in plan["rows"])
+        result = store.agy_order_rebuild(HOST, plan)
+        for _ in range(10):
+            if result != "building":
+                break
+            result = store.agy_order_rebuild(HOST)
+        assert result == "flipped"
+        while store.agy_order_sweep():
+            pass
+        epoch = agy_reads.order_state(store.db, HOST)[1]
+        assert store.db.execute("SELECT COUNT(*) FROM agy_event_order WHERE epoch != ?", (epoch,)).fetchone()[0] == 0
+        assert not any("kind='native'" in statement and statement.lstrip().upper().startswith("SELECT")
+                       for statement in statements)
+    finally:
+        store.db.close()
+
+
+def test_phase_four_b_invocation_cache_is_scalar_and_context_lookup_does_no_file_io(tmp_path, monkeypatch):
+    from claude_headless import agy_context
+    store, record, transcript, path = observed_host(tmp_path, [
+        native(), native(1, "PLANNER_RESPONSE", "Private planner body", input_tokens=10, cache_read_tokens=20, output_tokens=3,
+                         tool_calls=[{"id": "call-1", "name": "tool", "args": {"secret": "Not persisted here"}}])])
+    try:
+        source = store.agy_get("source", HOST, 1)
+        cache = source["last_model_invocation_json"]
+        assert "Private planner body" not in json.dumps(cache) and "Not persisted here" not in json.dumps(cache)
+        def forbidden(*args, **kwargs):
+            raise AssertionError("O(1) context metadata must not scan files or native bodies")
+        monkeypatch.setattr(Path, "open", forbidden)
+        monkeypatch.setattr(store, "agy_records", forbidden)
+        latest = agy_context.latest_model_invocation(store, HOST, 1, native_session_id=NATIVE)
+        assert latest["input_tokens"] == 10 and latest["cache_read_tokens"] == 20
+        assert latest["normalized"]["content_texts"] == []
+    finally:
+        store.db.close()
+
+
+def test_phase_four_b_schedule_and_turn_reply_refuse_tampered_source_bytes(tmp_path):
+    from claude_headless import agy_reads
+    from claude_headless.antigravity import _scan_schedule_prefix
+    store, record, transcript, path = observed_host(tmp_path, [
+        native(), native(1, "PLANNER_RESPONSE", "Verified answer",
+                         tool_calls=[{"id": "schedule-1", "name": "schedule", "args": {}}])])
+    try:
+        mid = "99999999-2222-4333-8444-555555555555"
+        store.agy_put("receipt", HOST, {"message_uuid": mid, "generation": 1, "native_session_id": NATIVE,
+                                      "accepted_at": 1, "completed": True, "consumed": True, "responded": True,
+                                      "consumption_step": 0, "status": "responded"}, mid)
+        assert agy_reads.turn_reply_page(store.db, EID, mid)["text"] == "Verified answer"
+        assert _scan_schedule_prefix(store.root / "host.sqlite3", HOST)["requests"] == {"1": 1}
+        raw = path.read_bytes()
+        path.write_bytes(raw.replace(b"Hello", b"Jello", 1))
+        assert agy_reads.turn_reply_page(store.db, EID, mid)["text"] != "Verified answer"
+        assert _scan_schedule_prefix(store.root / "host.sqlite3", HOST)["lost"] == [1]
+    finally:
+        store.db.close()
+
+
+def test_phase_four_b_unhooked_result_ignores_a_stale_call_body_copy(tmp_path):
+    from claude_headless.agy_context import native_rows_range
+    from claude_headless.agy_delivery import Delivery
+    store, record, transcript, path = observed_host(tmp_path, [
+        native(), native(1, "GENERIC", "Verified native output"), native(2, "PLANNER_RESPONSE", "Answer")])
+    try:
+        class Binding(dict):
+            def get(self, key, *args):
+                if key == "native_update":
+                    raise AssertionError("A proof may not read a duplicated ACP body")
+                return super().get(key, *args)
+        binding = Binding(tool_call_id="call-1", tool_name="mcp_workflowy_node",
+                          native_step_index=1, native_update={"rawOutput": "Stale body"})
+        delivery = Delivery(store, record)
+        assert delivery.verify_without_post_hook(binding, native_rows_range(store, record), 1)
+        result = store.agy_records("result", HOST)[0]
+        assert Path(result["artifact_path"]).read_bytes() == b"Verified native output"
+    finally:
+        store.db.close()
+
+
+def test_phase_four_b_v1_byte_index_migration_seeds_idle_scalar_cache_without_native_bodies(tmp_path):
+    from claude_headless.agy_context import native_entries_range
+    from claude_headless.store import Store
+    store, record, transcript, path = observed_host(tmp_path, [
+        native(), native(1, "PLANNER_RESPONSE", "Old retained answer",
+                         input_tokens=10, cache_read_tokens=20, output_tokens=3)])
+    root = store.root
+    try:
+        entries = native_entries_range(store, record)
+        source = store.agy_get("source", HOST, 1)
+        source.pop("last_model_invocation_json", None)
+        store.agy_put("source", HOST, source, 1)
+        store.db.execute("DELETE FROM agy_meta WHERE key='byte_order'")
+        store.db.execute("DROP TABLE agy_event_order")
+        store.db.execute("CREATE TABLE agy_event_order(host_uuid TEXT,epoch INTEGER,ord INTEGER,conversation INTEGER,"
+                         "native_session_id TEXT,step_index INTEGER,generation INTEGER,cursor TEXT,record_key TEXT,"
+                         "PRIMARY KEY(host_uuid,epoch,ord),UNIQUE(host_uuid,epoch,native_session_id,step_index))")
+        for index, entry in enumerate(entries):
+            cursor = entry["normalized"]["cursor"]
+            store.db.execute("INSERT INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?)",
+                             (HOST, 1, index, 0, NATIVE, entry["normalized"]["step_index"], 1, cursor, cursor))
+        store.db.execute("UPDATE agy_records SET body=? WHERE kind='native'", ('{"dead":"Do not read or migrate"}',))
+        store.db.commit()
+    finally:
+        store.db.close()
+    reopened = Store(root)
+    try:
+        source = reopened.agy_get("source", HOST, 1)
+        assert source["last_model_invocation_json"]["input_tokens"] == 10
+        assert source["last_model_invocation_json"]["normalized"]["content_texts"] == []
+        assert reopened.db.execute("SELECT COUNT(*) FROM agy_records WHERE kind='native' AND body=?",
+                                   ('{"dead":"Do not read or migrate"}',)).fetchone()[0] == 2
+        assert reopened.db.execute("SELECT COUNT(*) FROM agy_event_order WHERE type IS NOT NULL").fetchone()[0] == 2
+    finally:
+        reopened.db.close()

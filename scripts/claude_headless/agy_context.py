@@ -1,6 +1,7 @@
 """Continuous native transcript observation and bound previous-invocation context."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -8,11 +9,13 @@ import math
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 import native_surface
+from adapters import agy_transcript as _agy_transcript
 
 
 def digest(raw):
@@ -61,10 +64,10 @@ def order_fallbacks():
 
 
 def _continuity(source):
-    """A source's continuity facts: everything but its observation stamp and reconcile watermarks."""
+    """A source's continuity facts: everything but its observation stamp, reconcile watermarks and derived cache."""
     return {key: value for key, value in source.items()
             if key not in ('observed_at', 'reconciled', 'reconciled_through_step',
-                           'inline_awaiting_invocation')}
+                           'inline_awaiting_invocation', 'last_model_invocation_json')}
 
 
 class SourceStatus(NamedTuple):
@@ -285,196 +288,431 @@ def verify_full_prefix(path, expected_offset, *, expected_sha256=None, expected_
             'file_identity': current_id, 'prefix_sha256': full_sha, 'tail_sha256': tail_sha}
 
 
-def native_entries_range(store, record, *, start_step=None, end_step=None, include_prior_generations=False,
-                         attach_prior_last_step=None):
-    """Read stored native entries for ``record``'s step range via ``agy_event_order`` plus ShadowStore overlay.
+# --- Phase 4b: host proofs read the verified on-disk native transcript ---------
 
-    Only the selected range is decoded. When ``ordered != 1`` or ``order_epoch == 0``, falls back to full decode
-    and increments ``health.antigravity.order_fallbacks``; no boundary is refused.
+_RANGE_SNAPSHOTS = OrderedDict()  # source witnesses + actual file identity/size/mtime -> verified read
+_RANGE_SNAPSHOTS_MAX = 4
+_PREFIX_HASHERS = OrderedDict()  # path/identity/offset/prefix SHA -> resumable full-prefix SHA-256 state
+_PREFIX_HASHERS_MAX = 8
+_FILES_LOCK = threading.Lock()
+
+
+def _file_identity(value):
+    """A ``[dev, ino]`` source identity; a JSON text form from a typed codec is accepted too."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    if (isinstance(value, (list, tuple)) and len(value) == 2
+            and all(type(item) is int for item in value)):
+        return [value[0], value[1]]
+    return None
+
+
+def _forget_snapshots(path):
+    """Drop every verified read of one path: a mismatch never reuses an earlier body."""
+    path = str(path)
+    with _FILES_LOCK:
+        for key in [key for key in _RANGE_SNAPSHOTS if key[0] == path]:
+            _RANGE_SNAPSHOTS.pop(key, None)
+
+
+def _forget_prefix_states(path):
+    """Drop the resumable prefix hashers of one path after a witnessed mismatch."""
+    path = str(path)
+    with _FILES_LOCK:
+        for key in [key for key in _PREFIX_HASHERS if key[0] == path]:
+            _PREFIX_HASHERS.pop(key, None)
+
+
+def _prefix_state(path, identity, offset, prefix_sha256, size, mtime_ns):
+    """The full-prefix hasher for exactly this verified file state, if one is held.
+
+    A state is reusable only at a byte-for-byte unchanged file: same path, ``[dev, ino]``, committed
+    offset, prefix SHA and the actual size and ``mtime_ns`` of the verified snapshot. Any append or
+    rewrite therefore forces a fresh full-prefix proof before new bytes are extended onto it.
     """
-    from . import agy_reads
-    sid, generation = record['host_uuid'], record['generation']
-    native_id = record.get('native_session_id')
-    if not native_id:
+    if identity is None or not isinstance(prefix_sha256, str):
+        return None
+    key = (str(path), identity[0], identity[1], offset, prefix_sha256, size, mtime_ns)
+    with _FILES_LOCK:
+        state = _PREFIX_HASHERS.get(key)
+        if state is not None:
+            _PREFIX_HASHERS.move_to_end(key)
+    return state
+
+
+def _remember_prefix_state(path, identity, offset, prefix_sha256, size, mtime_ns, state):
+    key = (str(path), identity[0], identity[1], offset, prefix_sha256, size, mtime_ns)
+    with _FILES_LOCK:
+        _PREFIX_HASHERS[key] = state
+        _PREFIX_HASHERS.move_to_end(key)
+        while len(_PREFIX_HASHERS) > _PREFIX_HASHERS_MAX:
+            _PREFIX_HASHERS.popitem(last=False)
+
+
+def _attach_sources(store, sid, source, generation):
+    """This generation and every attached prior generation, following the recorded attach chain."""
+    sources = {generation: source}
+    seen = {generation}
+    prior = source.get('attached_from_generation')
+    while type(prior) is int and prior not in seen:
+        seen.add(prior)
+        source_row = store.agy_get('source', sid, prior)
+        if not isinstance(source_row, dict):
+            break
+        sources[prior] = source_row
+        prior = source_row.get('attached_from_generation')
+    return sources
+
+
+def _verified_source_read(store, record, source, generation):
+    """One complete-line verified read of a source's committed prefix, or None (fail closed).
+
+    ``transcript_full.jsonl`` is read through the source's committed offset and accepted only when
+    its file identity and its exact full-prefix and tail SHA-256 witnesses match. A legacy source
+    without a prefix SHA is proved byte-for-byte against its retained capture chain first. A changed
+    byte anywhere in the prefix therefore fails the read; no stored native body stands in for it.
+    """
+    path = source.get('path')
+    offset = source.get('offset', 0)
+    identity = _file_identity(source.get('file_identity'))
+    prefix_sha256 = source.get('prefix_sha256')
+    if not isinstance(prefix_sha256, str):
+        prefix_sha256 = None
+    tail_sha256 = source.get('tail_sha256')
+    if not isinstance(tail_sha256, str):
+        tail_sha256 = None
+    if (not isinstance(path, str) or not path or not Path(path).is_absolute()
+            or not positive_count(offset) or identity is None):
+        return None
+    if offset == 0:
+        prefix_sha256 = prefix_sha256 or digest(b'')
+    elif prefix_sha256 is None:
+        segments = capture_chain_for(_attach_sources(store, record.get('host_uuid'), source, generation),
+                                     generation, offset, run_dir=record.get('run_dir'))
+        proved = verify_full_prefix(path, offset, expected_sha256=None,
+                                    expected_tail_sha256=tail_sha256,
+                                    expected_file_id=identity, capture_segments=segments)
+        if not proved.get('ok') or not isinstance(proved.get('prefix_sha256'), str):
+            _forget_snapshots(path)
+            return None
+        prefix_sha256 = proved['prefix_sha256']
+    try:
+        stat = os.stat(path)
+    except OSError:
+        _forget_snapshots(path)
+        return None
+    if [stat.st_dev, stat.st_ino] != identity or stat.st_size < offset:
+        _forget_snapshots(path)
+        return None
+    key = (str(path), identity[0], identity[1], stat.st_size, stat.st_mtime_ns, offset,
+           prefix_sha256, tail_sha256)
+    with _FILES_LOCK:
+        snapshot = _RANGE_SNAPSHOTS.get(key)
+        if snapshot is not None:
+            _RANGE_SNAPSHOTS.move_to_end(key)
+            return snapshot
+    try:
+        snapshot = _agy_transcript.read_transcript(path, through=offset, strict=True, with_witness=True)
+    except (OSError, ValueError, UnicodeError):
+        _forget_snapshots(path)
+        return None
+    identity_now = snapshot.get('source_identity')
+    computed_prefix, computed_tail = snapshot.get('prefix_sha256'), snapshot.get('tail_sha256')
+    actual = snapshot.get('file_identity') or []
+    if (identity_now != identity or computed_prefix != prefix_sha256
+            or (tail_sha256 is not None and computed_tail != tail_sha256)
+            or len(actual) != 3 or not all(type(item) is int for item in actual)):
+        _forget_snapshots(path)
+        return None
+    key = (str(path), identity[0], identity[1], actual[1], actual[2], offset,
+           prefix_sha256, tail_sha256)
+    with _FILES_LOCK:
+        _RANGE_SNAPSHOTS[key] = snapshot
+        _RANGE_SNAPSHOTS.move_to_end(key)
+        while len(_RANGE_SNAPSHOTS) > _RANGE_SNAPSHOTS_MAX:
+            _RANGE_SNAPSHOTS.popitem(last=False)
+    return snapshot
+
+
+def _background_task_for(native_session_id, row):
+    """Recognize only a task-matched native async start for this exact conversation and step."""
+    if (row.get('type') != 'GENERIC' or row.get('source') != 'MODEL'
+            or row.get('status') != 'RUNNING'):
+        return None
+    return _read_background_task(row, native_session_id + '/task-' + str(row['step_index']))
+
+
+def _task_completion_for(row, native_session_id, step, cursor):
+    """The optional typed task-completion fact on one committed SYSTEM_MESSAGE row."""
+    if not (row.get('type') == 'SYSTEM_MESSAGE' and row.get('source') == 'SYSTEM'
+            and row.get('status') == 'DONE'):
+        return None
+    matched = _read_any_task_completion(row, native_session_id)
+    if matched is None:
+        return None
+    return {'task_id': matched['task_id'], 'outcome': matched['outcome'],
+            'step_index': step, 'cursor': cursor}
+
+
+def _entry_from_row(generation, native_session_id, row, position, end, line_sha, epoch, arrival):
+    """The one entry shape shared by live observation and verified on-disk range reads."""
+    step = row['step_index']
+    kind, origin, status = row['type'], row['source'], row['status']
+    cursor = f'{generation}:{position}:{end}:{line_sha}'
+    normalized = {'cursor': cursor, 'step_index': step, 'type': kind, 'source': origin,
+                  'status': status, 'content_texts': content_texts(row.get('content')),
+                  'model': row.get('model'),
+                  'tool_names': [call['name'] for call in row['tool_calls']
+                                 if isinstance(call, dict) and isinstance(call.get('name'), str)]
+                                if isinstance(row.get('tool_calls'), list) else None}
+    receipt_ids = _row_receipt_ids(row)
+    if receipt_ids:
+        normalized['receipt_ids'] = receipt_ids
+    payload_texts = _row_payload_texts(row)
+    if payload_texts is not None:
+        normalized['payload_texts'] = payload_texts
+    entry = {'generation': generation, 'native_session_id': native_session_id,
+             'context_epoch': epoch, 'normalized': normalized,
+             'status': status, 'created_at': row.get('created_at'),
+             'arrival_at': arrival, 'offset': position, 'end': end,
+             'input_tokens': row.get('input_tokens'),
+             'cache_read_tokens': row.get('cache_read_tokens'),
+             'output_tokens': row.get('output_tokens')}
+    completion = _task_completion_for(row, native_session_id, step, cursor)
+    if completion is not None:
+        entry['task_completion'] = completion
+    return entry, cursor
+
+
+def _settlement_from_units(native_session_id, generation, row, units):
+    """Seal one RUNNING async start from contiguous following complete rows; proof, never settlement."""
+    task = _background_task_for(native_session_id, row)
+    if task is None:
+        return None
+    step, async_prefix = row['step_index'], True
+    for position, end, line_sha, candidate in units:
+        if (not isinstance(candidate, dict) or type(candidate.get('step_index')) is not int or
+                candidate['step_index'] != step + 1 or
+                not isinstance(candidate.get('type'), str) or
+                not isinstance(candidate.get('source'), str) or
+                (not isinstance(candidate.get('status'), str) or
+                 candidate.get('status') not in KNOWN_STEP_STATUSES) or
+                any(candidate.get(key) is True for key in
+                    ('truncated', 'content_truncated', 'is_truncated', 'partial'))):
+            return None
+        if (candidate['type'] == 'SYSTEM_MESSAGE' and candidate['source'] == 'SYSTEM' and
+                candidate['status'] == 'DONE'):
+            outcome = _read_task_completion(candidate, task)
+            if outcome is not None:
+                return {'kind': 'matching task completion', 'task_id': task,
+                        'step_index': candidate['step_index'],
+                        'cursor': f'{generation}:{position}:{end}:{line_sha}',
+                        'outcome': outcome}
+        if candidate['status'] == 'RUNNING':
+            async_prefix = async_prefix and _background_task_for(native_session_id, candidate) is not None
+        elif async_prefix:
+            return {'kind': 'native async start', 'task_id': task,
+                    'step_index': candidate['step_index'],
+                    'cursor': f'{generation}:{position}:{end}:{line_sha}'}
+        step = candidate['step_index']
+    return None
+
+
+def _generation_rows(store, record, source, generation, native_session_id, *,
+                     start_step=None, end_step=None, attach_prior_last_step=None):
+    """Verified entries of one generation's own committed bytes, or None when its source is unverifiable."""
+    offset = source.get('offset', 0)
+    base = source.get('capture_base_offset', 0)
+    if not positive_count(base) or base > offset:
+        base = 0
+    if not positive_count(offset) or offset <= base:
         return []
-    db = getattr(store, 'db', None)
-    ordered, epoch, _ = agy_reads.order_state(db, sid) if db is not None else (None, 0, None)
-    if db is None or ordered != 1 or not epoch:
-        if db is not None:
-            note_order_fallback()
-        if include_prior_generations:
-            winners = {}
-            all_entries = sorted(
-                (entry for entry in store.agy_records('native', sid)
-                 if entry.get('native_session_id') == native_id
-                 and type(entry.get('generation')) is int and entry['generation'] <= generation),
-                key=lambda e: (e['generation'], (e.get('normalized') or {}).get('step_index', -1),
-                               (e.get('normalized') or {}).get('cursor', '')),
-            )
-            for entry in all_entries:
-                step = (entry.get('normalized') or {}).get('step_index')
-                if type(step) is not int:
-                    continue
-                if entry['generation'] < generation and attach_prior_last_step is not None and step > attach_prior_last_step:
-                    continue
-                if start_step is not None and step < start_step:
-                    continue
-                if end_step is not None and step > end_step:
-                    continue
-                winners.setdefault(step, entry)
-            return [winners[step] for step in sorted(winners)]
-        matched = []
-        for entry in store.agy_records('native', sid):
-            if entry.get('generation') != generation:
-                continue
-            step = (entry.get('normalized') or {}).get('step_index')
-            if type(step) is not int:
-                continue
-            if start_step is not None and step < start_step:
-                continue
-            if end_step is not None and step > end_step:
-                continue
-            matched.append((step, entry))
-        matched.sort(key=lambda item: item[0])
-        return [entry for _, entry in matched]
-    sql = ('SELECT o.step_index, o.generation, o.record_key FROM agy_event_order AS o '
-           'WHERE o.host_uuid=? AND o.epoch=? AND o.native_session_id=?')
-    args = [sid, epoch, native_id]
-    if start_step is not None:
-        sql += ' AND o.step_index>=?'
-        args.append(start_step)
-    if end_step is not None:
-        sql += ' AND o.step_index<=?'
-        args.append(end_step)
-    sql += ' ORDER BY o.step_index'
-    by_step = {}
-    for step, row_gen, key in db.execute(sql, args):
-        if row_gen > generation:
+    snapshot = _verified_source_read(store, record, source, generation)
+    if snapshot is None:
+        return None
+    units = [(position, end, snapshot['line_sha256'].get(position), row)
+             for position, end, row in snapshot['entries']]
+    checkpoints = sum(1 for _position, _end, _line_sha, row in units
+                      if isinstance(row, dict) and row.get('type') == 'CHECKPOINT'
+                      and row.get('status') == 'DONE')
+    end_epoch = source.get('context_epoch')
+    if type(end_epoch) is not int:
+        end_epoch = checkpoints
+    epoch = end_epoch - checkpoints
+    if epoch < 0:
+        return None
+    entries, seen = [], set()
+    for index, (position, end, line_sha, row) in enumerate(units):
+        if (not isinstance(row, dict) or type(row.get('step_index')) is not int
+                or not isinstance(row.get('type'), str) or not isinstance(row.get('source'), str)
+                or not isinstance(line_sha, str)):
+            return None
+        if row['type'] == 'CHECKPOINT' and row.get('status') == 'DONE':
+            epoch += 1
+        if position < base or position >= offset:
             continue
-        if include_prior_generations:
-            if row_gen < generation and attach_prior_last_step is not None and step > attach_prior_last_step:
+        step = row['step_index']
+        if step in seen:
+            return None  # a committed prefix never repeats a step identity
+        seen.add(step)
+        if start_step is not None and step < start_step:
+            continue
+        if end_step is not None and step > end_step:
+            continue
+        if attach_prior_last_step is not None and step > attach_prior_last_step:
+            continue
+        entry, _cursor = _entry_from_row(generation, native_session_id, row, position, end,
+                                         line_sha, epoch, source.get('observed_at'))
+        if row.get('status') == 'RUNNING':
+            settlement = _settlement_from_units(native_session_id, generation, row, units[index + 1:])
+            if settlement is not None:
+                entry['background_settlement'] = settlement
+        entries.append(entry)
+    return entries
+
+
+# @beacon[
+#   id=opc-neon-host@native_entries_range,
+#   slice_labels=opc-neon-host,opc-host-store,
+#   kind=ast,
+#   comment=Read one generation's committed native entries from transcript_full.jsonl at the selected source row's exact identity, offset, full-prefix and tail witnesses (retained captures proving a legacy prefix-SHA-less source), preserving cursors, epochs, receipt/payload and background-settlement facts plus attached prior-generation history; any mismatch answers nothing and never falls back to stored native bodies.,
+# ]
+def native_entries_range(store, record, *, start_step=None, end_step=None,
+                         include_prior_generations=False, attach_prior_last_step=None):
+    """Read a generation's committed native entries from its verified on-disk transcript.
+
+    Every returned entry is decoded from ``transcript_full.jsonl`` through the selected generation's
+    source row: the committed offset, the file's ``[dev, ino]`` identity and its exact full-prefix
+    and tail SHA-256 must all match (a retained capture chain proves a legacy source with no prefix
+    SHA). A changed prefix outside the 64 KiB tail therefore fails closed with an empty answer; no
+    stored native body is substituted. Entry and normalized-row shapes, the exact
+    ``generation:offset:end:line_sha`` cursor, optional receipt/payload and background-task fields,
+    attached prior-generation semantics and the step range filters are preserved. Observation
+    history values (``arrival_at``) come from the committing source row, not from stored bodies.
+    """
+    if not isinstance(record, dict):
+        return []
+    sid, generation = record.get('host_uuid'), record.get('generation')
+    native_session_id = record.get('native_session_id')
+    if (not isinstance(sid, str) or not sid or type(generation) is not int
+            or not isinstance(native_session_id, str) or not native_session_id):
+        return []
+    source = store.agy_get('source', sid, generation)
+    if not isinstance(source, dict):
+        return []
+    source_native = source.get('native_session_id')
+    if isinstance(source_native, str) and source_native and source_native != native_session_id:
+        return []
+    chain = [(generation, source)]
+    if include_prior_generations:
+        attached = _attach_sources(store, sid, source, generation)
+        chain = [(gen, attached[gen]) for gen in sorted(attached, reverse=True)]
+    entries = []
+    for gen, source_row in chain:
+        if gen != generation:
+            prior_native = source_row.get('native_session_id')
+            if isinstance(prior_native, str) and prior_native and prior_native != native_session_id:
                 continue
-            entry = store.agy_get('native', sid, key)
-        elif row_gen == generation:
-            entry = store.agy_get('native', sid, key)
-        else:
-            # Pre-H3.3 legacy resumed generation: check current generation's replayed copy.
-            _, sep, suffix = key.partition(':')
-            if not sep:
-                continue
-            entry = store.agy_get('native', sid, f'{generation}:{suffix}')
-        if entry is not None:
-            by_step[step] = entry
-    overlay = getattr(store, 'overlay', None)
-    if overlay:
-        for (kind, owner, _key), (_pos, text) in sorted(overlay.items(), key=lambda item: item[1][0]):
-            if kind != 'native' or owner != sid:
-                continue
-            entry = json.loads(text)
-            if entry.get('native_session_id') != native_id:
-                continue
-            eg = entry.get('generation')
-            step = (entry.get('normalized') or {}).get('step_index')
-            if type(eg) is not int or type(step) is not int:
-                continue
-            if start_step is not None and step < start_step:
-                continue
-            if end_step is not None and step > end_step:
-                continue
-            if include_prior_generations:
-                if eg > generation:
-                    continue
-                if eg < generation and attach_prior_last_step is not None and step > attach_prior_last_step:
-                    continue
-                existing = by_step.get(step)
-                if existing is None or eg <= existing.get('generation', eg):
-                    by_step[step] = entry
-            elif eg == generation:
-                by_step[step] = entry
-    return [by_step[step] for step in sorted(by_step)]
+        rows = _generation_rows(
+            store, record, source_row, gen, native_session_id,
+            start_step=start_step, end_step=end_step,
+            attach_prior_last_step=(attach_prior_last_step if gen != generation else None))
+        if rows is None:
+            if gen == generation:
+                return []
+            continue
+        entries.extend(rows)
+    entries.sort(key=lambda entry: (entry['generation'], entry['normalized']['step_index'],
+                                    entry['normalized']['cursor']))
+    winners = {}
+    for entry in entries:
+        winners.setdefault(entry['normalized']['step_index'], entry)
+    return [winners[step] for step in sorted(winners)]
 
 
 def native_rows_range(store, record, *, start_step=None, end_step=None, include_prior_generations=False,
                       attach_prior_last_step=None):
-    """Normalized rows for ``record`` in ``[start_step, end_step]`` via ``native_entries_range``."""
+    """Normalized rows for ``record`` in ``[start_step, end_step]`` via the verified on-disk range."""
     return [entry['normalized'] for entry in native_entries_range(
         store, record, start_step=start_step, end_step=end_step,
         include_prior_generations=include_prior_generations,
         attach_prior_last_step=attach_prior_last_step)]
 
 
+# @beacon[
+#   id=opc-neon-host@invocation_scalar,
+#   slice_labels=opc-neon-host,opc-host-store,
+#   kind=ast,
+#   comment=Project one completed native model invocation to the small durable scalar cache kept on its source row: invocation metadata, token scalars and normalized cursor/step/type/source/status/model only, with empty content_texts and no tool names or arguments.,
+# ]
+def invocation_scalar(entry):
+    """The one durable scalar projection of a completed native model invocation.
+
+    Phase 4b stores the returned dict on the generation's source row and Phase 4c's typed codec
+    writes it to ``agy_sources.last_model_invocation_json``; :func:`latest_model_invocation` reads
+    it back without a file or body scan. Keep only invocation metadata, token scalars and normalized
+    cursor/step/type/source/status/model: content texts are empty and no tool names or arguments are
+    kept.
+    """
+    normalized = entry.get('normalized') if isinstance(entry.get('normalized'), dict) else {}
+    return {
+        'generation': entry.get('generation'),
+        'native_session_id': entry.get('native_session_id'),
+        'context_epoch': entry.get('context_epoch'),
+        'status': entry.get('status'),
+        'created_at': entry.get('created_at'),
+        'arrival_at': entry.get('arrival_at'),
+        'offset': entry.get('offset'),
+        'end': entry.get('end'),
+        'input_tokens': entry.get('input_tokens'),
+        'cache_read_tokens': entry.get('cache_read_tokens'),
+        'output_tokens': entry.get('output_tokens'),
+        'normalized': {
+            'cursor': normalized.get('cursor'),
+            'step_index': normalized.get('step_index'),
+            'type': normalized.get('type'),
+            'source': normalized.get('source'),
+            'status': normalized.get('status'),
+            'model': normalized.get('model'),
+            'content_texts': [],
+        },
+    }
+
+
+# @beacon[
+#   id=opc-neon-host@latest_model_invocation,
+#   slice_labels=opc-neon-host,opc-host-store,
+#   kind=ast,
+#   comment=O(1) read of the durable scalar last-model-invocation cache on the generation's selected source row; never scans transcript bodies, files or native rows and answers None when the cache is absent or invalid.,
+# ]
 def latest_model_invocation(store, sid, generation, *, native_session_id=None):
-    """Find the newest completed PLANNER_RESPONSE/MODEL/DONE native entry of ``generation`` by kept-order reverse scan."""
-    from . import agy_reads
-    db = getattr(store, 'db', None)
-    ordered, epoch, _ = agy_reads.order_state(db, sid) if db is not None else (None, 0, None)
-    if db is None or ordered != 1 or not epoch:
-        if db is not None:
-            note_order_fallback()
-        entries = [entry for entry in store.agy_records('native', sid)
-                   if entry.get('generation') == generation
-                   and (entry.get('normalized') or {}).get('type') == 'PLANNER_RESPONSE'
-                   and (entry.get('normalized') or {}).get('source') == 'MODEL'
-                   and entry.get('status') == 'DONE']
-        if not entries:
+    """The newest completed model invocation from its source row's scalar cache, never a scan."""
+    source = store.agy_get('source', sid, generation)
+    if not isinstance(source, dict):
+        return None
+    cached = source.get('last_model_invocation_json')
+    if isinstance(cached, str):
+        try:
+            cached = json.loads(cached)
+        except ValueError:
             return None
-        entries.sort(key=lambda e: e['normalized']['step_index'])
-        return entries[-1]
-    best = None
-    overlay = getattr(store, 'overlay', None)
-    if overlay:
-        for (kind, owner, _key), (_pos, text) in sorted(overlay.items(), key=lambda item: item[1][0], reverse=True):
-            if kind == 'native' and owner == sid:
-                entry = json.loads(text)
-                norm = entry.get('normalized') or {}
-                if (entry.get('generation') == generation
-                        and norm.get('type') == 'PLANNER_RESPONSE'
-                        and norm.get('source') == 'MODEL'
-                        and entry.get('status') == 'DONE'):
-                    if best is None or norm['step_index'] > best['normalized']['step_index']:
-                        best = entry
-    row = db.execute(
-        "SELECT o.record_key FROM agy_event_order AS o "
-        "JOIN agy_records AS r ON r.kind='native' AND r.host_uuid=o.host_uuid AND r.record_key=o.record_key "
-        "WHERE o.host_uuid=? AND o.epoch=? AND o.generation=? "
-        "AND json_extract(r.body,'$.status')='DONE' "
-        "AND json_extract(r.body,'$.normalized.type')='PLANNER_RESPONSE' "
-        "AND json_extract(r.body,'$.normalized.source')='MODEL' "
-        "ORDER BY o.ord DESC LIMIT 1",
-        (sid, epoch, generation),
-    ).fetchone()
-    if row is not None:
-        key = row[0]
-        cand = store.agy_get('native', sid, key)
-        if cand is not None:
-            norm = cand.get('normalized') or {}
-            if (cand.get('generation') == generation
-                    and norm.get('type') == 'PLANNER_RESPONSE'
-                    and norm.get('source') == 'MODEL'
-                    and cand.get('status') == 'DONE'):
-                if best is None or norm['step_index'] > best['normalized']['step_index']:
-                    best = cand
-    # Pre-H3.3 legacy resumed generation: check whether a replayed copy exists under "{generation}:..."
-    if best is None and generation > 1:
-        sql = (
-            "SELECT o.record_key FROM agy_event_order AS o "
-            "JOIN agy_records AS r ON r.kind='native' AND r.host_uuid=o.host_uuid AND r.record_key=o.record_key "
-            "WHERE o.host_uuid=? AND o.epoch=? "
-            + ("AND o.native_session_id=? " if native_session_id else "")
-            + "AND json_extract(r.body,'$.status')='DONE' "
-            "AND json_extract(r.body,'$.normalized.type')='PLANNER_RESPONSE' "
-            "AND json_extract(r.body,'$.normalized.source')='MODEL' "
-            "ORDER BY o.ord DESC LIMIT 1"
-        )
-        args = (sid, epoch, native_session_id) if native_session_id else (sid, epoch)
-        legacy = db.execute(sql, args).fetchone()
-        if legacy is not None:
-            _, sep, suffix = legacy[0].partition(':')
-            if sep:
-                cand = store.agy_get('native', sid, f'{generation}:{suffix}')
-                if cand is not None and cand.get('generation') == generation and cand.get('status') == 'DONE':
-                    best = cand
-    return best
+    if not isinstance(cached, dict):
+        return None
+    normalized = cached.get('normalized')
+    if not (isinstance(normalized, dict) and type(normalized.get('step_index')) is int
+            and isinstance(normalized.get('cursor'), str)
+            and normalized.get('type') == 'PLANNER_RESPONSE'
+            and normalized.get('source') == 'MODEL' and cached.get('status') == 'DONE'):
+        return None
+    if cached.get('generation') != generation:
+        return None
+    if native_session_id is not None and cached.get('native_session_id') not in (None, native_session_id):
+        return None
+    cached['normalized'] = {**normalized, 'content_texts': []}
+    return cached
 
 
 class _TranscriptFailure(ValueError):
@@ -684,6 +922,20 @@ class Transcript:
             'tail_sha256': digest(b''), 'last_step': -1,
             'native_session_id': self.record.get('native_session_id')}
 
+    def _source_chain(self, source):
+        """The stored attach chain for capture verification, current generation first."""
+        sources = {self.generation: source}
+        seen = {self.generation}
+        prior = source.get('attached_from_generation')
+        while type(prior) is int and prior not in seen:
+            seen.add(prior)
+            row = self.store.agy_get('source', self.sid, prior)
+            if not isinstance(row, dict):
+                break
+            sources[prior] = row
+            prior = row.get('attached_from_generation')
+        return sources
+
     def _initial_last_step(self, source):
         last = source.get('last_step')
         if type(last) is int:
@@ -715,7 +967,7 @@ class Transcript:
         return current
 
     def rows(self, *, start_step=None, end_step=None):
-        """Normalized rows of this generation (and attached prior history, if any) via kept order."""
+        """Normalized rows of this generation (and attached prior history, if any) from verified disk bytes."""
         source = self.store.agy_get('source', self.sid, self.generation) or {}
         attached = type(source.get('attached_from_generation')) is int
         attach_step = source.get('attached_prior_last_step') if type(source.get('attached_prior_last_step')) is int else None
@@ -725,17 +977,13 @@ class Transcript:
 
     def background_task(self, row):
         """Recognize only a task-matched native async start for this exact conversation and step."""
-        if (row.get('type') != 'GENERIC' or row.get('source') != 'MODEL' or
-                row.get('status') != 'RUNNING'):
-            return None
-        native, step = self.record['native_session_id'], row['step_index']
-        return _read_background_task(row, native + '/task-' + str(step))
+        return _background_task_for(self.record['native_session_id'], row)
 
     # @beacon[
     #   id=opc@agy_background_settlement,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
     #   kind=ast,
-    #   comment=Seal task-matched native async start bytes through contiguous transcript lookahead; task completion extraction feeds background reconciliation, with typed fields preferred and explicit native text fallbacks where fields are absent.,
+    #   comment=Seal task-matched native async start bytes through contiguous transcript lookahead, one pure settlement fold shared by live observation and verified on-disk range reads; task completion extraction feeds background reconciliation, with typed fields preferred and explicit native text fallbacks where fields are absent.,
     # ]
     def background_settlement(self, row, lines, position):
         """Prove immutable async start bytes, not background work settlement.
@@ -746,47 +994,24 @@ class Transcript:
         The native async marker plus later complete progress seals the start;
         neither is proof that the background task itself finished.
         """
-        task = self.background_task(row)
-        if task is None:
-            return None
-        step, async_prefix = row['step_index'], True
-        for line in lines:
-            end = position + len(line)
-            try:
-                candidate = json.loads(line.decode('utf-8'))
-            except (UnicodeError, ValueError):
-                return None
-            if (not isinstance(candidate, dict) or type(candidate.get('step_index')) is not int or
-                    candidate['step_index'] != step + 1 or
-                    not isinstance(candidate.get('type'), str) or
-                    not isinstance(candidate.get('source'), str) or
-                    (not isinstance(candidate.get('status'), str) or
-                     candidate.get('status') not in KNOWN_STEP_STATUSES) or
-                    any(candidate.get(key) is True for key in
-                        ('truncated', 'content_truncated', 'is_truncated', 'partial'))):
-                return None
-            if (candidate['type'] == 'SYSTEM_MESSAGE' and candidate['source'] == 'SYSTEM' and
-                    candidate['status'] == 'DONE'):
-                outcome = _read_task_completion(candidate, task)
-                if outcome is not None:
-                    return {'kind': 'matching task completion', 'task_id': task,
-                            'step_index': candidate['step_index'],
-                            'cursor': f'{self.generation}:{position}:{end}:{digest(line)}',
-                            'outcome': outcome}
-            if candidate['status'] == 'RUNNING':
-                async_prefix = async_prefix and self.background_task(candidate) is not None
-            elif async_prefix:
-                return {'kind': 'native async start', 'task_id': task,
-                        'step_index': candidate['step_index'],
-                        'cursor': f'{self.generation}:{position}:{end}:{digest(line)}'}
-            step, position = candidate['step_index'], end
-        return None
+        def units():
+            at = position
+            for line in lines:
+                end = at + len(line)
+                try:
+                    candidate = json.loads(line.decode('utf-8'))
+                except (UnicodeError, ValueError):
+                    return
+                yield at, end, digest(line), candidate
+                at = end
+
+        return _settlement_from_units(self.record['native_session_id'], self.generation, row, units())
 
     # @beacon[
     #   id=opc-neon-host@Transcript.observe,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Read last_step from stored source and read only the committed tail window [max(0, offset-65536), offset) plus new suffix bytes, checking file identity, size>=offset and tail_sha256; retain exact bytes, capture tail and typed tool_names with observer page bounds, writer-clock transition and explicit continuity loss; admit every known terminal status for all five step types while a status outside the inventory returns unavailable with its committed prefix intact, one source['unrecognized_step'] marker and a live-register observation_blocked record, all healed on the next clean commit.,
+    #   comment=Read the committed tail window plus new suffix bytes, or the whole prefix once to rebuild the exact full-prefix SHA-256 witness after a restart; verify file identity, size>=offset, full-prefix and tail SHA-256 (retained captures prove a legacy source without a prefix SHA), retain exact bytes, maintain the durable scalar last-model-invocation cache, capture tail and typed tool_names with observer page bounds, writer-clock transition and explicit continuity loss; admit every known terminal status for all five step types while a status outside the inventory returns unavailable with its committed prefix intact, one source['unrecognized_step'] marker and a live-register observation_blocked record, all healed on the next clean commit.,
     # ]
     def observe(self, payload, *, arrival=None, max_rows=None, max_bytes=None):
         """Commit the exact settled suffix and typed tool names; seal async starts without settling their work.
@@ -817,14 +1042,29 @@ class Transcript:
         if path.name != 'transcript_full.jsonl':
             return self.unavailable('hook transcript reference is not the complete native representation', source)
         offset = source.get('offset', 0)
+        if not positive_count(offset):
+            return self.unavailable('native transcript source offset is invalid', source, continuity_lost=True)
         tail_start = max(0, offset - TAIL_WINDOW)
-        legacy_full = offset > TAIL_WINDOW and 'tail_sha256' not in source
-        read_start = 0 if legacy_full else tail_start
+        expected_prefix = source.get('prefix_sha256') if isinstance(source.get('prefix_sha256'), str) else None
+        expected_tail = source.get('tail_sha256') if isinstance(source.get('tail_sha256'), str) else None
+        raw_identity = source.get('file_identity')
+        expected_identity = _file_identity(raw_identity)
+        if raw_identity is not None and expected_identity is None:
+            return self.unavailable('native transcript file was replaced', source, continuity_lost=True)
+        # Reuse a verified full-prefix hasher only while the file is byte-for-byte unchanged: the
+        # source witnesses alone cannot detect a same-length rewrite outside the tail. Any size or
+        # mtime change re-reads and proves the whole committed prefix before extending it.
+        state_hint = expected_tail is not None and expected_prefix is not None
+        prefix_state = None
         try:
             with path.open('rb') as file:
                 stat = os.fstat(file.fileno())
                 identity = [stat.st_dev, stat.st_ino]
                 file_size = stat.st_size
+                if state_hint:
+                    prefix_state = _prefix_state(path, expected_identity, offset, expected_prefix,
+                                                 stat.st_size, stat.st_mtime_ns)
+                read_start = 0 if prefix_state is None else tail_start
                 if read_start > 0 and file_size >= read_start:
                     file.seek(read_start)
                 chunk = file.read() if file_size >= read_start else b''
@@ -832,26 +1072,51 @@ class Transcript:
             actual_size = read_start + len(chunk) if file_size >= read_start else file_size
             # The observer's baseline for this transcript: what this observation read ([ap:NQ6Z23] §5.6, trigger).
             self.last_stat = [after_stat.st_dev, after_stat.st_ino, actual_size, after_stat.st_mtime_ns]
-            if source.get('path') not in (None, str(path)) or source.get('file_identity') not in (None, identity):
+            if (source.get('path') not in (None, str(path))
+                    or (expected_identity is not None and expected_identity != identity)):
                 return self.unavailable('native transcript file was replaced', source, continuity_lost=True)
             if actual_size < offset:
+                _forget_prefix_states(path)
                 return self.unavailable('native transcript prefix continuity was lost', source, continuity_lost=True)
-            if legacy_full:
-                full_prefix = chunk[:offset]
-                if digest(full_prefix) != source.get('prefix_sha256'):
-                    return self.unavailable('native transcript prefix continuity was lost', source, continuity_lost=True)
-                tail = full_prefix[-TAIL_WINDOW:]
-                tail_raw = chunk[offset:]
-            else:
+            if prefix_state is not None:
                 tail_len = offset - tail_start
                 tail = chunk[:tail_len]
                 tail_raw = chunk[tail_len:]
+                if offset > 0 and digest(tail) != expected_tail:
+                    _forget_prefix_states(path)
+                    return self.unavailable('native transcript prefix continuity was lost', source, continuity_lost=True)
+                hasher = prefix_state.copy()
+            else:
+                prefix_bytes = chunk[:offset]
+                tail = prefix_bytes[-TAIL_WINDOW:] if offset else b''
+                tail_raw = chunk[offset:]
                 if offset > 0:
-                    expected_tail = source.get('tail_sha256')
-                    if expected_tail is None:
-                        expected_tail = source.get('prefix_sha256')
-                    if digest(tail) != expected_tail:
+                    if expected_tail is not None and digest(tail) != expected_tail:
+                        _forget_prefix_states(path)
                         return self.unavailable('native transcript prefix continuity was lost', source, continuity_lost=True)
+                    if expected_prefix is not None:
+                        if digest(prefix_bytes) != expected_prefix:
+                            _forget_prefix_states(path)
+                            return self.unavailable('native transcript prefix continuity was lost', source, continuity_lost=True)
+                    else:
+                        proved = verify_full_prefix(
+                            path, offset, expected_sha256=None, expected_tail_sha256=expected_tail,
+                            expected_file_id=expected_identity if expected_identity is not None else identity,
+                            capture_segments=capture_chain_for(
+                                self._source_chain(source), self.generation, offset,
+                                run_dir=self.record.get('run_dir')))
+                        if not proved.get('ok'):
+                            _forget_prefix_states(path)
+                            reason = str(proved.get('reason') or '')
+                            if reason == 'replaced':
+                                message = 'native transcript file was replaced'
+                            elif reason.startswith('oserror:'):
+                                message = 'native transcript unavailable: ' + str(proved.get('error_type'))
+                            else:
+                                message = 'native transcript prefix continuity was lost'
+                            return self.unavailable(message, source, continuity_lost=True)
+                hasher = hashlib.sha256()
+                hasher.update(prefix_bytes)
             if (after_stat.st_dev, after_stat.st_ino) != (stat.st_dev, stat.st_ino):
                 return self.unavailable('native transcript source changed during observation', source)
         except OSError as error:
@@ -865,7 +1130,6 @@ class Transcript:
         def build_entry(row, line, row_pos, row_end, current_epoch, settlement=None):
             step = row['step_index']
             kind, origin, status = row['type'], row['source'], row['status']
-            cursor = f'{self.generation}:{row_pos}:{row_end}:{digest(line)}'
             register = self.native_register
             if register is not None:
                 if kind is not None and not (isinstance(kind, str) and kind in KNOWN_STEP_TYPES):
@@ -874,38 +1138,12 @@ class Transcript:
                 if status is not None and not (isinstance(status, str) and status in KNOWN_STEP_STATUSES):
                     register.observe('antigravity', 'step_status', status, effect='recorded',
                                      session=self.record.get('id'), version=self.record.get('binary_version'))
-            normalized = {'cursor': cursor, 'step_index': step, 'type': kind, 'source': origin,
-                          'status': status, 'content_texts': content_texts(row.get('content')),
-                          'model': row.get('model'),
-                          'tool_names': [call['name'] for call in row['tool_calls']
-                                         if isinstance(call, dict) and isinstance(call.get('name'), str)]
-                                        if isinstance(row.get('tool_calls'), list) else None}
-            receipt_ids = _row_receipt_ids(row)
-            if receipt_ids:
-                normalized['receipt_ids'] = receipt_ids
-            payload_texts = _row_payload_texts(row)
-            if payload_texts is not None:
-                normalized['payload_texts'] = payload_texts
             if kind == 'CHECKPOINT' and status == 'DONE':
                 current_epoch += 1
-            entry = {'generation': self.generation, 'native_session_id': native,
-                     'context_epoch': current_epoch, 'normalized': normalized,
-                     'status': status, 'created_at': row.get('created_at'),
-                     'arrival_at': arrival, 'offset': row_pos, 'end': row_end,
-                     'input_tokens': row.get('input_tokens'),
-                     'cache_read_tokens': row.get('cache_read_tokens'),
-                     'output_tokens': row.get('output_tokens')}
+            entry, cursor = _entry_from_row(self.generation, native, row, row_pos, row_end,
+                                            digest(line), current_epoch, arrival)
             if settlement is not None:
                 entry['background_settlement'] = settlement
-            if kind == 'SYSTEM_MESSAGE' and origin == 'SYSTEM' and status == 'DONE':
-                matched = _read_any_task_completion(row, native)
-                if matched is not None:
-                    entry['task_completion'] = {
-                        'task_id': matched['task_id'],
-                        'outcome': matched['outcome'],
-                        'step_index': step,
-                        'cursor': cursor,
-                    }
             if kind == 'PLANNER_RESPONSE' and origin == 'MODEL' and status == 'DONE' and self.record.get('choices', {}).get('verified'):
                 expected = self.record['choices'].get('native_model_id')
                 if expected and row.get('model') != expected:
@@ -1043,6 +1281,7 @@ class Transcript:
         try:
             if not capture.exists():
                 if local_offset > 0:
+                    _forget_prefix_states(path)
                     return self.unavailable(
                         'retained native transcript capture differs from its committed prefix',
                         source, continuity_lost=True)
@@ -1054,6 +1293,7 @@ class Transcript:
                 with capture.open('rb') as file:
                     captured = os.fstat(file.fileno()).st_size
                     if captured < local_offset:
+                        _forget_prefix_states(path)
                         return self.unavailable(
                             'retained native transcript capture differs from its committed prefix',
                             source, continuity_lost=True)
@@ -1064,6 +1304,7 @@ class Transcript:
                     existing = file.read(compare_len) if compare_len else b''
                 expected_capture_tail = tail[len(tail) - compare_len:] if compare_len else b''
                 if existing != expected_capture_tail:
+                    _forget_prefix_states(path)
                     return self.unavailable(
                         'retained native transcript capture differs from its committed prefix',
                         source, continuity_lost=True)
@@ -1077,12 +1318,9 @@ class Transcript:
             need = TAIL_WINDOW - len(committed_suffix)
             new_tail = (tail[-need:] if need > 0 else b'') + committed_suffix
         new_tail_sha256 = digest(new_tail)
-        if end <= TAIL_WINDOW:
-            new_prefix_sha256 = new_tail_sha256
-        elif end == offset:
-            new_prefix_sha256 = source.get('prefix_sha256')
-        else:
-            new_prefix_sha256 = None
+        full_hasher = hasher.copy()
+        full_hasher.update(committed_suffix)
+        new_prefix_sha256 = full_hasher.hexdigest()
         previous = dict(source)
         source.update(path=str(path), artifact_root=str(root), file_identity=identity,
                       offset=end, prefix_sha256=new_prefix_sha256, tail_sha256=new_tail_sha256,
@@ -1095,6 +1333,22 @@ class Transcript:
         source.pop('unrecognized_step', None)
         source.pop('committed_prefix_intact', None)
         source.pop('committed_last_step', None)
+        latest = None
+        for entry in parsed:
+            normalized = entry.get('normalized') or {}
+            if (normalized.get('type') == 'PLANNER_RESPONSE'
+                    and normalized.get('source') == 'MODEL' and entry.get('status') == 'DONE'):
+                if latest is None or normalized['step_index'] > latest['normalized']['step_index']:
+                    latest = entry
+        if latest is not None:
+            cached = source.get('last_model_invocation_json')
+            cached_step = None
+            if isinstance(cached, dict):
+                cached_normalized = cached.get('normalized')
+                if isinstance(cached_normalized, dict) and type(cached_normalized.get('step_index')) is int:
+                    cached_step = cached_normalized['step_index']
+            if cached_step is None or latest['normalized']['step_index'] > cached_step:
+                source['last_model_invocation_json'] = invocation_scalar(latest)
         if parsed or _continuity(source) != _continuity(previous):
             # New rows or a changed continuity are unfinished until reconcile_owned's last write sets it true.
             source['reconciled'] = False
@@ -1107,6 +1361,8 @@ class Transcript:
             from .antigravity import _settled_clock
             _settled_clock(self.record, source, monotonic=getattr(self, 'monotonic', None))
             self.store.agy_put('execution', self.sid, self.record)
+        _remember_prefix_state(path, identity, end, new_prefix_sha256,
+                               actual_size, after_stat.st_mtime_ns, full_hasher)
         self._last_observed_entries = parsed
         return source
 
@@ -1120,7 +1376,7 @@ def clock(now):
 #   id=opc@agy_context_report,
 #   slice_labels=opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=Read the newest completed current-generation invocation by kept-order reverse scan to qualify context occupancy; keep reported window, measured planning reference, advisory target, source age and delivery evidence separate without a launch or Send cutoff.,
+#   comment=Read the durable scalar cache on the source row for the newest completed current-generation invocation to qualify context occupancy; keep reported window, measured planning reference, advisory target, source age and delivery evidence separate without a launch or Send cutoff.,
 # ]
 def context_report(store, record, delivery, *, now=None):
     """The bound tool and operator share one qualified report and the actual advisory preparation target."""

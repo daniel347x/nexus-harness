@@ -195,7 +195,8 @@ def _closing_only(record, reason, transcript=None):
 
 def _birth_proved_never_turned(store, record):
     """Birth-proof rule B (P1 rev 13.2 §5.6): proved ready, never-turned generation with no transcript reference,
-    clean/absent source, no current-generation receipts, and no committed native rows in this snapshot."""
+    clean/absent source, no current-generation receipts, and no source evidence of a committed step (its offset,
+    last_step, or the offset/step attached from a prior generation); no native body copy is read."""
     from .antigravity import birth_proof_record
     if not birth_proof_record(record):
         return False
@@ -209,11 +210,10 @@ def _birth_proved_never_turned(store, record):
             return False
         if (source.get('offset') or 0) > 0 or (source.get('attached_prior_offset') or 0) > 0:
             return False
-        prior_step = source.get('attached_prior_last_step')
-        if type(prior_step) is int and prior_step >= 0:
-            return False
-    if any(entry.get('generation') == generation for entry in store.agy_records('native', sid)):
-        return False
+        for key in ('last_step', 'attached_prior_last_step'):
+            step = source.get(key)
+            if type(step) is int and step >= 0:
+                return False
     if any(receipt.get('generation') == generation for receipt in store.agy_records('receipt', sid)):
         return False
     return True
@@ -260,7 +260,7 @@ def _unfinished_for_good(store, facts, record):
 #   id=opc-neon-host@agy_observer_worker.run_job,
 #   slice_labels=opc-neon-host,opc-host-core,
 #   kind=ast,
-#   comment=One observer job in the worker: the owner's proof first (an ended generation only), the stat and the due decision, then a read-only snapshot, reconcile_owned on a shadow view, and the change set as frames (or idle, checked nothing carrying records_version, error); writes nothing. A live owner with no reference proves birth only via shared never_turned_record plus birth-only live readiness, clean/absent source, and zero current-generation native/receipt rows, running reconcile_background_tasks on its shadow into a checked birth_proof frame or nothing. A gone owner's obligation ends with observation_unavailable for its generation.,
+#   comment=One observer job in the worker: the owner's proof first (an ended generation only), the stat and the due decision, then a read-only snapshot, reconcile_owned on a shadow view, and the change set as frames (or idle, checked nothing carrying records_version, error); writes nothing. A live owner with no reference proves birth only via shared never_turned_record plus birth-only live readiness, clean/absent source, source offset/last_step plus attached prior offset/step evidence, and zero current-generation receipts, running reconcile_background_tasks on its shadow into a checked birth_proof frame or nothing. A gone owner's obligation ends with observation_unavailable for its generation.,
 # ]
 def run_job(request, send, stopped=lambda: False):
     """Answer one request through ``send(header, payload)``. Answers ``idle``, ``nothing``, ``error`` or frames.
@@ -318,8 +318,9 @@ def run_job(request, send, stopped=lambda: False):
         snapshot = json.loads(json.dumps(record))
         view = shadow_view(store, record, reference)
         if birth_proof:
-            # Birth-proof rule B (P1 rev 13.2 §5.6): proved ready, never-turned generation with no reference and no
-            # committed native/receipt rows runs only reconcile_background_tasks on its read-only shadow.
+            # Birth-proof rule B (P1 rev 13.2 §5.6): proved ready, never-turned generation with no reference, no
+            # committed source step and no current-generation receipts runs only reconcile_background_tasks on its
+            # read-only shadow.
             store.phase = 'effects'
             Native.reconcile_background_tasks(view)
             facts = _facts(store, sid, generation)

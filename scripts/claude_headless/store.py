@@ -400,14 +400,21 @@ def agy_execution_facts(record):
 
 
 def agy_order_facts(entry):
-    """A native row's kept-order facts, as ``agy_event_order`` keeps them: (generation, native_session_id,
-    step_index, cursor); None for a body without them, which has no place in a conversation (the kept order skips
-    it, as ``agy_reads.native_facts`` does)."""
+    """Native identity and byte-range metadata for the body-free kept-order index."""
     normalized = entry.get('normalized') if isinstance(entry, dict) else None
     facts = (entry.get('generation'), entry.get('native_session_id'),
              *((normalized.get('step_index'), normalized.get('cursor')) if isinstance(normalized, dict) else (None, None))) \
         if isinstance(entry, dict) else (None,) * 4
-    return facts if agy_reads.orderable(*facts) else None
+    if not agy_reads.orderable(*facts):
+        return None
+    start, end = entry.get('offset'), entry.get('end')
+    if type(start) is not int or type(end) is not int:
+        parts = facts[3].split(':')
+        try:
+            start, end = int(parts[1]), int(parts[2])
+        except (IndexError, ValueError):
+            start, end = 0, 0
+    return (*facts, start, end, normalized.get('type'), normalized.get('source'), entry.get('status'))
 
 
 def agy_record_facts(kind, key, body):
@@ -450,7 +457,7 @@ def private_file(path, data):
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Own the shared WAL store with direct dead-table drops, atomic open-escalation transfer and compact exact receipts; retain v1 event and Neon bodies, bounded maintenance, group-sync directory obligations and write-on-change per-frame Neon versions without a dead-table v2 migration.,
+#   comment=Own the shared WAL store with Phase 1 control retention, compact exact receipts and group-sync obligations; Neon keeps write-on-change versions while its body-free byte index and verified scalar source caches replace native-body reads ahead of the atomic control-table transfer.,
 # ]
 class Store:
     # Line R2's five seams as class defaults ([ap:BQKQDF] 111): a Store built without __init__ (R1's projector
@@ -593,12 +600,11 @@ class Store:
         CREATE TABLE IF NOT EXISTS agy_cards(host_uuid TEXT PRIMARY KEY, version INTEGER NOT NULL, body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS agy_backfill(host_uuid TEXT PRIMARY KEY, card INTEGER NOT NULL,
           ordered INTEGER NOT NULL, order_epoch INTEGER NOT NULL DEFAULT 0, building_epoch INTEGER, schedule TEXT);
-        -- The kept order (§6 R3): each execution's conversation rows in the pin's order, under order epochs; reads
-        -- use agy_backfill.order_epoch (0: none yet). cursor holds the native cursor text, the pin's sort key.
+        -- Body-free native byte ranges. Epoch and conversation retain the existing atomic rebuild protocol.
         CREATE TABLE IF NOT EXISTS agy_event_order(
           host_uuid TEXT NOT NULL, epoch INTEGER NOT NULL, ord INTEGER NOT NULL, conversation INTEGER NOT NULL,
           native_session_id TEXT NOT NULL, step_index INTEGER NOT NULL, generation INTEGER NOT NULL,
-          cursor INTEGER NOT NULL, record_key TEXT NOT NULL,
+          offset INTEGER NOT NULL, end INTEGER NOT NULL, type TEXT, source TEXT, status TEXT,
           PRIMARY KEY(host_uuid, epoch, ord), UNIQUE(host_uuid, epoch, native_session_id, step_index));
         CREATE INDEX IF NOT EXISTS agy_receipts_by_acceptance
           ON agy_records(host_uuid, COALESCE(json_extract(body,'$.accepted_at'),0), record_key)
@@ -608,6 +614,7 @@ class Store:
         ''')
         self.agy_records_version_schema()
         self.agy_forgotten_schema()
+        self.agy_order_schema()
         self.observations_owner_index()
         self.seed_agy_versions()
         self.mark_underived_agy()
@@ -1341,6 +1348,68 @@ class Store:
         if 'forgotten' not in columns:
             self.db.execute('ALTER TABLE agy_backfill ADD COLUMN forgotten INTEGER NOT NULL DEFAULT 0')
 
+    # @beacon[
+    #   id=opc@Store.agy_order_schema,
+    #   slice_labels=opc-host-store,opc-neon-host,
+    #   kind=ast,
+    #   comment=Replace the legacy Neon order keys with byte-range metadata and seed missing scalar invocation caches from verified native sources once at startup; copy no native body rows and retain epoch and identity uniqueness for atomic rebuilds.,
+    # ]
+    def agy_order_schema(self):
+        """Admit the byte index and verified scalar cache before runtime readers start."""
+        columns = {row[1] for row in self.db.execute('PRAGMA table_info(agy_event_order)')}
+        if 'offset' not in columns:
+            self.db.execute('ALTER TABLE agy_event_order RENAME TO agy_event_order_v1')
+            self.db.execute('''CREATE TABLE agy_event_order(
+                host_uuid TEXT NOT NULL, epoch INTEGER NOT NULL, ord INTEGER NOT NULL, conversation INTEGER NOT NULL,
+                native_session_id TEXT NOT NULL, step_index INTEGER NOT NULL, generation INTEGER NOT NULL,
+                offset INTEGER NOT NULL, end INTEGER NOT NULL, type TEXT, source TEXT, status TEXT,
+                PRIMARY KEY(host_uuid,epoch,ord), UNIQUE(host_uuid,epoch,native_session_id,step_index))''')
+            for row in self.db.execute(
+                    'SELECT host_uuid,epoch,ord,conversation,native_session_id,step_index,generation,cursor '
+                    'FROM agy_event_order_v1'):
+                try:
+                    parts = str(row[7]).split(':')
+                    start, end = int(parts[1]), int(parts[2])
+                except (IndexError, ValueError):
+                    start, end = 0, 0
+                self.db.execute('INSERT INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                                (*row[:7], start, end, None, None, None))
+            self.db.execute('DROP TABLE agy_event_order_v1')
+        if self.db.execute("SELECT 1 FROM agy_meta WHERE key='byte_order'").fetchone():
+            return
+        from . import agy_context
+        # These are surviving source/control rows, not the dead native body inventory.
+        sources = self.db.execute(
+            "SELECT host_uuid,record_key,body FROM agy_records WHERE kind='source'").fetchall()
+        for sid, key, text in sources:
+            source = json.loads(text)
+            generation = source.get('generation')
+            if type(generation) is not int and str(key).isdigit():
+                generation = int(key)
+            if type(generation) is not int or not source.get('path') or not source.get('native_session_id'):
+                continue
+            record = self.agy_get('execution', sid) or {}
+            record = {**record, 'host_uuid': sid, 'generation': generation,
+                      'native_session_id': source['native_session_id']}
+            entries = agy_context.native_entries_range(self, record, include_prior_generations=True)
+            latest = None
+            for entry in entries:
+                row = entry['normalized']
+                self.db.execute(
+                    'UPDATE agy_event_order SET offset=?,end=?,type=?,source=?,status=? '
+                    'WHERE host_uuid=? AND generation=? AND native_session_id=? AND step_index=?',
+                    (entry['offset'], entry['end'], row['type'], row['source'], entry['status'],
+                     sid, entry['generation'], entry['native_session_id'], row['step_index']))
+                if (entry['generation'] == generation and row['type'] == 'PLANNER_RESPONSE'
+                        and row['source'] == 'MODEL' and entry['status'] == 'DONE'):
+                    latest = entry
+            if latest is not None and source.get('last_model_invocation_json') is None:
+                source['last_model_invocation_json'] = agy_context.invocation_scalar(latest)
+                self.db.execute("UPDATE agy_records SET body=? WHERE kind='source' AND host_uuid=? AND record_key=?",
+                                (json.dumps(source, ensure_ascii=False), sid, key))
+                self.db.execute('UPDATE agy_backfill SET card=0 WHERE host_uuid=?', (sid,))
+        self.db.execute("INSERT INTO agy_meta VALUES ('byte_order','1')")
+
     def observations_owner_index(self):
         """N2 piece 2 (P4 rev 2.7 §12): ``observations_by_owner``, a partial expression index on the owner session of
         the ``sid=''`` observations, so a forget deletes a session's rows by owner. Built once, by the first open that
@@ -1463,23 +1532,26 @@ class Store:
         return deleted
 
     def _agy_order_put(self, host_uuid, key, facts):
-        """Inside a native write's own transaction ([ap:NQ6Z23] §6 R3): the row's place in the current kept order,
-        ``INSERT OR IGNORE`` at one past the epoch's last ``ord``, its conversation the first-appearance index of its
-        native session; the first source generation keeps an identity. A row that does not provably sort after the
-        last row in the pin's order (or that must displace an identity's first source) marks the order owed
-        (``agy_backfill.ordered = 0``): it is appended all the same, reads keep this epoch, and the backfill's rebuild
-        reorders it. With no current epoch yet, the first build catches the row up at its flip."""
+        """Index one native identity and byte range in its write's transaction, never a text body.
+
+        The first source generation keeps an identity. Out-of-order ranges mark the existing
+        epoch rebuild owed; readers keep the current epoch until that atomic flip."""
         if facts is None:
             return  # a body without order facts (agy_order_facts) has no place in the conversation
-        generation, native, step, cursor = facts
+        generation, native, step, cursor = facts[:4]
+        start, end, kind, source, status = facts[4:] if len(facts) > 4 else (0, 0, None, None, None)
         epoch = agy_reads.order_state(self.db, host_uuid)[1]
         if not epoch:
             return
         held = agy_reads.order_identity(self.db, host_uuid, epoch, native, step)
         if held is not None:
-            if (held[0], held[1]) > (generation, cursor):
+            if (held[0], held[1]) > (generation, f'{generation}:{start}:{end}'):
+                self.db.execute(
+                    'UPDATE agy_event_order SET generation=?,offset=?,end=?,type=?,source=?,status=? '
+                    'WHERE host_uuid=? AND epoch=? AND native_session_id=? AND step_index=?',
+                    (generation, start, end, kind, source, status, host_uuid, epoch, native, step))
                 self.db.execute('UPDATE agy_backfill SET ordered=0 WHERE host_uuid=?', (host_uuid,))
-            return  # the first source generation keeps its identity (a rewrite of that row changes nothing here)
+            return  # The earlier source replaces only byte metadata, never a body or an ordinal.
         last = agy_reads.order_last(self.db, host_uuid, epoch)
         conversation = agy_reads.order_conversation(self.db, host_uuid, epoch, native)
         if last is None:
@@ -1490,9 +1562,9 @@ class Store:
         else:
             # The same session as the last row, a later step, no older generation: its first key is unchanged.
             in_order = native == last[2] and step > last[3] and generation >= last[4]
-        self.db.execute('INSERT OR IGNORE INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?)',
+        self.db.execute('INSERT OR IGNORE INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                         (host_uuid, epoch, 0 if last is None else last[0] + 1, conversation, native, step, generation,
-                         cursor, key))
+                         start, end, kind, source, status))
         if not in_order:
             self.db.execute('UPDATE agy_backfill SET ordered=0 WHERE host_uuid=?', (host_uuid,))
 
@@ -1500,10 +1572,10 @@ class Store:
     #   id=opc-neon-host@Store.agy_order_rebuild,
     #   slice_labels=opc-neon-host,opc-host-store,
     #   kind=ast,
-    #   comment=The one rebuild function of the kept order, one bounded step per backfill tick: a plan computed off the loop starts a build under a new epoch named by agy_backfill.building_epoch; each step writes at most 500 rows; the flip takes the native rows written since the snapshot's high-water mark in canonical order, appends them only if all sort after the new epoch's last row (else refused, rebuilt from a new snapshot), and in one small transaction with an empty delta sets order_epoch, ordered and the schedule note. Never renumbers in place; reads keep the old epoch until the flip.,
+    #   comment=Rebuild the body-free byte index in bounded epoch batches from metadata planned off the loop; catch up only appended current-epoch identities, then atomically flip order_epoch and schedule qualification. Native bodies are never read or copied, and old or interrupted epochs remain sweepable.,
     # ]
     def agy_order_rebuild(self, host_uuid, plan=None, delta=None):
-        """One bounded step of ``host_uuid``'s new kept order, on the loop ([ap:NQ6Z23] §6 R3). ``plan``
+        """One bounded step of ``host_uuid``'s body-free byte order, on the loop. ``plan``
         (``agy_reads.order_plan``, computed off the loop) starts a build; ``delta`` (``agy_reads.order_delta``) hands
         over a catch-up the flip found too large for one transaction. Answers ``'building'`` (call again next
         tick), ``'delta'`` (compute the delta off the loop and pass it), ``'flipped'``, ``'refused'`` (a row arrived
@@ -1586,9 +1658,9 @@ class Store:
     def _order_insert(self, build, rows):
         """Append ``[(conversation, fact)]`` to the build's epoch, ``ord`` continuing."""
         for conversation, fact in rows:
-            self.db.execute('INSERT OR IGNORE INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?)',
+            self.db.execute('INSERT OR IGNORE INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                             (build.host_uuid, build.epoch, build.next_ord, conversation, fact.native, fact.step,
-                             fact.generation, fact.cursor, fact.key))
+                             fact.generation, fact.offset, fact.end, fact.kind, fact.source, fact.status))
             build.next_ord, build.last = build.next_ord + 1, (conversation, fact.step)
 
     def _order_accept(self, build, facts):

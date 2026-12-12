@@ -809,17 +809,16 @@ def _origin_generation(generation, step, sources):
 #   id=opc-session-lifecycle@scan_schedule_prefix,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Read every generation's retained committed transcript prefix in a worker thread; union requests by step with their origin generation, including the current pre-H2 prefix, and distinguish empty captures from lost committed rows.,
+#   comment=Scan every generation's source-verified native transcript prefix in a worker thread, union schedule requests by step and origin generation, and report lost or mismatched prefixes without reading stored native bodies or unverified capture files.,
 # ]
 def _scan_schedule_prefix(path, sid):
-    """P2 §4.5's one-time prefix job: one read-only snapshot, no live store or file write."""
+    """One read-only source-verified prefix scan, off the loop, with no file or store write."""
     with contextlib.closing(sqlite3.connect(f'file:{path}?mode=ro', uri=True)) as db:
         db.execute('BEGIN')
-        row = db.execute("SELECT body FROM agy_records WHERE kind='execution' AND host_uuid=? AND record_key=''",
-                         (sid,)).fetchone()
-        record = json.loads(row[0]) if row else {}
-        sources = {int(key): json.loads(body) for key, body in db.execute(
-            "SELECT record_key, body FROM agy_records WHERE kind='source' AND host_uuid=?", (sid,))}
+        store = agy_reads.StoredRecords(db)
+        record = store.agy_get('execution', sid) or {}
+        sources = {source['generation']: source for source in store.agy_records('source', sid)
+                   if type(source.get('generation')) is int}
         requests, lost, through = {}, [], -1
         first = (record.get('fork_boundary') or {}).get('child_start_step')
         if type(first) is not int:
@@ -831,32 +830,19 @@ def _scan_schedule_prefix(path, sid):
                 base = 0
             if not offset or offset <= base:
                 continue  # No source, or no new bytes captured in this generation, is not a lost capture.
-            expected_len = offset - base
-            capture = source.get('capture_path')
-            if not capture:
-                capture = str(Path(record['run_dir']).parent / f'generation-{generation}'
-                              / f'transcript-{generation}.bin')
-            try:
-                with Path(capture).open('rb') as handle:
-                    raw = handle.read(expected_len)
-                if len(raw) != expected_len or not raw.endswith(b'\n'):
-                    raise ValueError('retained capture is shorter than its committed prefix')
-                last = first - 1
-                for line in raw.splitlines():
-                    row = json.loads(line)
-                    step = row['step_index']
-                    if type(step) is not int:
-                        raise ValueError('retained row has no step identity')
-                    last = max(last, step)
-                    if step >= first and row.get('type') == 'PLANNER_RESPONSE' and any(
-                            isinstance(call, dict) and call.get('name') == 'schedule'
-                            for call in row.get('tool_calls') or []):
-                        requests.setdefault(str(step), _origin_generation(generation, step, sources))
-                if last != source.get('last_step', last):
-                    raise ValueError('retained capture does not reach the committed last step')
-                through = max(through, last)
-            except (OSError, ValueError, KeyError, TypeError):
+            selected = {**record, 'host_uuid': sid, 'generation': generation,
+                        'native_session_id': source.get('native_session_id') or record.get('native_session_id')}
+            entries = agy_context.native_entries_range(store, selected)
+            last = max((entry['normalized']['step_index'] for entry in entries), default=first - 1)
+            if not entries or last != source.get('last_step', last):
                 lost.append(generation)
+                continue
+            for entry in entries:
+                row = entry['normalized']
+                step = row['step_index']
+                if step >= first and row.get('type') == 'PLANNER_RESPONSE' and 'schedule' in (row.get('tool_names') or []):
+                    requests.setdefault(str(step), _origin_generation(generation, step, sources))
+            through = max(through, last)
         return {'requests': requests, 'prefix_through': max(through, first - 1), 'lost': lost,
                 'checked': list(sources)}
 
@@ -6006,10 +5992,10 @@ class Runtime:
     #   id=opc-neon-host@Runtime.missing_hooks,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Read only keyed open Workflowy calls, including ACP-only candidates; failed or unfinished calls read no transcript, and completed calls verify only their kept-order native step range on the live or shadow view.,
+    #   comment=Read keyed open Workflowy bindings and derive failed-step text or completed inline proof only from source-verified native ranges on the live or shadow view; never read the duplicated call.native_update payload.,
     # ]
     def missing_hooks(self, session, cursor):
-        """Record or verify missing PostToolUse hooks from open calls and completed calls' native ranges.
+        """Record or verify missing PostToolUse hooks using source-verified native ranges.
 
         Every effect goes through the live session's or shadow view's store. Legacy open membership is built once;
         an ACP-only call with no known step retains the full current trajectory as its verification range."""
@@ -6027,7 +6013,11 @@ class Runtime:
             status = call.get('native_status')
             if status == 'failed':
                 if not call.get('missing_hook_recorded'):
-                    err_text = (call.get('native_update') or {}).get('rawOutput')
+                    step = call.get('native_step_index')
+                    failed_rows = agy_context.native_rows_range(
+                        store, session.record, start_step=step, end_step=step) if type(step) is int else []
+                    err_text = next(('\n'.join(row.get('content_texts') or []) for row in failed_rows
+                                     if (row.get('type'), row.get('source')) == ('GENERIC', 'MODEL')), None)
                     session.delivery.failure(
                         {'conversationId': session.record['native_session_id'],
                          'toolCall': {'id': call['tool_call_id'], **native},

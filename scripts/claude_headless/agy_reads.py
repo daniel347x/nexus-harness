@@ -261,7 +261,7 @@ def pending_counts(conn):
 # ------------------------------------------------------------------------- the kept order's read SQL (§5.4, §6 R3)
 
 class Fact(NamedTuple):
-    """One native row's order facts, read from its stored body by SQL (``native_facts``), with its tool facts."""
+    """One body-free byte index entry used by the existing order rebuild protocol."""
     rowid: int
     key: str
     generation: int
@@ -271,6 +271,9 @@ class Fact(NamedTuple):
     kind: str
     source: str
     tools: str  # normalized.tool_calls as JSON text, or None: the row carries no typed tool name
+    offset: int = 0
+    end: int = 0
+    status: str | None = None
 
     @property
     def canonical(self):
@@ -293,9 +296,10 @@ def order_last(conn, host_uuid, epoch):
 
 
 def order_identity(conn, host_uuid, epoch, native, step):
-    """``(generation, cursor)`` of the row holding one native identity in an epoch, or None."""
-    return conn.execute('SELECT generation, cursor FROM agy_event_order WHERE host_uuid=? AND epoch=? '
-                        'AND native_session_id=? AND step_index=?', (host_uuid, epoch, native, step)).fetchone()
+    """``(generation, byte-range key)`` of one native identity in an epoch."""
+    row = conn.execute('SELECT generation,offset,end FROM agy_event_order WHERE host_uuid=? AND epoch=? '
+                       'AND native_session_id=? AND step_index=?', (host_uuid, epoch, native, step)).fetchone()
+    return (row[0], f'{row[0]}:{row[1]}:{row[2]}') if row else None
 
 
 def order_conversation(conn, host_uuid, epoch, native):
@@ -354,21 +358,18 @@ def unordered(conn, limit, skip=()):
 
 
 def native_mark(conn, host_uuid):
-    """An execution's native-row high-water mark: its largest ``agy_records`` rowid of kind native (0 for none)."""
-    row = conn.execute("SELECT MAX(rowid) FROM agy_records WHERE host_uuid=? AND kind='native'",
-                       (host_uuid,)).fetchone()
+    """The current byte-index epoch's append high-water mark; no native body table is read."""
+    epoch = order_state(conn, host_uuid)[1]
+    row = conn.execute('SELECT MAX(rowid) FROM agy_event_order WHERE host_uuid=? AND epoch=?',
+                       (host_uuid, epoch)).fetchone()
     return row[0] or 0
 
 
 def native_facts(conn, host_uuid, after=0, through=None, limit=None):
-    """The order facts of an execution's native rows with ``after < rowid <= through``, in rowid order: SQL reads
-    them from the stored bodies, so no Python decode."""
-    sql = ("SELECT rowid, record_key, json_extract(body,'$.generation'), json_extract(body,'$.native_session_id'), "
-           "json_extract(body,'$.normalized.step_index'), json_extract(body,'$.normalized.cursor'), "
-           "json_extract(body,'$.normalized.type'), json_extract(body,'$.normalized.source'), "
-           "json_extract(body,'$.normalized.tool_calls') FROM agy_records INDEXED BY agy_records_by_owner "
-           "WHERE host_uuid=? AND kind='native' AND rowid>?")
-    args = [host_uuid, after]
+    """Read only byte-index metadata in ``after < rowid <= through`` for the current epoch."""
+    sql = ("SELECT rowid,generation,native_session_id,step_index,offset,end,type,source,status "
+           "FROM agy_event_order WHERE host_uuid=? AND epoch=? AND rowid>?")
+    args = [host_uuid, order_state(conn, host_uuid)[1], after]
     if through is not None:
         sql += ' AND rowid<=?'
         args.append(through)
@@ -376,7 +377,13 @@ def native_facts(conn, host_uuid, after=0, through=None, limit=None):
     if limit is not None:
         sql += ' LIMIT ?'
         args.append(limit)
-    return [Fact(*row) for row in conn.execute(sql, args) if orderable(*row[2:6])]
+    facts = []
+    for rowid, generation, native, step, start, end, kind, source, status in conn.execute(sql, args):
+        cursor = f'{generation}:{start}:{end}'
+        if orderable(generation, native, step, cursor):
+            facts.append(Fact(rowid, cursor, generation, native, step, cursor, kind, source, None,
+                              start, end, status))
+    return facts
 
 
 def orderable(generation, native, step, cursor):
@@ -426,10 +433,10 @@ def schedule_text(note):
 #   id=opc-neon-host@agy_reads.order_plan,
 #   slice_labels=opc-neon-host,opc-host-store,
 #   kind=ast,
-#   comment=The kept order of one execution at one snapshot, computed off the loop (the backfill's worker thread, one read transaction of a read-only connection): the native-row high-water mark, every row's order facts by SQL, the pin's canonical order and the schedule note; a tombstone answers None. Store.agy_order_rebuild writes it in batches.,
+#   comment=Plan one execution's order from body-free byte-index metadata in a read-only snapshot, retaining the append high-water mark, canonical native identities and schedule qualification; a tombstone answers None and Store.agy_order_rebuild writes bounded epoch batches.,
 # ]
 def order_plan(conn, host_uuid):
-    """One snapshot's kept order (run off the loop, inside the caller's read transaction): ``None`` for a forgotten
+    """One snapshot's byte-index order (off the loop, inside its read transaction): ``None`` for a forgotten
     execution (P4's tombstone: nothing resurrects), else ``{mark, rows, conversations, schedule}``."""
     forgotten = conn.execute("SELECT json_extract(body,'$.forgotten') IS NOT NULL FROM agy_records "
                              "WHERE kind='execution' AND host_uuid=? AND record_key=''", (host_uuid,)).fetchone()
@@ -785,13 +792,36 @@ def _event_row(sid, seq, entry, hooks=None, results=None):
     return out
 
 
-def _kept_rows(conn, sql, args):
-    """Native entries the kept order names, each read by its key; a named row that is not stored is an error."""
-    entries = []
-    for *head, body in conn.execute(sql, args):
-        if body is None:
-            raise RuntimeError('the kept order names a native row the store does not hold')
-        entries.append((*head, json.loads(body)))
+def _indexed_entries(conn, sid, epoch, *, offset=None, limit=None, native=None, step=None):
+    """Hydrate selected byte-index identities only through their verified source prefixes."""
+    from . import agy_context
+    sql = 'SELECT ord,generation,native_session_id,step_index FROM agy_event_order WHERE host_uuid=? AND epoch=?'
+    args = [sid, epoch]
+    if offset is not None:
+        sql += ' AND ord>=?'
+        args.append(offset)
+    if native is not None:
+        sql += ' AND native_session_id=?'
+        args.append(native)
+    if step is not None:
+        sql += ' AND step_index=?'
+        args.append(step)
+    sql += ' ORDER BY ord'
+    if limit is not None:
+        sql += ' LIMIT ?'
+        args.append(limit)
+    store, record, snapshots, entries = StoredRecords(conn), get(conn, 'execution', sid) or {}, {}, []
+    for seq, generation, native_id, step_index in conn.execute(sql, args):
+        key = generation, native_id
+        if key not in snapshots:
+            selected = {**record, 'host_uuid': sid, 'generation': generation, 'native_session_id': native_id}
+            snapshots[key] = {entry['normalized']['step_index']: entry for entry in
+                              agy_context.native_entries_range(store, selected, include_prior_generations=True)}
+        entry = snapshots[key].get(step_index)
+        if entry is None:
+            raise coded(ValueError('native source prefix is unavailable for the indexed step'),
+                        EVENT_NOT_RETAINED, {'reason': 'native_source_unavailable', 'execution_id': 'agy-' + sid})
+        entries.append((seq, entry))
     return entries
 
 
@@ -799,56 +829,26 @@ def _kept_rows(conn, sql, args):
 #   id=opc-neon-host@native_rows_range,
 #   slice_labels=opc-neon-host,opc-host-store,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Normalized rows from one call's native step onward by the kept order and view-store keyed reads, overlaid with a shadow observation's buffered increment; preserve current-generation replay cursors and the legacy full-row fallback while order is pending.,
+#   comment=Read a missing-hook proof range from the source-verified native file through agy_context, preserving current-generation and attached-prefix semantics without any stored native body fallback.,
 # ]
 def native_rows_range(store, record, *, start_step=0):
-    """The missing-hook verifier's native range, including a shadow view's newly observed rows.
-
-    Only the selected range is decoded. Before H3.3 removes replay copies, prefer the current generation's copy of
-    a kept identity, so its proof cursor remains the one Transcript.rows returned. A pending order retains that
-    function's full-row behavior until backfill completes; no boundary is refused."""
-    sid, generation = record['host_uuid'], record['generation']
-    ordered, epoch, _ = order_state(store.db, sid)
-    if ordered != 1 or not epoch:
-        return sorted((entry['normalized'] for entry in store.agy_records('native', sid)
-                       if entry['generation'] == generation and entry['normalized']['step_index'] >= start_step),
-                      key=lambda row: row['step_index'])
-    keys = store.db.execute(
-        'SELECT record_key FROM agy_event_order WHERE host_uuid=? AND epoch=? AND native_session_id=? '
-        'AND step_index>=? ORDER BY step_index', (sid, epoch, record.get('native_session_id'), start_step))
-    rows = {}
-    for key, in keys:
-        _, separator, suffix = key.partition(':')
-        current_key = str(generation) + separator + suffix if separator else key
-        entry = store.agy_get('native', sid, current_key)
-        if entry is None and current_key != key:
-            entry = store.agy_get('native', sid, key)
-        if entry is not None:
-            row = entry['normalized']
-            rows[row['step_index']] = row
-    # ShadowStore's snapshot has no order rows for this job's buffered native puts yet. That overlay is only the
-    # observation's increment, never the retained history; keyed snapshot reads above already see replacements.
-    for (kind, owner, key), (position, text) in sorted(
-            getattr(store, 'overlay', {}).items(), key=lambda item: item[1][0]):
-        if kind == 'native' and owner == sid:
-            entry = json.loads(text)
-            row = entry['normalized']
-            if entry['generation'] == generation and row['step_index'] >= start_step:
-                rows[row['step_index']] = row
-    return [rows[step] for step in sorted(rows)]
+    """The missing-hook verifier's source-verified range, including an attached prior prefix."""
+    from . import agy_context
+    source = store.agy_get('source', record['host_uuid'], record['generation']) or {}
+    return agy_context.native_rows_range(
+        store, record, start_step=start_step,
+        include_prior_generations=type(source.get('attached_from_generation')) is int,
+        attach_prior_last_step=source.get('attached_prior_last_step'))
 
 
 # @beacon[
 #   id=opc-manager@Runtime.events,
 #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=A conversation page by agy_event_order range under schema_version 2 and epoch agy-rows/2: explicit user and planner prose stay unchanged, with optional stored usage ({input_tokens, cache_read_tokens, output_tokens}) attached on committed DONE PLANNER_RESPONSE/MODEL rows when integer counts exist; each GENERIC/MODEL tool step is an empty-text assistant carrier with one agy-step-N call enriched from first-source-generation retained hooks (a generation N1.1 retired: its hooks.bin, else hookEvidence event_not_retained) and typed retained originals; other rows keep metadata text. order_pending until the first build; never observes, sorts history, reads mutable observations or writes.,
+#   comment=Serve the remaining host conversation ABI from byte-index identities hydrated only through source-verified native file prefixes; preserve schema version, UUIDs, planner usage and retained tool evidence without any stored native-body read or write.,
 # ]
 def events_page(conn, execution_id, offset=0, limit=100):
-    """One stored conversation page by range (§5.8, §6 R3; schema_version 2): read through the kept order
-    instead of sorting history. Each GENERIC/MODEL tool step projects as an empty-text assistant carrier with
-    one call derived from first-source-generation retained evidence; identity, status and committed output are
-    fixed while name, input and original output enrichment may differ on a later read."""
+    """One source-verified conversation page through body-free byte-index identities (schema version 2)."""
     if type(offset) is not int or offset < 0:
         raise ValueError('events offset must be a nonnegative integer')
     if type(limit) is not int or limit < 1:
@@ -862,10 +862,7 @@ def events_page(conn, execution_id, offset=0, limit=100):
     epoch = _kept_epoch(conn, sid)
     last = order_last(conn, sid, epoch)
     total = last[0] + 1 if last else 0
-    entries = _kept_rows(conn, (
-        'SELECT o.ord, r.body FROM agy_event_order AS o LEFT JOIN agy_records AS r '
-        "ON r.kind='native' AND r.host_uuid=o.host_uuid AND r.record_key=o.record_key "
-        'WHERE o.host_uuid=? AND o.epoch=? AND o.ord>=? AND o.ord<? ORDER BY o.ord'), (sid, epoch, offset, offset + limit))
+    entries = _indexed_entries(conn, sid, epoch, offset=offset, limit=limit)
     hooks, results = (_step_evidence(conn, sid) if any(
         (entry['normalized']['type'], entry['normalized']['source']) == ('GENERIC', 'MODEL')
         for _, entry in entries) else ({}, {}))
@@ -881,11 +878,11 @@ def events_page(conn, execution_id, offset=0, limit=100):
 #   id=opc-manager@agy_reads.tool_step_read,
 #   slice_labels=opc-manager,opc-rows,opc-neon-host,
 #   kind=ast,
-#   comment=Read one committed tool step by agy_event_order identity index with its stored identity and bodies for the App snapshot seam: canonical original PreToolUse arguments when proved (a generation N1.1 retired reads them from its hooks.bin, else carries hookEvidence event_not_retained) and committed step output or its typed SHA-256-verified retained original without asserting model receipt. Combined 8 MiB body limit; synchronous stored evidence only on core or Reader.,
+#   comment=Serve the remaining host tool-step ABI by a byte-index identity hydrated through its source-verified native prefix, then retained hook and original evidence; preserve the existing combined 8 MiB body rule without reading a copied native body.,
 # ]
 def tool_step_read(conn, execution_id, native_session_id, step_index, block):
-    """Read one stored step's identity and bodies through the page's shared derivation, using the kept order's
-    identity index. Returns None for an unknown execution; a forgotten execution raises event_not_retained;
+    """Read one verified native step through the page's shared byte-index derivation.
+    Returns None for an unknown execution; a forgotten execution raises event_not_retained;
     a missing step, non-tool step or nonzero block raises ValueError. Bodies above 8 MiB are omitted with
     bodyLimit=True, never cropped."""
     from .agy_delivery import canonical
@@ -900,11 +897,7 @@ def tool_step_read(conn, execution_id, native_session_id, step_index, block):
     if not isinstance(native_session_id, str) or type(step_index) is not int:
         raise ValueError('tool_step names no committed native step')
     epoch = _kept_epoch(conn, sid)
-    matched = _kept_rows(conn, (
-        'SELECT o.ord, r.body FROM agy_event_order AS o LEFT JOIN agy_records AS r '
-        "ON r.kind='native' AND r.host_uuid=o.host_uuid AND r.record_key=o.record_key "
-        'WHERE o.host_uuid=? AND o.epoch=? AND o.native_session_id=? AND o.step_index=?'),
-        (sid, epoch, native_session_id, step_index))
+    matched = _indexed_entries(conn, sid, epoch, native=native_session_id, step=step_index)
     if not matched:
         raise ValueError('tool_step names no committed native step')
     entry = matched[0][1]
@@ -970,14 +963,10 @@ def inputs_page(conn, execution_id, seen=None, newest=None, after=None, limit=LI
 #   id=opc@agy_turn_reply,
 #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
 #   kind=ast,
-#   comment=A turn's assistant text from the kept order's range between its receipt's consumption step and min(next same-generation receipt's step, own_turn_stop_step + 1) (CF-32), serving both wire-completed turns and positively consumed own_turn_stopped Stop(fullyIdle=False) turns while keeping wire completed truthful and bounding replies even after a later wake turn; committed DONE planner rows of the receipt's generation only; order_pending until the first build; never observes, mutates a receipt or replays.,
+#   comment=Read a turn's completed planner text through the receipt generation's source-verified native prefix, bounded by its consumption step, next receipt and own-turn stop; preserve wire completion and Stop evidence without stored native bodies or order-build dependencies.,
 # ]
 def turn_reply_page(conn, execution_id, message_uuid=None):
-    """One turn's assistant text (the pin's ``Runtime.turn_reply``), read by range: the next receipt of the
-    same generation by the receipt index (bounded by ``own_turn_stop_step + 1`` when CF-32 stamped), then the
-    order's identity range of that generation's native session from the consumption step to that bound, each row
-    read by its key. Serves both wire-completed receipts and positively consumed ``own_turn_stopped`` receipts at
-    ``Stop(fullyIdle=False)`` while keeping wire ``completed`` truthful."""
+    """Read one receipt-bounded turn from verified source bytes; wire completion remains independent."""
     from .antigravity import host_id
     sid = host_id(execution_id)
     fields = _execution_fields(conn, sid)
@@ -1009,7 +998,6 @@ def turn_reply_page(conn, execution_id, message_uuid=None):
             'end_step': None, 'text': None, 'texts': [], 'steps': [],
             'source': 'committed native PLANNER_RESPONSE rows',
         }
-    epoch = _kept_epoch(conn, sid)
     end_step = None
     following = _receipts_after(conn, sid, _receipt_position(conn, sid, mid), generation=generation, limit=1)
     if following:
@@ -1021,18 +1009,17 @@ def turn_reply_page(conn, execution_id, message_uuid=None):
     if has_own_stop_step:
         stop_bound = own_stop_step + 1
         end_step = stop_bound if end_step is None else min(end_step, stop_bound)
-    # The receipt's generation's rows in the step range: one identity-index range per native session (a generation
-    # observes one), the generation filtered before any body is read.
-    sql = ('SELECT o.step_index, r.body FROM agy_event_order AS o LEFT JOIN agy_records AS r '
-           "ON r.kind='native' AND r.host_uuid=o.host_uuid AND r.record_key=o.record_key "
-           'WHERE o.host_uuid=? AND o.epoch=? AND o.native_session_id=? AND o.step_index>?'
-           + (' AND o.step_index<?' if end_step is not None else '') + ' AND o.generation=? ORDER BY o.step_index')
-    held = []
-    for native in order_natives(conn, sid, epoch):
-        held += _kept_rows(conn, sql, [sid, epoch, native, start_step,
-                                       *([end_step] if end_step is not None else []), generation])
+    from . import agy_context
+    record = get(conn, 'execution', sid)
+    source = get(conn, 'source', sid, generation) or {}
+    selected = {**record, 'host_uuid': sid, 'generation': generation,
+                'native_session_id': source.get('native_session_id') or receipt.get('native_session_id')
+                                     or record.get('native_session_id')}
+    held = agy_context.native_entries_range(
+        StoredRecords(conn), selected, start_step=start_step + 1,
+        end_step=end_step - 1 if end_step is not None else None)
     planner_rows = [
-        entry['normalized'] for _, entry in sorted(held, key=lambda item: item[0])
+        entry['normalized'] for entry in held
         if entry['normalized']['type'] == 'PLANNER_RESPONSE'
         and entry['normalized']['source'] == 'MODEL' and entry['normalized'].get('status') == 'DONE']
     steps = []
