@@ -67,7 +67,7 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
         entry={kind:'pick',pick:'estate',selection:{kind:'estate',value:body.render_spec,label:body.root_title||body.root_ref},
           label:body.root_title||body.root_ref,name:body.root_title,description:body.root_description};
       }
-      if(body.root_title)entry.metadataVersion=1;
+      if(body.root_title&&body.root_kind!=='estate')entry.metadataVersion=1;
       const key=win.opcViewHistory.rootKey(entry);viewId(key);
       return {schemaVersion:1,op:'visit',key,root:entry,device:body.device};
     }
