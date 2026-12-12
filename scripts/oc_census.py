@@ -652,7 +652,10 @@ def _workflowy_statuses(inventory):
                 if not isinstance(ans, dict) or ans.get("ok") is not True:
                     return None
                 cov = ans.get("coverage") or {}
-                if not isinstance(cov, Mapping) or cov.get("index") != "ok" or cov.get("store") != "ok":
+                if (not isinstance(cov, Mapping)
+                        or cov.get("store") != "ok"
+                        or cov.get("index") not in (None, "ok")
+                        or cov.get("workflowy") not in (None, "ok")):
                     return None
                 for item in ans.get("items") or ():
                     if not isinstance(item, Mapping):
@@ -663,11 +666,12 @@ def _workflowy_statuses(inventory):
                     lifecycle = item.get("lifecycle") if isinstance(item.get("lifecycle"), dict) else {}
                     pause = item.get("pause") if isinstance(item.get("pause"), dict) else {}
                     status_val = item.get("status")
+                    status_norm = status_val.strip().lower() if isinstance(status_val, str) else None
                     by_core[core] = {
                         "kind": item.get("kind"),
-                        "finished": status_val in ("done", "finished"),
-                        "sealed": bool(lifecycle.get("sealed")) or status_val == "sealed",
-                        "unknown": bool(status_val in (None, "unknown", "unreadable") or pause.get("unknown")),
+                        "finished": status_norm in ("done", "finished"),
+                        "sealed": bool(lifecycle.get("sealed")) or status_norm == "sealed",
+                        "unknown": bool(status_norm in (None, "", "unknown", "unreadable") or pause.get("unknown")),
                     }
                 if not ans.get("has_more") or not ans.get("next_cursor"):
                     break

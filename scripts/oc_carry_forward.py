@@ -640,7 +640,7 @@ async def export_records(wf, from_id, purpose):
 #   id=oc-carry-forward@primary_dock,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The current primary Manager Session from Room only: Room.holder("primary") names its number and session, Room.tenures("primary") paged to the last page names the tenure's record Dock and every open sub-session page. A missing holder, tenure or record Dock is a plain stop; no registry or Dock read happens here.,
+#   comment=The current primary Manager Session from Room only: Room.holder("primary") names its number and session, Room.tenures("primary") paged to the last page names the tenure's record Dock and every open sub-session page across all Manager Session numbers; each open page is normalized with an `id` (NNN-ordinal) and `uuid` from its record Dock while its tenure fields are kept. A missing holder, tenure or record Dock is a plain stop; no registry or Dock read happens here.,
 # ]
 async def primary_dock():
     """(number, Dock uuid, sub-session pages) of the current primary, from Room.holder and Room.tenures."""
@@ -667,8 +667,18 @@ async def primary_dock():
     dock = row.get("record_dock_uuid") or row.get("dock_ap")
     if not dock:
         raise Stop(f"the current primary Manager Session {number:03d}'s record Dock cannot be read from Room")
-    pages = [t for t in rows
-             if t.get("number") == number and t.get("sub_ordinal") is not None and t.get("ended_at") is None]
+    pages = [
+        {
+            **t,
+            "id": f"{int(t['number']):03d}-{str(t['sub_ordinal']).strip().lower()}",
+            "uuid": t.get("record_dock_uuid"),
+        }
+        for t in rows
+        if (t.get("number") is not None
+            and t.get("sub_ordinal") not in (None, "")
+            and str(t.get("sub_ordinal")).strip() != ""
+            and t.get("ended_at") is None)
+    ]
     return f"{number:03d}", dock, pages
 
 
@@ -1066,6 +1076,19 @@ def _room_marks():
         room.store.close()
 
 
+def _same_primary_dock(target, primary):
+    """True when live Workflowy target dict matches primary_dock()'s UUID or [ap:CORE] dock_ap fallback."""
+    if not primary or not isinstance(target, dict):
+        return False
+    if target.get("id") == primary:
+        return True
+    primary_core = anchor_ids.ap_core(primary)
+    if not primary_core:
+        return False
+    target_core = sealed.core_of(target) or anchor_ids.ap_core(target.get("ap_id"))
+    return target_core == primary_core
+
+
 # @beacon[
 #   id=oc-carry-forward@carry,
 #   slice_labels=opc-basic,opc-archive,
@@ -1090,16 +1113,18 @@ async def carry(args, wf, started, report, out=print):
     from_id = source["id"]
     number, primary, pages = await primary_dock()
     target = await status.read_root(wf, args.to)
-    if target["error"] or target.get("archived") or target.get("id") != primary:
+    if target["error"] or target.get("archived") or not _same_primary_dock(target, primary):
+        label = primary if anchor_ids.ap_core(primary) else short(primary)
         raise Stop(f"--to {args.to} is not the current primary's Dock: that is Manager-Session-{number} "
-                   f"(`{short(primary)}`). Nothing written")
+                   f"(`{label}`). Nothing written")
+    primary_id = target["id"]
     preconditions.append(("✅", f"--to is the current primary's Dock (Manager-Session-{number})"))
     chain = await status.ancestors_of(wf, source.get("parent_id"), {}, limit=40)
     if MANAGER_SESSIONS_DOCK not in chain:
         raise Stop("--from is not inside 🛰️ MANAGER SESSIONS: carry_forward only archives old Manager Sessions")
     settings = cut.oc_history_settings.load()
     open_ids = {p["id"] for p in pages}
-    protected = {primary, MANAGER_SESSIONS_DOCK, ARCHIVES_DOCK, SUB_SESSIONS_CONTAINER, settings.seals_dock,
+    protected = {primary_id, MANAGER_SESSIONS_DOCK, ARCHIVES_DOCK, SUB_SESSIONS_CONTAINER, settings.seals_dock,
                  *(p["uuid"] for p in pages if p.get("uuid"))}
     if from_id in protected:
         raise Stop(f"--from `{short(from_id)}` is itself protected (the current primary, Manager Sessions, ARCHIVES, "
@@ -1145,7 +1170,7 @@ async def carry(args, wf, started, report, out=print):
     from program_cards import ProgramCards
     residue = (await wf.read_note(RESIDUE))[1]
     board = (await wf.read_note(settings.seal_board))[1]
-    planner = Planner(wf, block, primary=number, to_id=primary, forward=args.forward or (),
+    planner = Planner(wf, block, primary=number, to_id=primary_id, forward=args.forward or (),
                       checkpoint_outside=await outside_checkpoint(wf, from_id), residue=residue, board=board,
                       known=known, sealed_cores=set(ledger.read()), cards=ProgramCards().all(sorted(roots_cores)),
                       marks=_room_marks(), live_check=lambda core, note: live_blockers(wf, core, note))
@@ -1188,12 +1213,12 @@ async def carry(args, wf, started, report, out=print):
         out(line)
     # The primary may have changed while the plan was read: --to must still be it.
     number_now, primary_now, _ = await primary_dock()
-    if primary_now != primary:
+    if number_now != number or not _same_primary_dock(target, primary_now):
         raise Stop(f"the current primary changed during the run (now Manager-Session-{number_now}); nothing moved. "
                    "Tell the Conductor, then run the dry run again with the new --to")
     receipt = receipt_dir() / f"carry-{started:%Y%m%dT%H%M%SZ}.json"
     if plan["forward"]:
-        box, how = await container(wf, primary, from_id, span, started, receipt)
+        box, how = await container(wf, primary_id, from_id, span, started, receipt)
         report["container"] = {"id": box, "how": how}
         out(f"\nContainer: `{short(box)}` ({how}); moving:")
         await move_forward(wf, plan, box, from_id, report["moves"], out)
