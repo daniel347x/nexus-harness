@@ -3125,6 +3125,8 @@ def _action_from_actuation(row, directives):
         if role_seats:
             after["role_seats"] = role_seats
         action["after"] = after
+        action["line_changed"] = bool(row.get("line_changed"))
+        action["seat_changed"] = bool(row.get("seat_changed"))
         action["receipt"] = {"delivery_state": {
             "policy_committed": "pending", "mail_delivered": "delivered", "mail_failed": "failed",
             "applied": "delivered", "superseded": "delivered"}.get(row.get("application_state"), "unknown"),
@@ -3188,7 +3190,7 @@ def attempted_actions(directory, *, allocator=None):
 #   id=oc-allocator-loop@reconcile_actions,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Recovers intentions, login edges and Manager memory from the recorded action list; a seat or audit change starts the shared stand, a definite not-sent steer changes nothing and a recorded start keeps its root.,
+#   comment=Recovers intentions, login edges and Manager memory from the recorded action list; a steer restores the credit baselines and the line-change time only when its persisted line_changed says it changed lines, starts the shared stand only when its persisted seat_changed says it changed seats or audit, a definite not-sent steer changes nothing and a recorded start keeps its root.,
 # ]
 def reconcile_actions(state, actions):
     """Recover exact replay fields from the recorded actions without scanning historical looks."""
@@ -3208,13 +3210,19 @@ def reconcile_actions(state, actions):
         p = state["programs"].setdefault(action["key"], {})
         if action["kind"] == "steer" and action["at"] >= (p.get("last_steer_at") or 0):
             after = action.get("after") or {}
-            if p.get("lines") != after.get("lines"):
+            if "line_changed" in action:
+                line_changed = bool(action["line_changed"])
+            else:
+                line_changed = "lines" in after and p.get("lines") != after["lines"]
+            if line_changed and not (p.get("line_change_at") or 0) > action["at"]:
                 p["credit_at_last_change"] = copy.deepcopy(
                     action.get("credit_at_change", p.get("credit_hours", {})))
                 p["line_credit_at_last_change"] = copy.deepcopy(
                     action.get("line_credit_at_change", p.get("line_credit_hours", {})))
                 p["line_change_at"] = action["at"]
-            if _action_seat_change(after, p):
+            seat_changed = (bool(action["seat_changed"]) if "seat_changed" in action
+                            else _action_seat_change(after, p))
+            if seat_changed:
                 p["since"] = action["at"]
             if action.get("before") is not None:
                 p["previous_allocation"] = copy.deepcopy(action["before"])
