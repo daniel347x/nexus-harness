@@ -319,6 +319,32 @@ export function loadCommandMemoryCap(): CommandMemoryCap {
   })
 }
 
+// ------------------------------------------------------------------------------------ models catalog
+
+export interface ModelsCatalog extends Record<string, any> {
+  schema: string
+  gpt_readable_prose: { provider_id: string; families: string[]; model_ids: string[] }
+}
+
+// @beacon[
+//   id=opc-schema@loadModelsCatalog,
+//   slice_labels=opc-agents-prompts,opc-proxy-plugins,opc-runtime-code,
+//   kind=ast,
+//   comment=Loads the one models catalog through loadSchema and validates required sections and GPT prose provider families and exact ids; missing corrupt or wrong-schema config throws CompanionSchemaError with no inline match table.,
+// ]
+/** Read the shared models catalog; GPT membership never has a second config owner. */
+export function loadModelsCatalog(): ModelsCatalog {
+  return loadSchema<ModelsCatalog>("models.json", "models-catalog/1", "schema", (d, p) => {
+    for (const key of ["efforts", "claude_max", "antigravity", "chatgpt_login", "refine", "read_aloud"]) {
+      requireObject(d, key, p)
+    }
+    const prose = requireObject(d, "gpt_readable_prose", p)
+    requireString(prose, "provider_id", `${p}:gpt_readable_prose`)
+    requireStringArray(prose, "families", `${p}:gpt_readable_prose`)
+    requireStringArray(prose, "model_ids", `${p}:gpt_readable_prose`)
+  })
+}
+
 // ------------------------------------------------------------------------------------ prompt rules
 
 export interface PromptRules extends Record<string, any> {

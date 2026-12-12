@@ -12,29 +12,191 @@
  * words the substitution for the outcome line. Storage that cannot be read resolves to
  * the shared defaults with `provenance.storage: 'unavailable'`, never a refusal.
  *
- * The one provider/model table lives here: the catalogue each provider offers when no
- * `refine_‹p›_models_list` override is saved, and the shared default model (Opus 5.5 on
- * Anthropic — the audit's default, not the first catalogue entry — with the phone's
- * OpenRouter id `anthropic/claude-opus-5.5` now in that catalogue too).
+ * Models, efforts and model-specific policies come only from GET /api/app/metadata.
+ * During loading or failure, explicit saved selections remain available without
+ * unverified substitutions or upper output clamps; absent defaults stay absent.
  *
  * Storage is injected (Web Storage shape: getItem/setItem/removeItem). `surface` only
  * selects which existing no-context namespace is read ('m' the phone's own key, every
  * other surface the desktop editor's); it never changes a default, a validity rule or a
- * fallback. Nothing here reads a page, a DOM or the network; it is loaded after
- * refine-defaults.js and refine-core.js and before every consumer.
+ * fallback. The shared descriptor owner fetches once at browser boot, never in an
+ * offline VM; all settings resolution remains synchronous over injected storage.
  */
 (() => {
   'use strict';
 
-  // The one provider catalogue and default table. Labels are what the settings UIs show;
-  // models are what a fresh origin offers before any `refine_‹p›_models_list` override.
-  // The default model is NOT the first entry: a fresh origin takes Opus 5.5 everywhere.
-  const PROVIDERS = Object.freeze({
-    anthropic: Object.freeze({ label: 'Anthropic (Claude)', models: Object.freeze(['claude-opus-4-8', 'claude-sonnet-5', 'claude-opus-4-7', 'claude-haiku-4-5', 'claude-opus-5-5']) }),
-    openrouter: Object.freeze({ label: 'OpenRouter', models: Object.freeze(['anthropic/claude-opus-4.8', 'anthropic/claude-sonnet-5', 'anthropic/claude-haiku-4.5', 'anthropic/claude-opus-5.5']) }),
-    deepinfra: Object.freeze({ label: 'DeepInfra', models: Object.freeze(['zai-org/GLM-5.2']) }),
-  });
-  const DEFAULT_MODELS = Object.freeze({ anthropic: 'claude-opus-5-5', openrouter: 'anthropic/claude-opus-5.5', deepinfra: 'zai-org/GLM-5.2' });
+  const emptyObject = Object.freeze({}), emptyArray = Object.freeze([]);
+  const listeners = new Set();
+  let settle, inFlight = null;
+  const state = { status: 'loading', models: null, error: null,
+    promise: new Promise(resolve => { settle = resolve; }), retry };
+  let views = null;
+  function freeze(value) {
+    if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); }
+    return value;
+  }
+  function validate(payload) {
+    const fail = field => { throw new Error('Malformed /api/app/metadata payload (' + field + ')'); };
+    const object = (v, field) => {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) fail(field);
+      return v;
+    };
+    const text = (v, field) => { if (typeof v !== 'string' || !v.trim()) fail(field); };
+    const strings = (v, field) => {
+      if (!Array.isArray(v) || !v.length) fail(field);
+      v.forEach(item => text(item, field));
+    };
+    const positive = (v, field) => { if (!Number.isInteger(v) || v <= 0) fail(field); };
+    const choice = (v, field, levels) => {
+      object(v, field); text(v.model, field + '.model');
+      if (!levels.includes(v.effort)) fail(field + '.effort');
+    };
+    const labelled = (v, field, label = 'label') => {
+      if (!Array.isArray(v) || !v.length) fail(field);
+      v.forEach(row => { object(row, field); text(row.id, field + '.id'); text(row[label], field + '.' + label); });
+    };
+    const policy = (v, field) => {
+      object(v, field); positive(v.default_tokens, field); positive(v.max_tokens, field);
+      if (v.default_tokens > v.max_tokens) fail(field);
+    };
+    const rates = (v, field) => {
+      if (!Array.isArray(v) || v.length !== 3 || !v.every(n => typeof n === 'number' && Number.isFinite(n))) fail(field);
+    };
+    try {
+      object(payload, 'root');
+      if (payload.schema_version !== 1) fail('schema_version');
+      const m = object(payload.models, 'models');
+      const efforts = object(m.efforts, 'models.efforts');
+      strings(efforts.canonical, 'efforts.canonical');
+      const labels = object(efforts.labels, 'efforts.labels');
+      efforts.canonical.forEach(level => text(labels[level], 'efforts.labels.' + level));
+      const reminders = object(efforts.costly_reminder, 'efforts.costly_reminder');
+      for (const [level, label] of Object.entries(reminders)) {
+        if (!efforts.canonical.includes(level)) fail('efforts.costly_reminder.' + level);
+        text(label, 'efforts.costly_reminder.' + level);
+      }
+      const claude = object(m.claude_max, 'models.claude_max');
+      choice(claude.launch_default, 'claude_max.launch_default', efforts.canonical);
+      labelled(claude.launch_suggestions, 'claude_max.launch_suggestions');
+      const writer = object(claude.note_writer, 'claude_max.note_writer');
+      choice(writer.default, 'claude_max.note_writer.default', efforts.canonical);
+      labelled(writer.options, 'claude_max.note_writer.options');
+      const agy = object(m.antigravity, 'models.antigravity');
+      const agyModels = object(agy.models, 'antigravity.models');
+      if (!Object.keys(agyModels).length) fail('antigravity.models');
+      choice(agy.launch_default, 'antigravity.launch_default', efforts.canonical);
+      for (const row of Object.values(agyModels)) {
+        object(row, 'antigravity.models'); text(row.label, 'antigravity.models.label');
+        strings(row.efforts, 'antigravity.models.efforts');
+        if (!row.efforts.every(level => efforts.canonical.includes(level))) fail('antigravity.models.efforts');
+      }
+      if (!Object.hasOwn(agyModels, agy.launch_default.model) ||
+          !agyModels[agy.launch_default.model].efforts.includes(agy.launch_default.effort)) fail('antigravity.launch_default');
+      const refine = object(m.refine, 'models.refine');
+      const providers = object(refine.providers, 'refine.providers');
+      if (!Object.keys(providers).length || !Object.hasOwn(providers, refine.default_provider)) fail('refine.default_provider');
+      for (const row of Object.values(providers)) {
+        object(row, 'refine.providers'); text(row.label, 'refine.providers.label');
+        text(row.default_model, 'refine.providers.default_model'); strings(row.models, 'refine.providers.models');
+      }
+      const policies = object(refine.output_policies, 'refine.output_policies');
+      policy(policies.default, 'refine.output_policies.default');
+      if (!Array.isArray(policies.overrides)) fail('refine.output_policies.overrides');
+      policies.overrides.forEach(row => {
+        policy(row, 'refine.output_policies.overrides');
+        if (!Object.hasOwn(providers, row.provider)) fail('refine.output_policies.overrides.provider');
+        text(row.model || row.model_prefix, 'refine.output_policies.overrides.model');
+      });
+      if (!Array.isArray(refine.think_clamps)) fail('refine.think_clamps');
+      refine.think_clamps.forEach(row => {
+        object(row, 'refine.think_clamps'); strings(row.tokens, 'refine.think_clamps.tokens');
+        if (!['substring', 'family_or_prefix'].includes(row.match_kind) ||
+            !efforts.canonical.includes(row.from) || !efforts.canonical.includes(row.to)) fail('refine.think_clamps');
+      });
+      const pricing = object(refine.anthropic_display_pricing, 'refine.anthropic_display_pricing');
+      Object.values(object(pricing.exact, 'refine.anthropic_display_pricing.exact')).forEach(row => rates(row, 'pricing.exact'));
+      Object.values(object(pricing.tiered, 'refine.anthropic_display_pricing.tiered')).forEach(row => {
+        object(row, 'pricing.tiered'); positive(row.threshold_tokens, 'pricing.tiered.threshold_tokens');
+        rates(row.base, 'pricing.tiered.base'); rates(row.over, 'pricing.tiered.over');
+      });
+      const ra = object(m.read_aloud, 'models.read_aloud');
+      strings(ra.rewrite_providers, 'read_aloud.rewrite_providers');
+      strings(ra.rewrite_thinking, 'read_aloud.rewrite_thinking');
+      if (!ra.rewrite_providers.every(p => Object.hasOwn(providers, p)) ||
+          !ra.rewrite_thinking.every(level => efforts.canonical.includes(level))) fail('read_aloud.rewrite');
+      object(ra.defaults, 'read_aloud.defaults');
+      object(ra.defaults.voice_settings, 'read_aloud.defaults.voice_settings');
+      object(ra.mp3_bitrate, 'read_aloud.mp3_bitrate');
+      labelled(ra.fallback_tts_models, 'read_aloud.fallback_tts_models', 'name');
+      return { ok: true, models: m };
+    } catch (error) { return { ok: false, error: error.message || String(error) }; }
+  }
+  function notify() {
+    for (const fn of [...listeners]) {
+      try { fn(state); } catch (error) { globalThis.console?.error?.('Model catalog subscriber failed', error); }
+    }
+  }
+  function complete(status, models, error) {
+    state.status = status; state.models = models; state.error = error;
+    views = models ? {
+      providers: models.refine.providers,
+      defaults: freeze(Object.fromEntries(Object.entries(models.refine.providers).map(([p, row]) => [p, row.default_model]))),
+      writerModels: freeze(models.claude_max.note_writer.options.map(row => [row.id, row.label])),
+      writerThinking: freeze(models.efforts.canonical.map(level => [level, models.efforts.labels[level]])),
+      writerDefaults: freeze({ model: models.claude_max.note_writer.default.model, thinking: models.claude_max.note_writer.default.effort }),
+    } : null;
+    settle?.(state); settle = null;
+    notify();
+    return state;
+  }
+  function hydrate(payload) {
+    const result = validate(payload);
+    if (!result.ok) return complete('invalid', null, result.error);
+    try { return complete('ready', freeze(JSON.parse(JSON.stringify(result.models))), null); }
+    catch (error) { return complete('invalid', null, 'Malformed /api/app/metadata payload (' + error.message + ')'); }
+  }
+  function setFailure(reason, status = 'unavailable') {
+    return complete(status === 'invalid' ? 'invalid' : 'unavailable', null, String(reason?.message || reason || 'GET /api/app/metadata unavailable'));
+  }
+  function ready() { return state.status === 'loading' ? state.promise : Promise.resolve(state); }
+  function subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); }
+  // @beacon[
+  //   id=opc-pane@retry,
+  //   slice_labels=opc-pane,opc-agents-prompts,
+  //   kind=ast,
+  //   comment=The shared browser metadata fetch owner: deduplicates boot and Retry, bounds headers and body reads, validates atomically, and settles loading into ready unavailable or invalid while notifying live controls without blocking unrelated UI.,
+  // ]
+  function retry() {
+    if (inFlight) return inFlight;
+    if (typeof globalThis.fetch !== 'function') {
+      setFailure('GET /api/app/metadata unavailable; Retry when connected');
+      return Promise.resolve(state);
+    }
+    state.status = 'loading'; state.models = null; state.error = null; views = null;
+    if (!settle) state.promise = new Promise(resolve => { settle = resolve; });
+    notify();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = globalThis.setTimeout(() => { controller?.abort(); reject(new Error('GET /api/app/metadata timed out')); }, 10000);
+    });
+    // Race the complete read, not only the headers: a stalled JSON body must settle too.
+    inFlight = Promise.race([(async () => {
+      const response = await globalThis.fetch('/api/app/metadata', { cache: 'no-store', ...(controller ? { signal: controller.signal } : {}) });
+      if (!response.ok) throw new Error('GET /api/app/metadata HTTP ' + response.status);
+      let payload;
+      try { payload = await response.json(); }
+      catch (error) { return { invalid: 'Malformed /api/app/metadata payload (invalid JSON)' }; }
+      return { payload };
+    })(), timeout]).then(result => {
+      inFlight = null;
+      return result.invalid ? setFailure(result.invalid, 'invalid') : hydrate(result.payload);
+    }, error => { inFlight = null; return setFailure(error); }).finally(() => { globalThis.clearTimeout(timer); });
+    return state.promise;
+  }
+  const descriptors = Object.freeze({ state, get models() { return state.models; }, ready, subscribe, retry, validate, hydrate, setFailure });
+  globalThis.opcModelDescriptors = descriptors;
+  const models = () => state.models;
 
   // The persisted key names.
   const KEYS = Object.freeze({
@@ -63,15 +225,7 @@
 
   // Claude writes the note / the reply's blocks: the writer's own model and thinking
   // (the sealed subscription route, never the browser API route). One table, one policy.
-  const WRITER_MODEL_OPTIONS = Object.freeze([
-    Object.freeze(['claude-opus-5-5', 'Opus 5.5']), Object.freeze(['claude-fable-5-1', 'Fable 5.1']),
-    Object.freeze(['claude-fable-5-2', 'Fable 5.2']),
-    Object.freeze(['claude-sonnet-5-5', 'Sonnet 5.5']), Object.freeze(['claude-haiku-5-5', 'Haiku 5.5'])]);
-  const WRITER_THINKING_OPTIONS = Object.freeze([
-    Object.freeze(['low', 'low']), Object.freeze(['medium', 'medium']), Object.freeze(['high', 'high']),
-    Object.freeze(['xhigh', 'extra high']), Object.freeze(['max', 'max'])]);
   const WRITER_KEYS = Object.freeze({ model: 'refine_note_writer_model', thinking: 'refine_note_writer_thinking' });
-  const WRITER_DEFAULTS = Object.freeze({ model: 'claude-opus-5-5', thinking: 'medium' });
 
   const BUDGET_MIN_KB = 5, BUDGET_MAX_KB = 400, BUDGET_DEFAULT_KB = 50, OUTPUT_MIN_TOKENS = 1024;
 
@@ -120,29 +274,43 @@
   function catalogueFor(storage, provider) {
     const invalid = null;
     const savedList = readSaved(storage, KEYS.models(provider));
-    if (savedList === null) return { catalogue: PROVIDERS[provider].models.slice(), provenance: 'catalogue', invalid };
+    const catalogue = models()?.refine.providers[provider]?.models.slice() || [];
+    if (savedList === null) return { catalogue, provenance: models() ? 'catalogue' : 'unavailable', invalid };
     let parsed = null; try { parsed = JSON.parse(savedList); } catch (_) {}
     const list = Array.isArray(parsed) ? parsed.filter((m) => typeof m === 'string' && m.trim()) : [];
     if (list.length) return { catalogue: list, provenance: 'saved-list', invalid };
-    return { catalogue: PROVIDERS[provider].models.slice(), provenance: 'catalogue',
-      invalid: 'saved model list is empty or unreadable; using the built-in catalogue' };
+    return { catalogue, provenance: models() ? 'catalogue' : 'unavailable',
+      invalid: 'saved model list is empty or unreadable; ' + (models() ? 'using the model catalog' : 'GET /api/app/metadata unavailable; Retry') };
   }
   function modelFor(storage, provider) {
     const saved = readSaved(storage, KEYS.model(provider));
     if (typeof saved === 'string' && saved.trim()) return { model: saved, provenance: 'override', invalid: null };
-    return { model: DEFAULT_MODELS[provider], provenance: 'default',
-      invalid: saved !== null ? 'saved model id is empty; using the default ' + DEFAULT_MODELS[provider] : null };
+    const model = models()?.refine.providers[provider]?.default_model ?? null;
+    return { model, provenance: model ? 'default' : 'unavailable',
+      invalid: saved !== null ? 'saved model id is empty; ' + (model ? 'using the default ' + model : 'GET /api/app/metadata unavailable; Retry') : null };
   }
   function thinkingFor(storage) {
-    const levels = globalThis.opcRefineCore?.THINK_LEVELS || ['low', 'medium', 'high', 'xhigh', 'max'];
+    const levels = models()?.efforts.canonical || emptyArray;
     const saved = readSaved(storage, KEYS.think);
+    if (!models()) {
+      const thinking = typeof saved === 'string' && saved.trim() ? saved.trim() : null;
+      return { thinking, provenance: thinking ? 'saved-unvalidated' : 'unavailable', invalid: null };
+    }
     if (levels.includes(saved)) return { thinking: saved, provenance: 'saved', invalid: null };
-    return { thinking: 'medium', provenance: 'default',
-      invalid: saved !== null ? 'unknown thinking level "' + saved + '"; using medium' : null };
+    const thinking = models().claude_max.note_writer.default.effort;
+    return { thinking, provenance: 'default',
+      invalid: saved !== null ? 'unknown thinking level "' + saved + '"; using ' + thinking : null };
   }
   function outputTokensFor(storage, provider, model) {
-    const policy = globalThis.opcRefineCore?.refineOutputPolicy?.(provider, model) || { defaultTokens: 8192, maxTokens: 65536 };
+    const policy = globalThis.opcRefineCore?.refineOutputPolicy?.(provider, model) ?? null;
     const saved = readSaved(storage, KEYS.outputTokens);
+    if (!policy) {
+      const n = Number(saved);
+      if (saved !== null && String(saved).trim() && Number.isInteger(n) && n >= OUTPUT_MIN_TOKENS)
+        return { outputTokens: n, provenance: 'saved-unvalidated', invalid: null };
+      return { outputTokens: null, provenance: 'unavailable',
+        invalid: saved === null ? null : 'saved output cap "' + saved + '" must be an integer >= 1024; GET /api/app/metadata unavailable; Retry' };
+    }
     if (saved === null) return { outputTokens: policy.defaultTokens, provenance: 'model-default', invalid: null };
     const n = Number(saved);
     if (Number.isInteger(n) && n >= OUTPUT_MIN_TOKENS && n <= policy.maxTokens) return { outputTokens: n, provenance: 'override', invalid: null };
@@ -164,19 +332,23 @@
   //   id=opc-pane@resolveRefineSettings,
   //   slice_labels=opc-pane,opc-agents-prompts,
   //   kind=ast,
-  //   comment=The one Refine settings resolution every surface delegates to (desktop main, phone, note, Reply, Read Aloud's rewrite): provider/model/thinking/output cap/history mode/budget/no-context/four parts from injected storage against hardcoded PROVIDERS and DEFAULT_MODELS tables (Opus 5.5 defaults), explicit saved overrides honored, every invalid supplied value marked and run with its shared default — never a refusal, throw or clamp. The per-field pieces (catalogueFor/modelFor/thinkingFor/outputTokensFor/budgetFor) serve a surface's exact-question delegates.,
+  //   comment=Resolves every surface through the shared live models descriptor and injected storage; healthy stale values use marked catalog defaults while loading or failed metadata preserves explicit selections without fabricated model thinking or cap defaults, with descriptor provenance on every result.,
   // ]
   function resolveRefineSettings(storage, surface = 'app') {
     const invalidFields = {}, provenance = {};
     const mark = { storage: false };
     const read = (key) => readSaved(storage, key, mark);
 
-    // Provider: an unknown stored provider reads as Anthropic (the shared default).
+    // Healthy stale providers use the catalog default; degraded transport choices stay explicit.
     const savedProvider = read(KEYS.provider);
-    const provider = Object.hasOwn(DEFAULT_MODELS, savedProvider) ? savedProvider : 'anthropic';
-    provenance.provider = Object.hasOwn(DEFAULT_MODELS, savedProvider) && savedProvider !== null ? 'saved' : 'default';
+    const known = models() ? Object.hasOwn(models().refine.providers, savedProvider)
+      : globalThis.opcRefineCore?.isTransportProvider(savedProvider);
+    const provider = known ? savedProvider : models()?.refine.default_provider ?? null;
+    provenance.provider = known ? 'saved' : models() ? 'default' : 'unavailable';
+    provenance.descriptor = state.status;
     if (savedProvider !== null && provider !== savedProvider)
-      invalidFields.provider = 'unknown provider "' + savedProvider + '"; using ' + PROVIDERS.anthropic.label;
+      invalidFields.provider = 'unknown provider "' + savedProvider + '"; ' + (provider
+        ? 'using ' + models().refine.providers[provider].label : 'GET /api/app/metadata unavailable; Retry');
 
     // The model catalogue and the model (composed from the per-field resolvers).
     const catalogue = catalogueFor(storage, provider);
@@ -226,21 +398,28 @@
   //   id=opc-pane@resolveWriterSettings,
   //   slice_labels=opc-pane,opc-agents-prompts,
   //   kind=ast,
-  //   comment=The note/reply block writer's own model and thinking (the sealed subscription route, separate from Refine's browser API settings): saved choices validated against hardcoded WRITER_MODEL_OPTIONS, WRITER_THINKING_OPTIONS and WRITER_DEFAULTS (Opus 5.5 at medium), with invalid values marked and substituted.,
+  //   comment=Resolves the sealed note and reply writer against live catalog choices; healthy invalid values are marked and substituted, while unavailable metadata requires both saved model and thinking and reports readiness without inventing defaults.,
   // ]
   function resolveWriterSettings(storage) {
     const invalidFields = {}, provenance = {};
     const read = (key) => { try { return storage?.getItem?.(key) ?? null; } catch (_) { return null; } };
+    provenance.descriptor = state.status;
+    if (!models()) {
+      const model = String(read(WRITER_KEYS.model) || '').trim() || null;
+      const thinking = String(read(WRITER_KEYS.thinking) || '').trim() || null;
+      return { model, thinking, provenance: { model: model ? 'saved' : 'unavailable',
+        thinking: thinking ? 'saved' : 'unavailable', descriptor: state.status }, invalidFields, ready: !!(model && thinking) };
+    }
     const pick = (options, key) => {
       const saved = read(WRITER_KEYS[key]);
       const valid = options.some(([v]) => v === saved);
       provenance[key] = valid && saved !== null ? 'saved' : 'default';
       if (saved !== null && !valid)
-        invalidFields[key] = 'saved writer ' + key + ' "' + saved + '" is not one of the writer choices; using ' + WRITER_DEFAULTS[key];
-      return valid ? saved : WRITER_DEFAULTS[key];
+        invalidFields[key] = 'saved writer ' + key + ' "' + saved + '" is not one of the writer choices; using ' + views.writerDefaults[key];
+      return valid ? saved : views.writerDefaults[key];
     };
-    return { model: pick(WRITER_MODEL_OPTIONS, 'model'), thinking: pick(WRITER_THINKING_OPTIONS, 'thinking'),
-      provenance, invalidFields };
+    return { model: pick(views.writerModels, 'model'), thinking: pick(views.writerThinking, 'thinking'),
+      provenance, invalidFields, ready: true };
   }
 
   // The substitutions an outcome or *What Refine sends* states: one short phrase per
@@ -256,14 +435,31 @@
       const note = invalid.parts?.[part.id];
       if (typeof note === 'string') notes.push(note);
     }
-    return notes.length ? 'invalid saved settings ignored: ' + notes.join(' · ') : '';
+    const substituted = notes.length ? 'invalid saved settings ignored: ' + notes.join(' · ') : '';
+    const descriptor = resolved?.provenance?.descriptor;
+    const degraded = descriptor && descriptor !== 'ready'
+      ? (descriptor === 'loading' ? 'Loading model catalog…' : 'Model catalog unavailable; using saved selection · cost & thinking-reminder metadata unavailable · GET /api/app/metadata · Retry') : '';
+    return [substituted, degraded].filter(Boolean).join(' · ');
   }
 
   globalThis.opcRefineResolver = Object.freeze({
     resolveRefineSettings, resolveWriterSettings, substitutionNote,
     catalogueFor, modelFor, thinkingFor, outputTokensFor, budgetFor,
     readPart, savePart, restorePart,
-    PROVIDERS, DEFAULT_MODELS, PARTS, KEYS,
-    WRITER_MODEL_OPTIONS, WRITER_THINKING_OPTIONS, WRITER_KEYS, WRITER_DEFAULTS,
+    get PROVIDERS() { return views?.providers ?? emptyObject; },
+    get DEFAULT_MODELS() { return views?.defaults ?? emptyObject; },
+    get WRITER_MODEL_OPTIONS() { return views?.writerModels ?? emptyArray; },
+    get WRITER_THINKING_OPTIONS() { return views?.writerThinking ?? emptyArray; },
+    get WRITER_DEFAULTS() { return views?.writerDefaults ?? null; },
+    PARTS, KEYS, WRITER_KEYS,
   });
+  if (typeof globalThis.document !== 'undefined' && typeof globalThis.fetch === 'function') {
+    let inherited = null;
+    try {
+      if (globalThis.parent !== globalThis && globalThis.parent?.opcModelDescriptors?.state.status === 'ready')
+        inherited = globalThis.parent.opcModelDescriptors.state.models;
+    } catch (_) { /* cross-origin parents have no shared descriptor */ }
+    if (inherited) hydrate({ schema_version: 1, models: inherited });
+    else retry();
+  }
 })();
