@@ -114,8 +114,8 @@ def env(tmp_path, monkeypatch):
         {'id': '00000010-cyclechild', 'name': 'Unreachable #prog-root', 'parent_id': '00000008-cycle'},
         {'id': '00000011-orphan', 'name': 'Orphan', 'parent_id': 'absent-parent'},
     ]
-    json_file(snapshot, {'epoch_number': 7, 'snapshot_timestamp': '2026-11-05T17:59:00Z', 'nodes_export': {'nodes': nodes}})
-    manifest = json_file(account / 'manifest.json', {'base_snapshot_path': str(snapshot), 'epoch_number': 7, 'updated_at': '2026-11-05T17:59:01Z'})
+    json_file(snapshot, {'snapshot_schema_version': 1, 'epoch_number': 7, 'snapshot_timestamp': '2026-11-05T17:59:00Z', 'nodes_export': {'nodes': nodes}})
+    manifest = json_file(account / 'manifest.json', {'schema_version': 1, 'base_snapshot_path': str(snapshot), 'epoch_number': 7, 'updated_at': '2026-11-05T17:59:01Z'})
     put(account / 'journal/00000000000000000001.json', b'do not parse this journal')
     put(account / 'writer.lock', b'do not open lock')
     put(account / 'external_dirt.json', b'do not open dirt')
@@ -191,6 +191,8 @@ def env(tmp_path, monkeypatch):
             if isinstance(path, int):
                 return
             value = os.fsdecode(path)
+            if Path(os.path.abspath(value)) == Path(os.path.abspath(a.record_kinds.DEFAULT_PATH)):
+                return  # the record-kind registry is configuration, never a measured source
             assert Path(os.path.abspath(value)).is_relative_to(tmp_path), f'escaped synthetic root: {value}'
         with monkeypatch.context() as m:
             # These synthetic absolute paths have no symlink ancestors. Avoid
@@ -401,7 +403,7 @@ def test_log_pairing_complete_days_reason_mix_half_lines_and_offsets(env):
 @pytest.mark.parametrize('section,kind,expected', [
     ('cache', 'missing', 'missing'), ('cache', 'unreadable', 'unreadable'),
     ('cache', 'bad_json', 'malformed'), ('cache', 'truncated', 'malformed'),
-    ('cache', 'shape', 'unexpected_format'), ('cache', 'accounts', 'unexpected_format'),
+    ('cache', 'shape', 'malformed'), ('cache', 'accounts', 'malformed'),
     ('cache', 'snapshot_shape', 'unexpected_format'),
     ('downloads', 'missing', 'missing'), ('downloads', 'unreadable', 'unreadable'),
     ('downloads', 'shape', 'unexpected_format'), ('downloads', 'scheduled', 'unexpected_format'),
@@ -434,7 +436,7 @@ def test_source_fault_matrix_independent_and_publishable(env, capsys, section, k
     elif kind == 'accounts':
         (e.account.parent / ('b' * 32)).mkdir()
     elif kind == 'snapshot_shape':
-        json_file(e.snapshot, {'epoch_number': 7, 'nodes_export': {'nodes': {}}})
+        json_file(e.snapshot, {'snapshot_schema_version': 1, 'epoch_number': 7, 'nodes_export': {'nodes': {}}})
     elif kind == 'scheduled':
         put(path, log_line(NOW, 'Scheduled /nodes-export cache refresh (reason=synthetic, source=test)'))
     elif kind == 'folder_missing':
@@ -499,22 +501,24 @@ def test_source_fault_matrix_independent_and_publishable(env, capsys, section, k
 
 def test_manifest_reread_path_and_epoch_never_opens_another_snapshot(env):
     e, a = env, env.a
-    source = json.loads(e.manifest.read_text())
+    import dataclasses
+    import nexus_adapter
     e.snapshot.unlink()
-    original = a.read_json
+    original = nexus_adapter._parse_manifest_file
     reads = []
-    def changing(path):
-        reads.append(path)
-        if path == e.manifest and reads.count(e.manifest) == 2:
-            return {**source, 'base_snapshot_path': str(e.root / 'not-to-be-opened.json')}
-        return original(path)
-    e.monkeypatch.setattr(a, 'read_json', changing)
+    def changing(manifest_path, account_id):
+        reads.append(manifest_path)
+        manifest = original(manifest_path, account_id)
+        if reads.count(e.manifest) == 2:
+            return dataclasses.replace(manifest, snapshot_path=e.root / 'not-to-be-opened.json')
+        return manifest
+    e.monkeypatch.setattr(nexus_adapter, '_parse_manifest_file', changing)
     result = e.measure()
     assert result['cache']['status'] == 'changed_during_read'
     assert reads.count(e.manifest) == 2 and e.root / 'not-to-be-opened.json' not in reads
-    e.monkeypatch.setattr(a, 'read_json', original)
+    e.monkeypatch.setattr(nexus_adapter, '_parse_manifest_file', original)
     assert e.measure()['cache']['status'] == 'missing'
-    json_file(e.snapshot, {'epoch_number': 8, 'nodes_export': {'nodes': []}})
+    json_file(e.snapshot, {'snapshot_schema_version': 1, 'epoch_number': 8, 'nodes_export': {'nodes': []}})
     assert e.measure()['cache']['status'] == 'changed_during_read'
     # An absent named base never licenses opening a newer guessed file.
     other = put(e.snapshot.parent / '99999999_nodes_export_snapshot.json', b'not JSON')
@@ -537,9 +541,15 @@ def test_all_source_bytes_size_mtime_unchanged_and_no_processes_or_connections(e
         opened.append(path)
         return original_open(path, *args, **kwargs)
     e.monkeypatch.setattr(Path, 'open', record)
+    original_os_open = os.open
+    opened_os = []
+    def record_os(path, *args, **kwargs):
+        opened_os.append(Path(path))
+        return original_os_open(path, *args, **kwargs)
+    e.monkeypatch.setattr(os, 'open', record_os)
     with e.guard():
         result = a.measure(e.settings, runtime_dir=e.runtime, now=NOW)
-    measured_opens = list(opened)
+    measured_opens = list(opened) + opened_os
     assert fingerprints(e.root) == before
     assert not any(e.account in p.parents and p.name != 'manifest.json' for p in measured_opens)
     assert not any(e.archive == p or e.archive in p.parents for p in measured_opens)
@@ -635,7 +645,7 @@ def test_cleanup_failure_warns_once_but_success_and_current_result_stay(env, cap
 def test_scale_5000_programs_1000_log_days_3000_managers_and_large_new_roots(env):
     e, a = env, env.a
     nodes = e.nodes + [{'id': f'scale-{i}', 'parent_id': '00000001-root', 'name': f'[ap:S{i:04d}] Program {i} #prog-root'} for i in range(5000)]
-    json_file(e.snapshot, {'epoch_number': 7, 'snapshot_timestamp': 'scale', 'nodes_export': {'nodes': nodes}})
+    json_file(e.snapshot, {'snapshot_schema_version': 1, 'epoch_number': 7, 'snapshot_timestamp': 'scale', 'nodes_export': {'nodes': nodes}})
     text = ''
     for day in range(1000):
         when = NOW - timedelta(days=day, hours=1)
@@ -870,7 +880,7 @@ def test_missing_runtime_and_containers_and_malformed_utf8_still_independent(env
     assert all(value[k]['status'] == 'missing' for k in ('cache', 'downloads', 'archive'))
     assert value['trimming']['host_db']['status'] == 'ok'
     e.monkeypatch.setattr(a, 'runtime_path', lambda: e.runtime)
-    json_file(e.snapshot, {'epoch_number': 7, 'nodes_export': {'nodes': [{'id': 'root', 'name': 'R'}]}})
+    json_file(e.snapshot, {'snapshot_schema_version': 1, 'epoch_number': 7, 'nodes_export': {'nodes': [{'id': 'root', 'name': 'R'}]}})
     value = e.measure()['cache']
     assert value['status'] == 'partial' and 'Manager Sessions' in value['kinds_detail'] and 'SOURCE MAPS' in value['kinds_detail']
     assert value['kinds']['static']['nodes'] == 1
