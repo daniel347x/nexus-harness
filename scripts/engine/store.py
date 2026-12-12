@@ -146,14 +146,18 @@ PROG_KINDS: tuple[str, ...] = ("prog.record_changed", "prog.wait_changed", "prog
 # The seats' notification (W4-E P1 §5.1): a program Conductor tenure opened or ended, written by the seats package
 # alone beside its own rows in the same transaction; standing roles emit none.
 SEATS_KINDS: tuple[str, ...] = ("tenure.changed",)
-EVENT_KINDS: tuple = META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS + DK_KINDS + SEATS_KINDS + PROG_KINDS
+MARK_EVENT_KINDS: tuple[str, ...] = (
+    "mark.changed", "mark.note_changed", "mark.view_changed", "mark.tag_def_changed", "mark.meta_changed",
+)
+EVENT_KINDS: tuple = (META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS + DK_KINDS
+                      + SEATS_KINDS + PROG_KINDS + MARK_EVENT_KINDS)
 # kind → the module that may record it: one writer per kind (§7). steer.arrived is Meta's alone: the watches read it
 # (§19), and never write it.
 WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS},
                  **{k: ("alloc",) for k in ALLOC_KINDS}, **{k: ("msg",) for k in MSG_KINDS},
                  **{k: ("strand",) for k in STRAND_KINDS}, **{k: ("dk",) for k in DK_KINDS},
                  **{k: ("seats",) for k in SEATS_KINDS},
-                 **{k: ("prog",) for k in PROG_KINDS}}
+                 **{k: ("prog",) for k in PROG_KINDS}, **{k: ("mark",) for k in MARK_EVENT_KINDS}}
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
 _TRUSTED, _READ_ONLY = object(), object()
@@ -444,7 +448,7 @@ def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, desk, alloc, mark, msg, strand, dk and prog (PROG_KINDS are journaled by prog alone, and ProgError/ProgNotMigrated live here so W4-B readers in switchboard and msg import them with no engine.prog import): additive schemas whose applied versions are hydrated from engine_schema when a store opens (a fresh Store.open() recognizes what is on disk, so a lazy schema check inside an open transaction is a no-op instead of a refused widening write), and prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting (the table-catalog PRAGMAs read their table argument, and a module may drop only a trigger named and owned with its own prefix), plus a journal whose Tx.event records the one writer a kind allows, the docket's five decision.* kinds and the program records' five prog.* kinds among them. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(); nested snapshots join a write without ending it and exclude further writes or once-only records. once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled before inserting on refusal. Two closed-allowlist retirement primitives own the only drops the store ever performs: drop_retired_tables drops RETIRED_TABLES and clears their RETIRED_SCHEMA_NAMES versions in one trusted transaction only after PRAGMA foreign_key_check passes, and rebuild_table_drop_fk rebuilds an FK_CLEANUP_TABLES table whose replacement DDL carries no desk_deliveries reference, copying every row through a side table and proving column order, row count and FK integrity before it commits. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
+#   comment=The engine's one prefix-authorized SQLite store: additive schemas, declared-module BEGIN IMMEDIATE writes with subset-only nested Tx objects, read-only WAL snapshots and one writer per journal kind including MARK_EVENT_KINDS. last_tx_event_id is set from the root Tx only after COMMIT and stays None on rollback or event-free writes. One re-entrant lock protects the connection. once commits intent before effect; guarded intents roll back on refusal. Closed-allowlist retirement primitives verify foreign keys and copied rows before drops. Group N restore receipts commit holds before marker acknowledgment or quarantine, retry idempotently and never refuse boot for a corrupt marker; readers report restore state without writing.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
@@ -458,6 +462,7 @@ class Store:
         self._mode: Any = _TRUSTED
         self._denied: str | None = None
         self._tx: Tx | None = None
+        self.last_tx_event_id: int | None = None
         self._read_tx: ReadSnapshot | None = None
         self._versions: dict[str, int] = {}
         self._in_schema: bool = False   # only Store.schema() may drop a module's own tables (_SCHEMA_WRITES)
@@ -515,6 +520,7 @@ class Store:
         store.db, store.path = db, resolved
         db.row_factory = sqlite3.Row
         store._mode, store._denied, store._tx = _READ_ONLY, None, None
+        store.last_tx_event_id = None
         store._read_tx = None
         store._in_schema = False   # only Store.schema() sets it; a reader's writes are refused anyway
         store._versions = {r["name"]: r["version"] for r in db.execute("SELECT name, version FROM engine_schema")}
@@ -701,7 +707,8 @@ class Store:
         any exception. The store's lock is held from ``BEGIN`` to ``COMMIT``: another thread's statement never joins
         this transaction, and another thread's write waits for it (as another process's does) instead of nesting into
         it or being refused. A write whose modules are all inside the open transaction's set nests into it as a child
-        ``Tx`` scoped to those prefixes (no nested ``BEGIN``/``COMMIT``/savepoint); a widening write is refused."""
+        ``Tx`` scoped to those prefixes (no nested ``BEGIN``/``COMMIT``/savepoint); a widening write is refused.
+        ``last_tx_event_id`` is the root transaction's last event only after COMMIT succeeds, otherwise None."""
         if getattr(self, "read_only", False):
             raise WriteRefused(f"a {module!r} write on a read-only store (Store.reader): nothing was written")
         wanted = _normalize_modules(module)
@@ -723,6 +730,7 @@ class Store:
                     child._active = False
                     self._tx = prev_tx
                 return
+            self.last_tx_event_id = None
             self._run("BEGIN IMMEDIATE")
             tx = self._tx = Tx(self, wanted)
             try:
@@ -739,6 +747,7 @@ class Store:
             except BaseException:
                 self._rollback()
                 raise
+            self.last_tx_event_id = tx._last_event_id
 
     def read(self, sql: str, args: Sequence = ()) -> list[sqlite3.Row]:
         """Rows of one statement; any write through it is refused."""
@@ -1188,6 +1197,9 @@ class Tx:
         self.module: str = mods[0] if len(mods) == 1 else "+".join(mods)
         self.prefix: str | None = self.prefixes[0] if len(self.prefixes) == 1 else None
         self._active: bool = True
+        # A root has no self-reference: dropping an ended Tx must not defer Store cleanup to cyclic GC.
+        self._root = (store._tx._root or store._tx) if store._tx is not None else None
+        self._last_event_id: int | None = None
 
     def execute(self, sql: str, args: Sequence = ()) -> sqlite3.Cursor:
         with self.store._held():
@@ -1204,7 +1216,7 @@ class Tx:
         """Append one journal event inside this transaction, recorded as the one writer the kind allows (§21). The
         store writes the row, never the module's SQL, so the prefix rule stays exceptionless. ``kind``: one of
         EVENT_KINDS; ``module`` names the writer explicitly when the transaction declares more than one possible one.
-        → its id."""
+        → its id, also recorded on the root Tx for Store.last_tx_event_id after commit."""
         with self.store._held():
             self._open()
             if kind not in EVENT_KINDS:
@@ -1226,7 +1238,10 @@ class Tx:
             cursor = self.store._run(
                 "INSERT INTO engine_events(at, kind, module, program, session, subject, body) VALUES (?,?,?,?,?,?,?)",
                 (time.time() if at is None else float(at), kind, writer, program, session, subject, _dump(fields)))
-            return int(cursor.lastrowid)
+            eid = int(cursor.lastrowid)
+            root_tx = self._root or self
+            root_tx._last_event_id = eid
+            return eid
 
     def _open(self) -> None:
         if not self._active or self.store._tx is not self:

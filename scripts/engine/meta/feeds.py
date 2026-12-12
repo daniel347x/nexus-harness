@@ -987,11 +987,10 @@ class WorkflowyRecords:
         import oc_seal_ledger
         return oc_seal_ledger.get(_core(handle), store=store)
 
-    def seals(self, *, store=None) -> dict[str, dict]:
-        """Every program's seal record, keyed by core, in ONE query: the batch a listing loads once and hands to
-        each program view (``seal(handle)`` is the single-program form)."""
+    def seals(self, handles=None, *, store=None) -> dict[str, dict]:
+        """Latest seal records in one scoped query, sharing the listing's connection and WAL snapshot."""
         import oc_seal_ledger
-        return oc_seal_ledger.latest(store=store)
+        return oc_seal_ledger.latest(handles=handles, store=store)
 
 
     def _run(self, work):

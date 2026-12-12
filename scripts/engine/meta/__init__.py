@@ -641,16 +641,16 @@ class Meta:
     #   id=engine-meta@Meta._seals,
     #   slice_labels=opc-program-core,opc-engine,
     #   kind=ast,
-    #   comment=W4-E LG-106: probe the records port's class-level batch seals once — a callable returns seals() or, on any non-ProgNotMigrated exception, the _SEALS_FAILED sentinel (zero per-row port.seal calls); ProgNotMigrated re-raises untouched and a class without seals (a test double) returns None so the per-row fallback stays.,
+    #   comment=Probe the records port's batch seals once, forwarding optional handles and the caller's Store so Room.programs reads seals inside its one WAL snapshot. Non-migration failures remain _SEALS_FAILED with zero per-row fallback; ProgNotMigrated raises.,
     # ]
-    def _seals(self):
-        """The records port's one batch read: its seals, ``None`` (no class-level method) or ``_SEALS_FAILED``."""
+    def _seals(self, handles=None, *, store: Store | None = None):
+        """One optional scoped, shared-Store batch: seals, None when unsupported, or _SEALS_FAILED."""
         port = self.feeds.get("records")
         batch = getattr(type(port), "seals", None) if port is not None else None
         if not callable(batch):
             return None
         try:
-            return port.seals()
+            return port.seals() if handles is None and store is None else port.seals(handles=handles, store=store)
         except ProgNotMigrated:
             raise
         except Exception:  # noqa: BLE001 — fail closed: a failed batch never fans out into N per-row reads
@@ -2381,7 +2381,7 @@ class Meta:
     #   id=engine-meta@sessions,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Read many session views from the index in chunks, with coverage and standing holders gathered once and the legs, close rows, every program's tenures and every session's primary Manager tenure read in one grouped read each (none per session, none per program); rows= projects a listing's already-read index rows without a second read (W4-E, Room.sessions_by_id). One session-kind catalog is hoisted for the whole batch, so its members cost no per-session stat. Non-fresh reads never cold-fetch missing ids. Fresh batches share OpenCode active and shell reads but fetch Claude and Antigravity cards individually for every requested id; unavailable backend evidence remains unknown. Fresh patches affect this answer only, not the SQLite index.,
+    #   comment=Batch session views with coverage, holders, legs and close rows gathered once; Conductor tenures are scoped to this cohort's distinct programs rather than the whole table. rows= reuses listing rows and one session-kind catalog serves the batch. Non-fresh reads never cold-fetch missing ids; fresh backend failures remain unknown and never write the index.,
     # ]
     def sessions(self, ids, *, fresh: bool = False, rows: dict | None = None) -> dict[str, SessionView]:
         """``session(id)`` for each of ``ids`` at once, from the index: ``{id: SessionView}`` in the order asked. One
@@ -2406,7 +2406,7 @@ class Meta:
         # A batch spanning more than one program reads every program's tenures once (a grouped read), never one
         # index.tenures query per program as `_session_view`'s lazy fill would (P0 #3, 2026-12-10).
         programs = {r.get("program") for r in read.values() if r.get("program")}
-        by_prog = index.tenures_by_program(self.store) if programs else {}
+        by_prog = index.tenures_by_program(self.store, programs=programs) if programs else {}
         tenures = {p: by_prog.get(p, []) for p in programs}
         primary_tenures = self._primary_tenures_for(list(read))
         catalog = session_kinds.catalog()
@@ -3619,7 +3619,7 @@ class Meta:
                                     never_read=True)
                for name in FEEDS}
         if index.present(self.store):
-            held = index.cursors(self.store)
+            held = index.cursors(self.store, feeds=FEEDS)
             if "antigravity" not in held and any(name in held for name in FEEDS):   # its keeper predates the feed
                 out["antigravity"] = coverage_entry("not_offered",
                                                     why="this store's keeper predates the antigravity feed")

@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import time
 import base64
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 from ..store import (RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, RetentionStep,
                      step_retention_delete)
@@ -172,8 +172,15 @@ def cursor(store, feed: str) -> str | None:
 
 # ------------------------------------------------------------------ cursors and coverage
 
-def cursors(store) -> dict[str, dict]:
-    return {r["feed"]: dict(r) for r in _read(store, "SELECT * FROM meta_cursors")}
+def cursors(store, feeds=None) -> dict[str, dict]:
+    """Feed bookmarks, optionally restricted to the named cohort rather than every close cursor."""
+    wanted = None if feeds is None else tuple(dict.fromkeys(feeds))
+    if wanted == ():
+        return {}
+    sql = "SELECT * FROM meta_cursors"
+    if wanted is not None:
+        sql += f" WHERE feed IN ({','.join('?' * len(wanted))})"
+    return {r["feed"]: dict(r) for r in _read(store, sql, wanted or ())}
 
 
 def set_cursor(tx, feed: str, cursor, *, store_identity=None, state="ok", why=None, now=None) -> None:
@@ -483,13 +490,23 @@ def tenures_for(store, program: str) -> list[dict]:
                "ORDER BY (state = 'open') DESC, number, sub_ordinal", (f"program:{program}",))]
 
 
-def tenures_by_program(store) -> dict[str, list[dict]]:
-    """Every program's Conductor tenures grouped by that handle, each in ``tenures_for()``' order, from one read."""
+def tenures_by_program(store, programs: Collection[str] | None = None) -> dict[str, list[dict]]:
+    """Conductor tenures grouped by program, optionally reading only the requested session cohort."""
     out: dict[str, list[dict]] = {}
+    wanted = None if programs is None else tuple(dict.fromkeys(programs))
+    if wanted == ():
+        return out
     if not _has_table(store, "seats_tenures"):
         return out
-    for r in _read(store, "SELECT * FROM seats_tenures WHERE role='conductor' AND scope LIKE 'program:%' "
-                          "ORDER BY scope, (state = 'open') DESC, number, sub_ordinal"):
+    sql = "SELECT * FROM seats_tenures WHERE role='conductor'"
+    args = ()
+    if wanted is None:
+        sql += " AND scope LIKE 'program:%'"
+    else:
+        sql += f" AND scope IN ({','.join('?' * len(wanted))})"
+        args = tuple(f"program:{p}" for p in wanted)
+    sql += " ORDER BY scope, (state = 'open') DESC, number, sub_ordinal"
+    for r in _read(store, sql, args):
         item = _tenure_row(r)
         if item.get("program"):
             out.setdefault(item["program"], []).append(item)

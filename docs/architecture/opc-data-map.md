@@ -215,7 +215,13 @@ flowchart LR
 
 Every star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session
 name, note and saved/recent view lives in `engine.sqlite3` `mark_*` through ONE `MarkStore`
-(writes) and `Room` (reads). The Library `app-marks/` documents, `round-reads/`,
+(writes) and `Room` (reads). Mark mutations emit `MARK_EVENT_KINDS` in the same transaction:
+`mark.changed`, `mark.note_changed`, `mark.view_changed`, `mark.tag_def_changed` and
+`mark.meta_changed`, with `subject = domain_kind:entity_id`; these are record-only notifications,
+not inbox news. `Store.last_tx_event_id` becomes visible only after the outer commit, including
+nested effects, and is `None` after rollback or an event-free write. `MarkStore.last_event_id`
+exposes it; `SessionPins.last_event_id` retains each calling thread's own commit.
+The Library `app-marks/` documents, `round-reads/`,
 `item-favorites/` and `app-marks/recovery/` are one-time import inputs only
 (`oc.sh room mark import-legacy` → `parity` → `--archive-legacy`); the four co-residents
 (`program-cards/`, `program-seals.jsonl`, `seal-queue.json`, `first-messages.json`) are not part
@@ -507,7 +513,7 @@ flowchart LR
 | Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record | truth | `oc_launch`, `oc_registry`, Conductors, `oc_seal` |
 | Programs | `engine/engine.sqlite3` `meta_programs`, `meta_tenures`, `meta_legs`, `meta_sessions`, `meta_cursors` | one program / registry row / socket leg / session | rebuildable projection (read via read-only `Room` / `Store.reader` in `oc_meta.py` and `pane_room.py`, zero direct `meta_*` SQL in App readers) | `Meta.step` |
 | Listing summaries | `engine.sqlite3` `meta_program_summaries` (`meta.index`) | one program's listing summary, its semantic `coverage_fingerprint` and its dual-boundary `next_transition_at` | rebuildable (rebuilt by `Meta.step`; never migrated) | `Meta.step` / `engine/meta/index.py`; read by `Room.programs` only |
-| Events | `engine.sqlite3` `engine_events` (+ `engine_events_kind_id`) | one change-feed row (`program.changed`, `tenure.changed`, `prog.*`, `seat.*`) | durable change feed (RECORD_ONLY) | `Store.Tx.event`; read by `Room.changes` |
+| Events | `engine.sqlite3` `engine_events` (+ `engine_events_kind_id`) | one change-feed row (`program.changed`, `tenure.changed`, `prog.*`, `seat.*`, `MARK_EVENT_KINDS`) | durable change feed (mark notifications are RECORD_ONLY) | `Store.Tx.event`; read by `Room.changes` |
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` | one program policy / global or program look | truth after explicit legacy cutover | `Allocator` only; Room reads without migration |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
 | Programs | `engine/engine.sqlite3` `prog_records`, `prog_meta` | one program record (wait, milestone, stop, resume), one program's seal-ledger row, or one SealQueue entry / the cutover gate and queue counters | truth (6 lean kinds, CAS `version`, zero `json_extract`; `program-seals.jsonl` and `seal-queue.json` retired) | `ProgRecords` (sole `prog_*` writer); read by `ProgramCards`, `oc_seal_ledger`, `SealQueue`, `Room.seal*` and the pane witnesses |

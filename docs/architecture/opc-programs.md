@@ -274,7 +274,12 @@ from `prog_records(kind='seal')` behind its preserved public API.
 
 `[ap:HO3JKL]` §6.6's component diagram after `W4-E`: `Meta.step` materializes the per-program summaries, `Room`
 serves them read-only under the constant-SQL guard, and the three App followers read `Room.changes(kinds=…)` with
-zero request-thread drains.
+zero request-thread drains. `Room.programs` reads the optional handle-scoped seals on its own Store
+inside that same WAL snapshot, through `Meta._seals` → `WorkflowyRecords.seals` →
+`oc_seal_ledger.latest` → `ProgRecords.seals_latest`. Coverage reads only the registered feed
+cursors, session cohorts read only their programs' Conductor tenures, and a read-only
+`Room.session` shares one table census across schema probes. `oc_meta.open_meta` propagates
+an unavailable engine store instead of substituting an in-memory store.
 
 ```mermaid
 flowchart LR

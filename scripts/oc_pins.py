@@ -27,7 +27,7 @@ _PIN_KEY = re.compile(r'(?:program:[A-Z0-9]{6}|program:\[ap:[A-Z0-9]{6}\]'
 #   id=opc-history@SessionPins,
 #   slice_labels=opc-history,opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=The one Library star store accepts existing program and session keys including exact Antigravity host execution keys, without History ingestion. Persistence is the engine mark store only: mark_marks(kind='star') and mark_marks(kind='keep') through MarkStore, zero JSON, lock file or mark_files I/O (W5-A A3). Active pins alone reach readers; Clear/restar retains exact program entries, Keep never invents a star, and Undo never overwrites an active entry. apply_batch runs every per-key change inside one MarkStore transaction and answers exact prior/result entries plus the active set and revision. Display reads stay in-memory through the engine store; there is no cap, expiry, gate or confirmation.,
+#   comment=The one program/session star and Keep store over MarkStore, with no JSON or lock-file persistence. Every mutation preserves its return shape and captures a thread-local last_event_id before closing the store, so concurrent App writers can await their own committed Hub cursor. Clear retains program entries, restar restores them, Keep never invents a star and Undo never overwrites an active entry.,
 # ]
 class SessionPins:
     """Pins -> {pinned_at: epoch seconds[, mark: 'keep']}, shared across processes.
@@ -57,6 +57,12 @@ class SessionPins:
         self.clock = clock
         self.lock = threading.Lock()
         self._store = store
+        self._events = threading.local()
+
+    @property
+    def last_event_id(self) -> int | None:
+        """This calling thread's last mutation event; another HTTP writer cannot clobber it."""
+        return getattr(self._events, "last_event_id", None)
 
     @staticmethod
     def _check_key(key):
@@ -200,10 +206,12 @@ class SessionPins:
         return change
 
     def set(self, key, pinned=True):
-        """Star/unstar; program off/on restores every field, session off still clears."""
+        """Star/unstar and capture this thread's commit; program off/on restores every field."""
+        self._events.last_event_id = None
         self._check_key(key)
         with self.lock, self._marks() as ms:
-            self._apply_set(ms, key, pinned)
+            ms.batch(self._set_change(key, pinned))
+            self._events.last_event_id = ms.last_event_id
         return bool(pinned)
 
     def _mark_change(self, key, value):
@@ -214,21 +222,25 @@ class SessionPins:
 
     def mark(self, key, value):
         """Set ('keep') or remove (None) one existing pin's mark; returns False for a missing pin."""
+        self._events.last_event_id = None
         self._check_key(key)
         if value not in ('keep', None):
             raise ValueError("a pin mark is 'keep' or None")
         with self.lock, self._marks() as ms:
-            return self._apply_mark(ms, key, value)
+            result = ms.batch(self._mark_change(key, value))
+            self._events.last_event_id = ms.last_event_id
+            return result
 
     # @beacon[
     #   id=opc-history@SessionPins.apply_batch,
     #   slice_labels=opc-history,opc-marks,
     #   kind=ast,
-    #   comment=The marks layer's one promised batch: every per-key change (from _set_change/_mark_change) runs inside ONE MarkStore transaction, so the engine commits all of them or none. Answers per-key prior and result entries, the active wire-key entries and the stars revision, all read after the commit.,
+    #   comment=Every per-key pin change runs in ONE MarkStore transaction; after commit, captures the calling thread's last_event_id and returns unchanged per-key outcomes, active entries and route revision.,
     # ]
     def apply_batch(self, changes):
         """One transaction for every per-key change; answers each key's entry as read (prior) and as
         the batch left it (result), the document's active entries and its revision."""
+        self._events.last_event_id = None
         changes = list(changes)
         for key, _ in changes:
             self._check_key(key)
@@ -243,11 +255,13 @@ class SessionPins:
                 return outcomes
 
             outcomes = ms.batch(batch)
+            self._events.last_event_id = ms.last_event_id
             return {'published': True, 'outcomes': outcomes, 'entries': self._entries(ms),
                     'revision': ms.revision('stars')}
 
     def remove_many(self, keys):
         """Clear in ONE transaction, remembering whole program entries; return the removed entries."""
+        self._events.last_event_id = None
         keys = list(keys)
         for key in keys:
             self._check_key(key)
@@ -263,6 +277,7 @@ class SessionPins:
                     removed[key] = entry
 
             ms.batch(batch)
+            self._events.last_event_id = ms.last_event_id
         return removed
 
     def restore(self, entries):
@@ -271,6 +286,7 @@ class SessionPins:
         Returns the {key: entry} mapping actually restored: a key starred again before
         the undo is left exactly as it now is, so nothing newer is overwritten.
         """
+        self._events.last_event_id = None
         if not isinstance(entries, dict):
             raise ValueError('restore needs a {pin key: {pinned_at, ...}} mapping')
         prepared = {}
@@ -292,6 +308,7 @@ class SessionPins:
                     restored[key] = dict(entry)
 
             ms.batch(batch)
+            self._events.last_event_id = ms.last_event_id
         return restored
 
 

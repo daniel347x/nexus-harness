@@ -965,6 +965,7 @@ class Room:
         answer["ok"] = status in ("current", "stale") and record.get("policy") is not None
         return answer
 
+    # @beacon[
     #   id=engine-room@Room.prog_records,
     #   slice_labels=opc-room-api,opc-engine,opc-program-core,
     #   kind=ast,
@@ -1173,7 +1174,7 @@ class Room:
     #   id=engine-room@Room.programs,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=W4-E read-only O(page) program listing under ONE Store.read_snapshot: a semantic coverage_fingerprint and the event floor decide between (1) the unmaterialized/reset read-only batched Meta.programs fallback, also taken when the summary cursor is ahead of the engine_events head (including a truncated-empty journal), (2) a coverage-mismatch re-projection that never serves stale positive turn_live/holder/lifecycle and folds missing summary rows into its <=64-handle fresh set, and (3) the materialized keyset page with a <=64-handle zero-lag overlay (dirty prog and tenure events, due boundaries and missing summary rows recovered inside the ONE dirty UNION query) or a >64 batched fallthrough; running-first handle order, status/kind/sealed filters and opaque cursors are unchanged, and ProgNotMigrated answers prog_migration_pending.,
+    #   comment=Read-only O(page) program listing with scoped seals threaded through Meta and WorkflowyRecords on this SAME Store inside ONE read_snapshot. Coverage fingerprints and event bounds choose canonical re-projection or keyset summaries with dirty and due overlays; never serves stale positive lifecycle or holder facts, preserves filters and opaque cursors, and fails closed on migration.,
     # ]
     @_query
     def programs(self, *, running: bool = False, status: str | None = None, kind: str | None = None,
@@ -1196,12 +1197,9 @@ class Room:
             return self._answer(items=[], coverage=self.meta._listing(self.meta._coverage(now=float(self.clock()))))
         now = float(self.clock())
         try:
-            seals = self.meta._seals()
-            # W4-E: ONE read snapshot on the read-only store Room reads (the contract's single-snapshot protocol). A
-            # writable in-process store (test fixtures opening Room.over(store)) is read on its own connection, where a
-            # read transaction would only emit BEGIN into its trace; the answer is identical.
-            snapshot = self.store.read_snapshot() if getattr(self.store, "read_only", False) else nullcontext()
-            with snapshot:
+            # Seals and program summaries share this exact connection and WAL generation.
+            with self.store.read_snapshot():
+                seals = self.meta._seals(handles=wanted, store=self.store)
                 index_present = index.present(self.store)
                 coverage = self.meta._listing(self.meta._coverage(now=now))
                 if not index_present:
@@ -1467,9 +1465,10 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read one prefixed session (cc-, ses_, agy-) from Meta (indexed, cold, or fresh=True) with canonical lifecycle, phase, assessment, and unknown_coverage error when lifecycle or card is unknown; a readable card whose live process outlives an unknown work phase presents its orthogonal lifecycle (open) rather than unknown.,
+    #   comment=Read one prefixed session under the read-only table census so repeated schema probes share one catalog read; Meta supplies canonical lifecycle, phase and assessment, with unknown_coverage when lifecycle or card is unknown and orthogonal open lifecycle preserved for a readable live process.,
     # ]
     @_query
+    @_listing
     def session(self, sid: str, *, fresh: bool = False, index_only: bool = False) -> dict:
         _modes(fresh, index_only)
         view = self.meta.session(_sid(sid), fresh=fresh, index_only=index_only)

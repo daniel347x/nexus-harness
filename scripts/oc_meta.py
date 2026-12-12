@@ -50,21 +50,14 @@ def _at(ts) -> str:
 
 
 def open_meta(*, write: bool = False):
-    """Meta on the live store: reads fall back to memory when unavailable, never writers.
-
-    A source reader then retains its own reading. A writer must return its real
-    Store error, not report a successful change to a discarded memory store.
-    Seats only when it can read the holders without writing.
-    """
+    """Meta on the live store only; missing or unreadable state fails closed for readers and writers."""
     import sqlite3
     from engine.meta import Meta
     from engine.store import Store, StoreError
     try:
         store = Store.open() if write else Store.reader()
-    except (StoreError, sqlite3.Error, OSError):
-        if write:
-            raise
-        store = Store.memory()
+    except (sqlite3.Error, OSError) as error:
+        raise StoreError(f"engine store is unavailable: {error}") from error
     seats = None
     try:
         from engine.seats import Seats
