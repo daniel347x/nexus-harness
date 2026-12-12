@@ -18,10 +18,12 @@ import re
 import sqlite3
 import time
 from typing import Sequence
+import uuid
 
 from proc_witness import boot_id, witness_matches
 import session_card
 import session_ids
+from anchor_ids import ap_core
 from .meta import (Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, _SEALS_FAILED, calling_session, index,
                    program_data, records as record_kinds, rules, semantic_coverage_fingerprint,
                    sensitivity_program)
@@ -360,21 +362,24 @@ def _policy_data(program: str, record: dict, *, status: str, coverage: dict) -> 
 
 # W6-Engine-Typed: the handle shapes a company-facing question may carry (`[ap:CORE]`, a bare 6-char core, a 36-char
 # UUID or an 8–32 hex root_id prefix). Every other string — a directory slug, prose — names no program and is ignored.
-_SENSITIVITY_AP = re.compile(r"^\[ap:([A-Za-z0-9]{2,})\]$", re.I)
-_SENSITIVITY_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-_SENSITIVITY_PREFIX = re.compile(r"^[0-9a-fA-F]{8,32}$")
-_SENSITIVITY_CORE = re.compile(r"^[A-Za-z0-9]{6}$")
+# The shapes are read through the shared codecs and the stdlib's own UUID parser, never a local id regex (H19, C23).
+_HEX = frozenset("0123456789abcdef")
 
 
 def _sensitivity_kind(token: str) -> str | None:
     """One token's handle shape (``ap`` · ``uuid`` · ``prefix`` · ``core``), or None for a non-handle."""
-    if _SENSITIVITY_AP.fullmatch(token):
+    if token[:4].lower() == "[ap:" and token.endswith("]") and ap_core(token) == token[4:-1].upper():
         return "ap"
-    if _SENSITIVITY_UUID.fullmatch(token):
-        return "uuid"
-    if _SENSITIVITY_PREFIX.fullmatch(token):
+    if len(token) == 36 and token[8] == token[13] == token[18] == token[23] == "-":
+        try:
+            uuid.UUID(token)
+        except ValueError:
+            pass
+        else:
+            return "uuid"
+    if 8 <= len(token) <= 32 and all(character in _HEX for character in token.lower()):
         return "prefix"
-    if _SENSITIVITY_CORE.fullmatch(token):
+    if len(token) == 6 and token.isascii() and token.isalnum():
         return "core"
     return None
 

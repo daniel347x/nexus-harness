@@ -3336,11 +3336,18 @@ def test_w4e_bulk_room_listings_are_o1_sql(tmp_path, monkeypatch):
             assert_read_only(sql_small)
             assert_read_only(sql_large)
             _assert_constant(sql_small, sql_large, label)
-        # The unmaterialized fallback is a bulk listing too: no summaries, no cursor.
+        # The unmaterialized fallback is a bulk listing too: no summaries, no cursor. Since W6-Engine-Typed's
+        # meta.index Step 11 the materialization cursor is the ONE typed singleton's summaries_* columns, not the
+        # packed meta_cursors row a pre-Step-11 store carried, so the fixture clears both and the listing really
+        # takes the fallback on both worlds (it is a constant number of statements either way; only the branch
+        # differed while the typed cursor survived the old delete).
         for world in (small, large):
             with world.store.write("meta") as tx:
                 tx.execute("DELETE FROM meta_program_summaries")
                 tx.execute("DELETE FROM meta_cursors WHERE feed=?", (index.PROGRAM_SUMMARIES_CURSOR,))
+                if world.store.table_exists("meta_index_meta"):
+                    tx.execute("UPDATE meta_index_meta SET summaries_event_id=0, summaries_schema_version=0, "
+                               "summaries_coverage_fingerprint=NULL WHERE id=1")
         _, sql_small = trace_sql_count(small.room, calls_small["programs"])
         _, sql_large = trace_sql_count(large.room, calls_large["programs"])
         assert_read_only(sql_small)

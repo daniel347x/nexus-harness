@@ -159,8 +159,8 @@ HOLD_PAGES = 10              # pages of changed session rows the hold step reads
 CARD_BACKFILL = 8            # OpenCode rows without a card the writer observes per pass at most, newest first
 RUNTIMES = {"claude": "claude", "antigravity": "neon", "opencode": "opencode"}
 _CANONICAL_UUID = _re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-# W6-Engine-Typed: one bracketed Anchor Point handle (a program's, a job's, a SkyView's, a Brief's, a Project Map's)
-_AP_HANDLE = _re.compile(r"\[ap:[A-Za-z0-9]{2,}\]")
+# W6-Engine-Typed: every bracketed Anchor Point handle (a program's, a job's, a SkyView's, a Brief's, a Project
+# Map's) is read through H19's one codec, `anchor_ids.ap_core`, never a local regex (C23).
 
 
 class NoSuchProgram(LookupError):
@@ -1736,8 +1736,10 @@ class Meta:
                          expected_version: int | None = None) -> dict:
         """Write durable truth and project it onto ``meta_programs``; → the saved ``meta_program_truth`` row."""
         handle = rules.program_handle(program) or str(program)
-        if not _AP_HANDLE.fullmatch(handle):
+        core = ap_core(handle)
+        if core is None:
             raise ValueError(f"a program handle is a bracketed [ap:CORE], not {program!r}")
+        handle = f"[ap:{core}]"
         supplied = {"root_id": root_id, "sensitivity_class": sensitivity_class, "job_ap": job_ap,
                     "card_node_uuid": card_node_uuid, "working_notes_uuid": working_notes_uuid,
                     "skyview_ap": skyview_ap, "brief_ap": brief_ap, "project_map_ap": project_map_ap,
@@ -1748,10 +1750,10 @@ class Meta:
                 continue
             if value is not None:
                 if key in ("job_ap", "skyview_ap", "brief_ap", "project_map_ap"):
-                    found = _AP_HANDLE.fullmatch(str(value).strip())
-                    if not found:
+                    core = ap_core(str(value).strip())
+                    if core is None:
                         raise ValueError(f"{key} is one bracketed [ap:…] handle, not {value!r}")
-                    value = f"[ap:{found.group(0)[4:-1].upper()}]"
+                    value = f"[ap:{core}]"
                 elif key == "sensitivity_class":
                     if value not in ("standard", "company_restricted"):
                         raise ValueError(f"sensitivity_class is standard or company_restricted, not {value!r}")
@@ -1830,7 +1832,7 @@ class Meta:
             raise ValueError("result_input_uuid is a non-empty input id")
         if expected_seq is not None and (isinstance(expected_seq, bool) or not isinstance(expected_seq, int)):
             raise ValueError("expected_seq is the integer landing sequence")
-        if human_ap is not None and not _AP_HANDLE.fullmatch(str(human_ap).strip()):
+        if human_ap is not None and ap_core(str(human_ap).strip()) is None:
             raise ValueError(f"human_ap is one bracketed [ap:…] handle, not {human_ap!r}")
         record_kinds.ensure(self.store)
         index.ensure(self.store)

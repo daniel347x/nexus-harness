@@ -291,12 +291,11 @@ def primary_manager_session(*, room=None) -> str | None:
     data = answer.get("data") if isinstance(answer, dict) else None
     if not (isinstance(answer, dict) and answer.get("ok") and isinstance(data, dict) and data.get("session")):
         return None
-    match = re.search(r"Manager-Session-([0-9]+)(?:-([a-z]))?", str(data.get("title") or ""), re.I)
+    stamp = manager_session_ids.import_historical_title(data.get("title") or "")   # H19's one codec, no local regex
     sub_col = str(data.get("sub_ordinal") or "").strip().lower()
-    if match:
-        ordinal = int(match.group(1))
-        sub = (match.group(2) or "").lower() or sub_col
-        return f"{ordinal}-{sub}" if sub else str(ordinal)
+    if stamp is not None:
+        sub = stamp.sub_ordinal or sub_col
+        return f"{stamp.ordinal}-{sub}" if sub else str(stamp.ordinal)
     number = data.get("number")
     if number is not None:
         try:
