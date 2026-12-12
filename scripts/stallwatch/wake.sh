@@ -57,8 +57,13 @@ for row in view.get("sessions") or []:
         if isinstance(sid, str):
             rejected.add(sid)
         continue
+    # `status` is OpenCode's live session status type (oc_running_accounts.build_running_json) and meets
+    # oc_view_now's tokens: busy/retry/recovering/starting are active turns. Legacy/fixture payloads say
+    # running/active/open. Everything else (bg-wait, idle, done, gone, attention, unknown) is waiting or
+    # dead, never a stall candidate -- and a rejected sid stays out of the room.json fallback below.
     status = str(row.get("status") or "")
-    if status and status not in ("running", "active", "starting", "open"):
+    if status and status not in ("busy", "retry", "recovering", "starting",
+                                 "running", "active", "open"):
         if isinstance(sid, str):
             rejected.add(sid)
         continue
