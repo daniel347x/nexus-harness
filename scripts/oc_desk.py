@@ -1633,10 +1633,10 @@ def _wait_for_proxy_turn_input(session: str, native_mid: str, *, deadline: float
                                result_text: list[str], poll_s: float = 0.5) -> int:
     """Wait for the turn answering ``native_mid`` and append only that turn's assistant reply text.
 
-    A later round never collects the previous round's words: the reply is taken strictly after the delivered
-    input and the turn is done only when the native owner says so (an unknown card falls back to the session's
-    active status, and running or waiting is never done). Returns 0 with the text appended, 2 at the deadline,
-    4 on attention, and raises ``oc_claude.SeatError`` when the session is gone."""
+    A later round never collects the previous round's words: OpenCode completion requires the closing idle
+    witness after the delivered input and before any later user input, not a cached card or an empty active map.
+    Claude and Antigravity use their exact input receipts. Returns 0 with the final non-empty reply appended,
+    2 at the deadline, 4 on attention, and raises ``oc_claude.SeatError`` when the session is gone."""
     import oc_backend
     import oc_claude
     if oc_backend.is_agy_handle(session):
@@ -1663,35 +1663,45 @@ def _wait_for_proxy_turn_input(session: str, native_mid: str, *, deadline: float
             time.sleep(min(poll_s, remaining))
     import oc_client
     import seat_turn
+    from engine.meta.opencode import outcome
     while True:
         msgs = oc_client.oc_messages(session)
         idx = next((i for i, message in enumerate(msgs)
                     if isinstance(message, Mapping) and message.get("id") == native_mid), None)
+        idle_msg = None
         if idx is not None:
             turn_asst = []
-            for message in msgs[idx + 1:]:
-                if oc_client.msg_type(message) == "user":
+            for idle_pos, message in enumerate(msgs[idx + 1:], start=idx + 1):
+                kind = oc_client.msg_type(message)
+                if kind == "user":
                     break
-                if oc_client.msg_type(message) == "assistant":
+                if kind == "assistant":
                     turn_asst.append(message)
+                if kind == "idle":
+                    idle_msg = message
+                    break
+            if idle_msg is not None:
+                ended, _error = outcome(msgs[:idle_pos + 1])
+                if ended in ("failed", "interrupted"):
+                    return oc_backend.EXIT_ATTENTION
+                if ended == "succeeded":
+                    for message in reversed(turn_asst):
+                        final = (oc_client.msg_text(message)
+                                 or _extract_oc_message_text(message) or "").strip()
+                        if final:
+                            result_text.append(final)
+                            return 0
+                    return oc_backend.EXIT_ATTENTION
+        if idle_msg is None:
             try:
                 turn = seat_turn.turn_end(session)
             except Exception:  # an unreadable card is unknown, never done
                 turn = None
             phase = getattr(turn, "phase", "unknown") if turn is not None else "unknown"
-            if phase == "unknown":
-                active = oc_client.oc_get("/api/session/active") or {}
-                busy = isinstance(active, Mapping) and session in active
-                phase = "running" if busy or not turn_asst else "done"
             if phase == "gone":
                 raise oc_claude.SeatError(f"proxy session {session} is gone")
-            if phase == "attention":
+            if phase == "attention" and (turn.evidence or {}).get("input_id") == native_mid:
                 return oc_backend.EXIT_ATTENTION
-            if phase == "done" and turn_asst:
-                final = (oc_client.msg_text(turn_asst[-1])
-                         or _extract_oc_message_text(turn_asst[-1]) or "").strip()
-                result_text.append(final)
-                return 0
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return 2
@@ -1702,7 +1712,7 @@ def _wait_for_proxy_turn_input(session: str, native_mid: str, *, deadline: float
 #   id=opc-memory@desk_ask_proxy,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Start or collect the run's Grill Me proxy from the typed desk_proxy_rounds and desk_proxy_answers rows through the existing memory launcher and backend-neutral wait owner: an exclusive claim commits the durable prompt text and the pre-minted native input identity before any host contact, a first round becomes dispatched only on a verified exact first-input receipt (a create-to-send kill is finished by oc_seat.finish_first_input and re-verified, an uncertain or unreadable receipt never resends), a collect on an already dispatched first round skips the claim and the launch and collects, a later round commits its rows and its one steer message in the same desk+msg transaction and its collect waits for that message's delivery and the turn answering its native input id so only that round's reply is recorded, and collect records the answers idempotently with zero writes on a repeat while every round scratch file stays display only.,
+#   comment=Start or collect the run's Grill Me proxy from the typed desk_proxy_rounds and desk_proxy_answers rows through the existing memory launcher and backend-neutral wait owner: an exclusive claim commits the durable prompt text and the pre-minted native input identity before any host contact, a first round becomes dispatched only on a verified exact first-input receipt (a create-to-send kill is finished by oc_seat.finish_first_input and re-verified, an uncertain or unreadable receipt never resends), a collect on an already dispatched first round skips the claim and the launch and collects, a later round commits its rows and its one steer message in the same desk+msg transaction and its collect waits for that message's delivery and native input completion (OpenCode's own closing idle witness) so only that round's final non-empty reply is recorded, and collect records the answers idempotently with zero writes on a repeat while every round scratch file stays display only.,
 # ]
 def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=None, wait=None,
                   db=None, live_turns=None, desk=None):
