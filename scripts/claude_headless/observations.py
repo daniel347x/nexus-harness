@@ -396,7 +396,7 @@ def watched_snapshot(host, target):
 #   id=opc@ObservationLedger,
 #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Durable observation inventory and intent/outcome ledger with exact retained input, task/run and process witnesses; compare semantic input identity without a retired event cursor so pre-cutover observations remain actionable. Existing keyed ownership, agenda, write-on-change inventory and terminal/readback reconciliation remain unchanged.,
+#   comment=Keep exact observation input, task, run and process evidence in the direct ledger, preserving keyed ownership, agenda and write-on-change reconciliation without conversation event cursors.,
 # ]
 class ObservationLedger:
     def __init__(self, host):
@@ -409,9 +409,7 @@ class ObservationLedger:
     def save(self, row, event):
         with self.store.batch():
             row['updated_at'] = time.time()
-            row['last_event_cursor'] = self.store.event(row['owner']['session'].removeprefix('cc-'),
-                row['owner']['generation'], event, {'observation_id': row['observation_id'],
-                                                   'status': row['status']})
+            row['last_event_cursor'] = None
             self.store.put('observations', '', row, row['observation_id'])
         return row
 

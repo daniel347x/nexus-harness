@@ -347,11 +347,11 @@ def reduce_antigravity(call, execution_id, *, record=None, page_size=200):
 #   id=opc-history@antigravity_session,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Project one stored Neon execution into its permanent History identity and program or parent links, preserving native clocks and source metadata for archival capture and live Manager memory.,
+#   comment=Project one stored Neon execution into its permanent History identity and program or parent links, preserving native clocks and source metadata for archival capture and live Manager memory. Pure display fields come from session_display without importing the pane.,
 # ]
 def antigravity_session(record):
     """One shared stored execution-to-session projection for History and live Manager memory."""
-    from claude_live import host_row_fields
+    from session_display import host_row_fields
     fields = host_row_fields(record)
     eid = record['execution_id']
     key, core = 'antigravity:' + eid, _core(record.get('program'))
@@ -1547,7 +1547,7 @@ def _room_names():
 #   id=opc-history@archive,
 #   slice_labels=opc-history,opc-host-callers,
 #   kind=ast,
-#   comment=Capture sweep seal and explicit archive runs census all runtimes through the source readers, with one 50-page Neon feed budget shared with the run's trim phase. Session display names come only from Room.marks(kind="name"), keyed by native UUID and failing closed pre-migration. Each feed page commits with its cursor; selected conversations use the existing reducer and idle cutoff. Publish sessions and units without replacing newer captures and defer publication-locked keys without waiting.,
+#   comment=Capture sweep seal and explicit archive runs census all runtimes through the source readers, with one 50-page Neon feed budget shared with the run's trim phase. Session display names come only from Room.marks(kind="name"), keyed by native UUID and failing closed pre-migration. Each feed page commits with its cursor; selected conversations use the existing reducer and idle cutoff. Publish sessions and units without replacing newer captures and defer publication-locked keys without waiting. Pure display fields come from session_display without importing the pane.,
 # ]
 def archive(con, selection, *, sources=None, telemetry=None, settings=None):
     """Archive selected Claude, OpenCode and committed Neon sources; defer only publication-locked keys."""
@@ -1617,7 +1617,7 @@ def archive(con, selection, *, sources=None, telemetry=None, settings=None):
     ledger = oc_seal_ledger.read()
     cutoff = now_ms() - selection.idle * 3600000 if selection.idle is not None else None
     names = _room_names()  # read only; never set/forget
-    from claude_live import host_row_fields
+    from session_display import host_row_fields
     child_links = sources.child_links()
 
     def save(row, reduced):

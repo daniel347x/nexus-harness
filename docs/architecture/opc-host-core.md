@@ -3,8 +3,7 @@
 **Beacon tags:** `opc-host-core`, `opc-claude-host-sessions`.
 The session lifecycle is detailed in [opc-claude-host-sessions.md](opc-claude-host-sessions.md);
 persistence, Syncer durability and cross-runtime retention in
-[opc-host-store.md](opc-host-store.md); and row projection/working-store
-retirement in [opc-rows.md](opc-rows.md).
+[opc-host-store.md](opc-host-store.md).
 This is the existing implementation, not a proposed isolation design.
 Paths below are relative to `scripts/claude_headless/` unless stated otherwise.
 
@@ -154,7 +153,7 @@ per-verb CPU or wall-time deadline in `Host.dispatch`.
 | Lifecycle | `Supervisor.run` sleeps one second between passes; `Supervisor.tick` visits live sessions and due agenda work. `Host.lifecycle_tick` drives `close_task.release_tick` on both runtimes, `Host.maintain_working_store`, bounded Neon backfill/observer ticks, and `collector.Collector.tick()` (card-change and deadline judgements over Claude and Neon, capped at 16 judgements/tick and 4 closes in flight, zero observing calls; no 180 s sweep). Card computation belongs to the separate publisher. |
 | Working-store maintenance | `Host.maintain_working_store` runs a cooperative 20 ms / 250-entry slice per 1 s `lifecycle_tick` on the core loop: fetches 61,440 B `SOCK_SEQPACKET` candidate/legacy pages from the Projector link in file mode (or scans inline), deletes obsolete legacy sets, retires closed-stream deltas (`Store.retire_stream_batch`), collects inline `row_parts`, and runs `Store.reclaim_pages(64)`. Batches use deferred durability under group sync (one `Syncer.durable()` fence per file-mode pass); individual SQLite/raw slices remain synchronous on the core thread. |
 | Forget | `Host.run_forgets` deletes up to 2,000 rows per batch across `FORGET_TABLES` (including `working_store`) with an adaptive 3 ms transaction target, yields eight loop turns, and removes files in an executor. Individual database work is still synchronous. |
-| Durability | Inline mode syncs synchronously. Group mode defers Neon record, offset and retained-raw writes to the existing `Syncer` round; spawn, prompt frames, ACP close and hook responses await durability. Acceptance reads end their snapshot and return their fence immediately to the Reader front, which holds fenced answers (bounded by `FENCED_MAX`) until `syncer.fence_covered` releases them (part 1 R8). See [opc-host-store.md](opc-host-store.md), [opc-rows.md](opc-rows.md) and the host manual. |
+| Durability | Inline mode syncs synchronously. Group mode defers Neon record, offset and retained-raw writes to the existing `Syncer` round; spawn, prompt frames, ACP close and hook responses await durability. Acceptance reads end their snapshot and return their fence immediately to the Reader front, which holds fenced answers (bounded by `FENCED_MAX`) until `syncer.fence_covered` releases them (part 1 R8). See [opc-host-store.md](opc-host-store.md) and the host manual. |
 
 These are code budgets and cadences, not measured latency guarantees.
 External observations must name the answering host's startup commit and their

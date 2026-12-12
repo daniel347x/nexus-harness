@@ -164,7 +164,7 @@ def resolve_unwritten(store, sid, generation, *, exiting=()):
 #   id=opc@build,
 #   slice_labels=opc-claude-host-sessions,opc-claude-restart,
 #   kind=ast,
-    #   comment=Rebuild the exact channel generation and same-boot settled span from direct stream, closed-input, pending-request and Workflowy control facts; retain engine-close continuation without an event-history lookup or input replay.,
+    #   comment=Rebuild the exact channel generation and same-boot settled span from direct stream, closed-input, pending-request and Workflowy control facts; retain engine-close continuation without an event-history lookup or input replay. Claude control facts are retained directly without lifecycle event writes.,
 # ]
 def build(host, record, alive):
     """Rebuild the one NativeSession on channels.attach: what the record holds stays, every other in-memory field
@@ -219,7 +219,6 @@ def build(host, record, alive):
                             or record.get('state') == 'input_closing'
                             or record.get('state_before_infrastructure_error') == 'input_closing'):
                         values['close'] = {'state': 'none', 'generation': generation}
-                        session.event('close_not_written', {'reason': 'no stdin_closed journal; nothing is reissued'})
                     if record.get('state_before_infrastructure_error') == 'input_closing':
                         # H1: a storage failure's release target is no close that never ended input either (147)
                         values['state_before_infrastructure_error'] = restored_state(
@@ -239,9 +238,6 @@ def build(host, record, alive):
             for iid in list(record.get('pending_escalations') or []):
                 if (store.incident(sid, iid) or {}).get('category') in UNADOPTED_INCIDENTS:
                     host.supervisor.resolve_incident(sid, iid, 'a later host took this generation over')
-            session.event('generation_adopted', {'pid': record.get('pid'), 'alive': alive,
-                'stdout_offset': process.stdout.offset, 'stderr_offset': process.stderr.offset,
-                'pending_native_requests': sorted(pending), 'pending_control_requests': controls})
     except BaseException:
         host.sessions.pop(sid, None)
         process.close_readers()
@@ -317,7 +313,7 @@ def abandon_controls(session, controls):
 #   id=opc@adoption.catch_up,
 #   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Holds Send from attach until the suffix read and permission answers are done, then one observation readback (or the launch's initialize for a process never initialized), pending controls uncertain and settings and Workflowy readiness restored. Protocol replies and readbacks only, never user input; adoption does not depend on any answer.,
+#   comment=Holds Send from attach until the suffix read and permission answers are done, then one observation readback (or the launch's initialize for a process never initialized), pending controls uncertain and settings and Workflowy readiness restored. Protocol replies and readbacks only, never user input; adoption does not depend on any answer. Claude control facts are retained directly without lifecycle event writes.,
 # ]
 async def catch_up(session, pending, controls):
     from .host import INITIALIZE_HOOKS
@@ -348,8 +344,7 @@ async def catch_up(session, pending, controls):
                 await session.verify_initial_settings()
             if session.record.get('workflowy_readiness_required') and not session.record.get('workflowy_ready'):
                 await session.wait_workflowy_tools()
-        session.event('adoption_caught_up', {'read_through': target})
     except (OSError, sqlite3.Error) as error:
         session.failed_storage(error)
     except Exception as error:
-        session.event('adoption_catch_up_failed', {'failure': type(error).__name__})
+        pass

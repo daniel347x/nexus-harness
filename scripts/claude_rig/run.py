@@ -13,11 +13,10 @@ clock pass at 1,000 and 100,000 finished records) is measured in-process by ``sc
 ``w1`` is the write-capacity run: ``--streaming`` sessions (150) streaming today's measured mix at about 15 frames a
 second each for ``--seconds`` (600), each sending a hook callback every few seconds and a permission request about
 half as often, while ``--idle`` sessions (10) take one Send a second. It measures what B1, B2 and B6 bound: every
-callback's round trip as the agent sees it (the host's 50 ms channel poll included) and the host's own decision time
-from the scratch store's events; every Send's acceptance; the longest single step on the host's thread (the host's
-own ``slow_steps``), its busy fraction, memory and CPU; and whether the write path keeps up (frames the agents wrote
-against frames the host indexed, and the backlog when streaming stops). Results land in ``--out`` as ``w1.json`` and
-``w1.md``.
+callback's round trip as the agent sees it (the host's 50 ms channel poll included); every Send's acceptance; the
+longest single step on the host's thread (the host's own ``slow_steps``), its busy fraction, memory and CPU; and
+whether the write path keeps up (the bytes the agents wrote against the bytes the host's stream ends record, and the
+backlog when streaming stops). Results land in ``--out`` as ``w1.json`` and ``w1.md``.
 
 The streams start together: every stream's Send goes out at once, one thread each, so full load holds for the whole
 window.
@@ -57,11 +56,10 @@ its script does (``callers.CallerProcesses``), so no caller's receive waits on a
 names exactly the bytes it measured (commit and tree hash in the result) and later edits cannot reach it; another
 branch's host (R1's, line B's) is measured by naming its ref. ``--host-scripts DIR`` runs a checkout's ``scripts``
 folder as it is on disk instead. The rig's own stand-in and host wrapper are copied into the scratch folder at start.
-``--reader on|off`` is the scratch host's start override of line B's Reader switch, ``--rows inline|file`` R1's rows
-mode (a tree without the Reader or the Projector ignores them). ``--split`` times every core step and every commit in
-wall and CPU time inside the rig's host (``host_main.Split``), so W1's report divides the thread's busy time into the
-commits' own sync, commit CPU, the host's raw fsyncs and the rest; every W1 also reports the mean step, CPU and WAL
-bytes per frame, frames per commit and checkpoints from the store's WAL-index header (``WalWatch``).
+``--reader on|off`` is the scratch host's start override of line B's Reader switch. ``--split`` times every core step
+and every commit in wall and CPU time inside the rig's host (``host_main.Split``), so W1's report divides the thread's
+busy time into the commits' own sync, commit CPU, the host's raw fsyncs and the rest; every W1 also reports the mean
+step, CPU and WAL bytes per frame, frames per commit and checkpoints from the store's WAL-index header (``WalWatch``).
 
 The rig never opens the live socket and never writes the live store: its host runs on a scratch root under
 ``$TMPDIR`` (ext4 through ``scripts/run_tests.sh``), refuses the live root, and every stand-in is one of its own
@@ -208,7 +206,6 @@ class Rig:
                 '--socket-path', str(socket_path), '--reports', str(self.reports),
                 '--host-scripts', str(self.host_scripts),
                 *(['--reader', self.args.reader] if getattr(self.args, 'reader', None) else []),
-                *(['--rows', self.args.rows] if getattr(self.args, 'rows', None) else []),
                 *(['--split'] if getattr(self.args, 'split', False) else []),
                 *(['--sync', self.args.sync] if getattr(self.args, 'sync', None) else []),
                 *(['--freeze-file', str(self.scratch / 'freeze.json')] if self.args.mode == 'powercut' else []),
@@ -289,36 +286,21 @@ class Rig:
         return (time.monotonic() - started) * 1000
 
     def progress(self):
-        """The newest event's sequence number (one index lookup): the samplers' progress reading. Never a scan while
-        measuring: a long read would hold a snapshot the host's checkpoints must wait for, which the live host,
-        whose store has no other reader, never meets."""
+        """The stdout bytes the host has indexed (the sum of its committed stream ends, one small-table read): the
+        samplers' progress reading. Never a scan while measuring: a long read would hold a snapshot the host's
+        checkpoints must wait for, which the live host, whose store has no other reader, never meets."""
         db = sqlite3.connect(f'file:{self.root / "host.sqlite3"}?mode=ro', uri=True, timeout=5)
         try:
-            return db.execute('SELECT MAX(seq) FROM events').fetchone()[0] or 0
+            return db.execute("SELECT COALESCE(SUM(end), 0) FROM stream_ends WHERE stream='stdout'").fetchone()[0]
         finally:
             db.close()
 
-    def indexed_frames(self):
-        """Frames the host has indexed, read from the scratch store read-only (never the live one): a whole scan of
-        the events, so only once the measuring is over."""
+    def indexed_bytes(self):
+        """Stdout bytes the host has durably indexed (the sum of its stream ends), read from the scratch store
+        read-only (never the live one): the whole stream-end set, so only once the measuring is over."""
         db = sqlite3.connect(f'file:{self.root / "host.sqlite3"}?mode=ro', uri=True, timeout=5)
         try:
-            return db.execute("SELECT COUNT(*) FROM events WHERE kind='native_frame'").fetchone()[0]
-        finally:
-            db.close()
-
-    def decision_ms(self):
-        """The host's own time from reading a callback frame to its decision event (no poll, no stdin write)."""
-        db = sqlite3.connect(f'file:{self.root / "host.sqlite3"}?mode=ro', uri=True, timeout=30)
-        try:
-            out = {}
-            for kind in ('hook_decision', 'permission_decision'):
-                rows = db.execute(
-                    "SELECT d.time, f.time FROM events d JOIN events f ON f.seq = CAST(substr(json_extract(d.detail,"
-                    " '$.request_cursor'), instr(json_extract(d.detail, '$.request_cursor'), ':') + 1) AS INTEGER) "
-                    "WHERE d.kind=?", (kind,)).fetchall()
-                out[kind] = spread([(decided - read) * 1000 for decided, read in rows if decided and read])
-            return out
+            return db.execute("SELECT COALESCE(SUM(end), 0) FROM stream_ends WHERE stream='stdout'").fetchone()[0]
         finally:
             db.close()
 
@@ -647,7 +629,7 @@ def w1(rig):
         while not stop.is_set():
             entry = {'t': time.time(), **(proc(rig.host.pid) or {}), 'machine': machine()}
             try:
-                entry['newest_event'] = rig.progress()
+                entry['indexed_bytes'] = rig.progress()
             except sqlite3.Error:
                 pass
             samples.append(entry)
@@ -673,10 +655,10 @@ def w1(rig):
     threads_after, io_after, cpu_after = thread_stats(rig.host.pid), proc_io(rig.host.pid), proc(rig.host.pid)
     time.sleep(6)  # the agents rewrite their reports every 5 s: let the last stream lines land in them
     reports_at_end = rig.agent_reports()
-    indexed_at_end = rig.indexed_frames()
+    indexed_at_end = rig.indexed_bytes()
     catch_up_started = time.monotonic()
     while time.monotonic() - catch_up_started < 600:
-        if rig.indexed_frames() >= rig.agent_reports()['lines']:
+        if rig.indexed_bytes() >= rig.agent_reports()['bytes']:
             break
         time.sleep(1)
     rig.result['catch_up_s'] = round(time.monotonic() - catch_up_started, 3)
@@ -687,16 +669,16 @@ def w1(rig):
     rig.result.update({
         'streamed_s': round(streamed_s, 1), 'stream_sends_ms': spread(sends),
         'send_ms': spread([p for p in pings if p is not None]), 'send_failures': sum(p is None for p in pings),
-        'agents': reports, 'frames_written_at_end': reports_at_end['lines'], 'frames_indexed_at_end': indexed_at_end,
-        'frames_per_s_written': round(reports_at_end['lines'] / streamed_s, 1),
-        'frames_per_s_indexed': round(indexed_at_end / streamed_s, 1),
+        'agents': reports, 'bytes_written_at_end': reports_at_end['bytes'], 'bytes_indexed_at_end': indexed_at_end,
+        'bytes_per_s_written': round(reports_at_end['bytes'] / streamed_s, 1),
+        'bytes_per_s_indexed': round(indexed_at_end / streamed_s, 1),
         'host': {'samples': samples[-1:] and samples[-1], 'rss_mb_max': max((s.get('rss_mb', 0) for s in samples),
                  default=None), 'cpu_s': (samples[-1].get('cpu_s', 0) - samples[0].get('cpu_s', 0)) if samples else None,
                  'cpu_fraction': round((samples[-1].get('cpu_s', 0) - samples[0].get('cpu_s', 0))
                                        / max(1e-9, samples[-1]['t'] - samples[0]['t']), 3) if len(samples) > 1 else None},
         'slow_steps': after.get('slow_steps'), 'verbs': after.get('verbs'),
         'loop_lag_ms_max_60s': (after.get('load') or {}).get('loop_lag_ms_max_60s'),
-        'decision_ms': rig.decision_ms(), 'machine': load_note(samples), 'timeline': samples})
+        'machine': load_note(samples), 'timeline': samples})
     rig.result['window'] = window(before, window_health, window_start)
     frames = reports_at_end['lines'] - lines_before  # every line the stand-ins wrote while measured
     cpu_s = (cpu_after or {}).get('cpu_s', 0) - (cpu_before or {}).get('cpu_s', 0)
@@ -716,8 +698,6 @@ def w1(rig):
         rig.result['split']['record_cost'] = record_cost(rig.root)
     if window_health.get('sync') is not None:  # R2's own account (mode, cycles, log and raw syncs, lag), R2.10 item 6
         rig.result['sync'] = {'start': before.get('sync'), 'end': window_health['sync']}
-    if window_health.get('rows_projection') is not None:  # R1's own account (mode, Projector, lag), R1.9 item 6
-        rig.result['rows_projection'] = {'start': before.get('rows_projection'), 'end': window_health['rows_projection']}
     steps = after.get('slow_steps') or {}
     longest = rig.result['window']['longest_step_ms']
     rig.result['budgets'] = {
@@ -818,12 +798,11 @@ def report(result):
              f"{result.get('streamed_s')} s; idle {result['args'].get('idle')}; streams started together: "
              f"{started.get('count')} accepted between {started.get('first_accepted_s')} s and "
              f"{started.get('last_accepted_s')} s",
-             f"- frames written {result.get('frames_written_at_end')} ({result.get('frames_per_s_written')}/s) · "
-             f"indexed by the end {result.get('frames_indexed_at_end')} ({result.get('frames_per_s_indexed')}/s) · "
+             f"- bytes written {result.get('bytes_written_at_end')} ({result.get('bytes_per_s_written')}/s) · "
+             f"indexed by the end {result.get('bytes_indexed_at_end')} ({result.get('bytes_per_s_indexed')}/s) · "
              f"catch-up after streaming stopped {result.get('catch_up_s')} s",
              f"- B1 hook callback round trip (agent) {result['agents']['hook_ms']} · permission "
              f"{result['agents']['permission_ms']}",
-             f"- host decision time {result.get('decision_ms')}",
              f"- B2 Send accepted {result.get('send_ms')} (failures {result.get('send_failures')})",
              f"- B6 longest step in the streaming window {budgets.get('B6_longest_step_ms')} ms · steps over 50 ms "
              f"in the window {(result.get('window') or {}).get('stalls_over_50ms')} · thread busy in the window "
@@ -841,8 +820,6 @@ def report(result):
                      f"({path.get('wal_frames')} pages of {path.get('page_size')} B) · checkpoints: "
                      f"{path.get('log_restarts')} log restarts, {path.get('checkpoint_passes')} backfill passes · host "
                      f"writes {path.get('host_wchar_per_frame')} B a frame")
-    if result.get('rows_projection'):
-        lines.append(f"- rows projection (R1): {json.dumps(result['rows_projection'].get('end'))}")
     split = result.get('split')
     if split:
         part, main = split.get('of_busy') or {}, split.get('main_thread') or {}
@@ -919,7 +896,8 @@ def crash(rig, power=False):
     host started on the same root; ``powercut`` also kills every stand-in and cuts the files back (``cut_back``).
     Counted after the restart, from the stand-ins' stdin logs and the scratch store read-only: Sends acknowledged
     without a receipt, message UUIDs and callback answers delivered twice, acknowledged Sends never delivered,
-    callbacks left unanswered, and frames indexed against frames written (crash) or the store's integrity (powercut)."""
+    callbacks left unanswered, and the stream ends the store records against the bytes the stand-ins wrote (crash) or
+    the store's integrity (powercut)."""
     args, result = rig.args, rig.result
     rig.start_host()
     streaming, _ = rig.launch(args.streaming, 'stream')
@@ -996,7 +974,7 @@ def crash(rig, power=False):
         remaining = max(0.0, args.seconds - (time.time() - killed_at)) + 10
         time.sleep(remaining)  # the streams run to their end through the restart, then their results land
         deadline = time.monotonic() + 600
-        while time.monotonic() < deadline and rig.indexed_frames() < rig.agent_reports()['lines']:
+        while time.monotonic() < deadline and rig.indexed_bytes() < rig.agent_reports()['bytes']:
             time.sleep(2)
     time.sleep(6)  # the agents rewrite their reports every 5 s
     result['verdict'] = crash_verdict(rig, acknowledged, killed_at, power)
@@ -1045,10 +1023,11 @@ def crash_verdict(rig, acknowledged, killed_at, power):
                                    'pending_recovery': record.get('pending_recovery')}})
         integrity = db.execute('PRAGMA quick_check').fetchone()[0] if power else None
         epoch = db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()
-        indexed = db.execute("SELECT COUNT(*) FROM events WHERE kind='native_frame'").fetchone()[0]
+        indexed = db.execute("SELECT COALESCE(SUM(end), 0) FROM stream_ends "
+                             "WHERE stream='stdout'").fetchone()[0]
     finally:
         db.close()
-    written = sum(r.get('lines', 0) for r in reports.values())
+    written = sum(r.get('bytes', 0) for r in reports.values())
     out = {'acknowledged_sends': len(acknowledged), 'acknowledged_without_receipt': missing_receipt,
            'acknowledged_never_delivered': sum(1 for _, mid in acknowledged if mid not in delivered),
            'never_delivered_receipts': undelivered, 'receipts_of_acknowledged': receipts,
@@ -1060,7 +1039,7 @@ def crash_verdict(rig, acknowledged, killed_at, power):
     if power:
         out['quick_check'] = integrity
     else:
-        out.update(frames_written=written, frames_indexed=indexed, frames_equal=indexed >= written)
+        out.update(bytes_written=written, bytes_indexed=indexed, bytes_equal=indexed >= written)
     return out
 
 
@@ -1091,7 +1070,7 @@ def sampler(rig, samples, stop, every=5, extra=None):
         while not stop.is_set():
             entry = {'t': time.time(), **(proc(rig.host.pid) or {}), 'machine': machine()}
             try:
-                entry['newest_event'] = rig.progress()
+                entry['indexed_bytes'] = rig.progress()
             except sqlite3.Error:
                 pass
             if extra is not None:
@@ -1132,8 +1111,7 @@ def quiet(rig, ctx, questions=False):
         attempt(lambda: probe.call(client, 'quiet', 'state', execution_id=eid))
         attempt(lambda: probe.call(client, 'quiet', 'get_context_usage', execution_id=streamer[0],
                                    generation=streamer[1]))
-        attempt(lambda: probe.call(client, 'quiet', 'rows_changed', execution_id=streamer[0], scope='main',
-                                   since_changed=0, after_seq=-1, limit=100))
+        attempt(lambda: probe.call(client, 'quiet', 'inputs', execution_id=streamer[0], limit=100))
     for _ in range(3):
         attempt(lambda: probe.walk(client, 'quiet', 'live', summary=True, live=True))
         attempt(lambda: probe.walk(client, 'quiet', 'managers', summary=True, role='Manager'))
@@ -1202,7 +1180,7 @@ def storm(rig, ctx):
     time.sleep(6)  # the agents rewrite their reports every 5 s
     reports = rig.agent_reports()
     catch_up = time.monotonic()
-    while time.monotonic() - catch_up < 600 and rig.indexed_frames() < rig.agent_reports()['lines']:
+    while time.monotonic() - catch_up < 600 and rig.indexed_bytes() < rig.agent_reports()['bytes']:
         time.sleep(1)
     stop.set()
     sampling.join(10)
@@ -1328,7 +1306,7 @@ def report_full(result):
              f"{result['args'].get('idle')} taking a Send a second, callers {s.get('callers')}",
              f"- machine during the storm: load average {load.get('loadavg1_mean')} (max {load.get('loadavg1_max')}) · all "
              f"cores busy {load.get('cores_busy_mean')} (max {load.get('cores_busy_max')}) of {load.get('cores')}",
-             f"- frames written {(s.get('agents') or {}).get('lines')} · catch-up after the storm {s.get('catch_up_s')} s",
+             f"- bytes written {(s.get('agents') or {}).get('bytes')} · catch-up after the storm {s.get('catch_up_s')} s",
              '', '## Budgets', '']
     for key, value in budgets.items():
         lines.append(f'- **{key}** {json.dumps(value)}')
@@ -1352,8 +1330,8 @@ def report_full(result):
 
 # --- B10: the Reader stopped, frozen, flooded and fed slow and abandoned callers under the whole load -----------------
 B10_CASES = ('baseline', 'stopped', 'frozen', 'flooded', 'slow_and_abandoned')  # the phases B1, B2 and B6 must hold in
-FLOOD = {'method': 'replay', 'params': {'limit': 100}}     # line B's own storm packet (test_claude_reader_failures.py)
-SLOW = {'method': 'replay', 'params': {'limit': 500}}      # and its large reply, which a slow caller never reads
+FLOOD = {'method': 'list', 'params': {'live': True, 'summary': True, 'paged': True, 'limit': 100}}  # a full page of live cards
+SLOW = {'method': 'list', 'params': {'live': True, 'paged': True, 'limit': 100}}  # its largest reply, which a slow caller never reads
 
 
 def wal_bytes(root):
@@ -1432,11 +1410,9 @@ def mix_callers(rig, ctx):
 
 # --- B3-B5 at the host (§11: "99th percentile at the host unless said otherwise"; line F leg 9) ------------------------
 # The kinds B3-B5 bound, by the host's stage kinds (the request's verb): B3 one session, a count, a newest value; B4
-# the live set as cards; B5 any page of up to 100 rows (a v1 page, a question page, a changes page, a conversation's
-# rows_changed page of 100).
+# the live set as cards; B5 any page of up to 100 rows (a v1 page, a question page, a changes page).
 AT_HOST = (('state', 'B3', 10), ('session', 'B3', 10), ('seat_facts', 'B3', 10), ('quota', 'B3', 10),
-           ('live', 'B4', 50), ('list', 'B5', 50), ('inventory', 'B5', 50), ('changes', 'B5', 50),
-           ('rows_changed', 'B5', 50))
+           ('live', 'B4', 50), ('list', 'B5', 50), ('inventory', 'B5', 50), ('changes', 'B5', 50))
 
 
 class AcceptProbe:
@@ -2035,7 +2011,7 @@ def b10_storm(rig, ctx, kit, door=None):
     rig.remember_reader(final)
     reports = rig.agent_reports()
     catch_up = time.monotonic()
-    while time.monotonic() - catch_up < 600 and rig.indexed_frames() < rig.agent_reports()['lines']:
+    while time.monotonic() - catch_up < 600 and rig.indexed_bytes() < rig.agent_reports()['bytes']:
         time.sleep(1)
     answers, probed, costs = agent_answers(rig), probe.entries(), unit_costs(rig.result.get('quiet'))
     accepted = []
@@ -2055,7 +2031,7 @@ def b10_storm(rig, ctx, kit, door=None):
                                                        ('state', 'queued', 'running', 'sending', 'held', 'in_flight')},
                                   'reader_after_30s': {key: late_reader.get(key) for key in
                                                        ('state', 'queued', 'running', 'sending', 'held', 'in_flight')}},
-        'reader_final': final.get('reader'), 'agents': reports, 'frames_indexed': rig.indexed_frames(),
+        'reader_final': final.get('reader'), 'agents': reports, 'bytes_indexed': rig.indexed_bytes(),
         'catch_up_s': round(time.monotonic() - catch_up, 3), 'stream_sends_ms': spread(stream_sends),
         'callers': callers.counts(), 'by_kind': summarize(callers.calls, until=out['window_end']),
         'machine': load_note(samples), 'rss_mb_max': max((s.get('rss_mb', 0) for s in samples), default=None),
@@ -2153,7 +2129,7 @@ def report_b10(result):
     lines = [f"# Rig b10 · {time.strftime('%Y-%m-%d %H:%M', time.localtime(result['started_at']))}", '',
              f"- host measured: {tree.get('ref') or tree.get('scripts')} · commit {tree.get('commit')} · tree "
              f"{tree.get('tree') or ('dirty' if tree.get('dirty') else 'clean')} · Reader start override "
-             f"{result['args'].get('reader')} · rows {result['args'].get('rows')} · sync {result['args'].get('sync')}",
+             f"{result['args'].get('reader')} · sync {result['args'].get('sync')}",
              f"- history {(result.get('clone') or {}).get('written')} records · cold start {cold.get('start_s')} s · the "
              f"Catalog's first build {cold.get('first_build_s')} s · live {(result.get('live') or {}).get('count')} "
              f"{(result.get('live') or {}).get('roles')}",
@@ -2680,7 +2656,7 @@ def report_reader(result):
     tree, load = result.get('host_tree') or {}, result.get('machine') or {}
     lines = [f"# Rig reader · {time.strftime('%Y-%m-%d %H:%M', time.localtime(result['started_at']))}", '',
              f"- host measured: {tree.get('ref') or tree.get('scripts')} · commit {tree.get('commit')} · tree "
-             f"{tree.get('tree') or ('dirty' if tree.get('dirty') else 'clean')} · rows {result['args'].get('rows')} · "
+             f"{tree.get('tree') or ('dirty' if tree.get('dirty') else 'clean')} · "
              f"sync {result['args'].get('sync')} · the Reader on, profiled inside (host_main.ReaderProfile)",
              f"- history {(result.get('clone') or {}).get('written')} records · cold start "
              f"{(result.get('cold') or {}).get('start_s')} s · first build {(result.get('cold') or {}).get('first_build_s')} s"
@@ -2774,7 +2750,6 @@ def main(argv=None):
     parser.add_argument('--live', type=int, default=500, help='full: stand-ins launched')
     parser.add_argument('--callers', type=int, default=200, help='full, b10: callers replaying the mix (callers.MIX)')
     parser.add_argument('--rss-cap-mb', type=float, default=24000, help="full: stop the storm if the host's RSS passes this")
-    parser.add_argument('--rows', choices=('inline', 'file'), default=None, help="R1's rows mode for the scratch host")
     parser.add_argument('--sync', choices=('inline', 'group'), default=None, help="R2's sync mode for the scratch host")
     parser.add_argument('--kill-after', type=float, default=20, help='crash, powercut: seconds of streaming before the kill')
     parser.add_argument('--senders', type=int, default=4, help='crash, powercut: threads sending to the idle sessions')

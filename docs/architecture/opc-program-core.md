@@ -5,7 +5,7 @@
 authored work state and local database projections, and the lifecycle facts Program
 Core records about a session (its lifetime class, its claims, its close and its
 forgetting). Native execution and reaping remain separate: see
-[seat lifecycle](opc-seat-lifecycle.md) and [durable conversation rows](opc-rows.md).
+[seat lifecycle](opc-seat-lifecycle.md).
 
 Grounded against committed companion `origin/main` `a0cbe1d4` (including the lifecycle
 projection, orthogonal assessment, fail-closed `Room.holds`, read-only `Room` facade,

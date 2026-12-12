@@ -1,6 +1,6 @@
 # Manager launch, conversation and sub-session architecture
 
-Beacon topics: `opc-manager`, with the existing `opc-pane`, `opc-rows`,
+Beacon topics: `opc-manager`, with the existing `opc-pane`,
 `opc-claude-seats`, `opc-seat-lifecycle`, `opc-conversation`, `opc-history`
 and `opc-memory` topics for their deeper concerns.
 

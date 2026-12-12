@@ -177,7 +177,7 @@ class QuotaWake:
     #   id=opc@QuotaWake.control_episode,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Synchronously journals an exact notice's operator defer/cancel and authority with its original deadline; blocks pre-admission notice tasks without cancelling reconnect or an admitted Send and returns the retained record/display/exact receipt.,
+    #   comment=Persist operator defer or cancel and its authority, original deadline and exact receipt in the quota record; stop only pre-admission tasks without a separate conversation event.,
     # ]
     def control_episode(self, episode: str, action: str, authority: str):
         """Stop this alarm, not its obligations or an already admitted Manager input.
@@ -208,8 +208,6 @@ class QuotaWake:
                            'original_due_at': original_due, 'previous_status': record['status'],
                            'message_uuid': record['message_uuid'], 'recipient': record.get('recipient'),
                            'send_admitted': receipt is not None}
-                control['event_cursor'] = self.store.event('', 0, 'quota_episode_control', control,
-                                                          arrival_time=control['at'])
                 history = [*(record.get('operator_controls') or []), control]
                 self.save(record, status=status, due_at=None, original_due_at=original_due,
                           delivery_status=record.get('delivery_status') or record['status'],

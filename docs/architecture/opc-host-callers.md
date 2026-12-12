@@ -1,7 +1,7 @@
 # Host callers and session-state readers
 
 - **Beacon tags:** `opc-host-callers`; related views: `opc-seat-lifecycle`,
-  `opc-engine`, `opc-manager`, `opc-history` and `opc-rows`.
+  `opc-engine`, `opc-manager` and `opc-history`.
 - **Scope:** Existing clients of the Claude host and the three session runtimes,
   their polling owners, and stored reads separated from native boundary
   observation. H1 ([ap:NQ6Z23]) changes the host path, not these polling cadences.

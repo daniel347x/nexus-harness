@@ -879,7 +879,7 @@ def events_page(conn, execution_id, offset=0, limit=100):
 
 # @beacon[
 #   id=opc-manager@agy_reads.tool_step_read,
-#   slice_labels=opc-manager,opc-rows,opc-neon-host,
+#   slice_labels=opc-manager,opc-neon-host,
 #   kind=ast,
 #   comment=Read one committed tool step by agy_event_order identity index with its stored identity and bodies for the App snapshot seam: canonical original PreToolUse arguments when proved (a generation N1.1 retired reads them from its hooks.bin, else carries hookEvidence event_not_retained) and committed step output or its typed SHA-256-verified retained original without asserting model receipt. Combined 8 MiB body limit; synchronous stored evidence only on core or Reader.,
 # ]
@@ -1222,7 +1222,7 @@ SETTLED_CONTROL = ('responded',)  # an answered ACP request; a request with no r
 
 # @beacon[
 #   id=opc-neon-host@agy_reads.closure_bound,
-#   slice_labels=opc-neon-host,opc-rows,opc-stores,
+#   slice_labels=opc-neon-host,opc-stores,
 #   kind=ast,
 #   comment=Compute a Neon execution's generation closure bound from its stored card only: a current card (published, not owed, not writer.behind or stalled) of generation G returns G when closed_with_proof holds and G-1 otherwise; a tombstone or non-current card returns None. Monotone as generations grow.,
 # ]

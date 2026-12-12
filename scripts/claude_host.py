@@ -21,7 +21,7 @@ from memory_cap_host import host_argv
 STATUS_METHODS = frozenset({
     'health', 'state', 'list', 'receipt', 'control_receipt', 'recoveries',
     'incident', 'get_settings', 'get_context_usage', 'context_status', 'inputs', 'background_task_input', 'program_activity',
-    'replay', 'raw', 'raw_frames', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
+    'raw', 'raw_frames',
     'observations', 'observer_inventory', 'observer_switch_inventory', 'observer_recoveries',
     'observer_retirement', 'mcp_status', 'quota_checks', 'account_status', 'load',
     # The six questions (contract rev 1 §4) only read.

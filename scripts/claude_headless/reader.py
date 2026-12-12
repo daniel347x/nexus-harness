@@ -89,9 +89,8 @@ from .wire import write_packet
 # the core.
 QUESTIONS = frozenset(('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts'))
 READER_VERBS = QUESTIONS | frozenset((
-    'list', 'state', 'program_activity', 'receipt', 'inputs', 'background_task_input', 'replay', 'raw', 'raw_frames',
-    'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics', 'incident', 'recoveries', 'quota_checks',
-    'working_store_status'))
+    'list', 'state', 'program_activity', 'receipt', 'inputs', 'background_task_input', 'raw', 'raw_frames',
+    'incident', 'recoveries', 'quota_checks'))
 # Answered from the Catalog's cards (§2: the live fields ride on them): handed off only once a Catalog is attached.
 CATALOG_VERBS = QUESTIONS | frozenset(('list', 'state', 'program_activity'))
 # Part 1 R4 ([ap:NQ6Z23] §6 R4): the stored Neon reads, answered by agy_reads.answer on a worker's read-only connection.
@@ -610,7 +609,7 @@ def _preload():
 #   id=opc@reader.fork_parent,
 #   slice_labels=opc-claude-restart,opc-runtime-code,opc-host-core,
 #   kind=ast,
-#   comment=Preloads bound published-snapshot host modules and forks one single-threaded parent before Host opens its store. Later Reader, door and projector children inherit that fixed commit snapshot; descriptor cleanup and no-Reader fallback stay here.,
+#   comment=Preload bound published host modules and fork the single-threaded Reader parent before Store ownership; Reader and door children inherit this code snapshot without a Claude Projector child.,
 # ]
 def fork_parent(*, host_lock_fd=None, mode=None, queries=None):
     """Fork the fork parent now, before ``Host(...)`` opens the store, adopts locks or starts any thread.
@@ -1598,7 +1597,7 @@ class DoorLink(ChildLink):
 #   id=opc@reader.child,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=Item 69, 1: a second kind of child of the fork parent for another line (R1's projector.main), with the Reader's life: the entry must already be in memory (every host module is preloaded before the fork); answers its ChildLink, registered in serve_parts, or None on a core with no fork parent.,
+#   comment=Register an additional preloaded service child with the existing fork parent and serve lifecycle; no retired Claude Projector entry point is selected.,
 # ]
 def child(host, name, entry, *, comm, config=None, on_message=None, wanted=None):
     """Keep one more child of the fork parent alive for this core (item 69, 1). ``entry`` is ``'module:function'`` of
@@ -1714,9 +1713,8 @@ def read_store(root, db):
     store = Store.__new__(Store)
     store.root, store.db = Path(root), db
     store.identity = db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
-    store.depth, store.dirty, store.batch_high, store.seq_floor = 0, {}, 0, 0
-    store.synced, store.rows_writer, store.record_hook, store.commit_hook = set(), None, None, None
-    store._rows_counters, store.rows_changed, store.rows_deleted = None, set(), {}
+    store.depth, store.dirty = 0, {}
+    store.synced, store.record_hook, store.commit_hook = set(), None, None
     store.session_cache, store.unreadable_sessions, store.older_writer = None, {}, False
     return store
 
@@ -1752,7 +1750,7 @@ class _ReadCatalog:
 
 
 def read_host(store, config):
-    """The core's own read methods over the read-only store: ``Host.dispatch``, the row pages and the Catalog's
+    """The core's own read methods over the read-only store: ``Host.dispatch``, typed control reads and the Catalog's
     ``answer``, unbound, so every Reader verb runs exactly the core's code (its parameter handling and its errors
     included)."""
     Host = _host.Host
@@ -1762,11 +1760,6 @@ def read_host(store, config):
         dispatch = Host.dispatch
         inputs = Host.inputs
         background_task_input = Host.background_task_input
-        row_state = Host.row_state
-        rows = Host.rows
-        rows_changed = Host.rows_changed
-        row_witnesses = Host.row_witnesses
-        row_diagnostics = Host.row_diagnostics
 
     shim = ReadHost()
     shim.store, shim.changed = store, _NoWake()
@@ -1789,14 +1782,14 @@ def complete(work):
 #   id=opc@StatementBudget,
 #   slice_labels=opc-host-core,
 #   kind=ast,
-#   comment=Interrupts each read-only SQLite statement after the calibrated VM-step budget; this is not a request wall-clock timeout and does not preempt Python, encoding or durability waits.,
+#   comment=Interrupts each read-only SQLite statement after the calibrated VM-step budget; this is not a request wall-clock timeout and does not preempt Python, encoding or durability waits. Retired Claude conversation queries are not routed here.,
 # ]
 class StatementBudget:
-    """§6's cut on one read connection (item 69, 4: R1 applies it to the connection ``projector.open_read`` returns):
-    200 ms of one statement's own SQLite work, ``STATEMENT_STEPS`` counted from each statement's start, never a clock
-    (under a storm the workers trade the interpreter lock on every row: a 4 ms replay measured 408 ms of CPU and 3.5 s
-    of wall time here, while the scan the cut is for costs the same steps either way). ``arm()`` before a read;
-    ``check(error)`` raises StatementCut for a statement it interrupted."""
+    """Apply the existing per-statement SQLite work budget on a read-only query connection.
+
+    The limit is SQL work, not a request wall-clock timeout; Python encoding and durability
+    fences retain their own existing behavior.
+    """
 
     def __init__(self, db):
         self.steps, self.cut = 0, False
@@ -2044,7 +2037,7 @@ class _Conn:
                             if type(given.get(key)) in (int, float)}}
 
 
-HOLD_METHODS = frozenset(('session', 'changes', 'rows_changed'))
+HOLD_METHODS = frozenset(('session', 'changes'))
 
 
 class _Job:
@@ -2108,9 +2101,8 @@ def _since(reads, packet, conn):
 
 def _unchanged(method, result, since):
     """The deadline answer ``{changed: false, version}``: for a question, the version its ordinary answer (taken in
-    the same look) is complete through, the caller's next ``since``; for ``rows_changed``, the rows' stamp it waited
-    past."""
-    version = since if method == 'rows_changed' else result.get('version') if isinstance(result, dict) else None
+    the same look) is complete through, the caller's next ``since``."""
+    version = result.get('version') if isinstance(result, dict) else None
     return {'ok': True, 'result': {'changed': False, 'version': version,
                                   **({'writer': result['writer']} if method == 'changes' and
                                      isinstance(result, dict) and 'writer' in result else {})}}

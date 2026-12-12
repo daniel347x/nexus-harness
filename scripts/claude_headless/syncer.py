@@ -44,10 +44,10 @@ Two modes, chosen once per start from ``meta.sync_mode`` (absent: ``inline``):
   137(5)).
 
 A machine crash under group mode is known at the next start: ``meta.sync_run`` names the boot that ran group mode and
-a clean stop removes it; found with another boot id, ``meta.store_epoch`` rises by one, the next event's seq jumps
-1,000,000 past the newest and one incident tells Dan, before anything else attaches. After such a crash an event may
-name a channel byte that never reached the disk, one no acknowledgement depended on (R2.6 as amended by clarification
-105); its readers answer ``short-read``. A clean stop syncs every channel file read past its durable length, so none
+a clean stop removes it; found with another boot id, ``meta.store_epoch`` rises by one and an escalation tells Dan
+before anything else attaches. Claude has no conversation event allocation head. After such a crash a direct
+control reference may name a channel byte that never reached the disk, one no acknowledgement depended on
+(R2.6 as amended by clarification 105); its reader reports unavailable bytes. A clean stop syncs every channel file read past its durable length, so none
 is left after one. A cycle over 5 s reports lag without changing modes; worker death gets bounded recovery,
 then explicit unhealthy durability errors. Watch retirement never depends on that recovery.
 
@@ -581,18 +581,18 @@ def fence_covered(root, fence, *, db=None, boundary=_UNSET, shm=_UNSET, check_ru
 
 
 def _machine_crash(host, run, epoch):
-    """A boot other than the one that ran group mode: commits after its last completed cycle may be gone. Before
-    anything else: the epoch rises, no cursor handed out for a lost commit can name another event, one incident."""
+    """Raise the store epoch and retain one escalation after an unclean boot under group sync.
+
+    There is no Claude event allocation head to advance. Typed source references and the new
+    store epoch remain independent of the retired conversation journal.
+    """
     store = host.store
-    newest = store.event_head()
     epoch += 1
     with store.batch():
         store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (EPOCH_KEY, str(epoch)))
-    store.seq_floor = max(store.seq_floor, newest + SEQ_FLOOR_GAP)
-    # Its event takes the floor at once and commits it, so a crash before any other write still keeps the jump.
     host.supervisor.incident(None, 'group_sync_machine_crash', 'escalate', attention=True, sid='',
         key=f'store-epoch-{epoch}', detail={
-            'store_epoch': epoch, 'previous_run': run, 'events_resume_after': newest + SEQ_FLOOR_GAP,
+            'store_epoch': epoch, 'previous_run': run,
             'reason': 'the machine went down while the host ran group sync: commits after its last completed cycle '
                       'may be gone, none of them acknowledged',
             'execution_action': 'none; derived positions resync on the new store_epoch'})

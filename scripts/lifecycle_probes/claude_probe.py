@@ -355,8 +355,7 @@ class Sampler:
             if self.transcript:
                 self.tape.observe(self.transcript, "native transcript", self.epoch)
             stores = {}
-            for name in ("host.sqlite3", "host.sqlite3-wal", "host.sqlite3-shm",
-                         "rows.sqlite3", "rows.sqlite3-wal", "rows.sqlite3-shm"):
+            for name in ("host.sqlite3", "host.sqlite3-wal", "host.sqlite3-shm"):
                 path = self.root / name
                 try:
                     info = path.stat()
@@ -559,31 +558,30 @@ class Probe:
         raise TimeoutError("Turn observation expired; the session was left untouched")
 
     def row_counts(self) -> dict:
-        result = {}
-        for name in ("host.sqlite3", "rows.sqlite3"):
-            path = self.sampler.root / name
-            counts = {}
-            try:
-                with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2) as db:
-                    tables = db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-                    for (table,) in tables:
-                        quoted = '"' + table.replace('"', '""') + '"'
-                        columns = db.execute(f"PRAGMA table_info({quoted})").fetchall()
-                        if not any(column[1] == "sid" for column in columns):
-                            continue
-                        deadline = time.monotonic() + 2
-                        db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-                        try:
-                            counts[table] = db.execute(
-                                f"SELECT count(*) FROM {quoted} WHERE sid = ?",
-                                (self.sampler.sid.removeprefix("cc-"),)).fetchone()[0]
-                        except sqlite3.Error as error:
-                            counts[table] = {"unavailable": str(error)}
-                        finally:
-                            db.set_progress_handler(None, 0)
-            except sqlite3.Error as error:
-                counts["unavailable"] = str(error)
-            result[name] = counts
+        """The surviving host tables' row counts for the owned session, read-only from the host store."""
+        path = self.sampler.root / "host.sqlite3"
+        counts = {}
+        try:
+            with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2) as db:
+                tables = db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+                for (table,) in tables:
+                    quoted = '"' + table.replace('"', '""') + '"'
+                    columns = db.execute(f"PRAGMA table_info({quoted})").fetchall()
+                    if not any(column[1] == "sid" for column in columns):
+                        continue
+                    deadline = time.monotonic() + 2
+                    db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+                    try:
+                        counts[table] = db.execute(
+                            f"SELECT count(*) FROM {quoted} WHERE sid = ?",
+                            (self.sampler.sid.removeprefix("cc-"),)).fetchone()[0]
+                    except sqlite3.Error as error:
+                        counts[table] = {"unavailable": str(error)}
+                    finally:
+                        db.set_progress_handler(None, 0)
+        except sqlite3.Error as error:
+            counts["unavailable"] = str(error)
+        result = {path.name: counts}
         write_json(self.output / "session_row_counts.json", result)
         return result
 
@@ -708,18 +706,6 @@ class Probe:
             time.sleep(self.args.poll)
         raise TimeoutError("The owned process exit was not proved within the observation budget")
 
-    def replay_owned(self, session: str) -> list[dict]:
-        events, cursor = [], None
-        while True:
-            page = self.host("Owned Claude event evidence", "replay", execution_id=session,
-                             cursor=cursor, limit=500)["value"]
-            if not isinstance(page, dict):
-                raise RuntimeError("The owned event page was unavailable")
-            events.extend(page.get("events", []))
-            if not page.get("has_more"):
-                return events
-            cursor = page["cursor"]
-
     @staticmethod
     def lock_is_free(path: Path) -> bool:
         with path.open("rb") as stream:
@@ -734,7 +720,7 @@ class Probe:
     #   id=claude-probe@Probe.assert_close,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Measure L1 with two native Claude turns or continue saved evidence without resending inputs; keep the original baseline and census drain descriptor lock collection and retained-row checks, identify the installed claude_context_mcp.py helper within the owned census, then resume and close the new generation normally.,
+    #   comment=Measure L1 with two native Claude turns or continue saved evidence without resending inputs; keep the original baseline and census drain descriptor lock collection and retained state receipt and stored-input checks, identify the installed claude_context_mcp.py helper within the owned census, then resume and close the new generation normally.,
     # ]
     def assert_close(self) -> None:
         """L1: use two native input records, then the same close/retention/resume assertions in either observer leg."""
@@ -775,32 +761,26 @@ class Probe:
                    processes=before_close["processes"])
         self.close_owned(session)
         self.assert_closed_tree("First close", baseline)
-        events = self.replay_owned(session)
-        write_json(self.output / "assert_host_events.json", events)
-        kinds = {event.get("kind") for event in events}
-        self.check("Exit and drain witnesses are retained",
-                   {"process_exit", "process_drains_settled"} <= kinds, kinds=sorted(kinds))
-        rows = self.host("Rows retained after close", "rows", execution_id=session, limit=1)["value"] or {}
-        drains_through = max((int(event["cursor"].rsplit(":", 1)[1]) for event in events
-                              if event.get("kind") == "process_drains_settled"), default=0)
-        self.check("The retained row set is complete after close",
-                   rows.get("status") == "complete" and rows.get("source_complete") is True
-                   and drains_through > 0 and rows.get("built_through", 0) >= drains_through,
-                   status=rows.get("status"), source_complete=rows.get("source_complete"),
-                   built_through=rows.get("built_through"), drains_through=drains_through)
+        state = self.host("Owned post-close state", "state", execution_id=session)["value"] or {}
+        stored_inputs = self.host("Owned post-close stored inputs", "inputs", execution_id=session)["value"] or {}
+        write_json(self.output / "assert_host_state.json", {"state": state, "inputs": stored_inputs})
+        self.check("The closed generation is recorded as gone",
+                   state.get("owner") == "gone" and state.get("generation") == second.get("generation"),
+                   owner=state.get("owner"), generation=state.get("generation"))
+        retained = [item.get("id") for item in stored_inputs.get("inputs") or []]
+        self.check("Both inputs survive the close in the receipt index",
+                   stored_inputs.get("complete") is True
+                   and first.get("last_input_uuid") in retained
+                   and second.get("last_input_uuid") in retained,
+                   complete=stored_inputs.get("complete"), retained=retained[-10:],
+                   first=first.get("last_input_uuid"), second=second.get("last_input_uuid"))
         counts_after = self.row_counts()
-        self.check("Close preserves receipts results and conversation rows",
+        self.check("Close preserves receipts and results",
                    all(isinstance(counts_before.get(db, {}).get(table), int)
                        and counts_before[db][table] > 0
                        and isinstance(counts_after.get(db, {}).get(table), int)
                        and counts_after[db][table] >= counts_before[db][table]
-                       for db, table in (("host.sqlite3", "receipts"), ("host.sqlite3", "results")))
-                   and any(isinstance(counts_before.get(db, {}).get("rows"), int)
-                           and counts_before[db]["rows"] > 0 for db in counts_before)
-                   and all(isinstance(counts_after.get(db, {}).get("rows"), int)
-                           and counts_after[db]["rows"] >= value["rows"]
-                           for db, value in counts_before.items()
-                           if isinstance(value.get("rows"), int) and value["rows"] > 0),
+                       for db, table in (("host.sqlite3", "receipts"), ("host.sqlite3", "results"))),
                    before=counts_before, after=counts_after)
         self.check("The closed generation owner lock is free",
                    self.lock_is_free(self.sampler.root / session[3:] / "owner.lock"))
@@ -1150,7 +1130,7 @@ class Probe:
     #   id=claude-probe@Probe.run,
     #   slice_labels=opc-claude-seats,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Own the Claude lifecycle measurement entry: dispatch explicit L1 or isolated L5 assertions when requested, otherwise measure quick launch or native reattachment through idle follow-up and normal close with phase epochs process memory descriptors transcript and store evidence; never forget data or signal a native session.,
+    #   comment=Own the Claude lifecycle measurement entry: dispatch explicit L1 or isolated L5 assertions when requested, otherwise measure quick launch or native reattachment through idle follow-up and normal close with phase epochs process memory descriptors transcript and store evidence; never forget data or signal a native session. Closure evidence uses surviving state, inputs and receipts.,
     # ]
     def run(self) -> dict:
         """Run the requested assertion scenario or the original epoch-tagged owned lifecycle measurement."""
@@ -1205,17 +1185,10 @@ class Probe:
             for offset in self.args.post_close:
                 time.sleep(max(0, closed_at + offset - time.monotonic()))
                 self.checkpoint(f"After close at {offset:g} seconds")
-            replay, cursor = [], None
-            while True:
-                page = self.host("Owned host events", "replay", execution_id=self.sampler.sid,
-                                 cursor=cursor, limit=500)["value"]
-                if not isinstance(page, dict):
-                    break
-                replay.extend(page.get("events", []))
-                if not page.get("has_more"):
-                    break
-                cursor = page["cursor"]
-            write_json(self.output / "host_events.json", replay)
+            final_state = self.host("Final owned state", "state", execution_id=self.sampler.sid)
+            final_inputs = self.host("Final owned stored inputs", "inputs", execution_id=self.sampler.sid)
+            write_json(self.output / "host_state.json",
+                       {"state": final_state["value"], "inputs": final_inputs["value"]})
             final_health = self.host("Final host health", "health")["value"]
             final_census = self.census("After close census")
             final_sample = self.sampler.sample()

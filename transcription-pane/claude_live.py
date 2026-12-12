@@ -1,8 +1,8 @@
-"""Durable host projection and guarded Manager bridge beside native history.
+"""Registry authority beside native Claude history and retained Neon reads.
 
-Only summaries and immutable raw cursors survive a request. Browser handles never
-contain host cursors, paths or execution IDs. Only registered Manager authority can drive a turn;
-an ended registered Manager keeps a read-only archived authority for Refine and revalidation.
+ClaudeReader owns Claude conversation bodies and frozen native paths. Browser handles remain opaque.
+Only registered Manager authority can drive a turn; an ended registered Manager keeps read-only
+archived authority for Refine and revalidation.
 """
 from __future__ import annotations
 
@@ -43,9 +43,10 @@ from engine.store import EVENT_KINDS as _ENGINE_EVENT_KINDS  # noqa: E402
 # The host's own reconnect rule (stdlib only, never the host process): pane and host agree.
 from claude_headless.settlement import reconnect_blockers as host_reconnect_blockers  # noqa: E402
 from claude_headless.agy_delivery_evidence import result_frame  # noqa: E402
-from claude_headless import errors as host_errors, rows as host_rows  # noqa: E402
-from claude_headless.rows import (MemoryRows, RowProjector, frame_prose, join_status,
-                                  permitted, project_through, read_frame, scope_for)  # noqa: E402
+from claude_headless import errors as host_errors  # noqa: E402
+from session_display import (host_row_fields, normalize_agy_record, execution_uuid, execution_backend,
+                             canonical_uuid, is_agy_execution, _agy_url_epoch,
+                             _label, _display_role, _lineage, _seat_role)  # noqa: E402
 from claude_headless.context import timestamp_seconds  # noqa: E402
 from claude_headless.host import list_program, list_recency  # noqa: E402
 from claude_headless.catalog.rules import (in_window as host_in_window, is_kept as host_is_kept,
@@ -75,7 +76,6 @@ _SOURCE_LOSS_DIAGNOSTICS = frozenset((
     'malformed_frame', 'unknown_frame', 'source-limit',
     EVENT_NOT_RETAINED, RAW_UNAVAILABLE,
 ))
-_PROJECT_THROUGH_HAS_DOMAIN = 'domain' in inspect.signature(host_rows.project_through).parameters
 
 
 def _session_event_kinds() -> tuple[str, ...]:
@@ -94,49 +94,6 @@ def _valid_conductor_n(room_item) -> int | None:
             return value
     return None
 
-
-def _replay_complete(page, domain):
-    """Frozen schema-1 replay-coverage predicate (used before Host exports rows.replay_complete)."""
-    if not isinstance(page, dict):
-        return False
-    if not page.get('gap'):
-        return True
-    ret = page.get('retention')
-    return (isinstance(ret, dict) and ret.get('schema') == 1
-            and isinstance(ret.get('complete'), dict)
-            and ret['complete'].get(domain) is True)
-
-
-replay_complete = getattr(host_rows, 'replay_complete', _replay_complete)
-
-
-def _retention_revision(page):
-    """Own-sid schema-1 working-store revision from a replay page, 0 when absent, or None if malformed."""
-    if not isinstance(page, dict):
-        return 0
-    ret = page.get('retention')
-    if ret is None:
-        return 0
-    if isinstance(ret, dict) and ret.get('schema') == 1:
-        rev = ret.get('revision')
-        if type(rev) is int and rev >= 0:
-            return rev
-    return None
-
-
-def _source_complete_from_diagnostics(diagnostics):
-    return not any(isinstance(d, dict) and d.get('status') in _SOURCE_LOSS_DIAGNOSTICS for d in diagnostics)
-
-
-def _run_project_through(source, sid, projector, *, stop=None, domain='rows'):
-    if _PROJECT_THROUGH_HAS_DOMAIN:
-        return project_through(source, sid, projector, stop=stop, domain=domain)
-    return project_through(source, sid, projector, stop=stop)
-
-# One viewer request drains durable replay continuations for at most this long before
-# handing the honest partial index back; _settle passes its own absolute observer
-# deadline instead. The envelope's continuation cursor resumes the rest.
-DRAIN_BUDGET_SECONDS = 2.0
 
 # One reconnect may run the host's native launch preflight (auth status/version) before
 # it answers; this only lengthens this read's own observation, never a host deadline.
@@ -2990,151 +2947,22 @@ class ClaudeList:
 
 
 # Replay diagnostic that is a receipt observation, not a damaged row.
-RESULT_RECEIPT_DIAGNOSTIC = 'result-receipt; task acceptance unjudged'
 
 # Refine context reads whose sent prose is remembered (per frozen leaf) so the desktop's pinned
 # re-check after inference can tell a message that grew from one that was rewritten.
 CONTEXT_WITNESS_LIMIT = 64
 
 
-def canonical_uuid(value):
-    try:
-        return isinstance(value, str) and str(uuid.UUID(value)) == value
-    except (ValueError, AttributeError):
-        return False
-
-
-def is_agy_execution(execution):
-    """True for an exact canonical Antigravity host execution id (`agy-<UUID>`)."""
-    return isinstance(execution, str) and execution.startswith('agy-') and canonical_uuid(execution[4:])
-
-
-def execution_uuid(execution):
-    """Canonical host UUID from `cc-<UUID>` or `agy-<UUID>`, else None."""
-    if not isinstance(execution, str):
-        return None
-    if execution.startswith('cc-') and canonical_uuid(execution[3:]):
-        return execution[3:]
-    if execution.startswith('agy-') and canonical_uuid(execution[4:]):
-        return execution[4:]
-    return None
-
-
-def execution_backend(execution, record=None):
-    """Actual backend (`antigravity` or `claude`) for one host execution/record."""
-    if is_agy_execution(execution):
-        return 'antigravity'
-    if isinstance(record, dict) and record.get('backend') == 'antigravity':
-        return 'antigravity'
-    return 'claude'
-
-
-def normalize_agy_record(record):
-    """Project an Antigravity host card/state into the shared host record shape without losing native fields."""
-    if not isinstance(record, dict):
-        return record
-    execution = record.get('execution_id')
-    if record.get('backend') != 'antigravity' and not is_agy_execution(execution):
-        return record
-    out = dict(record)
-    out['backend'] = 'antigravity'
-    host_uid = out.get('host_uuid') or out.get('native_uuid') or execution_uuid(execution)
-    if host_uid:
-        out['host_uuid'] = host_uid
-        out['native_uuid'] = host_uid
-    if 'first_launched_at' not in out and out.get('created') is not None:
-        out['first_launched_at'] = out['created']
-    if 'last_activity_at' not in out:
-        recency = out.get('recency') or out.get('last_input_at') or out.get('updated_at') or out.get('first_launched_at')
-        if recency is not None:
-            out['last_activity_at'] = recency
-    if 'pending_message_uuids' not in out and isinstance(out.get('pending_inputs'), list):
-        out['pending_message_uuids'] = list(out['pending_inputs'])
-    work = out.get('work') if isinstance(out.get('work'), dict) else {}
-    for key in ('own_turn', 'wake_pending', 'fully_idle', 'active_response'):
-        if key not in out and key in work:
-            out[key] = work[key]
-    choices = out.get('choices') if isinstance(out.get('choices'), dict) else {}
-    if choices.get('verified') is True:
-        out.setdefault('controls_effective', True)
-        if choices.get('model'):
-            out.setdefault('actual_model', choices['model'])
-        if choices.get('effort'):
-            out.setdefault('actual_effort', choices['effort'])
-    return out
-
-
-def _agy_url_epoch(raw_epoch):
-    """Deterministic URL/validator-safe fileEpoch derived from Host's `agy-rows/2:...` epoch."""
-    if not isinstance(raw_epoch, str) or not raw_epoch:
-        return 'agy1_empty'
-    return 'agy1_' + hashlib.sha256(raw_epoch.encode('utf-8')).hexdigest()[:32]
-
-
-# @beacon[
-#   id=opc-pane@host_row_fields,
-#   slice_labels=opc-pane,opc-manager,
-#   kind=ast,
-#   comment=Pure host-summary display fields shared by live inventory (Claude and Antigravity) and History including the generation's actual public account label/email/epoch and the manager_session handle in either numeric Manager-Session or [ap:...] form; never selector guesses login paths hashes or credentials.,
-# ]
-def host_row_fields(record, placed=None) -> dict:
-    """Project record-derived sidebar fields and the generation's actual public login from a host summary.
-
-    Live augmentation belongs to ClaudeFacade. The follower's display-head and
-    name attachments supply sessionLabel; this pure projection never reads files.
-    ``placed``: Meta's answer for the lineage's program, Conductor number and parent (``ClaudeFacade._lineage``).
-    """
-    record = normalize_agy_record(record)
-    execution = record.get('execution_id')
-    uid = record.get('native_uuid') or record.get('host_uuid') or execution_uuid(execution) or (
-        execution[3:] if isinstance(execution, str) and execution.startswith('cc-') else None)
-    fields = {'uuid': uid,
-              'title': ClaudeFacade._label(record), 'cwd': record.get('cwd'),
-              'role': record.get('role', 'unknown'), 'executionId': execution,
-              'generation': record.get('generation')}
-    if execution_backend(execution, record) == 'antigravity':
-        fields['backend'] = 'antigravity'
-    labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
-    account = record.get('account')
-    if isinstance(account, dict):
-        from claude_accounts import _label_of, _public_identity, _epoch_of
-        if _label_of(account):
-            fields['account'] = {'label': _label_of(account), 'epoch': _epoch_of(account.get('epoch')),
-                                 'identity': _public_identity(account.get('identity')) or _public_identity(account)}
-    fields['displayRole'], fields['roleSource'] = ClaudeFacade._display_role(record), 'host'
-    lineage = ClaudeFacade._lineage(record, placed)
-    if lineage:
-        fields['lineage'] = lineage
-    if isinstance(record.get('socket'), str) and len(record['socket']) <= 128:
-        fields['socket'] = record['socket']
-    if isinstance(labels.get('manager_session'), str) and re.fullmatch(
-            r'(?:[0-9]{1,6}(?:-[a-z])?|\[ap:[A-Za-z0-9]{4,16}\])', labels['manager_session']):
-        fields['managerSession'] = labels['manager_session']
-    from engine.meta.rules import fork_boundary_epoch
-    fork_at = fork_boundary_epoch(record)
-    if fork_at is not None:
-        fields['forkAt'] = fork_at
-    if isinstance(record.get('label'), str) and record['label'].strip():
-        fields['sessionLabel'] = fields['title']
-    elif (fields['title'] == uid and isinstance(labels.get('title'), str)
-            and labels['title'].strip() and len(labels['title'].encode()) <= 4096):
-        fields['title'] = labels['title'].strip()
-    if not isinstance(fields['cwd'], str) or len(fields['cwd'].encode()) > 4096:
-        fields['cwd'] = 'unknown/label-limit'
-    return fields
-
-
 # @beacon[
 #   id=opc-pane@PaneHostClient,
 #   slice_labels=opc-pane,opc-host-callers,opc-programs,
 #   kind=ast,
-#   comment=Send one method and params packet on a fresh local socket with a per-call 12 s observer budget, labelled caller app in the host's counters (P1 §5.1) with no browser-tab attribution; ReaderUnavailable is a host gap not an empty answer. Required controls keep their own connect wait and observer disconnect never changes native work.,
+#   comment=Send one method and params packet on a fresh local socket with a per-call 12 s observer budget, labelled caller app in the host's counters (P1 §5.1) with no browser-tab attribution; ReaderUnavailable is a host gap not an empty answer. Required controls keep their own connect wait and observer disconnect never changes native work. Claude content uses native JSONL rather than host conversation IPC.,
 # ]
 class PaneHostClient:
     """Read-only IPC on fresh sockets with per-call budgets; disconnect never changes native work."""
-    METHODS = frozenset(('list', 'session', 'state', 'replay', 'raw', 'raw_frames', 'receipt', 'control_receipt',
-                         'incident', 'health', 'program_activity', 'rows', 'rows_changed', 'row_witnesses',
-                         'row_diagnostics', 'changes', 'antigravity'))
+    METHODS = frozenset(('list', 'session', 'state', 'raw', 'raw_frames', 'receipt', 'control_receipt',
+                         'incident', 'health', 'program_activity', 'changes', 'antigravity'))
 
     def __init__(self, socket_path=None):
         self.socket_path = socket_path
@@ -3223,75 +3051,6 @@ class HostGap(ReaderError):
     To every other caller it is the ordinary ReaderError it was before the gap had a name."""
 
 
-@dataclass
-class LiveIndex:
-    execution: str
-    epoch: str = field(default_factory=lambda: secrets.token_urlsafe(24))
-    cursor: str | None = None
-    revision: int = 0
-    rows: list = field(default_factory=list)
-    active: dict = field(default_factory=dict)
-    identities: dict = field(default_factory=dict)
-    results: dict = field(default_factory=dict)
-    calls_by_id: dict = field(default_factory=dict)
-    by_origin: dict = field(default_factory=dict)
-    dirty: dict = field(default_factory=dict)
-    content_witnesses: set = field(default_factory=set)
-    incidents: list = field(default_factory=list)
-    diagnostics: list = field(default_factory=list)
-    summary_bytes: int = 0
-    indexed_bytes: int = 0
-    status: str = 'indexing'
-    activity: dict = field(default_factory=dict)
-    permission_requests: dict = field(default_factory=dict)
-    # (generation, native task_id) -> the primary Agent call ID that owns it: a local_agent's
-    # own lifecycle, and the background tasks its subagent started (owned_by_subagent).
-    agent_tasks: dict = field(default_factory=dict)
-    child_tasks: dict = field(default_factory=dict)
-    # (generation, Agent call ID) -> display label/state of that subagent, in start order.
-    agent_info: dict = field(default_factory=dict)
-    # Row origins sent before their transcript record (thinking level) had landed; bounded.
-    facts_pending: OrderedDict = field(default_factory=OrderedDict)
-    projector: RowProjector | None = None
-    source_revision: int | None = None
-    source_complete: bool = True
-
-
-class _SourceRevisionChanged(Exception):
-    """Internal signal: own-sid working-store revision advanced on a cached LiveIndex."""
-
-
-# @beacon[
-#   id=opc-pane@PaneReplaySource,
-#   slice_labels=opc-pane,opc-rows,
-#   kind=ast,
-#   comment=Read-only replay/raw IPC in the Store-shaped interface used by the shared row driver and frame reader; enforces schema-1 domain replay coverage and own-sid retention revision observation while keeping 500-event paging and typed read failures.,
-# ]
-class PaneReplaySource:
-    def __init__(self, facade, *, domain='rows', on_page=None):
-        self.facade, self.domain, self.on_page = facade, domain, on_page
-
-    def replay(self, cursor=None, sid=None, limit=100):
-        page = self.facade._call('replay', execution_id='cc-' + sid, cursor=cursor, limit=limit)
-        if not replay_complete(page, self.domain):
-            raise ReaderError(409, 'gap', 'durable replay gap; reselect')
-        if self.on_page is not None:
-            self.on_page(page)
-        if isinstance(page, dict) and page.get('gap') and not _PROJECT_THROUGH_HAS_DOMAIN:
-            return {**page, 'gap': False}
-        return page
-
-    def raw(self, **params):
-        return self.facade._call('raw', **params)
-
-
-class RowsUnavailable(Exception):
-    """One execution's rows failed; its reader chooses the unchanged non-rows path."""
-    def __init__(self, execution, message):
-        super().__init__(message)
-        self.execution = execution
-
-
 class HistoryRequestGone(Exception):
     """The HTTP viewer disappeared before observation started; no native work is involved."""
 
@@ -3302,60 +3061,10 @@ class _SharedHistoryRead:
     checks: list = field(default_factory=list)
 
 
-@dataclass
-class RowsIndex:
-    execution: str
-    epoch: str
-    revision: int
-    counts: dict
-    head: dict
-    status: str = 'complete'
-    summary_bytes: int = 0
-    activity: dict = field(default_factory=dict)
-    permission_requests: dict = field(default_factory=dict)
-    facts_pending: OrderedDict = field(default_factory=OrderedDict)
-    source_revision: int = 0
-    source_complete: bool = True
-
-
-class StoredScope:
-    """Request-local positional view; only addressed pages are read, never retained across reads."""
-    def __init__(self, facade, idx, scope, count=None):
-        self.facade, self.idx, self.scope = facade, idx, scope
-        self.count = idx.counts.get(scope, 0) if count is None else count
-        self.known = {r['seq']: r for r in idx.head['rows'] if r['scope'] == scope}
-
-    def __len__(self):
-        return self.count
-
-    def __getitem__(self, key):
-        if isinstance(key, slice):
-            start, end, step = key.indices(self.count)
-            if start == 0 and step == 1:
-                view = StoredScope(self.facade, self.idx, self.scope, end)
-                view.known = self.known
-                return view
-            return [self[n] for n in range(start, end, step)]
-        number = key + self.count if key < 0 else key
-        if not 0 <= number < self.count:
-            raise IndexError(number)
-        if number not in self.known:
-            start = number // PAGE_EVENTS * PAGE_EVENTS
-            page = self.facade._row_reply(self.idx, 'rows', scope=self.scope,
-                from_seq=start, limit=min(PAGE_EVENTS, self.count - start))
-            self.known.update((r['seq'], r) for r in page['rows'])
-        if number not in self.known:
-            raise RowsUnavailable(self.idx.execution, 'missing stored row position')
-        return self.known[number]
-
-
 class _OperationState(threading.local):
     """One thread's nested operation; no observer can reset another's state."""
     def __init__(self):
         self.deadline, self.read_depth = None, 0
-        self.row_reads, self.rows_failed, self.row_origins = {}, set(), {}
-        self.rows_unreadable = set()
-        self.frames, self.host_methods = {}, None
         self.start_check = None
         self.last_host_ms = None
         self.list_timing = None
@@ -3371,18 +3080,17 @@ def _operation_field(name):
 #   id=opc-pane@reader_operation,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Nested reads share their thread-local transport budget and staging; completed answers return even when late, and a deadline names the App with an already observed host answer time. Only real rows failures retry; unfinished reads never publish or discard retained indexes.,
+#   comment=Share a thread-local observer budget across nested native-history or control operations on their existing independent lanes; no row capability probe, replay retry or host-row publication remains.,
 # ]
 def reader_operation(fn=None, *, lane='history'):
-    """Own one transport budget on the chosen lane; never discard a completed answer for lateness."""
+    """Observe on the existing lane, without coupling native history to a host conversation store."""
     if fn is None:
         return lambda operation: reader_operation(operation, lane=lane)
     @wraps(fn)
     def bounded(self, *args, **kwargs):
         lock = self.history_lock if lane == 'history' else self.control_lock if lane == 'control' else nullcontext()
         with lock:
-            previous = getattr(self, '_deadline', None)
-            depth = self._read_depth
+            previous, depth = self._deadline, self._read_depth
             if depth == 0 and lane != 'control':
                 check = self._operation.start_check
                 if check is not None and not check():
@@ -3390,52 +3098,14 @@ def reader_operation(fn=None, *, lane='history'):
             self._read_depth = depth + 1
             if depth == 0:
                 self._operation.last_host_ms = None
-                self._row_reads, self._rows_failed = {}, set()
-                self._row_origins = {}
-                self._rows_unreadable = set()
-                self._frames, self._host_methods = {}, None
             if previous is None:
                 self._deadline = time.monotonic() + 12
             try:
-                try:
-                    value = fn(self, *args, **kwargs)
-                except (RowsUnavailable, TimeoutError, ReaderError) as error:
-                    if depth != 0:
-                        raise
-                    cause = error
-                    while cause is not None:
-                        if (isinstance(cause, TimeoutError) or
-                                (isinstance(cause, ReaderError) and cause.code == 502 and
-                                 cause.status == 'read-failure' and
-                                 str(cause) == 'pane host read deadline; native execution untouched')):
-                            # _row_set/_row_reply may wrap _call's chained TimeoutError in
-                            # RowsUnavailable. Time says nothing about projection integrity:
-                            # publish nothing, keep every retained index and try rows next poll.
-                            raise ReaderError(502, 'read-failure',
-                                 'the App did not answer in 12 s' +
-                                 (f'; the host answered in {self._operation.last_host_ms:.0f} ms'
-                                  if self._operation.last_host_ms is not None else '')) from error
-                        cause = cause.__cause__
-                    if not isinstance(error, RowsUnavailable):
-                        raise
-                    self._discard_rows(error.execution)
-                    # Re-arm the existing observer budget for replay, never shorten an
-                    # outer budget (the offline comparison tool supplies infinity).
-                    self._deadline = max(self._deadline, time.monotonic() + 12)
-                    value = fn(self, *args, **kwargs)
-                if depth == 0:
-                    self._publish_rows(value, fn.__name__)
-                return value
+                return fn(self, *args, **kwargs)
+            except TimeoutError as error:
+                raise ReaderError(502, 'read-failure', 'the App did not answer in 12 s') from error
             finally:
-                if depth == 0:
-                    self._row_reads.clear()
-                    self._rows_failed.clear()
-                    self._row_origins.clear()
-                    self._rows_unreadable.clear()
-                    self._frames.clear()
-                    self._host_methods = None
-                self._deadline = previous
-                self._read_depth = depth
+                self._deadline, self._read_depth = previous, depth
     return bounded
 
 
@@ -3507,22 +3177,21 @@ def shared_history_read(fn):
 #   id=opc-pane@ClaudeFacade,
 #   slice_labels=opc-pane,opc-manager,
 #   kind=ast,
-#   comment=History and Manager controls retain their independent lanes and operation-local observers. ClaudeList owns list reads and row builds outside both lanes; published list authorities survive the ordinary handle LRU. Exact-generation Send receipts conversation locking and archived Refine authority stay unchanged.,
+#   comment=Keep independent inventory, history and control lanes and exact-generation Manager authority; Claude content and Refine read native JSONL only, while existing Neon stored reads and V1 exports remain available.,
 # ]
 class ClaudeFacade:
+    _label = staticmethod(_label)
+    _display_role = staticmethod(_display_role)
+    _lineage = staticmethod(_lineage)
+    _seat_role = staticmethod(_seat_role)
     _deadline = _operation_field('deadline')
     _read_depth = _operation_field('read_depth')
-    _row_reads = _operation_field('row_reads')
-    _rows_failed = _operation_field('rows_failed')
-    _row_origins = _operation_field('row_origins')
-    _rows_unreadable = _operation_field('rows_unreadable')
-    _frames = _operation_field('frames')
-    _host_methods = _operation_field('host_methods')
 
     def __init__(self, history, host_client=None, *, command_client=None,
                  summary_limit=INDEX_SUMMARY_BYTES, names=None, universe_state=None, spawn=None, clock=time.time,
                  places=None, room=None):
-        self.history = history
+        self.history = self.reader = history
+        self.native_contexts = {}
         self._operation = _OperationState()
         # Meta's answers for the tree (ids → {id: {program, conductor_n, parent}}: oc_meta.places, wired by
         # server.main); None: the launch labels' own reading only.
@@ -3545,7 +3214,7 @@ class ClaudeFacade:
         self.history_lock = history.lock
         self.control_lock, self.maps_lock = threading.RLock(), threading.RLock()
         self.lock = self.control_lock  # compatibility seam: the Send/target lane, not history
-        self.handles, self.reverse, self.indexes = OrderedDict(), {}, OrderedDict()
+        self.handles, self.reverse = OrderedDict(), {}
         self.evictable_handles = OrderedDict()
         self.store_ref = secrets.token_urlsafe(24)
         self.summary_limit = summary_limit
@@ -3553,8 +3222,6 @@ class ClaudeFacade:
         self.native_inventories = OrderedDict()
         # Open incident bodies by (execution, incident id) for the Manager panel; bounded.
         self.incident_cache = OrderedDict()
-        # Refine's sent prose per frozen leaf identity: {row origin: {(chars, sha256 of the prose read)}}.
-        self.context_witness = OrderedDict()
         self._shared_reads = {}
         self.list_launch_rows = None
         self.claude_list = ClaudeList(self)
@@ -3600,9 +3267,6 @@ class ClaudeFacade:
         with self.maps_lock:
             return ref in self.handles
 
-    def _cached_index(self, execution):
-        with self.maps_lock:
-            return self.indexes.get(execution)
 
     def _get_live(self, ref, kind):
         with self.maps_lock:
@@ -3774,8 +3438,7 @@ class ClaudeFacade:
                 result[key] = value
                 used += size
         execution = record.get('execution_id')
-        idx = self._row_reads.get(execution) or self._cached_index(execution)
-        result['activity'] = self._activity(record, idx)
+        result['activity'] = self._activity(record)
         return result
 
     @staticmethod
@@ -3845,256 +3508,6 @@ class ClaudeFacade:
             activity['attempt'] = None
         return activity
 
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._observe_activity,
-    #   slice_labels=opc-pane,opc-rows,
-    #   kind=ast,
-    #   comment=Observe arrival-order activity for both fallback replay and stored-rows activity tail, marking the list row dirty: consumes system/thinking_tokens estimated_tokens, stream_event lifecycle, status/retry/result frames and permission transitions; silence reports never update lastEventAt or drive execution.,
-    # ]
-    def _observe_activity(self, idx, event, fields=None, text=None):
-        """Arrival-order observations only; neither silence nor this viewer drives work."""
-        self.claude_list.mark_dirty(idx.execution)
-        gen = event['generation']
-        a = idx.activity.setdefault(gen, {'state': 'unknown', 'thinkingTokens': None,
-            'tool': None, 'attempt': None, 'lastEventAt': None})
-        detail = event.get('detail') or {}
-        quiet = event['kind'] == 'incident' and detail.get('category') in (
-            'silence', 'long_silence', 'silence_recovered')
-        stamp = event.get('time')
-        if not quiet and type(stamp) in (int, float) and math.isfinite(stamp) and stamp >= 0:
-            a['lastEventAt'] = stamp
-        if fields is None:
-            if quiet:
-                return  # observer's silence report is not a new native event
-            if event['kind'] == 'stdin_written' and detail.get('intent_kind') == 'permission':
-                key = (gen, detail.get('request_id'))
-                if key in idx.permission_requests:
-                    tool = idx.permission_requests.pop(key)
-                    waiting = any(g == gen for g, _ in idx.permission_requests)
-                    a.update(state='permission' if waiting else 'tool' if tool else 'unknown',
-                             tool=tool if not waiting else None, attempt=None)
-            elif event['kind'] in ('process_exit', 'raw_reconciliation_gap', 'unsupported_frame',
-                                  'malformed_frame', 'unknown_frame', 'infrastructure_error'):
-                a.update(state='unknown', tool=None, attempt=None)
-            elif event['kind'] == 'incident':
-                category = event.get('detail', {}).get('category')
-                if category == 'native_retry':
-                    a.update(state='retrying', tool=None)
-                elif category not in ('silence', 'silence_recovered', 'permission_request', 'permission_allow'):
-                    a.update(state='unknown', tool=None)
-            return
-        if scope_for(fields) != 'main':
-            return
-        def value(key):
-            return json.loads(text[fields[key].start:fields[key].end]) if key in fields else None
-        typ = scalar(fields, 'type', 'string')
-        state, tool = None, None
-        if typ == 'system':
-            sub = scalar(fields, 'subtype', 'string')
-            if sub == 'thinking_tokens':
-                count = value('estimated_tokens')
-                a['thinkingTokens'] = count if type(count) is int and 0 <= count <= 2**53 - 1 else None
-                state = 'thinking'
-            elif sub == 'status':
-                status = value('status')
-                state = {'thinking': 'thinking', 'writing': 'writing', 'idle': 'idle',
-                    'requesting': 'unknown', 'compacting': 'unknown', 'retrying': 'retrying',
-                    'waiting_for_permission': 'permission'}.get(status, 'unknown') if isinstance(status, str) else 'unknown'
-            elif sub == 'api_retry':
-                state = 'retrying'
-                attempt = value('attempt')
-                a['attempt'] = attempt if type(attempt) is int and 0 <= attempt <= 2**53 - 1 else None
-        elif typ == 'command_lifecycle':
-            state = {'queued': 'unknown', 'started': 'unknown', 'completed': 'idle',
-                     'failed': 'unknown', 'cancelled': 'unknown'}.get(value('state'))
-            if value('state') in ('queued', 'started'):
-                a['thinkingTokens'] = None
-        elif typ == 'control_request':
-            request = fields.get('request')
-            if request and scalar(request.members(), 'agent_id', 'string'):
-                return  # a background subagent's own tool permission is not the Manager's turn
-            if request and scalar(request.members(), 'subtype', 'string') in ('can_use_tool', 'elicitation'):
-                req = request.members()
-                rid = scalar(fields, 'request_id', 'string')
-                tool_id = scalar(req, 'tool_use_id', 'string')
-                name = scalar(req, 'tool_name', 'string')
-                # Restore only a tool whose native start preceded this exact
-                # permission request. An allow decision alone is not execution.
-                prior = a.get('tool') if (a['state'] == 'tool' and
-                    ((tool_id and tool_id == a.get('toolUseId')) or
-                     (not tool_id and name and name == a.get('tool')))) else None
-                if isinstance(rid, str) and len(rid) <= 256:
-                    idx.permission_requests[(gen, rid)] = prior
-                state = 'permission'
-        elif typ == 'control_response':
-            response = fields.get('response')
-            if response:
-                rid = scalar(response.members(), 'request_id', 'string')
-                if (gen, rid) in idx.permission_requests:
-                    idx.permission_requests.pop((gen, rid), None)
-                    state = 'unknown'  # approval is not tool execution evidence
-        elif typ == 'stream_event':
-            stream = fields['event'].members()
-            sub = scalar(stream, 'type', 'string')
-            if sub == 'message_start':
-                state = 'unknown'
-                a['thinkingTokens'] = None
-                a['toolUseId'] = None
-            elif sub in ('content_block_start', 'content_block_delta'):
-                block = stream['content_block' if sub == 'content_block_start' else 'delta'].members()
-                btyp = scalar(block, 'type', 'string')
-                state = {'thinking': 'thinking', 'redacted_thinking': 'thinking', 'thinking_delta': 'thinking',
-                         'text': 'writing', 'text_delta': 'writing', 'tool_use': 'tool',
-                         'input_json_delta': 'tool'}.get(btyp)
-                tool = scalar(block, 'name', 'string') if btyp == 'tool_use' else a.get('tool')
-                if btyp == 'tool_use':
-                    a['toolUseId'] = scalar(block, 'id', 'string')
-        elif typ == 'assistant':
-            content = fields['message'].members().get('content')
-            if content and content.kind == 'array' and content.children:
-                b = content.children[-1].members()
-                state = {'thinking': 'thinking', 'redacted_thinking': 'thinking', 'text': 'writing',
-                         'tool_use': 'tool'}.get(scalar(b, 'type', 'string'))
-                tool = scalar(b, 'name', 'string')
-                if scalar(b, 'type', 'string') == 'tool_use':
-                    a['toolUseId'] = scalar(b, 'id', 'string')
-        elif typ == 'result':
-            # Every primary result closes the Manager's own turn (2.1.299 alternates primary
-            # system/init and result strictly; the host's primary_turn_open uses the same rule).
-            # A task-notification result closes a notification-started turn: idle too, or that
-            # turn's last 'writing' would stay on screen until Dan's next Send.
-            state = 'idle'  # terminal receipt, never task acceptance
-            for key in [key for key in idx.permission_requests if key[0] == gen]:
-                idx.permission_requests.pop(key)
-        if state:
-            a.update(state=state, tool=tool if state == 'tool' else None,
-                     attempt=a.get('attempt') if state == 'retrying' else None)
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._display_role,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Sidebar role badge and grouping from Room's Conductor identity first, then the host registry role refined by the oc_* seat labels (Conductor fork, quick worker, helper); a name mentioning a Manager Session never makes a session a Manager. Display only.,
-    # ]
-    @staticmethod
-    def _display_role(record):
-        """The session's real role for the sidebar badge and grouping (display only, never authority).
-
-        The host registry's role, refined by the labels the oc_* scripts stamp on a seat: a Conductor's
-        fork of itself (fork_source conductor, host role worker) is a Conductor fork, never a Manager,
-        a Conductor or a worker; a quick seat is a quick worker, a helper is a helper. A name or first
-        message that mentions a Manager Session never makes a session a Manager."""
-        labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
-        role = str(record.get('role') or '').lower()
-        if labels.get('fork_source') == 'conductor':
-            return 'conductor-fork'
-        if record.get('_room_is_conductor') is True:
-            return 'conductor'
-        if role == 'manager':
-            return 'manager'
-        if role == 'conductor' or labels.get('kind') == 'conductor':
-            return 'conductor'
-        if role == 'helper' or labels.get('kind') == 'helper':
-            return 'helper'
-        if role == 'worker':
-            if labels.get('quick') is True:
-                return 'quick-worker'
-            return 'lead-seat' if ClaudeFacade._seat_role(labels) == 'lead' else 'worker'
-        return 'base' if role == 'base' else 'unknown'
-
-    @staticmethod
-    def _seat_role(labels):
-        """A fresh seat's role: seat_role when stamped; before it was (efdd0f6), a fresh lead was kind seat and a
-        fresh worker kind worker."""
-        if labels.get('seat_role') in ('lead', 'worker'):
-            return labels['seat_role']
-        if labels.get('fresh') is True and labels.get('kind') in ('seat', 'worker'):
-            return 'lead' if labels['kind'] == 'seat' else 'worker'
-        return None
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._lineage,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=The sidebar tree's edge data for one host record: each of the tree's three facts (program core, Conductor number, parent) is Meta's answer where it has a value (placed: oc_meta.places, spec VXED27 §5 M13), else the immutable launch labels' reading (the parent by Meta's rule, rules.started_by over Meta's Claude adapter: a Conductor's launcher, a helper's lead, then the Conductor its start named), field by field, so a session Meta indexes but cannot place keeps its labels' place and never leaves the tree; the rest from the labels (Conductor id, helper's lead, seat role, quick/full, Manager Session, a Conductor's launched_by). A Room Conductor (placed.is_conductor or _room_is_conductor, never a fork) keeps kind conductor and its Room registry number over a stale launch label. A freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. A Conductor fork (fork_source conductor) is marked conductorFork, never a Conductor slot. Malformed values drop out; a number is Meta's or the typed launch labels', never parsed from a title. Display only.,
-    # ]
-    @staticmethod
-    def _lineage(record, placed=None):
-        """Where a host session sits in the sidebar's trees (display only): its program's tree, the freestanding
-        quick-worker forest (a quick worker or helper started with no program: no `program` key), or None for any
-        other session.
-
-        ``placed`` ({program, conductor_n, parent}: Meta's answer, ``oc_meta.places``) gives each of the three facts
-        where it has a well-formed value; every other field, and each of the three Meta leaves empty, comes from labels
-        the oc_* scripts stamp at launch (immutable), the parent by Meta's own rule (``rules.started_by``), so a
-        session Meta indexes but cannot place stays where its labels put it. A value of the wrong shape is dropped,
-        never guessed. A number is Meta's or the typed launch labels', never parsed from a title; a Conductor fork
-        sits beneath its base by its stamped conductor_n and conductor_id."""
-        from engine.meta.rules import session_of, started_by  # Meta's Claude adapter and its "who started it" rule
-        labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
-        placed = placed if isinstance(placed, dict) else {}
-        ident = r'(?:(?:cc|agy)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[A-Za-z0-9]{8,64})'
-        program = record.get('program') if isinstance(record.get('program'), str) else ''
-        meta_core = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', placed['program'].strip()) \
-            if isinstance(placed.get('program'), str) else None
-        found = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', program.strip())
-        core = meta_core.group(1) if meta_core else found.group(1) if found else labels.get('program_core')
-        role = str(record.get('role') or '').lower()
-        if not isinstance(core, str) or not re.fullmatch(r'[A-Z0-9]{6}', core):
-            # Freestanding only when no program was given at all: a malformed one still drops out.
-            if program.strip() or labels.get('program_core') is not None or labels.get('quick') is not True \
-                    or role not in ('worker', 'helper'):
-                return None
-            core = None
-        fork = labels.get('fork_source') == 'conductor'   # a Conductor's fork of itself: the Conductor at work
-        is_conductor = (not fork) and (placed.get('is_conductor') is True
-                                       or record.get('_room_is_conductor') is True or role == 'conductor')
-        kind = labels.get('kind') if labels.get('kind') in ('conductor', 'seat', 'worker', 'helper') else None
-        kind = 'seat' if fork else 'conductor' if is_conductor else 'helper' if role == 'helper' else kind or 'seat'
-        lineage = {'program': core, 'kind': kind} if core else {'kind': kind}
-        if fork:
-            lineage['conductorFork'] = True
-
-        def number(value):
-            return value if type(value) is int and 1 <= value <= 999 else None
-
-        title = labels.get('title') if isinstance(labels.get('title'), str) and len(labels['title']) <= 4096 else None
-        # Field by field: Meta's or Room's number where it has one, else the typed launch labels (never parsed from
-        # title); a Room Conductor's own number wins over a stale launch label.
-        n = number(placed.get('conductor_n'))
-        if n is None:
-            n = number(record.get('_room_conductor_n'))
-        if n is None:
-            n = number(labels.get('registry_n') if kind == 'conductor' else labels.get('conductor_n'))
-        if n is None and kind == 'conductor':
-            n = number(labels.get('conductor_n'))
-        if n is not None:
-            lineage['conductorN'] = n
-        parent = placed.get('parent')            # Meta's parent where it has one, else the labels' by Meta's rule
-        if not (isinstance(parent, str) and re.fullmatch(ident, parent)):
-            parent = started_by(session_of(record), labels.get('launched_by'))
-        if isinstance(parent, str) and re.fullmatch(ident, parent):
-            lineage['parent'] = parent       # the tree's edge: who started it (§4), Meta's or by Meta's rule
-        for key, values in (('conductorId', (labels.get('conductor_id'), record.get('owning_conductor'))),
-                            ('parentSeat', (labels.get('parent_seat'), record.get('parent')))):
-            value = next((v for v in values if isinstance(v, str) and re.fullmatch(ident, v)), None)
-            if value and kind != 'conductor':
-                lineage[key] = value
-        launcher = labels.get('launched_by')
-        if kind == 'conductor' and isinstance(launcher, str) and re.fullmatch(ident, launcher):
-            lineage['launchedBy'] = launcher   # the session that launched it: a fork that did shows as a forklift
-        if kind != 'conductor' and ClaudeFacade._seat_role(labels):
-            lineage['seatRole'] = ClaudeFacade._seat_role(labels)
-        for key, label in (('quick', 'quick'), ('fresh', 'fresh'), ('quickProgram', 'quick_program')):
-            if isinstance(labels.get(label), bool):
-                lineage[key] = labels[label]
-        if labels.get('entry_action') in ('seeded', 'resume'):
-            lineage['entryAction'] = labels['entry_action']
-        if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}', labels['manager_session']):
-            lineage['managerSession'] = labels['manager_session']
-        if title:
-            lineage['title'] = title.strip()
-        return lineage
 
     def _placed(self, records):
         """Meta's answers for these records, one batch ask an inventory (spec VXED27 §5 M13); {} without Meta or when
@@ -4320,7 +3733,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._list_row,
     #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
-    #   comment=Build one host display row (Claude or Antigravity) for the follower from the existing projection and App memory: stable session target and scope refs, actual backend on Antigravity rows, file epoch, activity, context and successor metadata. No host or transcript read; the follower batches display labels names and launch rows after this build.,
+    #   comment=Build one host display row (Claude or Antigravity) for the follower from the existing projection and App memory: stable session target and scope refs, actual backend on Antigravity rows, file epoch, activity, context and successor metadata. No host or transcript read; the follower batches display labels names and launch rows after this build. Claude content uses native JSONL rather than host conversation IPC.,
     # ]
     def _list_row(self, record, successor, placed):
         """Build today's host row once, on the follower, including its stable observation refs."""
@@ -4335,13 +3748,12 @@ class ClaudeFacade:
                 or type(generation) is not int):
             raise ValueError('host summary has no execution or generation')
         is_agy = is_agy_execution(execution)
-        idx = None if is_agy else self._cached_index(execution)
         row = {'storeRef': self.store_ref,
             'sessionRef': self._ref('session', (execution, generation)),
             'targetRef': self._ref('archive' if self._terminal(summary) else 'target', (execution, generation)),
             'uuid': summary['uuid'], 'title': summary['title'],
             'cwd': summary['cwd'], 'status': summary.get('state', 'unknown'),
-            'fileEpoch': idx.epoch if idx else None,
+            'fileEpoch': None,
             'scopes': [{'label': 'main', 'scopeRef': self._ref('scope', (execution, generation, 'main'))}],
             'source': 'host', 'role': summary['role'],
             'executionId': execution, 'generation': generation,
@@ -4364,7 +3776,7 @@ class ClaudeFacade:
 
     @reader_operation(lane=None)
     def _native_sessions(self, cursor, storeRef, workspace, view):
-        """Only the native-history stage; host lists never enter this history lane."""
+        """Read native inventory on its independent history lane; managed Claude entries use this same source."""
         filters = (storeRef, workspace, 'view', view)
         with self.maps_lock:
             _, native_cursor, _, snapshot, cursor_filters = self._get_live(cursor, 'inventory')
@@ -4391,44 +3803,9 @@ class ClaudeFacade:
                 visible.append(row)
                 continue  # A child is neither its parent's native mirror nor its Send target.
             if owner:
-                execution = owner['execution_id']
-                try:
-                    stored = self._rows_available(execution)
-                    idx = self._row_set(execution) if stored else self._cached_index(execution)
-                    if stored:
-                        witnesses = {tuple(w) for w in self._row_reply(idx, 'row_witnesses')['witnesses']}
-                except RowsUnavailable:
-                    self._discard_rows(execution)
-                    stored, idx = False, self._cached_index(execution)
-                with self.history_lock:
-                    if not stored:
-                        witnesses = idx.content_witnesses if isinstance(idx, LiveIndex) else set()
-                    index = self.history._session(row['sessionRef'])
-                    conversations = [r for r in index.records if r.scope == 'main' and r.kind in ('user', 'assistant')]
-                    exact_mirror = bool(idx and idx.status == 'complete' and idx.source_complete and index.status == 'complete' and conversations and
-                        all(not r.reason and (r.kind, r.scope, r.uuid, r.content_hash) in witnesses
-                            for r in conversations))
-                    if exact_mirror:
-                        # Same-size writes can share a filesystem timestamp tick. Verify
-                        # the bounded current prefix, not cached witnesses alone.
-                        if index.offset > self.history.scan_bytes:
-                            exact_mirror = False
-                        else:
-                            with open_contained(index.root, index.path) as source:
-                                current = source.read(index.offset + 1)
-                            exact_mirror = (len(current) == index.offset and
-                                hashlib.sha256(current).digest() == index.prefix_hash.digest())
-                            if not exact_mirror:
-                                self.history._reset(index)
-                if exact_mirror:
-                    continue
-                row['title'] = 'Native history boundary · ' + row['title']
-                if owner.get('displayRole'):
-                    row['displayRole'], row['roleSource'] = owner['displayRole'], 'host-twin'
-                row['hostTwin'] = True
-                row['historySeam'] = {'executionId': owner['execution_id'],
-                    'policy': 'independent-provenance', 'overlap': 'unmerged',
-                    'message': 'Separate native history of this host UUID; not the live target.'}
+                # Managed Claude history now reads this same native transcript directly.
+                # Its managed sidebar entry is the sole main-conversation entry.
+                continue
             visible.append(row)
         native['sessions'] = visible
         if not cursor:
@@ -4463,242 +3840,6 @@ class ClaudeFacade:
             parent = self.history._ref('session', (sid, path))
             return self.history.subagents(parent, cursor, parent_title=record.get('title') or record.get('native_uuid'))
 
-    def _index_live(self, execution, epoch=None):
-        with self.maps_lock:
-            idx = self.indexes.get(execution)
-            if idx is None or isinstance(idx, RowsIndex):
-                if epoch:
-                    raise ReaderError(409, 'stale-epoch', 'host index evicted; reselect')
-                idx = LiveIndex(execution)
-                self.indexes[execution] = idx
-                self.claude_list.mark_dirty(execution)
-            if epoch and epoch != idx.epoch:
-                raise ReaderError(409, 'stale-epoch', 'host epoch changed; reselect')
-            self.indexes.move_to_end(execution)
-            while len(self.indexes) > INDEX_FILES:
-                evicted, _ = self.indexes.popitem(last=False)
-                self.claude_list.mark_dirty(evicted)
-            return idx
-
-    def _evict_index(self, execution, idx=None):
-        with self.maps_lock:
-            current = self.indexes.get(execution)
-            if current is not None and (idx is None or current is idx):
-                self.indexes.pop(execution, None)
-        self.claude_list.mark_dirty(execution)
-
-    @contextmanager
-    def _evict_on_not_retained(self, idx):
-        try:
-            yield
-        except ReaderError as error:
-            if error_code(error) == EVENT_NOT_RETAINED and isinstance(idx, LiveIndex):
-                self._evict_index(idx.execution, idx)
-            raise
-
-    def _discard_rows(self, execution):
-        self._rows_failed.add(execution)
-        self._row_reads.pop(execution, None)
-        for key in [key for key in self._row_origins if key[0] == execution]:
-            self._row_origins.pop(key)
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._publish_rows,
-    #   slice_labels=opc-pane,opc-rows,
-    #   kind=ast,
-    #   comment=Publishes the successful outer read's own rows metadata under the short maps lock and marks changed or evicted list rows dirty. Only events may replace retained replay; no IPC or history lane is introduced here.,
-    # ]
-    def _publish_rows(self, result, operation):
-        if not isinstance(result, dict) or result.get('rowSource') != 'host':
-            return
-        with self.maps_lock:
-            execution = result.get('executionId')
-            if execution is None:
-                call = self.handles.get(result.get('callRef'))
-                execution = call[1][0] if call and call[0] == 'call' else None
-            idx = self._row_reads.get(execution)
-            if idx is None or idx.epoch != result.get('fileEpoch'):
-                return
-            if operation != 'events' and isinstance(self.indexes.get(execution), LiveIndex):
-                return
-            self.indexes[execution] = idx
-            self.claude_list.mark_dirty(execution)
-            self.indexes.move_to_end(execution)
-            while len(self.indexes) > INDEX_FILES:
-                evicted, _ = self.indexes.popitem(last=False)
-                self.claude_list.mark_dirty(evicted)
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._rows_available,
-    #   slice_labels=opc-pane,opc-rows,
-    #   kind=ast,
-    #   comment=Per-execution per-read capability and complete-row-set gate; failed rows leave retained replay untouched and other executions enabled, never a TTL decision.,
-    # ]
-    def _rows_available(self, execution):
-        return self._row_set(execution) is not None
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._row_set,
-    #   slice_labels=opc-pane,opc-rows,
-    #   kind=ast,
-    #   comment=One operation-local health capability read stages fresh complete metadata per execution; an explicit unreadable status records only that conversation's quiet notice and keeps the raw path, while failed/unfinished probes never publish over replay progress.,
-    # ]
-    def _row_set(self, execution):
-        """Stage complete rows or the explicit per-execution damage fact; fallback stays unchanged."""
-        if execution in self._rows_failed:
-            return None
-        reads = self._row_reads
-        if execution not in reads:
-            reads[execution] = None
-            try:
-                if self._host_methods is None:
-                    self._host_methods = frozenset(self._call('health').get('implemented', []))
-                methods = ('rows', 'rows_changed', 'row_witnesses', 'row_diagnostics')
-                if not all(m in self._host_methods for m in methods):
-                    return None
-                head = self._call('rows', execution_id=execution, limit=PAGE_EVENTS)
-                if head.get('status') == 'unreadable':
-                    self._rows_unreadable.add(execution)
-                if head.get('status') != 'complete' or not head.get('epoch') or 'agent_info' not in head:
-                    return None
-                self._row_maps(head)
-                source_rev = head.get('source_revision')
-                source_rev = source_rev if type(source_rev) is int and source_rev >= 0 else 0
-                source_complete = head.get('source_complete') is not False
-                idx = RowsIndex(execution, head['epoch'], head['as_of'], dict(head['counts']), head,
-                                source_revision=source_rev, source_complete=source_complete)
-                old = self._cached_index(execution)
-                if isinstance(old, RowsIndex) and old.epoch == idx.epoch:
-                    idx.facts_pending = old.facts_pending.copy()
-                    if old.source_revision == idx.source_revision:
-                        idx.activity, idx.permission_requests = old.activity.copy(), old.permission_requests.copy()
-                reads[execution] = idx
-                self._row_origins.update(((execution, r['origin']), r) for r in head['rows'])
-            except ReaderError as error:
-                raise RowsUnavailable(execution, str(error)) from error
-        return reads[execution]
-
-    def _row_reply(self, idx, method, **params):
-        try:
-            page = self._call(method, execution_id=idx.execution, **params)
-        except ReaderError as error:
-            raise RowsUnavailable(idx.execution, str(error)) from error
-        if page.get('status') == 'unreadable':
-            self._rows_unreadable.add(idx.execution)
-        if (page.get('status') != 'complete' or page.get('epoch') != idx.epoch or
-                (method == 'rows' and 'agent_info' not in page)):
-            raise RowsUnavailable(idx.execution, 'stored rows changed availability')
-        idx.revision = min(idx.revision, page['as_of'])
-        if page.get('source_complete') is False:
-            idx.source_complete = False
-        rev = page.get('source_revision')
-        if type(rev) is int and rev >= 0:
-            idx.source_revision = max(idx.source_revision, rev)
-        self._row_maps(page)
-        self._row_origins.update(((idx.execution, r['origin']), r) for r in page.get('rows', []))
-        return page
-
-    @staticmethod
-    def _row_maps(page):
-        # JSON transports integer block keys as strings (not a stream interpretation).
-        for row in page.get('rows', []):
-            for key in ('stream_types', 'final_blocks', 'thinking', 'text_bytes'):
-                row[key] = {int(n): value for n, value in row[key].items()}
-
-    def _row_origin(self, idx, origin, *, reuse=False):
-        key = (idx.execution, origin)
-        # Activity can reuse all rows this read already holds. Explicit inspection
-        # keeps its addressed by-origin witness read, as before.
-        if not reuse or key not in self._row_origins:
-            page = self._row_reply(idx, 'rows', by_origin=origin, limit=1)
-            self._row_origins[key] = page['rows'][0] if page['rows'] else None
-        return self._row_origins[key]
-
-    def _rows_changes(self, idx, scope, revision):
-        changed, after = revision, -1
-        while True:
-            page = self._row_reply(idx, 'rows_changed', scope=scope,
-                since_changed=changed, after_seq=after, limit=500)
-            yield from (r for r in page['rows'] if r['changed'] > revision)
-            if not page['has_more']:
-                break
-            point = tuple(page['next'])
-            if point <= (changed, after):
-                raise RowsUnavailable(idx.execution, 'stored changes made no progress')
-            changed, after = point
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._rows_page,
-    #   slice_labels=opc-pane,opc-rows,
-    #   kind=ast,
-    #   comment=Selects a lazy stored scope and one diagnostic/incident page for the ONE events renderer; positional new rows and fully paged changed rows share its budgets and minimum as_of watermark.,
-    # ]
-    def _rows_page(self, idx, scope, diagnostic_start, incident_start):
-        rows = StoredScope(self, idx, scope)
-        diagnostics = self._row_reply(idx, 'row_diagnostics', offset=diagnostic_start, limit=100)
-        incidents = idx.head if incident_start == 0 else self._row_reply(idx, 'rows',
-            scope=scope, from_seq=idx.counts.get(scope, 0), limit=1, incident_offset=incident_start)
-        return rows, diagnostics, incidents
-
-    def _rows_diagnostics(self, idx):
-        values, offset = [], 0
-        while True:
-            page = self._row_reply(idx, 'row_diagnostics', offset=offset, limit=500)
-            values.extend(page['diagnostics'])
-            if not page['has_more']:
-                return values
-            next_offset = page['next_offset']
-            if next_offset is None or next_offset <= offset:
-                raise RowsUnavailable(idx.execution, 'stored diagnostics made no progress')
-            offset = next_offset
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._rows_activity_tail,
-    #   slice_labels=opc-rows,
-    #   kind=ast,
-    #   comment=On the complete stored-rows path, parse newest main row origin and replay events from origin_seq - 1 through a throwaway MemoryRows into _observe_activity within the drain budget using schema-1 activity replay coverage and own-sid revision consistency (no content-delta representatives); no tail cursor is retained and incomplete, uncovered, or failed replay clears current-generation observations.,
-    # ]
-    def _rows_activity_tail(self, idx, state):
-        """Observe only the newest main row's generation, with the existing drain budget.
-
-        The shared projector writes a throwaway MemoryRows; none of its rows are served.
-        There is deliberately no retained tail cursor (CF-01).
-        """
-        newest = idx.head['rows'][-1] if idx.head['rows'] else None
-        generation = state.get('generation')
-        idx.activity.pop(generation, None)
-        idx.permission_requests = {k: v for k, v in idx.permission_requests.items() if k[0] != generation}
-        if newest is None or newest['generation'] != generation:
-            return
-        identity, seq = newest['origin'].rsplit(':', 1)
-        tail = LiveIndex(idx.execution, cursor=identity + ':' + str(int(seq) - 1))
-        backend = MemoryRows(tail,
-            receipt=lambda mid: self._call('receipt', execution_id=idx.execution, message_uuid=mid),
-            observe=lambda event, fields=None, text=None: self._observe_activity(idx, event, fields, text))
-        end = time.monotonic() + DRAIN_BUDGET_SECONDS
-        seen_rev = [None]
-
-        def on_page(page):
-            rev = _retention_revision(page)
-            if rev is None:
-                raise ReaderError(409, 'gap', 'unknown replay retention metadata')
-            if seen_rev[0] is None:
-                seen_rev[0] = rev
-            elif rev != seen_rev[0]:
-                raise ReaderError(409, 'stale-epoch', 'source revision changed during activity tail')
-
-        def stop(event):
-            return time.monotonic() >= end or (event is not None and event['generation'] != generation)
-        try:
-            complete = _run_project_through(
-                PaneReplaySource(self, domain='activity', on_page=on_page),
-                idx.execution[3:], RowProjector(backend), stop=stop, domain='activity',
-            )
-        except ReaderError:
-            complete = False  # activity is auxiliary; it never forces a history drain
-        if not complete:
-            idx.activity.pop(generation, None)
-            idx.permission_requests = {k: v for k, v in idx.permission_requests.items() if k[0] != generation}
 
     def _card_state(self, execution):
         """Current session state projected from the follower's card map (P3 W2.2: no host state poll)."""
@@ -4776,20 +3917,6 @@ class ClaudeFacade:
         """A registered Manager conversation a Send may wake (the host's own rule)."""
         return not cls._reconnect_blockers(record)
 
-    @staticmethod
-    def _label(record, execution=None):
-        """The optional launch label when the host recorded one; the native UUID otherwise.
-
-        A host record carries no name by default, so the honest title is the session UUID;
-        an explicit `label`/`title` field, when present, is preferred."""
-        for key in ('label', 'title'):
-            value = record.get(key)
-            if isinstance(value, str) and value.strip() and len(value.encode()) <= 4096:
-                return value.strip()
-        uid = record.get('native_uuid') or record.get('host_uuid')
-        if not isinstance(uid, str) or not uid:
-            uid = execution_uuid(execution) or execution
-        return uid if isinstance(uid, str) and uid else 'unknown'
 
     @classmethod
     def _lifecycle_word(cls, record):
@@ -4997,471 +4124,6 @@ class ClaudeFacade:
         per-block partial->final swaps keep a target valid, an ended session does not."""
         return self._authority_state(execution, generation)
 
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._settle,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Catches a strict context read's durable index up inside the observer budget; refuses specifically instead of publishing an incomplete frozen read.,
-    # ]
-    def _settle(self, idx, *, _raise_revision=False):
-        """Catch a strict context read's durable index up inside this reader's observer
-        budget. Target/Send authority never depends on this: a stored host target is
-        echoed at any honest index status, while a Refine context read must be complete
-        to freeze a whole-history path. A too-deep backlog refuses specifically."""
-        deadline = getattr(self, '_deadline', None) or (time.monotonic() + 12)
-        self._refresh(idx, deadline, _raise_revision=_raise_revision)
-        while idx.status == 'indexing' and time.monotonic() < deadline - 0.5:
-            self._refresh(idx, deadline, _raise_revision=_raise_revision)
-        if idx.status == 'indexing':
-            raise ReaderError(409, 'indexing', 'host durable index is still catching up; retry in a moment')
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._prefetch,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Optional operation-local whole-frame prefetch under its thread's deadline: health opts in once per outer read, remaining drains without a history cutoff, and skips/refusals/incomplete bytes use the same witnessed per-frame reader.,
-    # ]
-    def _prefetch(self, cursors, cache):
-        """Hint this operation's renderer with whole frames; exact raw/hash witnesses still decide every body."""
-        if 'raw_frames' not in (self._host_methods or ()):
-            return
-        frames = self._frames
-        pending = list(dict.fromkeys(c for c in cursors if c not in cache and c not in frames))
-        while pending:
-            try:
-                page = self._call('raw_frames', cursors=pending, budget=4*1024*1024)
-            except ReaderError as error:
-                if isinstance(error.__cause__, TimeoutError) or error_code(error) in (EVENT_NOT_RETAINED, RAW_UNAVAILABLE):
-                    raise  # not a capability refusal: observer budget spent or typed unavailable
-                self._host_methods = self._host_methods - {'raw_frames'}
-                return  # an older/refusing host uses exactly the ordinary raw path
-            if not isinstance(page, dict) or not isinstance(page.get('frames'), dict):
-                return
-            for cursor in pending:
-                frame = page['frames'].get(cursor)
-                if not isinstance(frame, dict) or type(frame.get('total')) is not int or not 0 <= frame['total'] <= SOURCE_LIMIT:
-                    continue
-                try:
-                    raw = base64.b64decode(frame['base64'], validate=True)
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if len(raw) == frame['total']:
-                    frames[cursor] = raw
-            remaining = page.get('remaining')
-            if not isinstance(remaining, list):
-                return
-            remaining = {c for c in remaining if isinstance(c, str)}
-            rest = [c for c in pending if c in remaining and c not in frames]
-            if len(rest) >= len(pending):
-                return  # a non-progressing hint cannot replace raw's existing gap/error checks
-            pending = rest
-
-    def _prefetched(self, rows, cache, *, thinking=False, eligible=None, row_key=None):
-        """Incremental lookahead for body hints, not another renderer or a limit on rows returned.
-
-        A window is at most the existing page's row count; whole context/changed-row walks
-        keep taking windows. Eligibility affects only the hint, never the yielded rows.
-        """
-        source = iter(rows)
-        while True:
-            if 'raw_frames' not in (self._host_methods or ()):
-                yield from source
-                return
-            batch = list(islice(source, PAGE_EVENTS))
-            if not batch:
-                return
-            selected = map(row_key, batch) if row_key else batch
-            self._prefetch((cursor for row in selected if eligible is None or eligible(row)
-                            for cursor in self._row_frames(row, ownership=False, thinking=thinking)), cache)
-            yield from batch
-
-    def _raw(self, cursor, cache):
-        """Parse through read_frame's existing in-hand/raw paths; release hinted bytes after this parse."""
-        if cursor in cache:
-            return cache[cursor]
-        frames = self._frames
-        try:
-            value = read_frame(cursor, PaneReplaySource(self), frames)
-        finally:
-            if frames is not None:
-                frames.pop(cursor, None)
-        # Request-local only, bounded combined bodies. Repeated 40 blocks reuse one frame.
-        total = len(value[0].encode())
-        if sum(len(v[0].encode()) for v in cache.values()) + total <= SOURCE_LIMIT:
-            cache[cursor] = value
-        return value
-
-    def _validated_raw(self, cursor, expected_hash, cache):
-        value = self._raw(cursor, cache)
-        if expected_hash is None or digest(value[0].encode()) != expected_hash:
-            raise ReaderError(409, 'stale-epoch', 'indexed durable raw witness changed; no substitute body')
-        return value
-
-    def _turn_facts(self, idx, row, turns):
-        """A Claude block's label facts: the model its own frames name and, from the session's
-        native transcript record with the same UUID (and message id), the thinking level that
-        call was sent with. Each is None unless recorded for exactly this message."""
-        model = None if row.get('model_conflict') else row.get('model')
-        level = None
-        entry = turns.entries.get(row['uuid']) if turns is not None and row['uuid'] and row['scope'] == 'main' else None
-        if model and entry is not None:
-            message_id, recorded, effort = entry
-            if recorded == model and (message_id is None or row.get('message_id') in (None, message_id)):
-                level = effort
-        elif model and turns is not None and row['uuid'] and row['scope'] == 'main' and row['status'] != 'partial':
-            # The transcript line can trail the host frame: re-send this row once its record lands.
-            idx.facts_pending[row['origin']] = None
-            while len(idx.facts_pending) > 256:
-                idx.facts_pending.popitem(last=False)
-        return {'model': model, 'effort': level}
-
-    def _index_limit(self, idx):
-        """Host indexes never refuse a conversation for its event or retained-row count."""
-        return None
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._refresh,
-    #   slice_labels=opc-pane,opc-rows,
-    #   kind=ast,
-    #   comment=History-lane durable replay drains 500-event continuations within its own budget under schema-1 rows coverage, tracks own-sid source_revision (invalidating the cached LiveIndex at the same head/epoch if it changes) and source_complete from source-loss diagnostics, and marks its list row dirty. The retained cursor survives partial reads; short maps sections evict other indexes and invalidate their list epochs without making the follower take history_lock.,
-    # ]
-    def _refresh(self, idx, until=None, *, _raise_revision=False):
-        """History-lane durable replay: consume continuations (500-event pages)
-        until the indexed tail is reached ('complete'), the time budget is spent
-        ('indexing', resumable from the retained cursor). `until` is _settle's absolute observer
-        deadline; without one, a request drains for at most DRAIN_BUDGET_SECONDS."""
-        deadline = until if until is not None else time.monotonic() + DRAIN_BUDGET_SECONDS
-        if idx.projector is None:
-            backend = MemoryRows(idx,
-                receipt=lambda uuid: self._call('receipt', execution_id=idx.execution, message_uuid=uuid),
-                observe=lambda event, fields=None, text=None: self._observe_activity(idx, event, fields, text))
-            idx.projector = RowProjector(backend)
-
-        def on_page(page):
-            rev = _retention_revision(page)
-            if rev is None:
-                raise ReaderError(409, 'gap', 'unknown replay retention metadata; reselect')
-            if idx.source_revision is None:
-                idx.source_revision = rev
-            elif rev != idx.source_revision:
-                self._evict_index(idx.execution, idx)
-                raise _SourceRevisionChanged(rev)
-
-        def stop(event):
-            now = time.monotonic()
-            if (now >= deadline if event is None else now > deadline):
-                idx.status = 'indexing'
-                return True
-            return False
-
-        try:
-            complete = _run_project_through(
-                PaneReplaySource(self, domain='rows', on_page=on_page),
-                idx.execution[3:], idx.projector, stop=stop, domain='rows',
-            )
-        except _SourceRevisionChanged:
-            if _raise_revision:
-                raise
-            raise ReaderError(409, 'stale-epoch', 'host source revision changed; reselect') from None
-        finally:
-            if idx.source_complete and not _source_complete_from_diagnostics(idx.diagnostics):
-                idx.source_complete = False
-        self.claude_list.mark_dirty(idx.execution)
-        if not complete:
-            idx.status = 'indexing'
-            return
-        idx.status = 'complete'
-        with self.maps_lock:
-            while len(self.indexes) > 1 and sum(i.summary_bytes for i in self.indexes.values()) > self.summary_limit:
-                old = next(iter(self.indexes))
-                if old == idx.execution:
-                    break
-                self.indexes.pop(old)
-                self.claude_list.mark_dirty(old)
-
-    def _refresh_live(self, idx, *, pinned=False, settle=False):
-        """Refresh a fallback LiveIndex; an unpinned read rebuilds once if own-sid revision moved."""
-        had_prior = idx.source_revision is not None
-        try:
-            if settle:
-                self._settle(idx, _raise_revision=not pinned and had_prior)
-            else:
-                self._refresh(idx, _raise_revision=not pinned and had_prior)
-            return idx
-        except _SourceRevisionChanged:
-            fresh = self._index_live(idx.execution)
-            if settle:
-                self._settle(fresh)
-            else:
-                self._refresh(fresh)
-            return fresh
-
-    @staticmethod
-    def _row_frames(row, *, ownership=True, thinking=False, call=None):
-        """The one frame lister: ownership witnesses (default), rendered prose/thinking, or one snapshot's call.
-
-        Body hints exclude tool input/result witnesses the event renderer never opens;
-        snapshot hints include only the selected input's final/partial frames and its joined output.
-        """
-        if call is not None:
-            frames = set(call['partial']) if call['input_path'] == 'stream' else {call.get('frame')}
-            _, output = join_status(call)
-            if output:
-                frames.add(output['frame'])
-        elif ownership:
-            frames = {row['origin'], row.get('frame')}
-            frames.update(b.get('frame') for b in row['final_blocks'].values())
-            frames.update(part[0] for part in row['text_parts'])
-            frames.update(c.get('frame') for c in row['calls'])
-        else:
-            frames = set()
-            if row['kind'] in ('task', 'result') or (0 < row['prose_bytes'] <= BODY_LIMIT and row['frame'] and not row['stream_types']):
-                frames.add(row.get('frame'))
-            elif 0 < row['prose_bytes'] <= BODY_LIMIT:
-                frames.update(b['frame'] for b in row['final_blocks'].values() if b['type'] == 'text')
-                frames.update(part[0] for part in row['text_parts'])
-        if thinking:
-            prose_bytes = row['prose_bytes'] if row['prose_bytes'] <= BODY_LIMIT else 0
-            remaining = max(0, BODY_LIMIT - prose_bytes)
-            for number, summary in sorted(row['thinking'].items()):
-                if summary['type'] == 'redacted_thinking' or not 0 < summary['bytes'] <= remaining:
-                    continue
-                final = row['final_blocks'].get(number)
-                frames.update([final['frame']] if final else (part[0] for part in summary['parts']))
-                remaining -= summary['bytes']
-        frames.discard(None)
-        return frames
-
-    def _prose(self, row, cache):
-        if row['prose_bytes'] == 0:
-            return ''
-        if row['prose_bytes'] > BODY_LIMIT:
-            raise ReaderError(413, 'body-limit', 'prose exceeds 8 MiB')
-        if row['frame'] and not row['stream_types']:
-            _, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
-            fields = root.members()
-            return frame_prose(fields, fields['message'].members()['content'], row)
-        pieces, used = {}, 0
-        for number, block in row['final_blocks'].items():
-            if block['type'] != 'text':
-                continue
-            _, root = self._validated_raw(block['frame'], block['frame_hash'], cache)
-            fields = root.members()
-            if scalar(fields, 'isMeta', default=False):
-                continue
-            content = fields['message'].members()['content']
-            value = scalar(content.children[block['source_block']].members(), 'text', 'string')
-            if permitted(value):
-                pieces[number] = [value]
-                used += len(value.encode())
-        for cursor, kind, expected_hash, number in row['text_parts']:
-            _, root = self._validated_raw(cursor, expected_hash, cache)
-            event = root.members()['event'].members()
-            part = event['delta' if kind == 'delta' else 'content_block'].members()
-            value = scalar(part, 'text', 'string')
-            pieces.setdefault(number, []).append(value)
-            used += len(value.encode())
-            if used > BODY_LIMIT:
-                raise ReaderError(413, 'body-limit', 'partial prose exceeds 8 MiB')
-        value = '\n\n'.join(v for n in sorted(pieces) if permitted(v := ''.join(pieces[n])))
-        if len(value.encode()) > BODY_LIMIT:
-            raise ReaderError(413, 'body-limit', 'combined prose exceeds 8 MiB')
-        return value if permitted(value) else ''
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._frozen_changes,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Refine's off-by-N tolerance for a live Manager: growth after the freeze never refuses (new rows past the boundary, rows that sent nothing because they were in flight/tools/excluded, a sent message gaining blocks); only a sent message whose prose no longer begins with what Refine read refuses changed-context. With no witness (a pin not minted by a context read) any change inside the boundary refuses as before.,
-    # ]
-    def _frozen_changes(self, changed, stored, boundary, revision, sent, cache):
-        """Check rows changed since a frozen Refine read: refuse only an earlier message rewritten.
-
-        `sent` maps a row origin to the (chars, sha256) of the prose that read took from it;
-        None means no witness, so any body change inside the boundary still refuses."""
-        for row in changed:
-            if row['body_changed'] <= revision or (stored and row['seq'] >= boundary):
-                continue  # unchanged, or appended after the read
-            if sent is None:
-                raise ReaderError(409, 'changed-context', 'frozen host prose changed; reselect')
-            witnesses = sent.get(row['origin'])
-            if not witnesses:
-                continue  # it contributed nothing: in flight at the read, a tool/internal row or outside the budget
-            now = self._prose(row, cache)
-            for chars, expected in witnesses:
-                if len(now) < chars or hashlib.sha256(now[:chars].encode()).hexdigest() != expected:
-                    raise ReaderError(409, 'changed-context',
-                                      'an earlier message Refine read was rewritten, not appended; Refine again')
-
-    def _remember_context(self, key, sent):
-        with self.maps_lock:
-            previous = self.context_witness.get(key, {})
-        # Proportional prose bookkeeping stays on the history lane, never under maps.
-        merged = {origin: set(witnesses) for origin, witnesses in previous.items()}
-        for origin, witnesses in sent.items():
-            merged.setdefault(origin, set()).update(witnesses)
-        with self.maps_lock:
-            self.context_witness[key] = merged
-            self.context_witness.move_to_end(key)
-            while len(self.context_witness) > CONTEXT_WITNESS_LIMIT:
-                self.context_witness.popitem(last=False)
-
-    def _thinking(self, row, cache, remaining):
-        items = []
-        for number, summary in sorted(row['thinking'].items()):
-            streaming = not summary['stopped'] and number not in row['final_blocks'] and not row.get('stream_stopped')
-            base = {'blockIndex': number, 'text': '', 'textBytes': summary['bytes'],
-                    'availability': 'omitted', 'streaming': streaming}
-            if summary['type'] == 'redacted_thinking':
-                base['availability'] = 'redacted'
-            elif summary['bytes'] > remaining:
-                base['availability'] = 'body-limit'
-            elif summary['bytes']:
-                final = row['final_blocks'].get(number)
-                if final:
-                    _, root = self._validated_raw(final['frame'], final['frame_hash'], cache)
-                    block = root.members()['message'].members()['content'].children[final['source_block']].members()
-                    base, _ = thinking_projection(block, number, remaining, streaming=streaming)
-                else:
-                    pieces = []
-                    for cursor, kind, expected_hash in summary['parts']:
-                        _, root = self._validated_raw(cursor, expected_hash, cache)
-                        event = root.members()['event'].members()
-                        block = event['delta' if kind == 'delta' else 'content_block'].members()
-                        pieces.append(scalar(block, 'thinking', 'string', default=''))
-                    base.update(text=''.join(pieces), availability='stored')
-                remaining -= summary['bytes']
-            items.append(base)
-        return items
-
-    def _record_ref(self, idx, row):
-        return self._ref('record', (idx.execution, idx.epoch, row['origin']))
-
-    def _calls(self, idx, row, times=False):
-        calls = []
-        for call in row['calls']:
-            status_call, output = join_status(call)
-            cref = self._ref('call', (idx.execution, idx.epoch, row['origin'], row['generation'],
-                                    row['scope'], call['block'], call['id'], call['name']))
-            calls.append({key: call[key] for key in ('block', 'id', 'name', 'inputBytes', 'previewData')})
-            calls[-1].update(callRef=cref, outputBytes=output['outputBytes'] if output else None,
-                             status=status_call)
-            if times:
-                # As the call's snapshot states them (display only: how long it took, on its row); the result's row
-                # comes from the rows this read already holds when it can.
-                calls[-1].update(time=row.get('time'), resultTime=self._result_time(idx, output, reuse=True) if output else None)
-        return calls
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._event,
-    #   slice_labels=opc-pane,opc-rounds,
-    #   kind=ast,
-    #   comment=One host row as conversation prose, thinking, calls and turn facts with fixed result telemetry and labelled task run ids. Synthetic auth diagnostics display a plain recovery explanation rather than a raw assistant error; raw inspection stays exact. Preserve semantic rows and permanent star keys.,
-    # ]
-    def _event(self, idx, row, cache, turns=None):
-        receipt = run_id = None
-        if row['kind'] == 'task':
-            text, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
-            fields = root.members()
-            parts = ['Native task observation (not task acceptance or parent context)']
-            for key in ('task_id', 'description', 'subagent_type', 'status', 'last_tool_name', 'summary', 'tool_name'):
-                value = scalar(fields, key, 'string')
-                if value:
-                    parts.append(key+': '+(value if len(value) <= 4096 else value[:4096]+' [display label shortened]'))
-            prose = '\n'.join(parts)
-            size, status = len(prose.encode()), row['status']
-            run_id = scalar(fields, 'run_id', 'string')
-            run_id = run_id if run_id and len(run_id) <= 256 else None
-        elif row['kind'] == 'result':
-            text, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
-            fields = root.members()
-            receipt = {k: json.loads(text[v.start:v.end]) for k, v in fields.items() if k in (
-                'subtype', 'is_error', 'terminal_reason', 'errors', 'permission_denials',
-                'origin', 'result_index', 'user_message_uuid', 'user_message_uuids', 'queued_turn_count')}
-            receipt['task_acceptance'] = 'unjudged'
-            # Fixed numeric telemetry only; never transport arbitrary new receipt
-            # objects or double the assistant's prose to render a compact marker.
-            cost_span = fields.get('total_cost_usd')
-            if cost_span and cost_span.kind == 'number' and cost_span.end - cost_span.start <= 128:
-                cost = json.loads(projection(text, cost_span))
-                if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0:
-                    receipt['total_cost_usd'] = cost
-            usage = fields.get('usage')
-            if usage and usage.kind == 'object':
-                counters = {}
-                for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'):
-                    value = usage.members().get(key)
-                    if value and value.kind == 'number' and value.end - value.start <= 32:
-                        n = json.loads(projection(text, value))
-                        if type(n) is int and 0 <= n <= 2**53 - 1:
-                            counters[key] = n
-                if counters:
-                    receipt['usage'] = counters
-            prose = scalar(fields, 'result', 'string', default='')
-            size, status = len(prose.encode()), row['status']
-        else:
-          try:
-            prose = self._prose(row, cache)
-            if row['kind'] == 'assistant' and row['scope'] == 'main' and row.get('frame'):
-                _, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
-                fields = root.members()
-                message = fields.get('message')
-                if (scalar(fields, 'error', 'string') == 'authentication_failed' and message
-                        and message.kind == 'object'
-                        and scalar(message.members(), 'model', 'string') == '<synthetic>'):
-                    prose = ('Sign-in recovery: Claude could not authenticate this request. The host reports '
-                             'recovery status with this session; an automatically re-sent message is answered below.')
-            size = len(prose.encode())
-            status = 'body-limit' if size > BODY_LIMIT else row['status']
-          except ReaderError as error:
-            if error.code != 413:
-                raise
-            prose, size, status = None, None, error.status
-        thinking = self._thinking(row, cache, max(0, BODY_LIMIT - (size or 0)))
-        facts = self._turn_facts(idx, row, turns) if row['kind'] == 'assistant' else {}
-        event = {**facts, 'recordRef': self._record_ref(idx, row), 'uuid': row['uuid'],
-                 'kind': row['kind'], 'scope': row['scope'], 'status': status,
-                 'text': prose if size is None or size <= BODY_LIMIT else None,
-                 'textBytes': size, 'calls': self._calls(idx, row, times=True), 'orphanResults': [],
-                 'thinking': thinking, 'partial': row['status'] == 'partial',
-                 'replays': row.get('replays', 0), 'source': 'host', 'time': row.get('time'),
-                 'generation': row['generation'], 'provenance': 'host-durable-feed',
-                 'replayGenerations': row.get('replay_generations', []),
-                 **({'receipt': receipt} if receipt is not None else {}),
-                 **({'runId': run_id} if run_id is not None else {})}
-        # ☆ keys: only the main scope's session is a canonical session key (a host agent scope is its Agent call's id).
-        session = item_keys.claude_session(idx.execution) if row['scope'] == 'main' else None
-        message_id = row.get('message_id')
-        item_keys.stamp_row(event, session, message_id if row['kind'] == 'assistant' else row['uuid'],
-                            call_message=message_id)
-        event.update(conversation_rows.make_row_record(event))
-        return event
-
-    @staticmethod
-    def _host_raw_bytes(state):
-        """The retained raw stream size for one host record: a stat only, never content.
-
-        The durable raw files are the host's own private state; the viewer reports their
-        total so a slow first index explains itself. A generation directory that exists
-        with no bytes yet is a known zero; an uninspectable run_dir is unknown (None).
-        """
-        run_dir = state.get("run_dir") if isinstance(state, dict) else None
-        uuid = state.get("native_uuid") if isinstance(state, dict) else None
-        if not isinstance(run_dir, str) or not run_dir.startswith("/") or not isinstance(uuid, str):
-            return None
-        base = Path(run_dir).parent
-        if base.name != uuid or not base.is_dir():
-            return None
-        total = 0
-        try:
-            for generation in base.glob("g*/"):
-                for name in ("stdout.bin", "stdin.bin", "stderr.bin"):
-                    candidate = generation / name
-                    if candidate.is_file():
-                        total += candidate.stat().st_size
-        except OSError:
-            return None
-        return total
 
     @staticmethod
     def _host_generation_cutoff(state):
@@ -5532,451 +4194,62 @@ class ClaudeFacade:
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.events,
-    #   slice_labels=opc-pane,opc-rows,opc-host-callers,
+    #   slice_labels=opc-pane,opc-host-callers,
     #   kind=ast,
-    #   comment=Render one addressed conversation page under schema-1 rows coverage and own-sid revision invalidation with validated raw witnesses, intact partials and finals, typed event_not_retained/raw_unavailable, honest sourceComplete and activity coverage. Neon delegates to _agy_events with state plus stored events; the non-lean HTTP route separately rechecks target state after rendering. Shared in-flight reads retain scoped cursors and permanent star references.,
+    #   comment=Read Claude conversation pages only from native JSONL through ClaudeReader while retaining exact-generation host authority and native frozen cursors; the existing Neon stored-events path is unchanged.,
     # ]
     @shared_history_read
     @reader_operation
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None,
                targetRef=None, cursor=None, fromSeq=None):
-        """Render one shared addressed history page/delta, carrying explicit row damage on the raw fallback."""
+        """Native Claude content and host control authority are independent sources."""
         ref = targetRef or sessionRef
         if not self._has_live(ref):
-            return self.history.events(sessionRef=sessionRef, scopeRef=scopeRef, leafRef=leafRef,
-                                       fileEpoch=fileEpoch, targetRef=targetRef, cursor=cursor, fromSeq=fromSeq)
+            return self.reader.events(sessionRef=sessionRef, scopeRef=scopeRef, leafRef=leafRef,
+                                      fileEpoch=fileEpoch, targetRef=targetRef, cursor=cursor, fromSeq=fromSeq)
         check_from_seq(fromSeq, targetRef, leafRef, cursor)
-        with self.history_lock:
-            if targetRef:
-                if any((sessionRef, scopeRef)):
-                    raise ReaderError(400, 'schema', 'mixed addressing forms')
-                probe_kind, (probe_exec, probe_gen) = self._get_target(targetRef)
-                if is_agy_execution(probe_exec):
-                    return self._agy_events(
-                        execution=probe_exec, generation=probe_gen, scope='main',
-                        targetRef=targetRef, archived=(probe_kind == 'archive'),
-                        leafRef=leafRef, fileEpoch=fileEpoch, cursor=cursor, fromSeq=fromSeq,
-                    )
-            else:
-                probe_exec, probe_gen = self._get_live(sessionRef, 'session')
-                ex, gen, scope = self._get_live(scopeRef, 'scope')
-                if (ex, gen) != (probe_exec, probe_gen):
-                    raise ReaderError(409, 'ambiguous', 'host scope/session mismatch')
-                if is_agy_execution(probe_exec):
-                    return self._agy_events(
-                        execution=probe_exec, generation=probe_gen, scope=scope,
-                        targetRef=None, archived=False,
-                        leafRef=leafRef, fileEpoch=fileEpoch, cursor=cursor, fromSeq=fromSeq,
-                    )
-            stale_epoch = False
-            if targetRef:
-                # A host targetRef is the session's authority — exact execution, generation
-                # and live role/capabilities — never the selection-time leaf. Transcript
-                # growth, per-block partial->final swaps and a replaced leaf record keep it
-                # valid; only a generation change or an ended session require reselection.
-                # An optional leafRef(+fileEpoch) pins a frozen context path (Refine),
-                # validated against the durable index without re-reading prose.
-                if any((sessionRef, scopeRef)):
-                    raise ReaderError(400, 'schema', 'mixed addressing forms')
-                kind, (execution, generation) = self._get_target(targetRef)
-                archived = kind == 'archive'
-                scope = 'main'
-                state = self._authority_state(execution, generation, archived)
-                stored = self._rows_available(execution)
-                idx = self._row_set(execution) if stored else self._index_live(execution)
-                # Drain within the normal refresh budget; a still-cold
-                # index is honest metadata, never a loss of session Send authority.
-                if stored:
-                    pass
-                elif leafRef:
-                    # A context pin is different: unprocessed final replacements can
-                    # change its old prefix. Catch up before claiming it unchanged.
-                    idx = self._refresh_live(idx, pinned=True, settle=True)
-                else:
-                    idx = self._refresh_live(idx, pinned=bool(fileEpoch is not None or cursor is not None))
-                epoch = idx.epoch
-                boundary, revision = None, None
-                if fileEpoch is not None and fileEpoch != epoch:
-                    if not stored:
-                        raise ReaderError(409, 'stale-epoch', 'host epoch changed; reselect')
-                    stale_epoch = True
-                if leafRef:
-                    # Frozen-context pin: the path witness is validated against the durable
-                    # complete index; unlike session authority it must observe every
-                    # pending replacement before claiming the frozen read unchanged.
-                    ex, ep, sc, count, pinned = self._get_live(leafRef, 'leaf')
-                    if (ex, sc) != (execution, scope) or (ep != epoch and not stored):
-                        raise ReaderError(409, 'stale-epoch', 'host frozen path identity changed; reselect')
-                    if ep != epoch:
-                        stale_epoch = True
-                    else:
-                        boundary, revision = count, pinned
-            else:
-                execution, generation = self._get_live(sessionRef, 'session')
-                ex, gen, scope = self._get_live(scopeRef, 'scope')
-                if (ex, gen) != (execution, generation):
-                    raise ReaderError(409, 'ambiguous', 'host scope/session mismatch')
-                epoch, boundary, revision = fileEpoch, None, None
-                state = self._state(execution, generation)
-                stored = self._rows_available(execution)
-                idx = self._row_set(execution) if stored else self._index_live(execution, epoch)
-                if stored:
-                    if epoch is not None and epoch != idx.epoch:
-                        stale_epoch = True
-                else:
-                    idx = self._refresh_live(idx, pinned=bool(epoch is not None or cursor is not None or leafRef is not None))
-            rows = StoredScope(self, idx, scope) if stored else [r for r in idx.rows if r['scope'] == scope]
-            # fromSeq: a first page that starts at that row position (seq) with fresh cursors; the
-            # viewer resyncs the rows already on screen after a pane-server restart voided its handles.
-            mode, old_revision = 'forward', idx.revision
-            diagnostic_start, incident_start = 0, 0
-            if cursor:
-                value = self._get_live(cursor, 'events')
-                ex, ep, sc, gen, start, mode, old_revision = value[:7]
-                diagnostic_start, incident_start = value[7:9] if len(value) >= 9 else (0, 0)
-                if (ex, sc, gen) != (execution, scope, generation) or (ep != idx.epoch and not stored):
-                    raise ReaderError(409, 'stale-epoch', 'host cursor identity changed')
-                if ep != idx.epoch:
-                    # Establish that rows can serve this read before refusing a mode
-                    # switch. Never compare a fallback revision with a rows revision;
-                    # a downstream failure must still get to try the original cursor
-                    # against the retained fallback index.
-                    stale_epoch = True
-                    start, old_revision = min(start, len(rows)), idx.revision
-                    diagnostic_start, incident_start = 0, 0
-            if leafRef:
-                ex, ep, sc, count, rev = self._get_live(leafRef, 'leaf')
-                if (ex, sc) != (execution, scope) or (ep != idx.epoch and not stored):
-                    raise ReaderError(409, 'stale-epoch', 'host leaf identity changed')
-                if ep != idx.epoch:
-                    stale_epoch = True
-                elif mode != 'delta':
-                    rows = rows[:count]
-            with self._evict_on_not_retained(idx):
-                if boundary is not None and mode != 'delta':
-                    rows = rows[:boundary]
-                    changed = self._rows_changes(idx, scope, revision) if stored else rows
-                    # The live turn may have moved on since Refine read this path; only a message
-                    # that read sent being rewritten refuses (its witness, kept by the context read).
-                    frozen = (execution, epoch, scope, boundary, revision)
-                    with self.maps_lock:
-                        sent = self.context_witness.get(frozen)
-                    frozen_cache = {}
-                    changed = self._prefetched(changed, frozen_cache, eligible=lambda r:
-                        r['body_changed'] > revision and (not stored or r['seq'] < boundary) and bool(sent and sent.get(r['origin'])))
-                    self._frozen_changes(changed, stored, boundary, revision, sent, frozen_cache)
-                tail_open = stored and fromSeq is None and not cursor and not leafRef
-                if not cursor:
-                    start = max(0, len(rows) - PAGE_EVENTS) if tail_open else min(fromSeq or 0, len(rows))
-                if stored:
-                    selected_count = len(rows)
-                    rows, diagnostic_page, incident_page = self._rows_page(idx, scope, diagnostic_start, incident_start)
-                    rows = rows[:selected_count]
-                    self._rows_activity_tail(idx, state)
-                cache, events, used, end = {}, [], 0, start
-                # Thinking levels come from the session's own native transcript records; an
-                # unreadable or missing transcript only leaves the levels out (display only).
-                try:
-                    from engine.meta.rules import fork_boundary_epoch
-                    turns = (self.history.host_turn_ledger(
-                        state.get('native_uuid'), state.get('cwd'), fork_at=fork_boundary_epoch(state))
-                        if scope == 'main' else None)
-                except (ReaderError, OSError):
-                    turns = None
-                numbers = range(len(rows) - 1, start - 1, -1) if tail_open else range(start, len(rows))
-                self._prefetch((c for n in numbers[:PAGE_EVENTS]
-                                for c in self._row_frames(rows[n], ownership=False, thinking=True)), cache)
-                for number in numbers:
-                    row = self._event(idx, rows[number], cache, turns)
-                    size = len(json.dumps(row, ensure_ascii=False).encode())
-                    if size > PAGE_LIMIT - 64 * 1024:
-                        row = self._limit_event(row, size)
-                        size = len(json.dumps(row).encode())
-                    if events and (len(events) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 64 * 1024):
-                        break
-                    # Its position in this scope's rows (stable within the epoch): the viewer keeps
-                    # its resident window one contiguous run and can never splice a silent gap.
-                    row['seq'] = number
-                    events.append(row)
-                    used += size
-                    end = number + 1
-                if tail_open:
-                    events.reverse()
-                    start, end = (events[0]['seq'] if events else len(rows)), len(rows)
-                updates, summaries = [], []
-                # A forward continuation also refreshes the durable index. Its earlier
-                # rows may still be streaming (even when opening completed history).
-                # Advancing the cursor revision without their replacements permanently
-                # strands the browser on that first partial body.
-                if cursor:
-                    changed = ((r['seq'], r) for r in self._rows_changes(idx, scope, old_revision)
-                               if r['seq'] < min(start, len(rows))) if stored else enumerate(rows[:start])
-                    changed = sorted(changed, key=lambda pair: pair[0]) if stored else changed
-                    changed = self._prefetched(changed, cache, thinking=True, row_key=lambda pair: pair[1],
-                        eligible=lambda r: r['changed'] > old_revision and r['body_changed'] > old_revision)
-                    for number, row in changed:
-                        if row['changed'] <= old_revision:
-                            continue
-                        value = self._event(idx, row, cache, turns) if row['body_changed'] > old_revision else None
-                        if value is not None:
-                            body_size = len(json.dumps(value, ensure_ascii=False).encode())
-                            if body_size > PAGE_LIMIT - 64 * 1024:
-                                value = self._limit_event(value, body_size)
-                            value['seq'] = number
-                        summary = [{'recordRef': self._record_ref(idx, row), **call} for call in self._calls(idx, row, times=True)]
-                        size = len(json.dumps([value, summary], ensure_ascii=False).encode())
-                        if len(updates) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 64 * 1024:
-                            # Do not publish a cursor which silently loses earlier replacements.
-                            raise ReaderError(409, 'reload-required', 'changed live rows exceed one page; reload')
-                        if value is not None:
-                            updates.append(value)
-                        used += size
-                        summaries.extend(summary)
-                    used = self._late_facts(idx, rows, start, scope, turns, cache, updates, used)
-                activity, agents = self._subagent_activity(idx, rows, start, end, mode, old_revision, bool(cursor), cache,
-                    max(0, min(1024 * 1024, PAGE_LIMIT - 128 * 1024 - used))) if scope == 'main' else ([], [])
-            pinned_revision = revision if (targetRef and boundary is not None and mode != 'delta') else idx.revision
-            identity = (execution, idx.epoch, scope, len(rows), pinned_revision)
-            if stored:
-                diagnostics, incidents = diagnostic_page['diagnostics'], incident_page['incidents']
-                diagnostic_end, incident_end = diagnostic_start + len(diagnostics), incident_start + len(incidents)
-                metadata_more = diagnostic_page['has_more'] or incident_end < incident_page['incident_count']
-            else:
-                diagnostic_end = min(diagnostic_start + 100, len(idx.diagnostics))
-                incident_end = min(incident_start + 100, len(idx.incidents))
-                diagnostics, incidents = idx.diagnostics[diagnostic_start:diagnostic_end], idx.incidents[incident_start:incident_end]
-                metadata_more = diagnostic_end < len(idx.diagnostics) or incident_end < len(idx.incidents)
-            more = end < len(rows) or idx.status == 'indexing' or metadata_more
-            leaf = self._ref('leaf', identity)
-            # A requested target is echoed: its authority is the live session (or the ended
-            # session's archived read-only authority), never this page's completion. A fresh
-            # selection mints session authority too: replay diagnostics and index progress
-            # gate Refine context (the context read re-checks both) but never Send or
-            # observation authority. Selection during initialization therefore already has
-            # an observation target the pane can keep revalidating to writable.
-            if targetRef:
-                target = targetRef
-            elif scope == 'main':
-                target = self._ref('archive' if self._terminal(state) else 'target', (execution, generation))
-            else:
-                target = None
-            result = envelope(sessionRef=self._ref('session', (execution, generation)),
-                scopeRef=self._ref('scope', (execution, generation, scope)), leafRef=leaf,
-                fileEpoch=idx.epoch, targetRef=target, events=events, branches=[],
-                traces=sorted(s for s in idx.counts if s != 'main') if stored else sorted({r['scope'] for r in idx.rows if r['scope'] != 'main'}),
-                diagnostics=[{k: v for k, v in d.items() if k != 'revision'} for d in diagnostics],
-                incidents=incidents, liveState=self._live_state(state),
-                source='host', role=state.get('role', 'unknown'), executionId=execution, generation=generation,
-                indexRevision=idx.revision, snapshotRevision=pinned_revision, status=idx.status,
-                sourceComplete=idx.source_complete,
-                indexLimit=None if stored else self._index_limit(idx), hasMore=more, rowSource='host' if stored else 'fallback',
-                rowsUnreadable=execution in self._rows_unreadable,
-                rowsAhead=end < len(rows) or idx.status == 'indexing',
-                nextCursor=self._ref('events', (execution, idx.epoch, scope, generation, end, 'forward', idx.revision, diagnostic_end, incident_end)) if more else None,
-                deltaCursor=self._ref('events', (execution, idx.epoch, scope, generation, end, 'delta', idx.revision, diagnostic_end, incident_end)),
-                change='append' if mode == 'delta' else 'snapshot', eventUpdates=updates, summaryUpdates=summaries,
-                indexingContinuation=self._ref('events', (execution, idx.epoch, scope, generation, end,
-                    'forward', idx.revision, diagnostic_end, incident_end))
-                    if idx.status == 'indexing' and end == len(rows) else None)
-            # The context line rides every page: the figure arrives with the first page
-            # (bounded transcript tail read), never after the whole durable feed replays.
-            result['subagentActivity'] = activity
-            result['subagents'] = agents
-            result['contextReadout'] = self._host_context_readout(state, generation)
-            result['sourceProgress'] = {'indexedBytes': self._host_raw_bytes(state) if stored else idx.indexed_bytes,
-                'indexedRecords': sum(idx.counts.values()) if stored else len(idx.rows),
-                'sourceBytes': self._host_raw_bytes(state), 'status': idx.status,
-                'sourceComplete': idx.source_complete, 'kind': 'host-raw'}
-            if target:
-                result['targetInfo'] = self.target_info(result, state)
-            if stale_epoch:
-                raise ReaderError(409, 'stale-epoch', 'host mode/epoch changed; reselect')
-            return item_keys.stamp_refs(result, 'claude', [result['sessionRef'], result['scopeRef']])
+        if targetRef:
+            if sessionRef or scopeRef:
+                raise ReaderError(400, 'schema', 'mixed addressing forms')
+            kind, (execution, generation) = self._get_target(targetRef)
+            archived, scope = kind == 'archive', 'main'
+        else:
+            execution, generation = self._get_live(sessionRef, 'session')
+            ex, gen, scope = self._get_live(scopeRef, 'scope')
+            if (ex, gen) != (execution, generation):
+                raise ReaderError(409, 'ambiguous', 'host scope/session mismatch')
+            state = self._state(execution, generation)
+            archived = self._terminal(state)
+            targetRef = self._ref('archive' if archived else 'target', (execution, generation))
+        if is_agy_execution(execution):
+            return self._agy_events(execution=execution, generation=generation, scope=scope,
+                targetRef=targetRef, archived=archived, leafRef=leafRef, fileEpoch=fileEpoch,
+                cursor=cursor, fromSeq=fromSeq)
+        state = self._authority_state(execution, generation, archived)
+        address = self.reader.live_address(execution_uuid(execution),
+                                           scope[6:] if scope.startswith('agent:') else None)
+        if address is None:
+            return envelope(**{**self._target_fields(targetRef, execution, generation, state, archived),
+                'events': [], 'branches': [], 'traces': [], 'diagnostics': [],
+                'status': 'no-transcript-yet', 'hasMore': False, 'nextCursor': None, 'deltaCursor': None,
+                'leafRef': None, 'fileEpoch': None, 'indexRevision': 0,
+                'contextReadout': self._host_context_readout(state, generation),
+                'rowSource': 'native-transcript', 'sourceComplete': False})
+        page = self.reader.events(sessionRef=address[0], scopeRef=address[1], leafRef=leafRef,
+                                  fileEpoch=fileEpoch, cursor=cursor, fromSeq=fromSeq)
+        native_target = page.get('targetRef')
+        self.native_contexts[execution] = (page.get('fileEpoch'), page.get('indexRevision', 0))
+        fields = self._target_fields(targetRef, execution, generation, state, archived)
+        result = {**page, **fields, 'nativeTargetRef': native_target, 'rowSource': 'native-transcript',
+                  'sourceComplete': page.get('status') in ('complete', 'incomplete-tail'),
+                  'contextReadout': self._host_context_readout(state, generation),
+                  'contextIdentity': native_target}
+        result['targetInfo'] = self.target_info(result, state)
+        return result
 
-    def _late_facts(self, idx, rows, start, scope, turns, cache, updates, used):
-        """Re-send earlier rows whose transcript record (their thinking level) landed after they were sent.
-
-        A display-only replacement with optional body prefetch: no row revision moves,
-        so frozen Refine paths are untouched."""
-        if turns is None or not idx.facts_pending:
-            return used
-        sent = {u['recordRef'] for u in updates}
-        def candidates():
-            positions = None
-            for origin in list(idx.facts_pending):
-                row = self._row_origin(idx, origin) if isinstance(idx, RowsIndex) else idx.by_origin.get(origin)
-                if row is None or row['scope'] != scope or row['uuid'] not in turns.entries:
-                    if row is None or row['scope'] != scope:
-                        idx.facts_pending.pop(origin, None)
-                    continue
-                if isinstance(idx, RowsIndex):
-                    number = row['seq'] if row['seq'] < len(rows) else None
-                else:
-                    if positions is None:
-                        positions = {id(r): n for n, r in enumerate(rows)}
-                    number = positions.get(id(row))
-                if number is None or number >= start or self._record_ref(idx, row) in sent:
-                    idx.facts_pending.pop(origin, None)
-                    continue
-                yield origin, number, row
-        for origin, number, row in self._prefetched(candidates(), cache, thinking=True, row_key=lambda item: item[2]):
-            try:
-                value = self._event(idx, row, cache, turns)
-            except ReaderError:
-                idx.facts_pending.pop(origin, None)  # its body is not readable now: the label waits for a reload
-                continue
-            value['seq'] = number
-            size = len(json.dumps(value, ensure_ascii=False).encode())
-            if len(updates) >= PAGE_EVENTS:
-                break  # still pending: the next poll carries it
-            if used + size > PAGE_LIMIT - 64 * 1024:
-                continue
-            idx.facts_pending.pop(origin, None)
-            updates.append(value)
-            used += size
-        return used
 
     ACTIVITY_LIMIT = 400
 
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._subagent_activity,
-    #   slice_labels=opc-pane,opc-rows,
-    #   kind=ast,
-    #   comment=Display-only child calls/text/tasks through the same renderer and optional raw-body batches, anchored within the selected main path; anchors reuse fetched rows and each missing origin is looked up at most once, including truncated views.,
-    # ]
-    def _subagent_activity(self, idx, rows, start, end, mode, old_revision, continued, cache, budget=1024 * 1024):
-        """Child rows interleaved with this page's main rows, as compact display entries.
-
-        The window is the stretch of arrival order this page covers (after main row
-        start-1, before main row end, or to the tail); a delta page sends only entries
-        changed since its cursor, wherever they sit, so a running call's status updates
-        in place. ``after`` names the preceding primary turn (Dan's message or an
-        assistant row) so the browser groups per subagent between primary turns.
-        Its stored origin is clamped to the latest anchor in this selected main
-        path at or before it; a truncated path never names an anchor outside it.
-        Eligible child body frames use the same optional prefetch as main rows."""
-        stored = isinstance(idx, RowsIndex)
-        has_agents = not stored or any(s.startswith('agent:') for s in idx.counts)
-        def boundary(number):
-            if not stored or number in rows.known:
-                return rows[number]
-            page = self._row_reply(idx, 'rows', scope=rows.scope, from_seq=number, limit=1)
-            if not page['rows']:
-                raise RowsUnavailable(idx.execution, 'stored activity boundary unavailable')
-            return page['rows'][0]
-        low = boundary(start - 1)['ordinal'] if has_agents and 0 < start <= len(rows) else -1
-        high = boundary(end)['ordinal'] if has_agents and end < len(rows) else None
-        # Index only the supplied response path, not the full index's anchors.
-        # The stored after_origin, not the child's arrival, remains the witness.
-        anchors = [] if stored else [r for r in rows if r['kind'] == 'assistant' or (r['kind'] == 'user' and r.get('genuine'))]
-        anchor_ordinals = [r['ordinal'] for r in anchors]
-        entries = []
-        children = self._rows_activity(idx, low, high, mode, old_revision, continued) if stored else idx.rows
-        children = self._prefetched(children, cache, eligible=lambda r:
-            r['scope'].startswith('agent:') and r['kind'] in ('task', 'assistant') and
-            (high is None or r['ordinal'] < high) and
-            (r['changed'] > old_revision if mode == 'delta' or (continued and r['ordinal'] <= low) else r['ordinal'] > low))
-        for row in children:
-            if not row['scope'].startswith('agent:'):
-                continue
-            ordinal = row['ordinal']
-            if high is not None and ordinal >= high:
-                break
-            if mode == 'delta' or (continued and ordinal <= low):
-                if row['changed'] <= old_revision:
-                    continue
-            elif ordinal <= low:
-                continue
-            if stored:
-                stored_anchor = self._row_origin(idx, row['after_origin'], reuse=True) if row.get('after_origin') else None
-                after_origin = None
-                # The same Q1 clamp as the bisect below, including a frozen prefix.
-                if stored_anchor:
-                    for number in range(min(stored_anchor['seq'], len(rows) - 1), -1, -1):
-                        anchor = stored_anchor if number == stored_anchor['seq'] else rows[number]
-                        if anchor['kind'] == 'assistant' or (anchor['kind'] == 'user' and anchor.get('genuine')):
-                            after_origin = anchor['origin']
-                            break
-            else:
-                stored_anchor = idx.by_origin.get(row.get('after_origin'))
-                at = bisect_right(anchor_ordinals, stored_anchor['ordinal']) - 1 if stored_anchor else -1
-                after_origin = anchors[at]['origin'] if at >= 0 else None
-            for entry in self._activity_entries(idx, row, cache):
-                entry['after'] = self._ref('record', (idx.execution, idx.epoch, after_origin)) if after_origin else None
-                entries.append(entry)
-        # Bounded like any page: the newest entries win (they are where the work is now).
-        kept, used = [], 0
-        for entry in reversed(entries):
-            size = len(json.dumps(entry, ensure_ascii=False).encode())
-            if len(kept) >= self.ACTIVITY_LIMIT or used + size > budget:
-                break
-            kept.append(entry)
-            used += size
-        entries = list(reversed(kept))
-        agents = []
-        registry = [((a['generation'], a['call']), a) for a in idx.head['agent_info']] if stored else idx.agent_info.items()
-        for (gen, call), info in registry:
-            agents.append({'agent': call, 'generation': gen, **{k: info.get(k) for k in (
-                'index', 'agentId', 'description', 'subagentType', 'state', 'started', 'finished')}})
-        return entries, agents
-
-    def _rows_activity(self, idx, low, high, mode, revision, continued):
-        found = {}
-        if not any(s.startswith('agent:') for s in idx.counts):
-            return []
-        if mode != 'delta':
-            after = low
-            while True:
-                page = self._row_reply(idx, 'rows', agent_window=[after, high], limit=500)
-                found.update((r['origin'], r) for r in page['rows'])
-                if not page['has_more']:
-                    break
-                next_after = page['next_after_ordinal']
-                if next_after <= after:
-                    raise RowsUnavailable(idx.execution, 'stored agent window made no progress')
-                after = next_after
-        if mode == 'delta' or continued:
-            for scope in idx.counts:
-                if scope.startswith('agent:'):
-                    for row in self._rows_changes(idx, scope, revision):
-                        if (high is None or row['ordinal'] < high) and (mode == 'delta' or row['ordinal'] <= low):
-                            found[row['origin']] = row
-        return sorted(found.values(), key=lambda r: r['ordinal'])
-
-    def _activity_entries(self, idx, row, cache):
-        agent = row['scope'][6:]
-        base = {'agent': agent, 'time': row.get('time'), 'ordinal': row['ordinal'],
-                'generation': row['generation']}
-        record = self._record_ref(idx, row)
-        if row['kind'] == 'task':
-            text, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
-            fields = root.members()
-            value = lambda key: (scalar(fields, key, 'string') or '')[:400] or None
-            return [{**base, 'key': record, 'type': 'task', 'status': row['status'],
-                     'taskType': value('task_type'), 'taskStatus': value('status'),
-                     'description': value('description'), 'summary': value('summary')}]
-        if row['kind'] != 'assistant':
-            return []
-        out = []
-        if row['prose_bytes']:
-            try:
-                prose = self._prose(row, cache)
-            except ReaderError as error:
-                if error_code(error) in (EVENT_NOT_RETAINED, RAW_UNAVAILABLE):
-                    raise
-                prose = None
-            if prose:
-                out.append({**base, 'key': record + ':text', 'type': 'text',
-                            'text': prose[:400], 'textBytes': len(prose.encode())})
-        for call in self._calls(idx, row):
-            preview = call.get('previewData')
-            if preview is not None and len(json.dumps(preview, ensure_ascii=False).encode()) > 8 * 1024:
-                preview = {'schemaVersion': 1, 'status': 'unavailable', 'reason': 'activity preview limit'}
-            out.append({**base, 'key': record + ':' + str(call['block']) + ':' + call['id'], 'type': 'call',
-                        'name': call['name'], 'id': call['id'], 'block': call['block'], 'callRef': call['callRef'],
-                        'status': call['status'], 'previewData': preview,
-                        'inputBytes': call.get('inputBytes'), 'outputBytes': call.get('outputBytes')})
-        return out
 
     @staticmethod
     def _limit_event(row, size):
@@ -5998,8 +4271,8 @@ class ClaudeFacade:
         return substituted
 
     def summary_updates(self, args, result):
-        # Host summaries are projected atomically with the page. Native server seam remains.
-        return result.get('source') == 'host'
+        """Let the existing native handler join later tool results; Neon keeps its stored-page behavior."""
+        return result.get('source') == 'host' and result.get('rowSource') != 'native-transcript'
 
     # @beacon[
     #   id=opc-manager@ClaudeFacade._agy_event,
@@ -6226,50 +4499,32 @@ class ClaudeFacade:
 
     @reader_operation(lane=None)
     def target_info(self, result, state=None):
-        ref = result['targetRef']
+        """Add registry authority to this already-rendered native or Neon history page."""
+        ref = result.get('targetRef')
         if not self._has_live(ref):
             return None
         kind, (execution, generation) = self._get_target(ref)
         archived = kind == 'archive'
         state = state if state is not None else self._authority_state(execution, generation, archived)
-        captured = result.get('targetInfo')
-        if (result.get('rowSource') == 'host' and isinstance(captured, dict) and
-                captured.get('targetRef') == ref and captured.get('fileEpoch') == result.get('fileEpoch')):
-            # Handler's authority recheck consumes this page's frozen row witness. Re-reading
-            # the row set here would read the cold page twice and mix two envelope watermarks.
-            return {**captured, 'liveState': self._live_state(state), 'capabilities': self._capabilities(state)}
+        fields = self._target_fields(ref, execution, generation, state, archived)
         if is_agy_execution(execution):
-            fields = self._target_fields(ref, execution, generation, state, archived)
             epoch = result.get('fileEpoch')
             total = result.get('indexRevision') if type(result.get('indexRevision')) is int else 0
-            return envelope(**{
-                **fields,
-                'backend': 'antigravity',
-                'sessionRef': result['sessionRef'], 'scopeRef': result['scopeRef'], 'leafRef': result.get('leafRef'),
-                'fileEpoch': epoch, 'leafUuid': canonical_leaf(result.get('events') or []), 'status': 'complete',
-                'contextIdentity': self._ref('context', (execution, generation, epoch, total, total)),
-            })
-        stored = result.get('rowSource') == 'host' and self._rows_available(execution)
-        idx = self._row_set(execution) if stored else None
-        fields = self._target_fields(ref, execution, generation, state, archived)
-        with self.maps_lock:
-            leaf = self.handles.get(result.get('leafRef'))
-        # StoredScope is operation-local and may fetch its last row. The retained raw
-        # index instead needs the history lane, only AFTER every host metadata read.
-        with nullcontext() if stored else self.history_lock:
-            idx = idx if stored else self._index_live(execution)
-            if result.get('fileEpoch') != idx.epoch:
-                raise ReaderError(409, 'stale-epoch', 'host target epoch changed; reselect')
-            rows = StoredScope(self, idx, 'main') if stored else [r for r in idx.rows if r['scope'] == 'main']
-            boundary, revision = len(rows), idx.revision
-            if leaf and leaf[0] == 'leaf' and leaf[1][:3] == (execution, idx.epoch, 'main') and leaf[1][3] <= len(rows):
-                boundary, revision = leaf[1][3], leaf[1][4]
-            leaf_uuid, status, epoch = canonical_leaf(rows[:boundary]), idx.status, idx.epoch
+            return envelope(**{**fields, 'backend': 'antigravity',
+                'sessionRef': result['sessionRef'], 'scopeRef': result['scopeRef'],
+                'leafRef': result.get('leafRef'), 'fileEpoch': epoch,
+                'leafUuid': canonical_leaf(result.get('events') or []), 'status': 'complete',
+                'contextIdentity': self._ref('context', (execution, generation, epoch, total, total))})
+        leaf = result.get('leafRef')
+        with self.reader.lock:
+            leaf_uuid = self.reader._get(leaf, 'leaf')[3] if leaf is not None else None
         return envelope(**{**fields,
-            'sessionRef': result['sessionRef'], 'scopeRef': result['scopeRef'], 'leafRef': result['leafRef'],
-            'fileEpoch': epoch, 'leafUuid': leaf_uuid, 'status': status,
-            'sourceComplete': idx.source_complete,
-            'contextIdentity': self._ref('context', (execution, generation, idx.epoch, boundary, revision))})
+            'backend': execution_backend(execution, state), 'sessionRef': result.get('sessionRef'),
+            'scopeRef': result.get('scopeRef'), 'leafRef': result.get('leafRef'),
+            'fileEpoch': result.get('fileEpoch'), 'indexRevision': result.get('indexRevision', 0),
+            'leafUuid': leaf_uuid,
+            'contextIdentity': result.get('contextIdentity') or result.get('nativeTargetRef'),
+            'sourceComplete': result.get('sourceComplete', True), 'status': result.get('status')})
 
     def _target_fields(self, ref, execution, generation, state, archived):
         """A host target's session authority, from its registry state alone (no history field).
@@ -6725,8 +4980,8 @@ class ClaudeFacade:
                                 capabilities=self._capabilities(state))
             # This is session authority, not a path read: use the observed epoch without
             # probing rows (or draining history) on a Send/control validation path.
-            idx = self._cached_index(execution) or self._index_live(execution)
-            return envelope(targetRef=targetRef, fileEpoch=idx.epoch, indexRevision=idx.revision,
+            epoch, revision = self.native_contexts.get(execution, (None, 0))
+            return envelope(targetRef=targetRef, fileEpoch=epoch, indexRevision=revision,
                             executionId=execution, generation=generation, status='valid',
                             authority=self._authority(archived), archived=archived,
                             lifecycle=self._lifecycle_word(state),
@@ -6806,124 +5061,29 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=History-lane exact-generation Refine (Claude and Antigravity) admits through conversation_rows.context_prose using projected row facts: genuine user/assistant prose only, never metadata, tool observations or unknown native records. Replay diagnostics and BODY_LIMIT stay first; each exclusion carries a typed kind (replay_diagnostic, body_limit, filtered) beside its human reason; whole/budgeted HistoryBlocks, Read Aloud's before cut and append-tolerant frozen witnesses stay unchanged.,
+    #   comment=Build Claude Refine context strictly through native JSONL with its frozen main path and exclusions; preserve the existing exact-generation authority check before and after prose reading and the independent Neon stored-context branch.,
     # ]
     @reader_operation
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted', before=None):
-        """Freeze context_prose after diagnostics and Read Aloud's cut, without reading unsettled bodies."""
+        """Read native Refine prose and recheck its existing generation authority before publishing."""
         mode = check_history_mode(historyMode)
         if not self._has_live(targetRef):
-            return self.history.context(targetRef, targetRevision, budgetBytes, mode, before=before)
-        if ((mode == 'budgeted' and (type(budgetBytes) is not int or not 5 * 1024 <= budgetBytes <= 400 * 1024))
-                or type(targetRevision) is not int or not 0 <= targetRevision <= 2**53 - 1):
-            raise ReaderError(400, 'schema', 'invalid context revision/budget')
-        with self.history_lock:
-            kind, (execution, generation) = self._get_target(targetRef)
-            archived = kind == 'archive'
-            if is_agy_execution(execution):
-                return self._agy_context(targetRef, targetRevision, execution, generation, archived,
-                                         mode, budgetBytes, before)
-            self._authority_state(execution, generation, archived)
-            stored = self._rows_available(execution)
-            idx = self._row_set(execution) if stored else self._index_live(execution)
-            if not stored:
-                idx = self._refresh_live(idx, pinned=False, settle=True)
-            if idx.status != 'complete':
-                raise ReaderError(409, 'incomplete-context', 'host context requires a complete replay')
-            # Freeze this read's own main path. The provider sees exactly this history:
-            # growth beyond it stays out, a live turn moving on while it is read is fine
-            # (_frozen_changes), and only a message it read being rewritten refuses.
-            rows = StoredScope(self, idx, 'main') if stored else [r for r in idx.rows if r['scope'] == 'main']
-            diagnostics = self._rows_diagnostics(idx) if stored else idx.diagnostics
-            boundary, revision = len(rows), idx.revision
-            history, exclusions, cache, sent = HistoryBlocks(mode, budgetBytes), [], {}, {}
-            # A replay diagnostic (an unknown block, an overlapping stream, a skipped event)
-            # excludes the rows its frame touched and is listed, never the whole conversation.
-            damaged = {d['cursor']: d['status'] for d in diagnostics if d['status'] != RESULT_RECEIPT_DIAGNOSTIC}
-            touched = set()
-            found = before is None
-            def earlier():
-                nonlocal found
-                for row in reversed(rows):
-                    if not found:  # Read Aloud: cut before any raw-body prefetch
-                        found = row['uuid'] == before
-                        continue
-                    yield row
-            eligible = lambda r: r['genuine'] and r['status'] == 'stored' and r['prose_bytes'] <= BODY_LIMIT and not (
-                damaged and any(c in damaged for c in self._row_frames(r)))
-            with self._evict_on_not_retained(idx):
-                for row in self._prefetched(earlier(), cache, eligible=eligible):
-                    hit = next((damaged[c] for c in self._row_frames(row) if c in damaged), None) if damaged else None
-                    if hit is not None:
-                        touched.update(c for c in self._row_frames(row) if c in damaged)
-                        exclusions.append({'uuid': row['uuid'], 'kind': 'replay_diagnostic', 'reason': 'replay diagnostic: ' + str(hit)[:160]})
-                        continue
-                    if row['prose_bytes'] > BODY_LIMIT:
-                        exclusions.append({'uuid': row['uuid'], 'kind': 'body_limit', 'reason': 'body-limit'})
-                        continue
-                    # A streaming row has no settled context body. Keep its frames unread, as the
-                    # batch hint does, and still let the shared rule see its original partial fact.
-                    prose = '' if row['status'] == 'partial' else self._prose(row, cache)
-                    if not prose and row['genuine'] and row['status'] == 'stored':
-                        continue
-                    if len(prose.encode()) > BODY_LIMIT:
-                        continue
-                    admitted = conversation_rows.context_prose({
-                        'kind': row['kind'], 'isMeta': False, 'text': prose,
-                        'textBytes': len(prose.encode()), 'partial': row['status'] == 'partial'})
-                    if admitted is None:
-                        exclusions.append({'uuid': row['uuid'], 'kind': 'filtered', 'reason': 'partial/internal/recovery/tool/unknown'})
-                        continue
-                    label, prose = admitted
-                    status = history.add(row['uuid'] or row['origin'], label, prose)
-                    if status in ('fits', 'truncated'):
-                        sent[row['origin']] = {(len(prose), hashlib.sha256(prose.encode()).hexdigest())}
-                    if status != 'fits':
-                        if status == 'truncated':
-                            history.users += row['kind'] == 'user'
-                        break
-                    history.users += row['kind'] == 'user'
-                if not found:
-                    raise ReaderError(409, 'missing', "that message is not on this conversation's main path")
-                # Diagnostics no context row carries (an event skipped whole) are listed first.
-                exclusions[:0] = [{'uuid': None, 'kind': 'replay_diagnostic', 'reason': 'replay diagnostic, not in context: ' + str(status)[:160]}
-                                  for cursor, status in damaged.items() if cursor not in touched][:20]
-                self._authority_state(execution, generation, archived)
-                changed = self._rows_changes(idx, 'main', revision) if stored else rows
-                changed = self._prefetched(changed, cache, eligible=lambda r:
-                    r['body_changed'] > revision and (not stored or r['seq'] < boundary) and bool(sent.get(r['origin'])))
-                self._frozen_changes(changed, stored, boundary, revision, sent, cache)
-            result, boundaries = history.finish()
-            frozen = (execution, idx.epoch, 'main', boundary, revision)
-            self._remember_context(frozen, sent)
-            leaf = self._ref('leaf', frozen)
-            return envelope(targetRef=targetRef, targetRevision=targetRevision, storeRef=self.store_ref,
-                sessionRef=self._ref('session', (execution, generation)), scopeRef=self._ref('scope', (execution, generation, 'main')),
-                leafRef=leaf, fileEpoch=idx.epoch, leafUuid=canonical_leaf(rows),
-                indexRevision=idx.revision, executionId=execution, generation=generation, source='host',
-                rowSource='host' if stored else 'fallback', sourceComplete=idx.source_complete,
-                authority=self._authority(archived), archived=archived,
-                contextIdentity=self._ref('context', (execution, generation, idx.epoch, boundary, revision)),
-                text=result, bytes=len(result.encode()), turns=len(boundaries), users=history.users,
-                historyMode=mode, historyBoundaries=boundaries,
-                readAt=int(time.time() * 1000), exclusions=exclusions[:100], status='stored')
+            return self.reader.context(targetRef, targetRevision, budgetBytes, mode, before=before)
+        kind, (execution, generation) = self._get_target(targetRef)
+        archived = kind == 'archive'
+        if is_agy_execution(execution):
+            return self._agy_context(targetRef, targetRevision, execution, generation, archived,
+                                     mode, budgetBytes, before)
+        state = self._authority_state(execution, generation, archived)
+        page = self.events(targetRef=targetRef)
+        native_target = page.get('nativeTargetRef')
+        if native_target is None:
+            raise ReaderError(409, 'indexing', 'native transcript context is not yet available')
+        result = self.reader.context(native_target, targetRevision, budgetBytes, mode, before=before)
+        self._authority_state(execution, generation, archived)
+        return envelope(**{**result, **self._target_fields(targetRef, execution, generation, state, archived),
+                           'rowSource': 'native-transcript', 'contextIdentity': native_target})
 
-    def _call_row(self, callRef, fileEpoch):
-        """Try the rows origin before a mode refusal, so failed inspection can retain replay's call."""
-        execution, epoch, origin, generation, scope, number, callid, name = self._get_live(callRef, 'call')
-        if fileEpoch != epoch:
-            raise ReaderError(409, 'stale-epoch', 'host call epoch mismatch')
-        stored = self._rows_available(execution)
-        idx = self._row_set(execution) if stored else self._index_live(execution, epoch)
-        row = self._row_origin(idx, origin) if stored else None
-        if idx.epoch != epoch:
-            raise ReaderError(409, 'stale-epoch', 'host call mode/epoch changed; reselect')
-        if not stored:
-            row = idx.by_origin.get(origin)
-        matches = [(row, c) for c in row['calls'] if (c['block'], c['id'], c['name']) == (number, callid, name)] if row and row['generation'] == generation and row['scope'] == scope else []
-        if len(matches) != 1:
-            raise ReaderError(409, 'ambiguous', 'host call witness unavailable')
-        return idx, matches[0][0], matches[0][1]
 
     def _agy_call(self, callRef, fileEpoch):
         """Resolve one native call's fixed handle identity through the stored Host tool_step owner."""
@@ -6941,15 +5101,8 @@ class ClaudeFacade:
             raise ReaderError(409, 'ambiguous', 'host call witness unavailable')
         return identity, response
 
-    @reader_operation
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade.witness,
-    #   slice_labels=opc-rows,opc-manager,
-    #   kind=ast,
-    #   comment=Build call witness identity: Claude calls by directly reading and validating the retained raw creating frame at row['origin'] (with row['origin_hash']) via _validated_raw, even after every block of a streamed row is finalized and deltas are collected (missing raw surfaces coded raw_unavailable); Antigravity agy-call refs from the stored Host tool_step read with the committed line digest as recordHash.,
-    # ]
     def witness(self, callRef, fileEpoch):
-        """Read the existing Claude raw-frame witness or a native tool step's stored Host witness."""
+        """Native Claude items already carry their JSONL identity; Neon retains its stored witness."""
         if not self._has_live(callRef):
             return None
         with self.maps_lock:
@@ -6970,39 +5123,20 @@ class ClaudeFacade:
             return envelope(identity=identity, callRef=callRef, fileEpoch=epoch, rowSource='host',
                             toolName=call['name'], source='host', sessionTitle=execution,
                             workspaceName='host-owned', provenance='host-agy-stored')
-        idx, row, call = self._call_row(callRef, fileEpoch)
-        # Reopen immutable origin, not a mutable final hash in mailbox identity.
-        with self._evict_on_not_retained(idx):
-            text, _ = self._validated_raw(row['origin'], row['origin_hash'], {})
-        leaf = self._ref('call-leaf', (idx.execution, idx.epoch, row['origin'], row['generation'], row['scope']))
-        identity = {'storeRef': self.store_ref, 'sessionRef': self._ref('session', (idx.execution, row['generation'])),
-            'scopeRef': self._ref('scope', (idx.execution, row['generation'], row['scope'])),
-            'leafRef': leaf, 'leafUuid': row['origin_uuid'], 'recordUuid': row['origin_uuid'],
-            'recordRef': self._record_ref(idx, row), 'sessionUuid': idx.execution[3:],
-            'scope': row['scope'],
-            'recordHash': digest(text.encode()), 'blockIndex': call['block'], 'callId': call['id'],
-            'callRef': callRef, 'fileEpoch': fileEpoch}
-        return envelope(identity=identity, callRef=callRef, fileEpoch=fileEpoch,
-                        rowSource='host' if isinstance(idx, RowsIndex) else 'fallback',
-                        toolName=call['name'], source='host', sessionTitle=idx.execution,
-                        workspaceName='host-owned', provenance='host-durable-feed')
 
-    @reader_operation
+        return None
+
     # @beacon[
     #   id=opc-pane@ClaudeFacade.snapshot,
-    #   slice_labels=opc-rows,opc-manager,
+    #   slice_labels=opc-pane,opc-manager,
     #   kind=ast,
-    #   comment=Read one selected call's exact raw input and joined model-facing output for Inspect, phone tool bars, call stars and note context: Claude through stored or replayed raw witnesses (retired partial cursors raise event_not_retained, missing raw raises raw_unavailable); Antigravity through stored Host tool_step with backend='antigravity', provenance='host-agy-stored', canonical original input, committed or SHA-256-verified retained original output, and liveState from stored state.,
+    #   comment=Read Claude tool snapshots directly through the native JSONL reader and preserve the existing Neon stored tool_step branch; no Claude replay, raw-event or host row read remains.,
     # ]
+    @reader_operation
     def snapshot(self, callRef, fileEpoch):
-        """Read a selected Claude call or native tool step through the one shared snapshot seam.
-
-        Native input is canonical original callback arguments when proved; output is committed or a
-        verified retained original, never a model-receipt claim. Emits backend='antigravity' so phone
-        /m tool-record reads and the desktop Tool Inspector share the exact snapshot without mismatch.
-        """
+        """One native Claude snapshot seam and the unchanged stored Neon tool-step seam."""
         if not self._has_live(callRef):
-            return self.history.snapshot(callRef, fileEpoch)
+            return self.reader.snapshot(callRef, fileEpoch)
         with self.maps_lock:
             kind = self.handles[callRef][0]
         if kind == 'agy-call':
@@ -7020,62 +5154,9 @@ class ClaudeFacade:
                 caption='stored', artifactRef=None, inputFinal=True, live=True, terminal=True,
                 liveState=self._live_state(self._state(execution, generation)), time=response['time'],
                 resultTime=None, provenance='host-agy-stored', outputProvenance=response['outputProvenance'])
-        with self.history_lock:
-            idx, row, call = self._call_row(callRef, fileEpoch)
-            if not isinstance(idx, RowsIndex):
-                self._refresh_live(idx, pinned=True)
-                idx, row, call = self._call_row(callRef, fileEpoch)
-            cache = {}
-            with self._evict_on_not_retained(idx):
-                self._prefetch(self._row_frames(row, call=call), cache)
-                input_value = None
-                if call['input_path'] == 'stream':
-                    pieces = []
-                    for cursor in call['partial']:
-                        _, root = self._validated_raw(cursor, call['partial_hashes'][cursor], cache)
-                        pieces.append(scalar(root.members()['event'].members()['delta'].members(), 'partial_json', 'string'))
-                        if sum(len(p.encode()) for p in pieces) > BODY_LIMIT:
-                            raise ReaderError(413, 'body-limit', 'stream input exceeds 8 MiB; not cropped')
-                    inp = ''.join(pieces) if pieces else None
-                else:
-                    text, root = self._validated_raw(call['frame'], call.get('frame_hash', row['frame_hash']), cache)
-                    block = root.members()['message'].members()['content'].children[call.get('source_block', call['block'])].members()
-                    inp = projection(text, block.get('input'))
-                    input_value = recorded_value(text, block.get('input'))
-                status, output = join_status(call)
-                out, result_time, diff_metadata = None, None, None
-                if output:
-                    text, root = self._validated_raw(output['frame'], output['frame_hash'], cache)
-                    diff_metadata = recorded_value(text, root.members().get('tool_use_result'))
-                    block = root.members()['message'].members()['content'].children[output['block']].members()
-                    out = result_projection(text, block.get('content'))
-                    result_time = self._result_time(idx, output)
-            counts = [len(v.encode()) if v is not None else None for v in (inp, out)]
-            if sum(v or 0 for v in counts) > BODY_LIMIT:
-                raise ReaderError(413, 'body-limit', 'combined stored host snapshot exceeds 8 MiB; not cropped')
-            state = self._card_state(idx.execution) or {}
-            blocked = (state.get('generation') != row['generation'] or state.get('owner') in ('gone', 'unknown') or
-                       state.get('state') in ('ownership_unknown', 'infrastructure_error') or
-                       bool(state.get('infrastructure_error')))
-            return envelope(callRef=callRef, fileEpoch=fileEpoch, input=inp, output=out,
-                diff=claude_diff(call['name'], input_value, diff_metadata, status),
-                rowSource='host' if isinstance(idx, RowsIndex) else 'fallback',
-                inputBytes=counts[0], outputBytes=counts[1], status=status,
-                inputAvailability='stored' if inp is not None else 'missing',
-                outputAvailability='stored' if out is not None else status, caption='stored', artifactRef=None,
-                inputFinal=call['input_path'] == 'final', live=True,
-                terminal=status in ('stored', 'error', 'ambiguous') or blocked,
-                liveState=self._live_state(state), time=row.get('time'), resultTime=result_time,
-                provenance='host-durable-feed', outputProvenance='native model-facing tool_result; diagnostic payload is not output')
 
-    def _result_time(self, idx, output, reuse=False):
-        """The time of the row a tool result arrived in (display only: how long the call took); unknown → None."""
-        try:
-            row = self._row_origin(idx, output['frame'], reuse=reuse) if isinstance(idx, RowsIndex) else idx.by_origin.get(output['frame'])
-        except (ReaderError, RowsUnavailable, KeyError, TypeError):
-            return None
-        stamp = row.get('time') if isinstance(row, dict) else None
-        return stamp if type(stamp) in (int, float) else None
+        return self.reader.snapshot(callRef, fileEpoch)
+
 
     @reader_operation
     def artifact(self, artifactRef, callRef, fileEpoch):

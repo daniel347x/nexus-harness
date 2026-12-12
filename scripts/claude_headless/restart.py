@@ -528,7 +528,7 @@ def native_identity(record):
 #   id=opc@RestartLifecycle,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Canonical warm/guarded driver retains mode, target_source commit and exact actions across stop/start gaps; recovery materializes the recorded target commit rather than retargeting to newer main, keeping settlement, adoption, restoration and account-switch notice semantics intact.,
+#   comment=Canonical warm/guarded driver retains mode, target_source commit and exact actions across stop/start gaps; recovery materializes the recorded target commit rather than retargeting to newer main, keeping settlement, adoption, restoration and account-switch notice semantics intact. Offline compaction preserves control identity and receipt order without a rows file.,
 # ]
 class RestartLifecycle:
     """One physical lifecycle driver; _guarded_restart remains the guarded native-stop owner.
@@ -933,26 +933,24 @@ class RestartLifecycle:
         if is_host:
             ident = db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()
             epoch = db.execute("SELECT value FROM meta WHERE key='store_epoch'").fetchone()
-            rev = db.execute("SELECT value FROM meta WHERE key='working_store_revision'").fetchone()
-            seq = db.execute("SELECT seq FROM sqlite_sequence WHERE name='events'").fetchone()
+            seq = db.execute("SELECT value FROM meta WHERE key='receipt_seq'").fetchone()
             cg = db.execute("SELECT value FROM meta WHERE key='working_store_compaction_generation'").fetchone()
             stats.update(
                 identity=ident[0] if ident else None,
                 store_epoch=str(epoch[0]) if epoch and epoch[0] is not None else '0',
-                working_store_revision=int(rev[0]) if rev and str(rev[0]).isdigit() else 0,
-                event_head=int(seq[0]) if seq and seq[0] is not None else 0,
+                receipt_seq=int(seq[0]) if seq and seq[0] is not None else 0,
                 compaction_generation=int(cg[0]) if cg and str(cg[0]).isdigit() else 0,
             )
         return stats
 
     # @beacon[
     #   id=opc@RestartLifecycle.compact_store,
-    #   slice_labels=opc-rows,opc-claude-restart,opc-host-store,
+    #   slice_labels=opc-claude-restart,opc-host-store,
     #   kind=ast,
-    #   comment=Guarded-only offline maintenance compaction after proved Claude native absence and free host.lock (native_absence checks Claude owners only, not Neon ACP processes): commits compaction.state='started' and advances meta.working_store_compaction_generation BEFORE running PRAGMA auto_vacuum=INCREMENTAL + VACUUM directly on owner.store.db outside any transaction, with a wal_checkpoint(TRUNCATE) before it and again after a passing integrity_check so the WAL file is given back (physically compacting the shared host.sqlite3 file including agy_* tables, plus offline rows.sqlite3 compaction on a separate connection); runs at most once on the forward path, never on recovery or warm restart, and reports BUSY/ENOSPC/cancellation separately while normal service restoration proceeds.,
+    #   comment=Guarded-only offline maintenance compaction after proved Claude native absence and free host.lock (native_absence checks Claude owners only, not Neon ACP processes): commits compaction.state='started' and advances meta.working_store_compaction_generation BEFORE running PRAGMA auto_vacuum=INCREMENTAL + VACUUM directly on owner.store.db outside any transaction, with a wal_checkpoint(TRUNCATE) before it and again after a passing integrity_check so the WAL file is given back (physically compacting the shared host.sqlite3 file including agy_* tables); runs at most once on the forward path, never on recovery or warm restart, and reports BUSY/ENOSPC/cancellation separately while normal service restoration proceeds.,
     # ]
     def compact_store(self):
-        """Convert/VACUUM host.sqlite3 on owner.store.db outside a transaction (plus offline rows.sqlite3)."""
+        """Convert/VACUUM host.sqlite3 on owner.store.db outside a transaction."""
         from .restart_state import lock_free
         if self.mode == 'warm':
             raise RestartError('--compact-store is invalid in warm mode')
@@ -965,8 +963,7 @@ class RestartLifecycle:
             raise RestartError('compact_store requires owner.store.db outside any transaction')
         host_path = self.root / 'host.sqlite3'
         host_before = self._db_stats(db, host_path, is_host=True)
-        # Commit compaction.state='started' and advance compaction generation BEFORE VACUUM so Projector
-        # resets its rowid-based legacy_seen walk even if VACUUM renumbers rowids and crashes mid-flight.
+        # Commit the compaction operation and its generation before VACUUM for restart recovery.
         next_gen = host_before['compaction_generation'] + 1
         with store.batch():
             db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',
@@ -976,7 +973,6 @@ class RestartLifecycle:
             'started_at': time.time(),
             'compaction_generation': next_gen,
             'host': {'before': host_before},
-            'rows': None,
         }
         self.patch(fields={'compaction': started_record})
         if db.in_transaction:
@@ -990,38 +986,22 @@ class RestartLifecycle:
             integrity = [row[0] for row in db.execute('PRAGMA integrity_check').fetchall()]
             if integrity == ['ok']:
                 # Desk-344: VACUUM wrote every page into the WAL; copy them back and truncate the file in this same
-                # host-down window, so the WAL does not stay as large as the database (the rows path is unchanged).
+                # host-down window, so the WAL does not stay as large as the database.
                 db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
             host_after = self._db_stats(db, host_path, is_host=True)
             host_after['integrity_ok'] = (integrity == ['ok'])
             if not host_after['integrity_ok']:
                 raise RuntimeError('host.sqlite3 integrity_check failed after VACUUM: ' + '; '.join(integrity)[:200])
-            for key in ('identity', 'store_epoch', 'working_store_revision', 'event_head'):
+            for key in ('identity', 'store_epoch', 'receipt_seq'):
                 if host_after[key] != host_before[key]:
                     raise RuntimeError(f'host.sqlite3 {key} changed across VACUUM')
 
-            rows_report = None
-            rows_path = self.root / 'rows.sqlite3'
-            if rows_path.exists():
-                rdb = sqlite3.connect(str(rows_path), timeout=0.0, isolation_level=None)
-                try:
-                    rows_before = self._db_stats(rdb, rows_path, is_host=False)
-                    rdb.execute('PRAGMA wal_checkpoint(TRUNCATE)')
-                    rdb.execute('PRAGMA auto_vacuum=INCREMENTAL')
-                    rdb.execute('VACUUM')
-                    r_int = [row[0] for row in rdb.execute('PRAGMA integrity_check').fetchall()]
-                    rows_after = self._db_stats(rdb, rows_path, is_host=False)
-                    rows_after['integrity_ok'] = (r_int == ['ok'])
-                    rows_report = {'before': rows_before, 'after': rows_after}
-                finally:
-                    rdb.close()
             completed = {
                 'state': 'completed',
                 'started_at': started_record['started_at'],
                 'completed_at': time.time(),
                 'compaction_generation': next_gen,
                 'host': {'before': host_before, 'after': host_after},
-                'rows': rows_report,
             }
             self.patch(fields={'compaction': completed}, essential=False)
             self.report['phases']['compact_store'] = completed
@@ -1049,8 +1029,7 @@ class RestartLifecycle:
                 'compaction_generation': next_gen,
                 'error': f'{type(err).__name__}: {str(err)[:200]}',
                 'host': {'before': host_before},
-                'rows': None,
-            }
+                }
             self.patch(fields={'compaction': failed}, essential=False)
             self.report['phases']['compact_store'] = failed
             if isinstance(err, KeyboardInterrupt):
@@ -2020,7 +1999,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "native readback, or stopped on its process-tree proof); without it any "
                              "native owner refuses the restart")
     parser.add_argument('--compact-store', action='store_true',
-                        help='guarded-only: convert host.sqlite3 (and offline rows.sqlite3) to incremental '
+                        help='guarded-only: convert host.sqlite3 to incremental '
                              'auto_vacuum and run VACUUM at the quiescent native-absent boundary before starting '
                              'the replacement host; invalid with --warm')
     parser.add_argument('--strict', action='store_true',

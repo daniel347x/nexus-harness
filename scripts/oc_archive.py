@@ -669,7 +669,16 @@ def host_records(con):
         yield sid, record
 
 
+PAYLOAD_COLUMNS = {'background_task_inputs': ('input_raw',),
+                   'workflowy_invocations': ('input_raw', 'outcomes_json'),
+                   'escalations': ('detail_json',),
+                   'stream_ends': ()}
+
+
 def table_totals(con, sids, *, payload):
+    """Each surviving Claude host table's row count (and the bytes of its own payload columns when ``payload``): the
+    forget set, never the Neon agy tables Phase 4 keeps. Tables not named in ``PAYLOAD_COLUMNS`` carry ``body``;
+    ``stream_ends`` is counted by rows only."""
     totals, missing = {}, []
     for table in FORGET_TABLES:
         cols = columns(con, table)
@@ -677,12 +686,11 @@ def table_totals(con, sids, *, payload):
             totals[table] = None
             missing.append(table)
             continue
-        col = ('input_raw' if table == 'background_task_inputs' else
-               'detail' if table == 'events' else 'body' if table != 'stream_ends' else None)
-        require_columns(con, table, ('sid', col) if payload and col else ('sid',))
+        payload_cols = PAYLOAD_COLUMNS.get(table, ('body',)) if payload else ()
+        require_columns(con, table, ('sid', *payload_cols))
         count, size = 0, 0
         schema = con.execute('SELECT sql FROM sqlite_master WHERE type=\'table\' AND name=?', (table,)).fetchone()
-        physical_order = payload and col and schema and not re.search(r'\bWITHOUT\s+ROWID\b', schema[0] or '', re.I)
+        physical_order = bool(payload_cols) and schema and not re.search(r'\bWITHOUT\s+ROWID\b', schema[0] or '', re.I)
         row_ids = []
         for offset in range(0, len(sids), 500):
             batch = sids[offset:offset + 500]
@@ -690,24 +698,24 @@ def table_totals(con, sids, *, payload):
                 row_ids.extend(row[0] for row in con.execute(
                     f'SELECT _rowid_ FROM "{table}" WHERE sid IN ({",".join("?" for _ in batch)})', batch))
                 continue
-            expression = f',coalesce(sum(length(CAST("{col}" AS BLOB))),0)' if payload and col else ''
+            expression = ''.join(f',coalesce(sum(length(CAST("{col}" AS BLOB))),0)' for col in payload_cols)
             row = con.execute(f'SELECT count(*){expression} FROM "{table}" WHERE sid IN ({",".join("?" for _ in batch)})', batch).fetchone()
             count += row[0]
-            if payload and col:
-                size += row[1]
+            size += sum(row[1:])
         if physical_order:
             # The sid index locates exactly the same rows; visit their payloads
             # in physical order rather than rereading interleaved pages per sid.
             # Sort in Python, not an unbounded SQLite temp btree that may spill
             # to disk. Each SQL IN list stays small; no temp-store PRAGMA/write.
             row_ids.sort()
+            expression = ''.join(f',coalesce(sum(length(CAST("{col}" AS BLOB))),0)' for col in payload_cols)
             for offset in range(0, len(row_ids), 500):
                 batch = row_ids[offset:offset + 500]
-                row = con.execute(f'SELECT count(*),coalesce(sum(length(CAST("{col}" AS BLOB))),0) '
+                row = con.execute(f'SELECT count(*){expression} '
                     f'FROM "{table}" WHERE _rowid_ IN ({",".join("?" for _ in batch)})', batch).fetchone()
                 count += row[0]
-                size += row[1]
-        totals[table] = {'rows': count, 'bytes': size if col else None} if payload else count
+                size += sum(row[1:])
+        totals[table] = {'rows': count, 'bytes': size if payload_cols else None} if payload else count
     return totals, missing
 
 

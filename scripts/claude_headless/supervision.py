@@ -315,7 +315,7 @@ def escalation(record, category):
 #   id=opc@ClaudeSupervisor,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One attention-escalation owner and recovery journal: ordinary notices remain events only, live singular incident resolution uses escalations, bound sign-in expiry hands off only its failed UUID, and silence never triggers continuation.,
+#   comment=Own attention escalations and recovery from direct control facts; ordinary notices need no conversation journal, exact login handoff remains scoped and silence never triggers continuation.,
 # ]
 class Supervisor:
     def __init__(self, host, clock=time.time, silence_threshold=600):
@@ -333,9 +333,9 @@ class Supervisor:
 
     # @beacon[
     #   id=opc@Supervisor.incident,
-    #   slice_labels=opc-basic,opc-claude-restart,opc-rows,
+    #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=Journal ordinary notices without a second table; attention alone persists an open escalation and pending session ID in the same batch. Stable-key escalation dedupe and the singular incident shape remain, and an unreadable session is never replaced by a stand-in.,
+    #   comment=Persist only attention escalations and their pending session IDs atomically, returning ordinary notices without an event append; stable-key dedupe and singular incident resolution stay unchanged.,
     # ]
     def incident(self, record, category, handler='retain', source_cursor=None, mids=None,
                  detail=None, attention=False, key=None, *, sid=None):
@@ -355,7 +355,7 @@ class Supervisor:
                 'source_cursor': source_cursor, 'message_uuids': mids or [], 'detail': detail or {},
                 'task_acceptance': 'unjudged', 'escalation': escalation(record, category) if attention else None}
         with self.store.batch():
-            cursor = self.store.event(sid, gen, 'incident', body)
+            cursor = None
             body['cursor'] = cursor
             if attention:
                 self.store.put('escalations', sid, body, key)
@@ -627,7 +627,7 @@ class Supervisor:
     #   id=opc@Supervisor.quota_halt,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Retain the usage-limit halt, alert, recovery cancellation and retry interrupt, reading its exact retained escalation rather than a dropped incident row; no continuation or native alarm and operator Send/close/resume/restart remain open.,
+    #   comment=Keep quota halt, alert, recovery cancellation and retry interrupt in typed state and retained escalation facts without an event append; operator Send, close, resume and restart remain open.,
     # ]
     def quota_halt(self, session, lockout, cursor, *, mids=None, interrupt=True):
         """Halt this session for a usage-limit lockout. ``interrupt`` (the native retry is sleeping toward the reset):
@@ -674,8 +674,6 @@ class Supervisor:
             halt.update(halted_at=self.clock(), result_cursor=cursor)
         session.update(quota_halt=halt)
         self.cancel_recovery(session, 'usage-limit lockout halt: no automatic continuation')
-        session.event('quota_halt', {k: halt[k] for k in ('status', 'rate_limit_type', 'resets_at', 'authority',
-                                                           'attempts')})
         if interrupt:
             task = asyncio.create_task(self.quota_interrupt(session, halt))
             session.control_tasks.add(task)
@@ -728,7 +726,6 @@ class Supervisor:
         """The interrupted turn's result arrived: the session is halted (its process closes once provably idle)."""
         session.update(quota_halt={**halt, 'status': 'halted', 'halted_at': self.clock(), 'result_cursor': cursor,
                                    'result_message_uuids': mids or []})
-        session.event('quota_halted', {'result_cursor': cursor, 'message_uuids': mids or []})
 
     def cancel_recovery(self, session, disposition):
         """A still-scheduled automatic continue of this session is cancelled (journaled), never sent."""
