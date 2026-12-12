@@ -48,10 +48,10 @@ from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_backend import EXIT_HANDED_OVER, EXIT_RUNNING  # noqa: E402
+import session_ids  # noqa: E402  — the one runtime-session codec
 
 from engine.meta.rules import is_manager_agent
 CLAIM_TTL_S = 14 * 86400                      # a target file untouched this long, with no live waiter, is removed
-_CC_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 def state_dir() -> Path:
@@ -328,7 +328,11 @@ def identify_caller(label: str, env: dict | None = None, *, runtime: str | None 
         return Caller(eid, "antigravity", float(started), label), None
     if runtime == "claude":
         eid = str(env.get("CC_CONTEXT_EXECUTION_ID") or "")
-        if not _CC_ID.fullmatch(eid):
+        try:
+            is_claude = session_ids.parse_session_id(eid, allow_subagent=False).backend == "claude"
+        except ValueError:
+            is_claude = False
+        if not is_claude:
             return None, None                      # a Claude Code session the host did not launch: not a Manager of ours
         try:
             record = claude_state(eid)
