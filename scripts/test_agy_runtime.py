@@ -9,15 +9,15 @@ from pathlib import Path
 import sys
 import uuid
 import oc_landing
+import prompt_composer
 
 import pytest
 
 from claude_headless.antigravity import (
-    HOOK_EVENTS, NATIVE_RUNTIME, OVERRIDES, PREAMBLE, QUICK_SOURCE, Native, Runtime,
+    HOOK_EVENTS, QUICK_SOURCE, Native, Runtime,
     compose_quick_worker_prompt)
 from claude_headless.client import Client, HostError
 from claude_headless.host import Host
-from claude_headless.seat_prompt import SEPARATOR
 from claude_headless.store import Store
 from test_agy_context import background_rows, model_row, record_at, source_at
 from test_agy_delivery import post, recording_pure
@@ -528,12 +528,9 @@ def test_background_completion_restores_delivery_context_and_ordinary_wait(
 def test_complete_append_and_private_hooks(tmp_path):
     composed = compose_quick_worker_prompt('quick-neon-xhigh', strict=True)
     raw = QUICK_SOURCE.read_bytes()
-    expected = raw.decode()
-    for name, anchor, replacement in OVERRIDES:
-        assert expected.count(anchor) == 1
-        expected = expected.replace(anchor, replacement, 1)
-    assert composed['text'] == SEPARATOR.join((PREAMBLE.strip(), expected.strip(), NATIVE_RUNTIME.strip())) + '\n'
-    assert composed['sources'] == [{'path': str(QUICK_SOURCE), 'sha256': hashlib.sha256(raw).hexdigest()}]
+    expected = prompt_composer.compose('agy_quick_worker', agent='quick-neon-xhigh', strict=True)
+    assert composed == expected
+    assert {'path': str(QUICK_SOURCE), 'sha256': hashlib.sha256(raw).hexdigest()} in composed['sources']
     assert composed['prompt_sha256'] == hashlib.sha256(composed['text'].encode()).hexdigest()
     assert not composed['warnings'] and not composed['drifted']
     assert 'Claude Code never compacts' not in composed['text']
@@ -541,10 +538,11 @@ def test_complete_append_and_private_hooks(tmp_path):
     assert 'WaitMsBeforeAsync: 500' in composed['text'] and 'IsDaemon: false' in composed['text']
     assert 'Never poll `manage_task` `Action: "status"`' in composed['text']
     drifted = tmp_path / 'doctrine.md'
-    drifted.write_bytes(raw.replace(OVERRIDES[0][1].encode(), b'Changed native mechanics anchor.'))
+    drifted.write_bytes(raw.replace(
+        b'<!-- @end:native_workdir -->', b'<!-- @end:wrong_workdir -->', 1))
     warning = compose_quick_worker_prompt('quick-neon-xhigh', source=drifted)
-    assert warning['drifted'] == ['native-workdir'] and warning['warnings']
-    with pytest.raises(ValueError, match='DOCTRINE DRIFT'):
+    assert 'slot_id_mismatch:native_workdir:wrong_workdir' in warning['drifted'] and warning['warnings']
+    with pytest.raises(prompt_composer.PromptSlotError):
         compose_quick_worker_prompt('quick-neon-xhigh', source=drifted, strict=True)
 
     async def scenario():

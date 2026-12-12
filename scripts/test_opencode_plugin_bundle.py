@@ -27,6 +27,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import agent_catalog  # noqa: E402
 import opencode_server as s  # noqa: E402
+import prompt_composer  # noqa: E402
 import published_source  # noqa: E402
 from test_published_source_fixture import (  # noqa: E402
     WORKTREE_REPO,
@@ -202,7 +203,6 @@ def test_install_deletes_owned_legacy_plugins_keeps_foreign_no_sidecar(tmp_path:
     user_home.mkdir()
 
     (repo / "config/opencode.json").write_text(json.dumps({"model": "p/m", "plugins": ["/var/lib/opencode-companion/runtime/opencode-companion/" + ("a" * 40) + "/plugins", "/foreign/pkg"]}), encoding="utf-8")
-    (repo / "agents/AGENTS.md").write_text("global instructions\n", encoding="utf-8")
     (repo / "plugins/index.ts").write_text("export default {}\n", encoding="utf-8")
 
     # Populate all 11 legacy companion files + 1 foreign plugin.
@@ -215,6 +215,15 @@ def test_install_deletes_owned_legacy_plugins_keeps_foreign_no_sidecar(tmp_path:
                       return_value={"sample.md": agent_catalog.MANAGED_AGENT_HEADER.encode("utf-8")
                                     + b"description: 'fixture'\nmode: subagent\n---\nbody\n"}):
         assert s.install_files() is True
+
+    worker_doctrine = prompt_composer.compose("opencode_worker_doctrine", strict=True)["text"]
+    quick_doctrine = prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"]
+    assert (user_home / "AGENTS.md").read_text(encoding="utf-8") == worker_doctrine
+    assert (user_home / ".local/share/opencode-companion/quick-worker/AGENTS.md").read_text(
+        encoding="utf-8") == quick_doctrine
+    for doctrine in (worker_doctrine, quick_doctrine):
+        assert "<!-- @slot:" not in doctrine and "<!-- @end:" not in doctrine
+        assert "<!-- opencode-only" not in doctrine and "<!-- worker-only" not in doctrine
 
     remaining = sorted(p.name for p in (cfg_home / "plugins").iterdir())
     assert remaining == ["foreign-custom.ts"]

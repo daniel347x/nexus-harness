@@ -26,6 +26,7 @@ import opencode_server as s  # noqa: E402
 import agent_catalog  # noqa: E402
 import memory_cap_host  # noqa: E402
 import oc_restart  # noqa: E402
+import prompt_composer  # noqa: E402
 import service_env as service_env_module  # noqa: E402
 
 EMPTY_BUILD = service_env_module.Built(env={}, record={
@@ -187,16 +188,17 @@ class InstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             repo, home, user = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user')
             user.mkdir()
-            for d in ('config', 'agents', 'plugins'):
+            for d in ('config', 'plugins'):
                 (repo / d).mkdir(parents=True)
             (repo / 'config/opencode.json').write_text('{"new": true}')
-            (repo / 'agents/AGENTS.md').write_text('prompt')
             (repo / 'plugins/index.ts').write_text('export default {}')
             (home / 'plugins').mkdir(parents=True)
             (home / 'opencode.json').write_text('{"old": true}')
             (home / 'plugins/kept.ts').write_text('installed by hand')
             (home / 'plugins/openai-usage-tap.ts').write_text('legacy companion copy')
             (home / 'AGENTS.md').write_text('old global prompt')
+            worker_doctrine = prompt_composer.compose('opencode_worker_doctrine', strict=True)['text']
+            quick_doctrine = prompt_composer.compose('opencode_quick_doctrine', strict=True)['text']
             with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user), \
                  patch.object(s, 'rendered_agent_bytes', return_value={'a1.md': fixture_agent('a1')}):
                 self.assertTrue(s.install_files())          # the opencode.json changed
@@ -207,7 +209,14 @@ class InstallTests(unittest.TestCase):
             self.assertTrue(installed_cfg['new'])
             self.assertEqual(installed_cfg['plugins'], [str((repo / 'plugins').resolve())])
             self.assertEqual((home / 'opencode.json.bak-prev-sync').read_text(), '{"old": true}')
-            self.assertEqual((user / 'AGENTS.md').read_text(), 'prompt')       # the home folder, not the config
+            managed = user / '.local/share/opencode-companion/quick-worker/AGENTS.md'
+            self.assertEqual((user / 'AGENTS.md').read_text(encoding='utf-8'), worker_doctrine)   # the home folder, not the config
+            self.assertEqual(managed.read_text(encoding='utf-8'), quick_doctrine)
+            for doctrine in (worker_doctrine, quick_doctrine):
+                self.assertNotIn('<!-- @slot:', doctrine)
+                self.assertNotIn('<!-- @end:', doctrine)
+                self.assertNotIn('<!-- opencode-only', doctrine)
+                self.assertNotIn('<!-- worker-only', doctrine)
             self.assertFalse((home / 'AGENTS.md').exists())                     # the global copy is removed
             self.assertTrue((home / 'agents/a1.md').is_file())
             self.assertFalse((home / 'agent').exists())
@@ -216,6 +225,8 @@ class InstallTests(unittest.TestCase):
             self.assertFalse((home / 'plugins/index.ts').exists())                          # never copied
             self.assertFalse((home / 'companion-install.json').exists())                    # zero sidecar manifest
             self.assertEqual([p.name for p in (home / 'agents').iterdir() if p.name.startswith('.')], [],
+                             'atomic writes must leave no temporary file behind')
+            self.assertEqual([p.name for p in managed.parent.iterdir() if p.name.startswith('.')], [],
                              'atomic writes must leave no temporary file behind')
 
     def test_d6_excluded_agents_are_never_installed_and_a_stale_copy_is_removed(self):
@@ -509,7 +520,6 @@ class LifecycleTests(unittest.TestCase):
         (self.config / 'opencode.json').write_bytes(self.old_config)
         (self.repo / 'config/opencode.json').write_text('{"model":"p/old"}')
         (self.repo / 'plugins/index.ts').write_text('export default {}')
-        (self.repo / 'agents/AGENTS.md').write_text('new instructions')
         binary = temp / 'opencode'
         binary.touch()
         for name, value in [('REPO', self.repo), ('CONFIG_HOME', self.config), ('HOME', self.home), ('BINARY', binary)]:
@@ -550,7 +560,16 @@ class LifecycleTests(unittest.TestCase):
         self.run.assert_not_called()
         self.assertFalse((self.config / 'plugins/index.ts').exists())
         self.assertIn('new agent', (self.config / 'agents/test.md').read_text())
-        self.assertEqual((self.home / 'AGENTS.md').read_text(), 'new instructions')
+        worker_doctrine = prompt_composer.compose('opencode_worker_doctrine', strict=True)['text']
+        quick_doctrine = prompt_composer.compose('opencode_quick_doctrine', strict=True)['text']
+        self.assertEqual((self.home / 'AGENTS.md').read_text(encoding='utf-8'), worker_doctrine)
+        self.assertEqual((self.home / '.local/share/opencode-companion/quick-worker/AGENTS.md').read_text(encoding='utf-8'),
+                         quick_doctrine)
+        for doctrine in (worker_doctrine, quick_doctrine):
+            self.assertNotIn('<!-- @slot:', doctrine)
+            self.assertNotIn('<!-- @end:', doctrine)
+            self.assertNotIn('<!-- opencode-only', doctrine)
+            self.assertNotIn('<!-- worker-only', doctrine)
 
     def test_legacy_usage_tap_copy_is_deleted_on_activation_while_foreign_plugin_stays(self):
         (self.config / 'plugins').mkdir()

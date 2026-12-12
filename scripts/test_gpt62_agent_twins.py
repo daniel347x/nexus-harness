@@ -162,14 +162,13 @@ class Gpt62AgentTwins(unittest.TestCase):
     def test_both_manager_agents_render_currently_from_their_sources(self):
         front, _ = split(render("manager-gpt"))
         self.assertEqual(yaml.safe_load(front)["model"], agent_catalog.require_agent("manager-gpt").model_ref)
-        doctrine = Path(agent_catalog.EXTERNAL_QUICK_WORKER_DOCTRINE)
-        if not doctrine.is_file():  # the quick-worker doctrine lives in its own repository
-            self.skipTest(f"quick-worker source missing: {doctrine}")
+        import prompt_composer
+
         preamble = (REPO / "agents/prompts/overlays/opencode_manager_quick_preamble.md").read_text(encoding="utf-8")
         _, body = split(render("manager-quick"))
-        expected = (preamble + doctrine.read_text(encoding="utf-8")).replace("\r\n", "\n").replace("\r", "\n")
+        expected = preamble + prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"]
         self.assertEqual(body, expected,
-                         "manager-quick rendering is stale: it must compose its preamble with the live doctrine")
+                          "manager-quick rendering is stale: it must compose its preamble with marker-free doctrine")
 
 
 if __name__ == "__main__":

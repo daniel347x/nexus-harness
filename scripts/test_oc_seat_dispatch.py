@@ -17,6 +17,7 @@ import oc_claude
 import oc_seat
 import opencode_server
 import agent_catalog
+import published_source
 from claude_headless import seat_prompt
 from oc_backend import SeatError
 from engine.meta.rules import session_socket
@@ -490,8 +491,10 @@ def test_an_anthropic_agent_file_always_names_its_backend():
 
 def test_the_claude_cast_prompt_names_the_fresh_seat_mechanics():
     text = seat_prompt.compose_cast_worker_prompt("opus55", strict=True)["text"]
-    assert text.startswith(seat_prompt.CAST_PREAMBLE.strip())
-    for native in ("oc_seat.sh dispatch", "LEAD SEAT", f"bash {seat_prompt.OC_SEAT} fork --base", "--parent-seat",
+    preamble = (agent_catalog.REPO_ROOT / "agents/prompts/overlays/claude_cast_preamble.md").read_text(encoding="utf-8")
+    oc_seat_path = published_source.stable_entry("scripts/oc_seat.sh", origin=seat_prompt.__file__)
+    assert text.startswith(preamble.strip())
+    for native in ("oc_seat.sh dispatch", "LEAD SEAT", f"bash {oc_seat_path} fork --base", "--parent-seat",
                    "no in-harness subagent", "mcp__context__context_status", "run_in_background: true"):
         assert native in text, native
     assert json.dumps(seat_prompt.compose_cast_worker_prompt("opus55")) == json.dumps(

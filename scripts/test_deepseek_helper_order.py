@@ -5,9 +5,9 @@ import pytest
 
 import agent_catalog
 import oc_seat
-from claude_headless import manager, quick_agent
+import prompt_composer
 
-DOCTRINE = Path(agent_catalog.EXTERNAL_QUICK_WORKER_DOCTRINE)
+DOCTRINE = agent_catalog.REPO_ROOT / "agents" / "prompts" / "quick_worker_doctrine.md"
 MANAGER_QUICK_PREAMBLE = (agent_catalog.REPO_ROOT / "agents" / "prompts" / "overlays"
                           / "opencode_manager_quick_preamble.md")
 QUICK_ORDER = (
@@ -34,7 +34,8 @@ def test_shared_doctrine_and_catalog_manager_choose_subscription_pools_by_room()
     assert "later ends in a provider error" in section and "same socket" in section
     assert "In a company-facing program: `quick-haiku55-high`, then `quick-sol61-medium`, then yourself." in section
     body, _, _ = agent_catalog.agent_body_text("manager-quick")
-    assert body == MANAGER_QUICK_PREAMBLE.read_text(encoding="utf-8") + source
+    assert body == (MANAGER_QUICK_PREAMBLE.read_text(encoding="utf-8")
+                    + prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"])
 
 
 @pytest.mark.parametrize("runtime", ["claude", "opencode"])
@@ -66,8 +67,9 @@ def test_quick_program_fork_opening_uses_the_same_order(monkeypatch):
     assert "Sample Swarm" in text
 
 
-@pytest.mark.parametrize("text", [manager.NATIVE_RUNTIME, quick_agent.PREAMBLE])
-def test_native_manager_prompts_keep_pool_order_and_company_exception(text):
+@pytest.mark.parametrize("overlay", ["claude_manager_runtime.md", "claude_manager_quick_preamble.md"])
+def test_native_manager_prompts_keep_pool_order_and_company_exception(overlay):
+    text = (agent_catalog.REPO_ROOT / "agents" / "prompts" / "overlays" / overlay).read_text(encoding="utf-8")
     assert_order(" ".join(text.split()).split("helpers use the four DeepSeek pools", 1)[1])
     assert "by room left, chosen at start" in " ".join(text.split())
     assert "same socket" in text
@@ -94,7 +96,7 @@ def test_deepseek_agent_descriptions_teach_room_not_outage_only_for_subscription
 def test_maintained_prompts_and_docs_do_not_restore_the_old_subscription_rule():
     root = Path(oc_seat.REPO)
     for name in ("docs/subscription-providers.md", "docs/claude-headless-host.md",
-                 "docs/claude-headless-manager.md", "scripts/claude_headless/seat_prompt.py"):
+                 "docs/claude-headless-manager.md", "agents/prompts/overlays/claude_conductor_runtime.md"):
         text = (root / name).read_text(encoding="utf-8")
         assert "by room left" in text
         assert "Each step is outage-only" not in text

@@ -30,8 +30,14 @@ def attributed(sid: str) -> str:
 
 
 @pytest.fixture(autouse=True)
-def socket_names(monkeypatch):
-    """Optional title enrichment stays offline; numbering has its own all-path suite."""
+def socket_names(tmp_path, monkeypatch):
+    """Optional title enrichment stays offline; numbering has its own all-path suite. The managed quick-worker folder
+    is a fixture: an offline OpenCode start never needs live `--activate` doctrine on disk."""
+    quick_dir = tmp_path / "quick-worker"
+    quick_dir.mkdir()
+    (quick_dir / "AGENTS.md").write_text("fixture quick-worker doctrine\n", encoding="utf-8")
+    monkeypatch.setattr(oc_seat, "QUICK_DIR", str(quick_dir))
+    monkeypatch.setattr(oc_seat, "QUICK_RULES", str(quick_dir / "AGENTS.md"))
     monkeypatch.setattr(oc_seat, "SocketRunNumber", lambda socket: None)
     monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Implementer · fixture task", raising=False)
     monkeypatch.setattr(oc_seat, "program_title_source", lambda socket: (

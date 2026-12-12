@@ -29,8 +29,9 @@ def test_both_manager_agents_and_native_prompt_teach_outcomes_not_failure_notice
         assert "Report the outcome in one plain line" in text
         assert "still running is not done" in text
         assert "Conductors' and workers' numeric wait loops are unchanged" in text
-    assert "STEERED, WAITING or ASK DAN exit-4 ring" not in manager.NATIVE_RUNTIME
-    assert "reported STEERED, WAITING or ASK DAN route ends cleanly" in manager.NATIVE_RUNTIME
+    runtime = (ROOT / "agents/prompts/overlays/claude_manager_runtime.md").read_text(encoding="utf-8")
+    assert "STEERED, WAITING or ASK DAN exit-4 ring" not in runtime
+    assert "reported STEERED, WAITING or ASK DAN route ends cleanly" in runtime
 
 
 def test_help_data_parses_and_its_code_clauses_distinguish_manager_notifications():

@@ -13,6 +13,7 @@ import uuid
 
 import pytest
 
+import prompt_composer
 from claude_headless.agy_context import Transcript, context_report
 from claude_headless.agy_delivery import Delivery, canonical, sha
 from claude_headless.agy_lifecycle import agy_fork_blockers
@@ -21,7 +22,7 @@ from claude_headless.client import HostError
 from claude_headless.delete_guard import Decision
 from claude_headless.host import Host
 from claude_headless.manager import (
-    AGY_MANAGER_OVERRIDES, BODY_OVERRIDES, MANAGER_PATH, compose_agy_manager_prompt,
+    MANAGER_PATH, compose_agy_manager_prompt,
 )
 from claude_headless.store import Store
 from test_agy_context import model_row, record_at, source_at
@@ -365,7 +366,10 @@ def test_manager_prompt_uses_shared_doctrine_and_native_mechanics():
     assert result['source_sha256'] == hashlib.sha256(MANAGER_PATH.read_bytes()).hexdigest()
     assert result['prompt_sha256'] == hashlib.sha256(text.encode()).hexdigest()
     assert result['bytes'] == len(text.encode())
-    assert result['overrides'] == [name for name, _, _ in AGY_MANAGER_OVERRIDES]
+    assert result['overrides'] == prompt_composer.compose('agy_manager', strict=True)['slots_applied']
+    assert set(result['overrides']) == {
+        'native_workflowy_tools', 'native_mcp_discovery', 'native_context',
+        'native_oversized_output', 'native_grep_glob', 'manager_gpt_bridge'}
     assert result['warnings'] == result['drifted'] == []
     assert '# CONVERSATION CONTINUITY AGENT' in text
     assert 'systemPrompt.append' in text and 'supersedes' in text
@@ -379,13 +383,13 @@ def test_manager_prompt_uses_shared_doctrine_and_native_mechanics():
     assert 'never launch, Send or fork cutoffs' in text
 
 
-def test_manager_prompt_drift_warns_by_default_and_strict_is_explicit(tmp_path):
+def test_manager_prompt_slot_drift_warns_by_default_and_strict_is_explicit(tmp_path):
     source = tmp_path / 'manager.md'
-    source.write_text(MANAGER_PATH.read_text().replace(BODY_OVERRIDES[0][1], 'Changed tool passage'))
+    source.write_text(MANAGER_PATH.read_text().replace('<!-- @end:native_workflowy_tools -->', '', 1))
     result = compose_agy_manager_prompt(source=source)
-    assert result['drifted'] == ['native-workflowy-tools']
-    assert any('DOCTRINE DRIFT' in warning for warning in result['warnings'])
-    with pytest.raises(ValueError, match='DOCTRINE DRIFT'):
+    assert 'slot_nested:native_workflowy_tools:native_mcp_discovery' in result['drifted']
+    assert any('PROMPT SLOT DRIFT' in warning for warning in result['warnings'])
+    with pytest.raises(prompt_composer.PromptSlotError):
         compose_agy_manager_prompt(source=source, strict=True)
 
 

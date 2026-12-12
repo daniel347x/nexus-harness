@@ -3,8 +3,9 @@
 from pathlib import Path
 
 import agent_catalog
+import prompt_composer
 
-SOURCE = Path(agent_catalog.EXTERNAL_QUICK_WORKER_DOCTRINE)
+SOURCE = agent_catalog.REPO_ROOT / "agents" / "prompts" / "quick_worker_doctrine.md"
 PREAMBLE = agent_catalog.REPO_ROOT / "agents" / "prompts" / "overlays" / "opencode_manager_quick_preamble.md"
 
 
@@ -65,7 +66,7 @@ def test_first_message_maps_and_configured_location_fallback_share_the_render_in
 
 def test_catalog_manager_body_contains_the_exact_shared_doctrine():
     body, _, source = agent_catalog.agent_body_text("manager-quick")
-    assert body == preamble_text() + SOURCE.read_text(encoding="utf-8")
+    assert body == preamble_text() + prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"]
     assert source == SOURCE
 
 
@@ -73,7 +74,8 @@ def test_catalog_rendering_is_verbatim_and_idempotent(tmp_path: Path):
     source_text = SOURCE.read_text(encoding="utf-8")
     fixture = tmp_path / "AGENTS.md"
     fixture.write_text(source_text, encoding="utf-8")
-    assert agent_catalog.agent_body_text("manager-quick", source_override=fixture)[0] == (
-        preamble_text() + source_text)
+    expected = prompt_composer.compose(
+        "opencode_quick_doctrine", strict=True, source_overrides={"quick_worker_doctrine": fixture})["text"]
+    assert agent_catalog.agent_body_text("manager-quick", source_override=fixture)[0] == preamble_text() + expected
     first = agent_catalog.render_opencode_agent_md("manager-quick", source_override=fixture)
     assert agent_catalog.render_opencode_agent_md("manager-quick", source_override=fixture) == first

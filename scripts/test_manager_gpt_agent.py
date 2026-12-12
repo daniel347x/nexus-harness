@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_catalog  # noqa: E402
+import prompt_composer  # noqa: E402
 
 try:
     import yaml
@@ -21,7 +22,7 @@ REPO = Path(__file__).resolve().parents[1]
 BASE = REPO / "agents" / "prompts" / "manager.md"
 OVERLAY = REPO / "agents" / "prompts" / "manager_gpt"
 BRIDGE_ANCHOR = "### Filesystem, Shell and Search"
-MANAGER_QUICK_DOCTRINE = Path(agent_catalog.EXTERNAL_QUICK_WORKER_DOCTRINE)
+MANAGER_QUICK_DOCTRINE = REPO / "agents" / "prompts" / "quick_worker_doctrine.md"
 
 
 def _read(path: Path) -> str:
@@ -43,7 +44,8 @@ def render(name: str) -> str:
 
 def expected_gpt_body() -> str:
     """manager.md with the GPT opening first and the closing check last, the bridge just before the tool reference."""
-    body = _read(BASE)
+    body = prompt_composer.resolve_slots(
+        _read(BASE), doc_id="manager", runtime="opencode", role="manager", strict=True)[0]
     opening = _read(OVERLAY / "opening.md").strip("\n")
     bridge = _read(OVERLAY / "bridge.md").strip("\n")
     closing = _read(OVERLAY / "closing.md").strip("\n")
@@ -100,7 +102,7 @@ class ManagerGptAgent(unittest.TestCase):
                           for path in sorted(prompts.rglob("*")) if path.is_file()}, tracked,
                          "rendering must not mutate a tracked prompt source in place")
         self.assertEqual(MANAGER_QUICK_DOCTRINE.read_bytes(), doctrine_bytes,
-                         "rendering must not mutate the live quick-worker doctrine")
+                          "rendering must not mutate the tracked quick-worker doctrine")
         front, body = split_frontmatter(rendered)
         self.assertIn("mode: subagent", front)
         self.assertIn("# You were started by the Manager", body)

@@ -179,11 +179,15 @@ def host(monkeypatch):
     monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: fake)
     monkeypatch.setattr(seat_turn, "_host_client", lambda: fake)
     # Stub only prompt composition on the real module so card_writer's lazy antigravity imports keep working.
-    monkeypatch.setattr(_antigravity_mod, "compose_quick_worker_prompt", lambda agent, **kw: {
-        "text": "Complete doctrine fixture\nNative overlay fixture\n",
-        "kind": "antigravity-quick-worker", "prompt_sha256": "1" * 64,
-        "sources": [{"path": str(kw["source"]), "sha256": "2" * 64}],
-        "warnings": [], "drift": []})
+    def compose(agent, **kw):
+        assert "source" not in kw, "Native composition must not read OpenCode's marker-free runtime copy"
+        return {
+            "text": "Complete doctrine fixture\nNative overlay fixture\n",
+            "kind": "antigravity-quick-worker", "prompt_sha256": "1" * 64,
+            "doctrine_source": str(_antigravity_mod.QUICK_SOURCE),
+            "sources": [{"path": str(_antigravity_mod.QUICK_SOURCE), "sha256": "2" * 64}],
+            "warnings": [], "drift": []}
+    monkeypatch.setattr(_antigravity_mod, "compose_quick_worker_prompt", compose)
     for name, value in {
         "SocketRunNumber": lambda socket: None, "armed_commitment": lambda socket: None,
         "oc_status": lambda: (True, {}), "oc_sessions": lambda: [],
@@ -443,6 +447,7 @@ def test_fresh_quick_and_collection(host, capsys, monkeypatch, effort):
                                                  attachment=oc_agy.result_instructions(first["result_boundary"]))
     assert row["agent"] == alias and row["model"] == "gemini-4-neon" and row["effort"] == effort
     assert row["system_prompt"] == "Complete doctrine fixture\nNative overlay fixture\n"
+    assert row["doctrine_source"] == str(_antigravity_mod.QUICK_SOURCE)
     assert json.loads(row["labels"]["prompt_manifest"])["sources"][0]["sha256"] == "2" * 64
     assert json.loads(row["labels"]["native_context_reference"])["planning_reference"] == 498303
     assert row["labels"]["line"] == first["stamp"]["line"] == "P2 ordinary CLI"
