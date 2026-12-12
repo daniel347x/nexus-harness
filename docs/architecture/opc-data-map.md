@@ -730,7 +730,10 @@ The store's breaking-epoch fence is explicit and additive by default. `engine_sc
 `Act.release` always succeed so no intent is orphaned. A stale build is refused, never half-written: the CLI runner
 `scripts/_oc_cli_run.py` exits `75`, the Apps answer HTTP `503`, `Keeper` closes its store and exits `75` (stopped by
 `RestartPreventExitStatus=75` in `oc-engine.service`), and `Store.reader()` reports
-`coverage: {"store": "stale_build"}` instead of silently degrading.
+`coverage: {"store": "stale_build"}` instead of silently degrading. Every public Room read checks
+`Store.check_reader_floors()` before domain SQL, including all allocator reads, `leg`,
+`program_sensitivity` and `boom_answer`. Their stale envelope is `unknown_coverage` with
+`data: {"state": "unknown"}`; the CLI returns exit `75` and the Boom hub bridge maps it to HTTP `503`.
 
 ```mermaid
 flowchart LR
@@ -738,5 +741,5 @@ flowchart LR
     WR["Writer Process<br/>(V1 · V2 · oc-engine · Host · oc.sh CLI)"] -->|"Store.schema / Store.write / Act.intend<br/>CODE_SCHEMA_MODULES lazy check"| FENCE{"disk min_writer_version<br/>&gt; code_version?"}
     FENCE -->|"yes (breaking epoch)"| ERR["StaleBuildError<br/>(CLI exit 75 · App 503 · Keeper exit 75)"]
     FENCE -->|"no (additive or current)"| DB[("engine.sqlite3 WAL")]
-    RM -->|"min_reader_version &lt;= code<br/>else stale_build coverage"| DB
+    RM -->|"every public read checks min_reader_version before domain SQL<br/>else stale_build · CLI 75 · Boom HTTP 503"| DB
 ```

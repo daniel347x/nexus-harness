@@ -566,8 +566,14 @@ def _refs(values):
     return refs
 
 
+# @beacon[
+#   id=oc-room@_caller_identity,
+#   slice_labels=opc-room-api,opc-decisions,opc-mail,
+#   kind=ast,
+#   comment=Attest settlement authority only from Room.me: open root primary or inbox is Manager, standing Desk is Desk, and a Manager birth is bootstrap authority only before any primary tenure exists. Primary sub-sessions and retired Managers remain session actors; no private tenure or Meta query.,
+# ]
 def _caller_identity(room):
-    """Attest the calling actor through Room.me, never a private tenure scan or a supplied label."""
+    """Attest Room.me's root or bootstrap Manager, standing Desk, or session actor without private tenure reads."""
     sid = calling_session()
     if not sid:
         return None, None
@@ -575,14 +581,14 @@ def _caller_identity(room):
     if answer.get("error"):
         raise UnauthorizedAction("cannot attest this agent through Room.me")
     data = answer.get("data") or {}
-    tenure = data.get("tenure") or {}
-    sub_session = tenure.get("role") == "primary" and bool(tenure.get("sub_ordinal"))
     root_manager = data.get("address") in ("role:primary", "role:inbox")
     manager_kind = data.get("kind") == "manager" or data.get("lifetime_class") == "manager"
-    if not sub_session and (root_manager or manager_kind):
+    if root_manager:
         return sid, "manager"
     if data.get("address") == "role:desk":
         return sid, "desk"
+    if manager_kind and not data["has_primary_tenure"]:
+        return sid, "manager"
     return sid, f"session:{sid}"
 
 

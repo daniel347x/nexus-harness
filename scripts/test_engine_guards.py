@@ -7039,6 +7039,81 @@ W5B6_COMMON = "scripts/oc_common.py"
 W5B6_MSG_TABLE = re.compile(r"\bmsg_messages\b", re.IGNORECASE)
 
 
+def w5b6_room_reader_floor_findings(path: Path) -> list[str]:
+    """Every public Room instance method has the common query boundary or its own direct Store floor check.
+
+    Constructors are classmethods. Nested helpers, another receiver's method and a bare attribute reference cannot
+    stand in for the public method's own ``self.store.check_reader_floors()`` call.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    room = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Room")
+    found = []
+    for method in room.body:
+        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) or method.name.startswith("_"):
+            continue
+        decorators = {ast.unparse(node) for node in method.decorator_list}
+        if "classmethod" in decorators or "_query" in decorators:
+            continue
+        pending, checked = list(method.body), False
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "self.store.check_reader_floors":
+                checked = True
+                break
+            pending.extend(ast.iter_child_nodes(node))
+        if not checked:
+            found.append(f"Room.{method.name} has no reader floor check")
+    return sorted(found)
+
+
+def test_w5b6_every_public_room_reader_checks_floors_and_planted_violations_bite(tmp_path):
+    """WO-2: enumerate the actual Room API and prove both removed checks and new unchecked readers are caught."""
+    from engine.room import Room
+    import inspect
+
+    path = SCRIPTS / "engine" / "room.py"
+    assert w5b6_room_reader_floor_findings(path) == []
+    source = path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    room = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Room")
+    parsed = {method.name for method in room.body if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+              and not method.name.startswith("_")
+              and not any(isinstance(d, ast.Name) and d.id == "classmethod" for d in method.decorator_list)}
+    actual = {name for name, value in Room.__dict__.items() if not name.startswith("_") and inspect.isfunction(value)}
+    assert parsed == actual
+    planted = tmp_path / "room.py"
+    # Mutate a copy of every direct check and every @_query decoration, without touching the checkout.
+    for method in room.body:
+        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) or method.name not in parsed:
+            continue
+        mutation = ast.parse(source)
+        candidate = next(node for node in mutation.body if isinstance(node, ast.ClassDef) and node.name == "Room")
+        target = next(node for node in candidate.body if isinstance(node, ast.FunctionDef) and node.name == method.name)
+        target.decorator_list = [d for d in target.decorator_list if not (isinstance(d, ast.Name) and d.id == "_query")]
+        for node in ast.walk(target):
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "self.store.check_reader_floors":
+                node.func.attr = "reader_floor_check_removed"
+        planted.write_text(ast.unparse(mutation), encoding="utf-8")
+        assert f"Room.{method.name} has no reader floor check" in w5b6_room_reader_floor_findings(planted)
+    planted.write_text(
+        "class Room:\n"
+        "    @classmethod\n"
+        "    def open(cls): pass\n"
+        "    @_query\n"
+        "    def decorated(self): pass\n"
+        "    def direct(self): self.store.check_reader_floors()\n"
+        "    def new_reader(self): return self.store.read('SELECT 1')\n"
+        "    def wrong_receiver(self): other.check_reader_floors()\n"
+        "    def nested(self):\n"
+        "        def unused(): self.store.check_reader_floors()\n"
+        "    def reference_only(self): return self.store.check_reader_floors\n", encoding="utf-8")
+    assert w5b6_room_reader_floor_findings(planted) == [
+        "Room.nested has no reader floor check", "Room.new_reader has no reader floor check",
+        "Room.reference_only has no reader floor check", "Room.wrong_receiver has no reader floor check"]
+
+
 def _w5b6_production_python(root: Path):
     """Every non-test, non-fixture ``.py`` file under ``root``: the production surface a C23 guard scans."""
     for path in python_files(root):

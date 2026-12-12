@@ -166,6 +166,11 @@ Workflowy pages without conversations; only these `workflowy_adopted` rows admit
 NULL `session` and `backend`. `Seats.bind_sub_session` and `end_sub_session` reconcile
 them directly, never through root handover. Holder, holds, caller identity, address
 redirection and retirement notices remain root-only.
+`Room.me` projects `has_primary_tenure` from all of the caller's standing rows, including
+ended roots and open sub-sessions. `oc_room._caller_identity` consumes that projection:
+an open root primary or inbox is Manager, a standing Desk is Desk, and a Manager birth
+retains bootstrap authority only with zero primary tenure history. Sub-sessions and
+retired Managers attest their own session, never Manager rank.
 
 `align_primary_ordinals` aligns historical root numbers to Dock titles once, with
 the `seats_meta.primary_ordinals_aligned_v1` latch (no `engine_schema` writes).

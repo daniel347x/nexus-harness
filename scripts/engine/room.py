@@ -768,11 +768,15 @@ class Room:
     #   id=engine-room@Room.me,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read caller identity, kind, lifetime and tenure from Meta, granting primary role authority only to a root tenure; independent primary sub-sessions retain their own socket or session address. CLI settlement attests this answer rather than scanning private standing rows. Returns not_found when the process names no calling session.,
+    #   comment=Read caller identity from Meta and standing authority from the one tenure store. Only an open root primary or inbox gets its role address; has_primary_tenure includes open sub-sessions and ended primary rows so bootstrap Manager authority cannot revive them. CLI settlement consumes this projection without private reads. Returns not_found when the process names no calling session.,
     # ]
     @_query
     def me(self, *, env=None, fresh: bool = False, index_only: bool | None = None) -> dict:
-        """Read the caller without letting an open primary sub-session claim the root role address."""
+        """Project root standing authority and whether this caller has any primary tenure, including ended rows.
+
+        ``tenure`` remains Meta's Conductor identity, not standing authority. ``has_primary_tenure`` distinguishes
+        an un-adopted Manager from a primary sub-session or retired Manager without another caller-side query.
+        """
         index_only = not fresh if index_only is None else index_only
         _modes(fresh, index_only)
         sid = (calling_session() if env is None else
@@ -784,14 +788,16 @@ class Room:
         if answer["data"] is None:
             return answer
         s = answer["data"]
-        held = next((r for r in self._standing(session=sid) if self._standing_open(r)
-                     and (r.get("role") != "primary" or (r.get("sub_ordinal") or "") == "")), None)
+        standing = self._standing(session=sid)
+        held = next((r for r in standing if self._standing_open(r) and r.get("ended_at") is None
+                      and (r.get("role") != "primary" or (r.get("sub_ordinal") or "") == "")), None)
         address = (f"role:{held['role']}" if held else f"socket:{s['socket']}" if s["socket"] else
                    f"program:{s['program']}" if s["role"] == "conductor" and s["program"] else f"session:{sid}")
         answer["data"] = {"session": sid, "backend": s["backend"], "address": address,
                           **{k: s[k] for k in ("program", "socket", "lifetime_class", "state", "phase")},
-                          "kind": s.get("kind"), "tenure": s.get("tenure"),
-                          "role": held["role"] if held else s["role"]}
+                           "kind": s.get("kind"), "tenure": s.get("tenure"),
+                           "has_primary_tenure": any(r.get("role") == "primary" for r in standing),
+                           "role": held["role"] if held else s["role"]}
         return answer
 
     # @beacon[
@@ -1074,10 +1080,15 @@ class Room:
     #   id=engine-room@program_sensitivity,
     #   slice_labels=opc-room-api,opc-program-core,opc-engine,
     #   kind=ast,
-    #   comment=W6-Engine-Typed fail-closed company-facing answer over the DURABLE meta_program_truth (never a projected default): empty/None handles answer False without a read; a handle-shaped token ([ap:CORE], 6-char core, UUID, 8–32 hex root_id prefix) resolves exactly or by ONE prefix, else through a durable record kind or a leg's program; an unmigrated gate, an ambiguous prefix, a known indexed program without truth and (under the default strict_program=True) any unresolved handle are typed unknown_coverage errors, and only a distinct non-program target may opt out with strict_program=False.,
+    #   comment=W6-Engine-Typed fail-closed company-facing answer over the DURABLE meta_program_truth (never a projected default): after the reader floor check empty/None handles answer False without domain SQL; a handle-shaped token ([ap:CORE], 6-char core, UUID, 8–32 hex root_id prefix) resolves exactly or by ONE prefix, else through a durable record kind or a leg's program; an unmigrated gate, an ambiguous prefix, a known indexed program without truth and (under the default strict_program=True) any unresolved handle are typed unknown_coverage errors, and only a distinct non-program target may opt out with strict_program=False.,
     # ]
     def program_sensitivity(self, *handles: str, strict_program: bool = True) -> dict:
-        """Whether any of these handles names a company-facing program; strictly read-only over durable truth."""
+        """Check the reader floor, then read whether any handle names a company-facing program in durable truth."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         tokens = [(str(handle).strip(),) for handle in handles if handle is not None and str(handle).strip()]
         shaped = [(token, kind) for (token,) in tokens if (kind := _sensitivity_kind(token)) is not None]
         empty = {"company_facing": False, "sensitivity_class": "standard", "matched": []}
@@ -1124,10 +1135,15 @@ class Room:
     #   id=engine-room@leg,
     #   slice_labels=opc-room-api,opc-program-core,
     #   kind=ast,
-    #   comment=W6-Engine-Typed one socket's landing truth: the DURABLE meta_leg_landings row (status, outcome, landing source and sequence, heading, episode ids, the reopened episode, note revision, landed time) overlaid onto the rebuildable leg projection, so a rebuild's empty index answers the same truth; not_found when neither holds the socket.,
+    #   comment=Check the reader floor before reading one socket's DURABLE meta_leg_landings row (status, outcome, landing source and sequence, heading, episode ids, the reopened episode, note revision, landed time) overlaid onto the rebuildable leg projection, so a rebuild's empty index answers the same truth; not_found when neither holds the socket.,
     # ]
     def leg(self, socket: str) -> dict:
-        """Read one socket's durable landing truth over its index projection; never a write."""
+        """Check the reader floor before reading one socket's durable landing truth over its index projection."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         canonical = index.socket_handle(socket)
         if not canonical:
             raise ValueError("expected a socket handle ([ap:CORE])")
@@ -1299,10 +1315,15 @@ class Room:
     #   id=engine-room@allocator,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read policy plus global and program look closures through allocator_providers.meter_families() including OpenRouter cash caps, retaining exact provenance and versions. Unknown meters, unreadable storage or validation failure return unknown coverage without a fallback.,
+    #   comment=Check the reader floor before reading policy plus global and program look closures through allocator_providers.meter_families() including OpenRouter cash caps, retaining exact provenance and versions. Unknown meters, unreadable storage or validation failure return unknown coverage without a fallback.,
     # ]
     def allocator(self, program: str | None) -> dict:
-        """Read policy and look closures only from admitted storage; programless work uses the global look."""
+        """Check the reader floor, then read policy and look closures; programless work uses the global look."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         from .alloc import CoverageError, canonical_program, present, read_look, read_policy
         try:
             p = canonical_program(program) if program else None
@@ -1393,11 +1414,16 @@ class Room:
     #   id=engine-room@allocator_queue,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read the typed program queue from one read-only WAL snapshot: filters by canonical program and exact class, hides removed rows unless asked, orders by sort_order then queue_key, and decodes the bounded JSON ledgers in Python. Extended storage absent or not yet imported fails closed with CoverageError; an ordinary empty queue is a successful empty answer.,
+    #   comment=Check the reader floor before reading the typed program queue from one read-only WAL snapshot: filters by canonical program and exact class, hides removed rows unless asked, orders by sort_order then queue_key, and decodes the bounded JSON ledgers in Python. Extended storage absent or not yet imported fails closed with CoverageError; an ordinary empty queue is a successful empty answer.,
     # ]
     def allocator_queue(self, *, program: str | None = None, class_name: str | None = None,
                         include_removed: bool = False) -> dict:
-        """List the typed queue; a missing row and an empty table are ordinary successes, never coverage failures."""
+        """Check the reader floor, then list the queue; an empty table is a success, never a coverage failure."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         from .alloc import canonical_program
         with self.store.read_snapshot():
             self._allocator_extended()
@@ -1414,10 +1440,15 @@ class Room:
     #   id=engine-room@allocator_holds,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read program holds from one read-only WAL snapshot, enriched in the same snapshot with each hold's normalized [ap:CORE] blockers; active holds only unless asked. Absent extended storage fails closed, an empty hold set is a successful empty answer.,
+    #   comment=Check the reader floor before reading program holds from one read-only WAL snapshot, enriched in the same snapshot with each hold's normalized [ap:CORE] blockers; active holds only unless asked. Absent extended storage fails closed, an empty hold set is a successful empty answer.,
     # ]
     def allocator_holds(self, *, program: str | None = None, active_only: bool = True) -> dict:
-        """List holds with their normalized blockers, all inside one snapshot."""
+        """Check the reader floor, then list holds with their normalized blockers inside one snapshot."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         from .alloc import canonical_program
         with self.store.read_snapshot():
             self._allocator_extended()
@@ -1434,7 +1465,12 @@ class Room:
         return self._answer(items=rows, data={"count": len(rows), "items": rows}, coverage={"allocator": "ok"})
 
     def allocator_spikes(self, *, active_only: bool = False, family: str | None = None) -> dict:
-        """List spikes with their explicit programs and families; an empty family set means every family."""
+        """Check the reader floor, then list spikes; an empty family set means every family."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         with self.store.read_snapshot():
             self._allocator_extended()
             where, args = self._where((("state IN ('pending','late','started')", False if active_only else None),))
@@ -1456,11 +1492,16 @@ class Room:
     #   id=engine-room@allocator_ladders,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read ladders from one read-only WAL snapshot: raw scoped ladders with their ordered rungs, or the resolved caller-scoped view per §6.2 #4 — overlay_scope None composes program over global only and never applies boom, a non-resolved read filters to exactly the named program and/or crunch overlay, banned rungs are never returned, a crunch overlay replaces only preferred/acceptable/last_resort while preserving company_facing, roles, no_chinese and cash routes, a program override with no roles keeps the inherited global roles, and effective cash excludes cash_route_ok rungs only while the global dollar budget is closed.,
+    #   comment=Check the reader floor before reading ladders from one read-only WAL snapshot: raw scoped ladders with their ordered rungs, or the resolved caller-scoped view per §6.2 #4 — overlay_scope None composes program over global only and never applies boom, a non-resolved read filters to exactly the named program and/or crunch overlay, banned rungs are never returned, a crunch overlay replaces only preferred/acceptable/last_resort while preserving company_facing, roles, no_chinese and cash routes, a program override with no roles keeps the inherited global roles, and effective cash excludes cash_route_ok rungs only while the global dollar budget is closed.,
     # ]
     def allocator_ladders(self, *, program: str | None = None, overlay_scope: str | None = None,
                          resolved: bool = False) -> dict:
-        """Raw or resolved ladders; resolution never applies an overlay the caller did not name."""
+        """Check the reader floor, then read ladders; resolution never applies an overlay the caller did not name."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         from .alloc import canonical_program
         prog = canonical_program(program) if program is not None else None
         with self.store.read_snapshot():
@@ -1528,7 +1569,12 @@ class Room:
 
     def allocator_directives(self, *, program: str | None = None, look_id: str | None = None,
                              disposition: str | None = None, limit: int = 20) -> dict:
-        """List directive revisions with their normalized seat rungs, newest first."""
+        """Check the reader floor, then list directive revisions with normalized seat rungs, newest first."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         from .alloc import canonical_program
         _limit(limit)
         with self.store.read_snapshot():
@@ -1549,7 +1595,12 @@ class Room:
 
     def allocator_actuations(self, *, program: str | None = None, directive_id: str | None = None,
                              kind: str | None = None, limit: int = 20) -> dict:
-        """List actuations newest first; a program matches its subject or the root a start produced."""
+        """Check the reader floor, then list actuations; a program matches its subject or the root a start produced."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         from .alloc import canonical_program
         _limit(limit)
         where, args = [], []
@@ -1571,7 +1622,12 @@ class Room:
         return self._answer(items=rows, data={"count": len(rows), "items": rows}, coverage={"allocator": "ok"})
 
     def allocator_loop_state(self) -> dict:
-        """Read the global loop/checkpoint state plus every program's ledger from one snapshot."""
+        """Check the reader floor, then read global loop state and every program's ledger in one snapshot."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         with self.store.read_snapshot():
             self._allocator_extended()
             look_rows = self.store.read("SELECT * FROM alloc_look_state WHERE scope='*'")
@@ -1592,7 +1648,12 @@ class Room:
 
     def allocator_price_runs(self, *, program: str | None = None, run_id: str | None = None,
                              include_cells: bool = False, limit: int = 20) -> dict:
-        """List price runs with their typed cells when asked; every column of a cell is carried."""
+        """Check the reader floor, then list price runs with every typed cell column when asked."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         from .alloc import canonical_program
         _limit(limit)
         with self.store.read_snapshot():
@@ -1614,7 +1675,12 @@ class Room:
 
     def allocator_artifacts(self, *, look_id: str | None = None, artifact_kind: str | None = None,
                             limit: int = 20) -> dict:
-        """List artifacts; every row's file is present and its SHA-256 equal, or the read fails closed."""
+        """Check the reader floor, then list artifacts; each file must be present with its matching SHA-256."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         from .alloc import CoverageError
         _limit(limit)
         with self.store.read_snapshot():
@@ -1635,7 +1701,12 @@ class Room:
 
     def allocator_notices(self, *, scope: str | None = None, state: str | None = None,
                           limit: int = 50) -> dict:
-        """List typed notices newest-seen first."""
+        """Check the reader floor before listing typed notices newest-seen first."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         _limit(limit)
         with self.store.read_snapshot():
             self._allocator_extended()
@@ -1649,10 +1720,15 @@ class Room:
     #   id=engine-room@allocator_report,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Build the typed allocator_report/1 cockpit envelope from exactly one read-only WAL snapshot: look state, every queue row with only its active hold and that hold's blockers, program policies, spikes with programs and families, ladders with rungs, notices and artifacts, plus the generation map (look_version, ladders_revision, budget_revision, queue_versions, hold_versions, policy_versions). The snapshot is bound by its first read, so an interleaved commit yields one whole generation, never a mix.,
+    #   comment=Check the reader floor before building the typed allocator_report/1 cockpit envelope from exactly one read-only WAL snapshot: look state, every queue row with only its active hold and that hold's blockers, program policies, spikes with programs and families, ladders with rungs, notices and artifacts, plus the generation map (look_version, ladders_revision, budget_revision, queue_versions, hold_versions, policy_versions). The snapshot is bound by its first read, so an interleaved commit yields one whole generation, never a mix.,
     # ]
     def allocator_report(self, *, look_id: str | None = None) -> dict:
-        """One generation, one snapshot, one typed envelope."""
+        """Check the reader floor, then return one generation in one snapshot and one typed envelope."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         from .alloc import render
         with self.store.read_snapshot():
             self._allocator_extended()
@@ -3579,10 +3655,15 @@ class Room:
     #   id=engine-room@Room.boom_answer,
     #   slice_labels=opc-room-api,opc-boom,
     #   kind=ast,
-    #   comment=Resolve one standing or question answer by record_id, published_run_id or run_id through SQLite-only Boom metadata in one read snapshot, then release the snapshot before any body/cut or permanent-question SHA-256 read. Migration, ambiguity, missing/corrupt content and store failure retain typed errors; no disk scan or fallback exists.,
+    #   comment=Check the reader floor before resolving one standing or question answer by record_id, published_run_id or run_id through SQLite-only Boom metadata in one read snapshot, then release the snapshot before any body/cut or permanent-question SHA-256 read. Migration, ambiguity, missing/corrupt content and store failure retain typed errors; no disk scan or fallback exists.,
     # ]
     def boom_answer(self, program: str | None, key: str, *, root: Path | None = None) -> dict:
-        """One indexed answer envelope, with every disk read strictly outside the SQLite snapshot."""
+        """Check the reader floor, then resolve an answer with every blob read outside the SQLite snapshot."""
+        try:
+            self.store.check_reader_floors()
+        except StaleBuildError as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "stale_build"},
+                                stale=[str(error)], error=("unknown_coverage", str(error)))
         try:
             with self.store.read_snapshot() as snapshot:
                 meta = Boom.read_account_meta(snapshot, program, key)

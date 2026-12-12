@@ -106,6 +106,121 @@ def test_room_answers_stale_build_coverage_and_cli_exit_75_without_querying_inco
         opened.store.close()
 
 
+W5B6_UNCHECKED_READERS = (
+    ("allocator", (None,)), ("allocator_queue", ()), ("allocator_holds", ()),
+    ("allocator_spikes", ()), ("allocator_ladders", ()), ("allocator_directives", ()),
+    ("allocator_actuations", ()), ("allocator_loop_state", ()), ("allocator_price_runs", ()),
+    ("allocator_artifacts", ()), ("allocator_notices", ()), ("allocator_report", ()),
+    ("boom_answer", ("[ap:ROOMB6]", "standing")), ("leg", ("[ap:ROOMB6]",)),
+    ("program_sensitivity", ("[ap:ROOMB6]",)),
+)
+
+
+@pytest.fixture(params=[False, True], ids=["fresh_reader", "resident_reader"])
+def stale_room(tmp_path, request):
+    """A real read-only Room, fenced either before it opens or after its resident reader was admitted."""
+    from engine.alloc import Allocator
+    from engine.meta import index
+    from engine.prog import Boom, ProgRecords
+    from engine.room import Room
+    from engine.seats import Seats
+
+    path = tmp_path / "reader.sqlite3"
+    with Store.open(path) as writer:
+        Seats(writer)
+        index.ensure(writer)
+        Allocator(writer)
+        ProgRecords.ensure(writer)
+        Boom.ensure(writer)
+        opened = Room.open(path) if request.param else None
+
+        def open_room():
+            nonlocal opened
+            if opened is None:
+                opened = Room.open(path)
+            return opened
+
+        try:
+            yield writer, open_room
+        finally:
+            if opened is not None:
+                opened.store.close()
+
+
+@pytest.mark.parametrize("floor_scope", ["all", "alloc"])
+@pytest.mark.parametrize("method,args", W5B6_UNCHECKED_READERS, ids=[row[0] for row in W5B6_UNCHECKED_READERS])
+def test_every_previously_unchecked_room_reader_fences_before_domain_sql(stale_room, floor_scope, method, args):
+    """WO-2: all 15 readers notice any breaking floor before even one incompatible domain-table read."""
+    from oc_room import exit_code
+
+    writer, open_room = stale_room
+    with writer.write("engine") as tx:
+        tx.execute("UPDATE engine_schema SET min_reader_version=999" +
+                   (" WHERE name='alloc'" if floor_scope == "alloc" else ""))
+    opened = open_room()
+    domain_reads, statements = [], []
+
+    def authorize(action, table, column, database, source):
+        if action == sqlite3.SQLITE_READ and table not in ("engine_schema", "sqlite_master"):
+            domain_reads.append((table, column))
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    opened.store.db.set_authorizer(authorize)
+    opened.store.db.set_trace_callback(statements.append)
+    try:
+        answer = getattr(opened, method)(*args)
+        assert answer["coverage"]["store"] == "stale_build", answer
+        assert answer["error"]["code"] == "unknown_coverage", answer
+        assert answer["data"] == {"state": "unknown"}, answer
+        assert exit_code(answer) == 75
+        assert domain_reads == []
+        assert any("min_reader_version" in sql and "engine_schema" in sql for sql in statements)
+    finally:
+        opened.store.db.set_authorizer(None)
+        opened.store.db.set_trace_callback(None)
+
+
+def test_reader_floor_checks_preserve_non_stale_error_contracts(tmp_path):
+    """The new checks do not turn existing exceptions or Boom migration codes into different envelopes."""
+    from engine.alloc import CoverageError
+    from engine.room import Room
+
+    path = tmp_path / "healthy.sqlite3"
+    with Store.open(path):
+        pass
+    opened = Room.open(path)
+    try:
+        with pytest.raises(ValueError, match="socket handle"):
+            opened.leg("not a socket")
+        with pytest.raises(CoverageError, match="extended tables"):
+            opened.allocator_queue()
+        assert opened.boom_answer("[ap:ROOMB6]", "standing")["error"]["code"] == "boom_not_migrated"
+        assert opened.program_sensitivity()["data"]["company_facing"] is False
+    finally:
+        opened.store.close()
+
+
+def test_boom_bridge_maps_a_real_room_stale_answer_to_http_503(tmp_path):
+    """The existing hub seam maps Room.boom_answer's returned stale envelope, not only raised Store errors."""
+    from engine.room import Room
+    sys.path.insert(0, str(PANE))
+    import boom_bridge
+
+    path = tmp_path / "boom.sqlite3"
+    with Store.open(path) as writer:
+        with writer.write("engine") as tx:
+            tx.execute("UPDATE engine_schema SET min_reader_version=999")
+    opened = Room.open(path)
+    try:
+        bridge = boom_bridge.BoomBridge(hub=SimpleNamespace(boom_answer_meta=opened.boom_answer))
+        with pytest.raises(boom_bridge.BoomError) as refused:
+            bridge._hub_call("boom_answer_meta", "[ap:ROOMB6]", "standing")
+        assert refused.value.code == 503 and refused.value.detail_code == "store_unavailable"
+    finally:
+        opened.store.close()
+
+
 def test_an_additive_release_never_raises_for_an_older_writer_or_reader(tmp_path):
     from engine.meta.index import SCHEMA as META_INDEX
 

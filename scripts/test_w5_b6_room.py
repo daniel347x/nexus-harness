@@ -1,15 +1,20 @@
-"""Batch 9: exact cohort paging, retained History reach, five-status holders and Mail health."""
+"""Batch 9: cohort paging, retained History reach, holders, Mail health and real caller attestation."""
 from __future__ import annotations
 
+from dataclasses import replace
+import os
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from engine.meta import Meta, index, program_data, rules
-from engine.meta.feeds import LibraryHistory
+from engine.meta.feeds import LibraryHistory, MemoryClaude, MemoryOpenCode, MemoryRecords
 from engine.room import Room
 from engine.msg import Mail
+from engine.seats import Seats, load, tenures
+from engine.store import Store
 from fixtures.w1_fixtures import T0, make_card1, make_meta_store
 
 P = "[ap:ROOMB6]"
@@ -243,15 +248,72 @@ def test_mail_health_a_dead_standing_holder_alarms_instead_of_waiting_for_a_prog
     assert answer["data"]["overdue_pending"][0]["holder_status"] == "not_live"
 
 
-def test_room_cli_rejects_spoofed_settlement_actor_and_misplaced_mail_resolution(monkeypatch):
+@pytest.fixture
+def real_caller_room(tmp_path):
+    """Real tenure handover and Meta ingestion; only the native feed ports are in-memory doubles."""
+    callers = {name: f"cc-00000000-0000-4000-8000-{number:012d}" for number, name in enumerate(
+        ("root", "inbox", "sub", "retired", "bootstrap", "desk", "worker"), start=397)}
+    cards = [{"id": sid, "kind": "seat" if name in ("desk", "worker") else "manager",
+              "labels": {"kind": "seat" if name in ("desk", "worker") else "manager",
+                         "lifetime_class": "standing" if name == "desk" else
+                                           "job" if name == "worker" else "manager"}}
+             for name, sid in callers.items()]
+    # conftest's private OC_ENGINE_DIR is established before this explicit private file is opened.
+    assert Path(os.environ["OC_ENGINE_DIR"]).is_relative_to(tmp_path)
+    with Store.open(tmp_path / "caller.sqlite3") as store:
+        base = load()
+        # Exercise the supported declared Desk holder without changing shipped role declarations.
+        roles = replace(base, roles={**base.roles, "desk": replace(base.roles["inbox"], name="desk", title="Desk")})
+        seats = Seats(store, roles=roles)
+        for number, name in ((397, "retired"), (398, "root")):
+            tenures.bind(store, seats.roles, scope="", role="primary", to=callers[name], number=number,
+                         title=f"Manager-Session-{number}", source="workflowy_adopted", now=T0 - 10)
+        tenures.bind(store, seats.roles, scope="", role="primary", to=callers["sub"], number=398,
+                     sub_ordinal="a", title="Manager-Session-398-a", source="workflowy_adopted", now=T0 - 9)
+        tenures.bind(store, seats.roles, scope="", role="inbox", to=callers["inbox"], now=T0 - 8)
+        tenures.bind(store, seats.roles, scope="", role="desk", to=callers["desk"], now=T0 - 8)
+        meta = Meta(store, seats=seats, feeds={"claude": MemoryClaude(cards), "opencode": MemoryOpenCode(),
+                                             "records": MemoryRecords()}, library=tmp_path / "library",
+                    snapshot=lambda: (tmp_path / "snapshot.json", []), clock=lambda: T0)
+        assert meta.step()["errors"] == []
+        yield Room.over(store, meta=meta, seats=seats, clock=lambda: T0), callers
+
+
+@pytest.mark.parametrize("name,actor,has_primary_tenure", [
+    ("root", "manager", True), ("inbox", "manager", False),
+    ("sub", "session", True), ("retired", "session", True),
+    ("bootstrap", "manager", False), ("desk", "desk", False), ("worker", "session", False)])
+def test_real_room_me_attests_root_bootstrap_desk_and_session_authority(
+        real_caller_room, monkeypatch, name, actor, has_primary_tenure):
+    """WO-1: real Room.me and real caller environment never grant retired or sub-session Manager rank."""
     import oc_room
-    opened = room(make_meta_store())
-    monkeypatch.setattr(oc_room, "calling_session", lambda: "ses_worker")
-    monkeypatch.setattr(opened, "me", lambda **kw: {"error": None, "data": {
-        "address": "session:ses_worker", "kind": "seat", "lifetime_class": "job"}})
-    with pytest.raises(Exception, match="attested actor"):
-        oc_room._settlement_actor(opened, {"by": "manager"})
+    from engine.msg import UnauthorizedAction
+
+    opened, callers = real_caller_room
+    sid = callers[name]
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", sid)
+    answer = opened.me(index_only=True)
+    assert answer["error"] is None, answer
+    assert answer["data"]["has_primary_tenure"] is has_primary_tenure
+    if name in ("root", "inbox", "sub", "retired", "bootstrap"):
+        assert answer["data"]["lifetime_class"] == "manager"
+        assert answer["data"]["tenure"] is None  # This is the separate Conductor-only field.
+    expected = f"session:{sid}" if actor == "session" else actor
+    assert oc_room._caller_identity(opened) == (sid, expected)
+    assert oc_room._settlement_actor(opened, {}) == expected
+    assert oc_room._settlement_actor(opened, {"by": expected}) == expected
+    if actor != "manager":
+        with pytest.raises(UnauthorizedAction, match="attested actor"):
+            oc_room._settlement_actor(opened, {"by": "manager"})
+        assert oc_room.exit_code({"error": {"code": "unauthorized"}}) == 5
+
+
+def test_room_cli_rejects_misplaced_mail_resolution_and_direct_terminal_defaults_to_dan(real_caller_room):
+    """Mail's resolution syntax remains scoped, and a terminal without an agent identity remains Dan."""
+    import oc_room
+    opened, _ = real_caller_room
     with pytest.raises(ValueError, match="decide close"):
         oc_room.dispatch(opened, oc_room.parser().parse_args(["mail", "M-1", "--as", "moot"]))
-    monkeypatch.setattr(oc_room, "calling_session", lambda: None)
+    assert oc_room.calling_session() is None
+    assert oc_room._caller_identity(opened) == (None, None)
     assert oc_room._settlement_actor(opened, {}) == "dan"

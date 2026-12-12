@@ -294,7 +294,7 @@ class _Job:
 #   id=opc-pane@BoomBridge,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=POST /api/boom's owner: every read uses the five-method AppRoomHub with zero standalone Room paths or raw Boom SQL. The migration gate returns HTTP 503 before cutover; answer verification follows the metadata return after the Hub reader and I/O lock close, preserving typed 404/409/502/503 errors. Only genuine not_found continues a poll or dispatch. Rebuild and ask deduplicate durable operation IDs and launch one fixed-argv child under PaneActivity; polls consult SQLite, in-flight work and bounded pre-claim faults. Verified question opens retain the off-thread hourly touch. List and cast retain their existing contracts without a RAM answer cache.,
+#   comment=POST /api/boom's owner: every read uses the five-method AppRoomHub with zero standalone Room paths or raw Boom SQL. Migration gates and stale-build Room envelopes return HTTP 503; answer verification follows the metadata return after the Hub reader and I/O lock close, preserving typed 404/409/502/503 errors. Only genuine not_found continues a poll or dispatch. Rebuild and ask deduplicate durable operation IDs and launch one fixed-argv child under PaneActivity; polls consult SQLite, in-flight work and bounded pre-claim faults. Verified question opens retain the off-thread hourly touch. List and cast retain their existing contracts without a RAM answer cache.,
 # ]
 class BoomBridge:
     def __init__(self, *, runner=None, clock=time.time, activity=None, start=None, oc_sh=OC_SH, cwd=REPO, hub=None):
@@ -340,13 +340,19 @@ class BoomBridge:
     # ------------------------------------------------------------------ the cutover gate
 
     def _hub_call(self, method, *args):
-        """One AppRoomHub read. A missing method or an unavailable hub is a typed 503, never a Room fallback, and
-        the engine's own typed Boom failures keep their codes through the same closed mapping."""
+        """One AppRoomHub read: an unavailable hub or stale-build Room envelope is HTTP 503, never a fallback.
+
+        The engine's other typed Boom failures keep their codes through the same closed mapping.
+        """
         call = getattr(self.hub, method, None)
         if not callable(call):
             raise BoomMigrationPending(f'The Manager App Room hub is unavailable (no {method}()); retry shortly.')
         try:
-            return call(*args)
+            result = call(*args)
+            if (isinstance(result, dict) and (result.get('error') or {}).get('code') == 'unknown_coverage'
+                    and (result.get('coverage') or {}).get('store') == 'stale_build'):
+                raise _answer_error('store_unavailable', result['error'].get('message'))
+            return result
         except BoomNotMigrated as error:
             raise _answer_error('boom_not_migrated', str(error)) from None
         except BoomAnswerError as error:
