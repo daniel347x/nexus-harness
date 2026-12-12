@@ -63,11 +63,34 @@ EOF
 start_server() {
   python3 "$HERE/../scripts/diagnostic_log.py" --trim "$LOG" || return $?
   local host_launch="$HERE/../scripts/memory_cap_host.py"
-  setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/service_env.py" --child python3 "$HERE/server.py" \
-    3> >(exec setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/diagnostic_log.py" "$LOG" >/dev/null 2>&1) \
-    > >(exec setsid nohup python3 "$host_launch" awk '{print strftime("%Y-%m-%dT%H:%M:%S%z"), $0; fflush()}' >&3 3>&- 2>/dev/null) \
-    3>&- 2>&1 < /dev/null &
-  echo $! > "$PID"
+  # Spawn directly via Popen(close_fds=True, start_new_session=True) with no external awk/pipe
+  # helpers: server.py logs directly through DiagnosticLog (--log-file), inherits zero caller FDs
+  # (e.g. Antigravity owner.lock), and strips all caller session env vars via service_env --child.
+  python3 - "$host_launch" "$HERE/../scripts/service_env.py" "$HERE/server.py" "$LOG" "$PID" <<'EOF'
+import subprocess, sys
+host_launch, service_env, server_py, log_path, pid_path = sys.argv[1:6]
+with open(log_path, "ab") as log_fh:
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            host_launch,
+            sys.executable,
+            service_env,
+            "--child",
+            sys.executable,
+            server_py,
+            "--log-file",
+            log_path,
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        close_fds=True,
+        start_new_session=True,
+    )
+with open(pid_path, "w", encoding="utf-8") as fh:
+    fh.write(f"{proc.pid}\n")
+EOF
   if wait_ready; then
     echo "started manager-v2 (pid $(cat "$PID")): http://127.0.0.1:9912 (companion ${COMPANION_COMMIT:0:8})"
   else

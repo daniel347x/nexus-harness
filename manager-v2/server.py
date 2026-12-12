@@ -10,7 +10,9 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -18,8 +20,11 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 STATIC_DIR = HERE / "static"
+SCRIPTS_DIR = HERE.parent / "scripts"
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
 import db as v2db
 import reader as v2reader
@@ -28,8 +33,199 @@ import updater as v2updater
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9912
+DEFAULT_REQUEST_QUEUE_SIZE = 128
+DEFAULT_SOCKET_TIMEOUT = 30.0
 GZIP_MIN_BYTES = 1024
 ALLOWED_STATIC = frozenset(("index.html", "app.js", "markdown.js", "style.css"))
+_CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+
+def _format_log_msg(fmt: str, args: tuple[Any, ...]) -> str:
+    if not args:
+        return str(fmt)
+    try:
+        return fmt % args
+    except Exception:  # noqa: BLE001
+        return f"{fmt} {args!r}"
+
+
+class _ServerLog:
+    """Durable, pipe-safe logger: writes bounded DiagnosticLog directly when log_path is set, else guarded stderr.
+
+    Logging MUST NEVER raise to an HTTP handler or server accept/error path (a broken stderr pipe must
+    never abort HTTP responses or silence error diagnostics).
+    """
+
+    def __init__(self, log_path: Path | str | None = None, *, quiet_logs: bool = False) -> None:
+        self.log_path = Path(log_path) if log_path is not None else None
+        self.quiet_logs = bool(quiet_logs)
+        self._lock = threading.Lock()
+        self._diag_log: Any = None
+        self.error_count = 0
+        self.file_errors = 0
+        self.stderr_errors = 0
+        self.last_error: dict[str, Any] | None = None
+        if self.log_path is not None:
+            self._init_diag_log()
+
+    def _init_diag_log(self) -> None:
+        if self.log_path is None:
+            return
+        try:
+            import diagnostic_log  # type: ignore[import-not-found]
+            self._diag_log = diagnostic_log.DiagnosticLog(self.log_path)
+        except Exception:  # noqa: BLE001
+            self._diag_log = None
+
+    def _write_raw(self, payload: str) -> None:
+        if self.log_path is not None:
+            try:
+                if self._diag_log is not None:
+                    self._diag_log.write(payload)
+                else:
+                    self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                    with self.log_path.open("a", encoding="utf-8") as fh:
+                        fh.write(payload)
+                return
+            except OSError:
+                self.file_errors += 1
+        try:
+            sys.stderr.write(payload)
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            self.stderr_errors += 1
+
+    def _emit(self, level: str, msg: str, *, exc_info: bool = False) -> None:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        prefix = f"{stamp} [v2] " if level == "INFO" else f"{stamp} [v2] {level}: "
+        lines = [prefix + msg]
+        if exc_info:
+            tb = traceback.format_exc()
+            if tb and tb.strip() != "NoneType: None":
+                for tb_line in tb.rstrip("\n").splitlines():
+                    lines.append(f"{stamp} [v2]   {tb_line}")
+        payload = "\n".join(lines) + "\n"
+        with self._lock:
+            self._write_raw(payload)
+
+    def access(self, msg: str) -> None:
+        if self.quiet_logs:
+            return
+        self._emit("INFO", msg)
+
+    def info(self, msg: str) -> None:
+        self._emit("INFO", msg)
+
+    def error(self, msg: str, *, exc_info: bool = False) -> None:
+        with self._lock:
+            self.error_count += 1
+            self.last_error = {"at": v2db.now_ms(), "message": msg[:500]}
+        self._emit("ERROR", msg, exc_info=exc_info)
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "error_count": self.error_count,
+                "file_errors": self.file_errors,
+                "stderr_errors": self.stderr_errors,
+                "last_error": dict(self.last_error) if self.last_error else None,
+            }
+
+
+class V2HTTPServer(ThreadingHTTPServer):
+    """Hardened ThreadingHTTPServer with larger backlog and loud durable accept/request fault logging."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = DEFAULT_REQUEST_QUEUE_SIZE
+
+    def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler], *, v2_log: _ServerLog) -> None:
+        self.v2_log = v2_log
+        self._stats_lock = threading.Lock()
+        self.http_error_count = 0
+        self.accept_error_count = 0
+        self.client_disconnect_count = 0
+        self.last_http_error: dict[str, Any] | None = None
+        self.last_accept_error: dict[str, Any] | None = None
+        self._accept_log_count = 0
+        self._accept_last_log_mono = 0.0
+        self._accept_suppressed = 0
+        super().__init__(server_address, handler_cls)
+
+    def record_http_error(self, msg: str, *, exc_info: bool = False) -> None:
+        with self._stats_lock:
+            self.http_error_count += 1
+            self.last_http_error = {"at": v2db.now_ms(), "message": msg[:500]}
+        self.v2_log.error(msg, exc_info=exc_info)
+
+    def record_client_disconnect(self) -> None:
+        with self._stats_lock:
+            self.client_disconnect_count += 1
+
+    def get_request(self) -> tuple[Any, Any]:
+        try:
+            return super().get_request()
+        except OSError as exc:
+            now_mono = time.monotonic()
+            should_log = False
+            suppressed = 0
+            with self._stats_lock:
+                self.accept_error_count += 1
+                self.last_accept_error = {"at": v2db.now_ms(), "message": f"{type(exc).__name__}: {exc}"[:500]}
+                if self._accept_log_count < 5 or (now_mono - self._accept_last_log_mono) >= 5.0:
+                    should_log = True
+                    suppressed = self._accept_suppressed
+                    self._accept_suppressed = 0
+                    self._accept_log_count += 1
+                    self._accept_last_log_mono = now_mono
+                else:
+                    self._accept_suppressed += 1
+            if should_log:
+                extra = f" (+{suppressed} suppressed)" if suppressed else ""
+                self.v2_log.error(f"accept failed ({type(exc).__name__}: {exc}){extra}", exc_info=True)
+            raise
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request(request, client_address)
+        except Exception as exc:  # noqa: BLE001
+            self.record_http_error(
+                f"process_request failed for {client_address} ({type(exc).__name__}: {exc})",
+                exc_info=True,
+            )
+            try:
+                self.shutdown_request(request)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            self.finish_request(request, client_address)
+        except Exception:  # noqa: BLE001
+            try:
+                self.handle_error(request, client_address)
+            except Exception as exc:  # noqa: BLE001
+                self.v2_log.error(f"handle_error faulted for {client_address}: {exc}", exc_info=True)
+        finally:
+            try:
+                self.shutdown_request(request)
+            except Exception as exc:  # noqa: BLE001
+                self.v2_log.error(f"shutdown_request faulted for {client_address}: {exc}", exc_info=True)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        self.record_http_error(f"unhandled request exception from {client_address}", exc_info=True)
+
+    def server_health_metrics(self) -> dict[str, Any]:
+        with self._stats_lock:
+            return {
+                "request_queue_size": self.request_queue_size,
+                "http_errors": self.http_error_count,
+                "accept_errors": self.accept_error_count,
+                "client_disconnects": self.client_disconnect_count,
+                "last_http_error": dict(self.last_http_error) if self.last_http_error else None,
+                "last_accept_error": dict(self.last_accept_error) if self.last_accept_error else None,
+                "log_errors": self.v2_log.stats(),
+            }
 
 
 def detect_source_identity() -> dict[str, Any]:
@@ -97,17 +293,73 @@ def inspect_process_fds() -> dict[str, int]:
 #   id=opc-v2@V2Handler,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=HTTP handler for Manager App v2 serving / and /v2/ static UI plus /api/v2/{health,programs,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through the single V2Reader and on-demand tool_fetch.,
+#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, and loud 500/error reporting serving / and /v2/ static UI plus /api/v2/{health,programs,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through the single V2Reader and on-demand tool_fetch.,
 # ]
 class V2Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = DEFAULT_SOCKET_TIMEOUT
+    disable_nagle_algorithm = True
+
+    def setup(self) -> None:
+        self._requests_handled = 0
+        self._awaiting_next_request = False
+        self._headers_sent = False
+        super().setup()
+
+    def handle_one_request(self) -> None:
+        self._awaiting_next_request = self._requests_handled > 0
+        self._headers_sent = False
+        super().handle_one_request()
+
+    def parse_request(self) -> bool:
+        self._awaiting_next_request = False
+        ok = super().parse_request()
+        if ok:
+            self._requests_handled += 1
+        return ok
 
     def log_message(self, fmt: str, *args: Any) -> None:
+        cmd = getattr(self, "command", "-") or "-"
+        path = getattr(self, "path", "-") or "-"
+        msg = _format_log_msg(fmt, args)
+        v2_log = getattr(self.server, "v2_log", None)
+        if v2_log is not None:
+            v2_log.access(f"{cmd} {path} - {msg}")
+            return
         if getattr(self.server, "quiet_logs", False):
             return
-        sys.stderr.write(f"[v2] {self.command} {self.path} - {fmt % args}\n")
+        try:
+            sys.stderr.write(f"[v2] {cmd} {path} - {msg}\n")
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
 
-    def _send_bytes(self, status: int, body: bytes, content_type: str, *, cache_control: str = "no-store") -> None:
+    def log_error(self, fmt: str, *args: Any) -> None:
+        msg = _format_log_msg(fmt, args)
+        # Normal HTTP/1.1 keep-alive idle expiry after a completed request is expected, not a server fault.
+        if getattr(self, "_awaiting_next_request", False) and "timed out" in msg.lower():
+            return
+        cmd = getattr(self, "command", "-") or "-"
+        path = getattr(self, "path", "-") or "-"
+        v2_log = getattr(self.server, "v2_log", None)
+        if v2_log is not None:
+            v2_log.error(f"HTTP {cmd} {path} - {msg}")
+            return
+        try:
+            sys.stderr.write(f"[v2] ERROR: HTTP {cmd} {path} - {msg}\n")
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+
+    def _send_bytes(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        *,
+        cache_control: str = "no-store",
+        close_connection: bool = False,
+    ) -> None:
         ae = self.headers.get("Accept-Encoding") or ""
         gzipped = False
         if len(body) >= GZIP_MIN_BYTES and "gzip" in ae.lower():
@@ -120,14 +372,18 @@ class V2Handler(BaseHTTPRequestHandler):
         if gzipped:
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
+        if close_connection:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.send_header("Content-Length", str(len(body)))
+        self._headers_sent = True
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _json(self, status: int, payload: dict[str, Any]) -> None:
+    def _json(self, status: int, payload: dict[str, Any], *, close_connection: bool = False) -> None:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self._send_bytes(status, raw, "application/json; charset=utf-8")
+        self._send_bytes(status, raw, "application/json; charset=utf-8", close_connection=close_connection)
 
     def do_HEAD(self) -> None:
         self._dispatch()
@@ -136,6 +392,30 @@ class V2Handler(BaseHTTPRequestHandler):
         self._dispatch()
 
     def _dispatch(self) -> None:
+        self._headers_sent = False
+        try:
+            self._dispatch_inner()
+        except _CLIENT_GONE:
+            self.close_connection = True
+            if hasattr(self.server, "record_client_disconnect"):
+                self.server.record_client_disconnect()
+        except Exception as exc:  # noqa: BLE001
+            cmd = getattr(self, "command", "-") or "-"
+            path = getattr(self, "path", "-") or "-"
+            msg = f"handler error on {cmd} {path} ({type(exc).__name__}: {exc})"
+            if hasattr(self.server, "record_http_error"):
+                self.server.record_http_error(msg, exc_info=True)
+            else:
+                self.log_error("%s", msg)
+            if not self._headers_sent:
+                try:
+                    self._json(500, {"ok": False, "error": "internal server error"}, close_connection=True)
+                except _CLIENT_GONE:
+                    self.close_connection = True
+            else:
+                self.close_connection = True
+
+    def _dispatch_inner(self) -> None:
         parsed = urlsplit(self.path)
         path = parsed.path
         query = parse_qs(parsed.query, keep_blank_values=False)
@@ -145,6 +425,7 @@ class V2Handler(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", loc)
             self.send_header("Content-Length", "0")
+            self._headers_sent = True
             self.end_headers()
             return
 
@@ -182,6 +463,7 @@ class V2Handler(BaseHTTPRequestHandler):
         counts = reader.db_counts()
         cstats = reader.cache_stats()
         fds = inspect_process_fds()
+        srv_metrics = srv.server_health_metrics() if hasattr(srv, "server_health_metrics") else {}
         self._json(
             200,
             {
@@ -195,6 +477,7 @@ class V2Handler(BaseHTTPRequestHandler):
                 **counts,
                 **cstats,
                 **fds,
+                **srv_metrics,
                 "updater": updater.metrics() if updater is not None else None,
             },
         )
@@ -280,7 +563,7 @@ def _qfloat(query: dict[str, list[str]], key: str, default: float) -> float:
 #   id=opc-v2@build_server,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=Wires one V2Reader, one optional V2Updater, and one ThreadingHTTPServer bound strictly to host:port (default 127.0.0.1:9912).,
+#   comment=Wires one V2Reader, one optional V2Updater, one pipe-safe durable _ServerLog, and one hardened V2HTTPServer (128 backlog, loud fault logging) bound strictly to host:port (default 127.0.0.1:9912).,
 # ]
 def build_server(
     *,
@@ -292,17 +575,19 @@ def build_server(
     updater_kwargs: dict[str, Any] | None = None,
     history_db_path: Path | str | None = v2reader.DEFAULT_HISTORY_DB,
     quiet_logs: bool = False,
-) -> ThreadingHTTPServer:
+    log_file: Path | str | None = None,
+) -> V2HTTPServer:
     # Ensure DB schema exists before V2Reader opens its mode=ro connection.
     init_conn = v2db.open_rw(db_path)
     init_conn.close()
 
+    v2_log = _ServerLog(log_file, quiet_logs=quiet_logs)
     rdr = v2reader.V2Reader(db_path, history_db_path=history_db_path)
     ukw = dict(updater_kwargs or {})
+    ukw.setdefault("log_error", v2_log.error)
     upd = v2updater.V2Updater(db_path, reader=rdr, tick_seconds=tick_seconds, **ukw) if start_updater else None
 
-    httpd = ThreadingHTTPServer((host, int(port)), V2Handler)
-    httpd.daemon_threads = True
+    httpd = V2HTTPServer((host, int(port)), V2Handler, v2_log=v2_log)
     httpd.v2_reader = rdr
     httpd.v2_updater = upd
     httpd.opencode_db_path = Path(ukw.get("opencode_db_path", tool_fetch.DEFAULT_OPENCODE_DB))
@@ -321,6 +606,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", default=str(v2db.DEFAULT_DB_PATH))
     parser.add_argument("--tick", type=float, default=3.0)
     parser.add_argument("--no-updater", action="store_true")
+    parser.add_argument("--log-file", default=None)
     args = parser.parse_args(argv)
 
     httpd = build_server(
@@ -329,6 +615,7 @@ def main(argv: list[str] | None = None) -> int:
         db_path=args.db,
         tick_seconds=args.tick,
         start_updater=not args.no_updater,
+        log_file=args.log_file,
     )
 
     def _shutdown(_signum: int, _frame: Any) -> None:
@@ -336,22 +623,29 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
-    sys.stderr.write(
-        f"[v2] listening on http://{args.host}:{args.port} "
-        f"(commit={httpd.source_info.get('commit', '')[:8]} db={args.db} tick={args.tick}s)\n"
+    bound_host, bound_port = httpd.server_address[0], httpd.server_address[1]
+    httpd.v2_log.info(
+        f"listening on http://{bound_host}:{bound_port} "
+        f"(commit={httpd.source_info.get('commit', '')[:8]} db={args.db} tick={args.tick}s "
+        f"backlog={httpd.request_queue_size})"
     )
-    sys.stderr.flush()
+    exit_code = 0
     try:
         httpd.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
-        pass
+        httpd.v2_log.info("shutting down cleanly")
+    except Exception as exc:  # noqa: BLE001
+        httpd.v2_log.error(f"serve_forever exited unexpectedly ({type(exc).__name__}: {exc})", exc_info=True)
+        exit_code = 1
     finally:
         if httpd.v2_updater is not None:
             httpd.v2_updater.stop()
         httpd.v2_reader.close()
         httpd.server_close()
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

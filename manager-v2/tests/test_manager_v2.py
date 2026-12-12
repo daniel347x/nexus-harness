@@ -5,10 +5,14 @@ import concurrent.futures
 import gzip
 import http.client
 import json
+import os
+import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import zlib
 from pathlib import Path
 
@@ -358,3 +362,225 @@ def test_http_server_serialized_reader_lru_and_ram_programs(tmp_path):
         httpd.server_close()
         httpd.v2_reader.close()
         thread.join(timeout=2)
+
+
+def test_http_server_survives_broken_stderr_pipe_without_dropping_responses(tmp_path):
+    """Exact live Defect 2 repro: closing the server's stderr pipe must NEVER break HTTP responses."""
+    db_path = tmp_path / "v2.sqlite3"
+    code = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(V2_DIR)!r})\n"
+        "import server\n"
+        f"httpd = server.build_server(host='127.0.0.1', port=0, db_path={str(db_path)!r}, "
+        "start_updater=False, history_db_path=None, quiet_logs=False)\n"
+        "sys.stdout.write(f'PORT={httpd.server_address[1]}\\n')\n"
+        "sys.stdout.flush()\n"
+        "httpd.serve_forever(poll_interval=0.05)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stderr is not None
+        line = proc.stdout.readline().strip()
+        assert line.startswith("PORT="), f"unexpected startup output: {line!r}"
+        port = int(line.split("=", 1)[1])
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/health", timeout=3) as r1:
+            assert r1.status == 200
+            d1 = json.loads(r1.read().decode("utf-8"))
+            assert d1["ok"] is True
+        first_err_line = proc.stderr.readline()
+        assert "/api/v2/health" in first_err_line
+
+        # Simulate a dead log consumer pipe (closing read end of stderr).
+        proc.stderr.close()
+        time.sleep(0.05)
+
+        # Subsequent requests MUST still answer 200 (never RemoteDisconnected / empty reply)!
+        last_health = None
+        for path in ("/api/v2/programs", "/v2/", "/api/v2/health"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=3) as resp:
+                assert resp.status == 200
+                body = resp.read()
+                if path == "/api/v2/health":
+                    last_health = json.loads(body.decode("utf-8"))
+        assert last_health is not None
+        assert last_health["ok"] is True
+        assert last_health["request_queue_size"] >= 64
+        assert last_health["log_errors"]["stderr_errors"] >= 2
+        assert proc.poll() is None
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+
+
+def test_http_server_logs_loudly_on_handler_accept_and_malformed_faults(tmp_path, monkeypatch):
+    """Faulting request, finish_request/handle_error, accept, and malformed paths log loudly to --log-file."""
+    db_path = tmp_path / "v2.sqlite3"
+    log_path = tmp_path / "manager-v2.log"
+    httpd = v2server.build_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        start_updater=False,
+        history_db_path=None,
+        quiet_logs=True,  # Errors must STILL log loudly even when routine access logs are quiet!
+        log_file=log_path,
+    )
+    assert httpd.request_queue_size >= 64
+    assert v2server.V2Handler.timeout is not None and v2server.V2Handler.timeout > 0
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        # 1. Handler exception returns explicit 500 JSON (not silent close) and logs full traceback.
+        orig_get_programs = httpd.v2_reader.get_programs
+        monkeypatch.setattr(httpd.v2_reader, "get_programs", lambda: (_ for _ in ()).throw(RuntimeError("boom-programs")))
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            c.request("GET", "/api/v2/programs")
+            resp = c.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 500
+            assert body["ok"] is False
+        finally:
+            c.close()
+        monkeypatch.setattr(httpd.v2_reader, "get_programs", orig_get_programs)
+
+        # 2. Uncaught finish_request exception routes through V2HTTPServer.handle_error and logs loudly.
+        orig_finish = httpd.finish_request
+        called_once = {"done": False}
+
+        def flaky_finish(req, addr):
+            if not called_once["done"]:
+                called_once["done"] = True
+                raise RuntimeError("boom-finish-request")
+            return orig_finish(req, addr)
+
+        monkeypatch.setattr(httpd, "finish_request", flaky_finish)
+        c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            c2.request("GET", "/api/v2/health")
+            with pytest.raises(http.client.HTTPException):
+                c2.getresponse()
+        finally:
+            c2.close()
+        monkeypatch.setattr(httpd, "finish_request", orig_finish)
+
+        # 3. Malformed raw HTTP line (before command/path exist) returns 400 cleanly without AttributeError.
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(b"BADREQUESTLINE\r\n\r\n")
+            raw = sock.recv(4096)
+            assert b"400" in raw
+
+        # 4. Accept OSError (normally silently swallowed by stdlib BaseServer) logs loudly & increments counter.
+        class _FailingAcceptSocket:
+            def accept(self):
+                raise OSError(24, "Too many open files (simulated)")
+
+        orig_sock = httpd.socket
+        httpd.socket = _FailingAcceptSocket()
+        try:
+            with pytest.raises(OSError, match="Too many open files"):
+                httpd.get_request()
+        finally:
+            httpd.socket = orig_sock
+
+        # 5. Server stays alive and healthy; /api/v2/health reports all fault counters accurately.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v2/health", timeout=5) as r_ok:
+            assert r_ok.status == 200
+            h = json.loads(r_ok.read().decode("utf-8"))
+            assert h["ok"] is True
+            assert h["http_errors"] >= 2
+            assert h["accept_errors"] >= 1
+            assert h["last_http_error"] is not None
+            assert h["last_accept_error"] is not None
+
+        log_text = log_path.read_text(encoding="utf-8")
+        assert "boom-programs" in log_text
+        assert "boom-finish-request" in log_text
+        assert "Too many open files (simulated)" in log_text
+        assert "Traceback (most recent call last):" in log_text
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        httpd.v2_reader.close()
+        thread.join(timeout=2)
+
+
+def test_detached_launch_strips_session_binding_env_and_closes_inherited_fds(tmp_path):
+    """Detached server launch via service_env --child + close_fds=True leaks zero binding env vars or caller FDs."""
+    repo_root = V2_DIR.parent
+    service_env = repo_root / "scripts" / "service_env.py"
+    log_path = tmp_path / "detached.log"
+    db_path = tmp_path / "v2.sqlite3"
+    lock_file = tmp_path / "caller-owner.lock"
+    lock_file.write_text("lock", encoding="utf-8")
+
+    # Open an inheritable caller FD (simulating Antigravity's owner.lock FD).
+    raw_fd = os.open(str(lock_file), os.O_RDWR)
+    os.set_inheritable(raw_fd, True)
+    env = dict(os.environ)
+    env["AGY_CONTEXT_BINDING"] = "fake-agy-binding-token"
+    env["CC_CONTEXT_BINDING"] = "fake-cc-binding-token"
+
+    proc = None
+    try:
+        with open(log_path, "ab") as log_fh:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(service_env),
+                    "--child",
+                    sys.executable,
+                    str(V2_DIR / "server.py"),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "0",
+                    "--db",
+                    str(db_path),
+                    "--no-updater",
+                    "--log-file",
+                    str(log_path),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                start_new_session=True,
+                env=env,
+            )
+        # Wait briefly for server.py to finish exec and emit its listening line into log_path.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if log_path.is_file() and "listening on http://127.0.0.1:" in log_path.read_text(encoding="utf-8", errors="replace"):
+                break
+            time.sleep(0.05)
+        assert proc.poll() is None, log_path.read_text(encoding="utf-8", errors="replace")
+
+        # Inspect /proc/<pid>/environ and /proc/<pid>/fd on Linux.
+        proc_env = Path(f"/proc/{proc.pid}/environ").read_bytes()
+        assert b"AGY_CONTEXT_BINDING=" not in proc_env
+        assert b"CC_CONTEXT_BINDING=" not in proc_env
+
+        fd_targets = [os.readlink(e.path) for e in os.scandir(f"/proc/{proc.pid}/fd")]
+        assert not any("caller-owner.lock" in t for t in fd_targets), fd_targets
+        assert not any(t.startswith("pipe:") for t in fd_targets), fd_targets
+    finally:
+        os.close(raw_fd)
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)

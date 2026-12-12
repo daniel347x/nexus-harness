@@ -199,6 +199,60 @@ def test_check_root_and_guarded_delete_support_n_and_s_and_refuse_violations(tmp
         guarded_delete(link, z["snapshots"], cat)
 
 
+def test_group_v_stage_and_snapshot_guarded_delete_match_group_n(tmp_path):
+    """Group V stages and packs SQLite snapshots via the exact same guarded_delete mechanism as Group N."""
+    cfg_path, home, _local_root, _state_dir, dec_dir = _make_config(tmp_path)
+    cat = catalog.load_catalog(cfg_path, dec_dir)
+    init_vaults(cat)
+    z = zones(cat)
+
+    v2_db = home / ".local" / "state" / "opencode-companion" / "manager-v2" / "v2.sqlite3"
+    _create_sqlite(v2_db, [(1, "turn-one"), (2, "turn-two")], wal=True)
+
+    # Real online SQLite snapshot stages V-<pid>-<hex>.sqlite3 and deletes it cleanly via z["stage"].
+    res = sqlite_snapshot(v2_db, "V", cat, z["stage"], recover_incidental_hot_journal=False)
+    staged = res["staged"]
+    assert staged.name.startswith("V-") and staged.name.endswith(".sqlite3")
+    assert staged.is_file()
+    assert guarded_delete(staged, z["stage"], cat) is True
+    assert not staged.exists()
+
+    # Sidecar and -recover staging files for Group V match Group N's exact STAGE_FILE_RE grammar.
+    for sample in (
+        "V-4113138-b15958cf.sqlite3",
+        "V-4174044-854e977d.sqlite3-wal",
+        "V-4174044-854e977d.sqlite3-shm",
+        "V-4174044-854e977d-recover.sqlite3-journal",
+    ):
+        p = z["stage"].container / sample
+        p.write_bytes(b"stage")
+        assert guarded_delete(p, z["stage"], cat) is True
+        assert not p.exists()
+
+    # Snapshot folder containing V.sqlite3.gz passes guarded_delete during thinning/pruning.
+    snap_v = z["snapshots"].container / "20261212T0215Z-15m"
+    snap_v.mkdir()
+    (snap_v / "V.sqlite3.gz").write_bytes(b"gz")
+    (snap_v / "receipt.json").write_text("{}", encoding="utf-8")
+    assert guarded_delete(snap_v, z["snapshots"], cat) is True
+    assert not snap_v.exists()
+
+    # Unregistered group letters are still refused by both stage and snapshot zones.
+    bad_stage = z["stage"].container / "Z-1234-deadbeef.sqlite3"
+    bad_stage.write_bytes(b"nope")
+    with pytest.raises(GuardError, match="not one this tool makes"):
+        guarded_delete(bad_stage, z["stage"], cat)
+    assert bad_stage.exists()
+
+    bad_snap = z["snapshots"].container / "20261212T0230Z-15m"
+    bad_snap.mkdir()
+    (bad_snap / "Z.sqlite3.gz").write_bytes(b"gz")
+    (bad_snap / "receipt.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(GuardError, match="Z.sqlite3.gz"):
+        guarded_delete(bad_snap, z["snapshots"], cat)
+    assert (bad_snap / "receipt.json").exists()
+
+
 def test_sqlite_snapshot_recovers_real_incidental_hot_journal_with_zero_source_writes(tmp_path):
     cfg_path, home, local_root, state_dir, dec_dir = _make_config(tmp_path)
     cat = catalog.load_catalog(cfg_path, dec_dir)

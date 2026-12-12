@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import db as v2db
 import parsers
@@ -62,6 +62,7 @@ class V2Updater:
         engine_db_path: Path | str | None = DEFAULT_ENGINE_DB,
         archive_dir: Path | str = v2db.DEFAULT_ARCHIVE_DIR,
         prune_age_days: int = 30,
+        log_error: Callable[..., None] | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.reader = reader
@@ -74,6 +75,7 @@ class V2Updater:
         self.engine_db_path = Path(engine_db_path) if engine_db_path is not None else None
         self.archive_dir = Path(archive_dir)
         self.prune_age_days = int(prune_age_days)
+        self._log_error = log_error
 
         self._conn = v2db.open_rw(self.db_path)
         self._stop = threading.Event()
@@ -165,6 +167,8 @@ class V2Updater:
             except Exception as exc:  # noqa: BLE001
                 with self._metrics_lock:
                     self._last_error = f"{type(exc).__name__}: {exc}"
+                if self._log_error is not None:
+                    self._log_error(f"updater tick failed: {type(exc).__name__}: {exc}", exc_info=True)
             deadline = time.monotonic() + self.tick_seconds
             while not self._stop.is_set():
                 remaining = deadline - time.monotonic()
@@ -191,6 +195,8 @@ class V2Updater:
             except Exception as exc:  # noqa: BLE001
                 box["found"] = False
                 box["error"] = str(exc)
+                if self._log_error is not None:
+                    self._log_error(f"on-demand ingest failed for {sid}: {type(exc).__name__}: {exc}", exc_info=True)
             finally:
                 done.set()
 
