@@ -27,7 +27,6 @@ from session_ids import parse_session_id
 import seat_roles
 
 _ATTENTION_PHASES = ("attention", "gone")
-_FALLBACK_LIVE_PHASES = frozenset({"starting", "running", "waiting", "recovering"})
 _CANONICAL_VERBS = ("engaged", "resumed", "created", "declined", "none")
 _CREATED_VERBS = ("launched", "started", "opened")
 _RESUMED_VERBS = ("reopened",)
@@ -134,13 +133,10 @@ def _candidates(rows: Sequence[Mapping[str, Any]], fork_sessions: Sequence[str] 
 
 
 def _live_phases() -> frozenset[str]:
-    """The card phases that mean a session is live, read from the one card module (a safe fallback when absent)."""
-    try:
-        import session_card
+    """The card module's one live set: the phase vocabulary has a single owner, so no consumer repeats it."""
+    import session_card
 
-        return frozenset(session_card.LIVE_PHASES)
-    except Exception:
-        return _FALLBACK_LIVE_PHASES
+    return frozenset(session_card.LIVE_PHASES)
 
 
 def _live_fork_ids(store: Store, candidates: Sequence[Mapping[str, Any]]) -> set[str]:
