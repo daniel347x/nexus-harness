@@ -59,7 +59,7 @@ async function runCleanupsReverse(cleanups: Array<() => unknown | Promise<unknow
 
 // @beacon[
 //   id=opc-plugin@CompanionPluginBundle,
-//   slice_labels=opc-runtime-code,
+//   slice_labels=opc-runtime-code,opc-proxy-plugins,
 //   kind=ast,
 //   comment=Native OpenCode directory plugin entry loading all twelve companion plugins in deterministic order from the bound commit snapshot and registering opencode-companion.source/status RPC only after complete setup.,
 // ]

@@ -3,25 +3,17 @@ subscription names choose by room before a start, while --model preserves a deli
 Company-facing and non-DeepSeek choices remain unchanged. A worker start (`oc.sh seat quick`, [ap:9DRRZU]) reads the
 same closed set once: its warning names a closed family and never recommends one, and a DeepSeek pool its program
 closes moves by room to another open pool, or nothing starts. The engine's admission reads the same live closed set
-from Room.allocator: a worker on a closed family is refused, a helper steps down, and an allocator authority it cannot
-read fails the commitment, named (inside a keeper pass, a Workflowy that does not answer the status page decides
-nothing)."""
-import json
+from Room.allocator and the typed allocator queue: a worker on a closed family is refused, a helper steps down, and an
+allocator authority it cannot read fails the commitment, named."""
 import re
-import threading
-import time
 from types import SimpleNamespace
 
 import pytest
 
-import oc_common
-import oc_posture
+import allocator_providers
 import oc_seat
 import oc_seat_posture as posture
-import oc_view
-import workflowy_invocation as I
-from engine.switchboard import admission, checks
-from test_engine_deadline import Daemon, serving
+from engine.switchboard import admission
 
 PROG = "[ap:PROG]"
 LADDERS = {"helpers": {     # the seat ladders page's helpers ladder, as it reads today
@@ -56,6 +48,16 @@ def test_the_closed_families_are_the_union_of_policy_and_the_allocator_looks(all
 
 
 REAL_CLOSED = posture.closed_families          # before the start fixture replaces it
+
+
+@pytest.fixture(autouse=True)
+def _company_facing(monkeypatch):
+    """The typed sensitivity owner (W6-Engine-Typed) needs durable program truth in an engine store; these cases test
+    closed-family binding, so the one company-facing probe keeps its pre-typed answer for this fixture only."""
+    import oc_view_research
+    monkeypatch.setattr(oc_view_research, "company_facing",
+                        lambda *handles, **how: any(str(handle or "").strip().upper() == "[AP:SWSMP1]"
+                                                    for handle in handles))
 
 
 @pytest.fixture
@@ -194,7 +196,7 @@ def no_workflowy(*a, **k):
 def start(monkeypatch):
     """start_quick offline: every daemon, host and session call faked; the binding's two reads faked per test."""
     seen = {"created": [], "claude": [], "parents": [], "reads": [], "closure": posture.Closure(),
-            "bands": dict.fromkeys(posture.DEEPSEEK_POOLS, "cold")}
+            "bands": dict.fromkeys(allocator_providers.deepseek_pools(), "cold")}
     monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)      # this file's own binding, with its reads faked below
 
     def closed(program, **how):
@@ -561,7 +563,6 @@ def test_desk_226_deepseek_helper_agent_without_helper_flags_honours_closed_go(s
     """Desk-226 (DR-20261205-144, [ap:PXM89E]): `oc_seat.sh quick --agent quick-ds41go-flash --program X` with neither
     --helper nor --parent-seat still reads the program's closures and steps off closed `go` to an open DeepSeek pool."""
     monkeypatch.setattr(oc_seat, "seal_warning", lambda program: None)
-    monkeypatch.setattr(oc_seat, "program_quick_maps", lambda program: [])
     monkeypatch.setattr(posture, "read_ladders", lambda: ({**LADDERS, "implementers": IMPLEMENTERS}, "[ap:UM3CSW]"))
     start["closure"] = posture.Closure({"go": ST})
     start["bands"].update(go="wall", ollama="hot", cmdcode="cold", opendesign="on line")
@@ -911,37 +912,23 @@ def test_followup_explicit_openrouter_agent_starts_as_asked(start, role_worker, 
 
 # ---------------------------------------------------------------------------------------------- the engine's admission
 
-class Records(Daemon):
-    """test_engine_deadline's synthetic daemon (the MCP wire only: the stdlib client, run_bounded's thread and the
-    keeper's PassDeadline stay real, [ap:RVDI86]) answering each node read with its note in ``notes``; a node it does
-    not hold is the daemon's error."""
-
-    def __init__(self, notes: dict):
-        super().__init__()
-        self.notes, self.reads = notes, []
-
-    def reply(self, family, verb, params):
-        if (family, verb) != ("node", "read"):
-            return super().reply(family, verb, params)
-        handle = params.get("node_handle")
-        self.reads.append(handle)
-        text = (f"{handle} a node\n{self.notes[handle]}" if handle in self.notes else
-                json.dumps({"success": False, "error": {"code": "not_found", "message": f"{handle} is not a node"}}))
-        return {"content": [{"type": "text", "text": text}]}
-
-
 @pytest.fixture
 def admit(allocator, monkeypatch):
-    """admission.read against the isolated Allocator authority; the status page answers with no entry, and the bands,
-    ladder, line cap and running count are faked. No Workflowy closure record is read."""
-    notes = []
-    monkeypatch.setattr(admission, "_note", lambda handle: notes.append(handle) or "")
-    monkeypatch.setattr(oc_posture, "parse_queue", lambda note: {"entries": []})
+    """admission.read against the isolated Allocator authority: the typed queue, the hold and the resolved helper ladder
+    come from the Room snapshots, and the bands, line cap and running count are faked. No Workflowy note is read."""
+    ladder_id = "global:*:helpers"
+    allocator.create_ladder(
+        row={"ladder_id": ladder_id, "scope_kind": "global", "scope_key": "*", "ladder_name": "helpers",
+             "roles_json": ["implementer"], "enabled": 1, "no_chinese": 0, "source": "dan",
+             "updated_by": "fixture"},
+        rungs=[{"ladder_id": ladder_id, "tier": tier, "ordinal": ordinal, "agent": seat}
+               for tier in ("preferred", "acceptable", "last_resort")
+               for ordinal, seat in enumerate(LADDERS["helpers"][tier])])
     monkeypatch.setattr(posture, "read_bands", lambda: ({"go": "wall", "ollama": "cold"}, "21:00 UTC", None))
     monkeypatch.setattr(posture, "read_ladders", lambda: (LADDERS, "[ap:UM3CSW]"))
     monkeypatch.setattr(admission, "_lines", lambda program, closure: (2, ["implementer"]))
     monkeypatch.setattr(admission, "_running", lambda program, roles: 0)
-    return SimpleNamespace(writer=allocator, notes=notes)
+    return SimpleNamespace(writer=allocator)
 
 
 def close_go(admit):
@@ -949,19 +936,19 @@ def close_go(admit):
 
 
 def commitment(*flags, agent="quick-ds41go-flash"):
-    return {"program": PROG, "agent": agent, "command": [
-        "quick", "--agent", agent, "--socket", "[ap:S]", "--program", PROG, *flags, "--no-wait"]}
+    helper = "--helper" in flags or any(str(flag).startswith("--parent-seat") for flag in flags)
+    return {"program": PROG, "agent": agent,
+            "seat_kind": "helper" if helper else "worker", "parent_seat": "ses_lead" if helper else None,
+            "command": ["quick", "--agent", agent, "--socket", "[ap:S]", "--program", PROG, *flags, "--no-wait"]}
 
 
 OPEN = "0 of 2 implementer line(s) in use · ollama cold"
 ON_GO = f"the allocator has go closed for {PROG} (policy)"
-DEADLINE = 2.0
 
 
 def test_admission_refuses_a_worker_on_a_family_the_policy_closes(admit):
     close_go(admit)
-    assert admission.read(commitment()) == (False, ON_GO)
-    assert admit.notes == [oc_posture.QUEUE_PAGE]              # closures came from the allocator, never a Workflowy read
+    assert admission.read(commitment()) == (False, ON_GO)   # closures came from the allocator, never a Workflowy read
 
 
 def test_admission_lets_a_worker_on_an_open_family_through(admit):
@@ -992,8 +979,11 @@ def test_admission_and_the_start_share_the_coldest_pool_choice(admit, monkeypatc
 @pytest.mark.parametrize("flags", [("--model", "opencode-go/deepseek-v4.1-flash"),
                                   ("--model=opencode-go/deepseek-v4.1-flash",)])
 def test_a_fixed_pool_commitment_is_not_silently_retargeted(admit, flags):
-    # Admission's pre-existing wall check still applies; --model is not an admission bypass.
-    assert admission.read(commitment("--helper", *flags)) == (False, "go is at its wall (21:00 UTC)")
+    # Admission's pre-existing wall check still applies; a typed model pin is not an admission bypass, and argv is
+    # never sniffed for one.
+    pinned = {**commitment("--helper", *flags), "model_pinned": True,
+              "pinned_model": "opencode-go/deepseek-v4.1-flash"}
+    assert admission.read(pinned) == (False, "go is at its wall (21:00 UTC)")
 
 
 def test_admission_counts_the_allocators_recorded_look_closures(admit):
@@ -1012,7 +1002,6 @@ def test_a_program_without_a_policy_row_reads_the_empty_allocator_closure(admit,
     # retired state file is not read at all: closures are Room's alone.
     (tmp_path / "state.json").write_text("not JSON", encoding="utf-8")
     assert admission.read(commitment(agent="quick-ds41ollama-flash")) == (True, OPEN)
-    assert admit.notes == [oc_posture.QUEUE_PAGE]
 
 
 @pytest.mark.parametrize("agent,flags", [("quick-ds41ollama-flash", ()), ("quick-ds41go-flash", ("--helper",))])
@@ -1022,55 +1011,4 @@ def test_unreadable_allocator_authority_fails_the_commitment_named(admit, monkey
 
     monkeypatch.setattr(Room, "open", classmethod(lambda cls: (_ for _ in ()).throw(OSError("fixture unreadable"))))
     ok, found = admission.read(commitment(*flags, agent=agent))
-    assert not ok and found.startswith("allocator authority unreadable: ") and "fixture unreadable" in found
-
-
-NOTE, BOUND = admission._note, admission.READ_SECONDS   # the real ones, before admit fakes them
-
-
-@pytest.fixture
-def pages(admit, monkeypatch):
-    """admit with admission's own status-page reader real (its client and run_bounded's thread, against a synthetic
-    daemon) and READ_SECONDS held below the pass's deadline, as 20 s is below the keeper's 25 s."""
-    monkeypatch.setattr(admission, "_note", NOTE)
-    monkeypatch.setattr(admission, "READ_SECONDS", 1.0)
-    daemon = Records({oc_posture.QUEUE_PAGE: "the allocator's status page"})
-    earlier = set(threading.enumerate())
-    with serving(daemon) as url:
-        monkeypatch.setattr(oc_view, "_token", lambda: "synthetic-only-no-credentials")
-        monkeypatch.setattr(oc_view, "_mcp_url", lambda: url)
-        monkeypatch.setattr(oc_common, "_mcp_url", lambda: url)
-        try:
-            yield daemon
-        finally:
-            # run_bounded deliberately leaves a timed-out HTTP read finishing on its daemon thread.
-            # Finish this fixture's reads against THIS server before the next fixture changes _mcp_url;
-            # otherwise a late retry reads the next daemon's root and state and corrupts its exact read ledger.
-            daemon.mode = "ok"
-            daemon.release.set()
-            for thread in set(threading.enumerate()) - earlier:
-                if thread.name == "workflowy-bounded":
-                    thread.join(timeout=6)
-                    assert not thread.is_alive(), "the fixture's bounded Workflowy read did not finish"
-
-
-def test_inside_a_keeper_pass_a_status_page_workflowy_does_not_answer_decides_nothing(pages):
-    """The status page, the first read, is read under the pass's own deadline, never cut at READ_SECONDS: a Workflowy
-    that does not answer it is the pass's miss (the commitment is matched again next pass, never failed on it). Outside
-    a pass READ_SECONDS, still 20 s, bounds the same read: the silence is doubt, and fails, named."""
-    assert BOUND == 20.0
-    ctx = checks.Ctx(None, None, 0.0, commitment=commitment(agent="quick-ds41ollama-flash"))
-    with I.pass_deadline(I.PassDeadline(DEADLINE)):                            # answered: the commitment is decided
-        assert checks.run(["admission"], ctx) == (None, checks.Check(True, OPEN))
-    assert pages.reads == [oc_posture.QUEUE_PAGE]                              # the status page, once, live
-    pages.mode = "hang"                                                       # Workflowy stops answering
-    reach = I.PassDeadline(DEADLINE)
-    with I.pass_deadline(reach):
-        began = time.monotonic()
-        with pytest.raises(I.WorkflowyUnreachable, match="the check admission could not reach Workflowy"):
-            checks.run(["admission"], ctx)
-        took = time.monotonic() - began
-    assert took >= DEADLINE                                                   # never cut at READ_SECONDS
-    assert (reach.first, reach.misses) == (f"no answer to node read within {DEADLINE:g} s", 1)   # the status page's
-    assert checks.run(["admission"], ctx) == ("admission", checks.Check(
-        False, "the allocator's status page could not be read (no reply within 1s)"))
+    assert not ok and found.startswith("the allocator's queue could not be read (") and "fixture unreadable" in found

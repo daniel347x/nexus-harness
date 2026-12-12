@@ -46,7 +46,7 @@ QUICK_MAX_HOURS = 12.0       # ... that also ran longer than this (first to last
 WHOLE = "*"                  # serves the whole program: a full program's Conductor or pre-pass base
 SEVERAL = "+"                # serves several declared units, listed in `serves`
 COLUMNS = ("session_id", "program_root", "program_shape", "launched_quick", "line", "line_basis", "serves", "kind",
-           "kind_basis", "component", "component_basis", "rules")
+           "kind_basis", "component", "component_basis", "rules", "leg_number")
 ONE_LINE_KINDS = {"job": "job: one line", "manager": "Manager conversation: one line",
                   "session": "one-session program: one line", "lane": "lane: one line"}
 
@@ -93,6 +93,17 @@ def component_named(title, kind) -> str | None:
     return None
 
 
+def leg_number(row) -> int | None:
+    """A session's leg number when its own metadata or its title names a positive one."""
+    value = _meta(row).get("leg")
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    if isinstance(value, str) and value.strip().isdigit() and int(value) > 0:
+        return int(value)
+    match = _LEG.search(_detail(row.get("title")))
+    return int(match[1]) if match and int(match[1]) > 0 else None
+
+
 def kind_of(row_code, seat_role, title=None) -> tuple[str, str]:
     """(kind, basis) of a session's own work from typed metadata only: its launch-stamp row through
     ``oc_stamp.work_kind`` (the sole ``config/stamp_rows.json`` registry; ``IMPL.repair_chain`` is remediation),
@@ -120,9 +131,9 @@ def _is_helper(row) -> bool:
 
 # @beacon[
 #   id=usage-db-lines@label,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Pure rules l1: every session's program shape (quick stays quick while small: ≤6 workers or ≤12 h), line (a small quick program, a job, a lane or a conversation = one line; in a full program, a quick one that grew included, the Conductor serves the whole program, a session whose start stamped its line takes Meta's line for it, a helper its parent's, the pre-pass base the whole program, else Meta's line; never guessed from title unit tokens), kind (typed launch stamp row family, else seat role; never title words) and component, each with its basis; unplaced stays NULL.,
+#   comment=Pure rules l1: every session's program shape (quick stays quick while small: ≤6 workers or ≤12 h), line (a small quick program, a job, a lane or a conversation = one line; in a full program, a quick one that grew included, the Conductor serves the whole program, a session whose start stamped its line takes Meta's line for it, a helper its parent's, the pre-pass base the whole program, else Meta's line; never guessed from title unit tokens), kind (typed launch stamp row family, else seat role; never title words), component and leg_number (its metadata's positive leg, else a Leg N in its title), each with its basis; unplaced stays NULL.,
 # ]
 def label(sessions, lines=None) -> list[dict]:
     """One label dict (COLUMNS) per session dict, from `id, program_root, program_kind, seat_role, row_code,
@@ -132,6 +143,7 @@ def label(sessions, lines=None) -> list[dict]:
     for r in rows.values():
         r["own_kind"], r["own_kind_basis"] = kind_of(r.get("row_code"), r.get("seat_role"), r.get("title"))
         r["kind"] = r["own_kind"]
+        r["leg_number"] = leg_number(r)
     programs = defaultdict(list)
     for r in rows.values():
         programs[r.get("program_root")].append(r)
@@ -157,7 +169,7 @@ def label(sessions, lines=None) -> list[dict]:
         for r in members:
             out[r["id"]] = {"session_id": r["id"], "program_root": program, "program_shape": shape,
                             "launched_quick": launched_quick, "rules": LINES_VERSION, "kind": r["kind"],
-                            "kind_basis": r["kind_basis"], "serves": None}
+                            "kind_basis": r["kind_basis"], "serves": None, "leg_number": r["leg_number"]}
             if shape in ("quick", *ONE_LINE_KINDS):
                 out[r["id"]].update(line=program, line_basis=ONE_LINE_KINDS.get(shape, "quick program: one line"))
             elif shape != "full":
@@ -221,9 +233,9 @@ SESSIONS_SQL = """
 
 # @beacon[
 #   id=usage-db-lines@label_lines,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Relabels every session into session_lines under rules l1 (label), each full program's sessions with Meta's lines (oc_meta.lines: one batch read of Meta's index; Meta unreadable, none, said in the receipt): writes only rows whose labels changed, removes rows of sessions gone from the ledger, stamps labelled_at on a change; dry_run computes without writing. Returns the compact receipt (sessions, changed, removed, rules, Meta's lines, sessions per line basis). Each build runs it, never fatally; usage_db lines runs it by hand.,
+#   comment=Relabels every session into session_lines under rules l1 (label), each full program's sessions with Meta's lines (oc_meta.lines: one batch read of Meta's index; Meta unreadable, none, said in the receipt): writes only rows whose labels changed over the columns the table actually has (leg_number on a v6 store), removes rows of sessions gone from the ledger, stamps labelled_at on a change; dry_run computes without writing. Returns the compact receipt (sessions, changed, removed, rules, Meta's lines, sessions per line basis). Each build runs it, never fatally; usage_db lines runs it by hand.,
 # ]
 def label_lines(db, *, dry_run: bool = False, meta=None) -> dict:
     """Label every session and store what changed; the receipt counts sessions per line basis. ``meta``: the Meta
@@ -237,15 +249,17 @@ def label_lines(db, *, dry_run: bool = False, meta=None) -> dict:
     if dry_run:
         receipt["dry_run"] = True
         return receipt
-    have = {r[0]: tuple(r[1:]) for r in db.execute(f"SELECT {', '.join(COLUMNS)} FROM session_lines")}
+    stored = tuple(name for name in COLUMNS
+                   if name in {r[1] for r in db.execute("PRAGMA table_info(session_lines)")})
+    have = {r[0]: tuple(r[1:]) for r in db.execute(f"SELECT {', '.join(stored)} FROM session_lines")}
     now = time.time()
     keep = set()
     for row in labels:
         keep.add(row["session_id"])
-        values = tuple(row[k] for k in COLUMNS)
+        values = tuple(row[k] for k in stored)
         if have.get(row["session_id"]) != values[1:]:
-            db.execute(f"INSERT OR REPLACE INTO session_lines ({', '.join(COLUMNS)}, labelled_at) "
-                       f"VALUES ({', '.join('?' for _ in COLUMNS)}, ?)", values + (now,))
+            db.execute(f"INSERT OR REPLACE INTO session_lines ({', '.join(stored)}, labelled_at) "
+                       f"VALUES ({', '.join('?' for _ in stored)}, ?)", values + (now,))
             receipt["changed"] += 1
     for gone in set(have) - keep:
         db.execute("DELETE FROM session_lines WHERE session_id=?", (gone,))
@@ -273,7 +287,7 @@ COVERAGE_SQL = """
 
 # @beacon[
 #   id=usage-db-lines@coverage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Reads retained line detail and daily historical totals without losing program tokens. Past the 30-day detail horizon line and component attribution is explicitly coarse; current stored labels still describe the retained suffix. Read-only.,
 # ]

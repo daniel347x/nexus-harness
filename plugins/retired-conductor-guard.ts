@@ -16,27 +16,25 @@
  */
 import { spawn } from "node:child_process"
 import { stableEntry } from "./source-context.ts"
+import { loadSessionMetadataSchema } from "./companion-schema.ts"
 
 type RecordValue = Record<string, any>
 const record = (value: any): value is RecordValue =>
   value !== null && typeof value === "object" && !Array.isArray(value)
 const unwrap = (value: any) => (record(value) && "data" in value ? value.data : value)
 
-/** The closed mutating Workflowy verb set (spec §6.3), identical in all three runtimes. */
-export const MUTATING_VERBS: Record<string, Set<string>> = {
-  node: new Set([
-    "edit", "update_emoji", "prepend_emoji", "append_emoji", "append_note", "prepend_note", "etch",
-    "move", "complete", "uncomplete", "delete", "freeze", "unfreeze", "pin", "unpin",
-  ]),
-  anchor: new Set([
-    "dock.create", "dock.update", "dock.promote", "dock.demote", "point.capture", "point.extract",
-    "point.assign_id", "point.remove_id", "point.touch", "point.promote",
-  ]),
-  tag: new Set(["add", "remove", "rename", "batch", "purge.apply"]),
+function buildMutatingVerbs(raw: Record<string, string[]>): Record<string, Set<string>> {
+  const out: Record<string, Set<string>> = {}
+  for (const [family, verbs] of Object.entries(raw)) out[family] = new Set(verbs)
+  return out
 }
+
+const SESSION_SCHEMA = loadSessionMetadataSchema()
+/** The closed mutating Workflowy verb set loaded from config/session_metadata.schema.json. */
+export const MUTATING_VERBS: Record<string, Set<string>> = buildMutatingVerbs(SESSION_SCHEMA.retired_conductor_mutating_verbs);
 export const HOLD_DEADLINE_MS = 5_000
 const WORKFLOWY_PREFIX = "workflowy_"
-const PROGRAM_RE = /^\[ap:[A-Za-z0-9]+\]$/
+const PROGRAM_PATTERN = new RegExp(SESSION_SCHEMA.program_handle_pattern)
 
 /** The fail-closed answer: an unreadable hold never reads as permission. */
 export function failClosed(program: string, why: string): string {
@@ -55,7 +53,7 @@ export function mutatingVerb(tool: unknown, input: unknown): { family: string; v
 export function conductorProgram(metadata: unknown): string | null {
   if (!record(metadata) || metadata.lifetime_class !== "conductor") return null
   const program = typeof metadata.program === "string" ? metadata.program.trim() : ""
-  return PROGRAM_RE.test(program) ? program : null
+  return PROGRAM_PATTERN.test(program) ? program : null
 }
 
 /** The exact launcher argument tail: the one Room.holds question, index-only and JSON. */
@@ -104,9 +102,9 @@ export function holdRefusal(answer: any, program: string): string | null {
 
 // @beacon[
 //   id=retired-conductor-guard@setupRetiredConductorGuard,
-//   slice_labels=opc-runtime-code,opc-addressing,
+//   slice_labels=opc-runtime-code,opc-addressing,opc-proxy-plugins,
 //   kind=ast,
-//   comment=On every mutating Workflowy call from a Conductor birth, one index-only Room.holds through the oc.sh launcher decides: allow only when both the envelope and data.ok are true, otherwise deny through the permission hook with the Room's canonical refusal or the fail-closed cannot-verify text; read-only verbs, read-only families and every other role spawn nothing.,
+//   comment=On every mutating Workflowy call from a Conductor birth, one index-only Room.holds through the oc.sh launcher decides: allow only when both the envelope and data.ok are true, otherwise deny through the permission hook with the Room's canonical refusal or the fail-closed cannot-verify text; the mutating verb set and program-handle pattern come from config/session_metadata.schema.json, and read-only verbs, read-only families and every other role spawn nothing.,
 // ]
 export async function setupRetiredConductorGuard(ctx: any, options: any = {}): Promise<() => void> {
   const refused = new Map<string, string>()

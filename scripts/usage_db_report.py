@@ -8,6 +8,8 @@ import math
 import statistics
 
 from usage_db_prices import FAST_MULTIPLIER, glm_cost
+from usage_db_store import classify_quota_window
+import allocator_providers as ap
 from engine.meta.rules import program_of_row
 
 TOKENS = ("cache_read", "cache_write", "input_uncached", "output", "reasoning", "context_tokens", "total_tokens")
@@ -60,25 +62,31 @@ def aggregate(rows, axes=AXES, window_hours=None):
     return sorted(out, key=lambda r: -(r["tokens"]["cache_read"]["total"] or 0))
 
 
-# `oc.sh usage` meter names → the provider id stored on calls, for a registry-form --account.
-ACCOUNT_PROVIDERS = {"claude": "anthropic", "chatgpt": "openai", "grok": "xai", "kimi": "kimi-code-plan-global",
-                     "zai": "zai-coding-plan", "openrouter": "openrouter"}
-
-
+# @beacon[
+#   id=usage-db-report@account_terms,
+#   slice_labels=opc-basic,opc-usage-store,opc-provider-billing,
+#   kind=ast,
+#   comment=Parses --account filters into v6 billing terms — billing_provider and billing_account_label — through the one provider catalog (allocator_providers.parse_account_filter), with a ledger account selecting its label alone and an env key kept whole.,
+# ]
 def account_terms(account):
     """--account: a stored billing label (``personal``, ``main``, a credential ID) or a registry account
-    (``chatgpt:personal``, ``grok:main``, ``ledger:go``), which also selects its subscription's provider."""
-    meter, sep, label = (account or "").partition(":")
-    if sep and label and meter in ACCOUNT_PROVIDERS:
-        return [("provider", ACCOUNT_PROVIDERS[meter]), ("billing_account", label)]
-    if sep and label and meter == "ledger":
-        return [("billing_account", label)]
-    return [("billing_account", account)] if account else []
+    (``chatgpt:personal``, ``grok:main``, ``ledger:go``), which also selects its subscription's billing provider."""
+    if not account:
+        return []
+    text = str(account).strip()
+    if not text:
+        return []
+    meter, sep, label = text.partition(":")
+    if sep and label and meter == "ledger":   # a ledger estimate has no call provider of its own
+        return [("billing_account_label", label)]
+    if sep and label and meter == "env":      # an env-key call stores its whole env: label as its label
+        return [("billing_account_label", text)]
+    return ap.parse_account_filter(text)
 
 
 # @beacon[
 #   id=usage-db-report@program_sessions,
-#   slice_labels=opc-basic,opc-engine,
+#   slice_labels=opc-basic,opc-engine,opc-usage-store,
 #   kind=ast,
 #   comment=The ledger sessions one program owns, by Meta's one rule for a ledger row (engine.meta.rules.program_of_row: the launch stamp's program first, then a real root), so --program counts what posture and the allocator count; the SQL only narrows to the sessions either key could name.,
 # ]
@@ -128,21 +136,43 @@ def where_clause(since, until, program=None, role=None, model=None, level=None, 
     return " AND ".join(where), params
 
 
+def _quota_shape(reading):
+    """(meter_kind, rollup_kind, window_scope_model, budget_period_kind) of one reading: its typed v6 columns when a
+    build wrote them, else its window classified once through the store's one reader."""
+    if reading.get("meter_kind") is not None:
+        return (reading.get("meter_kind"), reading.get("rollup_kind"), reading.get("window_scope_model"),
+                reading.get("budget_period_kind"))
+    try:
+        raw = json.loads(reading.get("raw") or "{}")
+    except (ValueError, TypeError):
+        raw = {}
+    typed = classify_quota_window(reading.get("provider"), reading.get("window"), raw if isinstance(raw, dict) else {})
+    return (typed["meter_kind"], typed["rollup_kind"], typed["window_scope_model"], typed["budget_period_kind"])
+
+
+def _call_account(row):
+    """A call's account label: its v6 billing label when one was written, else its pre-v6 stored account."""
+    return row.get("billing_account_label") or row.get("billing_account")
+
+
 # @beacon[
 #   id=usage-db-report@quota_fits,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Fits meter deltas to a fixed public-price proxy only where call-account binding and non-reset intervals are present; retains per-class traffic and rejected intervals without claiming independently measured token weights.,
+#   comment=Fits meter deltas to a fixed public-price proxy only where call-account binding and non-reset intervals are present; reads the newest reading's typed quota columns (meter_kind, rollup_kind, window_scope_model, budget_period_kind), classifies an untyped pre-v6 row once through usage_db_store.classify_quota_window, never slices a window name; retains per-class traffic and rejected intervals without claiming independently measured token weights.,
 # ]
 def quota_fits(db, since, until):
     groups = defaultdict(list)
     for row in db.execute("SELECT * FROM quota_readings WHERE observed_at>=? AND observed_at<=? AND used_percent IS NOT NULL ORDER BY observed_at", (since, until)):
         groups[(row["provider"], row["account"], row["window"])].append(dict(row))
-    providers = {"claude": "anthropic", "chatgpt": "openai", "kimi": "kimi-code-plan-global", "grok": "xai"}
+    providers = {meter: native for native, (meter, _window) in ap.rate_meters().items()}
     result = []
     for (provider, account, window), readings in sorted(groups.items()):
         native_provider = providers.get(provider)
         if not native_provider:
+            continue
+        meter_kind, rollup, scope_model, period_kind = _quota_shape(readings[-1])
+        if meter_kind == "balance":
             continue
         intervals, rejected = [], defaultdict(int)
         # Multiple receipts of the same underlying observation are not evidence
@@ -154,15 +184,16 @@ def quota_fits(db, since, until):
             if delta < 0 or (a["resets_at"] and a["resets_at"] <= b["observed_at"]) or (a["resets_at"] and b["resets_at"] and abs(a["resets_at"] - b["resets_at"]) > 120):
                 rejected["Reset or declining window"] += 1
                 continue
-            if provider == "kimi" and ("5" in window or "hour" in window.lower()) and "month" not in window.lower():
+            if provider == "kimi" and period_kind == "5h":
                 rejected["Rolling expiry cannot be separated from new use"] += 1
                 continue
-            calls = [dict(r) for r in db.execute("SELECT * FROM calls WHERE provider=? AND timestamp>=? AND timestamp<?", (native_provider, a["observed_at"], b["observed_at"]))]
-            if ":" in window and not (provider == "kimi" and window.endswith(":code")):
-                scope = window.split(":", 1)[1]
-                calls = [r for r in calls if scope.lower() in (r["model"] or "").lower()]
-            own = [r for r in calls if r["billing_account"] == account]
-            unbound = sum(r["billing_account"] in (None, "unknown", "") for r in calls)
+            calls = [dict(r) for r in db.execute(
+                "SELECT * FROM calls WHERE coalesce(billing_provider, provider)=? AND timestamp>=? AND timestamp<?",
+                (native_provider, a["observed_at"], b["observed_at"]))]
+            if rollup == "model_scoped" and scope_model:
+                calls = [r for r in calls if scope_model.lower() in (r["model"] or "").lower()]
+            own = [r for r in calls if _call_account(r) == account]
+            unbound = sum(_call_account(r) in (None, "unknown", "") for r in calls)
             if unbound:
                 rejected["Historical call account is unknown"] += 1
                 continue
@@ -183,8 +214,8 @@ def quota_fits(db, since, until):
                        "points_per_api_proxy_usd": slope, "rmse_points": rmse,
                        "status": "Conditional public-price fit; token classes are not separately identified" if intervals else "Insufficient attributable observations",
                        "budget_points": 100,
-                       "budget_period": "month" if "month" in window.lower() else "week" if "week" in window.lower() or "seven" in window.lower() else "this window",
-                       "weekly_budget_points": 100 * 7 / 30.4375 if "month" in window.lower() else 100})
+                       "budget_period": "month" if period_kind == "monthly" else "week" if period_kind == "weekly" else "this window",
+                       "weekly_budget_points": 100 * 7 / 30.4375 if period_kind == "monthly" else 100})
     return result
 
 
@@ -232,6 +263,7 @@ _LOADING_RAW = ("sessions", "conductor_input", "loading_own", "base_in_loading",
 _RANKED_CONDUCTOR = """
     SELECT c.session_id, c.phase, c.context_tokens AS ctx, c.timestamp,
            c.provider, c.model, c.thinking_level, c.billing_account,
+           c.billing_provider, c.billing_account_label,
            s.loaded_context AS L, coalesce(s.backend, 'unknown') AS backend,
            s.program_root, s.seat_role,
            first_value(c.context_tokens) OVER (
@@ -350,9 +382,9 @@ def conductor_loading(db, since, until, **filters):
 
 # @beacon[
 #   id=usage-db-report@make_report,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, the refusal events by pool, kind and hour, the Conductor loading breakdown, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets; the per-program totals and the program by role by model matrix are keyed by Meta's one rule for a ledger row (engine.meta.rules.program_of_row: the stamp, then a real root; a row outside any program keeps its own root), as --program, posture and the allocator count.,
+#   comment=Reports the full program by role by model by level matrix, a forward-only by-phase cut, the refusal events by pool, kind and hour, the Conductor loading breakdown, seat-span drain, recent pool users, context-growth bins and conditional GLM and meter-fit budgets; every account filter and rate meter comes from the one provider catalog (allocator_providers) onto the v6 billing_provider/billing_account_label columns, and the per-program totals and the program by role by model matrix are keyed by Meta's one rule for a ledger row (engine.meta.rules.program_of_row: the stamp, then a real root; a row outside any program keeps its own root), as --program, posture and the allocator count.,
 # ]
 def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters):
     asked = dict(filters)          # what the report says it was filtered by: never the resolved session list
@@ -393,8 +425,11 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
         slope = fit["points_per_api_proxy_usd"]
         if slope is None or slope <= 0:
             continue
-        native = {"claude": "anthropic", "chatgpt": "openai", "kimi": "kimi-code-plan-global", "grok": "xai"}[fit["provider"]]
-        for pool in aggregate([r for r in rows if r["provider"] == native and r["billing_account"] == fit["account"]], ("seat_role", "model", "thinking_level")):
+        native = ap.provider_spec(fit["provider"])["call_provider"]
+        for pool in aggregate([r for r in rows
+                               if (r.get("billing_provider") or r["provider"]) == native
+                               and (r.get("billing_account_label") or r["billing_account"]) == fit["account"]],
+                              ("seat_role", "model", "thinking_level")):
             rate = pool["api_proxy_usd_per_seat_hour"]
             if rate is not None and rate > 0:
                 fitted_targets.append({"provider": fit["provider"], "account": fit["account"], "window": fit["window"],
@@ -439,12 +474,6 @@ def make_report(db, since, until, *, hours=168, weekly_credits=140000, **filters
 
 
 RATE_BANDS = ("under 150K", "150–300K", "over 300K")
-RATE_METERS = {
-    "anthropic": ("claude", "weekly"),
-    "openai": ("chatgpt", "weekly"),
-    "kimi-code-plan-global": ("kimi", "monthly"),
-    "xai": ("grok", "weekly"),
-}
 RATE_MODEL_AGENTS = {
     ("anthropic", "claude-opus-5-5"): "opus55",
     ("openai", "gpt-6.1-sol"): "sol61",
@@ -524,7 +553,7 @@ def _rate_agent(session, calls):
 def _pool_fits(fits):
     """The general weekly/monthly fit for each native provider/account pool."""
     selected = {}
-    for native, (meter, window) in RATE_METERS.items():
+    for native, (meter, window) in ap.rate_meters().items():
         for fit in fits:
             if fit["provider"] == meter and fit["window"] == window:
                 selected[(native, fit["account"])] = fit
@@ -548,7 +577,7 @@ def _session_prices(calls, fits):
         values = [row["source_cost_usd"] for row in calls if row.get("source_cost_usd") is not None]
         result.update(cost=sum(values) if values else None, unit="USD")
         return result
-    if len(providers) != 1 or next(iter(providers)) not in RATE_METERS:
+    if len(providers) != 1 or next(iter(providers)) not in ap.rate_meters():
         return result
     provider = next(iter(providers))
     points = 0.0
@@ -559,7 +588,7 @@ def _session_prices(calls, fits):
         if proxy is None:
             continue
         priced += 1
-        account = row.get("billing_account")
+        account = _call_account(row)
         fit = fits.get((provider, account))
         slope = fit.get("points_per_api_proxy_usd") if fit else None
         if slope is None or slope <= 0:
@@ -684,7 +713,7 @@ def _build_rate_rows(infos, fits):
 
 # @beacon[
 #   id=usage-db-report@make_rates,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Builds agent by seat by median-context-band session rate quartiles in pool units, reusing report seat spans and meter fits plus ledger GLM/API/source prices; unions call intervals for busy hours, computes relative stream speed, and separates post-preload Conductors.,
 # ]
@@ -737,8 +766,11 @@ def _rate_unit(row):
         if row["providers"] == ["opencode-go"]:
             return "Go list USD"
         return "USD"
-    names = {"anthropic": "Claude", "openai": "ChatGPT", "kimi-code-plan-global": "Kimi", "xai": "Grok"}
-    return names.get(row["providers"][0], "Meter") + " points"
+    try:
+        family = ap.provider_spec(row["providers"][0]).get("subscription_family")
+    except (KeyError, ap.ProviderDataError):
+        family = None
+    return ap.subscription_family_display().get(family, {}).get("display_name", "Meter") + " points"
 
 
 def _rate_fit(row):
@@ -842,9 +874,9 @@ def activity_cut(rows):
 
 # @beacon[
 #   id=usage-db-report@refusals_cut,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Cuts the refusals table over the report window by pool (provider and account), kind and UTC hour, with retried and seat-failed counts per pool; honours the report's provider, account, program (its sessions by Meta's rule, program_sessions), role and model filters through the refusal_details view.,
+#   comment=Cuts the refusals table over the report window by pool (provider and account), kind and UTC hour, with retried and seat-failed counts per pool; honours the report's provider, account (its v6 billing terms mapped onto the view's provider and account columns), program (its sessions by Meta's rule, program_sessions), role and model filters through the refusal_details view.,
 # ]
 def refusals_cut(db, since, until, **filters):
     """Which pool said no, when, and to whom: one row per refusal event, by pool, kind and hour."""
@@ -853,9 +885,10 @@ def refusals_cut(db, since, until, **filters):
     if sessions is None and filters.get("program"):
         sessions = program_sessions(db, filters["program"])
     _sessions_term(where, params, sessions)
+    account_columns = {"billing_provider": "provider", "billing_account_label": "account", "billing_account": "account"}
     for column, value in (("provider", filters.get("provider")),
                           ("seat_role", filters.get("role")),
-                          *[("account" if key == "billing_account" else key, value)
+                          *[(account_columns.get(key, key), value)
                             for key, value in account_terms(filters.get("account"))]):
         if value:
             where.append(f"{column}=?")
@@ -1144,7 +1177,7 @@ def _speed_running(calls, until, references, stamps=None):
 
 # @beacon[
 #   id=usage-db-report@make_speed_report,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Computes effective tokens per second — output plus reasoning over stream time after first output, summed over timed calls — by provider, model, thinking level and context band with waits to first output, optionally split by Eastern-time three-hour block and weekday, plus the running-seats view flagged against each model's own window median, each seat labelled with its program by the report's one rule (row_program: Meta's program_of_row).,
 # ]

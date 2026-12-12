@@ -9,6 +9,9 @@
  *
  * One UUID per prepared model.request and the actual process observer provenance
  * travel in private headers consumed by that local proxy. The hook has no I/O.
+ * Every header name, the observe schema version and the route identity come from
+ * config/proxy_wire_contract.json through companion-schema.ts, and the transport route
+ * table is validated at module load: a config this plugin cannot read refuses it.
  * One reference-owned global subscriber selects IDs, enums and clocks BEFORE serialization;
  * its generation-owned serialized writer never holds up a model or publisher.
  * Intake admits selected scalars independently of pending identity lookups, so
@@ -21,6 +24,23 @@ import { createHash, randomUUID } from "node:crypto"
 import { appendFile, mkdir, readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { isProxyUrl, loadProxyWireContract, loadTransportRoutes } from "./companion-schema.ts"
+
+const WIRE = loadProxyWireContract()
+// Fail-closed at module load: an unreadable or malformed route table refuses the plugin, never a silent default.
+loadTransportRoutes()
+const OBSERVE = WIRE.observe
+const OBSERVE_SCHEMA = String(OBSERVE.schema_version)
+const OBSERVE_ROUTE_ID: string = OBSERVE.route_id
+const OBSERVE_PATH_PREFIX: string = OBSERVE.path_prefix
+const REQUIRED_OBSERVE_HEADERS = [
+  "x-oc-observe-schema", "x-oc-observe-call-id", "x-oc-observe-native-epoch", "x-oc-observe-plugin-generation",
+  "x-oc-observe-plugin-hash", "x-oc-observe-kind", "x-oc-observe-agent", "x-oc-observe-model",
+  "x-oc-observe-native-state",
+]
+for (const name of REQUIRED_OBSERVE_HEADERS) {
+  if (!OBSERVE.headers.includes(name)) throw new Error(`proxy_wire_contract.json: observe header ${name} missing`)
+}
 
 const EPOCH = Symbol.for("opencode-companion.stream-native.epoch")
 const OBSERVER = Symbol.for("opencode-companion.stream-native.observer")
@@ -59,13 +79,11 @@ function modelRef(model: any): string | undefined {
 }
 
 function proxyRoute(baseURL: unknown): boolean {
+  if (!isProxyUrl(baseURL)) return false
   try {
-    if (typeof baseURL !== "string") return false
-    const target = new URL(baseURL)
-    const configured = new URL(process.env.OPENCODE_PROBE_PROXY_URL || process.env.OC_PROXY_URL ||
-      `http://127.0.0.1:${process.env.OC_PROXY_PORT || "4097"}`)
-    return target.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(target.hostname) &&
-      target.port === configured.port && (target.pathname + "/").startsWith("/openai/")
+    const target = new URL(baseURL as string)
+    const routePrefix = `/${OBSERVE_ROUTE_ID}/`
+    return OBSERVE_PATH_PREFIX.startsWith(routePrefix) && (target.pathname + "/").startsWith(routePrefix)
   } catch {
     return false
   }
@@ -104,7 +122,7 @@ function nativeScalars(event: any): Record<string, unknown> | undefined {
 
 // @beacon[
 //   id=opc-stream@nativeAdmission,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
 //   comment=Selects only scalar identity sequence attribution and native facts before asynchronous observation; no raw event body is carried behind a pending session lookup.,
 // ]
@@ -129,7 +147,7 @@ function nativeAdmission(event: any) {
 
 // @beacon[
 //   id=opc-stream@subscribeNative,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
 //   comment=One process observer drains scalar intake independently of identity lookup and consumes an exact ephemeral bus fence before scope return; received backlog and overlap dedup retain one writer provenance through retirement.,
 // ]
@@ -228,7 +246,24 @@ function subscribeNative(generation: string, pluginHash: string) {
   }
   const subscribe = (token: object, context: any, publisher: any, after = Promise.resolve()) => {
     const controller = new AbortController()
-    const iterator = context.event.subscribe({ signal: controller.signal })[Symbol.asyncIterator]()
+    const eventBus = context.event ?? context.events
+    if (typeof eventBus?.subscribe !== "function") throw new Error("openai observation event subscription unavailable")
+    const rawSub = eventBus.subscribe({ signal: controller.signal })
+    // OpenCode's live bus answers synchronously with an async iterable; a Promise-shaped double is awaited on
+    // first next()/return() instead of here, so a scope that closes immediately still sees its own iterator.
+    const iterator = rawSub && typeof rawSub[Symbol.asyncIterator] === "function"
+      ? rawSub[Symbol.asyncIterator]()
+      : (() => {
+          let resolved: Promise<any> | undefined
+          const get = () => (resolved ??= Promise.resolve(rawSub))
+          return {
+            async next() { return (await get()).next() },
+            async return(value?: any) {
+              const target = await get()
+              return typeof target?.return === "function" ? target.return(value) : { done: true, value }
+            },
+          }
+        })()
     let intakeEnded!: () => void
     const intakeDone = new Promise<void>(resolve => { intakeEnded = resolve })
     const current = { token, publisher, controller, iterator, retired: false, done: Promise.resolve(),
@@ -310,7 +345,9 @@ function subscribeNative(generation: string, pluginHash: string) {
         if (!current.ended) {
           const id = randomUUID()
           const reached = new Promise<void>(resolve => { current.boundary = { id, reached: resolve } })
-          await current.publisher.events.emit("handoff", {
+          const emitHandoff = current.publisher?.events?.emit ?? current.publisher?.emit
+          if (typeof emitHandoff !== "function") throw new Error("openai observation handoff publisher unavailable")
+          await emitHandoff.call(current.publisher?.events ?? current.publisher, "handoff", {
             native_epoch: nativeEpoch, plugin_generation: generation, boundary_id: id,
           })
           // A genuine ended/failed iterator is already qualified by its feed;
@@ -383,9 +420,9 @@ function subscribeNative(generation: string, pluginHash: string) {
 // @beacon[
 //   id=auto-beacon@OpenAIUsageTapPlugin,
 //   role=OpenAIUsageTapPlugin,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
-//   comment=Each location owns a synchronous metadata hook and event-only lifecycle publisher for the shared observer; actual generation/hash/state remain truthful and no model callback emits or waits on the private drain fence.,
+//   comment=Each location owns a synchronous metadata hook whose header names and schema version come from the wire contract and an event-only lifecycle publisher for the shared observer; the route identity is validated at load, actual generation/hash/state remain truthful and no model callback emits or waits on the private drain fence.,
 // ]
 const OpenAIUsageTapPlugin = {
   id: "opencode-companion.openai-usage-tap",
@@ -404,10 +441,10 @@ const OpenAIUsageTapPlugin = {
     try {
       await ctx.session.hook("model.request", (event: any) => {
         try {
-          if (event.model?.providerID !== "openai" || !proxyRoute(event.baseURL)) return
+          if (event.model?.providerID !== OBSERVE_ROUTE_ID || !proxyRoute(event.baseURL)) return
           const headers = event.headers ?? (event.headers = {})
           Object.assign(headers, {
-            "x-oc-observe-schema": "2", "x-oc-observe-call-id": randomUUID(),
+            "x-oc-observe-schema": OBSERVE_SCHEMA, "x-oc-observe-call-id": randomUUID(),
             "x-oc-observe-native-epoch": nativeEpoch, "x-oc-observe-plugin-generation": native.generation,
             "x-oc-observe-plugin-hash": native.pluginHash, "x-oc-observe-kind": event.kind,
             "x-oc-observe-agent": event.agent, "x-oc-observe-model": modelRef(event.model),
@@ -415,7 +452,7 @@ const OpenAIUsageTapPlugin = {
           })
           native.known(event.sessionID)
         } catch { /* request remains usable even when metadata is unavailable */ }
-      }, { providerID: "openai" })
+      }, { providerID: OBSERVE_ROUTE_ID })
     } catch {
       await cleanup()
       await publisher.dispose()

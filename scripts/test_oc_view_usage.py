@@ -58,7 +58,7 @@ def ledger(tmp_path):
         seat(db, "author", FIRST, stamp_row="PROMPT_AUTHOR")
         seat(db, "audit", FIRST, seat_role="quick worker", stamp_row="AUDIT_IMPL.findings")
         seat(db, "cc-cond", FIRST, seat_role="Conductor", conductor_number=1, first_call=START - 3600,
-             metadata='{"launched_by":"cc-fork"}')
+             metadata='{"launched_by":"cc-fork"}', launched_by="cc-fork")
         seat(db, "cc-fork", "job:manager:cc-manager:cc-fork", stamp_launcher="oc_seat.forklift",
              stamp_row="FORKLIFT.seed_launch")
         seat(db, "fork-helper", "job:manager:cc-manager:cc-fork", seat_role="helper")
@@ -150,11 +150,11 @@ def test_recorded_forklift_links_and_readable_lanes(ledger):
 def test_ambiguous_links_resume_only_rows_and_unstamped_senders_stay_in_the_fork_lane(ledger):
     with closing(connect(ledger)) as db, db:
         seat(db, "second-birth", SECOND, seat_role="Conductor", conductor_number=1, first_call=START,
-             stamp_launcher="oc_quick", metadata='{"launched_by":"cc-fork"}')
+             stamp_launcher="oc_quick", metadata='{"launched_by":"cc-fork"}', launched_by="cc-fork")
         seat(db, "not-a-birth", SECOND, seat_role="Conductor", conductor_number=2, first_call=START,
-             stamp_launcher="oc_launch.resume", metadata='{"launched_by":"plain-fork"}')
+             stamp_launcher="oc_launch.resume", metadata='{"launched_by":"plain-fork"}', launched_by="plain-fork")
         seat(db, "no-success", SECOND, seat_role="Conductor", conductor_number=1, stamp_launcher="oc_quick",
-             metadata='{"launched_by":"plain-fork"}')
+             metadata='{"launched_by":"plain-fork"}', launched_by="plain-fork")
         db.execute("INSERT INTO turns(id, session_id, at, kind, kind_source, sender, sender_kind, absorbed) "
                    "VALUES('guessed','cc-cond',?,'launch','wording','plain-fork','fork','first')", (START,))
     report = read_report(ledger)

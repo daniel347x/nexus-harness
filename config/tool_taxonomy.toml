@@ -1,0 +1,186 @@
+# The tool-time taxonomy the usage ledger classes stored tool calls with, now tt0.6.
+#
+# One rules file, read with the stdlib `tomllib` (never PyYAML, never a second path): `scripts/usage_db_turns.py`
+# `ToolClasses` validates it fail-closed, and `reclass` re-derives every stored row when `rules_version` changes.
+# A tool call is classified by its tool name and, for a shell tool, by its command text. Classes are tried in the
+# array order below (first match wins); a shell command the first pass leaves in `other` is tried again with its
+# wrappers stripped (`prefix_strip`), then on the class's `extra_shell` patterns.
+#
+# tt0.6 (this file) is tt0.5 with the work the taxonomy could not yet name: `git` inspection, code edits and reads,
+# Workflowy calls and agent delegation each get their own class, so the ledger stops filing them as `other`.
+schema_version = 1
+rules_version = "tt0.6"
+shell_tools = ["shell", "bash", "Bash"]
+link_classes = ["tests", "replays_experiments", "builds_deploys"]
+
+# Wrappers stripped from the front of a shell command before the classes are tried (repeatedly, until nothing
+# changes); the unstripped command is matched too. A resource limit or an environment prefix says nothing about
+# purpose, but it hides the script name from the classes.
+prefix_strip = [
+  '^\s*cd\s+[^;&\n]+(&&|;)\s*',
+  '^\s*\(\s*',
+  '^\s*(set\s+-[a-z]+(\s+pipefail)?|set\s+-o\s+\w+)\s*[;\n]\s*',
+  '^\s*export\s+[^;\n]+[;\n]\s*',
+  '^\s*(\w+=\S*\s+)+',
+  '^\s*exec\s+',
+  '^\s*env\s+((-u\s+\S+|\w+=\S*)\s+)*',
+  '^\s*ulimit\s+-\w+\s+\d+\s*[;&]+\s*',
+  '^\s*echo\s+-?\d+\s*>\s*/proc/self/oom_score_adj\s*[;&]+\s*',
+  '^\s*taskset\s+(-c\s+)?\S+\s+',
+  '^\s*nice\s+(-n\s*)?-?\d+\s+',
+  '^\s*ionice\s+-c\s*\d+\s+',
+  '^\s*prlimit\s+\S+\s+',
+  '^\s*/usr/bin/time\s+-v\s+',
+  '^\s*timeout\s+\d+[smh]?\s+',
+  '^\s*bash\s+-c\s+[\x27"]',
+]
+
+[[classes]]
+id = "waiting"
+label = "waiting on another agent"
+shell = [
+  'oc_seat\.sh\s+wait\b',
+  'oc\.sh\s+(seat\s+)?wait\b',
+  'oc\.sh\s+ask\b',
+  '--wait-on\b',
+  '(^|[;&|(]\s*)sleep\s+\d',
+  '\b(while|until)\b[^\n]*\bsleep\b',
+  'oc_self_resume\.sh\b.*--wait',
+  '(^|[\s/])(monitor|wait)[\w-]*\.sh\b',
+  # a seat command that waits for the session it starts: no --no-wait (it waits up to --timeout), or --fork-self
+  # (the Manager's fork: the call returns when the fork ends, run in the background as its doorbell)
+  '(?s)^(?!.*--no-wait)(?!.*--help)(?!.*--dry-run)(?!.*--check-only).*(oc_seat\.sh|oc\.sh\s+seat)\s+(quick|fork|dispatch|resume)\b',
+  '--fork-self\b',
+  # timers and hand-rolled doorbells: a check-in timer (oc.sh timer), a watch/doorbell/notifier script, tmux wait-for
+  '\boc\.sh\s+timer\b|oc_timer\.py',
+  '(^|[\s/])[\w-]*(doorbell|watch|bell|notifier)[\w-]*\.(sh|py)\b',
+  '(^|[\s/])w\.sh\s+(ses_|cc-)',
+  '\btmux\s+wait-for\b',
+]
+tools = ["TaskOutput", "BashOutput", "AgentOutputTool", "Task", "Agent"]
+extra_shell = [
+  # agent waits the plain patterns miss (a quoted script path, the script in a variable, a copy of the seat
+  # script) and waits on a process or a marker file
+  'seat\.sh[\x27"]?\s+wait\s',
+  '\$\{?\w+\}?\s+(seat\s+(--session\s+\S+\s+)?)?wait\s+(ses_|cc-)',
+  'pidfd_open|os\.waitpid|\bwait\s+\$!|ps\s+-p\s+\d+',
+  '(while|until)\s+(\[\[|\[|!|test)[^\n]*-f\s+\S+\.(done|pid|json|ok)',
+  '(^|[\s/])(wait_for|park-wait|wait-for)[\w-]*\.(py|sh)\b',
+  '[Rr]ead-only wait|Administrative read-only wait',
+  '(oc\.sh\s+seat|oc_seat\.sh|seat\.sh)[\x27"]?\s+(--\S+\s+\S+\s+)*wait\b',
+  '\$\{?\w+\}?\s+(seat\s+(--\S+\s+\S+\s+)*)?wait\s+\S',
+  'doorbell\.json|start_ticks|/proc/\S*/stat\b',
+]
+
+[[classes]]
+id = "tests"
+label = "tests"
+shell = [
+  '\bpytest\b',
+  'run_tests\.py',
+  'run_tests\.sh',
+  '\bnpm\s+(run\s+)?test\b',
+  '\bnode\s+(--test\b|[^\s]*test[^\s]*\.(m?js|cjs))',
+  '\bplaywright\b',
+  '\bunittest\b',
+  '(^|[\s/])test_[\w-]+\.py\b',
+  '[\w-]+_test\.py\b',
+  '\b(vitest|jest|cargo\s+test|go\s+test)\b',
+  'oc_cache_check\.py|oc_mcp_silence_test',
+  '(python3?|node|bash)\s+(-\S+\s+)*\S*/tests?/[\w./-]+\.(py|js|mjs|sh)\b',
+]
+extra_shell = [
+  # test runs and browser receipt collectors whose script name the plain patterns do not know
+  '(^|[\s/_-])run_broad|broad[\w-]*\.py|\bbroad\b[^\n]*\btest',
+  '(run_component|collector|record_lane)\.py\s+(run\s+)?browser',
+  'receipts/[\w./-]+\.py',
+  '\.py\s+browser\b|await_browser\.py|_browser\.py',
+]
+
+[[classes]]
+id = "replays_experiments"
+label = "replays and experiments"
+shell = [
+  'replay',
+  'experiment',
+  '\btrial',
+  '\bfit_|\bscore_|\bsweep|\bbenchmark|\bbench\b',
+  '\bssh\b',
+  'nvidia-smi',
+]
+tool_patterns = ['^ssh-gpu1_']        # remote GPU MCP server: remote runs (mostly experiments and data jobs)
+extra_shell = [
+  # compute runs behind resource limits, experiment pipeline verbs, remote A100 runs waited on, samplers and probes
+  '(taskset\s+-c|ionice\s+-c|ulimit\s+-v|oom_score_adj|prlimit\s+--as|OMP_NUM_THREADS=1|sched_setaffinity)',
+  'pipeline\.py\s+(score|fit|observe|prepare|run|freeze)\b',
+  '(^|[\s/])(run|measure|score|observe)_[\w-]+\.py\b|scripts\.run_\w+|run-phase\.sh|decode-only|notify-fits',
+  'remote\s*=\s*r?[\x27"]{3}|/home/ubuntu/|gpu-host-01|\bscp\b',
+  '(^|[\s/])(sampler|capture|probe)\.(py|sh)\b',
+  '(^|[\s/])run_batches\.py|pickup_fields\.py',
+]
+
+[[classes]]
+id = "builds_deploys"
+label = "builds, deploys and map refreshes"
+shell = [
+  'oc_map_refresh|map\.refresh|map_refresh',
+  'restart_oc_server|claude_host\.sh|opencode\s+service|systemctl',
+  '\bnpm\s+(ci|install|run\s+build)\b|\bpip3?\s+install\b|\buv\s+(pip|sync)\b',
+  '\bdeploy',
+  'oc_upgrade\.sh|\bdocker\b|\bmake\b',
+  '\bgit\s+(push|merge|rebase|clone|fetch|pull)\b',
+]
+extra_shell = [
+  # Workflowy operations run as scripts (archiving, sealing)
+  '(^|[\s/])(attended|seal_bulk|archive[\w-]*)\.sh\b|oc\.sh\s+(archive_daily|archive_cut)\b',
+]
+
+[[classes]]
+id = "git"
+label = "git inspection"
+shell = ['\bgit\b']
+
+[[classes]]
+id = "code_edit"
+label = "code edits"
+tools = ["Edit", "Write", "MultiEdit", "NotebookEdit", "edit", "write", "multiedit", "patch", "apply_patch",
+         "edit_file", "write_file"]
+
+[[classes]]
+id = "code_read"
+label = "code reads"
+tools = ["Read", "Grep", "Glob", "read", "grep", "glob", "list", "read_file"]
+
+[[classes]]
+id = "workflowy"
+label = "Workflowy"
+tool_patterns = ['^mcp__workflowy__', '^mcp_workflowy_', '^workflowy_']
+
+# Launching and steering agents: a command that returns once the session is started or the message delivered.
+[[classes]]
+id = "delegation"
+label = "launching and steering agents"
+shell = [
+  '(?s)^(?!.*--help)(?!.*--dry-run)(?!.*--check-only).*((oc_seat\.sh|oc\.sh\s+seat)\s+(quick|dispatch|fork|forklift|resume|create|lead)\b|oc\.sh\s+(quick|launch|steer|seal)\b|oc_self_resume\.sh)',
+]
+tools = ["invoke_subagent"]
+
+[[classes]]
+id = "other"
+label = "other (known purpose)"
+
+# A waiting command whose text shows a PROCESS (any pattern below) waits on a process; every other waiting
+# command, and the native-subagent tools, wait on an agent. Area 2 by command pattern.
+[waiting_split]
+# a hand-rolled doorbell, watch or monitor script is an agent wait when its command names a session (ses_ / cc-);
+# naming none, it waits on a process (and is linked like one)
+watch_script = '(^|[\s/])[\w-]*(doorbell|watch|bell|notifier|monitor|wait-for|wait_for|park-wait)[\w-]*\.(sh|py)\b'
+names_a_session = 'ses_\w{6}|cc-[0-9a-f]{8}'
+agent_tools = ["Task", "Agent", "AgentOutputTool", "TaskOutput", "BashOutput"]
+
+[waiting_split.process]
+pid = 'pidfd_open|os\.waitpid|\bwait\s+(\$!|\$\{?\w+\}?|%\d+|\d{3,})|\bkill\s+-0\b|\bps\s+(-\w+\s+)*-p\s+\S+|\bpgrep\b|tail\s+--pid'
+"recorded process (remote-job doorbell.json, /proc stat)" = 'doorbell\.json|start_ticks|/proc/(\$\w+|\d+|\{\w+\})/stat|/proc/%d/stat|/proc/\S*pid'
+marker_file = '(while|until)\s+(\[\[|\[|!|test)[^\n]*(-[fes]\s+\S+|\S+\.(done|pid|exit|rc|ok|complete)\b)|\.done\b|remaining-fits|\.exit_?code|\breturncode\b'
+output_poll = '(while|until)\s+!?\s*grep\s|tasks/\w+\.output|tmux\s+wait-for'
+tmux_ssh = 'tmux\s+has-session|\bssh\b'

@@ -222,7 +222,7 @@ def render_openrouter(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-openrouter@openrouter_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read OpenRouter /key and /credits with an active or credential_id-selected OpenCode Bearer key; emit lifetime prepaid arithmetic, allowlisted per-key usage and optional key-limit balances, preserve key facts on credits 403/failure, and apply warn_below_usd (default 50) without exposing secrets.,
 # ]
@@ -236,7 +236,6 @@ def openrouter_usage(**kwargs: Any) -> dict:
 
 api.register_provider({
     "id": "openrouter",
-    "integration_id": "openrouter",
     "url": KEY_URL,
     "headers": _headers,
     "fetch": _fetch_openrouter,
@@ -245,9 +244,4 @@ api.register_provider({
     "source": "api/v1/key + api/v1/credits · OpenCode saved credential",
     "cache": "openrouter-usage",
     "allow_empty": True,
-    "capabilities": {
-        "quota_kind": "balance", "read_usage": True, "renew": "none", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
-        "concurrency_limit": None, "model_families": ["openrouter/"],
-    },
 })

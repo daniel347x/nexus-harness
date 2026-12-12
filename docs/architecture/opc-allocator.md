@@ -122,7 +122,8 @@ registry rather than a code edit.
 |---|---|---|
 | `oc_posture` | usage ledger, logins, spend, typed queue, holds and spikes through Room | stdout only |
 | `oc_allocator_queue` | typed queue and holds through Room | `alloc_*` through Allocator, then one-way mirrors |
-| `oc_allocator_statements` / `oc_allocator_compile` | typed queue and ladders, program policy and tenures, agent files, `config/allocator-providers.json` | typed corrections through Allocator; no settings or statements authority file |
+| `oc_allocator_statements` / `oc_allocator_compile` | typed queue and ladders, program policy and tenures, agent files, `config/native-quick-workers.json`, `config/allocator-providers.json` (`allocator-providers/2`: `subscription_families`, `providers`, `account_display_order`) | typed corrections through Allocator; no settings or statements authority file |
+| `allocator_providers` | `config/allocator-providers.json` (`allocator-providers/2`; `rules.cash_routes` stays on the ladder problem, never this file) | nothing (per-process `@lru_cache`) |
 | `oc_seat_posture` | posture output, typed ladders, `Room.allocator` | the chosen agent; no closure cache |
 | `oc_allocator_loop` (when run) | typed statements, ledger, prices, Room execution | `alloc_*` through Allocator, registered artifacts and display mirrors |
 | `oc_stamp` (the role-code registry) | `config/stamp_rows.json` (standard-library `json`, stat-keyed live reload) | nothing: read-only projections for every consumer above |

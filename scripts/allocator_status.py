@@ -20,7 +20,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from allocator_providers import load_provider_data
+from allocator_providers import load_provider_data, single_account_map
 from allocator_windows import build_windows, number
 from engine.alloc.models import STANDARD_LOOKBACKS, format_lookback
 
@@ -63,16 +63,17 @@ def _level(row, agents_dir):
 
 
 def _call_pool(row, accounts):
-    from usage_db_report import ACCOUNT_PROVIDERS
+    providers = load_provider_data()["providers"]
     provider, label = row.get("provider"), row.get("billing_account")
-    candidates = [a["id"] for a in accounts if ACCOUNT_PROVIDERS.get(a.get("provider")) == provider
-                  or provider in ((a.get("provider_data") or {}).get("opencode_providers") or [])]
+    candidates = [
+        a["id"] for a in accounts
+        if (providers.get(a.get("provider")) or {}).get("call_provider") == provider
+        or provider in ((a.get("provider_data") or {}).get("opencode_providers") or [])
+    ]
     if label:
         exact = next((aid for aid in candidates if label in (aid, aid.split(":", 1)[-1])), None)
         return exact or f"{provider}:{label}"
-    # These single plan routes identify their own main pool; current GPT/Claude
-    # selection never supplies a historical call's missing account.
-    if provider in {"kimi-code-plan-global", "zai-coding-plan", "opencode-go"} and len(candidates) == 1:
+    if provider in single_account_map(include_refusal_defaults=True) and len(candidates) == 1:
         return candidates[0]
     return f"{provider or 'unknown'}:unknown"
 

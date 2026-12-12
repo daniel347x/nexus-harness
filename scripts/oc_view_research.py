@@ -189,6 +189,7 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
     """Up to two distinct seats, chosen once from measured walls, the H2 Neon start gate and the named ladder.
     The ladder is the typed boom overlay's replacement, else the ordinary engine ladder, else the role's default."""
     from background_seat_policy import background_role, check_launch, is_neon
+    from allocator_providers import deepseek_pools
     name, _, env, default = BOOM_ROLES[role]
     forbid_neon = bool(background_role(role=f"boom {role}"))
     gate_closed = None if forbid_neon else posture.neon_gate_closed()
@@ -237,7 +238,7 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
         first_model = posture.seat_model(open_rungs[0], agents) if open_rungs else None
         pick = posture.step_down("", closed, available, families, company_facing=no_chinese, ladder_name=name,
                                  agents=agents,
-                                 model=first_model if posture.family_of(first_model, families) in posture.DEEPSEEK_POOLS
+                                 model=first_model if posture.family_of(first_model, families) in deepseek_pools()
                                  else None, bands=bands, forbid_neon=forbid_neon)
         if not pick:
             break

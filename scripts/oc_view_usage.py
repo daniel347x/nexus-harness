@@ -14,17 +14,13 @@ import sys
 import time
 
 import oc_posture as posture
+from allocator_providers import primary_windows, subscription_family_display
 from oc_running import program_handle
 from engine.meta.rules import program_of_row
 from usage_db_sources import (birth_lane_owner, lane_display_name, normalize_lane_key,
                               standing_row_lanes, unique_default_row_lanes)
 
 DEFAULT_WINDOW = "6h"
-FAMILY_NAMES = {
-    "claude": "Claude", "chatgpt": "ChatGPT", "grok": "Grok", "kimi": "Kimi", "glm": "GLM",
-    "go": "Go / DeepSeek", "openrouter": "OpenRouter", "ollama": "Ollama", "cmdcode": "Command Code",
-    "opendesign": "Open Design", "other": "Unknown provider",
-}
 # Frozen historical pre-cutover standing-seat sockets (before birth-stamped accounting_owner).
 STANDING_ROOTS = {"[ap:HL3H4P]": "inbox", "[ap:4KTEAO]": "allocator", "[ap:DMSHD5]": "allocator"}
 
@@ -88,7 +84,7 @@ def forklift_programs(conn, forks):
     turns = _table_exists(conn, "turns")
     rows = conn.execute(
         "SELECT s.program_root, s.stamp_program, p.kind, "
-        "CASE WHEN json_valid(s.metadata) THEN json_extract(s.metadata,'$.launched_by') END, "
+        "s.launched_by, "
         + ("t.sender " if turns else "NULL ")
         + "FROM sessions s LEFT JOIN programs p ON p.id=s.program_root "
         + ("LEFT JOIN turns t ON t.session_id=s.id AND t.kind='launch' AND t.kind_source='stamp' "
@@ -162,7 +158,7 @@ def point_rates(conn, end, families):
         row = conn.execute(
             "SELECT unit, limit_value FROM quota_readings WHERE provider='zai' AND account='main' "
             "AND window=? AND observed_at<=? AND unit='credits' AND limit_value>0 "
-            "ORDER BY observed_at DESC, sampled_at DESC, id LIMIT 1", (posture.PRIMARY_WINDOW["glm"], end),
+            "ORDER BY observed_at DESC, sampled_at DESC, id LIMIT 1", (primary_windows()["glm"], end),
         ).fetchone()
         if row:
             rates["glm"] = {"basis": "glm_credits", "points_per_unit": posture.meter_point_scale(*row)}
@@ -278,9 +274,12 @@ def render(report):
     window, ledger = report["window"], report["ledger"]
     calibration, selection = report["calibration"], report["selection"]
     totals = report["window_total"]
-    families = sorted(totals["families"], key=lambda f: (f not in FAMILY_NAMES, list(FAMILY_NAMES).index(f)
-                                                       if f in FAMILY_NAMES else f))
-    columns = [FAMILY_NAMES.get(f, f.removeprefix("provider:")) for f in families]
+    family_names = {k: v["display_name"] for k, v in subscription_family_display().items()}
+    family_names["other"] = "Unknown provider"
+    family_order = list(family_names)
+    families = sorted(totals["families"],
+                      key=lambda f: (f not in family_names, family_order.index(f) if f in family_names else f))
+    columns = [family_names.get(f, f.removeprefix("provider:")) for f in families]
     lines = [
         f"## Usage burn · {window['since']} to {window['until_exclusive']} (end exclusive)",
         f"Newest call in window: {ledger['newest_call_in_window'] or 'none'} · "
@@ -331,7 +330,7 @@ def render(report):
 
 # @beacon[
 #   id=oc-view-usage@run_usage,
-#   slice_labels=opc-basic,opc-boom,opc-data-map,
+#   slice_labels=opc-basic,opc-boom,opc-data-map,opc-provider-billing,opc-usage-store,
 #   kind=ast,
 #   comment=Read one local ledger snapshot for a named time window, with Posture's points, recorded forklift links, program titles, birth-stamped non-program lanes (with standing_roles.toml and session_kinds.toml display/fallback names, never re-attributing past rows), freshness and totals. A program filter adds the role split. Text and JSON use the same report; no model, agent or rebuild.,
 # ]

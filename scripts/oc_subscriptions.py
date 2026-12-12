@@ -35,7 +35,45 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-PROVIDERS = ("claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go", "commandcode", "neon", "ledger")
+import allocator_providers as _ap  # noqa: E402 - the one provider and billing catalog
+
+
+def _subscription_sources() -> dict[str, str]:
+    """{provider: where its meter reads from} from the one provider catalog."""
+    return {provider: _ap.provider_spec(provider)["source_label"] for provider in _ap.subscription_providers()}
+
+
+def _subscription_allowed_provider_data() -> dict[str, set[str]]:
+    """{provider: the provider-data keys its readings may carry} from the one provider catalog."""
+    return {provider: set(_ap.provider_spec(provider)["allowed_provider_data"])
+            for provider in _ap.subscription_providers()}
+
+
+def _subscription_switch_modes() -> dict[str, tuple[str, ...]]:
+    """The providers a program may switch by itself: the catalog rows that carry no reason against it."""
+    modes: dict[str, tuple[str, ...]] = {}
+    for provider in _ap.subscription_providers():
+        spec = _ap.provider_spec(provider)
+        if spec["switch_unsupported_reason"] is None:
+            modes[provider] = tuple(spec["capabilities"]["switch_modes"])
+    return modes
+
+
+def _subscription_unsupported_switch_reasons() -> dict[str, str]:
+    """{provider: why this build cannot switch it automatically} from the one provider catalog."""
+    reasons: dict[str, str] = {}
+    for provider in _ap.subscription_providers():
+        reason = _ap.provider_spec(provider)["switch_unsupported_reason"]
+        if reason is not None:
+            reasons[provider] = reason
+    return reasons
+
+
+PROVIDERS = _ap.subscription_providers()
+SOURCE = _subscription_sources()
+ALLOWED_PROVIDER_DATA = _subscription_allowed_provider_data()
+SWITCH_MODES = _subscription_switch_modes()
+UNSUPPORTED_SWITCH_REASONS = _subscription_unsupported_switch_reasons()
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 STATUSES = {"disabled", "auth_needed", "rate_limited", "refresh_triggered", "ok", "stale", "unavailable"}
 RENEW_VALUES = {"auto", "deliberate", "never"}
@@ -43,46 +81,6 @@ REGISTRY_ENV = "OC_SUBSCRIPTIONS"
 DEFAULT_REGISTRY = "~/.config/opencode-companion/subscriptions.json"
 ACCOUNT_FIELDS = {"provider", "label", "enabled", "plan", "credentials", "settings"}
 TOP_FIELDS = {"$schema", "schemaVersion", "accounts"}
-SOURCE = {
-    "claude": "api/oauth/usage · Claude Code login",
-    "chatgpt": "wham/usage · Codex login (auto-refresh)",
-    "kimi": "coding/v1/usages · OpenCode credential",
-    "zai": "api/monitor/usage/quota/limit · OpenCode credential",
-    "grok": "v1/billing · OpenCode credential",
-    "openrouter": "api/v1/credits + api/v1/key · OpenCode credential",
-    "ollama": "api/balance · OpenCode credential",
-    "opendesign": "Open Design funding-check + billing summary · saved Vela control login",
-    "opencode-go": "inference/go/v1/usage · OpenCode saved credential",
-    "commandcode": "v1/billing/credits + v1/usage/summary · OpenCode saved credential",
-    "neon": "native agy quota observations and separate pooled local estimate",
-    "ledger": "usage ledger estimate · this machine's calls at list prices",
-}
-ALLOWED_PROVIDER_DATA = {
-    "claude": {"opus_separate", "extra_usage", "frame_line", "needs_login", "account_stamp", "login",
-               "credential_binding", "native_quota", "native_overage", "monthly",
-               "reset_credits_observed_at", "reset_credits_age_seconds", "reset_credits_stale"},
-    "chatgpt": {"plan_type", "limit_reached", "token_expires_at", "quota_state", "account_stamp"},
-    "kimi": {"user_level_name", "windows_ratio", "legacy_window", "parallel_limit"},
-    "zai": {"level", "limit_rows", "mcp_monthly"},
-    "grok": {"product_usage", "unified_billing", "period_start", "period_end", "prepaid_balance_usd",
-             "top_up_method", "token_expires_at"},
-    "openrouter": {"keys", "credits_endpoint"},
-    "ollama": {"allowance_usd", "purchased_usd", "period"},
-    "opendesign": {"funding", "funding_check", "model_covered", "eligible", "reset_modes",
-                    "wallet_total_usd", "wallet_period_start", "wallet_period_end"},
-    "opencode-go": {"window_statuses"},
-    "commandcode": {"window_statuses", "period_start", "period_end", "purchased_credits", "free_credits", "error_status"},
-    "neon": {"measurement", "observation_state", "estimated", "account_identity", "expired_windows",
-             "next_read_at", "last_attempt_at", "last_read_error", "manual_reading", "assumed_resets",
-             "burn_per_hour", "totals", "calibration_source", "reset_sources", "errored_calls",
-             "pending_future_calls", "pending_future_skew_limit_seconds", "pending_future_max_skew_seconds",
-             "manual_reading_age_seconds", "manual_reading_stale", "native_invocations", "host_invocations",
-             "plan_tiers", "cache_hits", "attribution", "observed_windows",
-             "account_state", "validation_required", "validation_since", "validation_url",
-             "signed_in", "projected", "projected_windows", "last_read_status",
-             "last_skipped_at", "last_skip_reason", "saved_at_drain"},
-    "ledger": {"opencode_providers", "spend_usd", "unpriced_calls", "unlimited_calls"},
-}
 
 
 class RegistryError(ValueError):
@@ -539,7 +537,7 @@ def _current_registry(path: str | None = None, ctx: Context | None = None) -> Re
 
 # @beacon[
 #   id=oc-subscriptions@load,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Load and loudly validate the private registry, then merge native enrolment and implicit discovered accounts without writing or migrating them.,
 # ]
@@ -565,7 +563,7 @@ def _resolve_account(registry: Registry, ref: str) -> Account:
 
 # @beacon[
 #   id=oc-subscriptions@accounts,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Return registry accounts in fixed provider/file/enrolment order; a malformed file falls back to the compatibility set instead of stopping readings.,
 # ]
@@ -658,7 +656,7 @@ def _status_from_registry(registry: Registry, ref: str | None, ctx: Context) -> 
 
 # @beacon[
 #   id=oc-subscriptions@status,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=List cheap account status and capabilities with tri-state active bindings; performs no provider quota read.,
 # ]
@@ -717,9 +715,9 @@ def unreferenced_credentials() -> list[dict]:
 
 # @beacon[
 #   id=oc-subscriptions@billing_account,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Map a saved credential to its registered billing account using ChatGPT enrolment or exact and follow-active OpenCode references before legacy provider-wide ledgers; real Go references therefore keep their account label without an active-selector guess or credential-value read.,
+#   comment=Map a saved credential to its registered billing account using ChatGPT enrolment or exact and follow-active OpenCode references before legacy provider-wide ledgers, with each adapter's credential kind read from config/allocator-providers.json; real Go references therefore keep their account label without an active-selector guess or credential-value read.,
 # ]
 def billing_account(integration: str, credential_id: str, path: str | None = None) -> str | None:
     """The registry account ID (``chatgpt:personal``, ``grok:main``, ``ledger:go`` …) that a credential bills.
@@ -869,62 +867,48 @@ def _normalize_banked(rows: Any) -> list[dict] | None:
 
 # @beacon[
 #   id=oc-subscriptions@static_capabilities,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Declare account coverage and selection semantics; Neon observations retain manual native selection while its separate pooled host reader alone covers unattributed calls.,
+#   comment=Declare account coverage and selection semantics from config/allocator-providers.json (the row's static capabilities plus its billing_identity), adding only what a live reading can prove: Claude's extra-usage stop, a wallet on Ollama/Open Design/Kimi, Neon's manual native selection and host-only model family, and the ledger's own settings; Neon observations therefore retain manual native selection while its separate pooled host reader alone covers unattributed calls.,
 # ]
 def _static_capabilities(provider: str, account: Account, raw: dict | None = None) -> dict:
-    """Static reader coverage with only provider-supported dynamic account capabilities."""
-    common = {"read_usage": True, "concurrency_limit": None}
+    """Static reader coverage from the provider catalog with only provider-supported dynamic account capabilities."""
+    spec = _ap.provider_spec(provider)
+    base = copy.deepcopy(spec["capabilities"])
+    base["billing_identity"] = bool(spec["billing_identity"])
+    if provider not in ("claude", "chatgpt", "neon"):
+        base["renew"] = _wake_renew(provider)
     if provider == "neon":
-        return {**common, "quota_kind": "windows", "renew": "none", "switch_modes": ["manual", "record"],
-                "running_account_semantics": "unknown", "switch_spends_quota": False, "at_limit": "unknown",
-                "model_families": ["antigravity/"] if account is None or account.label == "host" else []}
+        base["model_families"] = ["antigravity/"] if account is None or account.label == "host" else []
+        return base
     if provider == "claude":
         extra = (raw or {}).get("extra_usage") if isinstance(raw, dict) else None
         enabled = isinstance(extra, dict) and extra.get("is_enabled") is True and extra.get("spend_limit_reached") is not True
-        at_limit = ("unknown" if not isinstance(extra, dict) or
-                    (isinstance(raw, dict) and raw.get("ok") is True and extra.get("is_enabled") is None)
-                    else "extra_usage" if enabled else "stop")
-        return {**common, "quota_kind": "both", "renew": "background", "switch_modes": ["new_work", "migrate"],
-                "running_account_semantics": "keep_login", "switch_spends_quota": False,
-                "at_limit": at_limit, "model_families": ["anthropic/"]}
-    if provider == "chatgpt":
-        return {**common, "quota_kind": "windows", "renew": "automatic", "switch_modes": ["activate"],
-                "running_account_semantics": "follow_active", "switch_spends_quota": True,
-                "at_limit": "stop", "model_families": ["openai/"]}
+        base["at_limit"] = ("unknown" if not isinstance(extra, dict) or
+                            (isinstance(raw, dict) and raw.get("ok") is True and extra.get("is_enabled") is None)
+                            else "extra_usage" if enabled else "stop")
+        return base
     if provider == "ledger":
         settings = account.settings if account is not None else {}
         concurrency = settings.get("concurrency")
-        return {**common, "quota_kind": "windows", "renew": _wake_renew(provider), "switch_modes": [],
-                "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
-                "concurrency_limit": concurrency if type(concurrency) is int else None,
-                "model_families": [f"{name}/" for name in settings.get("providers") or []]}
+        base["concurrency_limit"] = concurrency if type(concurrency) is int else None
+        base["model_families"] = [f"{name}/" for name in settings.get("providers") or []]
+        return base
     if provider == "ollama":
         balances = (raw or {}).get("balances") if isinstance(raw, dict) else None
         wallet = any(isinstance(row, dict) and row.get("enabled") is True for row in balances or [])
-        return {**common, "quota_kind": "both", "renew": _wake_renew(provider), "switch_modes": [],
-                "running_account_semantics": "unknown", "switch_spends_quota": None,
-                "at_limit": "extra_usage" if wallet else "stop",
-                "concurrency_limit": 10, "model_families": ["ollama-cloud/"]}
+        base["at_limit"] = "extra_usage" if wallet else "stop"
+        return base
     if provider == "opendesign":
         balances = (raw or {}).get("balances") if isinstance(raw, dict) else []
         wallet = any(isinstance(row, dict) and row.get("enabled") is True for row in balances or [])
-        return {**common, "quota_kind": "both", "renew": _wake_renew(provider), "switch_modes": [],
-                "running_account_semantics": "unknown", "switch_spends_quota": None,
-                "at_limit": "extra_usage" if wallet else "unknown",
-                "concurrency_limit": 50, "model_families": ["opendesign/"]}
-    families = {"kimi": "kimi-code-plan-global/", "zai": "zai-coding-plan/", "grok": "xai/",
-                "openrouter": "openrouter/", "opencode-go": "opencode-go/", "commandcode": "commandcode/"}
-    quota = "both" if provider == "kimi" else "balance" if provider == "openrouter" else "windows"
-    at_limit = "unknown" if provider == "opencode-go" else "stop"
+        base["at_limit"] = "extra_usage" if wallet else "unknown"
+        return base
     if provider == "kimi" and isinstance(raw, dict):
         wallet = next((b for b in raw.get("balances") or [] if isinstance(b, dict) and b.get("id") == "wallet"), None)
         if wallet and wallet.get("enabled") is True:
-            at_limit = "extra_usage"
-    return {**common, "quota_kind": quota, "renew": _wake_renew(provider), "switch_modes": [],
-            "running_account_semantics": "unknown", "switch_spends_quota": None,
-            "at_limit": at_limit, "model_families": [families[provider]]}
+            base["at_limit"] = "extra_usage"
+    return base
 
 
 def _wake_renew(provider: str) -> str:
@@ -936,7 +920,7 @@ def _wake_renew(provider: str) -> str:
 
 # @beacon[
 #   id=oc-subscriptions@conform,
-#   slice_labels=opc-basic,opc-neon-usage,
+#   slice_labels=opc-basic,opc-neon-usage,opc-provider-billing,
 #   kind=ast,
 #   comment=Conform one provider reading to the normalized envelope, filling missing fields and dropping non-allowlisted provider data without inventing zero quota.,
 # ]
@@ -1322,47 +1306,62 @@ def _new_normalize(account: Account, raw: dict, ctx: Context) -> dict:
     return conform(raw, account)
 
 
+def _catalog_adapter(provider: str, title: str, legacy_key: str, discover, active, read_raw, normalize,
+                     capabilities, renew=None, *, defaults: dict | None = None) -> Adapter:
+    """Join executable hooks and non-null defaults to the catalog's credential and settings metadata."""
+    spec = _ap.provider_spec(provider)
+    credential_kind = spec["credential_kind"]
+    integration = spec["call_provider"] if credential_kind in ("opencode", "vela") else None
+    defaults = defaults or {}
+    undeclared = set(defaults) - set(spec["settings_keys"])
+    if undeclared:
+        raise RegistryError(f"{provider}: adapter defaults absent from settings_keys: {', '.join(sorted(undeclared))}")
+    settings = {key: defaults.get(key) for key in spec["settings_keys"]}
+    return Adapter(provider, title, credential_kind, integration, settings, legacy_key,
+                   discover, active, read_raw, normalize, capabilities, renew)
+
+
 # @beacon[
 #   id=oc-subscriptions@ADAPTERS,
-#   slice_labels=opc-basic,opc-neon-usage,
+#   slice_labels=opc-basic,opc-neon-usage,opc-provider-billing,
 #   kind=ast,
-#   comment=Built-in account adapters in display order; Neon joins persisted native_verified identities to the local meter and derives active state from antigravity.login_account() without credential extraction or automated switching.,
+#   comment=Built-in account adapters in display order: executable hooks and non-null defaults here join credential_kind, call_provider and allowed settings_keys from config/allocator-providers.json through _catalog_adapter (the provider sets must agree and defaults must be declared). Neon joins persisted native_verified identities to the local meter and derives active state from antigravity.login_account() without credential extraction or automated switching.,
 # ]
 ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
-    Adapter("claude", "Claude Max", "enrolled", None, {}, "claude", _discover_claude, _active_claude,
-            _read_claude_raw, normalize_claude, _claude_capabilities, _renew_claude),
-    Adapter("chatgpt", "ChatGPT plan", "enrolled", None, {}, "chatgpt", _discover_chatgpt, _active_chatgpt,
-            _read_chatgpt_raw, normalize_chatgpt, _chatgpt_capabilities),
-    Adapter("kimi", "Kimi Code", "opencode", "kimi-code-plan-global", {"region": "global"}, "kimi",
-            _new_discover("kimi"), _new_active("kimi"), _new_reader("kimi"), _new_normalize, _new_capabilities("kimi")),
-    Adapter("zai", "Z.AI GLM Coding Plan", "opencode", "zai-coding-plan", {}, "zai",
-            _new_discover("zai"), _new_active("zai"), _new_reader("zai"), _new_normalize, _new_capabilities("zai")),
-    Adapter("grok", "Grok", "opencode", "xai", {}, "grok",
-            _new_discover("grok"), _new_active("grok"), _new_reader("grok"), _new_normalize, _new_capabilities("grok")),
-    Adapter("openrouter", "OpenRouter", "opencode", "openrouter", {"warn_below_usd": 50}, "openrouter",
-            _new_discover("openrouter"), _new_active("openrouter"), _new_reader("openrouter"), _new_normalize,
-            _new_capabilities("openrouter")),
-    Adapter("ollama", "Ollama Cloud", "opencode", "ollama-cloud", {}, "ollama",
-            _new_discover("ollama"), _new_active("ollama"), _new_reader("ollama"), _new_normalize,
-            _new_capabilities("ollama")),
-    Adapter("opendesign", "Open Design", "vela", "opendesign", {}, "opendesign",
-            lambda ctx: [], lambda rows, ctx: {a.id: None for a in rows},
-            _new_reader("opendesign"), _new_normalize, _new_capabilities("opendesign")),
-    Adapter("opencode-go", "OpenCode Go", "opencode", "opencode-go", {}, "opencode-go",
-            _new_discover("opencode-go"), _new_active("opencode-go"), _new_reader("opencode-go"),
-            _new_normalize, _new_capabilities("opencode-go")),
-    Adapter("commandcode", "Command Code", "opencode", "commandcode", {}, "commandcode",
-            _new_discover("commandcode"), _new_active("commandcode"), _new_reader("commandcode"),
-            _new_normalize, _new_capabilities("commandcode")),
-    Adapter("neon", "Neon", "local", None, {"selected_at": None}, "neon", _discover_neon,
-            _active_neon,
-            _new_reader("neon"), _new_normalize,
-            _new_capabilities("neon")),
-    Adapter("ledger", "Usage-ledger estimate", "ledger", None,
-            {"providers": None, "limits": None, "windows": None, "concurrency": None}, "ledger",
-            lambda ctx: [], lambda rows, ctx: {a.id: None for a in rows}, _new_reader("ledger"), _new_normalize,
-            _new_capabilities("ledger")),
+    _catalog_adapter("claude", "Claude Max", "claude", _discover_claude, _active_claude,
+                     _read_claude_raw, normalize_claude, _claude_capabilities, _renew_claude),
+    _catalog_adapter("chatgpt", "ChatGPT plan", "chatgpt", _discover_chatgpt, _active_chatgpt,
+                     _read_chatgpt_raw, normalize_chatgpt, _chatgpt_capabilities),
+    _catalog_adapter("kimi", "Kimi Code", "kimi", _new_discover("kimi"), _new_active("kimi"), _new_reader("kimi"),
+                     _new_normalize, _new_capabilities("kimi"), defaults={"region": "global"}),
+    _catalog_adapter("zai", "Z.AI GLM Coding Plan", "zai", _new_discover("zai"), _new_active("zai"), _new_reader("zai"),
+                     _new_normalize, _new_capabilities("zai")),
+    _catalog_adapter("grok", "Grok", "grok", _new_discover("grok"), _new_active("grok"), _new_reader("grok"),
+                     _new_normalize, _new_capabilities("grok")),
+    _catalog_adapter("openrouter", "OpenRouter", "openrouter", _new_discover("openrouter"), _new_active("openrouter"),
+                     _new_reader("openrouter"), _new_normalize, _new_capabilities("openrouter"),
+                     defaults={"warn_below_usd": 50}),
+    _catalog_adapter("ollama", "Ollama Cloud", "ollama", _new_discover("ollama"), _new_active("ollama"),
+                     _new_reader("ollama"), _new_normalize, _new_capabilities("ollama")),
+    _catalog_adapter("opendesign", "Open Design", "opendesign",
+                     lambda ctx: [], lambda rows, ctx: {a.id: None for a in rows},
+                     _new_reader("opendesign"), _new_normalize, _new_capabilities("opendesign")),
+    _catalog_adapter("opencode-go", "OpenCode Go", "opencode-go", _new_discover("opencode-go"),
+                     _new_active("opencode-go"), _new_reader("opencode-go"), _new_normalize,
+                     _new_capabilities("opencode-go")),
+    _catalog_adapter("commandcode", "Command Code", "commandcode", _new_discover("commandcode"),
+                     _new_active("commandcode"), _new_reader("commandcode"), _new_normalize,
+                     _new_capabilities("commandcode")),
+    _catalog_adapter("neon", "Neon", "neon", _discover_neon, _active_neon, _new_reader("neon"), _new_normalize,
+                     _new_capabilities("neon")),
+    _catalog_adapter("ledger", "Usage-ledger estimate", "ledger", lambda ctx: [],
+                     lambda rows, ctx: {a.id: None for a in rows}, _new_reader("ledger"), _new_normalize,
+                     _new_capabilities("ledger")),
 )}
+
+assert set(ADAPTERS) == set(_ap.subscription_providers()), (
+    f"ADAPTERS drift: {set(ADAPTERS) ^ set(_ap.subscription_providers())}"
+)
 
 
 _NO_RAW = object()
@@ -1438,7 +1437,7 @@ def _read_selected(registry: Registry, provider: str | None = None, *, providers
 
 # @beacon[
 #   id=oc-subscriptions@read_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read one normalized account through its adapter; Neon shares the durable hourly refresh before discovery and failures remain secret-free evidence.,
 # ]
@@ -1456,7 +1455,7 @@ def read_usage(ref: str, *, force: bool = False, renew: str = "auto") -> dict:
 
 # @beacon[
 #   id=oc-subscriptions@read_all,
-#   slice_labels=opc-basic,opc-neon-usage,
+#   slice_labels=opc-basic,opc-neon-usage,opc-provider-billing,
 #   kind=ast,
 #   comment=Read selected normalized accounts in fixed order; Neon callers share one persistent hourly quota allowance before account discovery.,
 # ]
@@ -1501,7 +1500,7 @@ def _snapshot_from_readings(registry: Registry, readings: list[dict], generated_
 
 # @beacon[
 #   id=oc-subscriptions@snapshot,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Build the normalized account snapshot; Neon uses its sole hourly owner and operator-declared selection stays distinct from native identity verification.,
 # ]
@@ -1521,19 +1520,7 @@ def snapshot(provider: str | None = None, *, force: bool = False) -> dict:
 # =============================================================================
 # UNIT 7 / P9 · SWITCHING SECTION — wrappers over the existing account engines.
 # =============================================================================
-SWITCH_MODES: dict[str, tuple[str, ...]] = {"claude": ("new_work", "migrate"), "chatgpt": ("activate",)}
-UNSUPPORTED_SWITCH_REASONS = {
-    "grok": "no second Grok subscription is enrolled to prove activation and rollback; the other xAI credential is metered API billing, not a subscription switch",
-    "kimi": "no second Kimi subscription is enrolled to prove activation and rollback, and no concurrency or refusal probe is permitted",
-    "zai": "no second subscription is enrolled to prove activation and rollback",
-    "openrouter": "no second key on the prepaid account is enrolled to prove a switch, and creating a key is outside this build",
-    "ollama": "no second Ollama Cloud subscription is enrolled to prove activation and rollback",
-    "opendesign": "the meter reads the saved Vela prod control login; inference keeps its separate OpenCode key",
-    "opencode-go": "no second Go subscription is enrolled to prove activation and rollback",
-    "commandcode": "no second Command Code subscription is enrolled to prove activation and rollback",
-    "neon": "Dan selects the account through the official native sign-in flow; no automatic switching is implemented",
-    "ledger": "a usage-ledger estimate has no login of its own; switch the provider's own account instead",
-}
+# SWITCH_MODES and UNSUPPORTED_SWITCH_REASONS are computed from the one provider catalog at the top of this module.
 
 
 def _switch_result(item: Account, mode: str | None, phase: str, attempted: bool, from_id: str | None,
@@ -1704,7 +1691,7 @@ SWITCHES: dict[str, Callable] = {"claude": _switch_claude, "chatgpt": _switch_ch
 
 # @beacon[
 #   id=oc-subscriptions@switch_account,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-provider-billing,
 #   kind=ast,
 #   comment=Use existing Claude and GPT selection engines or Neon's native sign-in instructions; explicit mode record writes a dated operator declaration and changes no authentication.,
 # ]
@@ -2173,7 +2160,7 @@ def _check_command(as_json: bool) -> int:
 
 # @beacon[
 #   id=oc-subscriptions@main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read normalized subscriptions, enroll Neon public metadata in the existing registry, and route explicit selection to native engines or Neon's manual sign-in instructions.,
 # ]

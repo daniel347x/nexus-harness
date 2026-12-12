@@ -173,15 +173,70 @@ class RegistryMapping(unittest.TestCase):
 
 
 class AccountFilter(unittest.TestCase):
+    def test_v6_native_billing_and_opencode_revisits_share_the_upsert_seam(self):
+        from usage_db_report import make_report
+        from usage_db_store import migrate_v6, upsert_call, upsert_session
+
+        with tempfile.TemporaryDirectory() as folder:
+            db = connect(Path(folder) / "usage.sqlite")
+            self.addCleanup(db.close)
+            migrate_v6(db)
+            upsert_session(db, {"id": "cc-native", "backend": "claude"})
+            native = {"id": "claude:native", "session_id": "cc-native", "timestamp": 150,
+                      "provider": "anthropic", "billing_account": "personal", "output": 5}
+            upsert_call(db, native)
+            self.assertEqual(tuple(db.execute(
+                "SELECT billing_account, billing_provider, billing_account_label, billing_account_kind "
+                "FROM calls WHERE id='claude:native'").fetchone()),
+                ("personal", "anthropic", "personal", "multi_login"))
+            self.assertEqual(make_report(db, 0, 1000, account="claude:personal")["total"]["round_trips"], 1)
+            self.assertNotIn("billing_provider", native)  # normalization does not mutate the caller's row
+
+            # Fill only missing typed fields and keep an explicitly supplied label.
+            upsert_call(db, {**native, "id": "claude:prefixed", "billing_account": "claude:personal",
+                             "billing_provider": "anthropic"})
+            self.assertEqual(tuple(db.execute(
+                "SELECT billing_account, billing_account_label, billing_account_kind "
+                "FROM calls WHERE id='claude:prefixed'").fetchone()), ("personal", "personal", "multi_login"))
+            upsert_call(db, {**native, "id": "claude:explicit", "billing_account_label": "office"})
+            self.assertEqual(tuple(db.execute(
+                "SELECT billing_account, billing_provider, billing_account_label, billing_account_kind "
+                "FROM calls WHERE id='claude:explicit'").fetchone()),
+                ("office", "anthropic", "office", "multi_login"))
+
+            # ingest_opencode omits billing_account; ingest_billing's attribution must survive its next visit.
+            upsert_call(db, {"id": "opencode:paid", "session_id": "ses_paid", "timestamp": 160,
+                             "provider": "openai", "billing_account": "personal",
+                             "billing_provider": "openai", "billing_account_label": "personal",
+                             "billing_account_kind": "multi_login"})
+            upsert_call(db, {"id": "opencode:paid", "session_id": "ses_paid", "timestamp": 160,
+                             "provider": "openai", "output": 7})
+            self.assertEqual(tuple(db.execute(
+                "SELECT billing_account, billing_provider, billing_account_label, billing_account_kind "
+                "FROM calls WHERE id='opencode:paid'").fetchone()),
+                ("personal", "openai", "personal", "multi_login"))
+            upsert_call(db, {"id": "opencode:pending", "session_id": "ses_paid", "timestamp": 170,
+                             "provider": "openai"})
+            self.assertEqual(tuple(db.execute(
+                "SELECT billing_provider, billing_account_label, billing_account_kind "
+                "FROM calls WHERE id='opencode:pending'").fetchone()), ("openai", None, None))
+            upsert_call(db, {"id": "opencode:unknown", "session_id": "ses_paid", "timestamp": 180,
+                             "provider": "openai", "billing_account": None})
+            self.assertEqual(tuple(db.execute(
+                "SELECT billing_provider, billing_account_label, billing_account_kind "
+                "FROM calls WHERE id='opencode:unknown'").fetchone()), ("openai", None, "unattributed"))
+
     def test_registry_form_selects_provider_and_label(self):
-        self.assertEqual(account_terms("chatgpt:work"), [("provider", "openai"), ("billing_account", "work")])
-        self.assertEqual(account_terms("grok:main"), [("provider", "xai"), ("billing_account", "main")])
-        self.assertEqual(account_terms("ledger:go"), [("billing_account", "go")])
-        self.assertEqual(account_terms("personal"), [("billing_account", "personal")])
-        self.assertEqual(account_terms("env:XAI_API_KEY"), [("billing_account", "env:XAI_API_KEY")])
+        self.assertEqual(account_terms("chatgpt:work"),
+                         [("billing_provider", "openai"), ("billing_account_label", "work")])
+        self.assertEqual(account_terms("grok:main"),
+                         [("billing_provider", "xai"), ("billing_account_label", "main")])
+        self.assertEqual(account_terms("ledger:go"), [("billing_account_label", "go")])
+        self.assertEqual(account_terms("personal"), [("billing_account_label", "personal")])
+        self.assertEqual(account_terms("env:XAI_API_KEY"), [("billing_account_label", "env:XAI_API_KEY")])
         self.assertEqual(account_terms(None), [])
         clause, params = where_clause(0, 1, account="chatgpt:personal")
-        self.assertEqual(clause, "timestamp>=? AND timestamp<? AND provider=? AND billing_account=?")
+        self.assertEqual(clause, "timestamp>=? AND timestamp<? AND billing_provider=? AND billing_account_label=?")
         self.assertEqual(params, [0, 1, "openai", "personal"])
 
 

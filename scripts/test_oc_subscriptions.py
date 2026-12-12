@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import os
 import re
@@ -80,6 +81,53 @@ def test_example_loads_and_shows_n_accounts_and_m_credentials():
     assert len(openrouter.credentials) == 2
     assert openrouter.settings["warn_below_usd"] == 50
     assert next(a for a in registry.accounts if a.provider == "kimi").settings["region"] == "global"
+
+
+@pytest.fixture
+def reload_catalog_adapters(tmp_path, monkeypatch):
+    """Import a fresh adapter module against a real private catalog, without changing other tests' module."""
+    import allocator_providers as ap
+
+    data = copy.deepcopy(ap.load_provider_data())
+    original_load = ap.load_provider_data
+    path = tmp_path / "allocator-providers.json"
+
+    def reload(data):
+        path.write_text(json.dumps(data), encoding="utf-8")
+        monkeypatch.setattr(ap, "load_provider_data", lambda source=None: original_load(path if source is None else source))
+        name = "_pb_subscriptions_catalog_reload"
+        spec = importlib.util.spec_from_file_location(name, subs.__file__)
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, name, module)
+        spec.loader.exec_module(module)
+        return module
+
+    return data, reload
+
+
+@pytest.mark.parametrize("credential_kind", ["opencode", "vela", "enrolled"])
+def test_adapter_metadata_follows_a_fresh_catalog_reload(reload_catalog_adapters, credential_kind):
+    data, reload = reload_catalog_adapters
+    data["providers"]["kimi"].update(call_provider="kimi-catalog-test", credential_kind=credential_kind,
+                                     settings_keys=["region", "catalog_only"])
+    fresh = reload(data)
+    adapter = fresh.ADAPTERS["kimi"]
+    assert adapter.credential_kind == credential_kind
+    assert adapter.integration == ("kimi-catalog-test" if credential_kind in ("opencode", "vela") else None)
+    assert adapter.settings == {"region": "global", "catalog_only": None}
+    assert list(fresh.ADAPTERS) == list(subs.ADAPTERS)
+    assert fresh.ADAPTERS["openrouter"].settings == {"warn_below_usd": 50}
+    for provider, current in fresh.ADAPTERS.items():
+        assert set(current.settings) == set(data["providers"][provider]["settings_keys"])
+        assert current.title == subs.ADAPTERS[provider].title
+        assert current.legacy_key == subs.ADAPTERS[provider].legacy_key
+
+
+def test_adapter_defaults_must_be_declared_in_catalog_settings(reload_catalog_adapters):
+    data, reload = reload_catalog_adapters
+    data["providers"]["kimi"]["settings_keys"] = []
+    with pytest.raises(ValueError, match="settings_keys"):
+        reload(data)
 
 
 def test_compatibility_merge_order_origin_and_defaults(tmp_path, monkeypatch):

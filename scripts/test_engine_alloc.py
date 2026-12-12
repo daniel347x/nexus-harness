@@ -165,11 +165,12 @@ def test_openrouter_look_closes_only_its_family(store, monkeypatch, scope, field
     ("opendesign", "opendesign"), ("neon", "neon"), ("openrouter", "openrouter"),
 ])
 def test_emitted_allocator_meter_prefixes_use_shared_canonical_mapping(store, monkeypatch, meter, family):
+    import allocator_providers
     import oc_posture
     import oc_seat_posture
     from engine.alloc.store import FAMILIES
     monkeypatch.setattr(oc_seat_posture, "neon_validation_closed", lambda: None)
-    assert oc_posture.METER_FAMILIES[meter] == family and family in FAMILIES
+    assert allocator_providers.meter_families()[meter] == family and family in FAMILIES
     Allocator(store).record_look("*", hard_accounts=[meter + ":fixture"],
                                  closed_routes={}, watch_accounts=[], look_at=10)
     for program in (P, None):

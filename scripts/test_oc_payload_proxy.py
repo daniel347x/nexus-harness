@@ -70,15 +70,34 @@ class Upstream:
         self.srv.shutdown()
 
 
+def _patch_route(monkeypatch, route_name: str, origin: str):
+    """Point one route at a fake upstream. Routes are data now (config/transport_routes.json), so a test redirects
+    route() for one route id instead of mutating a dict the proxy no longer has."""
+    real = proxy.route
+
+    def patched(path: str):
+        name, real_origin, upstream_path = real(path)
+        return (name, origin, upstream_path) if name == route_name else (name, real_origin, upstream_path)
+
+    monkeypatch.setattr(proxy, "route", patched)
+
+
+def _refusal_kind_fn(route: str):
+    """The per-provider kind function for a route config/transport_routes.json marks `all_errors` (every error read)."""
+    assert proxy._route_refusal_mode(route) == "all_errors", route
+    return {"go": proxy.go_refusal_kind, "ollama": proxy.ollama_refusal_kind,
+            "cmdcode": proxy.cmdcode_refusal_kind, "opendesign": proxy.opendesign_refusal_kind}[route]
+
+
 @pytest.fixture()
 def run_proxy(monkeypatch, tmp_path):
     servers = []
     stores = []
 
     def start(origin: str, **retry):
-        monkeypatch.setitem(proxy.ROUTES, "openrouter", origin)
-        monkeypatch.setattr(proxy, "DEFAULT_UPSTREAM", origin)
-        cfg = dict(proxy.RETRY_DEFAULTS, initial_s=0.05, max_wait_s=0.2, max_retry_after_s=0.3)
+        _patch_route(monkeypatch, "openrouter", origin)
+        _patch_route(monkeypatch, "anthropic", origin)
+        cfg = dict(proxy.FEATURES["retry"], initial_s=0.05, max_wait_s=0.2, max_retry_after_s=0.3)
         cfg.update(retry)
         monkeypatch.setitem(proxy.FEATURES, "retry", cfg)
         monkeypatch.setitem(proxy.FEATURES, "log_summary", False)
@@ -119,31 +138,35 @@ def test_manager_sessions_get_the_1h_ttl_everything_else_keeps_cache_ttl():
                                                                      "cache_control": {"type": "ephemeral"}}]}]}).encode()
     saved = dict(proxy.FEATURES)
     try:
-        proxy.FEATURES.update({"cache_ttl": "5m", "manager_cache_ttl": "1h", "conductor_cache_ttl": "1h"})
-        new, summary = proxy.transform_messages_body(body("Arbitrary reworded prompt"), {"x-oc-agent": "manager"})
-        assert summary["manager"] is True and summary["conductor"] is False and summary["agent"] == "manager"
+        proxy.FEATURES.update({"cache_ttl": "5m", "ttl_by_lifetime_class": {"manager": "1h", "conductor": "1h"}})
+        new, summary = proxy.transform_messages_body(body("Arbitrary reworded prompt"), {"x-oc-lifetime-class": "manager"})
+        assert summary["manager"] is True and summary["conductor"] is False and summary["lifetime_class"] == "manager"
         assert summary["ttl_rewritten"] == "1h"
         assert {b["ttl"] for b in summary["breakpoints"]} == {"1h"}
         assert all(b["cache_control"]["ttl"] == "1h" for b in json.loads(new)["system"])
-        # System text alone never grants manager/conductor 1h TTL without the typed agent header.
-        new, summary = proxy.transform_messages_body(body("# CONVERSATION CONTINUITY AGENT"), {"x-oc-agent": "quick-opus55-high"})
+        # System text alone never grants manager/conductor 1h TTL without the typed lifetime-class header.
+        new, summary = proxy.transform_messages_body(body("# CONVERSATION CONTINUITY AGENT"), {"x-oc-lifetime-class": "job"})
         assert summary["manager"] is False and summary["conductor"] is False
         assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
-        proxy.FEATURES["manager_cache_ttl"] = "off"
-        new, summary = proxy.transform_messages_body(body("reworded"), {"x-oc-agent": "manager"})
+        proxy.FEATURES["ttl_by_lifetime_class"] = {"manager": "5m", "conductor": "1h"}
+        new, summary = proxy.transform_messages_body(body("reworded"), {"x-oc-lifetime-class": "manager"})
         assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
-        # Conductors wait on workers for many minutes: their own 1h exception, keyed on typed agent identity.
-        new, summary = proxy.transform_messages_body(body("Any conductor prompt"), {"x-oc-agent": "conductor"})
-        assert summary["conductor"] is True and summary["manager"] is False and summary["agent"] == "conductor"
+        # Conductors wait on workers for many minutes: their own 1h exception, keyed on typed lifetime class.
+        new, summary = proxy.transform_messages_body(body("Any conductor prompt"), {"x-oc-lifetime-class": "conductor"})
+        assert summary["conductor"] is True and summary["manager"] is False
         assert {b["ttl"] for b in summary["breakpoints"]} == {"1h"}
-        proxy.FEATURES["conductor_cache_ttl"] = "off"
-        new, summary = proxy.transform_messages_body(body("Any conductor prompt"), {"x-oc-agent": "conductor"})
+        proxy.FEATURES["ttl_by_lifetime_class"] = {"manager": "1h"}   # a class with no override keeps cache_ttl
+        new, summary = proxy.transform_messages_body(body("Any conductor prompt"), {"x-oc-lifetime-class": "conductor"})
+        assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
+        # The retired private agent header is logged and stripped, never TTL authority.
+        new, summary = proxy.transform_messages_body(body("reworded"), {"x-oc-agent": "manager"})
+        assert summary["agent"] == "manager" and summary["lifetime_class"] is None
         assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
     finally:
         proxy.FEATURES.clear(); proxy.FEATURES.update(saved)
 
 
-def test_private_agent_header_drives_ttl_and_is_stripped_before_upstream(run_proxy):
+def test_private_headers_drive_ttl_and_are_stripped_before_upstream(run_proxy):
     seen = []
 
     class Capture(BaseHTTPRequestHandler):
@@ -170,12 +193,13 @@ def test_private_agent_header_drives_ttl_and_is_stripped_before_upstream(run_pro
                               "messages": [{"role": "user", "content": "hi"}]}).encode()
         req = urllib.request.Request(
             base + "/v1/messages", data=payload, method="POST",
-            headers={"Content-Type": "application/json", "x-oc-agent": "manager"},
+            headers={"Content-Type": "application/json", "x-oc-lifetime-class": "manager", "x-oc-agent": "manager"},
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             assert resp.status == 200
         assert len(seen) == 1
-        assert "x-oc-agent" not in {k.lower() for k, _ in seen[0]["headers"]}
+        sent_headers = {k.lower() for k, _ in seen[0]["headers"]}
+        assert "x-oc-lifetime-class" not in sent_headers and "x-oc-agent" not in sent_headers
         sent = json.loads(seen[0]["body"])
         assert sent["system"][0]["cache_control"]["ttl"] == "1h"
     finally:
@@ -195,11 +219,11 @@ def test_route_mapping():
                                                                              "/provider/v1/chat/completions")
     assert proxy.route("/opendesign/v1/chat/completions") == ("opendesign", "https://amr-link.open-design.ai",
                                                                          "/v1/chat/completions")
-    assert proxy.route("/v1/messages") == ("anthropic", proxy.DEFAULT_UPSTREAM, "/v1/messages")
+    assert proxy.route("/v1/messages") == ("anthropic", "https://api.anthropic.com", "/v1/messages")
 
 
 def test_every_proxied_provider_in_the_config_has_its_route():
-    """A new provider needs both halves: its config baseURL through the proxy and a ROUTES entry for its prefix.
+    """A new provider needs both halves: its config baseURL through the proxy and a route row for its prefix.
     xai is direct by design: on Dan's Grok subscription OAuth, a quota 429 must reach OpenCode at once, not after the
     proxy's ~25-minute backoff, and OpenCode's own xAI WebSocket transport cannot pass through the proxy."""
     config = json.loads((ROOT / "config" / "opencode.json").read_text(encoding="utf-8"))
@@ -268,7 +292,7 @@ def test_kimi_stop_429_reaches_opencode_at_once_unchanged_with_should_retry_fals
     up = Upstream([429], retry_after="0", error_body=body, error_headers={"x-should-retry": "true"})
     try:
         base = run_proxy(up.origin)
-        monkeypatch.setitem(proxy.ROUTES, "kimi", up.origin)
+        _patch_route(monkeypatch, "kimi", up.origin)
         code, headers, got = post_kimi(base)
         assert code == 429 and len(up.calls) == 1 and got == body
         assert headers.get_all("x-should-retry") == ["false"]                      # the upstream's "true" replaced
@@ -282,7 +306,7 @@ def test_kimi_transient_429_keeps_a_short_backoff_then_passes_unchanged(run_prox
     up = Upstream([429], retry_after="0", error_body=body)
     try:
         base = run_proxy(up.origin, route_max_retries={"kimi": 2})
-        monkeypatch.setitem(proxy.ROUTES, "kimi", up.origin)
+        _patch_route(monkeypatch, "kimi", up.origin)
         code, headers, got = post_kimi(base, session="ses_kimi_busy")
         assert code == 429 and len(up.calls) == 3 and got == body                 # 2 retries, not the general 10
         assert headers.get_all("x-should-retry") is None
@@ -296,7 +320,7 @@ def test_kimi_transient_429_then_success_and_opencodes_user_agent_reaches_moonsh
     up = Upstream([429, 200], retry_after="0", error_body=KIMI_OVERLOAD)
     try:
         base = run_proxy(up.origin)
-        monkeypatch.setitem(proxy.ROUTES, "kimi", up.origin)
+        _patch_route(monkeypatch, "kimi", up.origin)
         code, _, got = post_kimi(base)
         assert code == 200 and b"data: one" in got and up.calls == ["/coding/v1/chat/completions"] * 2
         for seen in up.seen_headers:
@@ -311,7 +335,7 @@ def test_kimi_reply_headers_about_quota_are_logged(run_proxy, monkeypatch):
     records = []
     try:
         base = run_proxy(up.origin)
-        monkeypatch.setitem(proxy.ROUTES, "kimi", up.origin)
+        _patch_route(monkeypatch, "kimi", up.origin)
         monkeypatch.setattr(proxy, "log_line", records.append)
         assert post_kimi(base)[0] == 429
         deadline = time.time() + 5
@@ -386,7 +410,7 @@ def test_zai_stop_429_reaches_opencode_at_once_unchanged_with_should_retry_false
     records = []
     try:
         base = run_proxy(up.origin)
-        monkeypatch.setitem(proxy.ROUTES, "zai", up.origin)
+        _patch_route(monkeypatch, "zai", up.origin)
         monkeypatch.setitem(proxy.FEATURES, "log_summary", True)
         monkeypatch.setattr(proxy, "log_line", records.append)
         code_status, headers, got = post_zai(base)
@@ -407,7 +431,7 @@ def test_zai_transient_429_keeps_a_short_backoff_then_passes_unchanged(run_proxy
     up = Upstream([429], retry_after="0", error_body=body)
     try:
         base = run_proxy(up.origin, route_max_retries={"zai": 2})
-        monkeypatch.setitem(proxy.ROUTES, "zai", up.origin)
+        _patch_route(monkeypatch, "zai", up.origin)
         code, headers, got = post_zai(base, session="ses_zai_busy")
         assert code == 429 and len(up.calls) == 3 and got == body                 # 2 retries, not the general 10
         assert headers.get_all("x-should-retry") is None
@@ -418,7 +442,7 @@ def test_zai_transient_429_keeps_a_short_backoff_then_passes_unchanged(run_proxy
 
 
 def test_zai_default_budget_is_short():
-    assert proxy.RETRY_DEFAULTS["route_max_retries"]["zai"] == 5
+    assert proxy.FEATURES["retry"]["route_max_retries"]["zai"] == 5
 
 
 def test_zai_transient_429_then_success_and_opencodes_user_agent_reaches_zai_unchanged(run_proxy, monkeypatch):
@@ -427,7 +451,7 @@ def test_zai_transient_429_then_success_and_opencodes_user_agent_reaches_zai_unc
     records = []
     try:
         base = run_proxy(up.origin)
-        monkeypatch.setitem(proxy.ROUTES, "zai", up.origin)
+        _patch_route(monkeypatch, "zai", up.origin)
         monkeypatch.setitem(proxy.FEATURES, "log_summary", True)
         monkeypatch.setattr(proxy, "log_line", records.append)
         code, _, got = post_zai(base)
@@ -485,7 +509,7 @@ def test_go_capacity_400_is_retried_like_a_429_then_succeeds(run_proxy, monkeypa
     up = Upstream([400, 400, 200], error_body=GO_CAPACITY.replace(b"after 5 s", b"after 0 s"))
     try:
         base = run_proxy(up.origin)
-        monkeypatch.setitem(proxy.ROUTES, "go", up.origin)
+        _patch_route(monkeypatch, "go", up.origin)
         code, headers, got = post_go(base, session="ses_go_ok")
         assert code == 200 and b"data: one" in got and up.calls == ["/zen/go/v1/chat/completions"] * 3
         assert headers.get_all("x-should-retry") is None
@@ -504,7 +528,7 @@ def test_go_refusal_stops_at_the_time_budget_then_passes_with_should_retry_false
     records = []
     try:
         base = run_proxy(up.origin, route_max_retries={"go": 50}, route_retry_budget_s={"go": 0.6})
-        monkeypatch.setitem(proxy.ROUTES, "go", up.origin)
+        _patch_route(monkeypatch, "go", up.origin)
         monkeypatch.setitem(proxy.FEATURES, "log_summary", True)
         monkeypatch.setattr(proxy, "log_line", records.append)
         t0 = time.time()
@@ -528,7 +552,7 @@ def test_go_usage_limit_reaches_opencode_at_once_with_should_retry_false(run_pro
     records = []
     try:
         base = run_proxy(up.origin)
-        monkeypatch.setitem(proxy.ROUTES, "go", up.origin)
+        _patch_route(monkeypatch, "go", up.origin)
         monkeypatch.setitem(proxy.FEATURES, "log_summary", True)
         monkeypatch.setattr(proxy, "log_line", records.append)
         code, headers, got = post_go(base, session="ses_go_limit")
@@ -547,7 +571,7 @@ def test_go_other_400_is_not_retried_and_passes_unchanged(run_proxy, monkeypatch
     up = Upstream([400], error_body=GO_BAD_REQUEST)
     try:
         base = run_proxy(up.origin)
-        monkeypatch.setitem(proxy.ROUTES, "go", up.origin)
+        _patch_route(monkeypatch, "go", up.origin)
         code, headers, got = post_go(base, session="ses_go_bad")
         assert code == 400 and len(up.calls) == 1 and got == GO_BAD_REQUEST
         assert headers.get_all("x-should-retry") is None
@@ -558,7 +582,7 @@ def test_go_other_400_is_not_retried_and_passes_unchanged(run_proxy, monkeypatch
 def test_go_default_budget_is_about_two_minutes():
     """The defaults on the evidence (#62306): refusals arrive ~10 s after sending and suggest 2-59 s; retrying at 5 s
     cannot win while the cell is busy, so the waits grow. With 10-second refusals the last retry starts by ~115 s."""
-    cfg = proxy.RETRY_DEFAULTS
+    cfg = proxy.FEATURES["retry"]
     assert cfg["route_max_retries"]["go"] == 6 and cfg["route_retry_budget_s"]["go"] == 150
     elapsed, retries = 10.0, 0
     while retries < cfg["route_max_retries"]["go"]:
@@ -602,7 +626,7 @@ OPENDESIGN_EMPTY = b'{"error":{"code":"insufficient_balance","message":"Insuffic
 ])
 def test_new_plan_refusal_kinds_and_codes(route, status, body, kind, code):
     import gzip
-    classify = proxy.ROUTE_ERROR_KIND[route]
+    classify = _refusal_kind_fn(route)
     assert classify(status, body, None) == kind
     assert classify(status, gzip.compress(body), "gzip") == kind
     assert proxy.classify_code(route, kind, status, body, None) == code
@@ -610,14 +634,14 @@ def test_new_plan_refusal_kinds_and_codes(route, status, body, kind, code):
 
 @pytest.mark.parametrize("route", ["ollama", "cmdcode", "opendesign"])
 def test_new_plan_unknown_errors_do_not_invent_account_refusals(route):
-    classify = proxy.ROUTE_ERROR_KIND[route]
+    classify = _refusal_kind_fn(route)
     for body, encoding in ((b"", None), (b"bad gzip", "gzip"), (b"opaque", "br"), (b'{"message":"something new"}', None)):
         assert classify(429, body, encoding) == "other"
         assert proxy.classify_code(route, "other", 429, body, encoding) is None
     assert classify(402, b"", None) == "account_limit"
-    assert route not in proxy.ROUTE_429_KIND
-    assert proxy.RETRY_DEFAULTS["route_max_retries"][route] == 6
-    assert proxy.RETRY_DEFAULTS["route_retry_budget_s"][route] == 150
+    assert proxy._route_refusal_mode(route) != "429_only"
+    assert proxy.FEATURES["retry"]["route_max_retries"][route] == 6
+    assert proxy.FEATURES["retry"]["route_retry_budget_s"][route] == 150
 
 
 def test_opendesign_reset_hint_supports_both_envelopes_offsets_and_bad_dates(monkeypatch):
@@ -656,7 +680,7 @@ def test_new_plan_account_limits_pass_once_unchanged(run_proxy, monkeypatch, rou
     up = Upstream([status], error_body=body, error_headers={"x-should-retry": "true"})
     try:
         base = run_proxy(up.origin)
-        monkeypatch.setitem(proxy.ROUTES, route, up.origin)
+        _patch_route(monkeypatch, route, up.origin)
         code, headers, got = post_plan(base, route)
         assert code == status and got == body and len(up.calls) == 1
         assert headers.get_all("x-should-retry") == ["false"]
@@ -672,7 +696,7 @@ def test_new_plan_capacity_retries_then_relays_and_logs_code(run_proxy, monkeypa
     records = []
     try:
         base = run_proxy(up.origin)
-        monkeypatch.setitem(proxy.ROUTES, route, up.origin)
+        _patch_route(monkeypatch, route, up.origin)
         monkeypatch.setattr(proxy, "log_line", records.append)
         code, _, got = post_plan(base, route)
         assert code == 200 and b"data: one" in got and len(up.calls) == 2
@@ -694,7 +718,7 @@ def test_new_plan_spent_retry_budget_passes_with_no_second_budget(run_proxy, mon
     up = Upstream([status], error_body=body)
     try:
         base = run_proxy(up.origin, route_max_retries={route: 6}, route_retry_budget_s={route: 0})
-        monkeypatch.setitem(proxy.ROUTES, route, up.origin)
+        _patch_route(monkeypatch, route, up.origin)
         code, headers, got = post_plan(base, route)
         assert code == status and got == body and len(up.calls) == 1
         assert headers.get_all("x-should-retry") == ["false"]  # also covers an Ollama reply queued past 150 seconds
@@ -716,7 +740,7 @@ def test_new_plan_config_limits_and_zdr_are_model_scoped():
 
 
 def test_backoff_schedule_and_retry_after():
-    cfg = proxy.RETRY_DEFAULTS
+    cfg = proxy.FEATURES["retry"]
     waits = [proxy.backoff_s(n, cfg, None) for n in range(1, 11)]
     assert waits[:4] == [5, 10, 20, 40] and max(waits) == 300
     assert 1400 < sum(waits) < 1600                      # ≈ 25 minutes in all, well under the one-hour headerTimeout
@@ -844,7 +868,7 @@ def memory_relay(monkeypatch, store, *, chunks=None, write_fail=None, flush_fail
             if flush_fail == self.flushes:
                 raise ConnectionResetError("SENTINEL_SECRET")
     monkeypatch.setattr(proxy, "HTTPConnection", Connection)
-    monkeypatch.setitem(proxy.ROUTES, "openai", "http://127.0.0.1:1")
+    _patch_route(monkeypatch, "openai", "http://127.0.0.1:1")
     monkeypatch.setitem(proxy.FEATURES, "log_summary", False)
     relay = object.__new__(proxy.Relay)
     relay.command = "POST"; relay.path = "/openai/v1/responses"

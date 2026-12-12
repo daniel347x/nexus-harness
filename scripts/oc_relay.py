@@ -1799,11 +1799,12 @@ class Runtime:
     def start_leg(self, agent, socket, program, role) -> str:
         import oc_seat
         import oc_seat_posture as posture
+        from allocator_providers import deepseek_pools
         require_program_hold(program)   # a retired Conductor starts no leg
         row = START_ROWS.get(role, "IMPL.primary")
         if role == "step-down implementer" and program and not posture.disabled():
             family = posture.family_of(posture.model_of_agent(agent), posture.call_families())
-            if family in posture.DEEPSEEK_POOLS:
+            if family in deepseek_pools():
                 closure = posture.closed_families(program)
                 agent, _, _ = oc_seat.worker_seat(agent, program=program, closure=closure, row=row)
         return oc_seat.start_quick(agent=agent, socket=socket, program=program, launcher="oc_relay", row=row)

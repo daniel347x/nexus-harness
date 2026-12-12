@@ -294,7 +294,7 @@ def _estimate(db, counts):
 
 # @beacon[
 #   id=usage-db-horizon@fold,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
 #   comment=Daily 30-day detail fold: one session transaction adds daily totals, deletes detail and advances its sole mark. Preserves exact quota witnesses and the fixed demand derivation, thins old readings to six-hour cell edges, publishes census status and reclaims pages; only the first live pass waits for the App's loaded reader commit.,
 # ]

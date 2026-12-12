@@ -1896,6 +1896,7 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
     Room.allocator read; an unreadable closure refuses the start rather than starting as asked. Unreadable bands warn
     and keep the request unless a known closure requires the old step-down. No new marker or stored helper choice."""
     import oc_seat_posture as posture
+    from allocator_providers import deepseek_pools
     if posture.disabled():
         return agent, model, variant
     families = posture.call_families()
@@ -1906,7 +1907,7 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
     from oc_view_research import company_facing
 
     company = company_facing(program)
-    deepseek = family in posture.DEEPSEEK_POOLS
+    deepseek = family in deepseek_pools()
     closed = family in closure.families
     by_room = deepseek and not model and not company
     if closure.warning:   # the answered read carries no warning; a constructed one is never a licence to start
@@ -2006,10 +2007,12 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
     honouring company-facing RULES['no_chinese'] and skipping unnamed OpenRouter cash; unmapped roles warn and start as
     asked, and no open rung refuses in helper shape. Open families and hot bands start as asked."""
     import oc_seat_posture as posture
+    from allocator_providers import deepseek_pools
     closure = closure or posture.Closure()
     if closure.warning:   # a constructed warning is never a licence to start: the answered read cannot carry one
         raise SystemExit(f"❌ {closure.warning}: no worker seat is started (the program's closure is unreadable).")
     families = posture.call_families()
+    ds_pools = deepseek_pools()
     load_policy = read_policy or posture.read_ladder_policy
     if row in {"RESEARCH.explain", "MGR_TOOL.desk_report"} and not posture.disabled():
         from oc_html import WRITER_AGENT
@@ -2068,7 +2071,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
     origin = f"{program}'s allocator line closes {family} ({', '.join(closure.where[family])}): "
     from oc_view_research import company_facing
     company = company_facing(program)
-    if family in posture.DEEPSEEK_POOLS:
+    if family in ds_pools:
         if company:
             raise SystemExit(f"❌ {origin}{program} is company-facing, so no other DeepSeek pool may be chosen: no worker "
                              "seat is open, nothing started. Name another seat with --agent, or ask your Conductor.")
@@ -2085,9 +2088,9 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
         allowed_cash = (policy["cash_routes"] if policy else frozenset()) | closure.cash_seats()
         rung = posture.step_down(agent, closure.families, ladders, families, model=model, bands=bands,
                                  cash_routes=allowed_cash)
-        if rung is None or rung.family not in posture.DEEPSEEK_POOLS:
+        if rung is None or rung.family not in ds_pools:
             shut = ", ".join(f"{pool} {'closed' if pool in closure.families else 'wall'}"
-                             for pool in sorted(posture.DEEPSEEK_POOLS)
+                             for pool in sorted(ds_pools)
                              if pool in closure.families or (bands or {}).get(pool) == "wall")
             raise SystemExit(f"❌ {origin}no DeepSeek pool on the helpers ladder {source} is open"
                              + (f" ({shut})" if shut else "") + ": no worker seat is open, nothing started. "
