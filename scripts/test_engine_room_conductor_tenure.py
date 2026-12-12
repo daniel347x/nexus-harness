@@ -74,9 +74,10 @@ def room_over(store):
 
 
 def test_room_session_projects_conductor_tenure_across_three_backends():
-    claude, opencode, neon = "cc-bound-070", "ses_bound071", "agy-bound-072"
-    stopped, older = "cc-stopped-085", "ses_older082"
-    presync = "agy-presync-069"
+    claude, opencode, neon = ("cc-00000000-0000-4000-8000-000000000070", "ses_bound071",
+                              "agy-00000000-0000-4000-8000-000000000072")
+    stopped, older = "cc-00000000-0000-4000-8000-000000000085", "ses_older082"
+    presync = "agy-00000000-0000-4000-8000-000000000069"
     stopped_program, presync_program = "[ap:STOP01]", "[ap:PRESYN]"
     rows = [
         session_row(claude, number=70),
@@ -138,7 +139,7 @@ def test_room_session_projects_conductor_tenure_across_three_backends():
 
 
 def test_conductor_fork_never_promoted_and_preserves_base_conductor_n():
-    base, fork = "agy-base-072", "agy-self-fork"
+    base, fork = "agy-00000000-0000-4000-8000-000000000072", "agy-00000000-0000-4000-8000-000000000099"
     rows = [
         session_row(base, kind=None, role="worker", labels={"standing_role": "conductor"}),
         session_row(fork, kind="fork", role="worker", parent=base,
@@ -166,7 +167,9 @@ def test_batch_sessions_reads_program_tenures_once_no_n_plus_one(monkeypatch):
     rows, tenures, expected = [], [], {}
     for p_index, program in enumerate(programs):
         for offset, prefix in enumerate(("cc-", "ses_", "agy-")):
-            number, sid = 70 + offset, f"{prefix}batch{p_index}{offset:02d}"
+            number = 70 + offset
+            sid = (f"{prefix}batch{p_index}{offset:02d}" if prefix == "ses_"
+                   else f"{prefix}00000000-0000-4000-8000-{p_index * 10 + offset:012d}")
             rows.append(session_row(
                 sid, program=program, number=number, kind=None if prefix == "agy-" else "conductor",
                 role="worker" if prefix == "agy-" else "conductor",
@@ -225,7 +228,7 @@ def test_antigravity_wire_role_untouched_and_codebook_workers_stay_workers():
     for n, stamp in enumerate(("RECON_FALLBACK", "IMPL.code", "MGR_TOOL.desk_report", "worker", "helper")):
         kind = "helper" if stamp == "helper" else "desk_report" if stamp == "MGR_TOOL.desk_report" else "worker"
         rows.append(session_row(
-            f"agy-worker-{n}", kind=kind, role=stamp,
+            f"agy-00000000-0000-4000-8000-{n:012d}", kind=kind, role=stamp,
             labels={"row": stamp, "kind": kind, "conductor_n": 72},
         ))
     with closing(make_meta_store(sessions=rows, programs=[{"handle": PROGRAM, "kind": "full"}])) as store:
