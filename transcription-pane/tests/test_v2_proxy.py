@@ -1177,7 +1177,7 @@ async function settle(cond, limit = 60) {
   assert.ok(cardsQueue[0].url.includes('since=i1.1') && cardsQueue[0].url.includes('hold=25'), 'must park with since & hold=25: ' + cardsQueue[0].url);
   assert.equal(app.api.state.claudeManager?.liveState?.primary_turn_open, true, 'app.js must receive busy state');
 
-  // (b) idle
+  // (b) idle — and repeated syncComposerCardWatch() with a fresh arrow closure must NOT abort/re-park same-id hold!
   deliverCard('i1.2', {
     generation: 1, role: 'Manager', lifecycle: 'live', state: 'ready', turnInProgress: false,
     liveState: { state: 'ready', native_session_state: 'idle', primary_turn_open: false, pending_message_uuids: [] },
@@ -1185,6 +1185,12 @@ async function settle(cond, limit = 60) {
   });
   await settle(() => cardsQueue.length === 1);
   assert.equal(app.api.state.claudeManager?.liveState?.primary_turn_open, false, 'app.js must receive idle state');
+  const abortsBeforeSameIdSync = cardsAborted;
+  app.api.syncComposerCardWatch();
+  app.api.syncComposerCardWatch();
+  await flush();
+  assert.equal(cardsAborted, abortsBeforeSameIdSync, 'fresh listener closure for same executionId must not abort parked /api/cards hold');
+  assert.equal(cardsQueue.length, 1, 'same-id syncComposerCardWatch must keep the single parked /api/cards hold');
 
   // (c) closedResumable
   deliverCard('i1.3', {
@@ -1270,6 +1276,537 @@ async function settle(cond, limit = 60) {
 """
         proc = subprocess.run(["node", "-e", node_script, static_dir, tests_dir], capture_output=True, text=True, timeout=20)
         self.assertEqual(proc.returncode, 0, f"Leg 15 Node VM check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+        self.assertIn("OK", proc.stdout)
+
+    def test_leg16_desktop_target_handoff_selection_fences_staleness_and_reply_warm(self):
+        """Leg 16 (Dual Tower #3 Seat A + Seat B production-path proofs):
+        Routes sessions.js <-> real app.js through an async bidirectional postMessage bridge into real
+        app.js handleTargetMessage / opcTargetIntent / acceptClaudeTarget / acceptOpenCodeManager:
+        1. onSelectSession(managerId) & opcCurrentManager.open(managerId) deliver hello -> presence ->
+           {type:'target'} -> ack(applied:true), advance monotonic selectionRevision >= 1, update app.js
+           target authority, and resolve state.pendingTarget to null for Claude, Neon, AND OpenCode.
+        2. Worker and Standing Agent clicks supersede a pending Manager ensureV2HostAuthority lookup,
+           leave app.js target untouched, clear state.target, and pass contextQuery: null to Read Aloud.
+        3. Stale v2HostAuthority on reconnect / :9911 restart receives ack(applied:false, pending:true),
+           evicts the cached authority, and the next Manager click retries with fresh authority even if
+           sessionRef matches.
+        4. Warm completion of forReply host authority refreshes an open desktop Reply destination."""
+        tests_dir = str(PANE_DIR / "tests")
+        static_dir = str(PANE_DIR / "static")
+        node_script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const staticDir = process.argv[1];
+const testsDir = process.argv[2];
+const { pane } = require(path.join(testsDir, 'pane-fixture.cjs'));
+const sessionsHtml = fs.readFileSync(path.join(staticDir, 'sessions.html'), 'utf8');
+const sessionsJs = fs.readFileSync(path.join(staticDir, 'sessions.js'), 'utf8');
+
+function makeEl(id, tag = 'div') {
+  const classes = new Set();
+  const flatten = ns => ns.flatMap(n => (n && n._isFrag) ? n.children : [n]);
+  return {
+    id, tagName: tag.toUpperCase(), dataset: {}, style: {}, hidden: false, textContent: '', innerHTML: '', value: '',
+    checked: false, disabled: false, children: [],
+    classList: {
+      add: (...cs) => cs.forEach(c => classes.add(c)),
+      remove: (...cs) => cs.forEach(c => classes.delete(c)),
+      toggle: (c, v) => v === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (v ? classes.add(c) : classes.delete(c)),
+      contains: c => classes.has(c),
+    },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    addEventListener() {},
+    removeEventListener() {},
+    append(...ns) { this.children.push(...flatten(ns)); },
+    replaceChildren(...ns) { this.children = flatten(ns); },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    closest: () => null,
+    getBoundingClientRect: () => ({ top: 0, bottom: 100, left: 0, right: 100, width: 100, height: 100 }),
+    focus() {},
+  };
+}
+
+const flush = () => new Promise(r => setImmediate(r));
+async function settle(cond, label = 'condition', limit = 120) {
+  for (let i = 0; i < limit; i++) {
+    if (cond()) return;
+    await flush();
+  }
+  throw new Error('condition not reached: ' + label);
+}
+
+(async () => {
+  const ORIGIN = 'http://127.0.0.1:9911';
+  const ref = c => c.repeat(32);
+
+  const claudeOldUuid = '11111111-1111-4111-8111-111111111111';
+  const claudeCurUuid = '22222222-2222-4222-8222-222222222222';
+  const neonUuid = '33333333-3333-4333-8333-333333333333';
+  const slowMgrUuid = '44444444-4444-4444-8444-444444444444';
+  const workerUuid = '55555555-5555-4555-8555-555555555555';
+  const standingNeonUuid = '66666666-6666-4666-8666-666666666666';
+
+  const claudeOldExec = 'cc-' + claudeOldUuid;
+  const claudeCurExec = 'cc-' + claudeCurUuid;
+  const neonExec = 'agy-' + neonUuid;
+  const slowMgrExec = 'cc-' + slowMgrUuid;
+  const workerExec = 'cc-' + workerUuid;
+  const standingNeonExec = 'agy-' + standingNeonUuid;
+  const ocMgrId = 'ses_mgr00000001';
+
+  const claudeOldRef = ref('A');
+  const claudeCurRefV1 = ref('B');
+  const claudeCurRefV2 = ref('C');
+  const neonRef = ref('N');
+  const slowMgrRef = ref('W');
+  const sharedSessRef = ref('R');
+
+  const storeRef = ref('S');
+  const scopeRef = ref('P');
+
+  const hostRecords = new Map([
+    [claudeOldExec, { backend: 'claude', executionId: claudeOldExec, uuid: claudeOldUuid, generation: 1, title: 'Manager-Session-402', targetRef: claudeOldRef, sessionRef: ref('J'), scopeRef }],
+    [claudeCurExec, { backend: 'claude', executionId: claudeCurExec, uuid: claudeCurUuid, generation: 2, title: 'Manager-Session-403', targetRef: claudeCurRefV1, sessionRef: sharedSessRef, scopeRef }],
+    [neonExec, { backend: 'antigravity', executionId: neonExec, uuid: neonUuid, generation: 1, title: 'Manager-Session-404', targetRef: neonRef, sessionRef: ref('K'), scopeRef }],
+    [slowMgrExec, { backend: 'claude', executionId: slowMgrExec, uuid: slowMgrUuid, generation: 1, title: 'Manager-Session-405', targetRef: slowMgrRef, sessionRef: ref('Q'), scopeRef }],
+  ]);
+
+  function makeAuthorityPayload(rec) {
+    const isAgy = rec.backend === 'antigravity';
+    return {
+      schemaVersion: 1,
+      status: 'authority',
+      backend: rec.backend,
+      executionId: rec.executionId,
+      generation: rec.generation,
+      targetRef: rec.targetRef,
+      storeRef,
+      sessionRef: rec.sessionRef,
+      scopeRef: rec.scopeRef,
+      targetInfo: {
+        schemaVersion: 1,
+        backend: rec.backend,
+        targetRef: rec.targetRef,
+        storeRef,
+        sessionRef: rec.sessionRef,
+        scopeRef: rec.scopeRef,
+        leafRef: null,
+        fileEpoch: null,
+        uuid: rec.uuid,
+        leafUuid: null,
+        contextIdentity: null,
+        status: 'authority',
+        scope: 'main',
+        source: 'host',
+        executionId: rec.executionId,
+        generation: rec.generation,
+        role: 'Manager',
+        cwd: '/tmp',
+        title: rec.title,
+        lifecycle: 'live',
+        archived: false,
+        successor: null,
+        capabilities: { nativeInput: true, controls: !isAgy, reconnect: false },
+      },
+    };
+  }
+
+  function makeOpenCodePayload(sid) {
+    return {
+      schemaVersion: 1,
+      backend: 'opencode',
+      sessionId: sid,
+      title: 'Manager-Session-406',
+      directory: '/tmp',
+      target: { backend: 'opencode', sessionId: sid, witness: 'a'.repeat(64) },
+      capabilities: { send: true, control: true, context: true },
+    };
+  }
+
+  const staleTargetRefs = new Set();
+  const deferredByExec = new Map(); // execId -> [{ resolve }]
+
+  // Real parent app.js fixture with live /api/claude/target and /api/opencode/manager validation.
+  const app = pane();
+  app.ctx.origin = ORIGIN;
+  app.ctx.location = { origin: ORIGIN };
+  app.api.state.editorId = 'editor-leg16-1';
+  app.api.state.backend = 'claude';
+  app.api.state.claudeTarget = makeAuthorityPayload(hostRecords.get(claudeOldExec)).targetInfo;
+  app.api.state.claudeTargetHint = app.api.state.claudeTarget;
+
+  app.ctx.fetch = async (url) => {
+    const u = String(url);
+    if (u.startsWith('/api/claude/target?')) {
+      const q = new URLSearchParams(u.split('?')[1]);
+      const tref = q.get('targetRef');
+      if (tref) {
+        if (staleTargetRefs.has(tref)) {
+          return { ok: false, status: 409, text: async () => JSON.stringify({ status: 'stale', error: 'stale handle' }) };
+        }
+        const rec = [...hostRecords.values()].find(r => r.targetRef === tref);
+        if (!rec) return { ok: false, status: 409, text: async () => JSON.stringify({ status: 'stale', error: 'unknown targetRef' }) };
+        return { ok: true, status: 200, text: async () => JSON.stringify(makeAuthorityPayload(rec)) };
+      }
+    }
+    if (u.startsWith('/api/opencode/manager?')) {
+      const sid = new URLSearchParams(u.split('?')[1]).get('id');
+      return { ok: true, status: 200, json: async () => makeOpenCodePayload(sid) };
+    }
+    if (u.startsWith('/api/opencode/manager-models?')) {
+      return { ok: true, status: 200, json: async () => ({ schemaVersion: 1, backend: 'opencode', models: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => JSON.stringify({ ok: true }) };
+  };
+
+  // Real sessions.js sandbox wired bidirectionally to app.js via async postMessage.
+  const byId = new Map();
+  for (const m of sessionsHtml.matchAll(/\bid="([^"]+)"/g)) byId.set(m[1], makeEl(m[1]));
+  const winListeners = new Map();
+  const childToParent = [];
+  const parentToChild = [];
+  const intentLog = [];
+  const readAloudCalls = [];
+  const targetExecFetches = [];
+  let managers = [];
+  const managerListeners = [];
+  let replyRefreshes = 0;
+  let replyPairOnRefresh = null;
+  let replyWatchTarget = null;
+  let convSessions = [];
+  let stConvOpts = null;
+  let stProgOpts = null;
+
+  function emitManagers(next) {
+    managers = next;
+    for (const fn of managerListeners) fn({ type: 'managers', managers });
+  }
+
+  let sandbox;
+  const parentProxy = {
+    opcTargetIntent(intent) {
+      const ok = app.ctx.opcTargetIntent(intent);
+      intentLog.push({ ...intent, ok });
+      return ok;
+    },
+    postMessage(msg, targetOrigin) {
+      childToParent.push(msg);
+      setImmediate(() => {
+        void app.api.handleTargetMessage({ data: msg, source: sandbox, origin: targetOrigin || ORIGIN });
+      });
+    },
+    opcToolInspector: { held: () => null },
+    opcReply: {
+      refreshDestination() {
+        replyRefreshes++;
+        if (replyWatchTarget) replyPairOnRefresh = sandbox.opcCurrentManager.read(replyWatchTarget, true);
+      },
+    },
+  };
+
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    documentElement: makeEl('html', 'html'),
+    body: makeEl('body', 'body'),
+    getElementById: id => byId.get(id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: tag => makeEl('', tag),
+    createDocumentFragment: () => ({ _isFrag: true, children: [], append(...ns) { this.children.push(...ns); } }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  sandbox = {
+    console, URL, URLSearchParams, AbortController, TextDecoder, TextEncoder, Map, Set, Promise, Date, Math, JSON, Error, RegExp, Object, Array, Number, String, Boolean,
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {},
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: { search: '', pathname: '/sessions.html', origin: ORIGIN, href: ORIGIN + '/sessions.html' },
+    origin: ORIGIN,
+    document: doc,
+    frameElement: { id: 'claude-sessions-frame', closest: () => null },
+    parent: parentProxy,
+    addEventListener(type, fn, opts) { (winListeners.get(type) || winListeners.set(type, []).get(type)).push({ fn, opts }); },
+    removeEventListener() {},
+    postMessage(msg, targetOrigin) {
+      parentToChild.push(msg);
+      setImmediate(() => {
+        for (const h of (winListeners.get('message') || [])) {
+          h.fn({ data: msg, source: parentProxy, origin: targetOrigin || ORIGIN });
+        }
+      });
+    },
+    opcNoteEditor: { configure() {}, open() { return true; } },
+    opcReadAloud: { open(opts) { readAloudCalls.push(opts); return true; } },
+    opcV2Marks: {
+      createMarksClient() {
+        return {
+          fetchJson: async () => ({ ok: true }),
+          fetchManagers: async () => ({ ok: true, managers }),
+          getManagers: () => managers,
+          postMark: async () => ({ ok: true }),
+          subscribe(fn) { managerListeners.push(fn); return () => {}; },
+          destroy() {},
+        };
+      },
+    },
+    opcV2Programs: {
+      mountV2Programs(_h, opts) {
+        stProgOpts = opts;
+        return { setActiveSession() {}, setVisible() {}, revealSession() { return true; }, refresh() {}, getState() { return { programs: [] }; }, destroy() {} };
+      },
+    },
+    opcV2Conversation: {
+      mountV2Conversation(_h, opts) {
+        stConvOpts = opts;
+        return { setSession(id) { convSessions.push(id); }, setStatus() {}, jumpToTurn() {}, jumpLatest() {}, destroy() {} };
+      },
+    },
+    opcV2Rounds: {
+      mountV2Rounds() { return { setSession() {}, setVisible() {}, destroy() {} }; },
+    },
+    fetch(url, options = {}) {
+      const u = String(url);
+      if (u.startsWith('/api/claude/target?')) {
+        const execId = new URLSearchParams(u.split('?')[1]).get('executionId');
+        targetExecFetches.push(execId);
+        if (deferredByExec.has(execId)) {
+          return new Promise(resolve => {
+            deferredByExec.get(execId).push(() => {
+              const rec = hostRecords.get(execId);
+              resolve(rec
+                ? { ok: true, status: 200, text: async () => JSON.stringify(makeAuthorityPayload(rec)) }
+                : { ok: false, status: 409, text: async () => JSON.stringify({ status: 'stale', error: 'stale' }) });
+            });
+          });
+        }
+        const rec = hostRecords.get(execId);
+        if (!rec) return Promise.resolve({ ok: false, status: 409, text: async () => JSON.stringify({ status: 'stale', error: 'stale' }) });
+        return Promise.resolve({ ok: true, status: 200, text: async () => JSON.stringify(makeAuthorityPayload(rec)) });
+      }
+      if (u.startsWith('/api/opencode/manager?')) {
+        const sid = new URLSearchParams(u.split('?')[1]).get('id');
+        return Promise.resolve({ ok: true, status: 200, text: async () => JSON.stringify(makeOpenCodePayload(sid)) });
+      }
+      if (u.startsWith('/api/cards?')) {
+        return new Promise((_resolve, reject) => {
+          options.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true });
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) });
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  doc.defaultView = sandbox;
+  app.el('claude-sessions-frame').contentWindow = sandbox;
+
+  vm.runInNewContext(sessionsJs, sandbox, { filename: 'sessions.js' });
+  await flush();
+
+  emitManagers([
+    { id: claudeCurExec, runtime: 'claude', is_primary: true, state: 'open', generation: 2, display_name: 'Manager-Session-403' },
+    { id: claudeOldExec, runtime: 'claude', is_primary: false, state: 'open', generation: 1, display_name: 'Manager-Session-402' },
+    { id: neonExec, runtime: 'antigravity', is_primary: false, state: 'open', generation: 1, display_name: 'Manager-Session-404' },
+    { id: slowMgrExec, runtime: 'claude', is_primary: false, state: 'open', generation: 1, display_name: 'Manager-Session-405' },
+    { id: ocMgrId, runtime: 'opencode', is_primary: false, state: 'open', display_name: 'Manager-Session-406' },
+  ]);
+  await settle(() => targetExecFetches.includes(claudeCurExec), 'prefetch claudeCurExec');
+
+  let prevRev = 0;
+  function assertHandshake(c2pStart, p2cStart, intentStart, expectedTargetCheck, label) {
+    const intents = intentLog.slice(intentStart);
+    assert.ok(intents.length >= 1, label + ': opcTargetIntent must be called');
+    const lastIntent = intents.at(-1);
+    assert.equal(lastIntent.ok, true, label + ': opcTargetIntent must return true');
+    assert.ok(lastIntent.selectionRevision >= 1 && lastIntent.selectionRevision > prevRev,
+      `${label}: selectionRevision must advance monotonically (${prevRev} -> ${lastIntent.selectionRevision})`);
+    prevRev = lastIntent.selectionRevision;
+
+    const sent = childToParent.slice(c2pStart);
+    const recvd = parentToChild.slice(p2cStart);
+    assert.ok(sent.some(m => m.type === 'hello'), label + ': must post hello');
+    assert.ok(recvd.some(m => m.type === 'presence'), label + ': must receive presence');
+    const targetMsg = sent.find(m => m.type === 'target');
+    assert.ok(targetMsg, label + ': must post {type:"target"} after presence');
+    expectedTargetCheck(targetMsg);
+    const ackMsg = recvd.find(m => m.type === 'ack' && m.actionId === targetMsg.actionId);
+    assert.ok(ackMsg && ackMsg.applied === true, label + ': must receive ack(applied:true), got ' + JSON.stringify(ackMsg));
+    assert.equal(app.api.state.pendingTarget, null, label + ': app.js state.pendingTarget must resolve to null');
+  }
+
+  // ---- 1a. onSelectSession: Claude Manager
+  let c2p = childToParent.length, p2c = parentToChild.length, il = intentLog.length;
+  stConvOpts.callbacks.onSelectSession(claudeCurExec);
+  await settle(() => app.api.state.claudeTarget?.targetRef === claudeCurRefV1 && app.api.state.pendingTarget === null &&
+    parentToChild.slice(p2c).some(m => m.type === 'ack' && m.applied === true), 'onSelectSession claude');
+  assertHandshake(c2p, p2c, il, m => assert.equal(m.targetRef, claudeCurRefV1), 'onSelectSession(claude)');
+  assert.equal(app.api.state.claudeTarget.executionId, claudeCurExec);
+
+  // ---- 1b. onSelectSession: Neon Manager
+  c2p = childToParent.length; p2c = parentToChild.length; il = intentLog.length;
+  stProgOpts.callbacks.onSelectSession(neonExec);
+  await settle(() => app.api.state.claudeTarget?.targetRef === neonRef && app.api.state.pendingTarget === null &&
+    parentToChild.slice(p2c).some(m => m.type === 'ack' && m.applied === true), 'onSelectSession neon');
+  assertHandshake(c2p, p2c, il, m => { assert.equal(m.targetRef, neonRef); assert.equal(m.backend, 'antigravity'); }, 'onSelectSession(neon)');
+  assert.equal(app.api.state.claudeTarget.backend, 'antigravity');
+  assert.equal(app.api.state.claudeTarget.executionId, neonExec);
+
+  // ---- 1c. onSelectSession: OpenCode Manager
+  c2p = childToParent.length; p2c = parentToChild.length; il = intentLog.length;
+  stConvOpts.callbacks.onSelectSession(ocMgrId);
+  await settle(() => app.api.state.ocManagerTarget?.sessionId === ocMgrId && app.api.state.pendingTarget === null &&
+    parentToChild.slice(p2c).some(m => m.type === 'ack' && m.applied === true), 'onSelectSession opencode');
+  assertHandshake(c2p, p2c, il, m => { assert.equal(m.backend, 'opencode'); assert.equal(m.sessionId, ocMgrId); }, 'onSelectSession(opencode)');
+
+  // ---- 2a. opcCurrentManager.open: Claude Manager
+  c2p = childToParent.length; p2c = parentToChild.length; il = intentLog.length;
+  assert.equal(sandbox.opcCurrentManager.open(claudeCurExec), true, 'openCurrentManager(claude) must return true synchronously');
+  assert.equal(app.api.state.pendingTarget?.target?.targetRef, claudeCurRefV1, 'pendingTarget must be set synchronously for claude');
+  await settle(() => app.api.state.claudeTarget?.targetRef === claudeCurRefV1 && app.api.state.pendingTarget === null &&
+    parentToChild.slice(p2c).some(m => m.type === 'ack' && m.applied === true), 'openCurrentManager claude');
+  assertHandshake(c2p, p2c, il, m => assert.equal(m.targetRef, claudeCurRefV1), 'opcCurrentManager.open(claude)');
+
+  // ---- 2b. opcCurrentManager.open: Neon Manager
+  emitManagers([
+    { id: neonExec, runtime: 'antigravity', is_primary: true, state: 'open', generation: 1, display_name: 'Manager-Session-404' },
+    { id: claudeCurExec, runtime: 'claude', is_primary: false, state: 'open', generation: 2, display_name: 'Manager-Session-403' },
+    { id: claudeOldExec, runtime: 'claude', is_primary: false, state: 'open', generation: 1, display_name: 'Manager-Session-402' },
+    { id: slowMgrExec, runtime: 'claude', is_primary: false, state: 'open', generation: 1, display_name: 'Manager-Session-405' },
+    { id: ocMgrId, runtime: 'opencode', is_primary: false, state: 'open', display_name: 'Manager-Session-406' },
+  ]);
+  c2p = childToParent.length; p2c = parentToChild.length; il = intentLog.length;
+  assert.equal(sandbox.opcCurrentManager.open(neonExec), true, 'openCurrentManager(neon) must return true synchronously');
+  assert.equal(app.api.state.pendingTarget?.target?.targetRef, neonRef, 'pendingTarget must be set synchronously for neon');
+  await settle(() => app.api.state.claudeTarget?.targetRef === neonRef && app.api.state.pendingTarget === null &&
+    parentToChild.slice(p2c).some(m => m.type === 'ack' && m.applied === true), 'openCurrentManager neon');
+  assertHandshake(c2p, p2c, il, m => { assert.equal(m.targetRef, neonRef); assert.equal(m.backend, 'antigravity'); }, 'opcCurrentManager.open(neon)');
+
+  // ---- 2c. opcCurrentManager.open: OpenCode Manager
+  emitManagers([
+    { id: ocMgrId, runtime: 'opencode', is_primary: true, state: 'open', display_name: 'Manager-Session-406' },
+    { id: claudeCurExec, runtime: 'claude', is_primary: false, state: 'open', generation: 2, display_name: 'Manager-Session-403' },
+    { id: claudeOldExec, runtime: 'claude', is_primary: false, state: 'open', generation: 1, display_name: 'Manager-Session-402' },
+    { id: neonExec, runtime: 'antigravity', is_primary: false, state: 'open', generation: 1, display_name: 'Manager-Session-404' },
+    { id: slowMgrExec, runtime: 'claude', is_primary: false, state: 'open', generation: 1, display_name: 'Manager-Session-405' },
+  ]);
+  c2p = childToParent.length; p2c = parentToChild.length; il = intentLog.length;
+  assert.equal(sandbox.opcCurrentManager.open(ocMgrId), true, 'openCurrentManager(opencode) must return true synchronously');
+  assert.equal(app.api.state.pendingTarget?.target?.sessionId, ocMgrId, 'pendingTarget must be set synchronously for opencode');
+  await settle(() => app.api.state.ocManagerTarget?.sessionId === ocMgrId && app.api.state.pendingTarget === null &&
+    parentToChild.slice(p2c).some(m => m.type === 'ack' && m.applied === true), 'openCurrentManager opencode');
+  assertHandshake(c2p, p2c, il, m => { assert.equal(m.backend, 'opencode'); assert.equal(m.sessionId, ocMgrId); }, 'opcCurrentManager.open(opencode)');
+
+  // Restore Claude Manager as active so state.target is populated before worker/Standing Agent fence checks.
+  emitManagers([
+    { id: claudeCurExec, runtime: 'claude', is_primary: true, state: 'open', generation: 2, display_name: 'Manager-Session-403' },
+    { id: claudeOldExec, runtime: 'claude', is_primary: false, state: 'open', generation: 1, display_name: 'Manager-Session-402' },
+    { id: neonExec, runtime: 'antigravity', is_primary: false, state: 'open', generation: 1, display_name: 'Manager-Session-404' },
+    { id: slowMgrExec, runtime: 'claude', is_primary: false, state: 'open', generation: 1, display_name: 'Manager-Session-405' },
+  ]);
+  c2p = childToParent.length; p2c = parentToChild.length; il = intentLog.length;
+  stConvOpts.callbacks.onSelectSession(claudeCurExec);
+  await settle(() => app.api.state.claudeTarget?.targetRef === claudeCurRefV1 && app.api.state.pendingTarget === null &&
+    parentToChild.slice(p2c).some(m => m.type === 'ack' && m.applied === true), 'reselect claude before worker race');
+  assertHandshake(c2p, p2c, il, m => assert.equal(m.targetRef, claudeCurRefV1), 'reselect claude');
+
+  // Read aloud on the active Claude Manager's OWN turn forwards its targetRef; a turn from another session gets null.
+  stConvOpts.callbacks.onReadAloud({ session_id: claudeCurExec, subject: 'turn:' + claudeCurExec + '@m1', role: 'assistant', text: 'Manager own reply' });
+  assert.deepEqual({ ...readAloudCalls.at(-1).contextQuery }, { backend: 'claude', targetRef: claudeCurRefV1 });
+  stConvOpts.callbacks.onReadAloud({ session_id: claudeOldExec, subject: 'turn:' + claudeOldExec + '@m1', role: 'assistant', text: 'Other Manager turn from Rounds All' });
+  assert.equal(readAloudCalls.at(-1).contextQuery, null, 'read-aloud for another session must not borrow current Manager targetRef');
+
+  // ---- 3a. Worker click after a pending Manager click wins; late Manager resolution ignored; Read Aloud carries no targetRef
+  deferredByExec.set(slowMgrExec, []);
+  const intentsBeforeRace = intentLog.length, c2pBeforeRace = childToParent.length;
+  stProgOpts.callbacks.onSelectSession(slowMgrExec);
+  await settle(() => deferredByExec.get(slowMgrExec).length === 1, 'slowMgr fetch in flight');
+  stProgOpts.callbacks.onSelectSession(workerExec);
+  assert.equal(convSessions.at(-1), workerExec);
+  // Resolve the earlier Manager authority fetch late.
+  deferredByExec.get(slowMgrExec).shift()();
+  await flush(); await flush();
+  assert.equal(intentLog.length, intentsBeforeRace, 'late Manager resolution must not call opcTargetIntent after worker click');
+  assert.equal(childToParent.length, c2pBeforeRace, 'late Manager resolution must not post hello/target after worker click');
+  assert.equal(app.api.state.claudeTarget.targetRef, claudeCurRefV1, 'app.js target must stay untouched by superseded Manager click');
+  assert.equal(convSessions.at(-1), workerExec, 'V2 selection must stay on worker');
+  stConvOpts.callbacks.onReadAloud({ session_id: workerExec, subject: 'turn:' + workerExec + '@m1', role: 'assistant', text: 'Worker turn text' });
+  assert.equal(readAloudCalls.at(-1).contextQuery, null, 'worker read-aloud must carry no prior Manager targetRef');
+
+  // ---- 3b. Standing Agent (readOnly:true) click after a pending Manager click wins; Read Aloud carries no targetRef
+  const intentsBeforeSA = intentLog.length, c2pBeforeSA = childToParent.length;
+  const slowMgr2Uuid = '77777777-7777-4777-8777-777777777777';
+  const slowMgr2Exec = 'cc-' + slowMgr2Uuid;
+  hostRecords.set(slowMgr2Exec, { backend: 'claude', executionId: slowMgr2Exec, uuid: slowMgr2Uuid, generation: 1, title: 'Manager-Session-407', targetRef: ref('Z'), sessionRef: ref('Y'), scopeRef });
+  emitManagers([
+    ...managers,
+    { id: slowMgr2Exec, runtime: 'claude', is_primary: false, state: 'open', generation: 1, display_name: 'Manager-Session-407' },
+  ]);
+  deferredByExec.set(slowMgr2Exec, []);
+  stProgOpts.callbacks.onSelectSession(slowMgr2Exec);
+  await settle(() => deferredByExec.get(slowMgr2Exec).length === 1, 'slowMgr2 fetch in flight');
+  sandbox.opcSidebar.openRunning('s:' + standingNeonExec);
+  assert.equal(convSessions.at(-1), standingNeonExec);
+  deferredByExec.get(slowMgr2Exec).shift()();
+  await flush(); await flush();
+  assert.equal(intentLog.length, intentsBeforeSA, 'late Manager resolution must not call opcTargetIntent after Standing Agent click');
+  assert.equal(childToParent.length, c2pBeforeSA, 'late Manager resolution must not post hello/target after Standing Agent click');
+  assert.equal(convSessions.at(-1), standingNeonExec, 'V2 selection must stay on Standing Agent');
+  stConvOpts.callbacks.onReadAloud({ session_id: standingNeonExec, subject: 'turn:' + standingNeonExec + '@m1', role: 'assistant', text: 'Standing Agent turn text' });
+  assert.equal(readAloudCalls.at(-1).contextQuery, null, 'Standing Agent read-aloud must never leak prior Claude targetRef');
+
+  // ---- 4. Seat B Q3a: reconnect / :9911 restart -> stale targetRef -> ack(applied:false, pending:true) -> next click retries with fresh authority (even with same sessionRef)
+  // First click claudeCurExec while its cached targetRef (claudeCurRefV1) has just become stale on :9911,
+  // and the server has minted claudeCurRefV2 (same sessionRef, generation 3) for the next authority lookup.
+  staleTargetRefs.add(claudeCurRefV1);
+  hostRecords.set(claudeCurExec, {
+    backend: 'claude', executionId: claudeCurExec, uuid: claudeCurUuid, generation: 3,
+    title: 'Manager-Session-403', targetRef: claudeCurRefV2, sessionRef: sharedSessRef, scopeRef,
+  });
+  // Click claudeCurExec (cache still holds claudeCurRefV1, state.session is standingNeonExec so cache is used initially) -> app.js rejects claudeCurRefV1 with ack(applied:false, pending:true).
+  c2p = childToParent.length; p2c = parentToChild.length; il = intentLog.length;
+  stConvOpts.callbacks.onSelectSession(claudeCurExec);
+  await settle(() => parentToChild.slice(p2c).some(m => m.type === 'ack' && m.applied === false && m.pending === true), 'pending:true ack on stale targetRef');
+  assert.ok(app.api.state.pendingTarget?.retry, 'app.js must hold retry on automatic stale target');
+
+  // Re-click the SAME Manager: cache was deleted on pending:true ack (and re-click forces refresh),
+  // browse runs even though sessionRef matches sharedSessRef, and fresh claudeCurRefV2 is applied cleanly!
+  const fetchesBeforeRetry = targetExecFetches.filter(id => id === claudeCurExec).length;
+  c2p = childToParent.length; p2c = parentToChild.length; il = intentLog.length;
+  stConvOpts.callbacks.onSelectSession(claudeCurExec);
+  await settle(() => app.api.state.claudeTarget?.targetRef === claudeCurRefV2 && app.api.state.pendingTarget === null &&
+    parentToChild.slice(p2c).some(m => m.type === 'ack' && m.applied === true), 'fresh authority applied on retry click');
+  assert.ok(targetExecFetches.filter(id => id === claudeCurExec).length > fetchesBeforeRetry, 'retry click must re-fetch /api/claude/target?executionId=');
+  assertHandshake(c2p, p2c, il, m => assert.equal(m.targetRef, claudeCurRefV2), 'retry after stale pending ack');
+  assert.equal(app.api.state.claudeTarget.generation, 3);
+
+  // ---- 5. Seat B Q3b: warm completion of forReply lookup refreshes an open desktop Reply destination
+  deferredByExec.set(claudeOldExec, []);
+  replyWatchTarget = { executionId: claudeOldExec };
+  replyPairOnRefresh = null;
+  const refreshesBeforeWarm = replyRefreshes;
+  assert.equal(sandbox.opcCurrentManager.read({ executionId: claudeOldExec }, true), null, 'cold forReply read returns null while warming');
+  await settle(() => deferredByExec.get(claudeOldExec).length === 1, 'forReply warm fetch in flight');
+  assert.equal(replyRefreshes, refreshesBeforeWarm, 'refreshDestination must not fire before warm resolves');
+  deferredByExec.get(claudeOldExec).shift()();
+  await settle(() => replyRefreshes > refreshesBeforeWarm, 'refreshDestination fired on warm completion');
+  assert.equal(replyPairOnRefresh?.here?.row?.targetRef, claudeOldRef, 'open Reply must see warmed older Manager on refresh');
+  assert.equal(replyPairOnRefresh?.current?.row?.targetRef, claudeCurRefV2, 'open Reply must see fresh current Manager on refresh');
+
+  sandbox.opcDesktopView.watchComposer(null, null);
+  await flush();
+  process.stdout.write('OK\n');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(["node", "-e", node_script, static_dir, tests_dir], capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, f"Leg 16 Node VM check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
         self.assertIn("OK", proc.stdout)
 
 

@@ -31,12 +31,23 @@
       const attached = new Map();
       const begin = (kind = 'view') => { seq++; if (kind === 'manager') rev++; lastPressAt = Date.now(); return { id: seq, kind, selectionRevision: rev, at: lastPressAt }; };
       const current = intent => !intent || intent.id === seq;
-      const openTarget = async (target, { readOnly = false, intent = null, manager = false } = {}) => {
+      const openTarget = async (target, { readOnly = false, intent = null, manager = false, reload = false } = {}) => {
         const useIntent = intent || begin(manager ? 'manager' : 'view');
         if (!current(useIntent)) return { outcome: 'superseded', intent: useIntent };
-        if (manager && targetOwner?.choose) targetOwner.choose({ target, intent: useIntent, selectionRevision: useIntent.selectionRevision });
-        const out = await present?.({ phase: 'open', target, readOnly, intent: useIntent });
-        if (manager && current(useIntent) && targetOwner?.settle) targetOwner.settle({ target, intent: useIntent });
+        let selectionRevision = useIntent.selectionRevision;
+        if (manager && (!Number.isSafeInteger(selectionRevision) || selectionRevision < 1 || useIntent.kind !== 'manager')) {
+          rev++;
+          selectionRevision = rev;
+          useIntent.selectionRevision = selectionRevision;
+        }
+        const opening = present?.({ phase: 'open', target, readOnly, intent: useIntent, reload });
+        if (manager && current(useIntent) && targetOwner?.choose) {
+          targetOwner.choose({ target, intent: useIntent, selectionRevision });
+        }
+        const out = await opening;
+        if (manager && current(useIntent) && (!out || out.outcome !== 'superseded') && targetOwner?.settle) {
+          targetOwner.settle({ target, intent: useIntent, selectionRevision });
+        }
         return out ?? { outcome: 'presented', intent: useIntent };
       };
       return {
@@ -63,7 +74,7 @@
   });
   // This tab's last accepted Inspect and the conversation it was clicked in (sessionStorage: survives a reload, not the tab).
   const HELD_CALL = 'pane_tool_held';
-  const CARDS_HOLD_SECONDS = 25, CARDS_TIMEOUT_MS = 35000;
+  const CARDS_HOLD_SECONDS = 25, CARDS_TIMEOUT_MS = 35000, V2_HOST_AUTHORITY_TTL_MS = 30000;
 
   const ref = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
   const bytes = value => new TextEncoder().encode(value).length;
@@ -90,6 +101,9 @@
     let v2MarksClient = null, v2ProgramsCtrl = null, v2ConvCtrl = null, v2RoundsCtrl = null, v2BootTimer = null;
     const v2HostAuthority = new Map();
     const v2HostAuthorityInFlight = new Map();
+    const v2HostAuthorityLatest = new Map();
+    let v2HostAuthoritySeq = 0;
+    const replyWarming = new Set();
     const view = doc.defaultView, parentEditor = view?.frameElement?.id === 'claude-sessions-frame' && view.parent !== view ? view.parent : null;
     const origin = view?.origin || view?.location?.origin;
 
@@ -251,15 +265,54 @@
     if (globalThis.opcNoteEditor?.configure) globalThis.opcNoteEditor.configure({ notify: (text, error) => notice(text, error) });
 
     // ---- On-demand :9911 Send/Refine authority for V2 Claude/Neon Managers (control_lock only, zero list walk)
+    function invalidateV2HostAuthority(sid) {
+      if (!sid) return;
+      v2HostAuthority.delete(sid);
+      v2HostAuthorityLatest.set(sid, ++v2HostAuthoritySeq);
+    }
+    function refreshReplyDestination() {
+      try { parentEditor?.opcReply?.refreshDestination?.(); } catch (_) {}
+    }
+    function isHostAuthorityGenStale(cached, mgrEntry) {
+      return !!cached && Number.isSafeInteger(mgrEntry?.generation) &&
+        (!Number.isSafeInteger(cached.generation) || cached.generation < mgrEntry.generation);
+    }
+    function warmForReply(sid, minGeneration = null) {
+      if (!sid || replyWarming.has(sid)) return;
+      replyWarming.add(sid);
+      void ensureV2HostAuthority(sid, { force: Number.isSafeInteger(minGeneration) }).then(row => {
+        replyWarming.delete(sid);
+        if (row && ref(row.targetRef) &&
+            (!Number.isSafeInteger(minGeneration) || (Number.isSafeInteger(row.generation) && row.generation >= minGeneration))) {
+          refreshReplyDestination();
+        }
+      }, () => {
+        replyWarming.delete(sid);
+      });
+    }
+    function isHostAuthorityFresh(cached, mgrEntry = null) {
+      if (!cached || !ref(cached.targetRef)) return false;
+      if ((Date.now() - (cached._fetchedAt || 0)) >= V2_HOST_AUTHORITY_TTL_MS) return false;
+      if (isHostAuthorityGenStale(cached, mgrEntry)) return false;
+      return true;
+    }
     async function ensureV2HostAuthority(executionId, { force = false } = {}) {
       const sid = typeof executionId === 'string' ? executionId.trim() : '';
       if (!HOST_EXEC_ID.test(sid)) return null;
-      if (!force && v2HostAuthority.has(sid)) return v2HostAuthority.get(sid);
+      if (!force && v2HostAuthority.has(sid)) {
+        const cached = v2HostAuthority.get(sid);
+        if (isHostAuthorityFresh(cached)) return cached;
+      }
       if (!force && v2HostAuthorityInFlight.has(sid)) return v2HostAuthorityInFlight.get(sid);
+      const reqSeq = ++v2HostAuthoritySeq;
+      v2HostAuthorityLatest.set(sid, reqSeq);
       const run = (async () => {
         try {
           const data = await json('/api/claude/target?' + new URLSearchParams({ executionId: sid }));
-          if (!data || !ref(data.targetRef) || !ref(data.sessionRef) || !ref(data.scopeRef)) return null;
+          if (!data || !ref(data.targetRef) || !ref(data.sessionRef) || !ref(data.scopeRef)) {
+            if (v2HostAuthorityLatest.get(sid) === reqSeq) v2HostAuthority.delete(sid);
+            return null;
+          }
           const info = data.targetInfo && typeof data.targetInfo === 'object' ? data.targetInfo : {};
           const backend = data.backend === 'antigravity' || sid.startsWith('agy-') ? 'antigravity' : 'claude';
           const isArchivedHost = info.archived === true;
@@ -278,10 +331,12 @@
             targetRef: data.targetRef,
             sessionRef: data.sessionRef,
             scopes: [{ label: 'main', scopeRef: data.scopeRef }],
+            _fetchedAt: Date.now(),
           };
-          v2HostAuthority.set(sid, row);
+          if (v2HostAuthorityLatest.get(sid) === reqSeq) v2HostAuthority.set(sid, row);
           return row;
         } catch (_) {
+          if (force && v2HostAuthorityLatest.get(sid) === reqSeq) v2HostAuthority.delete(sid);
           return null;
         } finally {
           if (v2HostAuthorityInFlight.get(sid) === run) v2HostAuthorityInFlight.delete(sid);
@@ -293,11 +348,29 @@
     function v2ManagerNamesOf(m) {
       return [m?.display_name, m?.manager_session, m?.tenure_title, m?.title].filter(Boolean);
     }
+    function syncV2HostAuthorityWithManagers() {
+      const mgrs = v2MarksClient?.getManagers?.() || [];
+      const byId = new Map();
+      for (const m of mgrs) if (m?.id) byId.set(m.id, m);
+      for (const [sid, cached] of v2HostAuthority.entries()) {
+        const m = byId.get(sid);
+        if (!m) continue;
+        if ((m.state === 'ended' && cached.lifecycle === 'live') || isHostAuthorityGenStale(cached, m)) {
+          invalidateV2HostAuthority(sid);
+        }
+      }
+    }
     function prefetchTopV2Manager() {
+      syncV2HostAuthorityWithManagers();
       const mgrs = v2MarksClient?.getManagers?.() || [];
       const top = mgrs.find(m => m.is_primary) || mgrs[0] || null;
-      if (top && top.state !== 'ended' && HOST_EXEC_ID.test(top.id || '') && !v2HostAuthority.has(top.id)) {
-        void ensureV2HostAuthority(top.id);
+      if (top && top.state !== 'ended' && HOST_EXEC_ID.test(top.id || '')) {
+        const cached = v2HostAuthority.get(top.id);
+        if (!isHostAuthorityFresh(cached, top)) {
+          void ensureV2HostAuthority(top.id, { force: !!cached }).then(row => {
+            if (row && ref(row.targetRef)) refreshReplyDestination();
+          });
+        }
       }
     }
 
@@ -305,14 +378,16 @@
     //   id=opc-pane@currentManager,
     //   slice_labels=opc-pane,opc-v2,
     //   kind=ast,
-    //   comment=Read-only lookup for the older-Manager banner and desktop Reply backed by V2/Room managers (v2MarksClient.getManagers()) plus on-demand cached /api/claude/target authority. Warms host authority in the background when absent; never walks V1 session lists.,
+    //   comment=Read-only lookup for the older-Manager banner and desktop Reply backed by V2/Room managers (v2MarksClient.getManagers()) plus on-demand cached /api/claude/target authority. Warms host authority in the background when absent and calls parentEditor.opcReply.refreshDestination() when a Reply warm lookup resolves; never walks V1 session lists.,
     // ]
     function currentManager(target, forReply = false) {
       const mgrs = v2MarksClient?.getManagers?.() || [];
       const top = mgrs.find(m => m.is_primary) || mgrs[0] || null;
       if (!top) return null;
       const topIsHost = HOST_EXEC_ID.test(top.id || '');
-      if (topIsHost && top.state !== 'ended' && !v2HostAuthority.has(top.id)) void ensureV2HostAuthority(top.id);
+      if (!forReply && topIsHost && top.state !== 'ended' && !isHostAuthorityFresh(v2HostAuthority.get(top.id), top)) {
+        void ensureV2HostAuthority(top.id, { force: v2HostAuthority.has(top.id) });
+      }
       const match = mgrs.find(m => m.id === target?.sessionId || m.id === target?.executionId) || null;
       if (forReply) {
         const toChoice = m => {
@@ -322,7 +397,15 @@
           }
           if (HOST_EXEC_ID.test(m.id || '')) {
             const auth = v2HostAuthority.get(m.id);
-            if (!auth || !ref(auth.targetRef)) { void ensureV2HostAuthority(m.id); return null; }
+            const genStale = isHostAuthorityGenStale(auth, m);
+            if (!auth || !ref(auth.targetRef) || genStale) {
+              if (genStale) invalidateV2HostAuthority(m.id);
+              warmForReply(m.id, genStale ? m.generation : null);
+              return null;
+            }
+            if (!isHostAuthorityFresh(auth, m) && !v2HostAuthorityInFlight.has(m.id)) {
+              void ensureV2HostAuthority(m.id, { force: true });
+            }
             return { session: hostBackend(auth) + ':' + auth.executionId, names: v2ManagerNamesOf(m), row: auth };
           }
           return null;
@@ -356,8 +439,10 @@
       }
       if (HOST_EXEC_ID.test(id)) {
         const auth = v2HostAuthority.get(id);
-        if (!auth || !ref(auth.targetRef) || !autoTargets(auth)) {
-          void ensureV2HostAuthority(id);
+        const genStale = isHostAuthorityGenStale(auth, top);
+        if (!auth || !ref(auth.targetRef) || !autoTargets(auth) || genStale) {
+          if (genStale) invalidateV2HostAuthority(id);
+          void ensureV2HostAuthority(id, { force: true });
           return false;
         }
         lastTargetIntentOk = false;
@@ -729,7 +814,7 @@
       a.timer = setTimeout(() => finishTarget('Target ACK timed out; application unknown, not claimed. Check this editor before another deliberate action.', true), 13000);
       const payload = a.backend === 'opencode' ?
         { schemaVersion: 1, type: 'target', clientId, editorId: a.editorId, actionId: a.id, actionRevision: a.sequence, targetRevision: a.targetRevision, backend: 'opencode', sessionId: a.target.sessionId, ...(a.automatic ? { automatic: true } : {}) } :
-        { schemaVersion: 1, type: 'target', clientId, editorId: a.editorId, actionId: a.id, actionRevision: a.sequence, targetRevision: a.targetRevision, targetRef: a.target, ...(a.automatic ? { automatic: true } : {}) };
+        { schemaVersion: 1, type: 'target', clientId, editorId: a.editorId, actionId: a.id, actionRevision: a.sequence, targetRevision: a.targetRevision, targetRef: a.target, ...(a.backend === 'antigravity' ? { backend: 'antigravity' } : {}), ...(a.automatic ? { automatic: true } : {}) };
       parentEditor.postMessage(payload, origin);
     }
     function targetMessage(event) {
@@ -742,10 +827,10 @@
         a.editors.add(m.editorId);
         if (direct && !a.sent) { a.editorId = m.editorId; a.targetRevision = m.targetRevision; postTarget(a); }
       } else if (direct && a.sent && m.type === 'ack' && m.editorId === a.editorId && m.actionId === a.id && m.actionRevision === a.sequence && typeof m.applied === 'boolean') {
-        if (m.pending === true && a.automatic && !m.applied) { clearTimeout(a.timer); message('target-status', m.reason || 'Connecting · checking the selected Manager again'); return; }
-        if (!m.applied && a.backend !== 'opencode' && state.session?.executionId) {
-          v2HostAuthority.delete(state.session.executionId);
+        if (!m.applied && a.backend !== 'opencode') {
+          invalidateV2HostAuthority(a.executionId || state.session?.executionId);
         }
+        if (m.pending === true && a.automatic && !m.applied) { clearTimeout(a.timer); message('target-status', m.reason || 'Connecting · checking the selected Manager again'); return; }
         finishTarget((m.applied ? (String(m.reason).startsWith('Ready:') ? '' : 'Ready: ') : 'Target not applied: ') + (m.reason || 'explicit parent editor ACK') +
           (a.editors.size > 1 ? ' · another pane tab is open; ' + (m.applied ? 'target applied here only' : 'no other tab was targeted') : ''), !m.applied);
       }
@@ -764,7 +849,7 @@
       if (!destination || (state.blocked && !automatic)) return;
       if (!parentEditor) { message('target-status', 'Target not applied: standalone sessions is read-only. Use the sessions panel inside the pane you want to target.', true); return; }
       clearTimeout(state.targetAction?.timer);
-      const action = { id: id(), sequence: ++state.targetSequence, backend: oc ? 'opencode' : 'claude', target: destination, identity: identityOf(forSession), automatic, editorId: null, editors: new Set(), sent: false };
+      const action = { id: id(), sequence: ++state.targetSequence, backend: oc ? 'opencode' : hostBackend(forSession), target: destination, identity: identityOf(forSession), executionId: oc ? null : (forSession?.executionId || null), automatic, editorId: null, editors: new Set(), sent: false };
       state.targetAction = action;
       const live = () => state.targetAction === action && (action.backend === 'opencode' ?
         isOpenCode(state.session) && openCodeManagerTarget(state.session)?.sessionId === action.target.sessionId &&
@@ -846,13 +931,13 @@
     //   id=opc-pane@watchComposer,
     //   slice_labels=opc-pane,opc-v2,
     //   kind=ast,
-    //   comment=Composer-only single-session /api/cards hold for desktop app.js applyClaudeCard: starts strictly when app.js registers a non-null executionId, holds at most one parked /api/cards?ids=<id>&since=V&hold=25 request at a time, and stops cleanly on watchComposer(null), pagehide, or unload.,
+    //   comment=Composer-only single-session /api/cards hold for desktop app.js applyClaudeCard: starts strictly when app.js registers a non-null executionId, compares composerWatch.id === nextId so fresh listener closures never abort/re-park a same-id hold, holds at most one parked /api/cards?ids=<id>&since=V&hold=25 request at a time, and stops cleanly on watchComposer(null), pagehide, or unload.,
     // ]
     function watchComposer(executionId, listener) {
       const nextId = typeof executionId === 'string' && executionId ? executionId : null;
       const nextListener = typeof listener === 'function' ? listener : null;
       if (!nextId || !nextListener) { stopComposerWatch(true); return; }
-      const same = composerWatch.id === nextId && composerWatch.listener === nextListener;
+      const same = composerWatch.id === nextId;
       composerWatch.id = nextId;
       composerWatch.listener = nextListener;
       if (composerWatch.last?.id === nextId) {
@@ -1001,6 +1086,15 @@
       }
       return false;
     }
+    function setReadOnlySession(session) {
+      selection.begin('view');
+      state.target = null;
+      state.leaf = null;
+      state.generation++;
+      state.session = session;
+      state.scope = session.scopes?.[0] || null;
+      leaveHeld();
+    }
     async function selectFromV2(rawId, { forceReload = false, readOnly = false, forceTarget = false, fallbackAgyUuid = null } = {}) {
       if (typeof rawId !== 'string' || !rawId.trim()) return;
       const sid = rawId.trim();
@@ -1008,28 +1102,29 @@
       showPane('conversation');
       if (readOnly) {
         const backend = v2SessionBackend(sid);
-        state.session = backend === 'opencode'
+        setReadOnlySession(backend === 'opencode'
           ? { backend: 'opencode', source: 'opencode', id: sid, sessionRef: sid, scopes: [{ label: 'main', scopeRef: 'main' }] }
-          : { backend, source: 'host', executionId: sid, uuid: sid.replace(/^(?:cc-|agy-)/i, ''), role: 'worker', scopes: [{ label: 'main', scopeRef: 'main' }] };
-        leaveHeld();
+          : { backend, source: 'host', executionId: sid, uuid: sid.replace(/^(?:cc-|agy-)/i, ''), role: 'worker', scopes: [{ label: 'main', scopeRef: 'main' }] });
         return;
       }
       const mgrList = () => v2MarksClient?.getManagers?.() || [];
       let mgrEntry = mgrList().find(m => m.id === sid) || null;
       if (!mgrEntry && !forceTarget && !isKnownNonManager(sid) && !mgrList().length && v2MarksClient?.fetchManagers) {
+        const lookupIntent = selection.begin('view');
         try { await v2MarksClient.fetchManagers(false); } catch (_) {}
+        if (!selection.current(lookupIntent)) return;
         mgrEntry = mgrList().find(m => m.id === sid) || null;
       }
       if (OPENCODE_ID.test(sid)) {
         if (!forceTarget && !mgrEntry) {
-          state.session = openCodeSession({ id: sid, managerClaim: null });
-          leaveHeld();
+          setReadOnlySession(openCodeSession({ id: sid, managerClaim: null }));
           return;
         }
+        const intent = selection.begin('manager');
         if (forceReload && state.session && isOpenCode(state.session) && state.session.id === sid) {
-          void browse(state.session, null, null, { reload: true });
+          await browse(state.session, null, null, { intent, reload: true });
         } else {
-          void openOpenCode(mgrEntry ? { id: sid, title: v2ManagerNamesOf(mgrEntry)[0] || sid, role: 'manager', manager: true } : sid);
+          await openOpenCode(mgrEntry ? { id: sid, title: v2ManagerNamesOf(mgrEntry)[0] || sid, role: 'manager', manager: true } : sid, { intent });
         }
         return;
       }
@@ -1037,18 +1132,21 @@
       if (canonicalHostId) {
         if (!forceTarget && !mgrEntry) {
           const backend = v2SessionBackend(canonicalHostId);
-          state.session = { backend, source: 'host', executionId: canonicalHostId, uuid: canonicalHostId.slice(canonicalHostId.indexOf('-') + 1), role: 'worker', scopes: [{ label: 'main', scopeRef: 'main' }] };
-          leaveHeld();
+          setReadOnlySession({ backend, source: 'host', executionId: canonicalHostId, uuid: canonicalHostId.slice(canonicalHostId.indexOf('-') + 1), role: 'worker', scopes: [{ label: 'main', scopeRef: 'main' }] });
           return;
         }
-        const intent = selection.begin('view');
-        let row = await ensureV2HostAuthority(canonicalHostId, { force: forceReload });
-        if (!row && fallbackAgyUuid && CLAUDE_UUID.test(fallbackAgyUuid)) {
-          row = await ensureV2HostAuthority('agy-' + fallbackAgyUuid, { force: forceReload });
+        const intent = selection.begin('manager');
+        const cached = v2HostAuthority.get(canonicalHostId) || null;
+        const staleCache = !isHostAuthorityFresh(cached, mgrEntry) || state.session?.executionId === canonicalHostId;
+        const forceFetch = forceReload || forceTarget || staleCache;
+        let row = await ensureV2HostAuthority(canonicalHostId, { force: forceFetch });
+        if (!row && fallbackAgyUuid && CLAUDE_UUID.test(fallbackAgyUuid) && selection.current(intent)) {
+          row = await ensureV2HostAuthority('agy-' + fallbackAgyUuid, { force: forceFetch });
+          if (!selection.current(intent)) return;
           if (row) syncV2Selection('agy-' + fallbackAgyUuid);
         }
         if (!selection.current(intent)) return;
-        if (row && (forceReload || state.session?.sessionRef !== row.sessionRef)) {
+        if (row) {
           await browse(row, null, null, { intent, reload: forceReload || state.session?.sessionRef === row.sessionRef });
         }
       }
@@ -1126,9 +1224,15 @@
       const backend = v2SessionBackend(sid);
       const convId = backend === 'opencode' ? sid : sid.replace(/^(?:cc-|agy-)/, '');
       const msgId = (typeof turnOrItem.subject === 'string' && turnOrItem.subject.includes('@')) ? turnOrItem.subject.split('@').slice(1).join('@') : String(turnOrItem.seq ?? '');
-      const contextQuery = backend === 'opencode' ? { backend: 'opencode', id: sid } : ref(state.target) ? { backend: hostBackend(state.session), targetRef: state.target } : null;
+      const curSid = v2CanonicalId(state.session);
+      const sameHostManager = !!state.session && !isOpenCode(state.session) && !archived(state.session)
+        && state.session.source === 'host' && role(state.session) === 'manager'
+        && ref(state.target) && state.session.targetRef === state.target
+        && !!sid && curSid === sid && hostBackend(state.session) === backend;
+      const contextQuery = backend === 'opencode' ? { backend: 'opencode', id: sid } : sameHostManager ? { backend, targetRef: state.target } : null;
       const who = turnOrItem.role === 'user' ? 'user' : 'assistant';
-      const title = [state.session ? sessionName(state.session) : (turnOrItem.session_name || sid), who === 'user' ? 'You' : 'Assistant', turnOrItem.ts ? fullTime(Math.floor(turnOrItem.ts / 1000)) : ''].filter(Boolean).join(' · ');
+      const sessionLabel = (state.session && (!sid || curSid === sid)) ? sessionName(state.session) : (turnOrItem.session_name || sid);
+      const title = [sessionLabel, who === 'user' ? 'You' : 'Assistant', turnOrItem.ts ? fullTime(Math.floor(turnOrItem.ts / 1000)) : ''].filter(Boolean).join(' · ');
       return globalThis.opcReadAloud.open({
         doc,
         backend,
@@ -1209,7 +1313,10 @@
         if (!v2MarksClient) {
           v2MarksClient = globalThis.opcV2Marks.createMarksClient({ doc });
           v2MarksClient.subscribe?.(ev => {
-            if (ev?.type === 'managers') prefetchTopV2Manager();
+            if (ev?.type === 'managers') {
+              prefetchTopV2Manager();
+              refreshReplyDestination();
+            }
           });
         }
         if (programsHost && !v2ProgramsCtrl && globalThis.opcV2Programs) {
