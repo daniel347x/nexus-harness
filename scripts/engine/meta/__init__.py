@@ -4010,12 +4010,6 @@ def _lifetime(row: dict) -> str:
 
 
 # @beacon[
-#   id=engine-meta@_typed_session_columns,
-#   slice_labels=opc-program-core,opc-engine,
-#   kind=ast,
-#   comment=W6-Engine-Typed session ingest: derive meta_sessions' six typed pointer/role columns once from the row's own facts (card/1 labels and display, the launch stamp, H04 oc_stamp's seat_role_id and assignment_purpose) without inventing a value; an explicit column already on the row is never overwritten and has_card1 is index.put_sessions' own derivation.,
-# ]
-# @beacon[
 #   id=engine-meta@sensitivity_program,
 #   slice_labels=opc-program-core,opc-engine,opc-room-api,
 #   kind=ast,
@@ -4093,6 +4087,12 @@ def _sensitivity_indexed(store, token: str, kind: str, ap: str | None) -> tuple[
     return "unknown", None
 
 
+# @beacon[
+#   id=engine-meta@_typed_session_columns,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=W6-Engine-Typed session ingest: derive meta_sessions' six typed pointer/role columns once from the row's own facts (card/1 labels and display, the launch stamp, H04 oc_stamp's seat_role_id and assignment_purpose) without inventing a value; an explicit column already on the row is never overwritten and has_card1 is index.put_sessions' own derivation.,
+# ]
 def _typed_session_columns(row: dict) -> dict:
     """The typed meta_sessions columns a row's own facts give, filling only the ones it does not carry."""
     out = {key: row.get(key) for key in ("job_root_ap", "worktree_path", "repo_root", "seat_role_id",

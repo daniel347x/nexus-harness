@@ -168,19 +168,6 @@ def primary_socket(session: dict, sockets: dict[str, str] | None = None) -> bool
 SUPPORT_PURPOSES = ("support", "audit", "spec", "conductor", "manager", "helper", "housekeeping", "experiment")
 
 
-SUPPORT_PURPOSES = ("support", "audit", "spec", "conductor", "manager", "helper", "housekeeping", "experiment")
-
-
-def _assignment_purpose(session: dict) -> str | None:
-    """The H04 codebook's assignment purpose for a session whose row carries no typed purpose (never a title word)."""
-    from engine.meta.rules import role_reading
-    from oc_stamp import get_row
-    role = session.get("role")
-    row, _derived = role_reading(session.get("row"), None if role in (None, "", "UNKNOWN") else role)
-    code = get_row(row)
-    return code.assignment_purpose if code is not None else None
-
-
 # @beacon[
 #   id=oc-optimizer@primary_reason,
 #   slice_labels=opc-basic,
