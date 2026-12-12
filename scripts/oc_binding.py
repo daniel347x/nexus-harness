@@ -8,16 +8,26 @@ IN PLACE of the null sid line when it binds a native Conductor. Every script rea
 row_session_id, never through the raw keys, so a Claude or Antigravity row is neither mistaken for a reservation nor
 silently skipped by a liveness or busy check. An `agy-` id is never accepted in the legacy `opencode_session_id` field.
 
-Stdlib only and import-free (no oc_* module), so the viewers can use it without import cycles; oc_common re-exports it.
+Stdlib and the pure `session_ids` codec only (no engine, no Plumbing module), so the viewers can use it without
+import cycles; oc_common re-exports it.
 """
 from __future__ import annotations
 
 import json
-import re
 
-_CC_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-_AGY_ID = re.compile(r"agy-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+import session_ids  # the one runtime-session codec (stdlib-only, so the viewers stay cycle-free)
+
 _UNSET = (None, "", "null", "~")
+
+
+def _ref(value):
+    """The runtime session id a stored string is, or None; a short legacy `ses_` id is one, a bare UUID is not."""
+    if not value:
+        return None
+    try:
+        return session_ids.parse_session_id(value, allow_subagent=False, min_opencode_len=1)
+    except ValueError:
+        return None
 
 
 # @beacon[
@@ -38,17 +48,19 @@ def row_binding(row: dict) -> tuple[str, str] | None:
     legacy = None if legacy in _UNSET else str(legacy).strip()
     ex = row.get("execution")
     if ex in _UNSET:
-        if legacy and _CC_ID.fullmatch(legacy):
-            return "claude", legacy        # a cc- id hand-written into the legacy key is still a Claude session
-        if legacy and legacy.lower().startswith("agy-"):
-            return "invalid", legacy       # MUST DISPOSITION: never accept an agy- id in opencode_session_id
-        return ("opencode", legacy) if legacy else None
+        if not legacy:
+            return None
+        ref = _ref(legacy)
+        if ref is None:
+            return "invalid", legacy       # a bare UUID or a malformed prefixed id is bound to nothing readable
+        if ref.backend in ("claude", "opencode"):
+            return ref.backend, ref.canonical_id   # a cc- id hand-written into the legacy key is still Claude
+        return "invalid", legacy           # MUST DISPOSITION: never accept an agy- id in opencode_session_id
     if isinstance(ex, dict):
         backend = str(ex.get("backend") or "").strip().lower()
         sid = str(ex.get("id") or "").strip()
-        ok = ((backend == "claude" and _CC_ID.fullmatch(sid))
-              or (backend == "antigravity" and _AGY_ID.fullmatch(sid))
-              or (backend == "opencode" and sid.startswith("ses_")))
+        ref = _ref(sid)
+        ok = ref is not None and ref.backend == backend
         if ok and (legacy is None or (backend != "antigravity" and legacy == sid)):
             return backend, sid
     return "invalid", json.dumps(ex, ensure_ascii=False, default=str)

@@ -31,7 +31,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from memory import config, desk_records as records, formats, manager_turns, seats, store
+from memory import config, desk_records as records, formats, ids as memory_ids, manager_turns, seats, store
 import claude_crunch
 from oc_export_git import proc_start_time
 from engine.desk import Desk, OfferWithdrawn, mirror_mail, process_alive
@@ -42,7 +42,6 @@ from engine.store import Store
 
 REPO = Path(__file__).resolve().parent.parent
 DESK_PERMISSION = "[ap:9CZAZP]"
-RULING_ID_RE = re.compile(r"DR-\d{8}-\d+")
 
 
 def emit(value, args):
@@ -388,11 +387,13 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
                   "items": _desk_run_items_view(run_items), "reply_lines": [], "desk_session": None}, args)
             return 0
         label = d.allocate_desk_label()
-        run_id = "DK-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        run_id = memory_ids.format_run_id("DK", datetime.now(timezone.utc))
         # A second launch in the same UTC second gets the next UTC second-shaped id.
         while run_dir(cfg, run_id).exists() or d.store.read("SELECT 1 FROM desk_runs WHERE run_id=?", (run_id,)):
-            stamp = datetime.strptime(run_id[3:], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp() + 1
-            run_id = "DK-" + datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y%m%d-%H%M%S")
+            minted = memory_ids.parse_id(run_id, expected_kind="DK")
+            stamp = datetime.strptime(minted.day + minted.seq_str, "%Y%m%d%H%M%S").replace(
+                tzinfo=timezone.utc).timestamp() + 1
+            run_id = memory_ids.format_run_id("DK", datetime.fromtimestamp(stamp, timezone.utc))
         path = run_dir(cfg, run_id)
         for child in ("drafts", "rounds"):
             (path / child).mkdir(parents=True, exist_ok=True)
@@ -1228,7 +1229,7 @@ def cmd_explain(args, cfg, *, caller_details=None, door=None, start=None, dock_p
 
             if ids:
                 for rid in ids:
-                    if not RULING_ID_RE.fullmatch(rid):
+                    if not memory_ids.is_valid(rid, expected_kind="DR"):
                         row = {"id": rid, "result": "not started",
                                "reason": "not a ruling id (DR-YYYYMMDD-NNN)", "report": None}
                     else:
@@ -1327,7 +1328,7 @@ def cmd_fate(args, cfg, *, caller_details=None, desk=None):
         if reason := caller_allowed(caller_details=caller_details):
             print("REFUSED: " + reason)
             return 1
-        if not RULING_ID_RE.fullmatch(args.ruling):
+        if not memory_ids.is_valid(args.ruling, expected_kind="DR"):
             raise ValueError("ruling not found: " + args.ruling)
         try:
             updated = d.record_fate(args.ruling, args.command, note=args.note, by_turn=args.by_turn,

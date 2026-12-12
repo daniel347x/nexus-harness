@@ -1554,7 +1554,9 @@ class NativeSession:
         if activity_event(kind, detail):
             self.boundary_mono = self.host.monotonic()
             from .collector import end_items_on_record
-            end_items_on_record(self.record, lambda row: row.get('reason', '').startswith('stalled:'),
+            end_items_on_record(self.record,
+                                lambda row: isinstance(row.get('reason'), dict)
+                                and row['reason'].get('code') == 'stalled',
                                 at=self.host.supervisor.clock())
         self.update(last_native_cursor=cursor, **self.dated(kind, detail, raw_ref))
         self.frame_number += 1
@@ -2714,7 +2716,9 @@ class NativeSession:
                 self.seen_at = self.host.supervisor.clock()
                 self.boundary_mono = self.host.monotonic()
                 from .collector import end_items_on_record
-                end_items_on_record(self.record, lambda row: row.get('reason', '').startswith('stalled:'),
+                end_items_on_record(self.record,
+                                    lambda row: isinstance(row.get('reason'), dict)
+                                    and row['reason'].get('code') == 'stalled',
                                     at=self.seen_at)
                 self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.seen_at,
                             **({} if steer_joins_turn else {'last_retry': None, 'last_rate_limit_info': rate_info}),

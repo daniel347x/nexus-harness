@@ -23,18 +23,28 @@ CORE_REASONS = ("work_unknown", "never_started")
 UNAVAILABLE_CARD = frozenset(("card_stale", "card_pending", "card1_missing", "card_unreadable"))
 
 
+def _reason_code(entry_or_reason) -> str | None:
+    """One structured reason's closed code (H19 P5): an item dict's ``reason``, or a reason object itself.
+
+    Reads the machine field only. A pre-cutover colon string has no structured code and is never split here.
+    """
+    if not isinstance(entry_or_reason, dict):
+        return None
+    reason = entry_or_reason.get("reason", entry_or_reason)
+    return reason.get("code") if isinstance(reason, dict) else None
+
+
 # @beacon[
 #   id=engine-meta-items@project_closes,
 #   slice_labels=opc-session-lifecycle,opc-watch-items,opc-engine,
 #   kind=ast,
-#   comment=Project durable close stuck release stuck and collection-blocked facts through the existing program_core watch seam. Preserve diagnostics for current resident cards whose unknown work leaves lifecycle unread, keep generation keys distinct, and clear only this producer's reasons; host durability clears only on an answered healthy witness.,
+#   comment=Project durable close stuck release stuck and collection-blocked facts through the existing program_core watch seam. A collection block is one structured item (reason code collection_blocked, its eligibility code as the subtype). Preserve diagnostics for current resident cards whose unknown work leaves lifecycle unread, keep generation keys distinct, and clear only this producer's reason codes; host durability clears only on an answered healthy witness.,
 # ]
 def project_closes(meta, subjects, *, host_health, now):
     """Reconcile admitted diagnostics even on cold unknown lifecycle rows; never infer settlement or ownership."""
     prepare_intake(meta.store)
     old = [r for r in indexed(meta.store, source="program_core") if
-           r["item"]["reason"] in ("close_stuck", "release_stuck") or
-           r["item"]["reason"].startswith("collection_blocked:")]
+           _reason_code(r["item"]) in ("close_stuck", "release_stuck", "collection_blocked")]
     subjects = set(subjects)
     # A closed session need not appear in the open-candidate scan again.
     after = closes._memo(meta.store, "intake_clear_cursor")
@@ -56,12 +66,10 @@ def project_closes(meta, subjects, *, host_health, now):
         blocked = closes._memo(meta.store, "blocked:" + sid, {})
         if (blocked.get("raised_at") is not None and row and not row.get("archived")
                 and row.get("state") in ("starting", "open", None)):
-            opened.append(item(sid, blocked["generation"], "collection_blocked:" + blocked["code"],
+            opened.append(item(sid, blocked["generation"], "collection_blocked", subtype=blocked["code"],
                                raised_at=blocked["raised_at"], detail={**detail, **blocked}))
-        reasons = {"close_stuck", "release_stuck"}
-        reasons.update(r["item"]["reason"] for r in old if r["item"]["key"][0] == sid)
-        reasons.update(r["reason"] for r in opened)
-        reconcile(meta.store, sid, opened, source="program_core", at=now, reasons=tuple(reasons))
+        reconcile(meta.store, sid, opened, source="program_core", at=now,
+                  reasons=("close_stuck", "release_stuck", "collection_blocked"))
     syncer = (host_health or {}).get("syncer") or {}
     if syncer:
         unhealthy = syncer.get("host_durability_unhealthy") is True or syncer.get("state") == "unhealthy"
@@ -196,7 +204,7 @@ def judge(meta, now: float) -> list[int]:
     """Hand the watch owner Meta's facts for the rows it judges → the rows it judged again."""
     facts, states = {}, {}
     for entry in indexed(meta.store):
-        subject, reason = entry["item"]["key"][0], entry["item"]["reason"]
+        subject, reason = entry["item"]["key"][0], _reason_code(entry["item"])
         if entry["source"] == "census":
             continue
         if entry["state"] != "new" and not (str(subject).startswith("ses_") and reason in CORE_REASONS):
@@ -229,7 +237,7 @@ def _core(meta, row: dict, now: float) -> None:
     state = {}
     opened = [{**entry, "detail": {**detail_of(meta, row), **(entry.get("detail") or {})}}
               for entry in card.get("items") or ()
-              if entry.get("disposed") is None and entry.get("reason") in CORE_REASONS]
+              if entry.get("disposed") is None and _reason_code(entry) in CORE_REASONS]
     for reason, stands in (("work_unknown", unknown), ("never_started", never)):
         if not stands:
             continue
@@ -378,7 +386,7 @@ def orphans(meta, held: dict, seen: dict, rows: dict, now: float) -> None:
     """E1's remembered two-pass orphan candidates stay open until their holds or missing-claim causes end."""
     prepare_intake(meta.store)
     subjects = set(held) | {entry["item"]["key"][0] for entry in indexed(meta.store, source="program_core")
-                           if entry["item"]["reason"] == "hold_orphaned"}
+                           if _reason_code(entry["item"]) == "hold_orphaned"}
     for sid in subjects:
         row = rows.get(sid) or index.session(meta.store, sid)
         if row is None or sid not in held:
