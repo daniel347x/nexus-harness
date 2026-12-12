@@ -95,7 +95,10 @@ SCHEMA = ((
     """CREATE INDEX IF NOT EXISTS mark_history_entity ON mark_history(entity_kind, entity_id, id DESC)""",
     """CREATE INDEX IF NOT EXISTS mark_history_op ON mark_history(entity_kind, entity_id, operation_id)
         WHERE operation_id IS NOT NULL""",
-),)
+), (
+    "ALTER TABLE mark_notes ADD COLUMN capture_meta_json TEXT NULL "
+    "CHECK(capture_meta_json IS NULL OR json_valid(capture_meta_json))",
+))
 
 
 def ensure(store):

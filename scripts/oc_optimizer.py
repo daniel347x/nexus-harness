@@ -712,7 +712,7 @@ FINISHED = ("done", "halted", "sealed")   # a program's own record says it has s
 #   id=oc-optimizer@declared_status,
 #   slice_labels=opc-optimizer-clock,opc-basic,
 #   kind=ast,
-#   comment=A program's own record's status from Room's program projection, its sessions' liveness aside: retain Program Core's paused answer before considering its underlying records; otherwise use Program Core's one status rule (engine.meta.rules.program_status) over Room's lifecycle (seal records) and records (📇 card Result, quick_state) at open_work=False, as oc_seal_status.record_finished reads "the record says finished". The doorbell, status and the once-over read it through finished_reason(), so leftover LIVE sessions never make a done, halted or sealed program look running. None while the root is unread and Core has no pause answer.,
+#   comment=Read declared status through the sole program_status rule with turn_live=False and open_legs=False, retaining Room's paused answer and authored lifecycle/card/quick records. Leftover live sessions never hide terminal declarations; unread records remain None.,
 # ]
 def declared_status(facts: dict) -> str | None:
     """The program's own record's status from Room's data (lifecycle + records), its sessions' liveness aside →
@@ -726,7 +726,8 @@ def declared_status(facts: dict) -> str | None:
     from engine.meta import rules
     records = records or {}
     quick = records.get("quick") if isinstance(records.get("quick"), dict) else {}
-    return rules.program_status(lifecycle, open_work=False, card=records.get("card"), quick_state=quick.get("state"))
+    return rules.program_status(lifecycle, turn_live=False, open_legs=False,
+                                card=records.get("card"), quick_state=quick.get("state"))
 
 
 def finished_reason(facts: dict) -> str | None:

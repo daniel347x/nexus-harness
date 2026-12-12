@@ -1811,6 +1811,277 @@ def test_w5a_the_four_a4_call_sites_read_only_through_room(tmp_path):
         assert mark_writer_callsites(REPO / rel, (name,)) == [], spec
 
 
+# ------------------------------------------- W5-B.5a Companion Store #10 and the one program-status owner
+
+# V2's marks boundary (Companion Store #10, [ap:QFDR6V] §3.7): every read travels through Room. A MarkStore
+# construction over an open store (``MarkStore(room.store)``) is the read bypass itself, and every MarkStore
+# read method below is a read wherever it is called, in a GET or in a POST write handler; the handlers mutate
+# only. ``note_versions`` is judged by receiver, because ``Room.note_versions`` is the legitimate read.
+V2_MARK_READS = frozenset({
+    "get_meta", "revision", "list_marks", "list_notes", "get_mark", "get_note", "get_view",
+    "list_views", "list_tag_defs",
+})
+V2_MARK_DEAD_TOKENS = ("round-reads-since", "rev:read:")
+
+
+def _markstore_ctor(func) -> bool:
+    """``MarkStore(...)`` in any spelling (``MarkStore(...)``, ``engine.mark.MarkStore(...)``)."""
+    return ((isinstance(func, ast.Name) and func.id == "MarkStore")
+            or (isinstance(func, ast.Attribute) and func.attr == "MarkStore"))
+
+
+def _is_markstore_call(value) -> bool:
+    """A MarkStore construction or ``MarkStore.open(...)``: whatever a local name holds after the assignment."""
+    if not isinstance(value, ast.Call):
+        return False
+    if _markstore_ctor(value.func):
+        return True
+    return (isinstance(value.func, ast.Attribute) and value.func.attr in ("open", "reader")
+            and _markstore_ctor(value.func.value))
+
+
+def _markstore_names(tree) -> set:
+    """Local names holding a MarkStore: an assigned constructor/``MarkStore.open`` or a typed parameter."""
+    names = {"MarkStore"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg) and isinstance(node.annotation, ast.Name) and node.annotation.id == "MarkStore":
+            names.add(node.arg)
+        elif isinstance(node, ast.Assign) and _is_markstore_call(node.value):
+            names.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.AnnAssign):
+            if node.value is not None and _is_markstore_call(node.value) and isinstance(node.target, ast.Name):
+                names.add(node.target.id)
+            elif isinstance(node.annotation, ast.Name) and node.annotation.id == "MarkStore" \
+                    and isinstance(node.target, ast.Name):
+                names.add(node.target.id)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if _is_markstore_call(item.context_expr) and isinstance(item.optional_vars, ast.Name):
+                    names.add(item.optional_vars.id)
+    return names
+
+
+def v2_markstore_reads(root: Path) -> list[str]:
+    """Production modules under ``manager-v2/`` reading marks through MarkStore instead of Room (Store #10)."""
+    folder = root / "manager-v2"
+    if not folder.is_dir():
+        return []
+    found: list[str] = []
+    for path in sorted(folder.rglob("*.py")):
+        parts = path.relative_to(folder).parts
+        if "tests" in parts or path.name.startswith("test_"):
+            continue
+        rel = f"manager-v2/{path.relative_to(folder).as_posix()}"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                for token in V2_MARK_DEAD_TOKENS:
+                    if token in node.value:
+                        found.append(f"{rel}:{node.lineno} names {token!r}")
+        bound = _markstore_names(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if _markstore_ctor(node.func):
+                for arg in (*node.args, *(kw.value for kw in node.keywords)):
+                    rendered = ast.unparse(arg)
+                    if rendered == "store" or rendered.endswith(".store"):
+                        found.append(f"{rel}:{node.lineno} constructs MarkStore over {rendered}")
+            elif isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                if attr in V2_MARK_READS:
+                    found.append(f"{rel}:{node.lineno} reads {attr} instead of Room")
+                elif attr == "note_versions" and (
+                        (isinstance(node.func.value, ast.Name) and node.func.value.id in bound)
+                        or _is_markstore_call(node.func.value)):
+                    found.append(f"{rel}:{node.lineno} reads MarkStore.note_versions instead of Room")
+    return sorted(found)
+
+
+def program_status_owner_sites(root: Path) -> list[str]:
+    """Every place the program-status predicate is widened back past its one owner (rules.program_status)."""
+    found: list[str] = []
+    for path in python_files(root):
+        rel = path.relative_to(root).as_posix()
+        if _is_test(rel):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "program_status":
+                params = [a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)]
+                if "open_work" in params:
+                    found.append(f"{rel}:{node.lineno} program_status still takes open_work")
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else (
+                    func.attr if isinstance(func, ast.Attribute) else None)
+                if name == "program_status" and any(kw.arg == "open_work" for kw in node.keywords):
+                    found.append(f"{rel}:{node.lineno} program_status called with open_work=")
+    meta = root / "scripts" / "engine" / "meta" / "__init__.py"
+    if meta.is_file():
+        for node in ast.walk(ast.parse(meta.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                    and node.value.value == "waiting"
+                    and any(isinstance(t, ast.Name) and t.id == "status" for t in node.targets)):
+                found.append(f"scripts/engine/meta/__init__.py:{node.lineno} overrides status = \"waiting\"")
+    return sorted(found)
+
+
+V2_DEPENDENCY_TOKENS = ("manager_v2", "v2.sqlite3", ":9912")
+
+
+def room_v2_dependency_sites(root: Path) -> list[str]:
+    """``scripts/engine/`` importing ``manager_v2``, naming ``v2.sqlite3`` or reaching the V2 ``:9912`` port."""
+    engine = root / "scripts" / "engine"
+    if not engine.is_dir():
+        return []
+    found: list[str] = []
+    for path in python_files(engine):
+        rel = path.relative_to(root).as_posix()
+        if _is_test(rel):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except SyntaxError:
+            continue
+        prose = _prose_values(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "manager_v2" or alias.name.startswith("manager_v2."):
+                        found.append(f"{rel}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if module == "manager_v2" or module.startswith("manager_v2."):
+                    found.append(f"{rel}:{node.lineno} imports from {module}")
+            elif isinstance(node, ast.Name) and node.id == "manager_v2":
+                found.append(f"{rel}:{node.lineno} references manager_v2")
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose:
+                for token in V2_DEPENDENCY_TOKENS:
+                    if token in node.value:
+                        found.append(f"{rel}:{node.lineno} names {token!r}")
+            elif isinstance(node, ast.Constant) and type(node.value) is int and node.value == 9912:
+                found.append(f"{rel}:{node.lineno} names port 9912")
+    return sorted(found)
+
+
+def _plant(root: Path, rel: str, text: str) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_v2_no_markstore_reads(tmp_path):
+    """Companion Store #10: V2 reads marks only through Room; the planted bypass is caught by the same scanner."""
+    _plant(tmp_path / "bad", "manager-v2/marks_bridge.py", (
+        'KINDS = ("stars", "round-reads-since")\n'
+        'def read(room):\n'
+        '    ms = MarkStore(room.store)\n'
+        '    return ms.get_meta("round_reads_since"), ms.revision("stars")\n'
+        'def peek(room):\n'
+        '    marks = MarkStore(room.store)\n'
+        '    return marks.get_mark("turn:x", "star")\n'
+        'def witness(room):\n'
+        '    return room.mark_revisions()\n'
+        'def versions(room):\n'
+        '    return room.note_versions("turn", "x")\n'))
+    assert v2_markstore_reads(tmp_path / "bad") == [
+        "manager-v2/marks_bridge.py:1 names 'round-reads-since'",
+        "manager-v2/marks_bridge.py:3 constructs MarkStore over room.store",
+        "manager-v2/marks_bridge.py:4 reads get_meta instead of Room",
+        "manager-v2/marks_bridge.py:4 reads revision instead of Room",
+        "manager-v2/marks_bridge.py:6 constructs MarkStore over room.store",
+        "manager-v2/marks_bridge.py:7 reads get_mark instead of Room",
+    ]
+    _plant(tmp_path / "clean", "manager-v2/marks_bridge.py", (
+        'def witness(room):\n'
+        '    return room.mark_revisions(kinds=("stars", "round-reads"))\n'
+        'def versions(room):\n'
+        '    return room.note_versions("turn", "x")\n'
+        'def write(path):\n'
+        '    marks = MarkStore.open(path)\n'
+        '    try:\n'
+        '        marks.set_mark("turn:x", "star")\n'
+        '        marks.put_note("turn", "x", text="")\n'
+        '    finally:\n'
+        '        marks.close()\n'))
+    assert v2_markstore_reads(tmp_path / "clean") == []
+    _plant(tmp_path / "chained", "manager-v2/bridge.py", (
+        'def history(path):\n'
+        '    return MarkStore.reader(path).note_versions("turn", "x")\n'
+        'BAD = "rev:read:session"\n'))
+    assert v2_markstore_reads(tmp_path / "chained") == [
+        "manager-v2/bridge.py:2 reads MarkStore.note_versions instead of Room",
+        "manager-v2/bridge.py:3 names 'rev:read:'",
+    ]
+    assert v2_markstore_reads(REPO) == []
+
+
+def test_single_program_status_owner(tmp_path):
+    """One 11-row program status: no open_work parameter or caller, and no post-hoc waiting override."""
+    _plant(tmp_path / "planted", "scripts/engine/rules.py", (
+        'def program_status(lifecycle, *, open_work: bool, card=None):\n'
+        '    return "running" if open_work else "UNKNOWN"\n'))
+    _plant(tmp_path / "planted", "scripts/engine/meta/__init__.py", (
+        'def _program_view(self, handle):\n'
+        '    status = rules.program_status(lifecycle, open_work=True, card=records.get("card"))\n'
+        '    row["phase"] = "waiting"\n'
+        '    phase = "waiting"\n'
+        '    if wait is not None:\n'
+        '        status = "waiting"\n'
+        '    return status\n'))
+    assert program_status_owner_sites(tmp_path / "planted") == [
+        'scripts/engine/meta/__init__.py:2 program_status called with open_work=',
+        'scripts/engine/meta/__init__.py:6 overrides status = "waiting"',
+        "scripts/engine/rules.py:1 program_status still takes open_work",
+    ]
+    _plant(tmp_path / "clean", "scripts/engine/rules.py", (
+        'def program_status(lifecycle, *, turn_live, open_legs, card=None, scheduled_wait=None):\n'
+        '    return "UNKNOWN"\n'))
+    _plant(tmp_path / "clean", "scripts/engine/meta/__init__.py", (
+        'def _program_view(self, handle):\n'
+        '    status = rules.program_status(lifecycle, turn_live=turn_live, open_legs=open_legs)\n'
+        '    row["phase"] = "waiting"\n'
+        '    phase = "waiting"\n'
+        '    return status\n'))
+    assert program_status_owner_sites(tmp_path / "clean") == []
+    assert program_status_owner_sites(REPO) == []
+
+
+def test_room_turns_no_v2_dependency(tmp_path):
+    """Room.turns never reaches V2: no manager_v2 import, no v2.sqlite3 name, no :9912 port under engine/."""
+    _plant(tmp_path / "bad", "scripts/engine/room.py", (
+        '"""Room.turns never reads v2.sqlite3 or opens a :9912 socket."""\n'
+        'import manager_v2.server\n'
+        'from manager_v2 import reader\n'
+        'DB = "manager-v2/v2.sqlite3"\n'
+        'URL = "http://127.0.0.1:9912/api/v2/programs"\n'
+        'PORT = 9912\n'
+        'def f():\n'
+        '    return manager_v2.server.health()\n'
+        'def g():\n'
+        '    """never reads v2.sqlite3."""\n'
+        '    return 1\n'))
+    assert room_v2_dependency_sites(tmp_path / "bad") == [
+        "scripts/engine/room.py:2 imports manager_v2.server",
+        "scripts/engine/room.py:3 imports from manager_v2",
+        "scripts/engine/room.py:4 names 'v2.sqlite3'",
+        "scripts/engine/room.py:5 names ':9912'",
+        "scripts/engine/room.py:6 names port 9912",
+        "scripts/engine/room.py:8 references manager_v2",
+    ]
+    _plant(tmp_path / "clean", "scripts/engine/room.py", (
+        '"""Room.turns never reads v2.sqlite3 and never opens a :9912 socket (this sentence is prose)."""\n'
+        'PORT_V1 = 9911\n'
+        'def turns(store, session):\n'
+        '    return store.read_snapshot()\n'))
+    assert room_v2_dependency_sites(tmp_path / "clean") == []
+    assert room_v2_dependency_sites(REPO) == []
+
+
 # ------------------------------------------------- W2-B no-bypass and retired-owner postconditions (P8)
 
 # What W2-B retired, and where it used to live: a definition, a name load or an attribute read of any of these is a

@@ -1663,3 +1663,370 @@ def test_stage_a_unified_rounds_notes_tags_decisions_and_ui_wiring(tmp_path: Pat
     forbidden = "engine" + ".sqlite3"
     for py_file in V2_DIR.glob("*.py"):
         assert forbidden not in py_file.read_text(encoding="utf-8"), f"hardcoded engine DB name in {py_file.name}"
+
+
+_MARKSTORE_READ_METHODS = (
+    "get_meta",
+    "revision",
+    "list_marks",
+    "list_notes",
+    "note_versions",
+    "get_mark",
+    "get_note",
+    "get_view",
+    "list_views",
+    "list_tag_defs",
+)
+
+
+def _spy_markstore_reads(monkeypatch, calls: list[str]) -> None:
+    """Record (and delegate) every MarkStore read-method call; production manager-v2 must make none."""
+    from engine.mark import MarkStore  # type: ignore[import-not-found]
+
+    for name in _MARKSTORE_READ_METHODS:
+        original = getattr(MarkStore, name)
+
+        def spy(self, *args, _name=name, _original=original, **kwargs):
+            calls.append(_name)
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(MarkStore, name, spy)
+
+
+def test_marks_bridge_room_only_prestate_zero_markstore_reads(tmp_path: Path, monkeypatch):
+    """Every V2 bridge read and POST pre-state goes through Room only; zero MarkStore read methods fire; 0 idle engine FDs."""
+    import marks_bridge
+
+    scripts_dir = V2_DIR.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from engine.mark import MarkStore  # type: ignore[import-not-found]
+
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+
+    calls: list[str] = []
+    _spy_markstore_reads(monkeypatch, calls)
+    sid = "ses_abcdef0123456789"
+    turn_subj = f"turn:{sid}@msg_room_prestate"
+    prog_subj = "program:[ap:KHCNY3]"
+    sess_subj = f"session:{sid}"
+    capture = {"text": "Room-only pre-state reply", "role": "assistant", "ts": 1793566300000, "seq": 3}
+
+    def mut(payload: dict) -> dict:
+        return marks_bridge.mutate_mark(engine_db, payload)
+
+    try:
+        # Read paths: Room.marks / Room.notes / Room.mark_revisions only.
+        assert marks_bridge.read_global_marks(engine_db)["available"] is True
+        assert marks_bridge.read_session_marks(engine_db, sid)["available"] is True
+        assert marks_bridge.read_turn_items(engine_db)["available"] is True
+
+        # Write paths: pre-state must come from Room, mutation from MarkStore.
+        tag_id = mut({"action": "create_tag", "name": "Room only", "color": "green"})["tag_def"]["tag_id"]
+        assert mut({"action": "set", "subject": turn_subj, "kind": "read", "value": True})["value"] is True
+        assert mut({"action": "toggle", "subject": turn_subj, "kind": "read"})["value"] is False
+        first = mut({"action": "set", "subject": turn_subj, "kind": "star", "capture": capture})
+        assert first["saved"] == "captured"
+        assert mut({"action": "set", "subject": turn_subj, "kind": "star", "capture": capture})["saved"] == "existing"
+        assert mut({"action": "toggle", "subject": turn_subj, "kind": "star"})["active"] is False
+        restored = mut({"action": "toggle", "subject": turn_subj, "kind": "star"})
+        assert (restored["active"], restored["saved"]) == (True, "restored")
+        assert mut({"action": "toggle", "subject": prog_subj, "kind": "star"})["active"] is True
+        assert mut({"action": "set", "subject": prog_subj, "kind": "keep"})["active"] is True
+        assert mut({"action": "toggle", "subject": prog_subj, "kind": "showcase"})["active"] is True
+        assert mut({"action": "toggle", "subject": prog_subj, "kind": "bookmark"})["active"] is True
+        assert mut({"action": "set", "subject": prog_subj, "kind": "tag", "value": tag_id})["active"] is True
+        assert mut({"action": "set", "subject": sess_subj, "kind": "name", "value": "Room Only Name"})["value"] == "Room Only Name"
+        assert mut({"action": "set", "subject": turn_subj, "kind": "note", "value": "typed note"})["text"] == "typed note"
+    finally:
+        monkeypatch.undo()
+
+    assert calls == [], f"manager-v2 must never call MarkStore read methods, saw: {calls}"
+    assert v2server.inspect_process_fds()["engine_fds"] == 0
+
+    # Verified with MarkStore reads only after the spied window closed.
+    ms = MarkStore.open(engine_db)
+    try:
+        assert ms.get_mark(turn_subj, "star") is not None
+        assert ms.get_mark(turn_subj, "star").cleared_at is None
+        assert ms.get_mark(prog_subj, "keep") is not None
+        assert ms.get_mark(prog_subj, "showcase") is not None
+        assert ms.get_mark(prog_subj, "bookmark") is not None
+        assert ms.get_mark(prog_subj, "tag", value=tag_id) is not None
+        assert ms.get_mark(f"session:{sid}", "name").value == "Room Only Name"
+        assert ms.get_note("turn", turn_subj[len("turn:"):]).text == "typed note"
+    finally:
+        ms.close()
+
+
+def test_marks_bridge_room_failure_never_falls_back_to_markstore(tmp_path: Path, monkeypatch):
+    """A Room read failure fails the bridge loudly: no MarkStore read fallback, no write on unknown pre-state, 0 leaked FDs."""
+    import marks_bridge
+
+    scripts_dir = V2_DIR.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from engine.mark import MarkStore  # type: ignore[import-not-found]
+    from engine.room import Room  # type: ignore[import-not-found]
+
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+    prog_subj = "program:[ap:KHCNY3]"
+
+    reads: list[str] = []
+    _spy_markstore_reads(monkeypatch, reads)
+
+    def broken_marks(self, *args, **kwargs):
+        return {
+            "ok": False,
+            "data": None,
+            "items": [],
+            "has_more": False,
+            "next_cursor": None,
+            "error": {"code": "unknown_coverage", "message": "store silent"},
+        }
+
+    monkeypatch.setattr(Room, "marks", broken_marks)
+    try:
+        with pytest.raises(marks_bridge.MarkBridgeError) as read_fail:
+            marks_bridge.read_global_marks(engine_db)
+        assert read_fail.value.code == 502
+        with pytest.raises(marks_bridge.MarkBridgeError) as write_fail:
+            marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": prog_subj, "kind": "star"})
+        assert write_fail.value.code == 502
+    finally:
+        monkeypatch.undo()
+
+    assert reads == [], f"Room failure must never fall back to MarkStore reads, saw: {reads}"
+    assert v2server.inspect_process_fds()["engine_fds"] == 0
+    ms = MarkStore.open(engine_db)
+    try:
+        assert ms.get_mark(prog_subj, "star") is None, "unknown pre-state must never be written blind"
+    finally:
+        ms.close()
+
+
+def test_marks_post_room_prestate_preserves_v1_toggle_restore_semantics(tmp_path: Path):
+    """POST toggle/restore/keep/tag/name behavior stays exactly V1 while its pre-state is read through Room."""
+    import marks_bridge
+
+    scripts_dir = V2_DIR.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from engine.mark import MarkStore  # type: ignore[import-not-found]
+
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+    sid = "ses_abcdef0123456789"
+    sess_subj = f"session:{sid}"
+    turn_subj = f"turn:{sid}@msg_toggle"
+    prog_subj = "program:[ap:KHCNY3]"
+    capture = {"text": "toggle reply", "role": "assistant", "ts": 1793566300000, "seq": 1}
+
+    def mut(payload: dict) -> dict:
+        return marks_bridge.mutate_mark(engine_db, payload)
+
+    # read: absent → True → False → True; set/clear; non-bool set refused.
+    assert mut({"action": "toggle", "subject": turn_subj, "kind": "read"})["value"] is True
+    assert mut({"action": "toggle", "subject": turn_subj, "kind": "read"})["value"] is False
+    assert mut({"action": "toggle", "subject": turn_subj, "kind": "read"})["value"] is True
+    assert mut({"action": "clear", "subject": turn_subj, "kind": "read"})["value"] is None
+    assert mut({"action": "set", "subject": turn_subj, "kind": "read", "value": True})["value"] is True
+    with pytest.raises(marks_bridge.MarkBridgeError) as bad_read:
+        mut({"action": "set", "subject": turn_subj, "kind": "read", "value": "yes"})
+    assert bad_read.value.code == 400
+
+    # turn star: captured → existing → cleared → restored.
+    first = mut({"action": "set", "subject": turn_subj, "kind": "star", "capture": capture})
+    assert (first["active"], first["saved"]) == (True, "captured")
+    assert mut({"action": "set", "subject": turn_subj, "kind": "star", "capture": capture})["saved"] == "existing"
+    assert mut({"action": "toggle", "subject": turn_subj, "kind": "star"})["active"] is False
+    restored = mut({"action": "toggle", "subject": turn_subj, "kind": "star"})
+    assert (restored["active"], restored["saved"]) == (True, "restored")
+
+    # keep requires an active star (V1 invariant) and clears only alongside one.
+    with pytest.raises(marks_bridge.MarkBridgeError) as no_star:
+        mut({"action": "set", "subject": prog_subj, "kind": "keep"})
+    assert no_star.value.code == 404
+    assert mut({"action": "toggle", "subject": prog_subj, "kind": "star"})["active"] is True
+    assert mut({"action": "set", "subject": prog_subj, "kind": "keep"})["active"] is True
+    assert mut({"action": "clear", "subject": prog_subj, "kind": "keep"})["active"] is False
+    assert mut({"action": "toggle", "subject": prog_subj, "kind": "star"})["active"] is False
+
+    # showcase and bookmark toggles.
+    assert mut({"action": "toggle", "subject": prog_subj, "kind": "showcase"})["active"] is True
+    assert mut({"action": "toggle", "subject": prog_subj, "kind": "showcase"})["active"] is False
+    assert mut({"action": "set", "subject": sess_subj, "kind": "showcase"})["active"] is True
+    assert mut({"action": "toggle", "subject": prog_subj, "kind": "bookmark"})["active"] is True
+    assert mut({"action": "toggle", "subject": prog_subj, "kind": "bookmark"})["active"] is False
+
+    # shared tags: unknown id is 404; set/toggle round-trips.
+    tag_id = mut({"action": "create_tag", "name": "Toggle tag", "color": "blue"})["tag_def"]["tag_id"]
+    with pytest.raises(marks_bridge.MarkBridgeError) as unknown_tag:
+        mut({"action": "set", "subject": prog_subj, "kind": "tag", "value": "zzzz"})
+    assert unknown_tag.value.code == 404
+    assert mut({"action": "set", "subject": prog_subj, "kind": "tag", "value": tag_id})["active"] is True
+    assert mut({"action": "toggle", "subject": prog_subj, "kind": "tag", "value": tag_id})["active"] is False
+    assert mut({"action": "toggle", "subject": prog_subj, "kind": "tag", "value": tag_id})["active"] is True
+
+    # session name: set/clear preserves manager_session metadata seeded out-of-band (as V1 stores it).
+    ms = MarkStore.open(engine_db)
+    try:
+        ms.set_mark(sess_subj, "name", value="", meta={"manager_session": "399"})
+    finally:
+        ms.close()
+    assert mut({"action": "set", "subject": sess_subj, "kind": "name", "value": "Named Once"})["value"] == "Named Once"
+    assert mut({"action": "clear", "subject": sess_subj, "kind": "name"})["value"] is None
+    g = marks_bridge.read_global_marks(engine_db)
+    assert g["sessions"][sid]["manager_session"] == "399"
+    assert g["sessions"][sid]["name"] is None
+
+    assert v2server.inspect_process_fds()["engine_fds"] == 0
+
+
+def test_updater_forwards_room_card_summary_without_extra_room_calls(tmp_path: Path, monkeypatch):
+    """V2Updater forwards Room.programs() card_summary straight into RAM (one programs read, zero per-program N+1 calls)."""
+    summary = {"text": "Waiting on the seal, then done", "source": "progress", "at": 1793566300.0}
+    calls: list[str] = []
+
+    class FakeRoom:
+        def programs(self, **kwargs):
+            calls.append("programs")
+            return {
+                "ok": True,
+                "items": [
+                    {
+                        "program": "[ap:KHCNY3]",
+                        "name": "Manager App v2",
+                        "kind": "quick",
+                        "status": "running",
+                        "turn_live": True,
+                        "card_summary": dict(summary),
+                        "active_sessions": [],
+                        "counts": {"sessions": 1},
+                    },
+                    {
+                        "program": "[ap:NOSMRY]",
+                        "name": "No summary program",
+                        "kind": "full",
+                        "status": "done",
+                        "turn_live": False,
+                        "active_sessions": [],
+                        "counts": {"sessions": 0},
+                    },
+                ],
+                "has_more": False,
+                "next_cursor": None,
+            }
+
+        def sessions(self, **kwargs):
+            calls.append("sessions")
+            return {"ok": True, "items": [], "has_more": False, "next_cursor": None}
+
+        def program(self, *args, **kwargs):  # a per-program re-read would be the N+1 this test forbids
+            calls.append("program")
+            raise AssertionError("V2Updater must not re-read each program")
+
+    monkeypatch.setattr(v2updater.marks_bridge, "read_recent_managers", lambda *a, **kw: {"available": False})
+    updater = v2updater.V2Updater(db_path=tmp_path / "v2.sqlite3", reader=None, engine_db_path=tmp_path / "engine.sqlite3")
+    try:
+        updater._load_room_full(FakeRoom(), {})
+    finally:
+        updater.stop()
+
+    by_handle = {p["handle"]: p for p in updater._room_programs}
+    assert by_handle["[ap:KHCNY3]"]["card_summary"] == summary
+    assert by_handle["[ap:NOSMRY]"]["card_summary"] is None
+    assert calls == ["programs", "sessions"], f"unexpected extra Room calls: {calls}"
+
+    rdr = v2reader.V2Reader(tmp_path / "v2.sqlite3", history_db_path=None)
+    try:
+        rdr.notify(set(), programs_snapshot=list(updater._room_programs), room_sessions={})
+        payload = rdr.get_programs()
+        got = {p["handle"]: p for p in payload["programs"]}
+        assert got["[ap:KHCNY3]"]["card_summary"] == summary
+        assert "card_sentence" not in got["[ap:KHCNY3]"]
+    finally:
+        rdr.close()
+
+
+def test_marks_witness_reads_room_mark_revisions_only(tmp_path: Path):
+    """The witness and round_reads_since come from Room.mark_revisions (rev:round-reads; the dead round-reads-since spelling is gone)."""
+    import marks_bridge
+
+    scripts_dir = V2_DIR.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from engine.mark import MarkStore  # type: ignore[import-not-found]
+    from engine.room import Room  # type: ignore[import-not-found]
+
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+    ms = MarkStore.open(engine_db)
+    try:
+        ms.set_meta("round_reads_since", "1793566384.5")
+        ms.set_meta("rev:stars", "4")
+        ms.set_meta("rev:item-favorites", "2")
+        ms.set_meta("rev:turn", "9")
+        ms.set_meta("rev:round-reads:opencode:ses_abc", "7")
+    finally:
+        ms.close()
+
+    assert hasattr(Room, "mark_revisions"), "Room.mark_revisions (T1) must be landed before the V2 witness can read it"
+    room = Room.open(engine_db)
+    try:
+        witness = dict(marks_bridge.read_marks_witness(room))
+        assert witness["round_reads_since"] == "1793566384.5"
+        assert witness["rev:stars"] == "4"
+        assert witness["rev:item-favorites"] == "2"
+        assert witness["rev:turn"] == "9"
+        assert witness["rev:round-reads"] == "0"
+        assert "rev:round-reads-since" not in witness
+        assert marks_bridge._read_round_reads_since(room) == pytest.approx(1793566384.5)
+        snap = marks_bridge.read_global_marks(engine_db, room=room)
+        assert snap["round_reads_since"] == pytest.approx(1793566384.5)
+        assert dict(snap["witness"]) == witness
+    finally:
+        room.store.close()
+    assert v2server.inspect_process_fds()["engine_fds"] == 0
+
+
+def test_create_tag_never_revives_a_cleared_tag_id(tmp_path: Path, monkeypatch):
+    """create_tag allocation sees cleared definitions through Room (include_cleared=True): a colliding id is skipped, never revived."""
+    import marks_bridge
+
+    scripts_dir = V2_DIR.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from engine.mark import MarkStore  # type: ignore[import-not-found]
+
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+
+    # A cleared definition holding the exact id the allocator will try first.
+    ms = MarkStore.open(engine_db)
+    try:
+        ms.put_tag_def("aaaaaaaa", name="Retired tag", color="gray")
+        ms.delete_tag_def("aaaaaaaa")
+    finally:
+        ms.close()
+
+    # Deterministic allocation: candidate 1 "aaaaaaaa" collides with the cleared def, candidate 2 "bbbbbbbb" is free.
+    chars = iter(["a"] * 8 + ["b"] * 8)
+    monkeypatch.setattr(marks_bridge.secrets, "choice", lambda alphabet: next(chars))
+
+    created = marks_bridge.mutate_mark(engine_db, {"action": "create_tag", "name": "Fresh tag", "color": "green"})
+    assert created["ok"] is True
+    assert created["tag_def"]["tag_id"] == "bbbbbbbb"
+
+    ms = MarkStore.open(engine_db)
+    try:
+        defs = {d.tag_id: d for d in ms.list_tag_defs(include_cleared=True)}
+        assert defs["aaaaaaaa"].cleared_at is not None, "the cleared tag id must stay cleared"
+        assert defs["aaaaaaaa"].name == "Retired tag"
+        assert defs["bbbbbbbb"].cleared_at is None
+        assert defs["bbbbbbbb"].name == "Fresh tag"
+    finally:
+        ms.close()
+    assert v2server.inspect_process_fds()["engine_fds"] == 0

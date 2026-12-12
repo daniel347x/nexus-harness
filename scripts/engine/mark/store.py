@@ -17,6 +17,8 @@ from .addresses import (MarkConflictError, MarkMigrationPendingError, MarkNotFou
 from .schema import ensure as ensure_schema
 
 NOTE_LIMIT = 16000
+CAPTURE_META_MAX_BYTES = 1024
+CAPTURE_META_KEYS = frozenset({"role", "time", "excerpt", "seq", "backend", "label"})
 TAG_COLORS = frozenset({"gray", "blue", "green", "amber", "red", "purple", "teal", "pink", "orange", "cyan"})
 TAG_NAME_MAX = 40
 DEVICES = frozenset({"phone", "desktop", "page", "framed"})
@@ -77,6 +79,7 @@ class NoteRow:
     state: str
     version: int
     parts: tuple[NotePartRow, ...] = ()
+    capture_meta: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -197,11 +200,128 @@ def _dump(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
+def _capture_meta_json(captured: str | None, capture_meta: dict | None = None) -> str | None:
+    """Validate explicit metadata, or derive a compact allowlisted index once from the captured body."""
+    explicit = capture_meta is not None
+    if explicit:
+        if not isinstance(capture_meta, dict) or set(capture_meta) - CAPTURE_META_KEYS:
+            raise ValueError("capture_meta must be a dict with only allowlisted keys")
+        meta = dict(capture_meta)
+    elif captured is None:
+        return None
+    else:
+        try:
+            body = json.loads(captured)
+        except (TypeError, ValueError):
+            body = None
+        if isinstance(body, dict):
+            meta = {key: body[key] for key in CAPTURE_META_KEYS if key in body}
+            source = body.get("source")
+            if isinstance(source, dict):
+                for key in ("seq", "backend"):
+                    if key not in meta and key in source:
+                        meta[key] = source[key]
+            meta["excerpt"] = str(meta.get("excerpt") or body.get("text") or "")[:200]
+        else:
+            meta = {"excerpt": str(captured)[:200]}
+
+    def encode():
+        try:
+            return json.dumps(meta, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        except (TypeError, ValueError) as error:
+            raise ValueError("capture_meta must contain JSON values") from error
+
+    raw = encode()
+    if not explicit:
+        # Trim derived display prose only; the full captured body is never changed.
+        for key in ("excerpt", "label"):
+            while len(raw.encode("utf-8")) > CAPTURE_META_MAX_BYTES and key in meta:
+                value = meta[key]
+                if isinstance(value, str) and value:
+                    meta[key] = value[:len(value) // 2]
+                elif isinstance(value, dict) and value:
+                    value = dict(value)
+                    largest = max(value, key=lambda k: len(json.dumps(value[k], ensure_ascii=False)))
+                    text = value[largest]
+                    if isinstance(text, str) and text:
+                        value[largest] = text[:len(text) // 2]
+                    else:
+                        value.pop(largest)
+                    meta[key] = value
+                else:
+                    meta.pop(key)
+                raw = encode()
+        # Malformed legacy optional fields must not make the one-time index backfill unusable.
+        while len(raw.encode("utf-8")) > CAPTURE_META_MAX_BYTES and meta:
+            meta.pop(max(meta, key=lambda key: len(json.dumps(meta[key], ensure_ascii=False))))
+            raw = encode()
+    if len(raw.encode("utf-8")) > CAPTURE_META_MAX_BYTES:
+        raise ValueError(f"capture_meta JSON is at most {CAPTURE_META_MAX_BYTES} UTF-8 bytes")
+    return raw
+
+
+# @beacon[
+#   id=opc-marks@backfill_capture_meta,
+#   slice_labels=opc-marks,opc-engine,
+#   kind=ast,
+#   comment=One gated writer-side Python backfill of compact allowlisted capture metadata for existing non-null captured notes. Preserve captured bytes and existing metadata; commit the capture_meta_backfilled_v1 witness with the updates so reopening is a no-op.,
+# ]
+def backfill_capture_meta(store) -> int:
+    """Backfill once after migration; called only by a writable MarkStore initialization or note bootstrap."""
+    migrated = store.read("SELECT value FROM mark_meta WHERE key='migrated_at'")
+    if not migrated or not migrated[0]["value"]:
+        return 0
+    if store.read("SELECT 1 FROM mark_meta WHERE key='capture_meta_backfilled_v1'"):
+        return 0
+    with store.write("mark") as tx:
+        if tx.execute("SELECT 1 FROM mark_meta WHERE key='capture_meta_backfilled_v1'").fetchone():
+            return 0
+        rows = tx.execute("SELECT id, captured FROM mark_notes "
+                          "WHERE captured IS NOT NULL AND capture_meta_json IS NULL").fetchall()
+        for row in rows:
+            tx.execute("UPDATE mark_notes SET capture_meta_json=? WHERE id=?",
+                       (_capture_meta_json(row["captured"]), row["id"]))
+        now = time.time()
+        tx.execute("INSERT INTO mark_meta(key, value, updated_at) VALUES ('capture_meta_backfilled_v1', ?, ?)",
+                   (str(now), now))
+        return len(rows)
+
+
+def read_note_versions(store, subject_kind: str, subject_id: str) -> dict:
+    """The shared read-only C8 history projection, from one snapshot; callers own the migration gate."""
+    subject = subject_for_note(subject_kind, subject_id)
+    entity_id = f"{subject_kind}:{subject_id}"
+    with store.read_snapshot() as snap:
+        rows = snap.read("SELECT * FROM mark_notes WHERE subject_kind=? AND subject_id=?",
+                         (subject_kind, subject_id))
+        note = rows[0] if rows else None
+        current = note["text"] if (note is not None and note["state"] == "live") else ""
+        found = {note_version_id(current): current} if current else {}
+        evidence = []
+        history = snap.read("SELECT * FROM mark_history WHERE entity_kind='note' "
+                            "AND entity_id IN (?,?) ORDER BY id ASC", (entity_id, subject))
+        for record in history:
+            payload = json.loads(record["payload_json"]) if record["payload_json"] else {}
+            evidence.append({"id": int(record["id"]), "action": record["action"],
+                             "version": int(record["version"]), "operation_id": record["operation_id"],
+                             "payload": payload, "recorded_at": float(record["recorded_at"])})
+            texts = [payload[key] for key in _NOTE_PAYLOAD_KEYS if isinstance(payload.get(key), str)]
+            for attempt in payload.get("attempts") or ():
+                if isinstance(attempt, dict):
+                    texts.extend(attempt[key] for key in _ATTEMPT_KEYS if isinstance(attempt.get(key), str))
+            for txt in texts:
+                found.setdefault(note_version_id(txt), txt)
+        revision = snap.read("SELECT value FROM mark_meta WHERE key=?", (f"rev:{subject_kind}",))
+        return {"schemaVersion": 1, "kind": subject_kind, "entityKey": to_wire(subject), "current": current,
+                "snapshotRevision": revision[0]["value"] if revision else "0", "versionCount": len(found),
+                "versions": [{"id": vid, "text": txt} for vid, txt in found.items()], "evidence": evidence}
+
+
 # @beacon[
 #   id=opc-marks@MarkStore,
 #   slice_labels=opc-marks,opc-engine,
 #   kind=ast,
-#   comment=The sole owner for the mark_* tables: writer open() plus strict read-only reader() over Store.reader() (zero schema writes or WAL_WRITE_LOCK), fail-closed migrated_at gate, CAS versions, keep/star invariants, atomic note parts and C8 note history, list_notes(..., include_captured=False) for blob-free index scans, and opaque view upserts; every write runs inside one Store.write("mark") transaction with zero filesystem or network I/O.,
+#   comment=The sole mark_* writer with CAS, keep/star invariants and shared C8 history reads. Writer open initializes schema and once-only compact capture metadata; reader never writes. Blob-free note lists include bounded capture metadata, and every mutation stays in one mark transaction.,
 # ]
 class MarkStore:
     """Marks, notes and views for every Engine Room caller, on the one engine store."""
@@ -210,6 +330,7 @@ class MarkStore:
         self._store = store
         self._clock = clock
         self._migrated_ts: float | None = None
+        self._capture_meta_ready = False
 
     # ------------------------------------------------------------------ opening and the gate
 
@@ -219,10 +340,13 @@ class MarkStore:
         store = Store.open(path)
         try:
             ensure_schema(store)
+            backfill_capture_meta(store)
         except BaseException:
             store.close()
             raise
-        return cls(store, clock=clock)
+        owner = cls(store, clock=clock)
+        owner._capture_meta_ready = owner.is_migrated()
+        return owner
 
     @classmethod
     def reader(cls, path=None, *, clock=time.time) -> "MarkStore":
@@ -591,7 +715,9 @@ class MarkStore:
                        updated_at=float(row["updated_at"]),
                        noted_at=float(row["noted_at"]) if row["noted_at"] is not None else None,
                        state=row["state"], version=int(row["version"]),
-                       parts=tuple(self._part_row(part) for part in parts))
+                       parts=tuple(self._part_row(part) for part in parts),
+                       capture_meta=(json.loads(row["capture_meta_json"])
+                                     if "capture_meta_json" in row.keys() and row["capture_meta_json"] else None))
 
     @staticmethod
     def _checked_parts(parts) -> list[dict]:
@@ -650,14 +776,19 @@ class MarkStore:
     #   id=opc-marks@MarkStore.put_note,
     #   slice_labels=opc-marks,opc-engine,
     #   kind=ast,
-    #   comment=The C8 note decision (unchanged, saved, merged, displaced, retry): a matching submission or base saves, a retried lost-reply candidate is displaced before any ordinary base-less save so it can never overwrite a later writer, and only a genuinely base-less save applies. Exact mark_history evidence and atomic mark_note_parts replacement run in the caller's one mark transaction; expected_version is checked before any mutation.,
+    #   comment=The sole C8 note writer: validate allowlisted capture_meta within 1024 UTF-8 bytes or derive it once from captured, preserving prior metadata on text-only edits. Matching/base saves, merge/displacement and retry evidence retain the existing CAS and atomic parts semantics.,
     # ]
     def put_note(self, subject_kind: str, subject_id: str, *, text: str | None = None, parts=None,
                  captured: str | None = None, captured_sha256: str | None = None, base: str | None = None,
-                 operation_id: str | None = None, retry: bool = False, expected_version: int | None = None,
-                 normalize=None) -> tuple[NoteRow, NoteSaveOutcome]:
-        """Save one note under the C8 rules, returning the stored row and the outcome."""
+                  operation_id: str | None = None, retry: bool = False, expected_version: int | None = None,
+                 normalize=None, capture_meta: dict | None = None) -> tuple[NoteRow, NoteSaveOutcome]:
+        """Save one C8 note and its bounded capture index, returning the stored row and outcome."""
         self.require_migrated()
+        meta_json = _capture_meta_json(captured, capture_meta)
+        if not self._capture_meta_ready:
+            ensure_schema(self._store)
+            backfill_capture_meta(self._store)
+            self._capture_meta_ready = True
         subject = subject_for_note(subject_kind, subject_id)
         checked_parts = self._checked_parts(parts) if parts is not None else None
         raw_submitted = text if text is not None else (
@@ -684,13 +815,15 @@ class MarkStore:
                 new_version = 1
                 cursor = tx.execute(
                     "INSERT INTO mark_notes(subject, subject_kind, subject_id, text, captured, captured_sha256, "
-                    "created_at, updated_at, noted_at, state, version) VALUES (?,?,?,?,?,?,?,?,?,'live',1)",
+                    "created_at, updated_at, noted_at, capture_meta_json, state, version) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,'live',1)",
                     (subject, subject_kind, subject_id, final_text, captured, captured_sha256, now, now,
-                     now if final_text != "" else None))
+                     now if final_text != "" else None, meta_json))
                 note_id = int(cursor.lastrowid)
                 self._log_note_history(tx, entity_id, "put", 1, operation_id,
                                        {"text": final_text, "submitted": raw_submitted}, now)
-            elif submitted == current and checked_parts is None and captured is None and existing["state"] == "live":
+            elif (submitted == current and checked_parts is None and captured is None and capture_meta is None
+                  and existing["state"] == "live"):
                 return (self._note_row(existing),
                         NoteSaveOutcome("unchanged", current, None, self.revision(subject_kind)))
             else:
@@ -726,10 +859,12 @@ class MarkStore:
                                                now)
                 keep_captured = existing["captured"] if captured is None else captured
                 keep_sha = existing["captured_sha256"] if captured is None else captured_sha256
+                keep_meta = existing["capture_meta_json"] if meta_json is None else meta_json
                 new_noted_at = now if (final_text != current or existing["noted_at"] is None) else existing["noted_at"]
-                tx.execute("UPDATE mark_notes SET text=?, captured=?, captured_sha256=?, updated_at=?, noted_at=?, "
+                tx.execute("UPDATE mark_notes SET text=?, captured=?, captured_sha256=?, capture_meta_json=?, "
+                           "updated_at=?, noted_at=?, "
                            "state='live', version=? WHERE id=?",
-                           (final_text, keep_captured, keep_sha, now, new_noted_at, new_version, note_id))
+                           (final_text, keep_captured, keep_sha, keep_meta, now, new_noted_at, new_version, note_id))
             if not (existing is not None and outcome == "displaced" and retry is True):
                 self._replace_note_parts(tx, note_id, checked_parts, final_text, submitted)
             revision = self._bump_rev(tx, now, subject_kind)
@@ -763,34 +898,9 @@ class MarkStore:
             return self._note_row(tx.execute("SELECT * FROM mark_notes WHERE id=?", (existing["id"],)).fetchone())
 
     def note_versions(self, subject_kind: str, subject_id: str) -> dict:
-        """The exact C8 ?versions=1 shape, sourced only from mark_notes and mark_history."""
+        """The shared exact C8 ?versions=1 shape, under the marks migration gate."""
         self.require_migrated()
-        subject = subject_for_note(subject_kind, subject_id)
-        entity_id = f"{subject_kind}:{subject_id}"
-        rows = self._store.read("SELECT * FROM mark_notes WHERE subject_kind=? AND subject_id=?",
-                                (subject_kind, subject_id))
-        note = rows[0] if rows else None
-        current = note["text"] if (note is not None and note["state"] == "live") else ""
-        found = {}
-        if current:
-            found[note_version_id(current)] = current
-        evidence = []
-        history = self._store.read("SELECT * FROM mark_history WHERE entity_kind='note' "
-                                   "AND entity_id IN (?,?) ORDER BY id ASC", (entity_id, subject))
-        for record in history:
-            payload = json.loads(record["payload_json"]) if record["payload_json"] else {}
-            evidence.append({"id": int(record["id"]), "action": record["action"],
-                             "version": int(record["version"]), "operation_id": record["operation_id"],
-                             "payload": payload, "recorded_at": float(record["recorded_at"])})
-            texts = [payload[key] for key in _NOTE_PAYLOAD_KEYS if isinstance(payload.get(key), str)]
-            for attempt in payload.get("attempts") or ():
-                if isinstance(attempt, dict):
-                    texts.extend(attempt[key] for key in _ATTEMPT_KEYS if isinstance(attempt.get(key), str))
-            for txt in texts:
-                found.setdefault(note_version_id(txt), txt)
-        return {"schemaVersion": 1, "kind": subject_kind, "entityKey": to_wire(subject), "current": current,
-                "snapshotRevision": self.revision(subject_kind), "versionCount": len(found),
-                "versions": [{"id": vid, "text": txt} for vid, txt in found.items()], "evidence": evidence}
+        return read_note_versions(self._store, subject_kind, subject_id)
 
     def get_note(self, subject_kind: str, subject_id: str, *, include_parts: bool = False,
                  include_deleted: bool = False) -> NoteRow | None:
@@ -806,18 +916,27 @@ class MarkStore:
         return self._note_row(rows[0], parts)
 
     def list_notes(self, subject_kind: str | None = None, *, include_deleted: bool = False,
-                   include_parts: bool = False, include_captured: bool = True) -> list[NoteRow]:
-        """Note rows by kind, live ones only unless include_deleted; omit captured blobs when include_captured=False."""
+                   include_parts: bool = False, include_captured: bool = True,
+                   subject_prefix: str | None = None) -> list[NoteRow]:
+        """Notes by kind and literal subject prefix; blob-free lists retain capture_meta."""
         self.require_migrated()
         where, args = [], []
         if subject_kind is not None:
             where.append("subject_kind=?")
             args.append(subject_kind)
+        if subject_prefix is not None:
+            if not isinstance(subject_prefix, str) or not subject_prefix:
+                raise ValueError("subject_prefix must be a non-empty string")
+            where.append("substr(subject, 1, ?)=?")
+            args.extend((len(subject_prefix), subject_prefix))
         if not include_deleted:
             where.append("state='live'")
         cols = ("*" if include_captured else
                 "id, subject, subject_kind, subject_id, text, NULL AS captured, captured_sha256, "
                 "created_at, updated_at, noted_at, state, version")
+        if not include_captured and any(
+                row["name"] == "capture_meta_json" for row in self._store.read("PRAGMA table_info(mark_notes)")):
+            cols += ", capture_meta_json"
         sql = f"SELECT {cols} FROM mark_notes" + (f" WHERE {' AND '.join(where)}" if where else "")
         rows = self._store.read(sql + " ORDER BY updated_at DESC, id", tuple(args))
         notes = []

@@ -212,12 +212,64 @@ def _groups(seen: Observation, now: float) -> dict:
     return {"process": process, "turn": idle, "episode": episode, "work": work, "faults": faults}
 
 
+def _model_ref(raw) -> tuple[str | None, str | None]:
+    """One native model reference as (``provider/model``, variant): OpenCode's ``{providerID, id, variant}`` dict
+    (a message's or a session's own) or a ``provider/model`` string; anything else reads (None, None)."""
+    if isinstance(raw, dict):
+        provider, model = raw.get("providerID"), raw.get("id") or raw.get("modelID")
+        name = (f"{provider}/{model}" if isinstance(provider, str) and provider
+                and isinstance(model, str) and model else model if isinstance(model, str) and model else None)
+        variant = next((raw[key] for key in ("variant", "effort")
+                        if isinstance(raw.get(key), str) and raw[key]), None)
+        return name, variant
+    return (raw, None) if isinstance(raw, str) and raw else (None, None)
+
+
+def _message_ref(message: dict) -> tuple[str | None, str | None]:
+    """One assistant message's own model and level: its native ``model`` object, else the message's public
+    ``providerID``/``modelID`` fields (its own ``variant``/``effort``; never its message ``id`` as a model name)."""
+    native = message.get("model")
+    if native is not None:
+        return _model_ref(native)
+    provider, model = message.get("providerID"), message.get("modelID")
+    name = (f"{provider}/{model}" if isinstance(provider, str) and provider
+            and isinstance(model, str) and model else model if isinstance(model, str) and model else None)
+    variant = next((message[key] for key in ("variant", "effort")
+                    if isinstance(message.get(key), str) and message[key]), None)
+    return name, variant
+
+
+def _display(seen: Observation, session: dict, labels: dict) -> dict | None:
+    """The session's five-key display: its directory, the newest assistant turn's own model and level (the session's
+    stamped model before any answer, or while a turn is live), and OpenCode's two unstated facts, or None."""
+    cwd = session.get("directory") if isinstance(session.get("directory"), str) and session.get("directory") else None
+    model = effort = None
+    answered = False
+    for message in reversed(seen.messages or ()):
+        if isinstance(message, dict) and (message.get("type") == "assistant" or message.get("role") == "assistant"):
+            model, effort = _message_ref(message)
+            answered = True
+            break
+    if not answered:
+        model, effort = _model_ref(session.get("model"))
+        if model is None:
+            model, effort = _model_ref(labels.get("model"))
+        if effort is None:
+            effort = next((value for value in (labels.get("variant"), session.get("variant"))
+                           if isinstance(value, str) and value), None)
+    if cwd is None and model is None and effort is None:
+        return None
+    return {"cwd": cwd, "actual_model": model, "actual_effort": effort,
+            "workflowy_ready": None, "quota_halt": None}
+
+
 def card_of(seen: Observation, session: dict | None, *, sid: str | None, now: float) -> dict | None:
     """``seen`` as one ``card/1`` (Program Core is its writer; the store's version and identity are the reader's
     overlay, ``session_card.from_meta_row``); None when nothing names the session. Its class is the stamped one; an
     unstamped session the one Manager test classifies as a Manager (``rules.is_manager``: its agent and no ownership
     stamp, never a title) is ``manager`` (P3 rev 2.5 E2.1, B5), as the watch's ``items.detail_of`` reads it. A card over
-    16 KiB keeps its identity and drops its labels."""
+    16 KiB keeps its identity and drops its labels. Its display carries the session's directory and the newest
+    assistant turn's own model and level; before any answer, or while a turn is live, the session's stamped model."""
     session = session if isinstance(session, dict) else {}
     sid = session.get("id") or sid
     if not sid:
@@ -233,6 +285,7 @@ def card_of(seen: Observation, session: dict | None, *, sid: str | None, now: fl
     built = dict(id=sid, runtime="opencode", native_id=sid, generation=None,
                  lifetime_class=lifetime, identity=identity,
                  schedule={"coverage": "complete"}, store={"kind": "engine", "identity": None}, updated_at=now,
+                 display=_display(seen, session, labels),
                  **_groups(seen, now))
     try:
         return session_card.card(labels=labels, **built)
