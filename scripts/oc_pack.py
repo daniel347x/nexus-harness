@@ -28,21 +28,27 @@ PKG_DIR = REPO / "packages"
 #   id=oc-pack@proxy_cache_ttl,
 #   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Reads Anthropic cache_ttl ('5m'|'1h'|'off', honoring legacy cache_ttl_1h) directly from optional proxy/features.json for cache-write pricing.,
+#   comment=Reads Anthropic cache_ttl ('5m'|'1h'|'off') from config/proxy_wire_contract.json's anthropic_cache_ttl, letting a valid optional proxy/features.json cache_ttl win, for cache-write pricing; the retired cache_ttl_1h switch is ignored.,
 # ]
 def proxy_cache_ttl() -> str:
-    """The payload proxy's prompt-cache TTL for Anthropic ('5m' | '1h' | 'off'), read from proxy/features.json the way
-    the proxy reads it (legacy `cache_ttl_1h` honoured); the proxy's default '5m' when the file is absent or unreadable.
-    Used only to price cache writes (oc_measure). Dan returned the TTL to 5 minutes in Manager-Session-064 ([ap:NN279Q])."""
+    """The payload proxy's prompt-cache TTL for Anthropic ('5m' | '1h' | 'off'): the wire contract's default, or a
+    valid `cache_ttl` in the optional proxy/features.json. The retired `cache_ttl_1h` switch and any unreadable file
+    are ignored. Used only to price cache writes (oc_measure). Dan returned the TTL to 5 minutes in
+    Manager-Session-064 ([ap:NN279Q])."""
     try:
-        f = json.loads((REPO / "proxy" / "features.json").read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+        contract = json.loads((REPO / "config" / "proxy_wire_contract.json").read_text(encoding="utf-8"))
+        ttl_cfg = contract["anthropic_cache_ttl"]
+        default = str(ttl_cfg["default"])
+        valid = tuple(str(t) for t in ttl_cfg["valid_ttls"])
+    except Exception:  # noqa: BLE001  (a missing or unreadable contract keeps the documented 5-minute default)
         return "5m"
-    if f.get("cache_ttl") in ("5m", "1h", "off"):
-        return f["cache_ttl"]
-    if "cache_ttl_1h" in f:
-        return "1h" if f["cache_ttl_1h"] else "5m"
-    return "5m"
+    try:
+        features = json.loads((REPO / "proxy" / "features.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return default
+    if isinstance(features, dict) and features.get("cache_ttl") in valid:
+        return features["cache_ttl"]
+    return default
 
 
 PROXY_TTL = proxy_cache_ttl()
