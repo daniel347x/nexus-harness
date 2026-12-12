@@ -391,7 +391,8 @@ def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0, history=
         feeds["records"].roots[rules.program_handle(handle) or handle] = _with_registry(
             {"id": f"root-{handle}", "children": [], **root})
     store = Store.memory() if store is None else store
-    _seed_registry_tenures(store, feeds["records"], now=now)
+    if "records" not in silent:
+        _seed_registry_tenures(store, feeds["records"], now=now)
     if tenures:
         from engine.seats import tenures as seated
         from fixtures.w1_fixtures import put_tenures
@@ -864,7 +865,7 @@ def test_the_authority_rows():
     meta.step(T0)
     view = meta.program(P)
     assert view.kind == "full" and view.conductor is None    # the newest bound row's session is gone: never the older
-    assert [t["number"] for t in view.tenures] == [2, 1]  # W4-A authority reads newest first.
+    assert [t["number"] for t in view.tenures] == [1, 2]  # The joined index projects program tenure history oldest first.
     assert rules.program_of_row("[ap:STAMP1]", "[ap:ROOT01]") == "[ap:STAMP1]"
     assert rules.program_of_row(None, "[ap:ROOT01]") == "[ap:ROOT01]" and rules.program_of_row(None, "x") is None
     assert rules.role_group("IMPL.repair") == "doing" and rules.role_group("AUDIT_NEW.x") == "auditors"
