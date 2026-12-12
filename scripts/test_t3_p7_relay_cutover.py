@@ -168,8 +168,8 @@ def test_at_t3_13_structured_cli_verbs_sqlite_first_and_zero_json_files(tmp_path
 
     # Format-3 immutable evidence file SHA-256 round-trip remains intact via relay_file_records
     import relay_file_records
-    art = relay_file_records.write_artifact(scratch_dir, "leg-1-eval.json", {"series": S1, "ok": True})
-    art_path = Path(art["path"])
+    art = relay_file_records.write_artifact(scratch_dir / "leg-1-eval.json", {"series": S1, "ok": True})
+    art_path = Path(art["file"])
     assert art_path.is_file()
     assert hashlib.sha256(art_path.read_bytes()).hexdigest() == art["sha256"]
 
