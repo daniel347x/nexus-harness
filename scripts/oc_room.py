@@ -47,6 +47,7 @@ def parser():
         common.add_argument(f"--{flag}", action="store_true", default=argparse.SUPPRESS)
     common.add_argument("--limit", type=int, default=argparse.SUPPRESS)
     common.add_argument("--cursor", default=argparse.SUPPRESS)
+    common.add_argument("--db", default=argparse.SUPPRESS, help="explicit engine store path")
     root = _Parser(description=__doc__, parents=[common])
     verbs = root.add_subparsers(dest="verb", required=True, parser_class=_Parser)
     for name in ("me", "resolve", "program", "holder", "tenures", "session", "sessions", "socket", "turns", "changes",
@@ -748,7 +749,7 @@ def _room_pause(room, a, *, undo: bool):
     async def run():
         reply = oc_pause.PauseReply("unpause" if undo else "pause", ns.core, ns.via, True, io.StringIO())
         async with oc_seal.program_lock(ns.core, oc_seal.LOCK_SECONDS):
-            await oc_pause.act(ns, reply)
+            await oc_pause.act(ns, reply, store=room.store)
         return reply
 
     try:
@@ -1995,16 +1996,21 @@ def _failure(code, message, *, data=None, coverage=None):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions (mark, note and view reads included), the tenure verbs (bind|end|set-report|backfill and one exact tenure read), hand-over, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), docket reads (decisions, decision D-‹n›|DR-…, cards) and writes (decide open|answer|applied|close|backfill), the program-record verbs (seal with --preview, reopen, prog records|seals|seal-queue|migrate with a JSON-safe dry-run plan summary), the Boom verbs (boom, boom-run) read Room.boom/boom_run on the strict reader with boom_migration_pending at exit 75 and their own not_found at exit 4, the narrow W2-C cutover commands (mail-census, mail-import-cutover dry-run by default with --apply the only writable path, mail-cutover-status) that reach engine.msg.cutover through its module attributes, print a compact 3-8 line summary (full payload with --out/--json) and exit 4 on cutover_blocked, with --apply refused without a named --target-commit, and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers and the decide docket bind one writable store to this Room's own Meta, clock and holder reads; tenure bind commits its handover notice in the bind transaction and admits the predecessor's handover close), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed tenure and mailbox errors keep exit codes (2 invalid_argument, 4 missing tenure, 5 conflict/unauthorized) ahead of the generic store clause, prog_migration_pending exits 75, a stale holder, superseded revision or unknown authority exits 5 with the effective revision printed, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
+#   comment=Route read-only Room questions (mark, note and view reads included), the tenure verbs (bind|end|set-report|backfill and one exact tenure read), hand-over, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), docket reads (decisions, decision D-‹n›|DR-…, cards) and writes (decide open|answer|applied|close|backfill), the program-record verbs (seal with --preview, reopen, prog records|seals|seal-queue|migrate with a JSON-safe dry-run plan summary), the Boom verbs (boom, boom-run) read Room.boom/boom_run on the strict reader with boom_migration_pending at exit 75 and their own not_found at exit 4, the narrow W2-C cutover commands (mail-census, mail-import-cutover dry-run by default with --apply the only writable path, mail-cutover-status) that reach engine.msg.cutover through its module attributes, print a compact 3-8 line summary (full payload with --out/--json) and exit 4 on cutover_blocked, with --apply refused without a named --target-commit, and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope, and a --db path pinning every verb (the pause writer included) to that explicit engine store, never the default live one. Only explicit command paths open writable stores (mailbox writers and the decide docket bind one writable store to this Room's own Meta, clock and holder reads; tenure bind commits its handover notice in the bind transaction and admits the predecessor's handover close), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed tenure and mailbox errors keep exit codes (2 invalid_argument, 4 missing tenure, 5 conflict/unauthorized) ahead of the generic store clause, prog_migration_pending exits 75, a stale holder, superseded revision or unknown authority exits 5 with the effective revision printed, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
 # ]
 def main(argv=None):
-    """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""
+    """Select a reader or explicit command store (``--db`` pins every verb to that explicit engine store), dispatch once
+    and retain the uniform envelope."""
     argv = list(sys.argv[1:] if argv is None else argv)
     room, verb, as_json = None, "room", "--json" in argv
     try:
         args = parser().parse_args(argv)
         verb, as_json = args.verb, getattr(args, "json", False)
-        room = Room.open_commands() if _command_verb(args) else Room.open()
+        db_path = getattr(args, "db", None)
+        if _command_verb(args):
+            room = Room.open_commands(db_path) if db_path else Room.open_commands()
+        else:
+            room = Room.open(db_path) if db_path else Room.open()
         answer = dispatch(room, args)
     except ProgNotMigrated as error:
         answer = _failure("prog_migration_pending", str(error), coverage={"prog": "migration_pending"})

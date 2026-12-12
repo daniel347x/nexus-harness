@@ -5,7 +5,8 @@ A pause is Dan's declared intent that an unfinished program is set aside on purp
 sealed by age, never offered for seal, never archived with an old Manager Session, nothing it waits on him for closed.
 Its record is one fenced `program_pause` block in the program's root note, holding Dan's acts only (when he paused it,
 by whom, through which door, why; when he unpaused it), never a state. Whether a pause is in force is Program Core's
-answer (`engine.meta.rules.pause_now`, asked through `meta.program(p, fresh=True)`): this script writes the record
+answer (`engine.meta.rules.pause_now` over Program Core's own program view, read on this store through `Room.program`
+so a seal, a resume and real work end the pause exactly as Program Core reads them): this script writes the record
 and asks; it never decides. It is the record's only writer.
 
 THE CLI CONTRACT (spec [ap:2UPBBM] §5.3, §6.3, §7)
@@ -315,9 +316,65 @@ async def working_now(wf, reply: PauseReply, program: str) -> None:
                                "written; press again later.")
 
 
-async def answer_after(program: str, reply: PauseReply):
-    """Program Core's answer after the act, read fresh; one it cannot give is a warning, never the act undone."""
+def _pause_view_on_store(store, program: str, *, now: float) -> dict | None:
+    """Program Core's pause answer on ONE store: ``Room.program`` (index_only) decides it from that same SQLite file —
+    the typed record and the three record times (a seal, the card's resume, real work) — with no Workflowy traffic.
+    ``{"unknown": …}`` is Program Core's own answer; a store that cannot answer at all fails closed here. Room reports
+    ``unknown_coverage`` when a source it did not need is unread (the holder's registry, say) while still carrying the
+    pause answer: that answer is what decides here, and a pause is never refused for an unrelated unread source."""
+    from engine.room import Room
+
     try:
+        answer = Room.over(store, clock=lambda: now).program(program, index_only=True)
+    except Exception as error:  # noqa: BLE001 — fail closed: never a pause decided without its exit timestamps
+        raise Refusal("transient", f"Program Core could not evaluate pause exit timestamps on {program} "
+                                   f"({type(error).__name__}: {' '.join(str(error).split())[:120]}). Nothing "
+                                   "written.") from None
+    error = answer.get("error") if isinstance(answer, dict) else None
+    data = answer.get("data") if isinstance(answer, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    if (not isinstance(answer, dict) or answer.get("ok") is not True or not isinstance(data, dict)
+            or "pause" not in data or (error and code != "unknown_coverage")):
+        why = error.get("message") if isinstance(error, dict) else (error or "its answer carries no pause")
+        raise Refusal("transient", f"Program Core could not evaluate pause exit timestamps on {program} "
+                                   f"({why}). Nothing written.")
+    return data["pause"]
+
+
+def _sealed_on_store(store, program: str, *, now: float) -> tuple[str, str]:
+    """Whether the program is sealed, decided on ONE bound store (``Room.program`` index_only, its lifecycle):
+    ("sealed" | "open" | "unknown", why). No Workflowy read and no default store. An ``unknown_coverage`` answer still
+    carries the lifecycle, so it decides; any other error is "can't tell", never "open"."""
+    from engine.room import Room
+
+    try:
+        answer = Room.over(store, clock=lambda: now).program(program, index_only=True)
+    except Exception as error:  # noqa: BLE001 — an unreadable store is "can't tell", never "open"
+        return "unknown", f"Program Core could not read the program ({type(error).__name__}: " \
+                          f"{' '.join(str(error).split())[:120]})"
+    error = answer.get("error") if isinstance(answer, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    if not isinstance(answer, dict) or answer.get("ok") is not True or not isinstance(answer.get("data"), dict) \
+            or (error and code != "unknown_coverage"):
+        why = error.get("message") if isinstance(error, dict) else (error or "no answer")
+        return "unknown", f"Program Core could not read the program ({why})"
+    life = answer["data"].get("lifecycle") or {}
+    if not isinstance(life, dict):
+        return "unknown", "Program Core's lifecycle answer is not a record"
+    if life.get("sealed"):
+        return "sealed", f"Program Core reads the program sealed ({life.get('sealed')})"
+    if life.get("problems"):
+        return "unknown", "; ".join(str(problem) for problem in life["problems"])[:200]
+    return "open", "Room reads the program unsealed"
+
+
+async def answer_after(program: str, reply: PauseReply, *, store=None):
+    """Program Core's answer after the act, read fresh; one it cannot give is a warning, never the act undone. ``store``:
+    a bound store (``--db``) is read in place — never the default live one."""
+    try:
+        if store is not None:
+            from engine.meta import Meta
+            return Meta(store, clock=clock).program(program, index_only=True)
         return await oc_meta.program_now(program)
     except Exception as error:  # noqa: BLE001
         reply.warn(f"Program Core could not answer after the write ({type(error).__name__}: "
@@ -345,9 +402,10 @@ def pause_words(pause: dict | None, status: str | None = None) -> str:
 # ----------------------------------------------------------------------------- the acts
 
 
-async def act(args, reply: PauseReply) -> int:
+async def act(args, reply: PauseReply, *, store=None, db_path=None) -> int:
     """⏸ Pause or ▶ Unpause, with the program's lock held: §6.3's preconditions, the no-op, then the SQLite-first
-    commit and the guarded one-way Workflowy mirror (``FM-3``: a mirror failure is a warning, never a rollback)."""
+    commit and the guarded one-way Workflowy mirror (``FM-3``: a mirror failure is a warning, never a rollback).
+    ``store``/``db_path``: a bound store (``oc.sh room pause --db``) is used in place, never the default live one."""
     from engine.meta import islands
     from engine.prog.store import ProgRecords, pause_source_sha256
     from engine.store import Store
@@ -355,7 +413,10 @@ async def act(args, reply: PauseReply) -> int:
     rules = _rules()
     core, program, pausing = args.core, f"[ap:{args.core}]", not args.undo
     until = getattr(args, "until", None)
-    store = Store.open()
+    bound_store = store is not None or db_path is not None
+    owned = store is None
+    if owned:
+        store = Store.open(db_path)
     try:
         ProgRecords.ensure(store)
         if ProgRecords.engine_typed_migrated_at(store) is None:
@@ -376,7 +437,8 @@ async def act(args, reply: PauseReply) -> int:
                 raise Refusal("conflict", f"{program} is not a program ({parsed['identity_error']}). Nothing written.")
             if root["archived"]:
                 raise Refusal("archived", "Its record has left Workflowy: new work is a new program. Nothing written.")
-            sealed, why = await oc_seal_status.sealed_now(core, root["note"], wf.read_note)
+            sealed, why = (_sealed_on_store(store, program, now=float(clock())) if bound_store
+                           else await oc_seal_status.sealed_now(core, root["note"], wf.read_note))
             if sealed == "sealed":
                 raise Refusal("sealed", f"Sealed: Unseal it first ({why}). Nothing written.")
             if sealed != "open":
@@ -394,7 +456,16 @@ async def act(args, reply: PauseReply) -> int:
                                               "`--adopt-late-external`. Nothing written.")
             now = float(clock())
             existing = ProgRecords.pause(store, program)
-            pause = rules.pause_now(existing.body, now=now) if existing is not None else None
+            pause = _pause_view_on_store(store, program, now=now) if existing is not None else None
+            problem = None
+            if existing is not None:
+                if not isinstance(pause, dict) or not pause:
+                    problem = "gave no answer for the pause record it holds"
+                elif "unknown" in pause:
+                    problem = pause["unknown"]
+            if problem is not None:
+                raise Refusal("transient", f"Program Core cannot read {program}'s pause record ({problem}). "
+                                           "Nothing written.")
             in_force = bool(pause and pause.get("in_force"))
             if pausing and in_force:
                 reply.data["pause"] = pause
@@ -453,8 +524,11 @@ async def act(args, reply: PauseReply) -> int:
                     reply.warn(f"SQLite pause committed; Workflowy mirror: {mirror['warning']}")
                 elif mirror.get("state") in ("written", "unchanged"):
                     prog.set_mirror_digest(program, "pause", mirror["target_sha256"])
-            reply.data["pause"] = rules.pause_now(saved.body, now=now)
-            after = await answer_after(program, reply)
+            try:
+                reply.data["pause"] = _pause_view_on_store(store, program, now=now)
+            except Refusal:                  # the committed act stands; its projection is still known from the record
+                reply.data["pause"] = rules.pause_now(saved.body, now=now)
+            after = await answer_after(program, reply, store=store if bound_store else None)
             if after is not None:
                 if after.pause is not None:
                     reply.data["pause"] = after.pause
@@ -467,19 +541,23 @@ async def act(args, reply: PauseReply) -> int:
                                             + (f" · underlying {underlying}" if underlying else ""))
             return reply.done("unpaused", f"▶ Unpaused {program}" + (f": it reads {after.status}" if after else ""))
     finally:
-        store.close()
+        if owned:
+            store.close()
 
 
-async def show_status(args, reply: PauseReply) -> int:
-    """--status: the typed pause record and its ``rules.pause_now`` answer, read from SQLite (fail-closed); Program
-    Core's view is read for its name/status display only. Writes nothing and takes no lock."""
+async def show_status(args, reply: PauseReply, *, store=None, db_path=None) -> int:
+    """--status: the typed pause record and Program Core's answer over it (``Room.program`` on the same store, so a
+    seal, a resume and real work end the pause exactly as the act reads them), fail-closed; Program Core's view is read
+    for its name/status display only. Writes nothing and takes no lock. ``store``/``db_path``: a bound store is read in
+    place, never the default live one."""
     from engine.prog.store import ProgRecords
     from engine.store import Store
 
-    rules = _rules()
     program = f"[ap:{args.core}]"
+    bound_store = store is not None or db_path is not None
+    owned = store is None
     try:
-        reader = Store.reader()
+        reader = Store.reader(db_path) if owned else store
     except Exception as error:  # noqa: BLE001 — the typed store is the only authority now
         raise Refusal("not_migrated", f"The engine store is not readable ({type(error).__name__}: "
                                        f"{' '.join(str(error).split())[:120]}); pauses are typed records now and "
@@ -490,12 +568,17 @@ async def show_status(args, reply: PauseReply) -> int:
                                           "unset); pauses are typed records now and there is no Workflowy-authority "
                                           "fallback.")
         record = ProgRecords.pause(reader, program)
-        pause = rules.pause_now(record.body, now=float(clock())) if record is not None else None
+        pause = _pause_view_on_store(reader, program, now=float(clock())) if record is not None else None
     finally:
-        reader.close()
+        if owned:
+            reader.close()
     view = None
     try:
-        view = await oc_meta.program_now(program)
+        if bound_store:
+            from engine.meta import Meta
+            view = Meta(reader, clock=clock).program(program, index_only=True)
+        else:
+            view = await oc_meta.program_now(program)
     except Exception as error:  # noqa: BLE001 — the view is display only
         reply.warn(f"Program Core could not name the program's status ({type(error).__name__}: "
                    f"{' '.join(str(error).split())[:120]}); the typed pause record below stands")
