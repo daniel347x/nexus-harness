@@ -503,7 +503,7 @@ def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One prefix-authorized SQLite store with hydrated additive schemas, subset-only nested BEGIN IMMEDIATE writes, read-only WAL snapshots and one writer per journal kind including MARK_EVENT_KINDS. last_tx_event_id comes from the root Tx only after COMMIT and stays None on rollback or event-free writes. Typed guarded once intents retain the Step 8 old-writer trigger; closed-allowlist retirement verifies copied rows and foreign keys. Group N restore receipts commit holds before acknowledgment or quarantine and readers report restore state without writing. One re-entrant lock protects the connection across threads.,
+#   comment=One prefix-authorized SQLite store with hydrated additive schemas (schema-only quick_check(table) permits SQLite's internal ADD COLUMN CHECK validation on an owned table only), subset-only nested BEGIN IMMEDIATE writes, read-only WAL snapshots and one writer per journal kind including MARK_EVENT_KINDS. last_tx_event_id comes from the root Tx only after COMMIT and stays None on rollback or event-free writes. Typed guarded once intents retain the Step 8 old-writer trigger; closed-allowlist retirement verifies copied rows and foreign keys. Group N restore receipts commit holds before acknowledgment or quarantine and readers report restore state without writing. One re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
@@ -1037,6 +1037,11 @@ class Store:
             return sqlite3.SQLITE_OK
         if action == sqlite3.SQLITE_PRAGMA:
             if arg1 in _READ_PRAGMAS and (arg2 is None or arg1 in _INTROSPECTION_PRAGMAS):
+                return sqlite3.SQLITE_OK
+            if (arg1 == "quick_check" and getattr(self, "_in_schema", False)
+                    and mode is not _READ_ONLY and isinstance(arg2, str)
+                    and any(arg2.startswith(prefix) for prefix in ((mode,) if isinstance(mode, str) else mode))):
+                # SQLite validates ADD COLUMN CHECK with an internal quick_check(table) during schema admission.
                 return sqlite3.SQLITE_OK
             return self._deny(f"PRAGMA {arg1} belongs to the store")
         if mode is _READ_ONLY:

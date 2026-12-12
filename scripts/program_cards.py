@@ -574,11 +574,13 @@ def pauses(cores=None, *, meta=None, snapshot=None, now=None) -> dict:
 #   id=program-cards@surface_group,
 #   slice_labels=opc-basic,opc-pane,opc-programs,
 #   kind=ast,
-#   comment=One action-group projection for Room program status and card obligations; paused needs_you and unjudged stay distinct from forgettable while unknown work never becomes finished.,
+#   comment=One string action-group projection for Room status and card obligations: idle unfulfilled seal requests need attention while scheduled and bare waiting remain running; paused and unjudged stay distinct from forgettable.,
 # ]
-def surface_group(status, *, card=None, owed=None, unjudged=False) -> str:
+def surface_group(status, *, card=None, owed=None, unjudged=False, lifecycle=None, scheduled_wait=None) -> str:
     """Project a canonical status, preserving obligations and unknown judgment."""
     if isinstance(status, dict):
+        lifecycle = status.get("lifecycle") if lifecycle is None else lifecycle
+        scheduled_wait = status.get("scheduled_wait") if scheduled_wait is None else scheduled_wait
         if status.get("paused"):
             return "paused"
         status = status.get("status")
@@ -592,6 +594,9 @@ def surface_group(status, *, card=None, owed=None, unjudged=False) -> str:
         return "unjudged"
     if status == "running":
         return "running"
+    if status == "waiting":
+        asked = (lifecycle or {}).get("seal_requested")
+        return "needs_you" if isinstance(asked, dict) and not asked.get("fulfilled") else "running"
     if status in ("forgettable", "finished", "done", "sealed"):
         return "forgettable"
     return "unjudged"
@@ -601,7 +606,7 @@ def surface_group(status, *, card=None, owed=None, unjudged=False) -> str:
 #   id=program-cards@group,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The sole five-group rule, reading Program Core's one reading (R8 e of R8L9XH): the lifecycle (engine.meta.rules.lifecycle: the seal's outcome and the card's typed seal request), its pause (pause=, every caller passing meta.program(p).pause, U03 2UPBBM §6.8) and the card's current Result (rules.result_now). A stopped seal is Dan's answer (forgettable unless kept); a pause in force is the group Paused (reason paused since …, with a halted card's question), outranking halt/Owed/Keep/done but never a stopped or completed seal; a completed seal ends the liveness questions (no stuck, no superseded or missing Result read as running), while halt/Owed/Keep still outrank it; otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank a current running Result and unjudged fallbacks; a done card owing nothing whose seal request no seal has fulfilled reads forgettable · done; seal requested (the Manager's act, not Dan's obligation); a current running Result is progress not a stop and keeps the quiet-grace stuck check, and liveness never overrides a current done/halted verdict.,
+#   comment=The sole five-group card rule over canonical lifecycle, pause and current Result. An idle unfulfilled seal request without a current Result needs attention before the quiet fallback, respecting Owed and Keep; genuinely live turns do not take that branch. Terminal done with nothing owed stays forgettable even while its seal request waits.,
 # ]
 def group(card, *, live, quiet_since, sealed, mark, pause=None) -> tuple[str, str]:
     """Return (stable group key, reason); quiet_since is epoch seconds or None.
@@ -654,6 +659,13 @@ def group(card, *, live, quiet_since, sealed, mark, pause=None) -> tuple[str, st
                            and not (resumed and resumed > (seen.get('at') or 0)))
     now = _current(card)                             # None: no Result, or one a later resume superseded
     superseded = bool(result) and now is None
+    asked = life.get('seal_requested')
+    if not sealed and live is not True and now is None and isinstance(asked, dict) and not asked.get('fulfilled'):
+        if (card.get('owed') or {}).get('items'):
+            return 'needs_you', 'owed'
+        if mark == 'keep':
+            return 'needs_you', 'kept'
+        return 'needs_you', 'seal requested · awaiting seal'
     if not sealed and ((result is None and not done_without_result) or superseded):
         if live is False and quiet_since is not None and time.time() - quiet_since >= QUIET_GRACE:
             return 'needs_you', 'stuck'

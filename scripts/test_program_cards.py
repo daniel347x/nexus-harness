@@ -706,7 +706,7 @@ def test_a_typed_seal_request_reads_done_seal_requested_until_a_seal_fulfils_it(
     assert pc.group(card, **{**kwargs, 'mark': 'keep'}, sealed=pending) == ('needs_you', 'kept')
     assert pc.group(asking(result='Ask', state='halted'), **kwargs, sealed=pending) == ('needs_you', 'halted')
     resumed = {**card, 'resumed_at': AT + 200}
-    assert pc.group(resumed, **kwargs, sealed=pending) == ('running', 'resumed; previous Result superseded')
+    assert pc.group(resumed, **kwargs, sealed=pending) == ('needs_you', 'seal requested · awaiting seal')
 
 
 def test_quick_done_without_result_and_full_promotion():

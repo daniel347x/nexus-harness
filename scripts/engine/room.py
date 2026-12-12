@@ -27,6 +27,7 @@ from .meta import (Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, _SEALS_FAIL
                    sensitivity_program)
 from .meta import closes as close_state
 from .meta.holds import decider as make_decider, is_decider
+from .meta.references import _canon_ap, read_active_session_references
 from .meta.views import coverage_entry, coverage_state, format_coverage
 from .mark import MarkAddressError, MarkMigrationPendingError, MarkNotFoundError
 from .prog.boom import Boom, BoomAnswerError, BoomNotMigrated, verify_question_record
@@ -666,8 +667,8 @@ class Room:
                 "stale": list(dict.fromkeys(reasons)), "data": data, "items": items, "has_more": bool(more),
                 "next_cursor": cursor, "error": {"code": code, "message": message} if code else None}
 
-    def _standing(self, *, role=None, session=None):
-        """The explicitly permitted standing-tenure read, including stores with no standing schema.
+    def _standing(self, *, role=None, session=None, root_only: bool = False):
+        """The explicitly permitted standing-tenure read, optionally excluding primary sub-sessions from root authority.
 
         The store's one per-snapshot table census gives the CREATE statement, so no ``PRAGMA table_info`` runs per
         call and a store without the table still answers []."""
@@ -678,6 +679,8 @@ class Room:
         where, args = [], []
         if re.search(r"\bscope\b", low):
             where.append("scope=''")
+        if root_only and re.search(r"\bsub_ordinal\b", low):
+            where.append("sub_ordinal=''")
 
         if role is not None:
             where.append("role=?")
@@ -706,12 +709,14 @@ class Room:
         return self.store.table_exists(name)
 
     def _standing_holder(self, role):
-        """Read the open standing declaration, honoring elected fallbacks without Seats.ensure."""
+        """Read root standing authority, honoring elected fallbacks without adopting primary sub-sessions."""
         decl = self.seats.roles.roles[role]
-        current = next((r for r in self._standing(role=role) if self._standing_open(r)), None)
+        current = next((r for r in self._standing(role=role, root_only=(role == "primary"))
+                        if self._standing_open(r)), None)
         fallback = ELECT_FALLBACK.get(decl.elect) if decl.how == "elected" else None
         if current is None and fallback:
-            current = next((r for r in self._standing(role=fallback) if self._standing_open(r)), None)
+            current = next((r for r in self._standing(role=fallback, root_only=(fallback == "primary"))
+                            if self._standing_open(r)), None)
 
         return current
 
@@ -733,11 +738,11 @@ class Room:
     #   id=engine-room@Room.me,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read the calling process's canonical session, address, role, program, socket, lifetime class, and lifecycle from the index (or source with fresh=True); returns not_found when no calling session env var is set.,
+    #   comment=Read caller identity and address from Meta, granting primary role authority only to a root tenure; independent primary sub-sessions retain their own socket or session address. Returns not_found when the process names no calling session.,
     # ]
     @_query
     def me(self, *, env=None, fresh: bool = False, index_only: bool | None = None) -> dict:
-        """Read the caller from the index by default, or from its source when fresh is explicitly requested."""
+        """Read the caller without letting an open primary sub-session claim the root role address."""
         index_only = not fresh if index_only is None else index_only
         _modes(fresh, index_only)
         sid = (calling_session() if env is None else
@@ -749,7 +754,8 @@ class Room:
         if answer["data"] is None:
             return answer
         s = answer["data"]
-        held = next((r for r in self._standing(session=sid) if self._standing_open(r)), None)
+        held = next((r for r in self._standing(session=sid) if self._standing_open(r)
+                     and (r.get("role") != "primary" or (r.get("sub_ordinal") or "") == "")), None)
         address = (f"role:{held['role']}" if held else f"socket:{s['socket']}" if s["socket"] else
                    f"program:{s['program']}" if s["role"] == "conductor" and s["program"] else f"session:{sid}")
         answer["data"] = {"session": sid, "backend": s["backend"], "address": address,
@@ -1860,23 +1866,24 @@ class Room:
     #   id=engine-room@Room.tenures,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page seats_tenures for a standing role (scope '') or a program's Conductor tenure in descending (number, sub_ordinal) keyset order, projecting the 27 typed fields with the session lifecycle and phase joined from Meta; strictly read-only and never a SQL JSON predicate.,
+    #   comment=Page tenure history in strict number DESC and sub_ordinal DESC order, explicitly disabling Meta's holder-first sort so older open sub-sessions cannot skip newer ended rows at a composite keyset boundary; joins session lifecycle and phase read-only.,
     # ]
     @_query
     @_listing
     def tenures(self, scope: str, *, limit: int = 20, cursor: str | None = None,
                 index_only: bool = False) -> dict:
+        """Page every root and sub-session row in the same strict composite order as its cursor."""
         _limit(limit)
         text = str(scope or "").strip()
         role = text.removeprefix("role:").lower()
         if role == "manager":
             role = self._role_name(role)
         if role in self.seats.roles.roles:
-            rows = self.meta._read_seats_tenures(scope="", role=role)
+            rows = self.meta._read_seats_tenures(scope="", role=role, order_open_first=False)
             key_kind = f"tenures:role:{role}"
         else:
             p = _handle(text.removeprefix("program:").removeprefix("conductor:"))
-            rows = self.meta._read_seats_tenures(scope=f"program:{p}", role="conductor")
+            rows = self.meta._read_seats_tenures(scope=f"program:{p}", role="conductor", order_open_first=False)
             key_kind = f"tenures:{p}"
         key = _uncursor(key_kind, cursor)
         if key is not None:
@@ -2134,13 +2141,13 @@ class Room:
     #   id=engine-room@Room.holds,
     #   slice_labels=opc-room-api,opc-engine,opc-addressing,
     #   kind=ast,
-    #   comment=Read program or declared standing authority without writes or YAML fallback; definitive false is a successful query and unread coverage returns ok None. Manager resolution follows declaration-driven SQL health rather than Seats.ensure paths. Standing rows are decoded through seats.tenures._tenure into the five-field Hold, and standing openness is the W4-A state column.,
+    #   comment=Read program or standing authority without writes or YAML fallback; primary authority filters to root sub_ordinal='', so concurrent sub-sessions never hold role:primary. Definitive false is a successful query and unread coverage returns ok None; elected fallbacks and typed Hold decoding remain shared.,
 
     # ]
     @_query
     def holds(self, scope: str, *, session: str | None = None, role: str = "conductor",
               fresh: bool = False, index_only: bool = False) -> dict:
-        """Check holder authority; an unread store never authorizes a mutation."""
+        """Check root holder authority, excluding primary sub-sessions and failing closed on unread coverage."""
         _modes(fresh, index_only)
         caller = session if session is not None else calling_session()
         if not caller:
@@ -2159,11 +2166,13 @@ class Room:
                 data.update(scope=f"role:{name}", role=name)
                 if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
                     return self._holds_unknown(data, coverage, "standing tenures table not present")
-                rows = self._standing(role=name)
+                rows = self._standing(role=name, root_only=(name == "primary"))
                 current = self._standing_holder(name)
                 mine = next((r for r in rows if r["session"] == sid), None)
                 if mine is None and current and current["role"] != name:
-                    mine = next((r for r in self._standing(role=current["role"]) if r["session"] == sid), None)
+                    mine = next((r for r in self._standing(role=current["role"],
+                                                          root_only=(current["role"] == "primary"))
+                                 if r["session"] == sid), None)
                 hold = Hold("", name, sid, _tenure(mine) if mine else None, _tenure(current) if current else None)
 
                 data.update(ok=hold.ok, holder_session=current["session"] if current else None,
@@ -2680,8 +2689,10 @@ class Room:
 
     @staticmethod
     def _note_item(row) -> dict:
+        raw_meta = row["capture_meta_json"] if "capture_meta_json" in row.keys() else None
         return {"id": int(row["id"]), "subject": row["subject"], "subject_kind": row["subject_kind"],
                 "subject_id": row["subject_id"], "text": row["text"],
+                "capture_meta": json.loads(raw_meta) if raw_meta else None,
                 "captured_sha256": row["captured_sha256"], "created_at": float(row["created_at"]),
                 "updated_at": float(row["updated_at"]),
                 "noted_at": float(row["noted_at"]) if row["noted_at"] is not None else None,
@@ -2724,7 +2735,7 @@ class Room:
     #   id=engine-room@Room.marks,
     #   slice_labels=opc-room-api,opc-marks,
     #   kind=ast,
-    #   comment=Read mark rows read-only and narrow by default (20 per page, id keyset, active only unless include_cleared) with optional kind, exact subject or subject-prefix filters and tag definitions; fails closed with mark_migration_pending before the one-time import recorded migrated_at.,
+    #   comment=Read mark rows read-only and narrow by default with the standard limit, id keyset, kind, exact subject and literal prefix filters. include_cleared applies to marks and optional tag definitions, allowing Room-only writers to reserve retired tag IDs. Fail closed before migrated_at.,
     # ]
     @_query
     def marks(self, *, kind=None, subject=None, subject_prefix=None, include_cleared=False,
@@ -2763,21 +2774,58 @@ class Room:
                  "created_at": float(row["created_at"]), "updated_at": float(row["updated_at"]),
                  "cleared_at": float(row["cleared_at"]) if row["cleared_at"] is not None else None,
                  "version": int(row["version"])}
-                for row in self.store.read(
-                    "SELECT * FROM mark_tag_defs WHERE cleared_at IS NULL ORDER BY tag_id")]}
+                for row in self.store.read("SELECT * FROM mark_tag_defs"
+                                           + ("" if include_cleared else " WHERE cleared_at IS NULL")
+                                           + " ORDER BY tag_id")]}
         return self._answer(data=data, items=items, coverage={"store": "ok"}, more=more,
                             cursor=_cursor("marks", items[-1]["id"]) if (more and items) else None)
+
+    # @beacon[
+    #   id=engine-room@Room.mark_revisions,
+    #   slice_labels=opc-room-api,opc-marks,
+    #   kind=ast,
+    #   comment=Read the global marks revision witness and round_reads_since through Room only, with optional round-reads session shard. Missing revisions are zero; every read fails closed before migrated_at and never opens a writer.,
+    # ]
+    @_query
+    def mark_revisions(self, kinds=None, *, shard=None) -> dict:
+        """The read-only mark_meta witness, including rev:round-reads:<shard> when requested."""
+        self._require_marks_migrated()
+        if kinds is None:
+            kinds = ("stars", "item-favorites", "turn", "showcase", "bookmarks", "item-tags",
+                     "session-names", "round-reads")
+        elif isinstance(kinds, (str, bytes)):
+            raise ValueError("kinds must be an iterable of non-empty strings")
+        try:
+            kinds = tuple(kinds)
+        except TypeError as error:
+            raise ValueError("kinds must be an iterable of non-empty strings") from error
+        if any(not isinstance(kind, str) or not kind for kind in kinds):
+            raise ValueError("kinds must be an iterable of non-empty strings")
+        if shard is not None and (not isinstance(shard, str) or not shard):
+            raise ValueError("shard must be a non-empty string")
+        keys = [f"rev:{kind}" for kind in kinds]
+        if shard is not None:
+            keys.append(f"rev:round-reads:{shard}")
+        wanted = ["round_reads_since", *keys]
+        values = {row["key"]: row["value"] for row in self.store.read(
+            f"SELECT key, value FROM mark_meta WHERE key IN ({','.join('?' for _ in wanted)})", tuple(wanted))}
+        since = values.get("round_reads_since")
+        since = float(since) if since not in (None, "") else None
+        revisions = {kind: int(values.get(f"rev:{kind}", "0")) for kind in kinds}
+        if shard is not None:
+            revisions[f"round-reads:{shard}"] = int(values.get(f"rev:round-reads:{shard}", "0"))
+        return self._answer(data={"round_reads_since": since, "revisions": revisions}, coverage={"store": "ok"})
 
     # @beacon[
     #   id=engine-room@Room.notes,
     #   slice_labels=opc-room-api,opc-marks,
     #   kind=ast,
-    #   comment=Read note rows read-only and narrow by default (20 per page, id keyset, live notes with words, captured omitted) with state/subject/kind filters, optional parts, and the deleted tombstone kept visible because its deletion contract empties its text.,
+    #   comment=Read notes through the standard page limit and id keyset with literal subject-prefix, exact subject, kind and state filters. Compact capture metadata and optional parts are included; full captured bodies are never selected. Deleted tombstones remain visible.,
     # ]
     @_query
     def notes(self, *, subject=None, subject_kind=None, state="live", include_empty=False,
-              include_parts=False, limit=20, cursor=None) -> dict:
-        """Note rows by state, subject or kind; captured bodies stay off the list."""
+              include_parts=False, subject_prefix: str | None = None, limit=20, cursor=None) -> dict:
+        """Notes by state, subject, literal prefix or kind; full captured bodies stay off the list."""
         self._require_marks_migrated()
         limit = _limit(limit)
         if state not in ("live", "deleted", "all"):
@@ -2793,6 +2841,11 @@ class Room:
         if subject_kind is not None:
             where.append("subject_kind=?")
             args.append(subject_kind)
+        if subject_prefix is not None:
+            if not isinstance(subject_prefix, str) or not subject_prefix:
+                raise ValueError("subject_prefix must be a non-empty string")
+            where.append("substr(subject, 1, ?)=?")
+            args.extend((len(subject_prefix), subject_prefix))
         if not include_empty:
             # A deleted note is a tombstone: its deletion contract empties the text, so the empty-note
             # filter hides wordless live notes only and never the row `--state deleted` exists to show.
@@ -2800,7 +2853,9 @@ class Room:
         if after is not None:
             where.append("id > ?")
             args.append(after)
-        sql = "SELECT * FROM mark_notes" + (f" WHERE {' AND '.join(where)}" if where else "")
+        columns = [row["name"] for row in self.store.read("PRAGMA table_info(mark_notes)")
+                   if row["name"] != "captured"]
+        sql = "SELECT " + ", ".join(columns) + " FROM mark_notes" + (f" WHERE {' AND '.join(where)}" if where else "")
         rows = self.store.read(sql + " ORDER BY id ASC LIMIT ?", (*args, limit + 1))
         more, selected = len(rows) > limit, rows[:limit]
         items = [self._note_item(row) for row in selected]
@@ -2837,6 +2892,19 @@ class Room:
             data["parts"] = [self._part_item(part) for part in self.store.read(
                 "SELECT * FROM mark_note_parts WHERE note_id=? ORDER BY seq", (row["id"],))]
         return self._answer(data=data, coverage={"store": "ok"})
+
+    # @beacon[
+    #   id=engine-room@Room.note_versions,
+    #   slice_labels=opc-room-api,opc-marks,
+    #   kind=ast,
+    #   comment=Read the exact C8 note versions and evidence through the one shared read_note_versions helper used by MarkStore too. Fail closed before marks migration; the entire projection is read-only in one snapshot.,
+    # ]
+    @_query
+    def note_versions(self, subject_kind: str, subject_id: str) -> dict:
+        """The exact C8 ?versions=1 shape with no MarkStore read bypass."""
+        from .mark.store import read_note_versions
+        self._require_marks_migrated()
+        return self._answer(data=read_note_versions(self.store, subject_kind, subject_id), coverage={"store": "ok"})
 
     # @beacon[
     #   id=engine-room@Room.views,
@@ -3095,6 +3163,63 @@ class Room:
                             cursor=next_cursor)
 
 
+    # @beacon[
+    #   id=engine-room@Room.rulings,
+    #   slice_labels=opc-room-api,opc-desk-rulings,
+    #   kind=ast,
+    #   comment=Read Desk rulings newest-first through one snapshot and shared Desk hydration, with since/program/outcome/state filters and a composite timestamp/id cursor. Slim sent receipts to receiptChars; missing Desk tables fail closed with unknown_coverage and never initialize schema.,
+    # ]
+    @_query
+    def rulings(self, *, since: float | None = None, program: str | None = None,
+                outcome: str | None = None, state: str | None = None,
+                limit: int = 20, cursor: str | None = None) -> dict:
+        """Cursor-paged Desk history; large sent receipt strings stay off list responses."""
+        from .desk.store import Desk
+        limit = _limit(limit)
+        after = _uncursor("rulings", cursor)
+        if after is not None and not (
+                isinstance(after, list) and len(after) == 2 and type(after[0]) is int
+                and isinstance(after[1], str)):
+            raise ValueError("invalid cursor for this question")
+        if not self._has_table("desk_rulings"):
+            return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
+                                stale=["desk_rulings table not present"],
+                                error=("unknown_coverage", "desk_rulings table not present"))
+        where, args = [], []
+        page_key = _handle(program) if program is not None else None
+        if since is not None:
+            value = float(since)
+            where.append("r.written_at_ms >= ?")
+            args.append(int(value * 1000) if value < 1e11 else int(value))
+        if page_key is not None:
+            where.append("r.program_ap = ?")
+            args.append(page_key)
+        if outcome is not None:
+            where.append("r.outcome = ?")
+            args.append(outcome)
+        if state is not None:
+            where.append("r.state = ?")
+            args.append(state)
+        if after is not None:
+            where.append("(r.written_at_ms < ? OR (r.written_at_ms = ? AND r.ruling_id < ?))")
+            args.extend((after[0], after[0], after[1]))
+        sql = "SELECT r.* FROM desk_rulings r" + (f" WHERE {' AND '.join(where)}" if where else "")
+        sql += " ORDER BY r.written_at_ms DESC, r.ruling_id DESC LIMIT ?"
+        desk = Desk(self.store)
+        with self.store.read_snapshot() as snap:
+            rows = snap.read(sql, (*args, limit + 1))
+            more, page = len(rows) > limit, rows[:limit]
+            items = desk._hydrate(snap, page)
+        for item in items:
+            sent = item.get("sent")
+            if isinstance(sent, dict) and "receipt" in sent:
+                receipt = sent.pop("receipt")
+                sent["receiptChars"] = len(receipt) if isinstance(receipt, str) else 0
+        return self._answer(
+            data={"count": len(items), "since": since, "program": page_key, "outcome": outcome, "state": state},
+            items=items, more=more,
+            cursor=_cursor("rulings", [int(page[-1]["written_at_ms"]), page[-1]["ruling_id"]]) if more else None)
+
     # ------------------------------------------------------------------ Boom (W4-C §5.4: strictly read-only)
 
     # @beacon[
@@ -3287,3 +3412,22 @@ class Room:
         except BoomAnswerError as error:
             return self._answer(coverage={"prog": "ok"}, error=(error.code, str(error)))
         return self._answer(data=verified, coverage={"prog": "ok"})
+
+    # @beacon[
+    #   id=engine-room@Room.active_session_references,
+    #   slice_labels=opc-room-api,opc-history,
+    #   kind=ast,
+    #   comment=Present Meta's complete active session reference union on one Store snapshot without naming or reading Meta tables here; preserve canonical socket joins and return unknown_coverage for missing or unreadable required tables.,
+    # ]
+    @_query
+    def active_session_references(self) -> dict:
+        """Present the Meta-owned reference reading in the unchanged fail-closed Room envelope."""
+        with self.store.read_snapshot() as snap:
+            missing, data = read_active_session_references(snap)
+            if missing:
+                detail = ", ".join(missing)
+                return self._answer(
+                    data=data,
+                    coverage={"store": "silent"}, stale=[f"missing tables: {detail}"],
+                    error=("unknown_coverage", f"missing required tables: {detail}"))
+            return self._answer(data=data, coverage={"store": "ok"})

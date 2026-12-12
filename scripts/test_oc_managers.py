@@ -848,6 +848,14 @@ def test_app_launched_manager_without_host_label_resolves_via_typed_session_name
     import sys
     sys.path.append(str(oc_managers.REPO / "transcription-pane"))
     from claude_launch import SessionNames
+    from engine.mark import MarkStore
+
+    # SessionNames uses the private engine store supplied by conftest, not the legacy JSON path.
+    marks = MarkStore.open()
+    try:
+        marks.mark_migrated_for_test(100.0)
+    finally:
+        marks.close()
     store = SessionNames(tmp_path / "session-names.json", tmp_path / "session-names.lock")
     uid = "3f550099-d7c8-4117-bd31-bbfa42d54b45"
     eid = "cc-" + uid

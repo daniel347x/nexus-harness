@@ -216,6 +216,7 @@ def parser():
         if name == "notes":
             p.add_argument("subject", nargs="?")
             p.add_argument("--kind")
+            p.add_argument("--subject-prefix")
             p.add_argument("--state", choices=("live", "deleted", "all"), default="live")
             p.add_argument("--parts", action="store_true")
             p.add_argument("--body", action="store_true")
@@ -336,6 +337,11 @@ def parser():
     rec_set.add_argument("--body-file", dest="body_file", required=True)
     rec_set.add_argument("--expect-version", dest="expect_version", type=int)
 
+    p = verbs.add_parser("rulings", parents=[common])
+    p.add_argument("--since", type=float)
+    p.add_argument("--program")
+    p.add_argument("--outcome")
+    p.add_argument("--state")
     p = verbs.add_parser("decision", parents=[common])
     p.add_argument("target")
     decide = verbs.add_parser("decide", parents=[common])
@@ -519,6 +525,7 @@ def parser():
     cutover_import.add_argument("--guard-receipt-file")
     cutover_import.add_argument("--out")
     verbs.add_parser("mail-cutover-status", parents=[common])
+    verbs.add_parser("active-refs", parents=[common])
     return root
 
 
@@ -1069,6 +1076,9 @@ def dispatch(room, args):
         return room.decision(a["target"])
     if verb == "cards":
         return room.cards(program=a.get("program"), **page)
+    if verb == "rulings":
+        return room.rulings(since=a.get("since"), program=a.get("program"), outcome=a.get("outcome"),
+                            state=a.get("state"), **page)
     if verb == "decide":
         return _decide(room, a)
     if verb == "seal":
@@ -1087,6 +1097,8 @@ def dispatch(room, args):
                          body=a["body"])
     if verb == "boom-run":
         return room.boom_run(a["target"])
+    if verb == "active-refs":
+        return room.active_session_references()
 
     return room.changes(since=int(page["cursor"]) if page["cursor"] is not None else a["since"],
                         limit=page["limit"], kinds=tuple(a["kinds"]) if a["kinds"] is not None else None)
@@ -2153,6 +2165,7 @@ def _policy_set(room, args):
 def _notes_page(room, args, page):
     """The notes list; --body attaches each listed note's captured body through the single-note read."""
     answer = room.notes(subject=args.get("subject"), subject_kind=args.get("kind"),
+                        subject_prefix=args.get("subject_prefix"),
                         state=args["state"], include_parts=args["parts"], **page)
     if args["body"] and answer.get("ok"):
         for item in answer.get("items") or ():
@@ -2776,6 +2789,12 @@ def present(answer, verb):
                          f" · decision {row.get('decision_id') or 'none'} · decider {row.get('decider') or '?'}")
         if answer.get("items") == []:
             lines.append(f"no open cards · as of {at}")
+    elif verb == "rulings":
+        for row in answer.get("items") or ():
+            lines.append(f"{row['id']} · {row.get('outcome')} · {row.get('state')}"
+                         f" · {(row.get('item') or {}).get('program') or 'no program'}")
+        if answer.get("items") == []:
+            lines.append(f"no rulings · as of {at}")
     elif verb == "decide" and data:
         decision = data.get("decision") if isinstance(data.get("decision"), dict) else None
         if decision is not None:
@@ -2880,7 +2899,7 @@ def present(answer, verb):
     if verb == "changes" and data:
         lines.append(f"changes · head {data.get('head')} · reset {str(data.get('reset')).lower()} · as of {at}")
     for row in answer.get("items") or ():
-        if verb in ("programs", "marks", "notes", "views", "decisions", "cards"):
+        if verb in ("programs", "marks", "notes", "views", "decisions", "cards", "rulings"):
             # their rows are presented whole above, never as session rows
             continue
         if verb == "bookkeeping":   # journal rows were printed above, one line each
@@ -2905,6 +2924,13 @@ def present(answer, verb):
             identity = row.get("id") or row.get("session") or "unbound"
             label = f" · tenure {row['number']}" if row.get("number") is not None else ""
             lines.append(f"session:{identity}{label} · {_state(row)} · {row.get('phase') or 'unknown'} · as of {at}")
+    if verb == "active-refs" and data:
+        sources = data.get("by_source") or {}
+        lines.append(f"active refs · {len(data.get('sessions') or ())} session(s)"
+                     f" · conductor items {len(sources.get('conductor_items') or ())}"
+                     f" · open legs {len(sources.get('open_legs') or ())}"
+                     f" · open tenures {len(sources.get('open_tenures') or ())} · as of {at}")
+        lines.extend(f"session:{sid}" for sid in data.get("sessions") or ())
     if not lines and answer.get("items") == []:
         lines.append(f"no matching rows · as of {at}")
     if answer.get("error"):

@@ -1,4 +1,4 @@
-"""V2 marks bridge: read through Room.marks, write through engine.mark.MarkStore, exact V1 subjects, 0 idle FDs."""
+"""V2 marks bridge: read strictly through Room (marks, mark_revisions, notes), write through engine.mark.MarkStore, exact V1 subjects, 0 idle FDs."""
 from __future__ import annotations
 
 import hashlib
@@ -26,7 +26,7 @@ from engine.mark import (  # noqa: E402
     addresses,
 )
 from engine.room import Room  # noqa: E402
-from engine.store import StoreError, default_path as _engine_default_path  # noqa: E402
+from engine.store import default_path as _engine_default_path  # noqa: E402
 
 USE_DEFAULT_ENGINE_DB: Any = object()
 NAME_LIMIT = 80
@@ -45,7 +45,7 @@ _GLOBAL_REV_KINDS = (
     "bookmarks",
     "item-tags",
     "session-names",
-    "round-reads-since",
+    "round-reads",
 )
 _LEGITIMATE_MANAGER_STATES = frozenset(("starting", "open", "closed"))
 _TAG_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
@@ -184,48 +184,90 @@ def _valid_tag_name(value: Any) -> str:
     return name
 
 
-# --------------------------------------------------------------------------- Read via Room.marks (0 idle FDs)
+# --------------------------------------------------------------------------- Read via Room only (0 idle FDs)
+
+def _room_answer_items(ans: Any, what: str) -> list[dict[str, Any]]:
+    """Validate one Room answer envelope and return its items; Room failures never fall back to MarkStore."""
+    if not isinstance(ans, dict) or not ans.get("ok"):
+        err = ans.get("error") if isinstance(ans, dict) else None
+        code = err.get("code") if isinstance(err, dict) else "read_error"
+        msg = err.get("message") if isinstance(err, dict) else f"{what} failed"
+        if code == "mark_migration_pending":
+            raise MarkMigrationPendingError(str(msg))
+        raise MarkBridgeError(502, str(code or "read_error"), str(msg or f"{what} failed"))
+    return list(ans.get("items") or [])
+
+
+def _room_mark(
+    room: Room,
+    subject: str,
+    kind: str,
+    *,
+    value: str = "",
+    include_cleared: bool = False,
+) -> dict[str, Any] | None:
+    """One mark row (the active one unless include_cleared) read strictly through Room.marks."""
+    cursor: str | None = None
+    while True:
+        ans = room.marks(kind=kind, subject=subject, include_cleared=include_cleared, limit=500, cursor=cursor)
+        for item in _room_answer_items(ans, "Room.marks"):
+            if kind == "tag" and str(item.get("value") or "") != value:
+                continue
+            return item
+        if not ans.get("has_more") or not ans.get("next_cursor"):
+            return None
+        cursor = ans["next_cursor"]
+
+
+def _room_tag_defs(room: Room, *, include_cleared: bool = False) -> list[dict[str, Any]]:
+    """Shared tag definitions (live only unless include_cleared) read strictly through Room.marks(include_tag_defs=True)."""
+    ans = room.marks(include_tag_defs=True, include_cleared=include_cleared, limit=1)
+    _room_answer_items(ans, "Room.marks")
+    data = ans.get("data") if isinstance(ans, dict) else None
+    raw = data.get("tag_defs") if isinstance(data, dict) else None
+    return [d for d in raw or [] if isinstance(d, dict) and d.get("tag_id")]
+
+
+def _mark_revisions(room: Room, kinds: tuple[str, ...]) -> tuple[float | None, dict[str, int]] | None:
+    """Read round_reads_since and revision counters strictly through Room.mark_revisions (no MarkStore reads)."""
+    try:
+        ans = room.mark_revisions(kinds=list(kinds))
+    except Exception:  # noqa: BLE001
+        return None
+    data = ans.get("data") if isinstance(ans, dict) and ans.get("ok") else None
+    if not isinstance(data, dict):
+        return None
+    raw_since = data.get("round_reads_since")
+    try:
+        since = float(raw_since) if raw_since not in (None, "") else None
+    except (TypeError, ValueError):
+        since = None
+    revisions: dict[str, int] = {}
+    raw_revs = data.get("revisions")
+    if isinstance(raw_revs, dict):
+        for kind, val in raw_revs.items():
+            try:
+                revisions[str(kind)] = int(val)
+            except (TypeError, ValueError):
+                revisions[str(kind)] = 0
+    return since, revisions
+
 
 def read_marks_witness(room: Room) -> tuple[tuple[str, str], ...]:
-    """Cheap (~0.05 ms) read-only revision witness for global/turn marks on an already-open Room.
-
-    Prefers Room.mark_revisions (Destination Ticket 1) once landed; falls back to the isolated
-    MarkStore(room.store) witness read until then.
-    """
-    try:
-        if hasattr(room, "mark_revisions"):
-            ans = room.mark_revisions(list(_GLOBAL_REV_KINDS))
-            if isinstance(ans, dict) and ans.get("ok"):
-                data = ans.get("data") or {}
-                since = data.get("round_reads_since")
-                revs = data.get("revisions") if isinstance(data.get("revisions"), dict) else {}
-                return (
-                    ("round_reads_since", "" if since is None else str(since)),
-                    *tuple((f"rev:{k}", str(revs.get(k, 0))) for k in _GLOBAL_REV_KINDS),
-                )
-        ms = MarkStore(room.store)
-        since = ms.get_meta("round_reads_since") or ""
-        return (
-            ("round_reads_since", str(since)),
-            *tuple((f"rev:{k}", str(ms.revision(k))) for k in _GLOBAL_REV_KINDS),
-        )
-    except Exception:  # noqa: BLE001
+    """Cheap (~0.05 ms) read-only revision witness for global/turn marks on an already-open Room."""
+    got = _mark_revisions(room, _GLOBAL_REV_KINDS)
+    if got is None:
         return ()
+    since, revisions = got
+    return (
+        ("round_reads_since", "" if since is None else str(since)),
+        *tuple((f"rev:{k}", str(revisions.get(k, 0))) for k in _GLOBAL_REV_KINDS),
+    )
 
 
 def _read_round_reads_since(room: Room) -> float | None:
-    try:
-        if hasattr(room, "mark_revisions"):
-            ans = room.mark_revisions(())
-            if isinstance(ans, dict) and ans.get("ok"):
-                val = (ans.get("data") or {}).get("round_reads_since")
-                return None if val in (None, "") else float(val)
-        val = MarkStore(room.store).get_meta("round_reads_since")
-        if val in (None, ""):
-            return None
-        return float(val)
-    except (ValueError, TypeError, StoreError, Exception):  # noqa: BLE001
-        return None
+    got = _mark_revisions(room, ("round-reads",))
+    return None if got is None else got[0]
 
 
 def _drain_room_marks(
@@ -354,10 +396,10 @@ def _fold_session_rows(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 #   id=opc-v2@read_global_marks,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Reads program and session marks (including kind=name), shared tag definitions, and round_reads_since strictly through Room.marks via engine.store.default_path() (always closing Room in finally for 0 idle engine store FDs).,
+#   comment=Reads program and session marks (including kind=name), shared tag definitions, and round_reads_since strictly through Room.marks and Room.mark_revisions via engine.store.default_path() (always closing Room in finally for 0 idle engine store FDs).,
 # ]
 def read_global_marks(engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB, *, room: Room | None = None) -> dict[str, Any]:
-    """Read all active program/session marks + tag definitions + round_reads_since through Room.marks."""
+    """Read all active program/session marks + tag definitions + round_reads_since through Room (marks and mark_revisions)."""
     own_room = room is None
     if own_room:
         room = _open_room_for_path(engine_db_path)
@@ -433,7 +475,7 @@ def read_global_marks(engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGI
 #   id=opc-v2@read_session_marks,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Reads one conversation's turn marks (read/unread, stars, tags), Room.marks(kind="name", subject="session:<sid>") conversation name, other session marks (star, pin, tags), shared tag definitions, and round_reads_since strictly through Room.marks and closes Room in finally (0 idle engine store FDs).,
+#   comment=Reads one conversation's turn marks (read/unread, stars, tags), Room.marks(kind="name", subject="session:<sid>") conversation name, other session marks (star, pin, tags), shared tag definitions, and round_reads_since strictly through Room.marks and Room.mark_revisions and closes Room in finally (0 idle engine store FDs).,
 # ]
 def read_session_marks(engine_db_path: Path | str | None | Any, sid: str) -> dict[str, Any]:
     """Read turn marks + session marks (name strictly via Room.marks(kind='name', subject='session:<sid>')) through Room."""
@@ -570,7 +612,7 @@ def read_session_room_info(
 #   id=opc-v2@read_recent_managers,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Reads the most recent Manager sessions with legitimate canonical Room states (starting, open, closed; ended and unknown excluded) strictly through Room.tenures("primary"), Room.sessions(kind="manager"), and Room.marks(kind="name") via engine.store.default_path(), forwarding Room generation, manager_session, display, context, account, resumable, and can_receive_now fields and closing Room in finally for 0 idle FDs.,
+#   comment=Reads legitimate recent Managers strictly through Room.tenures("primary"), Room.sessions(kind="manager"), and Room.marks(kind="name") via engine.store.default_path(); only the open root tenure (sub_ordinal == "") is primary, session-backed sub-sessions retain their own tenure fields without replacing root fields, conversation-less sub-sessions are skipped, and Room generation, manager_session, display, context, account, resumable, and can_receive_now fields are forwarded. Closes owned Room in finally for 0 idle FDs.,
 # ]
 def read_recent_managers(
     engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB,
@@ -579,7 +621,7 @@ def read_recent_managers(
     session_names: dict[str, dict[str, Any]] | None = None,
     limit: int = 12,
 ) -> dict[str, Any]:
-    """Read bounded recent Managers strictly through Room, keeping only legitimate available states."""
+    """Read legitimate recent Managers through Room, prioritizing only the open root primary tenure."""
     cap = max(1, min(int(limit), 30))
     own_room = room is None
     if own_room:
@@ -658,7 +700,7 @@ def read_recent_managers(
             continue
         started = float(trow["started_at"]) if isinstance(trow.get("started_at"), (int, float)) else 0.0
         ended = float(trow["ended_at"]) if isinstance(trow.get("ended_at"), (int, float)) else None
-        is_primary = str(trow.get("tenure_state") or "") == "open"
+        is_primary = str(trow.get("tenure_state") or "") == "open" and (trow.get("sub_ordinal") or "") == ""
         entry = by_sid.get(sid)
         if entry is None:
             entry = {
@@ -735,7 +777,7 @@ def _extract_turn_meta(meta: Any) -> dict[str, Any]:
 #   id=opc-v2@read_turn_items,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Reads all active turn stars, turn tags, and live non-empty turn notes strictly through Room.marks (with include_cleared=True on turn stars so unstarred-but-noted/tagged turns recover retained metadata without creating fake star rows) and Room.notes via engine.store.default_path(), closing Room in finally for 0 idle FDs.,
+#   comment=Reads all active turn stars, turn tags, and live non-empty turn notes strictly through Room.marks (with include_cleared=True on turn stars so unstarred-but-noted/tagged turns recover retained metadata without creating fake star rows), Room.notes (with capture_meta) and Room.mark_revisions via engine.store.default_path(), closing Room in finally for 0 idle FDs.,
 # ]
 def read_turn_items(
     engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB,
@@ -1074,14 +1116,21 @@ def _build_turn_star_capture(
     return fields, body
 
 
-def _star_turn(marks: MarkStore, subject: str, reader: Any, fallback_capture: dict[str, Any] | None, now: float) -> str:
-    """Star a conversation turn with exact V1 ItemStars semantics (restore retained, or capture + put_note)."""
+def _star_turn(
+    marks: MarkStore,
+    subject: str,
+    reader: Any,
+    fallback_capture: dict[str, Any] | None,
+    now: float,
+    *,
+    active: bool,
+    retained: bool,
+) -> str:
+    """Star a conversation turn with exact V1 ItemStars semantics from Room pre-state (restore retained, or capture + put_note)."""
     note_id = subject[len("turn:"):]
-    active = marks.get_mark(subject, "star")
-    if active is not None:
+    if active:
         return "existing"
-    retained = marks.get_mark(subject, "star", include_cleared=True)
-    if retained is not None:
+    if retained:
         marks.set_mark(subject, "star", preserve_set_at=True)
         return "restored"
 
@@ -1091,9 +1140,12 @@ def _star_turn(marks: MarkStore, subject: str, reader: Any, fallback_capture: di
     result = {"how": "captured"}
 
     def commit(store: MarkStore) -> None:
-        existing_row = store.get_mark(subject, "star", include_cleared=True)
-        if existing_row is not None:
-            if existing_row.cleared_at is None:
+        # The same recheck V1 made inside the transaction, done read-only through Room.over on the writer's own
+        # Store: a star that appeared (or was retained) between the pre-state read and this batch wins, so a
+        # captured note never overwrites one a concurrent writer already saved. Zero MarkStore read methods.
+        row = _room_mark(Room.over(store._store), subject, "star", include_cleared=True)
+        if row is not None:
+            if row.get("cleared_at") is None:
                 result["how"] = "existing"
             else:
                 store.set_mark(subject, "star", preserve_set_at=True)
@@ -1107,14 +1159,14 @@ def _star_turn(marks: MarkStore, subject: str, reader: Any, fallback_capture: di
     return result["how"]
 
 
-def _star_program_or_session(marks: MarkStore, subject: str, on: bool) -> bool:
-    """Star or unstar a program/session matching scripts/oc_pins.py::SessionPins 1:1."""
+def _star_program_or_session(marks: MarkStore, subject: str, on: bool, row: dict[str, Any] | None) -> bool:
+    """Star or unstar a program/session matching scripts/oc_pins.py::SessionPins 1:1 from Room pre-state."""
     if on:
-        existing = marks.get_mark(subject, "star", include_cleared=True)
+        meta = row.get("meta") if isinstance(row, dict) else None
         preserve = (
-            existing is None
-            or existing.cleared_at is None
-            or existing.meta.get("retained_keep") is not None
+            row is None
+            or row.get("cleared_at") is None
+            or (isinstance(meta, dict) and meta.get("retained_keep") is not None)
             or subject.startswith("program:")
         )
         marks.set_mark(subject, "star", preserve_set_at=preserve)
@@ -1127,7 +1179,7 @@ def _star_program_or_session(marks: MarkStore, subject: str, on: bool) -> bool:
 #   id=opc-v2@mutate_mark,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Applies one validated V2 mark or turn-note write strictly through engine.mark.MarkStore (resolved via engine.store.default_path() and closed immediately in finally for 0 idle engine store FDs) using exact V1 subjects and semantics for read/unread, stars (+ turn captured note & program Keep/retention), full C8 turn notes (put_note/delete_note forwarding base, operation_id, retry, parts, expected_version), showcase pins, bookmarks, shared tags (attaching compact turn meta on never-starred turns), session names, batch_read, and create_tag.,
+#   comment=Applies one validated V2 mark or turn-note write: pre-state strictly through Room.marks and Room tag definitions (turn stars recheck atomically inside the mark transaction through Room.over on the writer Store), every mutation through engine.mark.MarkStore (resolved via engine.store.default_path()) with Room and MarkStore closed immediately in finally for 0 idle engine store FDs, using exact V1 subjects and semantics for read/unread, stars (+ turn captured note & program Keep/retention), full C8 turn notes (put_note/delete_note forwarding base, operation_id, retry, parts, expected_version), showcase pins, bookmarks, shared tags (attaching compact turn meta on never-starred turns), session names, batch_read, and create_tag.,
 # ]
 def mutate_mark(
     engine_db_path: Path | str | None | Any,
@@ -1136,7 +1188,7 @@ def mutate_mark(
     reader: Any = None,
     clock=time.time,
 ) -> dict[str, Any]:
-    """Apply one mark write through MarkStore and close the store immediately."""
+    """Apply one mark write through MarkStore, reading pre-state through Room, and close both immediately."""
     if not isinstance(payload, dict):
         raise MarkBridgeError(400, "schema", "mark payload must be a JSON object")
     resolved = resolve_engine_db_path(engine_db_path)
@@ -1145,8 +1197,10 @@ def mutate_mark(
 
     action = payload.get("action")
     marks = MarkStore.open(None if engine_db_path is USE_DEFAULT_ENGINE_DB else resolved, clock=clock)
+    room: Room | None = None
     try:
         marks.require_migrated()
+        room = Room.open(None if engine_db_path is USE_DEFAULT_ENGINE_DB else resolved)
         now = float(clock())
 
         if action == "batch_read":
@@ -1184,7 +1238,9 @@ def mutate_mark(
             color = str(payload.get("color") or "gray").strip().lower()
             if color not in TAG_COLORS:
                 raise MarkBridgeError(400, "schema", "tag color must be one of " + ", ".join(sorted(TAG_COLORS)))
-            existing_ids = {d.tag_id for d in marks.list_tag_defs(include_cleared=True)}
+            # Allocation excludes cleared definitions too (include_cleared=True), so a fresh id can never revive
+            # an old tag's cleared history.
+            existing_ids = {str(d["tag_id"]) for d in _room_tag_defs(room, include_cleared=True)}
             tag_id = ""
             for _ in range(32):
                 cand = "".join(secrets.choice(_TAG_ALPHABET) for _ in range(8))
@@ -1222,8 +1278,8 @@ def mutate_mark(
                 marks.clear_mark(subject, "read", retain=False)
                 state_val: bool | None = None
             elif action == "toggle":
-                cur = marks.get_mark(subject, "read")
-                next_bool = not (cur is not None and cur.value == "1")
+                cur = _room_mark(room, subject, "read")
+                next_bool = not (cur is not None and cur.get("value") == "1")
                 marks.set_mark(subject, "read", value="1" if next_bool else "0", preserve_set_at=False)
                 state_val = next_bool
             else:
@@ -1235,36 +1291,39 @@ def mutate_mark(
 
         if kind == "star":
             if subject.startswith("turn:"):
-                cur = marks.get_mark(subject, "star")
-                want = (cur is None) if action == "toggle" else (action == "set")
+                row = _room_mark(room, subject, "star", include_cleared=True)
+                active = row is not None and row.get("cleared_at") is None
+                want = (not active) if action == "toggle" else (action == "set")
                 if want:
-                    how = _star_turn(marks, subject, reader, payload.get("capture"), now)
+                    how = _star_turn(marks, subject, reader, payload.get("capture"), now,
+                                     active=active, retained=row is not None)
                     return {"ok": True, "subject": subject, "kind": "star", "active": True, "saved": how, "scope": "turn", "turn_items_changed": True}
                 marks.clear_mark(subject, "star", retain=True)
                 return {"ok": True, "subject": subject, "kind": "star", "active": False, "scope": "turn", "turn_items_changed": True}
             if subject.startswith(("program:", "session:")):
-                cur = marks.get_mark(subject, "star")
-                want = (cur is None) if action == "toggle" else (action == "set")
-                active_now = _star_program_or_session(marks, subject, want)
+                row = _room_mark(room, subject, "star", include_cleared=True)
+                active = row is not None and row.get("cleared_at") is None
+                want = (not active) if action == "toggle" else (action == "set")
+                active_now = _star_program_or_session(marks, subject, want, row)
                 return {"ok": True, "subject": subject, "kind": "star", "active": active_now, "scope": "global"}
             raise MarkBridgeError(400, "schema", "star marks apply to program:, session:, or turn: subjects")
 
         if kind == "keep":
             if not subject.startswith("program:"):
                 raise MarkBridgeError(400, "schema", "keep marks apply to program: subjects only")
-            cur = marks.get_mark(subject, "keep")
+            cur = _room_mark(room, subject, "keep")
             want = (cur is None) if action == "toggle" else (action == "set")
             if want:
                 marks.set_mark(subject, "keep")
                 return {"ok": True, "subject": subject, "kind": "keep", "active": True, "scope": "global"}
-            if marks.get_mark(subject, "star") is not None:
+            if _room_mark(room, subject, "star") is not None:
                 marks.clear_mark(subject, "keep", retain=False)
             return {"ok": True, "subject": subject, "kind": "keep", "active": False, "scope": "global"}
 
         if kind == "showcase":
             if not subject.startswith(("program:", "session:")):
                 raise MarkBridgeError(400, "schema", "showcase pins apply to program: or session: subjects")
-            cur = marks.get_mark(subject, "showcase")
+            cur = _room_mark(room, subject, "showcase")
             want = (cur is None) if action == "toggle" else (action == "set")
             if want:
                 if cur is None:
@@ -1276,7 +1335,7 @@ def mutate_mark(
         if kind == "bookmark":
             if not subject.startswith("program:"):
                 raise MarkBridgeError(400, "schema", "bookmarks apply to program: subjects only")
-            cur = marks.get_mark(subject, "bookmark")
+            cur = _room_mark(room, subject, "bookmark")
             want = (cur is None) if action == "toggle" else (action == "set")
             if want:
                 if cur is None:
@@ -1290,11 +1349,11 @@ def mutate_mark(
                 raise MarkBridgeError(400, "schema", "tags apply to turn:, program:, or session: subjects")
             if not isinstance(value, str) or not _TAG_ID_RE.fullmatch(value):
                 raise MarkBridgeError(400, "schema", "tag value must be a valid tag_id (4..24 lowercase alphanumeric)")
-            cur = marks.get_mark(subject, "tag", value=value)
+            cur = _room_mark(room, subject, "tag", value=value)
             want = (cur is None) if action == "toggle" else (action == "set")
             scope = "turn" if subject.startswith("turn:") else "global"
             if want:
-                live_defs = {d.tag_id for d in marks.list_tag_defs()}
+                live_defs = {str(d["tag_id"]) for d in _room_tag_defs(room)}
                 if value not in live_defs:
                     raise MarkBridgeError(404, "missing", f"unknown tag definition: {value}")
                 if cur is None:
@@ -1375,10 +1434,11 @@ def mutate_mark(
         if kind == "name":
             if not subject.startswith("session:"):
                 raise MarkBridgeError(400, "schema", "session names apply to session: subjects only")
-            existing = marks.get_mark(subject, "name")
+            existing = _room_mark(room, subject, "name")
+            meta = existing.get("meta") if isinstance(existing, dict) else None
             kept_ms = (
-                str(existing.meta["manager_session"])
-                if existing is not None and isinstance(existing.meta, dict) and existing.meta.get("manager_session")
+                str(meta["manager_session"])
+                if isinstance(meta, dict) and meta.get("manager_session")
                 else None
             )
             clearing = action == "clear" or value is None or (isinstance(value, str) and not value.strip())
@@ -1410,6 +1470,11 @@ def mutate_mark(
     except (ValueError, MarkAddressError) as exc:
         raise MarkBridgeError(400, "schema", str(exc)) from None
     finally:
+        if room is not None:
+            try:
+                room.store.close()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             marks.close()
         except Exception:  # noqa: BLE001

@@ -91,7 +91,7 @@ def _epoch_ms(val: Any) -> int | None:
 #   id=opc-v2@V2Updater,
 #   slice_labels=opc-v2,opc-v2-updater,
 #   kind=ast,
-#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts, realpath-deduplicated Claude JSONL roots, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl (zero host.sqlite3 reads), and Room (closed per tick, canonical status/turn_live/context, archived/sealed excluded, bounded recent Managers via Room.tenures+Room.sessions, plus Room.marks/Room.notes program/session/turn snapshots refreshed on witness change), plus on-demand single-session ingest and daily 30-day archive pruning.,
+#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts, realpath-deduplicated Claude JSONL roots, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl (zero host.sqlite3 reads), and Room (closed per tick, canonical status/turn_live/context/card_summary forwarded directly from Room.programs() with zero N+1 Room calls, archived/sealed excluded, bounded recent Managers via Room.tenures+Room.sessions, plus Room.marks/Room.notes/Room.mark_revisions program/session/turn snapshots refreshed on witness change), plus on-demand single-session ingest and daily 30-day archive pruning.,
 # ]
 class V2Updater:
     def __init__(
@@ -1101,6 +1101,7 @@ class V2Updater:
                 "kind": p.get("kind"),
                 "status": p.get("status") or "UNKNOWN",
                 "turn_live": bool(p.get("turn_live")),
+                "card_summary": p.get("card_summary"),
                 "active_sessions": active_sessions,
                 "quiet_since": _epoch_ms(p.get("quiet_since")),
                 "paused": bool(p.get("paused")),

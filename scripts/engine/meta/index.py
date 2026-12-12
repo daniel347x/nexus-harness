@@ -260,7 +260,7 @@ SCHEMA = (
 VERSION = "sessions.version"     # meta_index_meta: the last version a session row was written at
 IDENTITY = "index.identity"      # meta_index_meta: this index's identity (a new one whenever the index is emptied)
 PROGRAM_SUMMARIES_CURSOR = "program_summaries"   # meta_index_meta: the materialized summaries' event cursor (W4-E)
-PROGRAM_SUMMARIES_SCHEMA_VERSION = 1             # the summary_json payload's schema version (W4-E P1)
+PROGRAM_SUMMARIES_SCHEMA_VERSION = 2             # canonical status and display-only card_summary (W5-B.5a)
 LISTING_PROGRAMS = "listing.programs"             # meta_index_meta: the programs listing's revision witness
 LISTING_SESSIONS = "listing.sessions"             # meta_index_meta: the sessions listing's revision witness
 # The seven singleton feeds Step 11 moved out of meta_cursors: set_cursor routes them, and cursors() projects the two
