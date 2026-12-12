@@ -248,7 +248,7 @@ def test_changes_paging_is_complete_through_and_has_no_extra_row_cap(feed):
     second = changes(feed, since=first['version'], limit=1)
     assert second['has_more'] and second['rows'][0]['id'] == records[2]['execution_id']
     # A version without an execution card still belongs to the store head.
-    feed.store.agy_put('native', str(uuid.uuid4()), {'retained': True}, 'native only')
+    feed.store.agy_put('receipt', str(uuid.uuid4()), {'message_uuid': 'not an execution'}, 'not an execution')
     last = changes(feed, since=second['version'], limit=1)
     assert not last['has_more'] and last['rows'][0]['id'] == records[0]['execution_id']
     assert last['version'] == feed.store.agy_version() > last['rows'][0]['version']
@@ -417,13 +417,18 @@ def test_pre_feed_records_seed_once_and_keep_unknown_historical_write_time(tmp_p
     store = Store(root)
     record = execution(program='[ap:PROG]', socket='[ap:SOCK]', parent='ses_Parent',
                        run_dir=str(tmp_path / 'native history'))
-    # Reproduce the old writer's exact table without any feed metadata.
-    store.db.execute('INSERT INTO agy_records VALUES (?,?,?,?)',
-                     ('execution', record['host_uuid'], '', json.dumps(record)))
-    store.db.execute('DROP TABLE agy_versions')
-    store.db.execute('DROP TABLE agy_meta')
-    store.db.commit()
+    # Reproduce the old writer's exact body table without any feed metadata, then let Store's Phase 4c
+    # transfer move the surviving execution row and seed its indexed version once.
     store.db.close()
+    legacy = sqlite3.connect(root / 'host.sqlite3')
+    legacy.execute('CREATE TABLE agy_records(kind TEXT NOT NULL, host_uuid TEXT NOT NULL, '
+                   'record_key TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind,host_uuid,record_key))')
+    legacy.execute('INSERT INTO agy_records VALUES (?,?,?,?)',
+                   ('execution', record['host_uuid'], '', json.dumps(record)))
+    legacy.execute('DROP TABLE agy_versions')
+    legacy.execute('DROP TABLE agy_meta')
+    legacy.commit()
+    legacy.close()
     store = Store(root)
     try:
         runtime = Runtime(SimpleNamespace(store=store))

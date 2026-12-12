@@ -982,10 +982,7 @@ def test_reconcile_background_tasks_uses_never_turned_record_excludes_receipts_a
         wake_pending=None,
     )
     session.save()
-    feed.store.agy_put('native', session.sid, {
-        'generation': 2, 'origin_generation': 1, 'replayed_history': True, 'status': 'DONE',
-        'normalized': {'step_index': 0, 'cursor': '1:0:10:aa', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT'},
-    }, '2:0:10:aa')
+    # Phase 4c stores no replayed native bodies at all; the same quiet resumed record still proves complete.
     assert never_turned_record(session.record) is True
     session.reconcile_background_tasks()
     assert session.record['tasks']['coverage'] == 'complete'

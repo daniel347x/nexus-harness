@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import uuid
 
 import oc_history as history
-from claude_headless import agy_reads
+from adapters import agy_transcript
 from claude_headless.agy_delivery import canonical
 from memory import l1_history, manager_turns, store as memory_store
 from test_neon_tool_steps import (
@@ -67,7 +67,8 @@ def test_l1_said_excludes_tool_activity(tool_rig, tmp_path):
 
 def test_intermediate_prose_survives_before_tool_carrier(tool_rig):
     rig = tool_rig
-    rows = agy_reads.events_page(rig.store.db, rig.eid)['rows']
+    rows = agy_transcript.read_session(rig.eid, record={
+        **rig.record, 'transcript_path': rig.source['transcriptPath']})['rows']
     assert rows[1]['text'] == INTERMEDIATE and rows[1]['kind'] == 'assistant' and rows[1]['calls'] == []
     assert rows[2]['text'] == '' and len(rows[2]['calls']) == 1 and rows[2]['kind'] == 'assistant'
     assert rows[13]['text'] == FINAL and rows[13]['calls'] == []

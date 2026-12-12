@@ -17,9 +17,8 @@ NOW = 1_800_000_000
 PROG = "[ap:AAAAAA]"
 
 
-def put(db, kind, host, key, body):
-    db.execute("INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)", (kind, host, key, json.dumps(body)))
-    db.commit()
+def put(store, kind, host, key, body):
+    store.agy_put(kind, host, body, key)
 
 
 def model_call(step=1, stamp=NOW - 100, **changes):
@@ -31,9 +30,8 @@ def model_call(step=1, stamp=NOW - 100, **changes):
 @pytest.fixture
 def sources(tmp_path):
     host_path = tmp_path / "host.sqlite3"
-    host = sqlite3.connect(host_path)
-    host.execute("CREATE TABLE agy_records (kind TEXT, host_uuid TEXT, record_key TEXT, body TEXT,"
-                 " PRIMARY KEY(kind,host_uuid,record_key))")
+    from claude_headless.store import Store
+    host = Store(tmp_path)
     native_path = tmp_path / "transcript_full.jsonl"
     native_path.write_text(json.dumps(model_call()) + "\n" + json.dumps(model_call(2, NOW - 10)) + "\n")
     record = {"execution_id": "agy-host", "native_session_id": "native", "model": "gemini-4-neon",
@@ -45,11 +43,9 @@ def sources(tmp_path):
                          "socket": "[ap:BBBBBB]"}}
     put(host, "execution", "host", "", record)
     put(host, "receipt", "host", "input", {"write_intent": True, "status": "responded"})
-    put(host, "source", "host", "1", {"native_session_id": "native", "path": str(native_path)})
-    first = model_call()
-    put(host, "native", "host", "1:0:100:hash", {
-        "native_session_id": "native", "normalized": {k: first[k] for k in ("type", "source", "step_index", "model")},
-        **{k: first[k] for k in ("status", "created_at", "input_tokens", "cache_read_tokens", "output_tokens")}})
+    from test_oc_usage_neon import source_body
+    put(host, "source", "host", "1", source_body(native_path, native="native"))
+    # The verified transcript file above is the only native evidence; read_calls scans it through the source row.
     ledger = connect(tmp_path / "usage.sqlite")
     opencode = sqlite3.connect(":memory:")
     opencode.row_factory = sqlite3.Row
@@ -58,7 +54,7 @@ def sources(tmp_path):
     yield host_path, host, native_path, record, ledger, opencode, tmp_path / "cache"
     opencode.close()
     ledger.close()
-    host.close()
+    host.db.close()
 
 
 def load(sources, since=NOW - 20, until=NOW):
@@ -227,9 +223,8 @@ def test_high_effort_manager_calls_backfill_into_the_ledger_at_the_neon_price(so
     put(host, "execution", "host", "", record)
     first = model_call(model="gemini-4-neon-high")
     native_path.write_text(json.dumps(first) + "\n" + json.dumps(model_call(2, NOW - 10, model="gemini-4-neon-high")) + "\n")
-    put(host, "native", "host", "1:0:100:hash", {
-        "native_session_id": "native", "normalized": {k: first[k] for k in ("type", "source", "step_index", "model")},
-        **{k: first[k] for k in ("status", "created_at", "input_tokens", "cache_read_tokens", "output_tokens")}})
+    from test_oc_usage_neon import source_body
+    put(host, "source", "host", "1", source_body(native_path, native="native"))
     receipt = load(sources)
     assert receipt["status"] == "ok" and receipt["calls"] == 2 and receipt["source_errors"] == []
     rows = [dict(row) for row in ledger.execute("SELECT * FROM calls ORDER BY timestamp")]

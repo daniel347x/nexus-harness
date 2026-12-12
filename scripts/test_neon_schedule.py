@@ -136,7 +136,7 @@ def test_an_earlier_generation_is_scanned_from_its_retained_transcript(seat, cap
     elif capture_state == 'short':
         path.write_bytes(b'')
     elif capture_state == 'no source':
-        session.store.db.execute("DELETE FROM agy_records WHERE kind='source' AND host_uuid=?", (session.sid,))
+        session.store.db.execute('DELETE FROM agy_sources WHERE host_uuid=?', (session.sid,))
         session.store.db.commit()
     session.record.update(generation=2, generation_history=[{'generation': 1}])
     session.record['schedule_scan'] = {'requests': {}, 'prefix_through': -1,
@@ -231,15 +231,3 @@ def test_the_prefix_parser_runs_off_the_loop(seat, monkeypatch):
     monkeypatch.setattr(antigravity, '_scan_schedule_prefix', measured)
     asyncio.run(runtime.scan_schedule_prefix(session))
     assert threads and threads[0] != threading.get_ident()
-
-
-def test_legacy_normalized_rows_are_not_claimed_as_live_coverage(seat):
-    runtime, session = seat
-    session.store.agy_put('native', session.sid, {
-        'generation': 1, 'status': 'DONE', 'normalized': {
-            'step_index': 0, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'cursor': 'legacy',
-            'content_texts': []}}, 'legacy')
-    reference = {'conversationId': session.record['native_session_id']}
-    runtime.reconcile_owned(session.view(reference))
-    assert session.record['schedule_scan']['live_from'] is None
-    assert card(session)['schedule']['coverage'] == 'unknown'

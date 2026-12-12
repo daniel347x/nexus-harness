@@ -94,11 +94,18 @@ def test_450_inputs_reduce_without_host_input_or_receipt_pages(tmp_path):
             "source": "USER_EXPLICIT" if row["kind"] == "user" else "MODEL",
             "status": "DONE", "content": row["text"], "created_at": row["time"]} for row in rows()]
     path.write_text("".join(json.dumps(row) + "\n" for row in raw))
-    with sqlite3.connect(database) as db:
-        db.execute("CREATE TABLE agy_records(kind TEXT, host_uuid TEXT, body TEXT, record_key TEXT DEFAULT '')")
+    from claude_headless.store import Store
+    store = Store(tmp_path)
+    try:
         for n, item in enumerate(inputs()):
-            receipt = {**item, "original": f"input {n}", "native_session_id": native, "consumption_step": 2 * n}
-            db.execute("INSERT INTO agy_records(kind,host_uuid,body) VALUES ('receipt',?,?)", (EID[4:], json.dumps(receipt)))
+            receipt = {**item, "message_uuid": item.get("message_uuid", f"input-{n}"),
+                       "generation": 1, "original": f"input {n}", "native_session_id": native,
+                       "consumption_step": 2 * n}
+            store.agy_put('receipt', EID[4:], receipt, receipt["message_uuid"])
+        store.agy_put('source', EID[4:], {"generation": 1, "native_session_id": native,
+                                          "path": str(path)}, 1)
+    finally:
+        store.db.close()
     record = {"execution_id": EID, "cwd": "/w", "first_launched_at": 1_700_000_000,
               "native_session_id": native, "transcript_path": str(path), "host_db": str(database)}
     paged, today = NeonHost(paged=True), NeonHost(paged=False)

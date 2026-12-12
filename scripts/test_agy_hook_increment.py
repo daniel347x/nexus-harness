@@ -359,8 +359,7 @@ def test_completed_open_call_reads_only_its_native_step_range(tmp_path, monkeypa
         reference = source_at(tmp_path, fx.record, rows)
         fx.native.last_hook_reference = reference
         fx.native.transcript.observe(reference)
-        call = workflowy_call_row('Completed call', native_status='completed', native_step_index=size,
-                                 native_update={'rawOutput': output})
+        call = workflowy_call_row('Completed call', native_status='completed', native_step_index=size)
         fx.store.agy_put('call', fx.sid, call, call['tool_call_id'])
         fx.record['open_calls'] = [call['tool_call_id']]
         fx.native.save()
@@ -390,14 +389,13 @@ def test_a_shadow_completed_call_sees_the_buffered_native_increment(tmp_path):
         reference = source_at(tmp_path, fx.record, [model_row(0)])
         fx.native.last_hook_reference = reference
         fx.native.transcript.observe(reference)
-        call = workflowy_call_row('Delayed result', native_status='completed', native_step_index=1,
-                                 native_update={'rawOutput': 'Exact delayed Workflowy result.'})
+        call = workflowy_call_row('Delayed result', native_status='completed', native_step_index=1)
         fx.store.agy_put('call', fx.sid, call, call['tool_call_id'])
         fx.record['open_calls'] = [call['tool_call_id']]
         fx.native.save()
         source_at(tmp_path, fx.record, [
             model_row(0), {'step_index': 1, 'status': 'DONE', 'type': 'GENERIC', 'source': 'MODEL',
-                           'content': call['native_update']['rawOutput']}, model_row(2)])
+                           'content': 'Exact delayed Workflowy result.'}, model_row(2)])
         view = view_of(fx, True)
         assert view.transcript.observe(reference)['last_step'] == 2
         fx.runtime.missing_hooks(view, 99)
@@ -490,8 +488,7 @@ def test_reverted_missing_hook_reader_accepts_new_call_and_result_records(tmp_pa
             model_row(0), {'step_index': 1, 'status': 'DONE', 'type': 'GENERIC', 'source': 'MODEL',
                            'content': output}, model_row(2)])
         fx.native.transcript.observe(reference)
-        call = workflowy_call_row('Revert candidate', native_status='completed', native_step_index=1,
-                                 native_update={'rawOutput': output})
+        call = workflowy_call_row('Revert candidate', native_status='completed', native_step_index=1)
         fx.store.agy_put('call', fx.sid, call, call['tool_call_id'])
         fx.record['open_calls'] = [call['tool_call_id']]
         fx.runtime.missing_hooks(fx.native, 99)

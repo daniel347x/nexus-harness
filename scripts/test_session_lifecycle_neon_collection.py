@@ -157,15 +157,11 @@ def test_u3_natural_exit_keeps_native_registered_until_runtime_close(feed, tmp_p
             assert record['owner_evidence']['lock_held'] is False
             assert native.sid not in feed.sessions
             assert record['release']['outstanding'] == [] and record['release']['released_at'] is not None
-            retained = list(feed.store.db.execute(
-                'SELECT kind, record_key, body FROM agy_records WHERE host_uuid=?',
-                (native.sid,)))
+            retained = feed.store.agy_records('execution', native.sid)
             result = await feed.close(eid, generation=1)
             assert result['closed'] and not result['timed_out']
             assert native.sid not in feed.sessions
-            assert list(feed.store.db.execute(
-                'SELECT kind, record_key, body FROM agy_records WHERE host_uuid=?',
-                (native.sid,))) == retained
+            assert feed.store.agy_records('execution', native.sid) == retained
             assert (run / 'owner.lock').exists()
         finally:
             if native.lock_fd is not None:

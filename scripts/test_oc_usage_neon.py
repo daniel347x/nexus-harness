@@ -23,7 +23,14 @@ def row(step=1, at=NOW - 3600, fresh=1_000_000, cached=2_000_000, output=100_000
 
 
 def put(db, kind, key, body, host=HOST):
-    db.execute("INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)", (kind, host, key, json.dumps(body)))
+    from claude_headless import agy_control
+    item = agy_control.encode(kind, host, key, body)
+    if kind == "source" and "generation" in body:
+        # Explicit corrupt-source cases exercise the typed cell, not an obsolete JSON shadow of that cell.
+        item.cols["generation"] = body["generation"]
+    columns = agy_control.COLUMNS[kind]
+    db.execute(f"INSERT OR REPLACE INTO {agy_control.TABLES[kind]} ({','.join(columns)}) "
+               f"VALUES ({','.join('?' for _ in columns)})", [item.cols[column] for column in columns])
     db.commit()
 
 
@@ -42,20 +49,15 @@ def source_body(path, *, generation=1, native=NATIVE, frontier=None, **extra):
 @pytest.fixture
 def source(tmp_path, monkeypatch):
     path = tmp_path / "host.sqlite3"
+    from claude_headless.store import Store
+    store = Store(tmp_path)
+    store.db.close()
     db = sqlite3.connect(path)
-    db.execute("CREATE TABLE agy_records (kind TEXT, host_uuid TEXT, record_key TEXT, body TEXT,"
-               " PRIMARY KEY(kind,host_uuid,record_key))")
     transcript = tmp_path / "transcript_full.jsonl"
     transcript.write_text(json.dumps(row()) + "\n")
     put(db, "execution", "", {"native_session_id": NATIVE, "native_tier": {"name": "Google AI Ultra"}})
     put(db, "receipt", "input", {"write_intent": True, "status": "responded"})
     put(db, "source", "1", source_body(transcript))
-    native = row()
-    put(db, "native", "1:0:100:hash", {
-        "native_session_id": NATIVE, "normalized": {key: native[key] for key in
-                                                  ("type", "source", "step_index", "model")},
-        **{key: native[key] for key in ("status", "created_at", "input_tokens",
-                                      "cache_read_tokens", "output_tokens")}})
     monkeypatch.setattr(neon, "HOST_DB", path)
     yield db, transcript, tmp_path / "cache"
     db.close()
@@ -79,12 +81,9 @@ def test_native_counts_are_priced_once_and_every_assumption_is_named(source):
     assert "1,139" in text and "330" in text
 
 
-def test_duplicate_generations_and_host_corroboration_never_add_spend(source):
+def test_overlapping_typed_source_generations_never_add_spend(source):
     db, transcript, _ = source
-    body = json.loads(db.execute("SELECT body FROM agy_records WHERE kind='native'").fetchone()[0])
-    body["generation"] = 2
     put(db, "source", "2", source_body(transcript, generation=2))
-    put(db, "native", "2:0:100:another-hash", body)
     assert read(source)["provider_data"]["totals"]["weekly"]["calls"] == 1
 
 
@@ -369,7 +368,7 @@ def test_failed_read_after_success_never_reuses_the_old_number_as_fresh(source):
 
 def test_unknown_source_shape_and_missing_database_do_not_create_a_database(source, tmp_path, monkeypatch):
     db, _, _ = source
-    db.execute("DELETE FROM agy_records WHERE kind='source'")
+    db.execute("DELETE FROM agy_sources")
     db.commit()
     assert not read(source)["ok"]
     absent = tmp_path / "absent.sqlite3"
@@ -394,8 +393,6 @@ def test_no_completed_calls_in_the_current_window_never_means_cold(source):
 
 def test_empty_history_never_means_cold(source):
     db, transcript, _ = source
-    db.execute("DELETE FROM agy_records WHERE kind='native'")
-    db.commit()
     transcript.write_text("")
     assert not read(source)["ok"]
 
@@ -701,7 +698,7 @@ def _legal_default_source(*, generation=1, native=NATIVE):
     }
 
 
-def _seed_host(db, host, native, transcript, *, gen=1, receipt_gen=1, native_gen=1):
+def _seed_host(db, host, native, transcript, *, gen=1, receipt_gen=1):
     put(db, "execution", "", {"native_session_id": native, "native_tier": {"name": "Google AI Ultra"}}, host=host)
     if receipt_gen is not False:
         rcpt = {"write_intent": True, "status": "responded"}
@@ -710,16 +707,6 @@ def _seed_host(db, host, native, transcript, *, gen=1, receipt_gen=1, native_gen
         put(db, "receipt", f"r-{gen}", rcpt, host=host)
     if gen is not None:
         put(db, "source", str(gen), _legal_observed_complete(transcript, generation=gen, native=native), host=host)
-    if native_gen is not False:
-        item = row()
-        body = {
-            "native_session_id": native,
-            "normalized": {k: item[k] for k in ("type", "source", "step_index", "model")},
-            **{k: item[k] for k in ("status", "created_at", "input_tokens", "cache_read_tokens", "output_tokens")},
-        }
-        if native_gen is not None:
-            body["generation"] = native_gen
-        put(db, "native", f"{native_gen or 1}:0:100:{host}", body, host=host)
 
 
 # (a) Total classifier unit tests over all concrete holes and legal shapes.
@@ -857,13 +844,13 @@ def test_h4_2_b_desk_429_zero_work_pathless_attaches_pass_strict(source, tmp_pat
     # 8c6228dc shape: gen 1 observed + zero-work pathless gen 2 awaiting_hook (no gen 2 receipt/native).
     t1 = tmp_path / "t_8c6228dc.jsonl"
     t1.write_text(json.dumps(row(step=1)) + "\n")
-    _seed_host(db, "8c6228dc", "nat-8c6228dc", t1, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "8c6228dc", "nat-8c6228dc", t1, gen=1, receipt_gen=1)
     put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-8c6228dc", prior_gen=1), host="8c6228dc")
 
     # d9b7c8d3 shape: gen 1 observed + zero-work pathless gen 2 awaiting_hook + gen 3 pathless unavailable.
     t2 = tmp_path / "t_d9b7c8d3.jsonl"
     t2.write_text(json.dumps(row(step=1)) + "\n")
-    _seed_host(db, "d9b7c8d3", "nat-d9b7c8d3", t2, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "d9b7c8d3", "nat-d9b7c8d3", t2, gen=1, receipt_gen=1)
     put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-d9b7c8d3", prior_gen=1), host="d9b7c8d3")
     put(db, "source", "3", {
         "ok": False, "prefix_ok": False, "pending": False,
@@ -874,7 +861,7 @@ def test_h4_2_b_desk_429_zero_work_pathless_attaches_pass_strict(source, tmp_pat
     # Live Desk-429 exact multi-gen shape: gen 1 pathful prefix_ok=False + gen 2 pathless prefix_ok=False + gen 3 observed.
     t3 = tmp_path / "t_live_desk429.jsonl"
     t3.write_text(json.dumps(row(step=1)) + "\n")
-    _seed_host(db, "live-429", "nat-live-429", t3, gen=None, receipt_gen=1, native_gen=1)
+    _seed_host(db, "live-429", "nat-live-429", t3, gen=None, receipt_gen=1)
     put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "uncertain"}, host="live-429")
     put(db, "source", "1", {
         "ok": False, "prefix_ok": False, "pending": False, "generation": 1,
@@ -901,7 +888,7 @@ def test_h4_2_c_superseded_continuity_lost_on_submitted_generation_raises(source
     t = tmp_path / "t_q4.jsonl"
     t.write_text(json.dumps(row(step=1)) + "\n")
     # Gen 1 observed -> gen 2 submitted input + continuity_lost=True (zero missing native rows) -> gen 3 resumed & observed.
-    _seed_host(db, "q4-host", "nat-q4", t, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "q4-host", "nat-q4", t, gen=1, receipt_gen=1)
     put(db, "execution", "", {
         "native_session_id": "nat-q4", "generation": 3, "native_tier": {"name": "Google AI Ultra"},
     }, host="q4-host")
@@ -924,7 +911,7 @@ def test_h4_2_c_intermediate_continuity_lost_breaks_later_observed_witness(sourc
     t = tmp_path / "t_q4_mid.jsonl"
     t.write_text(json.dumps(row(step=1)) + "\n")
     # Gen 2 submitted input (awaiting_hook) -> gen 3 continuity_lost=True -> gen 4 observed: gen 4 cannot witness gen 2.
-    _seed_host(db, "q4-mid", "nat-q4-mid", t, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "q4-mid", "nat-q4-mid", t, gen=1, receipt_gen=1)
     put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "uncertain"}, host="q4-mid")
     put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-q4-mid", prior_gen=1), host="q4-mid")
     put(db, "source", "3", {
@@ -938,24 +925,12 @@ def test_h4_2_c_intermediate_continuity_lost_breaks_later_observed_witness(sourc
         neon.read_calls(neon.HOST_DB, {})
 
 
-def test_h4_2_c_legacy_gen_none_receipt_fails_when_any_generation_lost_continuity(source):
-    db, transcript, _ = source
-    # Fixture receipt has no generation (gen is None); adding continuity_lost on gen 2 must fail closed.
-    put(db, "source", "2", {
-        "ok": False, "prefix_ok": False, "pending": False, "continuity_lost": True,
-        "generation": 2, "offset": 0, "last_step": -1, "native_session_id": NATIVE,
-        "reason": "native transcript file was replaced before attach",
-    })
-    with pytest.raises(neon.api.ProviderError, match="continuity was lost"):
-        neon.read_calls(neon.HOST_DB, {})
-
-
 # (d) Submitted generation with awaiting_hook and no later g' >= 2 observed raises ProviderError.
 def test_h4_2_d_submitted_awaiting_hook_without_later_observed_raises(source, tmp_path):
     db, _, _ = source
     t = tmp_path / "t_d.jsonl"
     t.write_text(json.dumps(row(step=1)) + "\n")
-    _seed_host(db, "host-d", "nat-d", t, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "host-d", "nat-d", t, gen=1, receipt_gen=1)
     put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "accepted"}, host="host-d")
     put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-d", prior_gen=1), host="host-d")
 
@@ -968,7 +943,7 @@ def test_h4_2_d_not_admitted_receipt_with_awaiting_hook_is_not_submitted(source,
     db, _, _ = source
     t = tmp_path / "t_d_not_adm.jsonl"
     t.write_text(json.dumps(row(step=1)) + "\n")
-    _seed_host(db, "host-d-na", "nat-d-na", t, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "host-d-na", "nat-d-na", t, gen=1, receipt_gen=1)
     put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "not admitted"}, host="host-d-na")
     put(db, "source", "2", _legal_awaiting_attach(generation=2, native="nat-d-na", prior_gen=1), host="host-d-na")
 
@@ -982,7 +957,7 @@ def test_h4_2_e_submitted_transient_unavailable_covered_by_later_observed_passes
     db, _, _ = source
     t = tmp_path / f"t_e_{pathful}.jsonl"
     t.write_text(json.dumps(row(step=1)) + "\n")
-    _seed_host(db, "host-e", "nat-e", t, gen=1, receipt_gen=1, native_gen=1)
+    _seed_host(db, "host-e", "nat-e", t, gen=1, receipt_gen=1)
     put(db, "receipt", "r-2", {"generation": 2, "write_intent": True, "status": "responded"}, host="host-e")
     unav = {
         "ok": False, "prefix_ok": False, "pending": False, "continuity_lost": False,
@@ -1049,15 +1024,6 @@ def at_level(level, **changes):
     return row(**changes) | {"model": f"gemini-4-neon-{level}"}
 
 
-def _retain(db, invocation, key):
-    """One retained host invocation row that corroborates a transcript row."""
-    put(db, "native", key, {
-        "native_session_id": NATIVE, "normalized": {k: invocation[k] for k in
-                                                    ("type", "source", "step_index", "model")},
-        **{k: invocation[k] for k in ("status", "created_at", "input_tokens",
-                                      "cache_read_tokens", "output_tokens")}})
-
-
 @pytest.mark.parametrize("status", ["DONE", "ERROR"])
 @pytest.mark.parametrize("level", ACTIVE_EFFORTS)
 def test_every_active_neon_effort_level_is_a_known_model_priced_like_the_rest(level, status):
@@ -1102,9 +1068,6 @@ def test_high_effort_manager_invocations_are_priced_by_the_strict_pooled_meter(s
                    at_level("high", step=2, at=NOW - 300, fresh=2_000, cached=30_000, output=1_500)]
     transcript.write_text("".join(json.dumps(invocation) + "\n" for invocation in invocations))
     put(db, "source", "1", source_body(transcript))
-    db.execute("DELETE FROM agy_records WHERE kind='native'")
-    for index, invocation in enumerate(invocations):
-        _retain(db, invocation, f"1:{index}:100:hash")
     reading = read(source)
     assert reading["ok"] and reading["estimated"], reading.get("error")
     data = reading["provider_data"]

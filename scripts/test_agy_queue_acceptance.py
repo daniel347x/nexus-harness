@@ -302,11 +302,7 @@ class QueueHarness:
     def receipts(self, host_uuid: str) -> list[dict]:
         db_path = self.root / "host.sqlite3"
         with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as conn:
-            rows = conn.execute(
-                "SELECT body FROM agy_records WHERE kind='receipt' AND host_uuid=? ORDER BY rowid",
-                (host_uuid,),
-            ).fetchall()
-        return [json.loads(r[0]) for r in rows]
+            return agy_reads.records(conn, 'receipt', host_uuid)
 
     def receipt(self, eid: str, mid: str) -> dict | None:
         return self.client.call("antigravity", operation="receipt", execution_id=eid, message_uuid=mid)

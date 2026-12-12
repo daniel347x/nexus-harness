@@ -19,7 +19,6 @@ from claude_headless import agy_reads
 from claude_headless.antigravity import Runtime
 from claude_headless.store import Store
 from test_agy_feed import execution
-from test_agy_manager import _native
 from test_agy_runtime import publish_cards
 from test_oc_history import FakeSources, FakeTelemetry, isolated_settings, root_note, trim_rows  # noqa: F401
 
@@ -203,9 +202,6 @@ class NeonHostFixture:
         self.store.agy_put('hook', self.host_uuid, {'callback_id': 'cb-1', 'generation': 1, 'state': 'emitted'}, 'cb-1')
         self.store.agy_put('result', self.host_uuid, {'result_id': 'res-1', 'state': 'delivered'}, 'res-1')
         self.store.agy_put('batch', self.host_uuid, {'batch_id': 'b-1', 'results': ['res-1']}, 'b-1')
-        _native(self.store, self.record, 0, '<USER_REQUEST>\nKeep these exact neon words.\n</USER_REQUEST>',
-                generation=1, kind='USER_INPUT', source='USER_EXPLICIT')
-        _native(self.store, self.record, 1, 'A Neon answer.', generation=1)
         self.store.agy_event(self.host_uuid, 1, 'native_hook', {'event': 'SessionStart', 'offset': 0, 'bytes': 33})
         self.store.agy_event(self.host_uuid, 2, 'acp_frame', {'kind': 'done', 'generation': 2})
         self.publish()

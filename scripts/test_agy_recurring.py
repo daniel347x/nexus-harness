@@ -677,16 +677,14 @@ def test_c6_adopted_mid_turn_step_gap_and_missing_post_hook_settles_exit_0(tmp_p
         # (a) Failed Workflowy schema-error call (step 5 GENERIC/INVALID flushed BEFORE step 4 GENERIC/ERROR, no PostToolUse!)
         store.agy_put('call', record['host_uuid'], {
             'tool_call_id': 'call_invalid_schema', 'tool_name': 'mcp_workflowy_node',
-            'tool_args': {'params': {}}, 'native_status': 'failed',
-            'native_update': {'rawOutput': "invalid arguments:\n- missing property 'verb'"},
-        }, 'call_invalid_schema')
+            'tool_args': {'params': {}}, 'native_status': 'failed', 'native_step_index': 5,
+                    }, 'call_invalid_schema')
         # (b) Completed inline Workflowy call whose PostToolUse hook was lost in the warm-restart blank!
         store.agy_put('call', record['host_uuid'], {
             'tool_call_id': 'call_lost_post_hook', 'tool_name': 'mcp_workflowy_node',
             'tool_args': {'verb': 'read', 'params': {'node_handle': '[ap:NOTE]'}},
-            'native_status': 'completed',
-            'native_update': {'rawOutput': 'Small inline Workflowy note read during restart blank.'},
-        }, 'call_lost_post_hook')
+            'native_status': 'completed', 'native_step_index': 6,
+                    }, 'call_lost_post_hook')
 
         # Commit receipt for the in-flight input
         store.agy_put('receipt', record['host_uuid'], {
@@ -820,7 +818,7 @@ def test_c6_honesty_guards_truncated_unhooked_and_post_gap_results_stay_attentio
         store.agy_put('call', record['host_uuid'], {
             'tool_call_id': 'call_truncated_lost', 'tool_name': 'mcp_workflowy_node',
             'tool_args': {'verb': 'read', 'params': {'node_handle': '[ap:BIG]'}},
-            'native_status': 'completed', 'native_update': {'rawOutput': banner},
+            'native_status': 'completed', 'native_step_index': 4,
         }, 'call_truncated_lost')
         runtime.missing_hooks(session, 5)
         st = observe_then_read(runtime, session)
@@ -896,8 +894,7 @@ def test_reconcile_receipts_typed_ids_and_payload_texts_beat_wrapper_drift(tmp_p
         store.agy_put('call', record['host_uuid'], {
             'tool_call_id': 'call_empty_fail', 'tool_name': 'mcp_workflowy_node',
             'tool_args': {'verb': 'read', 'params': {}}, 'native_status': 'failed',
-            'native_update': {'rawOutput': ''},
-        }, 'call_empty_fail')
+                    }, 'call_empty_fail')
         runtime.missing_hooks(native, 50)
         res = next(r for r in native.delivery.results() if r['tool_call_id'] == 'call_empty_fail')
         assert res['original_error'] == {'state': 'error', 'native_error': None}

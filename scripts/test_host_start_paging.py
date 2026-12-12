@@ -192,17 +192,11 @@ def test_startup_reconstructs_live_unknown_closing_and_setup_failed_only(tmp_pat
             gone_ids.append(sid_forgotten)
 
         plan = [row[3] for row in store.db.execute(
-            "EXPLAIN QUERY PLAN SELECT body FROM agy_records INDEXED BY agy_records_by_startup "
-            "WHERE kind='execution' AND record_key='' AND json_extract(body,'$.forgotten') IS NULL "
-            "AND (COALESCE(json_extract(body,'$.owner'),'') != 'gone' "
-            "OR COALESCE(json_extract(body,'$.state'),'') IN ('closing','setup failed') "
-            "OR COALESCE(json_extract(body,'$.close.state'),'') = 'closing' "
-            "OR COALESCE(json_extract(body,'$.close_pending'),'') != '' "
-            "OR (json_type(body,'$.start_failure') = 'object' "
-            "AND COALESCE(json_extract(body,'$.start_failure.closed'),0) = 0)) "
-            "ORDER BY host_uuid"
+            "EXPLAIN QUERY PLAN SELECT host_uuid FROM agy_sessions "
+            "INDEXED BY agy_sessions_by_startup WHERE forgotten=0 "
+            "AND (COALESCE(owner,'')!='gone' OR state IN ('closing','setup_failed')) ORDER BY host_uuid"
         ).fetchall()]
-        assert any('agy_records_by_startup' in line for line in plan), plan
+        assert any('agy_sessions_by_startup' in line for line in plan), plan
 
         gone_before = {
             sid: (store.agy_get('execution', sid),

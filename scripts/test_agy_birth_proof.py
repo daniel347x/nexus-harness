@@ -303,7 +303,7 @@ def test_reconcile_background_tasks_uses_never_turned_record_excludes_receipts_a
         assert session.record['wake_pending'] is None
 
         # 3. Genuine current-generation transcript progress blocks never_turned completion even without receipts.
-        store.db.execute("DELETE FROM agy_records WHERE kind='receipt' AND host_uuid=?", (session.sid,))
+        store.db.execute('DELETE FROM agy_sends WHERE host_uuid=?', (session.sid,))
         store.db.commit()
         from test_agy_context import source_at
         payload = source_at(tmp_path, session.record, [
@@ -412,19 +412,15 @@ def test_birth_proof_strictly_excludes_every_first_input_turn_readiness_and_stor
 
 
 def test_birth_proved_never_turned_uses_source_evidence_without_native_body_rows(tmp_path, monkeypatch):
-    """Checkpoint 2 (Phase 4b): the birth proof is decided from source offset/last_step plus attached prior
-    offset/step evidence and current-generation receipts; it never scans ``agy_records(kind='native')`` and
-    never reads the transcript. A committed native body copy alone is not evidence."""
+    """Phase 4c: the birth proof is decided from source offset/last_step plus attached prior offset/step evidence
+    and current-generation receipts; it never scans receipts for a clean never-turned source and the native body
+    kind no longer exists, so no stored body can stand in for evidence."""
     from claude_headless import agy_observer_worker
 
     store = Store(tmp_path / 'host')
     try:
         record = _birth_record(tmp_path)
         store.agy_put('execution', record['host_uuid'], record)
-        store.agy_put('native', record['host_uuid'], {
-            'generation': 1, 'status': 'DONE',
-            'normalized': {'step_index': 0, 'cursor': '1:0:10:aa', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT'},
-        }, '1:0:10:aa')
         scanned = []
         original = store.agy_records
 

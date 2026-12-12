@@ -54,20 +54,13 @@ def _frozen_reconcile_history_on_attach(store, record, prior_gen, new_gen, *, mo
         attached_prior_offset=prior_offset, attached_prior_last_step=prior_last_step,
     )
     with store.batch(defer_sync=True):
-        for entry in store.agy_records('native', sid):
-            if entry.get('generation') != new_gen:
-                continue
-            step = (entry.get('normalized') or {}).get('step_index')
-            if type(step) is int and step <= prior_last_step:
-                entry['replayed_history'] = True
-                entry['origin_generation'] = prior_gen
-            else:
-                entry['observed_at_attach'] = True
-            store.agy_put('native', sid, entry, entry['normalized']['cursor'])
+        # The frozen pre-H3.3 reference once wrote replayed native bodies; the verified transcript is now
+        # the only native evidence, so it records only the source and reconciles the same new-generation rows.
         store.agy_put('source', sid, source, new_gen)
     delivery = Delivery(store, record, create=True)
     rows = sorted(
-        (entry['normalized'] for entry in store.agy_records('native', sid) if entry['generation'] == new_gen),
+        (entry['normalized'] for entry in transcript._last_observed_entries
+         if entry['generation'] == new_gen),
         key=lambda row: row['step_index'],
     )
     delivery.reconcile(rows, source, incremental=False)
@@ -145,6 +138,9 @@ def _setup_gen1_session(root, *, turns, native, pad_bytes=1200, include_bg_task=
         cwd=str(root / 'cwd'), system_prompt='fixture',
     )
     Path(record['cwd']).mkdir(parents=True, exist_ok=True)
+    launch = Path(record['run_dir']).parent / 'generation-1'
+    launch.mkdir(parents=True, exist_ok=True)
+    (launch / 'system-prompt.txt').write_text('fixture', encoding='utf-8')
     store.agy_put('execution', record['host_uuid'], record)
     rows = _build_history_rows(turns, pad_bytes=pad_bytes, include_bg_task=include_bg_task, native=native)
     payload = source_at(root, record, rows)
@@ -192,8 +188,8 @@ def _setup_gen1_session(root, *, turns, native, pad_bytes=1200, include_bg_task=
 
 # --------------------------------------------------------------------------- Tests
 
-def test_attach_writes_o1_native_rows_at_n_and_10n_and_checks_full_prefix_chain(tmp_path):
-    """Resume at N and 10 N history (> 64 KiB) writes 0 replayed_history rows and O(1) native puts,
+def test_attach_writes_o1_byte_index_rows_at_n_and_10n_and_checks_full_prefix_chain(tmp_path):
+    """Resume at N and 10 N history (> 64 KiB) writes 0 replayed byte facts and O(1) control puts,
     and full-prefix verification catches byte-0 tampering across multi-generation captures."""
     counts = {}
     for label, turns in (('N', 10), ('10N', 100)):
@@ -255,10 +251,11 @@ def test_attach_writes_o1_native_rows_at_n_and_10n_and_checks_full_prefix_chain(
             assert src2['attached_prior_last_step'] == src1['last_step']
             assert isinstance(src2['prefix_sha256'], str) and len(src2['prefix_sha256']) == 64
 
-            # ZERO replayed_history rows written in generation 2!
-            gen2_native = [e for e in store.agy_records('native', session.sid) if e['generation'] == 2]
-            assert gen2_native == []
-            assert not any(e.get('replayed_history') for e in store.agy_records('native', session.sid))
+            # ZERO replayed native bodies or byte facts written in generation 2!
+            gen2_order = store.db.execute(
+                'SELECT COUNT(*) FROM agy_event_order WHERE host_uuid=? AND generation=2',
+                (session.sid,)).fetchone()[0]
+            assert gen2_order == 0
             assert put_kinds.get('native', 0) == 0
             counts[label] = {'puts': put_kinds, 'decoded': decoded_kinds}
 
@@ -394,10 +391,12 @@ def test_attach_matches_frozen_legacy_verdicts_for_delivery_and_tasks(tmp_path, 
         assert l_card['work'] == f_card['work']
         assert may_close(l_card, mode='operator') == may_close(f_card, mode='operator')
 
-        # Post-exit CANCELED step is visible in Transcript.rows(), and live wrote ONLY that 1 row in gen 2
+        # Post-exit CANCELED step is visible in Transcript.rows(), and the byte index holds ONLY that 1 row in gen 2
         assert [r['status'] for r in l_s2.transcript.rows() if r['step_index'] == post_step] == ['CANCELED']
-        gen2_live = [e for e in l_store.agy_records('native', l_s2.sid) if e['generation'] == 2]
-        assert len(gen2_live) == 1 and gen2_live[0].get('observed_at_attach') is True
+        gen2_live = l_store.db.execute(
+            'SELECT generation,step_index,status FROM agy_event_order WHERE host_uuid=? AND generation=2',
+            (l_s2.sid,)).fetchall()
+        assert [tuple(row) for row in gen2_live] == [(2, post_step, 'CANCELED')]
     finally:
         for st, _, _ in stores.values():
             st.db.close()

@@ -67,7 +67,7 @@ def test_manager_role_and_default_worker_launch_hash(tmp_path):
     asyncio.run(scenario())
 
 
-def test_durable_manager_send_duplicate_busy_and_stored_events(tmp_path, monkeypatch):
+def test_durable_manager_send_duplicate_busy_and_exact_receipts(tmp_path, monkeypatch):
     async def scenario():
         rig = MultiTurnHarness(tmp_path)
         await rig.start()
@@ -95,30 +95,6 @@ def test_durable_manager_send_duplicate_busy_and_stored_events(tmp_path, monkeyp
             # Background publication settles first: a publication is a version change, not the read's.
             await until(lambda: not agy_reads.marked(rig.host.store.db, 1) and not rig.host.antigravity.card_tasks)
 
-            before = rig.host.store.agy_version()
-            monkeypatch.setattr(Transcript, 'observe', lambda *a, **k: pytest.fail('events observed native files'))
-            runtime = rig.host.antigravity
-            monkeypatch.setattr(runtime, 'reconcile_owned', lambda *a, **k: pytest.fail('events observed'))
-            page = await rig.client.acall('antigravity', operation='events', execution_id=eid, limit=2)
-            tail = await rig.client.acall('antigravity', operation='events', execution_id=eid,
-                                         offset=page['next_offset'], limit=2)
-            rows = page['rows'] + tail['rows']
-            assert [row['kind'] for row in rows] == ['user', 'assistant', 'user', 'assistant']
-            assert [row['seq'] for row in rows] == list(range(4))
-            users = [row for row in rows if row['kind'] == 'user']
-            assert [row['text'] for row in users] == ['hold turn', 'hold turn']
-            assert users[0]['uuid'] != users[1]['uuid']
-            assert all(row['calls'] == [] and row['partial'] is False for row in rows)
-            assert not any('recordRef' in row or 'star' in row for row in rows)
-            assert page['total'] == 4 and page['has_more'] and not tail['has_more']
-            assert page['epoch'] == tail['epoch']
-            assert rig.host.store.agy_version() == before
-
-            # The ordinary host dispatcher admits stored reads during a stop.
-            host = SimpleNamespace(stopping=True, antigravity=runtime)
-            stopped_page = await Host.dispatch(host, {'method': 'antigravity', 'params': {
-                'operation': 'events', 'execution_id': eid, 'limit': 2}})
-            assert stopped_page == page
             old = await rig.client.acall('antigravity', operation='receipt',
                                         execution_id=eid, message_uuid=mid)
             assert old['generation'] == 1 and old['message_uuid'] == mid
@@ -129,82 +105,19 @@ def test_durable_manager_send_duplicate_busy_and_stored_events(tmp_path, monkeyp
     asyncio.run(scenario())
 
 
-def _native(store, record, step, text, *, generation=1, kind='PLANNER_RESPONSE',
-            source='MODEL', payload=None):
-    native = record['native_session_id']
-    normalized = {'cursor': f'{generation}:{step}:fixture', 'step_index': step,
-                  'type': kind, 'source': source, 'status': 'DONE',
-                  'content_texts': [text], 'model': 'gemini-4-neon-xhigh'}
-    if payload is not None:
-        normalized['payload_texts'] = payload
-    store.agy_put('native', record['host_uuid'], {
-        'generation': generation, 'native_session_id': native, 'status': 'DONE',
-        'created_at': '2026-12-06T03:30:00Z', 'arrival_at': 100,
-        'normalized': normalized}, normalized['cursor'])
-
-
-def test_events_preserve_first_source_across_resume_without_mutable_enrichment(tmp_path):
-    store = Store(tmp_path / 'store')
-    try:
-        record = execution(role='Manager')
-        sid, eid = record['host_uuid'], record['execution_id']
-        store.agy_put('execution', sid, record)
-        runtime = Runtime(SimpleNamespace(store=store))
-        _native(store, record, 0, '<USER_REQUEST>\nExact request\n</USER_REQUEST>\nNative metadata',
-                kind='USER_INPUT', source='USER_EXPLICIT')
-        _native(store, record, 1, 'Same answer')
-        first = agy_reads.answer(store.db, 'events', execution_id=eid)
-        assert first['rows'][0]['text'] == 'Exact request'
-        assert first['rows'][0]['textBytes'] == len('Exact request'.encode())
-
-        record['generation'] = 2
-        store.agy_put('execution', sid, record)
-        _native(store, record, 0, 'A later copy cannot rewrite committed history', generation=2,
-                kind='USER_INPUT', source='USER_EXPLICIT')
-        _native(store, record, 1, 'Same answer', generation=2)
-        _native(store, record, 2, 'Same answer', generation=2)
-        _native(store, record, 3, 'BEGIN TOOL RESULT DATA', generation=2,
-                kind='USER_INPUT', source='SYSTEM_SDK')
-        _native(store, record, 4, 'Unknown native data', generation=2,
-                kind='FUTURE_KIND', source='MODEL')
-        _native(store, record, 5, 'Wrapped representation', generation=2,
-                kind='USER_INPUT', source='USER_EXPLICIT', payload=['Typed payload'])
-        store.agy_put('call', sid, {'tool_call_id': 'late call', 'native_step_index': 1,
-                                   'native_status': 'completed'}, 'late call')
-        second = agy_reads.answer(store.db, 'events', execution_id=eid)
-        assert second['rows'][:2] == first['rows']
-        assert second['epoch'] == first['epoch'] and second['generation'] == 2
-        assert second['rows'][1]['text'] == second['rows'][2]['text']
-        assert second['rows'][1]['uuid'] != second['rows'][2]['uuid']
-        assert [row['seq'] for row in second['rows']] == list(range(6))
-        assert all(row['isMeta'] and row['kind'] == 'meta' for row in second['rows'][3:5])
-        assert second['rows'][5]['text'] == 'Typed payload'
-        assert all(row['calls'] == [] for row in second['rows'])
-        assert agy_reads.answer(store.db, 'events', execution_id=eid, offset=50)['rows'] == []
-        assert agy_reads.answer(store.db, 'events', execution_id='agy-' + str(uuid.uuid4())) is None
-        for args in ({'offset': -1}, {'offset': True}, {'limit': 0}, {'limit': True}):
-            with pytest.raises(ValueError):
-                agy_reads.answer(store.db, 'events', execution_id=eid, **args)
-        version = store.agy_version()
-        assert agy_reads.answer(store.db, 'events', execution_id=eid) == second
-        assert store.agy_version() == version
-    finally:
-        store.db.close()
-
-
 def test_role_index_reopens_existing_records_without_rewriting_them(tmp_path):
     root = tmp_path / 'store'
     store = Store(root)
     manager, worker = execution(role='Manager'), execution()
     for record in (manager, worker):
         store.agy_put('execution', record['host_uuid'], record)
-    before = list(store.db.execute('SELECT * FROM agy_records ORDER BY host_uuid'))
+    before = list(store.db.execute('SELECT * FROM agy_sessions ORDER BY host_uuid'))
     version = store.agy_version()
-    store.db.execute('DROP INDEX agy_records_by_role')
+    store.db.execute('DROP INDEX agy_sessions_by_role')
     store.db.close()
     reopened = Store(root)
     try:
-        assert list(reopened.db.execute('SELECT * FROM agy_records ORDER BY host_uuid')) == before
+        assert list(reopened.db.execute('SELECT * FROM agy_sessions ORDER BY host_uuid')) == before
         assert reopened.agy_version() == version
         assert [agy_reads.json.loads(row[0])['host_uuid'] for row in agy_reads.selected(reopened.db, 'role',
                                                                                        'Manager')] == [manager['host_uuid']]
@@ -303,7 +216,15 @@ def test_manager_native_self_fork_and_resume_keep_distinct_worker_and_original_r
 
             rig.turn_gate.touch()
             await until(lambda: rig.host.store.agy_get('receipt', sid, mid).get('completed'))
-            before = agy_reads.answer(rig.host.store.db, 'events', execution_id=eid)
+            from adapters.agy_transcript import read_session
+            def snapshot():
+                current = rig.host.store.agy_get('execution', sid)
+                source = rig.host.store.agy_get('source', sid, current['generation']) or {}
+                return read_session(eid, record={**current, 'transcript_path': source.get('path')})
+            def stable_rows(rows):
+                # The file adapter labels the current capture generation; native identities and bytes stay fixed.
+                return [{key: value for key, value in row.items() if key != 'generation'} for row in rows]
+            before = snapshot()
             original = copy.deepcopy(rig.host.store.agy_get('receipt', sid, mid))
             assert original['generation'] == 1 and original['durable'] is True
             closed = await rig.client.acall('antigravity', operation='close', execution_id=eid,
@@ -316,7 +237,7 @@ def test_manager_native_self_fork_and_resume_keep_distinct_worker_and_original_r
             assert successor.record['role'] == 'Manager'
             assert successor.record['native_session_id'] == native
             assert successor.record['labels']['manager_session'] == '364-a'
-            assert agy_reads.answer(rig.host.store.db, 'events', execution_id=eid)['rows'] == before['rows']
+            assert stable_rows(snapshot()['rows']) == stable_rows(before['rows'])
 
             follow_mid = str(uuid.uuid4())
             await rig.client.acall('antigravity', operation='send', execution_id=eid, generation=2,
@@ -326,15 +247,15 @@ def test_manager_native_self_fork_and_resume_keep_distinct_worker_and_original_r
             historical = await rig.client.acall('antigravity', operation='receipt',
                                                execution_id=eid, message_uuid=mid)
             assert historical == original
-            after = agy_reads.answer(rig.host.store.db, 'events', execution_id=eid)
-            assert after['rows'][:len(before['rows'])] == before['rows']
-            assert after['epoch'] == before['epoch'] and after['generation'] == 2
+            after = snapshot()
+            assert stable_rows(after['rows'][:len(before['rows'])]) == stable_rows(before['rows'])
+            assert rig.host.store.agy_get('execution', sid)['generation'] == 2
             added = after['rows'][len(before['rows']):]
             # The existing native peer emits a resume notice between input and
             # answer. It remains a metadata row, not an extra prose message.
             assert [row['kind'] for row in added] == ['user', 'meta', 'assistant']
             assert added[1]['isMeta'] is True and added[1]['native_type'] == 'SYSTEM_MESSAGE'
-            assert after['total'] == before['total'] + 3
+            assert len(after['rows']) == len(before['rows']) + 3
         finally:
             await rig.finish()
     asyncio.run(scenario())

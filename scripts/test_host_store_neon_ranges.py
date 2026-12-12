@@ -47,22 +47,23 @@ def test_verified_range_matches_observed_entries_and_normalized_rows(tmp_path):
     try:
         record = record_at(tmp_path)
         payload = source_at(tmp_path, record, [model_row(1)])
-        assert Transcript(store, record).observe(payload)['ok']
+        observer = Transcript(store, record)
+        assert observer.observe(payload)['ok']
         source = store.agy_get('source', record['host_uuid'], 1)
         assert source['prefix_sha256'] == hashlib.sha256(
             Path(payload['transcriptPath']).read_bytes()).hexdigest()
 
         entries = native_entries_range(store, record)
-        stored = sorted((entry for entry in store.agy_records('native', record['host_uuid'])
-                         if entry['generation'] == 1),
-                        key=lambda entry: entry['normalized']['step_index'])
+        observed = sorted((entry for entry in observer._last_observed_entries
+                           if entry['generation'] == 1),
+                          key=lambda entry: entry['normalized']['step_index'])
         assert [entry['normalized'] for entry in entries] == [
-            entry['normalized'] for entry in stored]
-        assert [entry['status'] for entry in entries] == [entry['status'] for entry in stored]
+            entry['normalized'] for entry in observed]
+        assert [entry['status'] for entry in entries] == [entry['status'] for entry in observed]
         assert [entry['context_epoch'] for entry in entries] == [
-            entry['context_epoch'] for entry in stored]
-        assert [entry['offset'] for entry in entries] == [entry['offset'] for entry in stored]
-        assert [entry['end'] for entry in entries] == [entry['end'] for entry in stored]
+            entry['context_epoch'] for entry in observed]
+        assert [entry['offset'] for entry in entries] == [entry['offset'] for entry in observed]
+        assert [entry['end'] for entry in entries] == [entry['end'] for entry in observed]
 
         lines = Path(payload['transcriptPath']).read_bytes().splitlines(keepends=True)
         start = len(lines[0])
@@ -118,8 +119,7 @@ def test_range_fails_closed_when_full_prefix_changes_outside_tail(tmp_path):
         path.write_bytes(bytes(raw))
         assert native_entries_range(store, record) == []
         assert native_rows_range(store, record) == []
-        # The stored native bodies still exist; the range never substitutes them.
-        assert store.agy_records('native', record['host_uuid'])
+        # There is no stored native body to substitute: the verified file is the only evidence.
     finally:
         store.db.close()
 
@@ -146,17 +146,14 @@ def test_range_fails_closed_on_tail_or_file_identity_mismatch(tmp_path, fault):
         store.db.close()
 
 
-def test_range_without_a_verified_source_never_reads_stored_native_bodies(tmp_path):
+def test_range_without_a_verified_source_answers_nothing(tmp_path):
     store = Store(tmp_path / 'store')
     try:
         record = record_at(tmp_path)
-        normalized = {'cursor': f"1:0:10:{digest(b'row')}", 'step_index': 0,
-                      'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
-                      'content_texts': ['stored body'], 'model': 'gemini-4-neon-xhigh'}
-        store.agy_put('native', record['host_uuid'], {
-            'generation': 1, 'native_session_id': record['native_session_id'],
-            'status': 'DONE', 'normalized': normalized}, normalized['cursor'])
         assert native_entries_range(store, record) == []
+        # The removed native body kind cannot be written as a substitute.
+        with pytest.raises(ValueError):
+            store.agy_put('native', record['host_uuid'], {'normalized': {'step_index': 0}}, '1:0:10:x')
     finally:
         store.db.close()
 
@@ -246,7 +243,8 @@ def test_observe_full_prefix_rewrite_with_append_fails_closed(tmp_path):
         payload = source_at(tmp_path, record, big_rows())
         source = Transcript(store, record).observe(payload)
         assert source['ok'] and source['offset'] > TAIL_WINDOW
-        before_native = len(store.agy_records('native', record['host_uuid']))
+        before_order = store.db.execute('SELECT COUNT(*) FROM agy_event_order WHERE host_uuid=?',
+                                        (record['host_uuid'],)).fetchone()[0]
         assert latest_model_invocation(store, record['host_uuid'], 1)['normalized'][
             'step_index'] == 79
 
@@ -259,7 +257,8 @@ def test_observe_full_prefix_rewrite_with_append_fails_closed(tmp_path):
         assert lost['prefix_ok'] is False
         assert latest_model_invocation(store, record['host_uuid'], 1)['normalized'][
             'step_index'] == 79
-        assert len(store.agy_records('native', record['host_uuid'])) == before_native
+        assert store.db.execute('SELECT COUNT(*) FROM agy_event_order WHERE host_uuid=?',
+                                (record['host_uuid'],)).fetchone()[0] == before_order
     finally:
         store.db.close()
 

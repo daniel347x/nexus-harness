@@ -41,7 +41,7 @@ def native(tmp_path, monkeypatch):
         calls.append(operation)
         if operation == 'receipt':
             return store.agy_get('receipt', sid, params['message_uuid'])
-        assert operation in ('events', 'inputs', 'select', 'changes')
+        assert operation in ('inputs', 'select', 'changes')
         if operation in ('select', 'changes'):
             return stored(runtime, operation, **params)  # part 1 R2: stored reads, once the publisher has run
         return agy_reads.answer(store.db, operation, **params)  # part 1 R3: the range reads

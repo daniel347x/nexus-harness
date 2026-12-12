@@ -139,8 +139,7 @@ class Fixture:
         return json.loads(answer['response_text'])
 
     def keys(self, kind):
-        return {row[0] for row in self.store.db.execute(
-            'SELECT record_key FROM agy_records WHERE kind=? AND host_uuid=?', (kind, self.native.sid))}
+        return {key for _, _, key, _ in agy_reads.record_rows(self.store.db, kind, self.native.sid)}
 
     def handled_by(self, boundary):
         """Run one hook; answer the result ids its own handling created, or batched in a batch it created."""
