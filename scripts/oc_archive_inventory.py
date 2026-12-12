@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 import re
 import unicodedata
 
+import nexus_adapter
 import nexus_vocab
 from oc_view import extract_yaml_block
 
@@ -373,12 +374,12 @@ def parent_cycles(records):
 #   id=oc-archive-cut@inventory_from_snapshot,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Projects complete ordered program rows from an offline snapshot (the cut's offline inventory: ids, parents, names, notes, bytes, times; no ConductorState is read); preserves completed and decorated leading-AP identities and reports parent cycles. Dock identity comes from ONE configured vocabulary snapshot, never a NEXUS call per node.,
+#   comment=Projects complete ordered program rows from an offline snapshot through nexus_adapter's one strict inventory decoder (ids, parents, names, notes, bytes, times; no ConductorState is read); preserves completed and decorated leading-AP identities and reports parent cycles. Dock identity comes from ONE configured vocabulary snapshot, never a NEXUS call per node.,
 # ]
 def inventory_from_snapshot(snapshot, program, dock_tags=None):
     """Pure snapshot adapter retaining completed rows; one vocabulary serves every row."""
     vocabulary = _dock_vocabulary(dock_tags)
-    records = snapshot["nodes_export"]["nodes"]
+    records = nexus_adapter.parse_inventory_snapshot(snapshot).nodes
     index = {r["id"]: r for r in records}
     if len(index) != len(records):
         raise ValueError("snapshot has duplicate node identities")

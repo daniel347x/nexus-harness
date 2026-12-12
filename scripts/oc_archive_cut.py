@@ -32,8 +32,10 @@ import tempfile
 import time
 from zoneinfo import ZoneInfo
 
+import nexus_adapter
 import oc_freeze
 import oc_history_settings
+import record_kinds
 from oc_view import Workflowy
 from oc_archive_inventory import decode_record, inventory_row, parent_cycles, subtree_ids, unix_time
 from oc_archive_inventory import inventory_from_snapshot
@@ -487,7 +489,9 @@ def plan_cut(root, rows, facts, *, interface=None, now=None):
                      f"the freeze register has {register['malformed']} malformed lines: a contest or a thaw may be unread")
         live = bundle.get("live")
         if live is None or not live.get("readable"):
-            add_hold("live_sessions_unclear",
+            live_codes = set((live or {}).get("hold_codes") or ())
+            hold_kind = "host_unreachable" if live_codes == {"host_unreachable"} else "live_sessions_unclear"
+            add_hold(hold_kind,
                      "live sessions unclear: " + ("; ".join((live or {}).get("notes") or []) or "not read"))
         for gap in (bundle.get("sockets") or {}).get("unresolved") or ():
             add_hold("live_socket_unclear",
@@ -716,7 +720,7 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_sc
 #   id=oc-archive-cut@read_facts,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The facts §6.1 names, read once per plan for one program: the register's frozen roots, pins and release (freeze.status), its work days (activity through the one work-day reader, oc_freeze.program_facts), the live sessions with their sockets resolved (oc_freeze.live_sockets), and freeze.verify of every candidate. A daemon without the verbs (FreezeUnavailable) or a fact it cannot read is named in the bundle, and plan_cut holds the program (A-3).,
+#   comment=The facts §6.1 names, read once per plan for one program: the register's frozen roots, pins and release (freeze.status), its work days (activity through the one work-day reader, oc_freeze.program_facts), the live sessions — with their typed hold_codes (host_unreachable versus live_sessions_unclear) — and sockets resolved (oc_freeze.live_sockets), and freeze.verify of every candidate. A daemon without the verbs (FreezeUnavailable) or a fact it cannot read is named in the bundle, and plan_cut holds the program with the typed hold record (A-3).,
 # ]
 async def read_facts(wf, program, root, rows, interface=None):
     """{'freeze', 'unavailable', 'live', 'sockets', 'verified', 'verify_problem'}: plan_cut's facts bundle."""
@@ -751,13 +755,16 @@ async def read_facts(wf, program, root, rows, interface=None):
 #   comment=Before one planned move, asks again for the facts of §6.2 and re-runs no planner: still beneath the program root under the same parent, no frozen page above it, the program's freeze facts read afresh (register, pins, release, work days), freeze.verify of it, the live sessions and their sockets; then ripeness on those facts, with the ancestors the daemon just answered, so a live or unclear socket at, inside or above the root keeps it (CF-21). Any fact it cannot read keeps the root (A-3).,
 # ]
 async def read_move_evidence(wf, root, entry, plan):
-    """{'eligible', 'reasons', 'read_seconds'} for ONE planned move: the facts asked again, never a second planner."""
+    """{'eligible', 'reasons', 'hold_codes', 'read_seconds'} for ONE planned move: the facts asked again, never
+    a second planner. `hold_codes` carries the typed reason each unreadable fact kept it for (W7-P5b's wire)."""
     started = time.perf_counter()
     identifier, program = entry["row"]["uuid"], root["uuid"]
-    result = {"eligible": False, "reasons": [], "read_seconds": 0}
+    result = {"eligible": False, "reasons": [], "hold_codes": [], "read_seconds": 0}
 
-    def kept(reason):
+    def kept(reason, code=None):
         result["reasons"].append(reason)
+        if code is not None:
+            result["hold_codes"].append(code)
         return result
 
     try:
@@ -772,11 +779,12 @@ async def read_move_evidence(wf, root, entry, plan):
             facts = await oc_freeze.program_facts(wf, program, rows, program)
             reply = await oc_freeze.verify(wf, identifier)
         except oc_freeze.FreezeUnavailable as error:
-            return kept(str(error))
+            return kept(str(error), code="freeze_unavailable")
         if not facts["readable"]:
-            return kept("the freeze facts cannot be read: " + "; ".join(facts["problems"]))
+            return kept("the freeze facts cannot be read: " + "; ".join(facts["problems"]),
+                        code="freeze_facts_unread")
         if ((facts.get("status") or {}).get("register") or {}).get("malformed"):
-            return kept("the freeze register has malformed lines")
+            return kept("the freeze register has malformed lines", code="freeze_register_malformed")
         freeze_tag, pin_tag = mark_tags(facts)
         registered = {str(e["root"]) for e in facts["roots"] if e.get("root") and e.get("status") == "frozen"}
         above = path[path.index(next(r for r in path if r.get("id") == program)):-1]
@@ -784,12 +792,19 @@ async def read_move_evidence(wf, root, entry, plan):
             if row.get("id") in registered or freeze_tag in oc_freeze._norm(inventory_row({**row, "note": None})["tags"]):
                 return kept(f"now inside the frozen page {str(row.get('id'))[:8]}")
         if reply.get("success") is not True:
-            return kept("freeze.verify failed")
+            return kept("freeze.verify failed", code="verify_failed")
         live = oc_freeze.live_sessions(root.get("ap_id") or program, plan.get("registry") or ())
         sockets = await oc_freeze.live_sockets(wf, live, rows)
-        if not live["readable"] or sockets["unresolved"]:
-            return kept("live sessions unclear: " + "; ".join(live["notes"] + [f"{u['socket']} {u['why']}"
-                                                                               for u in sockets["unresolved"]]))
+        if not live["readable"]:
+            for code in sorted(live.get("hold_codes") or {"live_sessions_unclear"}):
+                if code not in result["hold_codes"]:
+                    result["hold_codes"].append(code)
+            return kept("live sessions unclear: " + "; ".join(live["notes"]))
+        if sockets["unresolved"]:
+            if "live_socket_unclear" not in result["hold_codes"]:
+                result["hold_codes"].append("live_socket_unclear")
+            return kept("live sessions unclear: " + "; ".join(
+                live["notes"] + [f"{u['socket']} {u['why']}" for u in sockets["unresolved"]]))
         entries = {str(e["root"]): e for e in facts["roots"] if e.get("root")}
         own = entries.get(identifier)
         pinned = {str(p.get("node")) for p in facts["pins"] if p.get("node")}
@@ -827,6 +842,7 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
     """
     dock, earlier, name, path = None, None, None, None
     moved = []
+    kept_codes = plan.setdefault("recheck_kept_codes", [])
 
     async def destination_for(lane):
         nonlocal dock, earlier, name, path
@@ -839,9 +855,10 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
                         f"{datetime.now(timezone.utc).date()}), from {title(parent)}: frozen pages that waited out "
                         "their window (MasterSpec [ap:NMAS6N] §6), this program's earlier record, part of its "
                         "history ([ap:IABDLR]).")
+                root_tag = record_kinds.program_root_tag()
                 ack = await jcall(wf, "anchor", "dock.create", {"topic": name, "description": note,
                     "parent_handle": parent["id"], "local": True, "record_kind": "scope",
-                    "extra_tags": [t for t in root.get("tags", []) if t.lstrip("#") != "prog-root"]})
+                    "extra_tags": [t for t in root.get("tags", []) if t.lstrip("#") != root_tag]})
                 uuid = created_id(ack)
                 if not uuid:
                     raise RuntimeError(f"dock.create returned no UUID: {ack}")
@@ -871,8 +888,13 @@ async def apply_cut(wf, root, parent, plan, print_next=True):
     async def move_current(entry, lane):
         identifier = entry["row"]["uuid"]
         proof = await read_move_evidence(wf, root, entry, plan)
-        print("RECHECK: " + json.dumps({"candidate": identifier, "seconds": proof["read_seconds"]}), flush=True)
+        print("RECHECK: " + json.dumps({"candidate": identifier, "seconds": proof["read_seconds"],
+                                        "eligible": proof["eligible"],
+                                        "hold_codes": sorted(set(proof.get("hold_codes") or ()))}), flush=True)
         if not proof["eligible"]:
+            for code in proof.get("hold_codes") or ():
+                if code not in kept_codes:
+                    kept_codes.append(code)
             print(f"KEPT NOW ({lane}): {label(entry['row'])} — " + "; ".join(proof["reasons"]), flush=True)
             return
         destination = await destination_for(lane)
@@ -1085,7 +1107,7 @@ async def run(args):
                                "reader_seconds":root.get("_read_seconds")}
             print("TIMING: " + json.dumps(plan["timings"]),flush=True)
             if getattr(args,"inventory_out",None):
-                frozen = {"snapshot_timestamp":datetime.now(timezone.utc).isoformat(),"inventory_complete":True,"read_warnings":root.get("_read_warnings",[]),
+                frozen = {"snapshot_schema_version":1,"snapshot_timestamp":datetime.now(timezone.utc).isoformat(),"inventory_complete":True,"read_warnings":root.get("_read_warnings",[]),
                           "nodes_export":{"nodes":root["_snapshot_records"]}}
                 Path(args.inventory_out).write_text(json.dumps(frozen,ensure_ascii=False),encoding="utf-8")
             if getattr(args,"plan_out",None):
@@ -1134,7 +1156,7 @@ def attest_placements(snapshot, program, dock, frozen_roots, *, cut_at=None, cut
     appending is the caller's explicit act."""
     if not snapshot.get("inventory_complete"):
         raise ValueError("attestation refused: the snapshot is not marked inventory_complete")
-    records = (snapshot.get("nodes_export") or {}).get("nodes") or []
+    records = nexus_adapter.parse_inventory_snapshot(snapshot).nodes
     if parent_cycles(records):
         raise ValueError("attestation refused: parent-pointer cycle in the snapshot")
     try:
