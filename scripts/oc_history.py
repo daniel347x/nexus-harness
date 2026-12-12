@@ -23,6 +23,7 @@ from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fcntl
+from functools import cache
 import gzip
 import hashlib
 import html
@@ -1497,8 +1498,14 @@ class Sources:
         return claude_record_witness(record)
 
 
+# @beacon[
+#   id=opc-history@Telemetry,
+#   slice_labels=opc-history,opc-host-callers,
+#   kind=ast,
+#   comment=History's optional pane telemetry keeps the existing per-session calculations and one canonical program inventory per run: repeated session lineage and unit reads reuse that Inventory's Room membership answer. New captures read afresh; no cached trim or capture eligibility and no alternate state reader.,
+# ]
 class Telemetry:
-    """The pane's own answers, with one lazy Inventory and per-run unit memo (no TTL)."""
+    """The pane's own calculations, with one lazy, run-local program inventory and unit memo."""
 
     def __init__(self, metrics):
         self.metrics, self.lib, self.inv = metrics, None, None
@@ -1511,6 +1518,9 @@ class Telemetry:
                 import oc_telemetry
                 self.lib = oc_telemetry
                 self.inv = self.lib.Inventory()
+                # pane_session's lineage lookup and pane_program otherwise rebuild
+                # every member through Room for each changed session of that program.
+                self.inv.program = cache(self.inv.program)
             return fn()
         except (Exception, SystemExit) as error:  # telemetry is optional, never a session failure
             self.metrics.telemetry_errors.append({'key': name, 'error': str(error)})
