@@ -496,20 +496,32 @@ def _active(store, row: Mapping[str, Any]) -> bool:
     return bool(open_legs or index.tenures_for(store, handle))
 
 
-def _closed_legs(store, handle: str) -> list[dict[str, Any]]:
-    """A program's closed pre-cutover legs, as durable ``legacy_heading`` landings."""
+def _closed_legs(store, handle: str, *, meta, now: float) -> list[dict[str, Any]]:
+    """Closed legs plus running marked legs with complete, non-empty all-closed session cohorts."""
     out = []
     for leg in index.legs(store, handle):
         status = leg.get("status")
+        settled = False
+        on = []
+        if status == "running" and leg.get("marker") is not None:
+            on = meta._on_socket(leg["socket"])
+            settled = meta._historical_closed(on)
+            if settled:
+                status, _heading = rules.marker_status(leg["marker"])
         if status not in CLOSED_LEG_OUTCOMES:
             continue
+        current = rules.current_episode(on)
+        durable = records.leg_landing(store, leg["socket"])
         out.append({"socket": leg["socket"], "program": handle, "status": status,
-                    "outcome": CLOSED_LEG_OUTCOMES[status], "landing_source": "legacy_heading", "landing_seq": 1,
+                    "outcome": CLOSED_LEG_OUTCOMES[status], "landing_source": "legacy_heading",
+                    "landing_seq": int(durable["landing_seq"]) + 1 if durable else 1,
                     "landing_heading_line": leg.get("landing_heading_line"),
                     "landing_heading_text": leg.get("landing_heading_text") or leg.get("heading"),
-                    "human_ap": leg.get("human_ap"), "result_execution_id": leg.get("execution_id"),
-                    "result_input_uuid": leg.get("message_uuid"), "note_revision": leg.get("note_revision"),
-                    "landed_at": leg.get("landed_at")})
+                    "human_ap": leg.get("human_ap"),
+                    "result_execution_id": (current[0] if current else leg.get("execution_id")),
+                    "result_input_uuid": (current[1] if current else leg.get("message_uuid")),
+                    "note_revision": leg.get("note_revision"), "episode_settled": int(settled),
+                    "landed_at": now if settled else leg.get("landed_at")})
     return out
 
 
@@ -533,12 +545,15 @@ def _now(now: float | None, clock) -> float:
 #   id=engine-meta@plan_typed_migration,
 #   slice_labels=opc-program-core,opc-engine,
 #   kind=ast,
-#   comment=Phase 1 of the cutover, strictly read-only: reads every program's live external root note, ConductorState and StageConfiguration through the records feed, computes both source digests and one external digest, resolves the policy without seed.stage_configuration, captures the SQLite freshness baseline and the closed pre-cutover legs, and refuses (TypedMigrationRefused) on an unreadable or corrupt active source while warning over a sealed one. Zero writes.,
+#   comment=Read-only cutover preflight captures live external policy/pause digests freshness baseline and legacy landings; historical running marked legs qualify only with complete non-empty all-closed session cohorts through Meta's shared gate. Corrupt active sources refuse while sealed sources warn; no writes.,
 # ]
 def plan_typed_migration(store, *, meta=None, records_feed=None, wf=None, now=None, clock=None) -> dict:
     """Capture ONE coherent preflight snapshot; → the plan (pure data, JSON-safe) with zero SQLite writes."""
     stamp = _now(now, clock)
     feed = _feed(records_feed, wf, meta)
+    if meta is None:
+        from . import Meta
+        meta = Meta(store, None, clock=lambda: stamp)
     programs: dict[str, dict[str, Any]] = {}
     skipped: list[dict[str, Any]] = []
     for row in _heads(store):
@@ -562,7 +577,7 @@ def plan_typed_migration(store, *, meta=None, records_feed=None, wf=None, now=No
         facts.update({"active": active, "status": row.get("status"), "kind": facts.get("kind") or row.get("kind"),
                       "root_id": row.get("root_id"), "core": row.get("core") or _core(handle),
                       "external_sha256": _external_sha256(facts),
-                      "legs": _closed_legs(store, handle)})
+                      "legs": _closed_legs(store, handle, meta=meta, now=stamp)})
         programs[handle] = facts
     if SAMPLE_SWARM_HANDLE not in programs:
         raise TypedMigrationRefused(
@@ -668,6 +683,9 @@ def apply_typed_migration(store, *, plan=None, meta=None, records_feed=None, wf=
     if already is not None:
         return {"already_migrated": True, "migrated_at": already}
     feed = _feed(records_feed, wf, meta)
+    if meta is None:
+        from . import Meta
+        meta = Meta(store, None, clock=lambda: stamp)
     plan = plan_typed_migration(store, meta=meta, records_feed=feed, now=stamp, clock=clock) if plan is None else plan
     assert_published_head_descends_from_current_code(required_ancestor)
     active = list(plan["active"])
@@ -703,8 +721,17 @@ def apply_typed_migration(store, *, plan=None, meta=None, records_feed=None, wf=
                     policy=dict(facts.get("policy") or {}),
                     superseded_root_policy=int(facts.get("superseded_root_policy") or 0),
                     mirror_sha256=facts.get("policy_sha256"), tx=tx)
-                for leg in facts.get("legs") or ():
+                # Re-evaluate the session cohort under BEGIN IMMEDIATE, never settling a newly open session
+                # from Phase 1's older observation. The four running-cohort predicates remain mandatory here.
+                current_legs = {leg["socket"]: leg for leg in _closed_legs(store, handle, meta=meta, now=stamp)}
+                for planned_leg in facts.get("legs") or ():
+                    leg = current_legs.get(planned_leg["socket"])
+                    if leg is None:
+                        continue
                     records.put_leg_landing(tx, {**leg, "updated_at": stamp})
+                    indexed = index.leg(store, leg["socket"])
+                    if indexed is not None:
+                        index.put_leg(tx, indexed)
                 if facts["active"]:
                     digests[handle] = {
                         "pause_sha256": facts.get("pause_sha256"),

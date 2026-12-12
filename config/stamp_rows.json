@@ -829,146 +829,255 @@
       "position": "single"
     }
   },
+  "audit_position_rows": ["AUDIT.findings", "AUDIT.adjudicator"],
+  "declared_role_labels": {
+    "CONDUCTOR": "CONDUCTOR",
+    "HELPER": "HELPER",
+    "PROMPT AUTHOR": "PROMPT AUTHOR",
+    "CONSOLIDATOR": "CONSOLIDATOR",
+    "CONSOLIDATION AUDITOR": "CONSOLIDATION AUDITOR",
+    "RECON": "RECON",
+    "SERIES AUTHOR": "SERIES AUTHOR",
+    "TEST AUTHOR": "TEST AUTHOR",
+    "READINESS READER": "READINESS READER",
+    "PIECE CHECKER": "PIECE CHECKER",
+    "STEP DOWN IMPLEMENTER": "STEP DOWN IMPLEMENTER",
+    "STEP UP IMPLEMENTER": "STEP UP IMPLEMENTER",
+    "IMPLEMENTER": "IMPLEMENTER",
+    "SPEC AUTHOR": "SPEC AUTHOR",
+    "STRICTNESS PASS": "STRICTNESS PASS",
+    "STRICTNESS": "STRICTNESS PASS",
+    "TEST ANALYST": "TEST ANALYST",
+    "NAVIGATOR": "NAVIGATOR",
+    "PLANNER": "PLANNER",
+    "FOCUSED AUDITOR": "FOCUSED AUDITOR",
+    "WHOLE-UNIT AUDITOR": "WHOLE-UNIT AUDITOR",
+    "WHOLE UNIT AUDITOR": "WHOLE-UNIT AUDITOR",
+    "FINDINGS AUDITOR": "FINDINGS AUDITOR",
+    "ADJUDICATOR": "ADJUDICATOR"
+  },
   "seat_role_aliases": {
     "pre pass": {
+      "row_code": "PREPASS.base",
       "ledger_seat_role": "pre-pass / base"
     },
     "base": {
+      "row_code": "PREPASS.base",
       "ledger_seat_role": "pre-pass / base"
     },
     "adjudicator": {
+      "row_code": "AUDIT.adjudicator",
       "ledger_seat_role": "adjudicator / verdict",
       "work_kind": "audit",
       "allocator_seat_kind": "deciding"
     },
     "verdict": {
+      "row_code": "AUDIT.adjudicator",
       "ledger_seat_role": "adjudicator / verdict"
     },
     "verdict writer": {
+      "row_code": "AUDIT_WAVE.verdict_writer",
       "ledger_seat_role": "adjudicator / verdict"
     },
     "navigator": {
+      "row_code": "READER.navigator",
       "ledger_seat_role": "Navigator",
       "work_kind": "sidecar",
       "allocator_seat_kind": "navigator"
     },
     "wall clock optimizer": {
+      "row_code": "ANALYST.wallclock",
       "ledger_seat_role": "wall-clock optimizer",
       "work_kind": "sidecar",
       "allocator_seat_kind": "test_analyst"
     },
     "wallclock optimizer": {
+      "row_code": "ANALYST.wallclock",
       "ledger_seat_role": "wall-clock optimizer"
     },
     "test analyst": {
+      "row_code": "ANALYST.test_analyst",
       "ledger_seat_role": "test analyst",
       "work_kind": "sidecar",
       "allocator_seat_kind": "test_analyst"
     },
     "planner": {
+      "row_code": "READER.planner",
       "ledger_seat_role": "planner",
       "work_kind": "sidecar",
       "allocator_seat_kind": "deciding"
     },
     "findings auditor": {
+      "row_code": "AUDIT.findings",
       "ledger_seat_role": "findings auditor",
       "work_kind": "audit",
       "allocator_seat_kind": "exhaustive"
     },
     "prose worker": {
+      "row_code": "PROSE.prose",
       "ledger_seat_role": "prose worker",
       "work_kind": "prose",
       "allocator_seat_kind": "implementer"
     },
     "conductor": {
+      "row_code": "CONDUCTOR",
       "work_kind": "conductor",
       "allocator_seat_kind": "conductor"
     },
     "implementer": {
+      "row_code": "IMPL.primary",
       "work_kind": "implementation",
       "allocator_seat_kind": "implementer"
     },
     "step down implementer": {
+      "row_code": "IMPL.primary",
       "work_kind": "implementation",
       "telemetry_supported": true
     },
     "test author": {
+      "row_code": "IMPL.acceptance_tests",
       "work_kind": "implementation"
     },
     "adjudicator / verdict": {
+      "row_code": "AUDIT.adjudicator",
       "work_kind": "audit"
     },
     "piece checker": {
+      "row_code": "AUDIT_IMPL.piece_check",
       "work_kind": "audit"
     },
     "focused auditor": {
+      "row_code": "AUDIT_REMED.focused",
       "work_kind": "remediation",
       "allocator_seat_kind": "deciding"
     },
     "spec author": {
+      "row_code": "SPEC_AUTHOR.write",
       "work_kind": "spec",
       "allocator_seat_kind": "exhaustive"
     },
     "series author": {
+      "row_code": "SPEC_AUTHOR.write",
       "work_kind": "spec"
     },
     "strictness pass": {
+      "row_code": "AUDIT_SPEC.strictness",
       "work_kind": "spec",
       "allocator_seat_kind": "deciding"
     },
     "readiness reader": {
+      "row_code": "AUDIT_SPEC.readiness",
       "work_kind": "spec"
     },
     "consolidator": {
+      "row_code": "CONSOLIDATOR.report",
       "work_kind": "consolidation",
       "allocator_seat_kind": "consolidator"
     },
     "consolidation auditor": {
+      "row_code": "AUDIT_CONSOL.single",
       "work_kind": "consolidation",
       "allocator_seat_kind": "deciding"
     },
     "prompt author": {
+      "row_code": "PROMPT_AUTHOR",
       "work_kind": "authoring",
       "allocator_seat_kind": "deciding"
     },
     "pre pass / base": {
+      "row_code": "PREPASS.base",
       "work_kind": "authoring",
       "allocator_seat_kind": "recon"
     },
     "pre pass fork": {
+      "row_code": "PREPASS",
       "work_kind": "authoring",
       "allocator_seat_kind": "recon"
     },
     "fleet optimizer": {
+      "row_code": "ANALYST.wallclock",
       "work_kind": "sidecar",
       "allocator_seat_kind": "test_analyst",
       "ledger_seat_role": "wall-clock optimizer"
     },
     "recon": {
+      "row_code": "RECON_FALLBACK",
       "work_kind": "sidecar",
       "allocator_seat_kind": "recon"
     },
     "helper": {
+      "row_code": "HELPER",
       "work_kind": "helper",
       "allocator_seat_kind": "helper"
     },
     "manager": {
+      "row_code": "MANAGER",
       "work_kind": "manager"
     },
     "fork / forklift": {
+      "row_code": "FORKLIFT",
       "work_kind": "manager"
     },
     "allocator": {
+      "row_code": "MGR_TOOL.allocator",
       "work_kind": "manager"
     },
     "inbox agent": {
+      "row_code": "MGR_TOOL.inbox",
       "work_kind": "manager"
     },
     "conductor fork": {
+      "row_code": "CONDUCTOR.fork",
       "allocator_seat_kind": "conductor"
     },
     "quick worker": {
+      "row_code": "IMPL",
       "allocator_seat_kind": "quick_worker"
+    },
+    "quick helper": {
+      "row_code": "HELPER"
+    },
+    "subagent": {
+      "row_code": "HELPER"
+    },
+    "allocator agent": {
+      "row_code": "MGR_TOOL.allocator"
+    },
+    "spike": {
+      "row_code": "IMPL"
+    },
+    "repair": {
+      "row_code": "IMPL.repair"
+    },
+    "repair leg": {
+      "row_code": "IMPL.repair_chain"
+    },
+    "spine planner": {
+      "row_code": "READER.planner"
+    },
+    "support planner": {
+      "row_code": "READER.planner"
+    },
+    "sidecar": {
+      "row_code": "SURVEY.support"
+    },
+    "parallelization sidecar": {
+      "row_code": "SURVEY.support"
+    },
+    "audit shard": {
+      "row_code": "AUDIT_WAVE.fill_shard"
+    },
+    "whole wave finder": {
+      "row_code": "AUDIT_WAVE"
+    },
+    "finder": {
+      "row_code": "AUDIT.findings"
+    },
+    "reviewer": {
+      "row_code": "AUDIT.findings"
+    },
+    "verdict author": {
+      "row_code": "AUDIT.adjudicator"
     }
   }
 }

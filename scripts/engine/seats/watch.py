@@ -34,9 +34,9 @@ TERMED = ("dan", "owner", "steer", "todo")   # §4.5: seven days while the cause
 NO_TERM = ("class_unknown", "work_cut_by_close", "envelope_unreviewed", "close_stuck", "release_stuck")
 # §4.6's first two rows: close for a job of a done or sealed program or of none, else the session's owner. Forced where
 # the operator gate refuses (part 2 §4.8.1): an advisory and a collection refusal bind the collector only.
-FORCED = {"stalled": True, "self_started_turn": True, "schedule": True,
+FORCED = {"self_started_turn": True, "schedule": True,
           "schedule_unknown": True, "never_started": False, "collection_refused": False}
-STUCK = (*FORCED, "work_unknown", "owner_uncertain")   # a session whose own one of these stands is stuck: no owner of another's item
+STUCK = (*FORCED, "collection_blocked", "work_unknown", "owner_uncertain")
 OPENCODE_ITEMS = ("never_started",)   # Program Core's own OpenCode items (§4.7); work_unknown is never auto-aborted
 # The rest of §4.6's table: reasons whose default no session fact moves (None: no default, it ends by part 2's rule)
 DEFAULTS = {
@@ -110,6 +110,12 @@ def _reason_label(slot_or_reason) -> str:
     return "" if slot_or_reason is None else str(slot_or_reason)
 
 
+def _is_work_unknown(item_or_reason) -> bool:
+    """One observation-fault predicate for both direct and collection-blocked structured reasons."""
+    base, code = _reason_parts(item_or_reason)
+    return base == "work_unknown" or (base == "collection_blocked" and code == "work_unknown")
+
+
 def _opencode(subject) -> bool:
     return str(subject).startswith("ses_")
 
@@ -129,7 +135,7 @@ def _facts(entry_or_item: dict, judged: dict | None = None) -> dict:
 #   id=engine-watch@default_for,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=P3 rev 2.5 §4.5/§4.6, W1-F3 P4: DEFAULTS from the item, its session class and its program state, never fixed at intake. H19 P5: the item's structured reason decides by code and subtype (stalled/advisory, work_unknown), never a colon string. A census line classifies on its typed subject_kind == 'workflowy' (never a subject-name prefix), and its after_arrival seam still sends it to Dan. work_unknown is an observation fault and never a close: a Manager, a non-session subject, or an unknown class with no program goes to Dan, any other to its owner. A stuck job of a done/sealed program or of none closes (forced where the operator gate refuses); any other stuck session, an OpenCode item and an unknown owner go to its owner; class_unknown is a to-do; an absent frontend's owner_uncertain, defunct_child and orphan_descendant have none; close_stuck/release_stuck are Dan's; census lines keep their first move.,
+#   comment=Judge typed watch reasons from current class and program facts. Direct and collection_blocked work_unknown are non-destructive observations routed to the owner except the named Dan cases; collection_blocked advisory closes only a finished job without force and otherwise goes to its owner (Manager to Dan). Other collection_blocked codes go to the owner; stalled is historical display only. Census and non-session DEFAULTS retain their existing rules.,
 # ]
 def default_for(item: dict, *, source: str, facts: dict | None = None) -> dict:
     """P3 §4.6's default: a function of the item, its session's class and its program's Program Core state (§4.5,
@@ -147,15 +153,19 @@ def default_for(item: dict, *, source: str, facts: dict | None = None) -> dict:
     base, code = _reason_parts(item)
     cls = detail.get("class")
     finished = not detail.get("program") or detail.get("program_status") in ("done", "sealed")
+    if _is_work_unknown(item):
+        if cls == "manager" or not _session(subject) or (not detail.get("program") and cls in (None, "unknown")):
+            return {"how": "dan"}
+        return {"how": "owner"}
+    if base == "collection_blocked":
+        if code == "advisory" and cls == "job" and finished:
+            return {"how": "close", "force": False}
+        return {"how": "dan"} if code == "advisory" and cls == "manager" else {"how": "owner"}
     if base in FORCED:
         if _opencode(subject):   # OpenCode has no process to close (no_process): its owner's abort ends it (§4.6)
             return {"how": "owner"}
         if cls == "job" and finished:
-            return {"how": "close", "force": FORCED[base] and not (base == "stalled" and code == "advisory")}
-        return {"how": "owner"}
-    if base == "work_unknown":   # W1-F3 P4: an observation fault is never a close or an abort, whatever the runtime
-        if cls == "manager" or not _session(subject) or (not detail.get("program") and cls in (None, "unknown")):
-            return {"how": "dan"}
+            return {"how": "close", "force": FORCED[base]}
         return {"how": "owner"}
     if base == "owner_uncertain":
         if detail.get("frontend") == "absent":   # ends by rule (part 2 §4.1, §4.9), unless a foreign process holds its lock
@@ -442,13 +452,19 @@ def owner_of(entry: dict, *, stuck: set | frozenset = frozenset()) -> dict | Non
     return {"to": "manager", "program": program, "session": None}
 
 
+# @beacon[
+#   id=engine-watch@deadline,
+#   slice_labels=opc-engine,opc-watch-items,
+#   kind=ast,
+#   comment=Read the final-close deadline from the last judgment or raising time; the shared direct/collection_blocked work_unknown predicate always returns None even when an older stored judgment contains a deadline.,
+# ]
 def deadline(entry: dict) -> float | None:
-    """Part 2 §4.1's final-close deadline as last judged (``judge``); ``work_unknown`` has no automatic deadline.
+    """Part 2 §4.1's deadline; direct and collection-blocked work_unknown have no automatic deadline.
 
     Otherwise FINAL_S after the latest of the raising, a stays release naming the item and the session's last native
     boundary; the raising alone before any judgment. Its inputs only move later, so a stored deadline is never later
     than the collector's."""
-    if _reason_parts(entry["item"])[0] == "work_unknown":
+    if _is_work_unknown(entry["item"]):
         return None
     judged = entry.get("judged") or {}
     return float(judged["deadline"]) if judged.get("deadline") is not None else \
@@ -459,7 +475,7 @@ def deadline(entry: dict) -> float | None:
 #   id=engine-watch@judge,
 #   slice_labels=opc-engine,opc-watch-items,opc-program-core,
 #   kind=ast,
-#   comment=Re-evaluate each session watch row's default disposition and final-close deadline from Meta's facts (session class, derived program state and version, Conductor liveness, holds, last native boundary, stays release, owner evidence), writing in one seats transaction only when facts changed, at reopen, at the 24-hour step, or past a stored deadline. A work_unknown row is judged with deadline None: an observation fault never schedules destruction.,
+#   comment=Rejudge defaults and final-close deadlines in one seats transaction when facts or due boundaries change; the shared direct/collection_blocked work_unknown predicate records judged.deadline None, so observation faults never schedule destruction.,
 # ]
 def judge(store, facts: dict, *, at: float) -> list[int]:
     """``facts``: {n: Meta's facts for that row} → the rows judged again (their ``judged`` and ``default`` written)."""
@@ -480,7 +496,7 @@ def judge(store, facts: dict, *, at: float) -> list[int]:
                    or (old.get("deadline") is not None and at >= float(old["deadline"]) > last))   # a passed deadline
             if not due:
                 continue
-            is_work_unknown = _reason_parts(entry["item"])[0] == "work_unknown"
+            is_work_unknown = _is_work_unknown(entry["item"])
             latest = max(float(entry["item"]["raised_at"]), float(found.get("stays_released_at") or 0),
                          float(found.get("boundary_at") or 0))
             judged = {**{k: found.get(k) for k in JUDGED}, "boundary_at": found.get("boundary_at"),
@@ -505,6 +521,12 @@ def _item_words(entry: dict) -> str:
             "The watch seat asks Dan to decide this item.")
 
 
+# @beacon[
+#   id=engine-watch@_owner_words,
+#   slice_labels=opc-engine,opc-watch-items,
+#   kind=ast,
+#   comment=Build the existing owner card using the shared direct/collection_blocked work_unknown predicate: observation faults name diagnostic reads rather than a terminal act or deadline; historical reason labels remain readable.,
+# ]
 def _owner_words(entry: dict, route: dict, *, by: str) -> str:
     """The owner's card (§4.6): the item, the terminal act and the final-close deadline as part 2 §4.1 computes it;
     a ``work_unknown`` card names no terminal act and no deadline (an observation fault, not a destruction)."""
@@ -520,7 +542,7 @@ def _owner_words(entry: dict, route: dict, *, by: str) -> str:
                 f"{_reason_label(reason)}, "
                 f"generation {generation}. Raised at {_when(item['raised_at'])}. Detail: {detail}. It names "
                 f"{route['program']} as its owner, {to} (by {by}).")
-    if _reason_parts(reason)[0] == "work_unknown":   # W1-F3 P4: diagnosis, never a close or a 48 h abort
+    if _is_work_unknown(item):
         program = f", program {facts['program']}" if facts.get("program") else ""
         return (f"Watch item {entry['n']} (watch-item:{key_text(item['key'])}): {subject}, generation {generation}, "
                 f"{_reason_label(reason)}, class {cls}{program}. Raised at {_when(item['raised_at'])}. Detail: {detail}. "

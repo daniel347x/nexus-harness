@@ -8,12 +8,14 @@ for a program to continue.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sqlite3
 import time
+from typing import Any
 
 from anchor_ids import canonical_ap, own_ap
 from ..store import RETENTION_DELETE_LIMIT, StoreError
@@ -103,6 +105,11 @@ SCHEMA = (
         "ALTER TABLE meta_records ADD COLUMN refs_json TEXT NOT NULL DEFAULT '[]' "
         "CHECK(json_valid(refs_json) AND json_type(refs_json) = 'array')",
     ),
+    # 3 · Historical episode settlement belongs only to durable landing truth, never the rebuildable leg index.
+    (
+        "ALTER TABLE meta_leg_landings ADD COLUMN episode_settled INTEGER NOT NULL DEFAULT 0 "
+        "CHECK(episode_settled IN (0, 1))",
+    ),
 )
 COLUMNS = ("ap", "kind", "list_version", "program", "node", "carriers", "refs", "source", "rule",
            "typed_at", "typed_by", "created_at", "seen_at",
@@ -114,7 +121,7 @@ TRUTH_COLUMNS = ("handle", "core", "root_id", "kind", "sensitivity_class", "job_
 LANDING_COLUMNS = ("socket", "program", "status", "outcome", "landing_source", "landing_seq", "landing_heading_line",
                    "landing_heading_text", "human_ap", "result_execution_id", "result_input_uuid",
                    "reopened_from_execution_id", "reopened_from_input_uuid", "reopened_at", "note_revision",
-                   "landed_at", "updated_at")
+                   "landed_at", "updated_at", "episode_settled")
 LANDING_STATUSES = ("dispatched", "running", "partial", "done", "continues", "abandoned")
 LANDING_OUTCOMES = ("done", "partial", "continues", "failed")
 LANDING_SOURCES = ("typed_api", "socket_boundary", "legacy_heading")
@@ -292,10 +299,10 @@ def leg_landing(store_or_tx, socket: str) -> dict | None:
 #   id=engine-meta-records@put_leg_landing,
 #   slice_labels=opc-program-core,opc-engine,
 #   kind=ast,
-#   comment=Write one socket's durable landing truth inside the caller's meta transaction: status/outcome/landing_source are checked against the closed vocabularies before any SQL, landing_seq starts at 1, and the upsert replaces every projection column so meta_legs rehydrates from this row alone.,
+#   comment=Write durable landing truth in the caller's meta transaction with closed status/outcome/source vocabularies and episode_settled defaulting to 0; the settlement flag lives only here while meta_legs rehydrates its landing projection from this row.,
 # ]
 def put_leg_landing(tx, row) -> dict:
-    """Upsert one durable leg landing inside the caller's transaction; → the stored row."""
+    """Upsert durable landing truth; an omitted historical settlement flag defaults to 0."""
     socket = canonical_ap(row.get("socket"))
     if socket is None:
         raise ValueError(f"not an AP socket handle: {row.get('socket')!r}")
@@ -319,6 +326,7 @@ def put_leg_landing(tx, row) -> dict:
         "reopened_from_input_uuid": row.get("reopened_from_input_uuid"),
         "reopened_at": row.get("reopened_at"), "note_revision": row.get("note_revision"),
         "landed_at": row.get("landed_at"),
+        "episode_settled": row.get("episode_settled") or 0,
         "updated_at": row.get("updated_at") if row.get("updated_at") is not None else time.time(),
     }
     tx.execute(
@@ -328,6 +336,35 @@ def put_leg_landing(tx, row) -> dict:
         + ",".join(f"{c}=excluded.{c}" for c in LANDING_COLUMNS if c != "socket"),
         tuple(values[c] for c in LANDING_COLUMNS))
     return dict(tx.execute("SELECT * FROM meta_leg_landings WHERE socket=?", (socket,)).fetchone())
+
+
+# @beacon[
+#   id=engine-meta-records@is_episode_settled,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=The shared NULL-safe historical landing fence: retain a settled done/partial episode until a genuinely later session or input arrives; a missing historical input id compares clocks rather than None against today's input. Explicit reopen and newer Continuation are handled by the existing writers.,
+# ]
+def is_episode_settled(landing_row: Mapping[str, Any] | None,
+                       current_episode: tuple[str, str | None] | None,
+                       on_sessions: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether durable historical settlement still covers this socket's observed episode."""
+    if (not landing_row or int(landing_row.get("episode_settled") or 0) != 1
+            or landing_row.get("status") not in ("done", "partial")):
+        return False
+    if not on_sessions or current_episode is None:
+        return True
+    settled_at = float(landing_row.get("landed_at") or landing_row.get("updated_at") or 0.0)
+    newest = max(on_sessions, key=lambda row: (row.get("created") or 0.0, row.get("id") or ""))
+    sid, cur_mid = current_episode
+    if (float(newest.get("created") or 0.0) > settled_at
+            and newest.get("id") != landing_row.get("result_execution_id")):
+        return False
+    if landing_row.get("result_input_uuid") is None:
+        return not any(float(row.get("created") or 0.0) > settled_at
+                       or float(row.get("last_input_at") or 0.0) > settled_at for row in on_sessions)
+    return not (sid == landing_row.get("result_execution_id")
+                and cur_mid != landing_row["result_input_uuid"]
+                and float(newest.get("last_input_at") or 0.0) > settled_at)
 
 
 # @beacon[
