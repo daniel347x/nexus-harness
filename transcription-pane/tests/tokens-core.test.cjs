@@ -5,8 +5,24 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path');
 const C=require('../static/tokens-core.js');
+const {inject,getMetadata}=require('./_app_metadata_fixture.cjs');
+inject();   // the real server payload, as app-metadata.js provides it to the page
 const A=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/tokens/answers.json'),'utf8'));
 const T0=1800000000,H=3600;
+
+test('subscription labels are the server\'s own family_display, read at call time',()=>{
+  const MD=getMetadata(),held=globalThis.opcAppMetadata;
+  try{
+    assert.equal(C.familyName('claude'),MD.family_display.claude);
+    assert.equal(C.familyName('openrouter'),MD.family_display.openrouter);
+    globalThis.opcAppMetadata={get:()=>({family_display:{claude:'Claude · server'}})};
+    assert.equal(C.familyName('claude'),'Claude · server');
+    assert.equal(C.familyName('provider:unlisted'),'unlisted');            // no declaration: its own family name, never another label
+    globalThis.opcAppMetadata=undefined;
+    assert.throws(()=>C.familyName('claude'),TypeError);                   // unavailable metadata fails loudly when used
+  }finally{globalThis.opcAppMetadata=held;}
+  assert.equal(C.familyName('claude'),MD.family_display.claude);
+});
 
 test('a request is exactly the choices: window, mode, programs, split, filters, measure',()=>{
   assert.deepEqual(C.buildRequest({},{last:86400}),{schemaVersion:1,last:86400,bucket:'auto',mode:'window',programs:'all',groupBy:['program'],measure:'tokens',top:12});

@@ -4,6 +4,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 // conversation-selection.js: not executed here (source-text assertions only)
 const vm = require('node:vm');
+// The page's boot loader seam: the server's own semantic-kind vocabulary (app_metadata.build_metadata), never a mirror.
+const {getMetadata, inject} = require('./_app_metadata_fixture.cjs');
+inject();
 
 const root = path.join(__dirname, '../static');
 const asset = path.join(root, 'conversation-row.js');
@@ -34,6 +37,7 @@ function freeze(value) {
 test('U24: projectEvent is one pure deterministic record projection', () => {
   const {projectEvent} = projection();
   const ctx = vm.createContext({TextEncoder});
+  inject(ctx);
   vm.runInContext(fs.readFileSync(asset, 'utf8'), ctx);
   assert.equal(typeof ctx.opcConversationRow?.projectEvent, 'function', 'interface absent: browser export');
   const record = freeze(wire({star:{...star}, calls:[{...tool, star:{...tool.star}}]}));
@@ -84,6 +88,21 @@ test('U24: genuine prose comes from C2, including prose beside calls', () => {
   const unavailable = projectEvent({...input, prose:{availability:'unavailable', hasProse:true}}, claude);
   assert.equal(unavailable.prose.availability, 'unavailable');
   assert.equal(unavailable.prose.source, null, 'legacy text cannot override server body availability');
+});
+
+test('U24: a custom semantic kind the server declares is accepted verbatim; an undeclared one is not', () => {
+  const {projectEvent} = projection();
+  const previous = globalThis.opcAppMetadata, meta = getMetadata();
+  const payload = {...meta, semantic_kinds: [...meta.semantic_kinds, 'syntheticKind']};
+  globalThis.opcAppMetadata = {get: () => payload, ready: async () => payload, ...payload};
+  try {
+    const projected = projectEvent({uuid: 'ev-1', semanticKind: 'syntheticKind', prose: {text: 'hello'}});
+    assert.equal(projected.semanticKind, 'syntheticKind', 'the declared custom kind is kept verbatim');
+    assert.ok(globalThis.opcConversationRow.SEMANTIC_KINDS.includes('syntheticKind'), 'the exported vocabulary follows the declaration');
+    const undeclared = projectEvent({uuid: 'ev-2', kind: 'assistant', semanticKind: 'futureKind', text: 'x', textBytes: 1});
+    assert.equal(undeclared.semanticKind, 'assistant', 'a kind the page was not told about is not guessed');
+    assert.equal(undeclared.semanticSource, 'legacy');
+  } finally { globalThis.opcAppMetadata = previous; }
 });
 
 test('U24: unavailable prose retains identity and is not empty or readable', () => {
@@ -187,6 +206,7 @@ test('U24: compact receipts keep outcome and run facts but never duplicate a rep
 test('U24: task meta system shell and typed unknown records remain labelled facts', () => {
   const {projectEvent, SEMANTIC_KINDS} = projection();
   assert.deepEqual([...SEMANTIC_KINDS].sort(), ['assistant','meta','receipt','shell','system','task','toolCarrier','unknown','user'].sort());
+  assert.deepEqual([...SEMANTIC_KINDS], getMetadata().semantic_kinds, 'the export is the server’s declared vocabulary, read at call time');
   for (const [kind, semanticKind, originKind] of [['task','task','task-notification'], ['assistant','meta','future-part'],
     ['user','meta','replay'], ['synthetic','meta','synthetic'], ['system','system','system'], ['shell','shell','shell'],
     ['future-message','unknown','future-message']]) {

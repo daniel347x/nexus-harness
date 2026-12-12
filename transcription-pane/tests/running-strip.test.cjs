@@ -4,6 +4,7 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+const {inject} = require('./_app_metadata_fixture.cjs');
 const source = fs.readFileSync(path.join(__dirname, '../static/running-strip.js'), 'utf8');
 const shapeSource = fs.readFileSync(path.join(__dirname, '../static/program-shape.js'), 'utf8');
 const html = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
@@ -28,7 +29,7 @@ class Node {
   contains(node) { for (let at = node; at; at = at.parentNode) if (at === this) return true; return false; }
 }
 
-function fixture({snapshot = null, recent = null, entries = {}, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false, missingGauges = [], now = 0, phone = false, shape = null} = {}) {
+function fixture({snapshot = null, recent = null, entries = {}, mode = true, opened = key => ({key, role: 'conductor', name: 'x'}), stored = {}, withGauges = false, missingGauges = [], now = 0, phone = false, shape = null, metadata = null} = {}) {
   const doc = {hidden: false, listeners: new Map(), body: {classList: {contains: c => c === 'claude-mode' && fixture.mode}},
     defaultView: {innerWidth: 1200, innerHeight: 800, addEventListener() {}}, addEventListener(name, f) { this.listeners.set(name, f); }};
   fixture.mode = mode;
@@ -75,6 +76,8 @@ function fixture({snapshot = null, recent = null, entries = {}, mode = true, ope
   }
   const storage = {data: new Map(Object.entries(stored)), getItem(k) { return this.data.get(k) ?? null; }, setItem(k, v) { this.data.set(k, v); }};
   const ctx = {JSON, Date: class extends Date { static now() { return state.now; } }, Math, Object, String, Number, Map, Array}; ctx.globalThis = ctx;
+  inject(ctx);                     // the page's one App metadata payload, as app-metadata.js provides it
+  if (metadata) ctx.opcAppMetadata = {get: () => metadata};   // a payload that declares a grammar of its own
   // MA: the sidebar's opcSidebar.programShape (a read per pinned program card) and the page's program-shape.js renderer.
   if (shape) { state.shapeReads = []; sidebar.programShape = core => { state.shapeReads.push(core); return shape(core); }; vm.runInNewContext(shapeSource, ctx); }
   vm.runInNewContext(source, ctx);
@@ -285,6 +288,17 @@ test('MA: a pinned program card reads its shape once per tap (phone) or Details 
   const worker = fixture({snapshot: live([{key: 's:cc-1', kind: 'quick-worker', name: 'w', handle: '[ap:SOCK09]', busy: 1, waiting: 0}]), phone: true, shape: async () => SHAPE});
   worker.list.children[0].onclick(); assert.deepEqual(worker.state.shapeReads, [], 'only a program has a shape');
   assert.equal(fixture({snapshot: SNAP, phone: true}).card.querySelector('.rs-card-shape'), null, 'an older frame: no section');
+});
+
+test('MA: the shape lookup compiles the App metadata\'s Anchor Point grammar, never a literal of its own', async () => {
+  const wide = program('p:WIDE001', 'full', 'Wide one');            // a seven-character core: not the declared six
+  const strict = fixture({snapshot: live([wide]), phone: true, mode: false, shape: async () => SHAPE});
+  strict.list.children[0].onclick();
+  assert.deepEqual(strict.state.shapeReads, [], 'the server declares ^\\[ap:([A-Z0-9]{6})\\]$: a longer core is no handle');
+  const declared = {identities: {anchor: {pattern: '^\\[ap:([A-Za-z0-9]{3,})\\]$'}}};
+  const loose = fixture({snapshot: live([wide]), phone: true, mode: false, shape: async () => SHAPE, metadata: declared});
+  loose.list.children[0].onclick();
+  assert.deepEqual(loose.state.shapeReads, ['WIDE001'], 'the core comes from the pattern the payload declares');
 });
 
 // MA Leg 2 (ruling [ap:H0ZWT9] 1-2): while the card stays pinned, the shape follows the Programs cycle through the strip's

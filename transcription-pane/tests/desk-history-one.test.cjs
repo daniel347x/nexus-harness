@@ -5,7 +5,7 @@ const source = fs.readFileSync(path.join(__dirname, '../static/desk-history.js')
 const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/desk/history.json'), 'utf8'));
 const copy = value => JSON.parse(JSON.stringify(value));
 function model() {
-  const win = {console}; vm.createContext(win); vm.runInContext(source, win);
+  const win = {console}; require('./_app_metadata_fixture.cjs').inject(win); vm.createContext(win); vm.runInContext(source, win);
   const calls = [], pending = [];
   const m = win.opcDeskHistory.createModel({transport: body => new Promise(resolve => { calls.push(copy(body)); pending.push(resolve); })});
   const answer = (i, records = fixture.rulings, status = 200) => pending[i]({status, data: {...fixture, rulings: records, ok: status === 200}});
@@ -34,4 +34,17 @@ test('One without an id reads nothing; a missing id never falls back to All', as
   assert.equal((await read).found, false);
   assert.deepEqual(copy(m.shown().rulings), []);
   assert.deepEqual(calls, [{id: 'DR-20271231-1000', refresh: false}]);
+});
+
+test('ruling IDs use the injected grammar dynamically, including the H19 minimum and unbounded width', () => {
+  const metadata = {identities: {memory: {patterns: {DR: '^DR-\\d{8}-\\d{3,}$'}}}};
+  const win = {opcAppMetadata: {get: () => metadata}};
+  vm.runInNewContext(source, win);
+  const {rulingId} = win.opcDeskHistory;
+  assert.equal(rulingId('DR-20261211-1234'), 'DR-20261211-1234');
+  assert.equal(rulingId('DR-20261211-123456789'), 'DR-20261211-123456789');
+  assert.equal(rulingId('DR-20261211-12'), '');
+  metadata.identities.memory.patterns.DR = '^DECISION-[0-9]{4}$';
+  assert.equal(rulingId('decision-1234'), 'DECISION-1234');
+  assert.equal(rulingId('DR-20261211-1234'), '');
 });
