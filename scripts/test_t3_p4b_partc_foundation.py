@@ -371,17 +371,19 @@ def test_migration_explicit_directory_isolated_from_host_and_non_directory_refus
             cards_migrate.migrate(fresh, cards_dir=path, apply=True)
 
 
-def test_migration_result_seal_owed_and_report_card_links_are_atomic_and_idempotent(tmp_path):
+def test_migration_result_seal_owed_and_report_card_links_are_atomic_and_idempotent(tmp_path, monkeypatch):
     folder = _card_dir(tmp_path, seal_request=SEAL, result={"state": "done", "text": "Done", "report": R,
                                                          "no_report": " Optional reason "},
                        reports={"items": [{"id": "REP101"}, {"id": "OLD101"}]})
     repo = tmp_path / "nexus-data"
     artifact = _artifact(repo)
     with Store.memory() as fresh:
+        opened = _no_prog_transaction(monkeypatch, fresh)
         summary = cards_migrate.migrate(
             fresh, cards_dir=folder, reports_source={"nodes": [_node()], "repo_dir": str(repo)},
             apply=True, verify=True, now=T0)
         assert summary["cards"] == summary["owed"] == summary["reports"] == 1
+        assert opened == ["prog"]
         card = cards.CardsStore.get_card(fresh, P)
         assert card["result_report_ap"] == R and card["result_no_report_reason"] == "Optional reason"
         assert card["seal_request"] == {"why": "Ready to seal", "at": float(T0), "by": "conductor"}
@@ -394,6 +396,28 @@ def test_migration_result_seal_owed_and_report_card_links_are_atomic_and_idempot
                               apply=True, verify=True, now=T0 + 1)
         assert fresh.read("SELECT COUNT(*) FROM prog_report_briefs")[0][0] == 2
         assert fresh.read("SELECT COUNT(*) FROM prog_owed_owners")[0][0] == 1
+
+
+def test_migration_rolls_back_cards_reports_children_events_and_cutover_together(tmp_path, monkeypatch):
+    folder = _card_dir(tmp_path, seal_request=SEAL)
+    repo = tmp_path / "nexus-data"
+    _artifact(repo)
+    original = cards_migrate._write_report
+
+    def interrupted(tx, record):
+        original(tx, record)
+        raise RuntimeError("Simulated interruption before the cutover stamp")
+
+    monkeypatch.setattr(cards_migrate, "_write_report", interrupted)
+    with Store.memory() as fresh:
+        with pytest.raises(RuntimeError, match="Simulated interruption"):
+            cards_migrate.migrate(fresh, cards_dir=folder, reports_source={"nodes": [_node()], "repo_dir": repo},
+                                  apply=True, now=T0)
+        for table in ("prog_cards", "prog_owed", "prog_owed_owners", "prog_reports",
+                      "prog_report_links", "prog_report_briefs"):
+            assert fresh.read("SELECT COUNT(*) FROM " + table)[0][0] == 0
+        assert not cards.CardsStore.is_migrated(fresh)
+        assert _events(fresh) == 0
 
 
 @pytest.mark.parametrize("layout", ["programs", "quick", "docks", "reports"])
@@ -435,6 +459,19 @@ def test_migration_unlanded_and_missing_created_at_use_only_recorded_stamps(tmp_
             assert record["briefs"][0]["opened_at"] == expected
             assert record["briefs"][0]["opened_by"] == (None if landed else "opener")
             assert record["state"] == ("landed" if landed else "writing")
+
+
+def test_migration_summer_stamps_and_omitted_openers_remain_non_fabricating(tmp_path):
+    folder = _card_dir(tmp_path)
+    node = _node(landed=False, created=False)
+    node["note"] = node["note"].replace("2026-12-01 08:00", "2026-07-01 08:00").replace(
+        " · opened by opener", "").replace("2026-12-02 10:00 · opened by next opener", "2026-07-02 10:00")
+    with Store.memory() as fresh:
+        cards_migrate.migrate(fresh, cards_dir=folder, reports_source=[node], apply=True, now=T0)
+        report = reports.ReportsStore.get_report(fresh, R)
+        assert report["created_at"] == 1782907200.0  # July 1 at 12:00 UTC, not a fixed winter offset.
+        assert report["briefs"][0]["opened_by"] is report["briefs"][1]["opened_by"] is None
+        assert report["briefs"][1]["opened_at"] == _eastern("2026-07-02 10:00")
 
 
 def test_migration_completed_filter_and_explicit_json_snapshot(tmp_path):

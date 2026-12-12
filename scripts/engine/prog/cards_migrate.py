@@ -321,7 +321,7 @@ def _write_card(tx: Any, record: Mapping[str, Any], stamp: float) -> None:
 _EASTERN = ZoneInfo("America/New_York")
 _STAMP = r"\d{4}-\d\d-\d\d \d\d:\d\d"
 _REPORT_WRITING = re.compile(
-    rf"\*\*HTML report\*\* · being written since (?P<since>{_STAMP}) · opened by (?P<opener>.+?)"
+    rf"\*\*HTML report\*\* · being written since (?P<since>{_STAMP})(?: · opened by (?P<opener>.+?))?"
     r" · trigger: (?P<trigger>[a-z_]+)")
 _REPORT_LANDED = re.compile(
     rf"\*\*HTML report\*\* · landed (?P<landed>{_STAMP}) · written by (?P<writer>.+?)"
@@ -446,7 +446,7 @@ def _report_record(node: Mapping[str, Any], *, repo_dir: Path | None) -> dict[st
         if head is None:
             raise ProgInvalidRecord(f"{handle}: malformed HTML report head")
         since = _report_stamp(head["since"], f"{handle} being written since")
-        opener = cards._required_text(head["opener"], "opened_by")
+        opener = _text_or_none(head["opener"], "opened_by")
     trigger = cards._choice(head["trigger"], "trigger_kind", reports.TRIGGER_KINDS)
     created = node.get("createdAt")
     if created is not None:
