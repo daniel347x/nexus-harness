@@ -33,7 +33,6 @@ KEEP_NIGHTS = 30
 UTC = timezone.utc
 HERE = Path(__file__).resolve().parent
 LAUNCHER = HERE / "oc.sh"
-PROGRAM = re.compile(r"(?:^|\s)#prog-root(?:\s|$)")
 INBOX_LOG = re.compile(r"^📜\s*Inbox log\s*·\s*\d{4}-\d{2}-\d{2}(?:\s+#\S+)*$")
 NIGHT_FILE = re.compile(r"^\d{4}-\d{2}-\d{2}\.(?:json\.gz|json|txt)$")
 # This is oc_steer.ARCHIVE_CAP, reused by the archive notice transport. Leave
@@ -54,8 +53,10 @@ def title(row):
 
 
 def handle(key, name):
-    found = re.match(r"^\[ap:([A-Za-z0-9]+)\]", plain(name))
-    return f"[ap:{found[1]}]" if found else key[:8]
+    """The node's own leading AP in its canonical spelling, else its short handle."""
+    import anchor_ids
+    found = anchor_ids.leading_ap(plain(name))
+    return f"[ap:{found[1].upper()}]" if found else key[:8]
 
 
 def at(value):
@@ -90,11 +91,13 @@ def read_json(path):
 #   id=oc-wfsize@measure_records,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Count exact UTF-8 name plus note bytes including completed nodes. Assign nearest-program ownership without double counting nested programs and retain pure seal-reader root facts plus Manager Session block sizes for the census. No cards live status requests or note payloads are retained.,
+#   comment=Count exact UTF-8 name plus note bytes including completed nodes. Assign nearest-program ownership without double counting nested programs, with the program-root tag read from record_kinds (never a literal), and retain pure seal-reader root facts plus Manager Session block sizes for the census. No cards live status requests or note payloads are retained.,
 # ]
 def measure_records(nodes):
     """Linear byte accounting and pure root facts; no card reads, runtime probes or retained note bodies."""
     from oc_seal_status import parse_root
+    from record_kinds import program_root_tag
+    program_root = re.compile(rf"(?:^|\s)#{re.escape(program_root_tag())}(?:\s|$)")
     rows = {row["id"]: row for row in nodes}
     sizes = {}
     programs = {}
@@ -105,7 +108,7 @@ def measure_records(nodes):
         if not isinstance(name, str) or not isinstance(note, str):
             raise ValueError(f"Node {key} has a non-text name or note")
         sizes[key] = len(name.encode("utf-8")) + len(note.encode("utf-8"))
-        if PROGRAM.search(plain(name)):
+        if program_root.search(plain(name)):
             parsed = parse_root(note)
             quick = parsed.get("quick_state")
             facts = {k: parsed.get(k) for k in ("program", "kind", "pointer")}
@@ -155,8 +158,8 @@ def measure_records(nodes):
 # ]
 def manager_session_blocks(rows, sizes):
     """A disjoint block inventory, not a second definition of which sessions may be archived."""
+    import manager_session_ids
     from oc_common import MANAGER_SESSIONS_DOCK
-    from oc_carry_forward import session_of
     from oc_archive_inventory import title as archive_title
     if MANAGER_SESSIONS_DOCK not in rows:
         return []
@@ -181,8 +184,8 @@ def manager_session_blocks(rows, sizes):
         block = blocks.setdefault(owner, {"id": owner, "handle": handle(owner, name), "title": name,
                                           "bytes": 0, "newest_session": None})
         block["bytes"] += sizes[key]
-        if session := session_of(archive_title(row)):
-            block["newest_session"] = max(block["newest_session"] or 0, int(session[0]))
+        if session := manager_session_ids.extract_from_dock_name(archive_title(row)):
+            block["newest_session"] = max(block["newest_session"] or 0, session.ordinal)
     return [block for block in blocks.values() if block["newest_session"] is not None]
 
 
@@ -410,28 +413,36 @@ def notice_path(folder, day):
 
 
 def retain_notice(folder, day, text, report_path):
+    """Retain one size notice through the one notice writer: schema, frozen Mail key and delivery block included."""
+    import oc_archive_schedule
     path = notice_path(folder, day)
-    write_json(path, {"kind": "workflowy_size", "day": day, "report": str(report_path),
-                      "text": notice_message(text, report_path)})
+    oc_archive_schedule.write_notice(path, {"kind": "workflowy_size", "notice_kind": "workflowy_size", "day": day,
+                                            "report": str(report_path),
+                                            "text": notice_message(text, report_path)})
     return path
 
 
 def prune(folder, notices, today):
-    """Thirty calendar nights; undelivered reports and notices wait for a Manager."""
+    """Thirty calendar nights; a notice still owing the Manager keeps its report pair and is never removed."""
+    import oc_archive_schedule
     cutoff = (today - timedelta(days=KEEP_NIGHTS - 1)).isoformat()
-    for child in ("nights", "reports"):
-        for path in (folder / child).glob("*"):
-            if not NIGHT_FILE.fullmatch(path.name) or path.name[:10] >= cutoff:
-                continue
+    nights = [path for child in ("nights", "reports") for path in (folder / child).glob("*")
+              if NIGHT_FILE.fullmatch(path.name) and path.name[:10] < cutoff]
+    notices_folder = notices / "notices"
+    expired = [path for path in notices_folder.glob("*-wfsize.json") if path.name[:10] < cutoff]
+    if not nights and not expired:
+        return  # nothing expires tonight: no lock, and no notices directory for a quiet night
+    with oc_archive_schedule.notices_lock(notices_folder):
+        for path in nights:
             notice = notice_path(notices, path.name[:10])
-            if notice.exists() and not (notice.with_suffix(".admitted").exists() or notice.with_suffix(".seen").exists()):
+            if notice.exists() and oc_archive_schedule.pending(notice):
                 continue
-            path.unlink()
-    for path in (notices / "notices").glob("*-wfsize.json"):
-        if path.name[:10] < cutoff and (path.with_suffix(".admitted").exists() or path.with_suffix(".seen").exists()):
-            for suffix in (".admitted", ".seen", ".dispatched"):
-                path.with_suffix(suffix).unlink(missing_ok=True)
-            path.unlink()
+            path.unlink(missing_ok=True)
+        for path in expired:
+            if path.is_file() and not oc_archive_schedule.pending(path):
+                for suffix in (".admitted", ".seen", ".dispatched"):
+                    path.with_suffix(suffix).unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
 
 
 # @beacon[
@@ -495,7 +506,7 @@ def failure(folder, notices, now, error, *, extra_lines=()):
 #   id=oc-wfsize@run_nightly,
 #   slice_labels=opc-workflowy-size,
 #   kind=ast,
-#   comment=Measure the text cache and compare against one named previous-night base, keeping it on same-day reruns. Retain thirty nights and publish the base total additions removals net and explicit rebaseline in reports and status; a missing unreadable or reset state starts a labelled baseline. Relay findings still share the existing notice and no size failure stops the archive run.,
+#   comment=Measure the text cache and compare against one named previous-night base, keeping it on same-day reruns. Retain thirty nights and publish the base total additions removals net and explicit rebaseline in reports and status; a missing unreadable or reset state starts a labelled baseline. Relay findings still share the one retained notice, delivered through the shared Mail commit, and no size failure stops the archive run.,
 # ]
 def run_nightly(folder, notices, now, *, runtime=None, deliver=None):
     """Publish an auditable nightly comparison and isolate relay and size failures from archiving."""
@@ -575,11 +586,12 @@ def status(folder=None, now=None):
 
 
 def deliver_notice(path):
-    """Only the existing archive route sends; it uses its local-only directory mode for these notices."""
-    command = ["/bin/bash", str(LAUNCHER), "archive_schedule", "--deliver-size", str(path)]
-    done = subprocess.run(command, timeout=240, check=False)
-    if done.returncode:
+    """Only the one shared archive Mail commit sends; a failed commit leaves the notice pending for the next tick."""
+    import oc_archive_schedule
+    code = oc_archive_schedule.commit_notice_to_mail(Path(path))
+    if code:
         print(f"Workflowy size notice is waiting for the next Manager: {path}", file=sys.stderr)
+    return code
 
 
 def dry_run_text(current, report, *, show_all=False):
