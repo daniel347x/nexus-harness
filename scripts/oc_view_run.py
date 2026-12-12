@@ -3015,10 +3015,11 @@ def show_asked(handle, *, since=None, limit=None, json_mode=False, root=None) ->
 #   id=oc-view-run@show_answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=oc.sh view --answer RUN resolves only through indexed Room.boom_answer with optional program scope and off-snapshot SHA-256 verification. No disk search, canonical-program fallback or StoreError swallow remains; typed migration/store/content failures propagate, a missing answer exits 1 and may name its in-flight Room run, and verified questions keep the existing exact text, display guard and keep-under presentation.,
+#   comment=oc.sh view --answer RUN resolves only through indexed Room.boom_answer with optional program scope and off-snapshot SHA-256 verification. Store.reader open failures, including corrupt SQLite files, become typed store_unavailable errors. No disk search, canonical-program fallback or StoreError swallow remains; migration/content failures propagate, a missing answer exits 1 and may name its in-flight Room run, and verified questions keep their exact text, display guard and keep-under presentation.,
 # ]
 def show_answer(run_id, *, program=None, keep_under=None, json_mode=False, root=None, keeper=None) -> int:
     """One indexed, verified answer; exit 1 on a miss, typed failure on unreadable or unverified state."""
+    import sqlite3
     import sys
     from oc_view_cache import Cache, ROOT, answer_header, answer_size
     from engine.prog.boom import BoomAnswerError, BoomNotMigrated
@@ -3031,7 +3032,7 @@ def show_answer(run_id, *, program=None, keep_under=None, json_mode=False, root=
                        else None)
     except BoomNotMigrated:
         raise
-    except StoreError as error:
+    except (StoreError, sqlite3.Error, OSError) as error:
         raise BoomAnswerError("store_unavailable", str(error)) from error
     if not result.get("ok"):
         error = result.get("error") or {}
