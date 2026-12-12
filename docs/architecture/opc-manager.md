@@ -15,8 +15,8 @@ flowchart TD
     UI["Desktop and phone: New Manager or new sub-session"]
     Route["Handler._claude_launch_route"]
     Launch["claude_launch.launch_manager: UUID, name and typed Manager number"]
-    Prompt["compose_manager_prompt: shared Manager doctrine and Claude overlay"]
-    NeonPrompt["compose_agy_manager_prompt: same doctrine, native appended overlay"]
+    Prompt["compose_manager_prompt → prompt_composer.compose('claude_manager'):<br/>shared Manager doctrine and Claude-native slots"]
+    NeonPrompt["compose_agy_manager_prompt → prompt_composer.compose('agy_manager'):<br/>same doctrine, Antigravity-native slots"]
     CC["Claude host: Manager, cc-UUID"]
     OC["OpenCodeManagers: Manager, ses_ID"]
     Native["Antigravity Runtime: Manager or worker, agy-UUID"]
@@ -71,6 +71,14 @@ flowchart TD
     Cut -->|"Proved parent delivery stays provenance-only"| ACP
     Cut -->|"Unproved, compacted or lost continuity"| Unknown
 ```
+
+Manager prompts are single-sourced: `agents/prompts/manager.md` (plus `manager_gpt/`) is
+assembled by `prompt_composer` through the `claude_manager`, `agy_manager` and
+`opencode_manager*` profiles in `config/prompt_slots.toml`, and
+`agent_catalog.render_opencode_agent_md` renders the OpenCode bodies for installation.
+`config/agents.toml` owns all 146 agent definitions; `config/models.json` owns model
+choices and capabilities, including the browser's `GET /api/app/metadata` `models` projection.
+See [opc-agents-prompts.md](opc-agents-prompts.md).
 
 ## Owners and interfaces
 

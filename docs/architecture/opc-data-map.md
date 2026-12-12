@@ -521,6 +521,14 @@ flowchart LR
 | Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
 | Decisions | `engine.sqlite3` `dk_decisions`, `dk_counters`, `dk_handover_watermarks` | one decision / counter / handover watermark | truth | `engine.dk.Docket`, `oc_desk`, `oc_inbox_agent`, `oc_room`, `Keeper` |
 
+**Configuration stores.** Model, agent and prompt definitions are repository configuration
+truth, not runtime state: `config/models.json` (read by `scripts/model_catalog.py`,
+`plugins/companion-schema.ts` and `scripts/agent_catalog.py`), `config/agents.toml` (146
+agents, read by `scripts/agent_catalog.py`), and `config/prompt_slots.toml` with
+`agents/prompts/**` (read by `scripts/prompt_composer.py`). No per-runtime copy is
+authoritative; the browser reads the model descriptors through `GET /api/app/metadata`
+under `models`. See [opc-agents-prompts.md](opc-agents-prompts.md).
+
 ## 5. What the slices select
 
 - **`opc-data-map` (23 entry points):** `engine.store.Store`, `Meta.step`, `engine.seats.tenures.bind`,

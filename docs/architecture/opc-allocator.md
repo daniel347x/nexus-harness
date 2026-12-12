@@ -4,7 +4,9 @@
 choice; also the deterministic look engine) and `opc-allocator-agent` (the standing
 allocator role and its scripts). Related: `opc-neon-usage`
 ([diagram](opc-neon-usage.md)) for Neon's quota evidence, `opc-stores`
-([diagram](opc-stores.md)) for the usage ledger the meters read.
+([diagram](opc-stores.md)) for the usage ledger the meters read, and
+[agents and prompts](opc-agents-prompts.md) for the one agent catalog behind the
+compiled seat map.
 
 **Scope:** how the harness decides which subscription a new seat runs on and when a
 program is throttled, as the code runs today. Two halves exist in the code: the
@@ -96,6 +98,6 @@ on malformed active YAML; steady-state readers never call it. See
 |---|---|---|
 | `oc_posture` | usage ledger, logins, spend, the status page | stdout only |
 | `oc_allocator_queue` | Dan's status page, Dan-rules steers | that page's entries (one writer) |
-| `oc_allocator_statements` / `oc_allocator_compile` | statements, demand and ladders pages, agent files, `config/allocator-providers.json` | `settings.json`, `statements.json` (last good) |
+| `oc_allocator_statements` / `oc_allocator_compile` | statements, demand and ladders pages, `config/agents.toml` via `agent_catalog`, `config/allocator-providers.json` | `settings.json`, `statements.json` (last good) |
 | `oc_seat_posture` | posture output, ladder page or compiled ladder cache, `Room.allocator` | the chosen agent; no closure cache |
 | `oc_allocator_loop` (when run) | statements, ledger, prices, Room execution | `alloc_*` through `Allocator`, planning `state.json`, journal, display mirrors |
