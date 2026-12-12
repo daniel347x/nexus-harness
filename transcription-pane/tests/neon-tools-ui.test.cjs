@@ -10,7 +10,6 @@ const vm = require('node:vm');
 const STATIC = path.join(__dirname, '../static');
 const SHARED = path.join(__dirname, '../../chrome-extension/codenomad-session-watcher');
 
-const convRow = require(path.join(STATIC, 'conversation-row.js'));
 const convReader = require(path.join(STATIC, 'conversation-reader.js'));
 const seenCtx = vm.createContext({ Object, Array, Map, Set, Number, String, Boolean, Math, Date, RegExp });
 seenCtx.globalThis = seenCtx;
@@ -31,99 +30,6 @@ function neonEvent(patch = {}) {
     ...patch,
   };
 }
-
-test('conversation-row folds identified BEGIN TOOL RESULT DATA frames silently while keeping ordinary metadata flagged', () => {
-  const btrd = neonEvent({
-    seq: 3, uuid: 'uuid-3', recordRef: 'rec_3',
-    kind: 'metadata', isMeta: true, originKind: 'USER_INPUT', nativeSource: 'SYSTEM_SDK',
-    text: '', textBytes: 0, toolResults: 1,
-    semanticKind: 'meta', prose: { availability: 'stored', hasProse: false },
-  });
-  const projected = convRow.projectEvent(btrd, agyDescriptor);
-  assert.equal(projected.empty, true);
-  assert.equal(projected.display.silent, true, 'identified BEGIN TOOL RESULT DATA frame must fold silently on desktop');
-  assert.equal(projected.prose.hasProse, false);
-  assert.equal(projected.round.content, false);
-  assert.equal(projected.semanticKind, 'meta');
-
-  // Ordinary empty metadata (no toolResults or toolResults: 0) must remain a visible flag, not silent.
-  for (const extra of [{}, { toolResults: 0 }]) {
-    const ordinary = convRow.projectEvent(neonEvent({
-      seq: 4, uuid: 'uuid-4', recordRef: 'rec_4',
-      kind: 'metadata', isMeta: true, originKind: 'SYSTEM_MESSAGE',
-      text: '', textBytes: 0, semanticKind: 'meta',
-      prose: { availability: 'stored', hasProse: false }, ...extra,
-    }), agyDescriptor);
-    assert.equal(ordinary.empty, true);
-    assert.equal(ordinary.display.silent, false);
-  }
-
-  // Non-frame metadata with visible text keeps its prose-free metadata display (not empty, not silent).
-  const nonFrame = convRow.projectEvent(neonEvent({
-    seq: 5, uuid: 'uuid-5', recordRef: 'rec_5',
-    kind: 'metadata', isMeta: true, originKind: 'SYSTEM_MESSAGE',
-    text: 'Background task finished.', textBytes: 25,
-    semanticKind: 'meta', prose: { availability: 'stored', hasProse: false },
-  }), agyDescriptor);
-  assert.equal(nonFrame.empty, false);
-  assert.equal(nonFrame.display.silent, false);
-});
-
-test('multi-chunk BEGIN TOOL RESULT DATA burst plus tool calls never pollutes rounds list (seen-latest.js)', () => {
-  const toolCall = {
-    id: 'agy-step-2', block: 0, callRef: 'call_2', name: 'mcp_workflowy_node',
-    status: 'stored', inputBytes: 64, outputBytes: 120000,
-    star: { key: 'item:antigravity:agy-00000000-0000-0000-0000-000000000001@uuid-2/agy-step-2', ref: 'r2' },
-  };
-  const events = [
-    neonEvent({ seq: 0, uuid: 'u0', recordRef: 'r0', kind: 'user', text: 'Check the node.', textBytes: 15,
-      semanticKind: 'user', prose: { availability: 'stored', hasProse: true },
-      star: { key: 'item:antigravity:agy-00000000-0000-0000-0000-000000000001@u0', ref: 'r0' } }),
-    neonEvent({ seq: 1, uuid: 'u1', recordRef: 'r1', kind: 'assistant', text: 'Reading now.', textBytes: 12,
-      semanticKind: 'assistant', prose: { availability: 'stored', hasProse: true },
-      star: { key: 'item:antigravity:agy-00000000-0000-0000-0000-000000000001@u1', ref: 'r1' } }),
-    neonEvent({ seq: 2, uuid: 'u2', recordRef: 'r2', kind: 'assistant', calls: [toolCall],
-      semanticKind: 'toolCarrier', prose: { availability: 'stored', hasProse: false } }),
-  ];
-  for (let i = 0; i < 20; i++) {
-    events.push(neonEvent({
-      seq: 3 + i, uuid: `u-btrd-${i}`, recordRef: `r-btrd-${i}`,
-      kind: 'metadata', isMeta: true, originKind: 'USER_INPUT', nativeSource: 'SYSTEM_SDK',
-      text: '', textBytes: 0, toolResults: 1, semanticKind: 'meta',
-      prose: { availability: 'stored', hasProse: false },
-    }));
-  }
-  events.push(neonEvent({ seq: 23, uuid: 'u23', recordRef: 'r23', kind: 'assistant',
-    text: 'All 20 chunks verified and complete.', textBytes: 36,
-    semanticKind: 'assistant', prose: { availability: 'stored', hasProse: true },
-    star: { key: 'item:antigravity:agy-00000000-0000-0000-0000-000000000001@u23', ref: 'r23' } }));
-
-  const projected = events.map(e => convRow.projectEvent(e, agyDescriptor));
-  assert.equal(projected[2].semanticKind, 'toolCarrier');
-  assert.equal(projected[2].display.role, 'toolCarrier');
-  assert.equal(projected[2].display.silent, false);
-  for (let i = 3; i < 23; i++) {
-    assert.equal(projected[i].empty, true);
-    assert.equal(projected[i].display.silent, true);
-  }
-  const roundItems = projected.map((f, idx) => ({
-    ...f.round,
-    seq: events[idx].seq,
-    shown: !f.display.silent,
-    semanticKind: f.semanticKind,
-    hasProse: f.prose.hasProse,
-  }));
-  const win = { IntersectionObserver: class { observe() {} }, frameElement: null };
-  const doc = { hidden: false, defaultView: win };
-  const viewport = { ownerDocument: doc, getClientRects: () => [{}] };
-  const tracker = seenLatest.create(viewport);
-  const res = tracker.rounds('neon-conv', roundItems, { epoch: 'agy1_abc', history: 'claude', end: true });
-  assert.equal(res.rounds.length, 2, 'only the two genuine assistant prose turns become rounds');
-  assert.deepEqual(Array.from(res.rounds, r => r.info.reply.uuid), ['u1', 'u23']);
-  assert.equal(res.rounds[1].info.tools, 1, 'tool call count on the second round reflects the single tool step, not 20 data chunks');
-  const unread = seenLatest.unread(roundItems, { history: 'claude', reads: { isRead: () => false } });
-  assert.equal(unread, 2, 'unread rounds count excludes tool-carrier rows and all 20 folded BTRD frames');
-});
 
 test('phone /m conversation-reader accepts Neon /api/claude/tool-record snapshot with backend=antigravity', () => {
   const snap = {

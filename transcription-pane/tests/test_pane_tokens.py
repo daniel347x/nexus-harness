@@ -1185,7 +1185,6 @@ def test_the_browser_burn_fixture_is_this_modules_own_answers(ledger, monkeypatc
 
 # ------------------------------------------------------------------------------------------------ the Running list's gauges
 
-GAUGES_FIXTURE = FIXTURE.with_name('gauges.json')
 D = 86400.0
 INBOX19, INBOX18, ALLOC, HELPJOB, QUIET, ANCIENT = 'ses_inbox19', 'ses_inbox18', 'cc-alloc13', 'ses_helpjob', 'cc-quiet', 'cc-ancient'
 OLD_PROGRAM, ANCIENT_PROGRAM = '[ap:OLDPRG]', '[ap:ANCNTP]'
@@ -1376,29 +1375,6 @@ def test_gauges_take_a_window_and_a_bucket_only_and_are_kept_by_build_like_any_a
     assert code == 400 and 'gauges takes a window and a bucket only' in payload['error']
 
 
-def test_the_browser_gauges_fixture_is_this_modules_own_answers(ledger):
-    """tests/running-gauges.html and running-gauges.test.cjs draw from these: pane_tokens' own gauges answers for the
-    synthetic ledger with add_running's sessions, one per range the list offers, and the day's again after another build.
-    OC_WRITE_TOKENS_FIXTURE=1 writes the file again."""
-    add_running(ledger)
-    ranges = {'1h': (H, 300), '6h': (6 * H, 900), '24h': (D, 3600), '7d': (7 * D, 21600), '30d': (30 * D, 86400)}
-    answers = {name: gauges(ledger, last=last, bucket=bucket) for name, (last, bucket) in ranges.items()}
-    assert [answers[name]['bucket']['count'] for name in ranges] == [12, 24, 24, 28, 31]
-    with closing(sqlite3.connect(ledger)) as db:                  # another build lands: one more round trip of the full program's Conductor
-        db.execute("INSERT INTO calls(id, session_id, timestamp, provider, model, input_uncached, cache_read, cache_write, output, usage_known, "
-                   "model_start, model_end) VALUES ('later', 'cond', ?, 'anthropic', 'claude-opus-5-5', 500, 900000, 4000, 700, 1, ?, ?)",
-                   (T0 + 3 * H + 600, T0 + 3 * H + 590, T0 + 3 * H + 602))
-        db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (2, ?, ?, ?, ?)',
-                   (T0 + 3 * H + 900, T0 + 3 * H + 930, T0, T0 + 3 * H + 900))
-        db.commit()
-    answers['24h-next'] = gauges(ledger, last=D, bucket=3600)
-    assert answers['24h-next']['asOf'] == T0 + 3 * H + 900 and answers['24h-next']['gauges']['programs'][FULL]['tokens'] == answers['24h']['gauges']['programs'][FULL]['tokens'] + 905200
-    answers = json.loads(json.dumps(answers))
-    if os.environ.get('OC_WRITE_TOKENS_FIXTURE'):
-        GAUGES_FIXTURE.write_text(json.dumps(answers, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
-    assert json.loads(GAUGES_FIXTURE.read_text(encoding='utf-8')) == answers
-
-
 # ------------------------------------------------------------------------------------------------ a finished program's ranges
 
 # The Running list's finished entries carry when each program stopped (endedAt), and a gauge for one asks for the fixed
@@ -1408,7 +1384,6 @@ FINISHED_ENDS = {'full': (FULL, T0 + 2 * H), 'quick': (QUICK, T0 + H)}
 GAUGE_RANGES = {'1h': (H, 300), '6h': (6 * H, 900), '24h': (D, 3600), '7d': (7 * D, 21600), '30d': (30 * D, 86400)}
 PROGRAM_SESSIONS = {FULL: {'cond', 'impl21', 'help21', 'rem', 'impl24', 'ta', 'recon', 'odd'},
                     QUICK: {'qcond', 'qw', 'cc-fork1'}}
-FINISHED_FIXTURE = FIXTURE.with_name('gauges-finished.json')
 
 
 def gauge_calls(window):
@@ -1521,23 +1496,3 @@ def test_fixed_gauges_windows_are_kept_apart_and_the_running_answer_is_unchanged
     assert again['gauges']['total']['trips'] == gauge_calls(ALL)
     assert full['gauges']['programs'][FULL]['trips'] < again['gauges']['programs'][FULL]['trips']   # c4, c5, i3 and n2 come later
     assert quick['gauges']['programs'][QUICK]['trips'] < again['gauges']['programs'][QUICK]['trips']   # q2 and w1 come later
-
-
-def test_the_browser_finished_gauges_fixture_is_this_modules_own_answers(ledger):
-    """tests/running-gauges.test.cjs draws a finished program's ranges from this: pane_tokens' own gauges answers for the
-    synthetic ledger with add_running's sessions, one set per program, each window ending at that program's endedAt, not
-    at the build's asOf, and before another build lands. OC_WRITE_TOKENS_FIXTURE=1 writes the file again."""
-    add_running(ledger)
-    fixture = {key: {'program': program, 'end': end,
-                     'answers': {name: finished_gauges(ledger, end, span, bucket)
-                                 for name, (span, bucket) in GAUGE_RANGES.items()}}
-               for key, (program, end) in FINISHED_ENDS.items()}
-    assert (fixture['full']['end'], fixture['quick']['end']) == (T0 + 2 * H, T0 + H)
-    assert all(answer['window']['to'] == entry['end'] < answer['asOf'] == T0 + 3 * H
-               for entry in fixture.values() for answer in entry['answers'].values())
-    assert fixture['full']['answers']['1h']['gauges']['programs'][FULL]['trips'] == 5     # i3, c4, c5 and n2 come later
-    assert fixture['quick']['answers']['1h']['gauges']['programs'][QUICK]['trips'] == 1    # q2 and w1 come later
-    fixture = json.loads(json.dumps(fixture))
-    if os.environ.get('OC_WRITE_TOKENS_FIXTURE'):
-        FINISHED_FIXTURE.write_text(json.dumps(fixture, sort_keys=True, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
-    assert json.loads(FINISHED_FIXTURE.read_text(encoding='utf-8')) == fixture

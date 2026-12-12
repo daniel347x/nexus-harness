@@ -2458,7 +2458,7 @@
     const desktop=await mountConversationShell({device:'desktop',id:'desktop-A',reader});
     const phone=await mountConversationShell({device:'phone',id:'phone-A',reader,programs:true});
     check('actual desktop sessions frame has its actual same-origin editor as direct parent',desktop.w.frameElement.id==='claude-sessions-frame'&&desktop.w.parent===desktop.editor.w&&desktop.w.origin===desktop.editor.w.origin);
-    check('actual phone Programs frame uses the shared actual sidebar',!!phone.d.getElementById('m-programs-frame')?.contentWindow.opcSidebar);
+    check('actual phone page direct-mounts the shared V2 Programs pane',!!phone.d.getElementById('m-programs-host'));
     for(const source of H.SOURCES){
       const trace=traceFile.common.map(action=>({...action,source}));
       const fixture=reader.datasets.get(source);

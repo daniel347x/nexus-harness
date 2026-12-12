@@ -1089,28 +1089,36 @@
       callbacks.onJumpLatest?.({ sessionId: state.sessionId });
     };
 
+    const applySessionTurnsSnapshot = (sid, turns) => {
+      if (!turns || !state.data || !Array.isArray(state.data.items)) return;
+      const prefix = sid ? `turn:${sid}@` : null;
+      for (const it of state.data.items) {
+        if (!it || !it.subject) continue;
+        if (turns[it.subject]) {
+          it.tags = [...(turns[it.subject].tags || [])];
+          it.starred = !!turns[it.subject].starred;
+        } else if (sid && (it.session_id === sid || (prefix && it.subject.startsWith(prefix)))) {
+          it.tags = [];
+          it.starred = false;
+        }
+      }
+    };
+
     const unsubMarks = marksClient.subscribe(ev => {
       if (state.destroyed) return;
       if (ev.type === 'availability') {
         if (ev.unavailable) setBanner(ev.message || M.UNAVAIL_MSG);
         else setBanner('');
-      } else if (ev.type === 'session_marks' && ev.data?.turns && state.data && Array.isArray(state.data.items)) {
-        for (const it of state.data.items) {
-          if (it && it.subject && ev.data.turns[it.subject]) {
-            it.tags = [...(ev.data.turns[it.subject].tags || [])];
-            it.starred = !!ev.data.turns[it.subject].starred;
-          }
-        }
+      } else if (ev.type === 'session_marks' && ev.data?.turns) {
+        applySessionTurnsSnapshot(ev.sessionId || ev.data.session_id || null, ev.data.turns);
         marksClient.refreshTagPopover();
       } else if (ev.type === 'marks') {
-        if (ev.result?.session_marks?.turns && state.data && Array.isArray(state.data.items)) {
-          const turns = ev.result.session_marks.turns;
-          for (const it of state.data.items) {
-            if (it && it.subject && turns[it.subject]) {
-              it.tags = [...(turns[it.subject].tags || [])];
-              it.starred = !!turns[it.subject].starred;
-            }
-          }
+        if (ev.result?.session_marks?.turns) {
+          applySessionTurnsSnapshot(
+            ev.result.session_marks.session_id || ev.sessionId || null,
+            ev.result.session_marks.turns,
+          );
+          marksClient.refreshTagPopover();
         }
         void poll(true);
       }

@@ -46,10 +46,9 @@ const K = {
   // A bad journal's export-and-clear: the exported copy (when it fits) and the recorded disposition.
   claudeJournalQuarantine: 'pane_claude_journal_quarantine_v1',
   claudeJournalDisposition: 'pane_claude_journal_disposition_v1',
-  // display only: Claude-mode column widths (percent), the Running section's height and the details over the box
+  // display only: Claude-mode column widths (percent) and the details over the box
   mainSplit: 'pane_main_split_v1',
   toolSplit: 'pane_tool_split_v1',
-  runningSplit: 'pane_running_split_v1', // the Running section's height, percent of the dictation column
   dictationDetailsOpen: 'pane_dictation_details_open_v1', // 'true' opens the details over the box (closed by default)
   hiddenPanes: 'pane_hidden_panes_v1', // the header's pane toggles: JSON list of the hidden original panes
   viewPane: 'pane_view_pane_v1', // 📄 View's own toggle: 'shown', else hidden (a layout saved before it has none)
@@ -4819,8 +4818,6 @@ function wire() {
     details.open = ls.get(K.dictationDetailsOpen, 'false') === 'true';
     details.addEventListener?.('toggle', () => { try { ls.set(K.dictationDetailsOpen, String(details.open)); } catch (_) { /* display preference only */ } });
   }
-  // The Running section's height: the bar under it (dragged down, the section grows; the box below takes what is left).
-  columnDivider($('running-divider'), $('editor-main'), '--running-split', K.runningSplit, 16, 4, 60, false, {axis: 'y', pane: $('running-pane')});
   columnDivider($('main-divider'), $('pane-layout'), '--main-split', K.mainSplit, 40, 0, 80);
   columnDivider($('tool-divider'), $('pane-editor'), '--tool-split', K.toolSplit, 45, 20, 85, true);
   for (const button of document.querySelectorAll?.('[data-pane-toggle]') || []) button.onclick = () =>

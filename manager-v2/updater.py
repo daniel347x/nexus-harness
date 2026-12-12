@@ -24,6 +24,8 @@ DEFAULT_CLAUDE_ROOTS = (
 DEFAULT_OPENCODE_DB = Path.home() / ".local/share/opencode/opencode.db"
 DEFAULT_AGY_BRAIN_ROOT = Path.home() / ".gemini/antigravity-cli/brain"
 DEFAULT_AGY_RUNS_ROOT = Path.home() / ".local/state/opencode-companion/claude-headless/antigravity"
+ROOM_SESSIONS_MAX_PAGES = 20
+ROOM_SESSIONS_PAGE_SIZE = 500
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -52,7 +54,7 @@ def _dedupe_roots(roots: tuple[Path, ...]) -> list[Path]:
 #   id=opc-v2@V2Updater,
 #   slice_labels=opc-v2,opc-v2-updater,
 #   kind=ast,
-#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts, realpath-deduplicated Claude JSONL roots with Room-active and LRU-pinned direct-stat watchlist, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl (zero host.sqlite3 reads), and Room (closed per tick, paged Room.sessions, canonical status/turn_live/context/card_summary forwarded directly from Room.programs() with zero N+1 Room calls, archived/sealed excluded, bounded recent Managers via Room.tenures+Room.sessions, plus Room.marks/Room.notes/Room.mark_revisions snapshots refreshed strictly on witness change or reset, Room errors surfaced to health), plus on-demand single-session ingest and atomic daily 30-day archive pruning (cleaning cursors, caches, and reader LRU).,
+#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts, realpath-deduplicated Claude JSONL roots with Room-active and LRU-pinned direct-stat watchlist, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl via manager-v2/parsers.py (zero host.sqlite3 reads), and Room (closed per tick, paged Room.sessions capped at 20x500 rows per state — C11 structural limit because projected resumable state='closed' generations have no hard count bound, guarded with one loud error log and health-visible updater.room_sessions_truncated per-state counter if has_more remains true at the 20-page cap — canonical status/turn_live/context/card_summary forwarded directly from Room.programs() with zero N+1 Room calls, archived/sealed excluded, bounded recent Managers via Room.tenures+Room.sessions, plus Room.marks/Room.notes/Room.mark_revisions snapshots refreshed strictly on witness change or reset, Room errors surfaced to health), plus on-demand single-session ingest and atomic daily 30-day archive pruning (cleaning cursors, caches, and reader LRU).,
 # ]
 class V2Updater:
     def __init__(
@@ -109,6 +111,13 @@ class V2Updater:
         self._room_managers: list[dict[str, Any]] | None = None
         self._room_marks: dict[str, Any] | None = None
         self._room_turn_items: dict[str, Any] | None = None
+        self._room_caps: dict[str, bool] = {
+            "card": False,
+            "program_cards": False,
+            "reports": False,
+            "owed": False,
+            "card_summary": False,
+        }
         self._room_marks_witness: tuple[tuple[str, str], ...] = ()
         self._room_cursor: int = 0
         self._room_initialized: bool = False
@@ -123,6 +132,7 @@ class V2Updater:
         self._last_tick_at: int = 0
         self._last_error: str | None = None
         self._last_prune: dict[str, Any] | None = None
+        self._room_sessions_truncated: dict[str, int] = {}
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -144,6 +154,7 @@ class V2Updater:
 
     def metrics(self) -> dict[str, Any]:
         with self._metrics_lock:
+            truncated = dict(self._room_sessions_truncated)
             return {
                 "tick_seconds": self.tick_seconds,
                 "tick_count": self._tick_count,
@@ -152,6 +163,9 @@ class V2Updater:
                 "last_tick_at": self._last_tick_at,
                 "last_error": self._last_error,
                 "last_prune": self._last_prune,
+                "room_sessions_truncated": truncated,
+                "room_sessions_truncated_total": sum(truncated.values()),
+                "room_sessions_page_cap": ROOM_SESSIONS_MAX_PAGES,
             }
 
     def request_ingest(self, sid: str, timeout: float = 3.0) -> bool:
@@ -304,6 +318,7 @@ class V2Updater:
             marks_snapshot=self._room_marks if programs_changed else None,
             recent_managers=list(self._room_managers) if (programs_changed and self._room_managers is not None) else None,
             turn_items_snapshot=self._room_turn_items if programs_changed else None,
+            room_caps=dict(self._room_caps) if programs_changed else None,
             reset_sids=reset_sids,
             evicted_sids=evicted_sids,
             meta_changed_sids=meta_changed_sids,
@@ -1237,6 +1252,13 @@ class V2Updater:
                 "updated_at": _epoch_ms(holder.get("state_at")) or _epoch_ms(p.get("quiet_since")) or 0,
             })
         self._room_programs = programs
+        self._room_caps = {
+            "card": hasattr(room, "card"),
+            "program_cards": hasattr(room, "program_cards"),
+            "reports": hasattr(room, "reports"),
+            "owed": hasattr(room, "owed"),
+            "card_summary": any("card_summary" in p for p in prog_items),
+        }
 
     def _load_room_full(self, room: Any, *, meta_sids: set[str] | None = None) -> None:
         self._load_room_programs(room)
@@ -1256,31 +1278,53 @@ class V2Updater:
             self._track_claude_from_room(sid, compact)
             self._apply_room_meta_to_db(sid, compact, meta_sids=meta_sids)
 
-        def _drain_sessions(**query_kwargs: Any) -> bool:
+        def _drain_sessions(state_label: str, **query_kwargs: Any) -> bool:
             sess_cursor: str | None = None
-            for _ in range(20):
+            pages = 0
+            drained_rows = 0
+            truncated = False
+            for _ in range(ROOM_SESSIONS_MAX_PAGES):
                 call_kw = dict(query_kwargs)
-                call_kw["limit"] = 500
+                call_kw["limit"] = ROOM_SESSIONS_PAGE_SIZE
                 if sess_cursor:
                     call_kw["cursor"] = sess_cursor
                 try:
                     sess_ans = room.sessions(**call_kw)
                 except TypeError:
                     return False
-                for sdata in sess_ans.get("items") or []:
+                pages += 1
+                page_items = sess_ans.get("items") or []
+                drained_rows += len(page_items)
+                for sdata in page_items:
                     _ingest_session(sdata)
-                if not sess_ans.get("has_more") or not sess_ans.get("next_cursor"):
+                has_more = bool(sess_ans.get("has_more"))
+                next_cursor = sess_ans.get("next_cursor")
+                if not has_more:
                     break
-                sess_cursor = sess_ans.get("next_cursor")
+                if pages >= ROOM_SESSIONS_MAX_PAGES:
+                    truncated = True
+                    break
+                if not next_cursor:
+                    break
+                sess_cursor = next_cursor
+            if truncated:
+                with self._metrics_lock:
+                    self._room_sessions_truncated[state_label] = self._room_sessions_truncated.get(state_label, 0) + 1
+                if self._log_error is not None:
+                    self._log_error(
+                        f"C11 room_sessions drain truncated for state={state_label!r}: "
+                        f"has_more still true at {pages}-page cap "
+                        f"({drained_rows} rows drained, cap={ROOM_SESSIONS_MAX_PAGES}x{ROOM_SESSIONS_PAGE_SIZE})"
+                    )
             return True
 
-        used_filtered = _drain_sessions(running=True)
+        used_filtered = _drain_sessions("running", running=True)
         if used_filtered:
             for claude_state in ("starting", "open", "closed"):
-                _drain_sessions(backend="claude", state=claude_state)
+                _drain_sessions(f"claude:{claude_state}", backend="claude", state=claude_state)
         else:
             # Minimal fallback for callers/mocks whose sessions() only accepts limit/cursor.
-            _drain_sessions()
+            _drain_sessions("unfiltered")
 
         # Ensure every session referenced by active programs or already cached in v2.sqlite3 is present in _room_sessions.
         extra_sids: set[str] = set()

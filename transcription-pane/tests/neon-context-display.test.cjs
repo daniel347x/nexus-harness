@@ -145,8 +145,7 @@ function fixture({host = HOST, entry = null, contextReadout = null} = {}) {
     fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8'),
     fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8'),
     ...['tool-reading.js','refine-defaults.js','refine-core.js','refine-settings.js','context-service.js',
-      'edit-records.js','manager-order.js','conversation-row.js','conversation-reader.js','conversation.js',
-      'conversation-selection.js','conversation-rounds.js','conversation-presenter.js'].map(read),
+      'edit-records.js','manager-order.js','conversation-reader.js'].map(read),
   ];
   const source = read('sessions.js'), seam = 'wire();return {list,browse,';
   assert.equal(source.split(seam).length,2,'The existing viewer return seam is unique');

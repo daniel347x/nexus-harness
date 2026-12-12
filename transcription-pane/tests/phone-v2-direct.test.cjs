@@ -330,6 +330,20 @@ function createPhoneEnv({ withV2Scripts = true, fetchHandler }) {
     // Load real v2-marks-client.js + lightweight spies around mountV2Conversation/mountV2Rounds so we observe exact callback wiring!
     vm.runInContext(load(V2_STATIC_DIR, 'markdown.js'), ctx);
     vm.runInContext(load(V2_STATIC_DIR, 'v2-marks-client.js'), ctx);
+    ctx.opcV2Programs = {
+      mountV2Programs(hostEl, options) {
+        const root = makeNode('div'); root.className = 'v2-programs-mount';
+        hostEl.append(root);
+        return {
+          root, options,
+          setActiveSession() {},
+          setVisible() {},
+          refresh() {},
+          getState() { return {}; },
+          destroy() {},
+        };
+      },
+    };
     ctx.opcV2Conversation = {
       mountV2Conversation(hostEl, options) {
         const viewport = makeNode('div'); viewport.className = 'v2-turns-viewport';

@@ -11,8 +11,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-const __u29Model = fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8');
-const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
+const __u29Model = (fs.existsSync(path.join(__dirname, '../static/conversation.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8') : '');
+const __u23Selection = (fs.existsSync(path.join(__dirname, '../static/conversation-selection.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8') : '');
 const { pane, streamResponse, messageEvents } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
 // The shared context service's real bytes, loaded right after the resolver when the asset exists and nothing before it.

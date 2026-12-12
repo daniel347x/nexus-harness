@@ -9,7 +9,6 @@ const vm = require('node:vm');
 
 const delivery = require('../static/composer-delivery.js');
 const phoneComposer = require('../static/phone-composer.js');
-const selection = require('../static/conversation-selection.js');
 const {pane} = require('./pane-fixture.cjs');
 
 const ORDER = fs.readFileSync(path.join(__dirname, '../static/manager-order.js'), 'utf8');
@@ -147,13 +146,6 @@ test('context-service, phone-composer, conversation-selection and item-stars acc
   assert.equal(refined, 'refined words');
   assert.equal(pinChecks, 2);
   assert.deepEqual(seenCacheKeys, ['antigravity:' + AGY_EXEC]);
-
-  // conversation-selection recognizes bare UUID of antigravity:agy-<uuid> so mergeDescriptor keeps a real title
-  const merged = selection.mergeDescriptor(
-    selection.describe({descriptor: {projection: 'host', sessionKey: `antigravity:${AGY_EXEC}`, title: 'Manager-Session-401'}}),
-    selection.describe({descriptor: {projection: 'host', sessionKey: `antigravity:${AGY_EXEC}`, title: AGY_UUID}})
-  );
-  assert.equal(merged.title, 'Manager-Session-401');
 
   // item-stars starReadingKey parses item:antigravity:agy-<uuid>@<row_uuid> and rejects wrong prefix
   const rowUuid = '33333333-4444-4555-8666-777777777777';

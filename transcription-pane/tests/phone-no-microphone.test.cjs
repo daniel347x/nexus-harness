@@ -8,9 +8,9 @@ const {test}=require('node:test'),assert=require('node:assert/strict'),fs=requir
 const statics=path.join(__dirname,'../static'),extension=path.join(__dirname,'../../chrome-extension/codenomad-session-watcher');
 // conversation-selection.js: not executed here (source-text assertions only)
 const MICROPHONE=new Set(['dictation.js']);  // the one script allowed to open it, and only on 🎙's tap
-test('only 🎙 (dictation.js) in /m, /m-programs.html or /glimpse.html references getUserMedia or MediaRecorder',()=>{
+test('only 🎙 (dictation.js) in /m or /glimpse.html references getUserMedia or MediaRecorder',()=>{
   const scripts=new Set();
-  for (const page of ['m.html','m-programs.html','glimpse.html'])
+  for (const page of ['m.html','glimpse.html'])
     for (const m of fs.readFileSync(path.join(statics,page),'utf8').matchAll(/<script[^>]*\ssrc="\/([^"?#]+)"/g)) scripts.add(m[1]);
   assert.ok(scripts.has('m.js')&&scripts.has('drafts.js')&&scripts.has('dictation.js'),'the page scripts were found: '+[...scripts].join(', '));
   for (const name of scripts) {

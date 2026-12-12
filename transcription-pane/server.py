@@ -256,7 +256,7 @@ CODENOMAD_ORIGINS = ("http://127.0.0.1:9899", "http://localhost:9899")
 # Headers Cloudflare's edge adds to what it forwards: such a request is admitted only by the Cloudflare door.
 CLOUDFLARE_EDGE_HEADERS = ("Cf-Access-Jwt-Assertion", "Cf-Connecting-Ip", "Cf-Ray", "Cf-Warp-Tag-Id")
 # Fixed pages a Cloudflare login's cross-site redirect may land on as a top-level document navigation.
-NAVIGATION_PAGES = frozenset(("", "index.html", "m", "m/", "m.html", "m-programs.html", "sessions",
+NAVIGATION_PAGES = frozenset(("", "index.html", "m", "m/", "m.html", "sessions",
                               "sessions.html", "glimpse.html", "tokens", "tokens.html", "v2", "v2/"))
 V2_BASE = os.environ.get("OC_MANAGER_V2_BASE", "http://127.0.0.1:9912")
 TOOL_SELECTION_LIMIT = 32 * 1024
@@ -1570,7 +1570,6 @@ HTML_ROUTE_MAP = {
     "m": "m.html",
     "m/": "m.html",
     "m.html": "m.html",
-    "m-programs.html": "m-programs.html",
     "sessions": "sessions.html",
     "sessions.html": "sessions.html",
     "tokens": "tokens.html",
@@ -1578,7 +1577,7 @@ HTML_ROUTE_MAP = {
     "glimpse.html": "glimpse.html",
 }
 GUARDED_HTML_ROUTES = frozenset((
-    "sessions", "sessions.html", "m", "m/", "m.html", "m-programs.html",
+    "sessions", "sessions.html", "m", "m/", "m.html",
     "glimpse.html", "tokens", "tokens.html",
 ))
 IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"

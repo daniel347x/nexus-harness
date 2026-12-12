@@ -17,8 +17,6 @@
   <link rel="stylesheet" href="diff-view.css">
   <link rel="stylesheet" href="read-aloud.css">
   <link rel="stylesheet" href="help.css">
-  <link rel="stylesheet" href="running-strip.css">
-  <link rel="stylesheet" href="program-reports.css">
 </head>
 <body>
   <header>
@@ -126,22 +124,6 @@
   <div id="editor-main">
   <!-- Each pane opens with its title in Claude mode (style.css .pane-title; the sessions frame's four in sessions.css). -->
   <div class="pane-title">Dictation</div>
-  <!-- The Running strip (running-strip.js, Claude mode, desktop only): one small entry per running full program, quick program,
-       quick worker, fork worker and forklift, from the Programs pane's own data (opcSidebar.running); Managers are never listed.
-       ▾/▸ folds it to its header line (remembered); hover a line for its Programs entry, click it to open its conversation.
-       It sits in a section of its own (#running-pane) whose height the bar under it sets (#running-divider; app.js columnDivider,
-       remembered in this browser): the list scrolls inside it, and a refresh that empties and refills it never moves what is below.
-       Folded, the section is its header line and the bar goes. At the left of every line its token gauge, and over the list their
-       key (.rs-key: a colour per seat role, the scale, the range), both running-gauges.js: read-only, from the usage ledger. -->
-  <div id="running-pane" class="running-pane">
-  <section id="running-strip" class="running-strip" aria-label="Running: programs, quick jobs and forks" hidden>
-    <div class="rs-head"><button type="button" class="rs-toggle" aria-expanded="true" aria-controls="running-strip-list">▾ Running</button><span class="rs-summary dim" role="status"></span></div>
-    <div class="rs-key" role="group" aria-label="Token gauges: seat-role colours, scale and range" hidden></div>
-    <div id="running-strip-list" class="rs-list"></div>
-    <div class="rs-card" role="tooltip" hidden></div>
-  </section>
-  </div>
-  <div id="running-divider" class="row-divider" role="separator" tabindex="0" aria-label="Resize the Running list above the dictation" aria-orientation="horizontal" aria-controls="running-pane"></div>
   <!-- The details over the box (app.js paintDetailsSummary): closed by default (remembered in this browser), two lines kept live:
        the selected Manager's model and thinking and whether they are applied (its status line inside, word for word; a green edge
        when applied, amber while pending or unverified), then the conversation Send goes to. Open, the surface and target, the
@@ -400,8 +382,5 @@
   <script src="help-content.js"></script>
   <script src="help.js"></script>
   <script src="tokens-core.js"></script>
-  <script src="running-gauges.js"></script>
-  <script src="program-shape.js"></script>
-  <script src="running-strip.js"></script>
 </body>
 </html>

@@ -113,7 +113,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     ocContexts:new Map(), ocContextNext:new Map(), ocContextBusy:new Set(), ocJournalError:null, ocNextState:0, ocControlNext:new Map(),
     // Direct-mounted V2 runtime state (marks client, conversation, rounds+starred sheet, 503 bootstrap retry).
     v2Unavailable:false, v2Unread:0, v2ManagersAt:0, v2LastError:null};
-  let v2MarksClient=null, v2ConvCtrl=null, v2RoundsCtrl=null, v2BootTimer=null;
+  let v2MarksClient=null, v2ConvCtrl=null, v2RoundsCtrl=null, v2ProgramsCtrl=null, v2BootTimer=null;
   // Following (state.follow) delegates to the direct-mounted V2 conversation controller.
   Object.defineProperty(state,'follow',{enumerable:true,configurable:true,
     get:()=>v2ConvCtrl ? !!v2ConvCtrl.getState().follow : true,
@@ -601,7 +601,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     renderViewerChip(container);
     renderTarget();
     if (state.tune) renderTune();
-    syncProgramManager();
   }
   // @beacon[
   //   id=opc-pane@phoneRenderTarget,
@@ -677,18 +676,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       await selecting;
     } catch (e) { notice('Not moved to '+verdict.current+': '+e.message+' · your words are kept',true); }
     finally { state.managerMove=null; renderOlder(); }
-  }
-  // @beacon[
-  //   id=opc-pane@syncProgramManager,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Shares the phone's selected Manager and picker summaries plus maximize/header and on-screen state with the lazy Programs sidebar on selection/list updates and frame load; visibility lets short flips keep folds and ten-minute returns collapse. No new reads targeting or draft mutation.,
-  // ]
-  function syncProgramManager() {
-    const frame=$('programs-frame');
-    if(!state.programManagerWired){frame.addEventListener('load',syncProgramManager);state.programManagerWired=true;}
-    const row=state.managers.find(t=>mid(t) === state.selected) || (mid(state.target) === state.selected ? state.target : null);
-    try { const sidebar=frame.contentWindow?.opcSidebar;sidebar?.shown?.(state.view==='programs');sidebar?.selectManager?.(row,state.managers);sidebar?.compactHeader?.(state.maximized==='programs'); } catch (_) { /* frame not ready yet; its load retries */ }
   }
   // A chip's context share, from what the page already holds: the selected Claude Manager's own newest measured
   // figure (its chat pages and the Context view), else the list row's lastContext (the host's last completed call);
@@ -875,6 +862,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const sid=activeV2SessionId();
     v2ConvCtrl?.setSession?.(sid);
     v2RoundsCtrl?.setSession?.(sid);
+    v2ProgramsCtrl?.setActiveSession?.(sid);
     updatePhoneRoundsPill();
   }
   function v2ManagerRow(raw, prev=null) {
@@ -1291,26 +1279,21 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     else frame.addEventListener('load',()=>void view()?.openHandle(handle,'node',origin),{once:true});
     showPhoneView('glimpse');
   }
-  async function programsSidebar(waitMs=20000) {
-    const frame=$('programs-frame'), started=Date.now();
-    if (!frame.getAttribute('src') && !frame.hasAttribute('srcdoc')) frame.src=globalThis.opcSource?.frameUrl?.('/m-programs.html') ?? '/m-programs.html';
-    for (;;) {
-      try { const api=frame.contentWindow?.opcSidebar; if (api) return api; } catch (_) { return null; }
-      if (Date.now()-started > waitMs) return null;
-      await new Promise(resolve=>setTimeout(resolve,100));
-    }
+  async function phoneProgramPosition(handle) {
+    const st=v2ProgramsCtrl?.getState?.();
+    if (!st || !Array.isArray(st.programs) || !handle) return null;
+    const hit=st.programs.find(p=>p.handle === handle || p.handle === `[ap:${handle}]`);
+    return hit ? {program:hit.handle,name:hit.name,status:hit.status,sessions:hit.sessions || []} : null;
   }
-  async function phoneProgramPosition(handle,active=null) { const api=await programsSidebar(); return api ? api.positionWhenReady(handle,active) : null; }
   // @beacon[
   //   id=opc-pane@phoneRevealSession,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-v2-programs,
   //   kind=ast,
-  //   comment=View's root widget: a line tapped (not its handle) shows that session or program in Programs: the Programs tab comes up and its list opens only the ancestors needed, scrolls the row into view and flashes it (sessions.js reveal); View stays as it was for the way back.,
+  //   comment=View's root widget: a line tapped (not its handle) shows that session or program in the direct-mounted V2 Programs tab (zero iframe); View stays as it was for the way back.,
   // ]
   async function phoneRevealSession(key) {
     showPhoneView('programs');
-    const api=await programsSidebar(); if (!api) return false;
-    return api.reveal(key);
+    return !!v2ProgramsCtrl?.revealSession?.(key);
   }
   // Conversation turn provenance when a Workflowy handle is tapped inside the direct-mounted V2 Conversation.
   function turnAt(node) {
@@ -1629,15 +1612,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   // @beacon[
   //   id=opc-pane@wirePhoneV2Direct,
-  //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,opc-v2-conversation,opc-v2-rounds,
+  //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,opc-v2-programs,opc-v2-conversation,opc-v2-rounds,
   //   kind=ast,
-  //   comment=Direct-mounts shared V2 Conversation into #m-messages (showManagersDropdown:false, zero iframes) and unified Rounds+Starred into #m-rounds-host sharing one opcV2Marks client, wires wireThumbStrip beforePatch/afterPatch + viewport attachment and phone callbacks, and recovers cleanly from :9912 HTTP 503 at bootstrap via /api/v2/health polling and dynamic stylesheet/script injection (inserting /v2/v2-widgets.css before /glare.css).,
+  //   comment=Direct-mounts shared V2 Programs into #m-programs-host, Conversation into #m-messages (showManagersDropdown:false, zero iframes), and unified Rounds+Starred into #m-rounds-host sharing one opcV2Marks client, wires wireThumbStrip beforePatch/afterPatch + viewport attachment and phone callbacks, and recovers cleanly from :9912 HTTP 503 at bootstrap via /api/v2/health polling and dynamic stylesheet/script injection (inserting /v2/v2-widgets.css before /glare.css).,
   // ]
   function wirePhoneV2Direct() {
-    const convHost=$('messages'), roundsHost=$('rounds-host');
+    const convHost=$('messages'), roundsHost=$('rounds-host'), programsHost=$('programs-host');
     const showBootUnavailable=(msg)=>{
       const textMsg=msg || 'Manager App V2 unavailable (restarting?) — retrying…';
-      for (const host of [convHost,roundsHost]) {
+      for (const host of [convHost,roundsHost,programsHost]) {
         if (!host) continue;
         let box=host.querySelector('.v2-boot-unavail');
         if (!box) { box=element('div',textMsg,'v2-boot-unavail'); box.setAttribute('role','status'); host.replaceChildren(box); }
@@ -1665,6 +1648,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     };
     const mountDirect=()=>{
       if (!globalThis.opcV2Marks || !globalThis.opcV2Conversation || !globalThis.opcV2Rounds) return false;
+      if (programsHost && !globalThis.opcV2Programs) return false;
       if (v2BootTimer) { clearInterval(v2BootTimer); v2BootTimer=null; }
       if (!v2MarksClient) {
         v2MarksClient=globalThis.opcV2Marks.createMarksClient({doc:document});
@@ -1674,6 +1658,34 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           } else if (ev.type === 'marks' || ev.type === 'session_marks') {
             updatePhoneRoundsPill();
           }
+        });
+      }
+      if (programsHost && !v2ProgramsCtrl && globalThis.opcV2Programs) {
+        programsHost.replaceChildren();
+        v2ProgramsCtrl=globalThis.opcV2Programs.mountV2Programs(programsHost,{
+          marksClient:v2MarksClient,
+          mode:'phone',
+          sessionId:activeV2SessionId(),
+          visible:state.view === 'programs',
+          showPasteForm:false,
+          callbacks:{
+            onSelectSession:sid=>{
+              showPhoneView('chat');
+              selectManagerOrViewFromV2(sid);
+            },
+            onNewSession:kind=>{
+              showPhoneView('chat');
+              if (kind === 'sub') void phoneOpenNewSub();
+              else void phoneOpenNewManager();
+            },
+            onOpenProgram:handle=>phoneOpenInView(handle,{from:'programs',where:'Programs'}),
+            onOpenReport:(report)=>{
+              if (report?.report_ap) phoneOpenInView(report.report_ap,{from:'programs',where:'Programs'});
+            },
+            onEditNote:phoneV2EditNote,
+            onReadAloud:globalThis.opcReadAloud?.open ? phoneV2ReadAloud : null,
+            onOpenView:(handle,orig)=>phoneOpenInView(handle,orig || {from:'programs',where:'Programs'}),
+          },
         });
       }
       if (convHost && !v2ConvCtrl) {
@@ -1748,6 +1760,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
           const bust='?r='+Date.now();
           if (typeof globalThis.v2RenderMarkdown !== 'function') await loadScriptSequential('/v2/markdown.js'+bust);
           if (!globalThis.opcV2Marks) await loadScriptSequential('/v2/v2-marks-client.js'+bust);
+          if (!globalThis.opcV2Programs) await loadScriptSequential('/v2/v2-programs-pane.js'+bust);
           if (!globalThis.opcV2Conversation) await loadScriptSequential('/v2/v2-conversation-core.js'+bust);
           if (!globalThis.opcV2Rounds) await loadScriptSequential('/v2/v2-rounds-pane.js'+bust);
           if (mountDirect()) {
@@ -4095,13 +4108,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-host-callers@phoneManager.poll,
   //   slice_labels=opc-host-callers,opc-v2-toggle,
   //   kind=ast,
-  //   comment=Phone poll clock: refreshes #m-managers from GET /api/v2/managers (5 s cadence, zero /api/claude/sessions or /api/opencode/programs loops), polls pending control receipts and open #m-tune sheet, refreshes usage/context meters, and observes OpenCode Manager witness; V2 Conversation and Rounds run their own direct-mount pollers.,
+  //   comment=Phone poll clock: refreshes #m-managers from GET /api/v2/managers (5 s cadence, zero /api/claude/sessions or /api/opencode/programs loops), polls pending control receipts and open #m-tune sheet, refreshes usage/context meters, and observes OpenCode Manager witness; V2 Programs, Conversation, and Rounds run their own direct-mount pollers.,
   // ]
   async function poll() {
     if (state.pollBusy) return;
     state.pollBusy=true;
     try {
-      if (state.view === 'programs' || state.view === 'glimpse' || state.view === 'running') {
+      if (state.view === 'programs' || state.view === 'glimpse') {
         if (Date.now() >= state.nextList) void phoneLoadManagers();
         pollControls(); observeAway(); return;
       }
@@ -4112,43 +4125,15 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       if (state.target && backendOf(state.target) === 'opencode') await observeState();
     } finally { state.pollBusy=false; }
   }
-  const PHONE_VIEWS=['chat','programs','running','context','glimpse'];
-  let phoneRunningPane=null;
-  // @beacon[
-  //   id=opc-pane@phoneRunningPane,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Mounts the one shared Running component from the lazy desktop inventory frame, without changing phone Programs. Its visible ⋯ and hold menu use that frame's existing star, pin, seal and selection owners, with the phone note editor and selection host passed through. Details, View session and Show in Programs keep their existing paths; hiding pauses reads. No new route, projector or store.,
-  // ]
-  function mountPhoneRunning() {
-    const source=$('running-source');
-    if(!phoneRunningPane) {
-      phoneRunningPane=globalThis.opcRunningStrip?.mount(document,{
-        rootId:'m-running-strip',frame:()=>source,enabled:()=>true,
-        visible:()=>state.view==='running' && !document.hidden,touch:true,revealPane:()=>{},
-        showEntry:phoneRevealSession,
-        entryAction:(key,action,host)=>source.contentWindow?.opcSidebar?.runningAction?.(key,action,globalThis.opcNoteEditor,host),
-        openEntry:key=>source.contentWindow?.opcSidebar?.openRunning?.(key,session=>{
-          void phoneOpenSession({schemaVersion:1,type:'open-session',session});
-        })
-      });
-      source.addEventListener('load',()=>{
-        try { source.contentWindow?.opcSidebar?.shown?.(false); } catch (_) { /* the next strip tick reads a loaded source */ }
-        phoneRunningPane?.tick(true);
-      });
-    }
-    if(!source.getAttribute('src'))source.src=globalThis.opcSource?.frameUrl?.('/sessions?embedded=1') ?? '/sessions?embedded=1';
-    phoneRunningPane?.tick(true);
-  }
+  const PHONE_VIEWS=['chat','programs','context','glimpse'];
   // The composer (and Refine setup below it) stays under every view; body[data-view] lets the keyboard shell lay out as Chat's
   // or as the dock (m.css). Switching to another view lowers the keyboard, whichever view it goes to (Wispr keeps listening;
   // ⌨ brings it back); Chat asked for while it is already showing (Read ›, Show in conversation) keeps it, as before.
-  // Programs stays mounted: tell its shared fold owner when it leaves/returns, never refold it here.
   // @beacon[
   //   id=opc-pane@showPhoneView,
-  //   slice_labels=opc-pane,opc-view,
+  //   slice_labels=opc-pane,opc-view,opc-v2-programs,
   //   kind=ast,
-  //   comment=The phone view switch preserves Manager draft and existing keyboard controls; lazy View loads and every hide or show notify the shared shown seam using current state even on late load. Programs and Running keep their owners and no phone-specific refresh observer or renderer is added.,
+  //   comment=The phone view switch preserves Manager draft and existing keyboard controls across Chat, direct-mounted V2 Programs, Context, and View (Running tab retired in Stage B), updating V2 Programs and Conversation visibility cleanly with zero iframes for Programs.,
   // ]
   function showPhoneView(view) {
     if (!PHONE_VIEWS.includes(view)) view='chat';
@@ -4157,16 +4142,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (view !== state.view) $('draft').blur();
     state.view=view; document.body.dataset.view=view;
     $('chat-view').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs'; $('context').hidden=view !== 'context';
-    $('glimpse').hidden=view !== 'glimpse'; $('running').hidden=view !== 'running';
+    $('glimpse').hidden=view !== 'glimpse';
     for (const name of PHONE_VIEWS) $('view-'+name)?.setAttribute('aria-pressed',String(view === name));
     $('view-'+view)?.scrollIntoView?.({block:'nearest',inline:'nearest'});
     v2ConvCtrl?.setVisible?.(view === 'chat');
+    v2ProgramsCtrl?.setVisible?.(view === 'programs');
     renderTarget(); state.observeNext=0;
     if (view === 'programs') {
-      const frame=$('programs-frame'); if (!frame.getAttribute('src')) frame.src=globalThis.opcSource?.frameUrl?.('/m-programs.html') ?? '/m-programs.html';
-      syncProgramManager();
-    } else if (view === 'running') {
-      mountPhoneRunning();
+      v2ProgramsCtrl?.setActiveSession?.(activeV2SessionId());
     } else if (view === 'glimpse') {
       const frame=$('glimpse-frame');
       if (!frame._opcRefreshVisibility) {
@@ -4179,8 +4162,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       void window.OCChatGPTAccounts?.get($('chatgpt-account'))?.refresh(); void poll();
     } else { state.nextList=0; void poll(); }
     try { $('glimpse-frame').contentWindow?.opcGlimpseView?.shown?.(view==='glimpse'); } catch (_) { /* lazy frame or report */ }
-    try { $('programs-frame').contentWindow?.opcSidebar?.shown?.(view==='programs'); } catch (_) { /* lazy frame load synchronizes it */ }
-    phoneRunningPane?.tick(true);
     stripLog?.record('view-shown:'+view);
   }
   // The frame's height as last applied (--m-viewport-height) and when: the strip log shows it, so a paste says whether the
@@ -4838,7 +4819,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       button.setAttribute('aria-pressed',String(on)); button.setAttribute('aria-label',label); button.title=label;
     }
     $('glimpse').classList.toggle('m-maximized-panel',kind === 'glimpse');
-    try { $('programs-frame').contentWindow?.opcSidebar?.compactHeader?.(kind==='programs'); } catch (_) { /* lazy frame load synchronizes it */ }
     if (kind !== 'draft') $('composer').scrollTop=0;
     updatePhoneViewport();
     // Maximizing never opens the keyboard by itself; tap into the text to type.
@@ -4877,21 +4857,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     setMoreMenu(false);
     setRounds(true,scope === 'conversation' ? 'conversation' : 'all');
     return true;
-  }
-  // Programs' own 📇 sheet, not View: lend the frame the full viewport and restore only our own maximize.
-  let cardsMaximized=false;
-  function phoneProgramCards(on) {
-    if(on) {
-      if(state.view!=='programs')return false;
-      if(!document.body.classList.contains('m-program-cards'))cardsMaximized=!state.maximized;
-      if(!state.maximized)setMaximized('programs');
-      document.body.classList.add('m-program-cards');
-    } else {
-      document.body.classList.remove('m-program-cards');
-      if(cardsMaximized && state.maximized==='programs')setMaximized(null);
-      cardsMaximized=false;
-    }
-    return document.body.classList.contains('m-program-cards');
   }
   // @beacon[
   //   id=opc-pane@phonePaste,
@@ -5142,14 +5107,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     for (const id of ['latest','rounds-pill']) $(id)?.addEventListener('click',()=>setRounds(true));
     for (const id of ['rounds-close','rounds-backdrop']) $(id)?.addEventListener('click',()=>setRounds(false));
     $('first')?.addEventListener('click',()=>void phoneFirst());
-    // Only the Programs view (the same-origin sidebar frame) opens a session here.
-    window.addEventListener('message',event=>{
-      if (event.source !== $('programs-frame').contentWindow || event.origin !== window.origin) return;
-      phoneOpenSession(event.data);
-    });
     document.addEventListener('visibilitychange',()=>{
-      phoneRunningPane?.tick();
-      if (!document.hidden) { state.nextList=0; void poll(); v2ConvCtrl?.refresh?.(true); }
+      if (!document.hidden) { state.nextList=0; void poll(); v2ConvCtrl?.refresh?.(true); if (state.view === 'programs') v2ProgramsCtrl?.refresh?.(true); }
     });
     setInterval(()=>{if (!document.hidden) { refreshToolRunning(); void phoneOpenCodeActivity(); poll(); renderOlder(); }},1000);
     await poll();
@@ -5160,15 +5119,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     paste:phonePaste,refine:paneActivity('refine',()=>phoneRefine()),refineBreak:paneActivity('refine',()=>phoneRefine('break')),send:paneActivity('send',()=>phoneSend()),refineSend:paneActivity('send',phoneRefineAndSend),interrupt:paneActivity('control',phoneInterrupt),recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchNewBox),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,rounds:setRounds,
-    openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
+    openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,state,
     starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,
-    v2Direct:()=>({marks:v2MarksClient,conv:v2ConvCtrl,rounds:v2RoundsCtrl}),
+    v2Direct:()=>({marks:v2MarksClient,conv:v2ConvCtrl,rounds:v2RoundsCtrl,programs:v2ProgramsCtrl}),
     // Pure rules for the targeted Node checks: backend identity, V2 manager mapping, and control evidence.
     rules:{backendOf,mid,ocTarget,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,recordedManager,managerChat,v2ManagerRow,v2CanonicalId,v2SubjectToItemKey,phoneDiagnosticReport}};
 })(document.currentScript?.conversationDependencies);
 document.currentScript?.conversationDependencies?.observe?.(phoneManager);
-// handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame
-// passes its own origin.
+// handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root.
 globalThis.opcOpenInView=(handle,origin)=>phoneManager.openInView(handle,origin?.from ? origin :
   {from:'outside',where:'Chat',...(phoneManager.turnAt(origin?.node) ? {turn:phoneManager.turnAt(origin.node)} : {})});
 // View's root widget (its frame): where a socket sits, and show a session in Programs.
@@ -5179,10 +5137,8 @@ globalThis.opcShowTurn=turn=>phoneManager.showTurn(turn);
 globalThis.opcViewImmersive=on=>phoneManager.viewImmersive(!!on);
 globalThis.opcViewMaximized=on=>phoneManager.viewMaximized(!!on);
 globalThis.opcProgramsMaximized=on=>phoneManager.maximize(on?'programs':null);
-globalThis.opcProgramCards=on=>phoneManager.programCards(!!on);
-// Programs' global ⋯ → ★ Starred (its frame): the ★ sheet here, over every view, at All.
+// Global Starred shortcut opens the unified V2 Rounds & Starred bottom sheet at All.
 globalThis.opcStarredList=scope=>phoneManager.starred(scope || 'all');
-// Programs' Manager rows (its frame): the Chat pill's unread rounds for the conversation Chat shows.
 globalThis.opcPillUnread=()=>phoneManager.pillUnread();
 
 phoneManager.start();

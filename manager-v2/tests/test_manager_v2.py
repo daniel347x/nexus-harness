@@ -877,24 +877,27 @@ def test_v2_static_ui_includes_legend_context_and_new_session_buttons():
     widgets_css = (V2_DIR / "static" / "v2-widgets.css").read_text(encoding="utf-8")
     app_js = (V2_DIR / "static" / "app.js").read_text(encoding="utf-8")
     marks_js = (V2_DIR / "static" / "v2-marks-client.js").read_text(encoding="utf-8")
+    programs_js = (V2_DIR / "static" / "v2-programs-pane.js").read_text(encoding="utf-8")
     conv_js = (V2_DIR / "static" / "v2-conversation-core.js").read_text(encoding="utf-8")
     rounds_js = (V2_DIR / "static" / "v2-rounds-pane.js").read_text(encoding="utf-8")
 
-    # Standalone index.html mounts the exact shared direct-mount modules.
-    assert "Yellow border = active turn right now" in html
+    # Standalone index.html mounts the exact shared direct-mount modules; Stage B's Programs pane owns
+    # the programs list, filters, detail view and the yellow turn-live legend inside v2-programs-pane.js.
+    assert 'src="v2-programs-pane.js"' in html
+    assert 'id="v2-programs-host"' in html
+    assert "Yellow border = active turn right now" in programs_js
     assert 'href="v2-widgets.css"' in html
     assert 'src="v2-marks-client.js"' in html
     assert 'src="v2-conversation-core.js"' in html
     assert 'src="v2-rounds-pane.js"' in html
     assert 'id="v2-conv-host"' in html
     assert 'id="v2-rounds-host"' in html
-    assert 'id="v2-program-detail-view"' in html
-    assert 'id="v2-program-back"' in html
-    assert 'id="v2-prog-filters"' in html
+    assert "v2-programs-list" in programs_js and "v2-program-detail-view" in programs_js
+    assert "v2-prog-filters" in programs_js and "v2-back-btn" in programs_js
     assert 'id="v2-tag-popover"' not in html  # owned by v2-marks-client.js
 
     # ALLOWED_STATIC registers every universal /v2/<filename> direct-mount asset.
-    for asset in ("v2-widgets.css", "v2-marks-client.js", "v2-conversation-core.js", "v2-rounds-pane.js", "markdown.js"):
+    for asset in ("v2-widgets.css", "v2-marks-client.js", "v2-programs-pane.js", "v2-conversation-core.js", "v2-rounds-pane.js", "markdown.js"):
         assert asset in v2server.ALLOWED_STATIC
 
     # Strictly scoped v2-widgets.css: ZERO top-level element resets outside .v2-mount!
@@ -906,15 +909,17 @@ def test_v2_static_ui_includes_legend_context_and_new_session_buttons():
         selector_part = line.split("{", 1)[0].strip()
         for sel in selector_part.split(","):
             s = sel.strip()
-            assert s.startswith((".v2-mount", ".v2-conv-mount", ".v2-rounds-mount")), f"Unscoped rule in v2-widgets.css: {s!r}"
+            assert s.startswith((".v2-mount", ".v2-programs-mount", ".v2-conv-mount", ".v2-rounds-mount")), f"Unscoped rule in v2-widgets.css: {s!r}"
             assert not re.match(r"^(?::root|html|body|\*|a|button|input|select)\b", s)
 
-    assert 'data-turn-live="true"' in css
+    assert 'data-turn-live="true"' in widgets_css
+    assert 'data-turn-live="true"' not in css
     assert 'data-running="true"' not in css
+    assert "mountV2Programs" in app_js
     assert "mountV2Conversation" in app_js and "mountV2Rounds" in app_js
     assert "embed-conversation" not in app_js and "embed-rounds" not in app_js
-    assert "openProgramDetail" in app_js and "closeProgramDetail" in app_js
-    assert "card.dataset.turnLive" in app_js
+    assert "openProgramDetail" in programs_js and "closeProgramDetail" in programs_js
+    assert "card.dataset.turnLive" in programs_js
     assert "fmtMeasuredAt" in marks_js and "deskMessageEntries" in marks_js
     assert "patchTurnNode" in conv_js and "opc-glare" in conv_js
     assert "used · " in conv_js and "left (" in conv_js and "ctx.measured_at" in conv_js
@@ -4041,3 +4046,890 @@ def test_create_tag_never_revives_a_cleared_tag_id(tmp_path: Path, monkeypatch):
     finally:
         ms.close()
     assert v2server.inspect_process_fds()["engine_fds"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Stage B (Leg 13): Room-only Programs payload (capabilities, seat cards, time
+# spark, fail-closed token spark), program card + universal reports endpoints,
+# and the LG-343 explicit capture_meta proof.
+# ---------------------------------------------------------------------------
+
+
+def _assert_lg343_capture_meta(meta: dict, *, title: str = "Manager-Session-398") -> None:
+    """Assert one explicit, allowlisted, <=1024-byte capture_meta carrying the full V1 label."""
+    assert isinstance(meta, dict), "put_note must receive an explicit capture_meta dict"
+    assert set(meta) <= {"role", "time", "excerpt", "seq", "backend", "label"}, set(meta)
+    label = meta.get("label")
+    assert isinstance(label, dict) and label, f"capture_meta.label missing: {meta!r}"
+    assert label.get("title") == title
+    assert label.get("role") == "manager"
+    assert label.get("program") == "KHCNY3"
+    assert label.get("managerSession") == "398"
+    assert meta.get("role") == "assistant"
+    assert meta.get("backend") == "claude"
+    assert meta.get("seq") == 12
+    encoded = json.dumps(meta, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    assert len(encoded) <= 1024, f"capture_meta exceeds 1024 UTF-8 bytes: {len(encoded)}"
+
+
+def test_lg343_star_and_note_writers_persist_explicit_bounded_capture_meta(tmp_path: Path, monkeypatch):
+    """LG-343 proof: both _star_turn (kind='star') and mutate_mark (kind='note') pass explicit bounded
+    capture_meta into MarkStore.put_note, including label {title, role, program, managerSession}, and
+    read_turn_items recovers that label on unstarred-but-noted turns from the note's capture_meta."""
+    import marks_bridge
+
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+
+    scripts_dir = V2_DIR.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from engine.mark import MarkStore  # type: ignore[import-not-found]
+    from engine.room import Room  # type: ignore[import-not-found]
+
+    sid = "cc-12345678-1234-1234-1234-1234567890ab"
+    star_turn = f"turn:{sid}@msg_lg343_star"
+    noted_turn = f"turn:{sid}@msg_lg343_noted"
+    unstar_turn = f"turn:{sid}@msg_lg343_unstar"
+    session_meta = {
+        "display_name": "Manager-Session-398",
+        "role": "manager",
+        "kind": "manager",
+        "program": "[ap:KHCNY3]",
+        "manager_session": "398",
+    }
+    turn = {"role": "assistant", "text": "LG-343 captured answer", "ts": 1793566300000, "seq": 12, "model": "claude-opus-5-5"}
+
+    class StubReader:
+        def get_turn_by_subject(self, raw_id, subject):
+            return dict(session_meta), dict(turn)
+
+    calls: list[tuple[str, str, dict]] = []
+    real_put_note = MarkStore.put_note
+
+    def spy_put_note(store, subject_kind, subject_id, **kwargs):
+        calls.append((subject_kind, subject_id, dict(kwargs)))
+        return real_put_note(store, subject_kind, subject_id, **kwargs)
+
+    monkeypatch.setattr(MarkStore, "put_note", spy_put_note)
+
+    # 1) Turn star (_star_turn): the captured note write must carry explicit capture_meta.
+    star_res = marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": star_turn, "kind": "star"}, reader=StubReader())
+    assert star_res["saved"] == "captured"
+    star_call = next(c for c in calls if c[1] == f"{sid}@msg_lg343_star")
+    _assert_lg343_capture_meta(star_call[2]["capture_meta"])
+
+    # 2) The C8 note writer (mutate_mark kind='note') must pass the same explicit bounded capture_meta.
+    note_res = marks_bridge.mutate_mark(
+        engine_db,
+        {"action": "set", "subject": noted_turn, "kind": "note", "value": "Follow up after Tower"},
+        reader=StubReader(),
+    )
+    assert note_res["ok"] is True and note_res["outcome"] == "saved" and note_res["active"] is True
+    note_call = next(c for c in calls if c[1] == f"{sid}@msg_lg343_noted")
+    note_meta = note_call[2]["capture_meta"]
+    _assert_lg343_capture_meta(note_meta)
+
+    # 3) Star -> text note -> unstar: the unstarred-but-noted turn recovers through the note path too.
+    assert marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": unstar_turn, "kind": "star"}, reader=StubReader())["saved"] == "captured"
+    assert marks_bridge.mutate_mark(
+        engine_db,
+        {"action": "set", "subject": unstar_turn, "kind": "note", "value": "Retained note body"},
+        reader=StubReader(),
+    )["ok"] is True
+    cleared = marks_bridge.mutate_mark(engine_db, {"action": "clear", "subject": unstar_turn, "kind": "star"}, reader=StubReader())
+    assert cleared["active"] is False
+
+    # The persisted rows themselves carry capture_meta (not merely the call kwargs).
+    room = Room.open(engine_db)
+    try:
+        notes = room.notes(subject_kind="turn", include_empty=True, limit=100)
+    finally:
+        room.store.close()
+    by_subject = {n["subject"]: n for n in notes["items"]}
+    assert by_subject[star_turn]["capture_meta"]["label"]["managerSession"] == "398"
+    assert by_subject[noted_turn]["capture_meta"]["label"]["program"] == "KHCNY3"
+    assert by_subject[unstar_turn]["capture_meta"]["label"]["title"] == "Manager-Session-398"
+
+    # read_turn_items recovers the label on unstarred-but-noted turns from the note's capture_meta.
+    items = marks_bridge.read_turn_items(engine_db)["items"]
+    noted = items[noted_turn]
+    assert noted["starred"] is False and noted["note"] == "Follow up after Tower"
+    assert noted["meta"]["label"] == {"title": "Manager-Session-398", "role": "manager", "program": "KHCNY3", "managerSession": "398"}
+    unstarred = items[unstar_turn]
+    assert unstarred["starred"] is False and unstarred["note"] == "Retained note body"
+    assert unstarred["meta"]["label"]["managerSession"] == "398"
+    assert unstarred["meta"]["label"]["title"] == "Manager-Session-398"
+
+    # Defence in depth: the explicit builder trims an oversized label to the 1024-byte bound.
+    oversized = marks_bridge._build_capture_meta(
+        {"role": "assistant", "time": 1.0, "excerpt": "x" * 2000, "seq": 1, "backend": "claude", "label": {"title": "t" * 2000}}
+    )
+    assert len(json.dumps(oversized, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")) <= 1024
+    assert v2server.inspect_process_fds(engine_db)["engine_fds"] == 0
+
+
+def _v2_fetch(port: int, path: str):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        c.request("GET", path)
+        r = c.getresponse()
+        return r.status, dict(r.getheaders()), r.read()
+    finally:
+        c.close()
+
+
+def _stageb_programs_server(tmp_path: Path, engine_db: Path):
+    db_path = tmp_path / "v2.sqlite3"
+    httpd = v2server.build_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        start_updater=False,
+        updater_kwargs={"engine_db_path": engine_db},
+        quiet_logs=True,
+    )
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    return httpd, port, thread
+
+
+def _stop_stageb_server(httpd, thread) -> None:
+    httpd.shutdown()
+    httpd.server_close()
+    httpd.v2_reader.close()
+    thread.join(timeout=2)
+
+
+def test_stageb_programs_http_capabilities_seat_cards_time_spark_and_fail_closed_token(tmp_path: Path, monkeypatch):
+    """GET /api/v2/programs adds capabilities, per-program seat_cards/time_spark/token_spark,
+    reports_available, card_summary_available and programs[].card_summary, with token_spark strictly
+    fail-closed (zero :9911 /api/tokens connections, zero open_meta) and 0 idle engine FDs."""
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+
+    now = v2db.now_ms()
+    sid = "cc-11111111-2222-3333-4444-555555555555"
+    summary = {"text": "Sealing the document", "source": "progress", "at": 1793566300.0}
+    programs = [
+        {
+            "handle": "[ap:KHCNY3]",
+            "name": "Manager App v2",
+            "kind": "quick",
+            "status": "running",
+            "turn_live": True,
+            "card_summary": dict(summary),
+            "active_sessions": [sid],
+            "open_count": 1,
+            "session_count": 1,
+            "updated_at": now,
+        },
+        {
+            "handle": "[ap:NOSMRY]",
+            "name": "Quiet program",
+            "kind": "full",
+            "status": "done",
+            "turn_live": False,
+            "active_sessions": [],
+            "open_count": 0,
+            "session_count": 0,
+            "updated_at": now - 1000,
+        },
+    ]
+    room_sessions = {
+        sid: {
+            "id": sid,
+            "program": "[ap:KHCNY3]",
+            "runtime": "claude",
+            "role": "worker",
+            "kind": "worker",
+            "state": "open",
+            "title": "Seat One",
+            "turn_live": True,
+            "created": (now - 60000) / 1000.0,
+            "ended_at": None,
+            "updated_at": now,
+            "manager_session": "398",
+        }
+    }
+    caps = {"card": True, "program_cards": True, "reports": True, "owed": False, "card_summary": False}
+
+    connects: list[tuple] = []
+    real_connect = socket.socket.connect
+
+    def spy_connect(sock_self, address):
+        connects.append(address)
+        return real_connect(sock_self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", spy_connect)
+
+    httpd, port, thread = _stageb_programs_server(tmp_path, engine_db)
+    try:
+        httpd.v2_reader.notify(set(), programs_snapshot=programs, room_sessions=room_sessions, room_caps=caps)
+
+        st, _h, body = _v2_fetch(port, "/api/v2/programs")
+        assert st == 200
+        payload = json.loads(body)
+        assert payload["capabilities"] == {**caps, "card_summary": True}, "a programs[].card_summary key must auto-light the flag"
+        assert payload["reports_available"] is True
+        assert payload["card_summary_available"] is True
+
+        by_handle = {p["handle"]: p for p in payload["programs"]}
+        prog = by_handle["[ap:KHCNY3]"]
+        assert prog["card_summary"] == summary
+        assert prog["seat_count"] == 1 and len(prog["seat_cards"]) == 1
+        seat = prog["seat_cards"][0]
+        assert seat["name"] == "Seat One" and seat["state"] == "open" and seat["turn_live"] is True
+        assert seat["manager_session"] == "398" and seat["runtime"] == "claude"
+        assert seat["since_ms"] == int((now - 60000) / 1000.0 * 1000)
+        assert seat["last_ms"] == now
+        spark = prog["time_spark"]
+        assert spark["available"] is True and spark["seat_count"] == 1 and spark["active_count"] == 1
+        assert spark["duration_ms"] == 60000 and spark["buckets"] == [1] * 16
+        assert payload["time_spark"]["available"] is True and payload["time_spark"]["bins"] == 16
+        assert payload["time_spark"]["by_program"]["[ap:KHCNY3]"] == spark
+        assert payload["seat_cards"]["[ap:KHCNY3]"] == prog["seat_cards"]
+        quiet = by_handle["[ap:NOSMRY]"]
+        assert quiet["seat_cards"] == [] and quiet["seat_count"] == 0
+        assert quiet["time_spark"]["available"] is False and quiet["time_spark"]["reason"] == "no Room.sessions window"
+
+        expected_token = {"available": False, "reason": "D-63 · Ticket [ap:M89373] not served", "series": []}
+        assert payload["token_spark"] == expected_token
+        assert prog["token_spark"] == expected_token
+        assert b"open_meta" not in body and b"/api/tokens" not in body
+
+        # No Room.sessions window at all: the top-level time spark fails closed, never invents a window.
+        httpd.v2_reader.notify(set(), programs_snapshot=programs, room_sessions={})
+        st, _h, body = _v2_fetch(port, "/api/v2/programs")
+        assert st == 200
+        payload = json.loads(body)
+        assert payload["time_spark"]["available"] is False
+        assert payload["time_spark"]["reason"] == "no Room.sessions window"
+        assert payload["time_spark"]["by_program"]["[ap:KHCNY3]"]["available"] is False
+        assert payload["token_spark"] == expected_token
+        assert b"open_meta" not in body and b"/api/tokens" not in body
+
+        # The direct-mount pane is served through ALLOWED_STATIC.
+        st, hdrs, pane = _v2_fetch(port, "/v2/v2-programs-pane.js")
+        assert st == 200 and b"opcV2Programs" in pane
+        assert hdrs.get("Cache-Control") == "no-cache"
+        assert hdrs.get("X-Content-Type-Options") == "nosniff"
+        assert "javascript" in (hdrs.get("Content-Type") or "")
+
+        assert not [a for a in connects if isinstance(a, tuple) and len(a) > 1 and a[1] == 9911], (
+            f"GET /api/v2/programs must make zero :9911 connections, saw {connects!r}"
+        )
+        assert v2server.inspect_process_fds(engine_db)["engine_fds"] == 0
+    finally:
+        _stop_stageb_server(httpd, thread)
+
+
+def test_stageb_program_card_endpoint_fail_closed_and_handle_validation(tmp_path: Path):
+    """GET /api/v2/programs/<handle>/card fails closed when Room.card is absent (never 500),
+    returns 400 for an invalid handle and 404 for an unknown sub-route."""
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+
+    httpd, port, thread = _stageb_programs_server(tmp_path, engine_db)
+    try:
+        httpd.v2_reader.notify(set(), programs_snapshot=[], room_sessions={})
+
+        st, _h, body = _v2_fetch(port, "/api/v2/programs/KHCNY3/card")
+        assert st == 200
+        data = json.loads(body)
+        assert data["ok"] is True and data["available"] is False
+        assert data["card"] is None and data["owed"] == [] and data["reports"] == []
+        assert data["program"] == "[ap:KHCNY3]"
+        assert "Room.card" in data["reason"]
+
+        st, _h, body = _v2_fetch(port, "/api/v2/programs/not-a-handle/card")
+        assert st == 400 and json.loads(body)["ok"] is False
+
+        st, _h, body = _v2_fetch(port, "/api/v2/programs/KHCNY3/other")
+        assert st == 404 and json.loads(body)["ok"] is False
+
+        assert v2server.inspect_process_fds(engine_db)["engine_fds"] == 0
+    finally:
+        _stop_stageb_server(httpd, thread)
+
+
+def test_stageb_program_card_and_reports_autolight_when_room_methods_present(tmp_path: Path, monkeypatch):
+    """The card/reports adapters auto-light through hasattr once Room.card/Room.reports exist:
+    card splits owed/reports out of Room.card, not_found stays available with found=false, and
+    Room.reports carries item['links'] through as the ONE HTML-reports interface."""
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+
+    import marks_bridge
+
+    report_calls: list[dict] = []
+    monkeypatch.setattr(
+        marks_bridge.Room,
+        "card",
+        lambda self, program: {
+            "ok": True,
+            "data": {
+                "program": program,
+                "card_ap": "[ap:CARD01]",
+                "kind": "full",
+                "progress_text": "half way",
+                "owed": {"items": [{"id": 7, "text": "owed row"}]},
+                "reports": [{"report_ap": "RP-signal-1"}],
+            },
+        },
+        raising=False,
+    )
+
+    def fake_reports(self, **kwargs):
+        report_calls.append(dict(kwargs))
+        return {
+            "ok": True,
+            "items": [
+                {
+                    "report_ap": "RP-signal-1",
+                    "title": "Seal report",
+                    "state": "landed",
+                    "links": [{"target_ap": "[ap:KHCNY3]", "link_kind": "about"}],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(marks_bridge.Room, "reports", fake_reports, raising=False)
+
+    httpd, port, thread = _stageb_programs_server(tmp_path, engine_db)
+    try:
+        httpd.v2_reader.notify(set(), programs_snapshot=[], room_sessions={})
+
+        st, _h, body = _v2_fetch(port, "/api/v2/programs/KHCNY3/card")
+        assert st == 200
+        card = json.loads(body)
+        assert card["available"] is True and card["found"] is True
+        assert card["card"]["card_ap"] == "[ap:CARD01]" and card["card"]["progress_text"] == "half way"
+        assert "owed" not in card["card"] and "reports" not in card["card"]
+        assert card["owed"] == [{"id": 7, "text": "owed row"}]
+        assert card["reports"] == [{"report_ap": "RP-signal-1"}]
+
+        st, _h, body = _v2_fetch(port, "/api/v2/reports")
+        assert st == 200
+        reports = json.loads(body)
+        assert reports["available"] is True and reports["count"] == 1
+        assert reports["items"][0]["links"] == [{"target_ap": "[ap:KHCNY3]", "link_kind": "about"}]
+        assert report_calls[-1]["limit"] == 20 and report_calls[-1]["state"] is None
+
+        st, _h, body = _v2_fetch(port, "/api/v2/reports?home_program=KHCNY3&state=landed&limit=5")
+        assert st == 200 and json.loads(body)["count"] == 1
+        assert report_calls[-1]["home_program"] == "[ap:KHCNY3]"
+        assert report_calls[-1]["state"] == "landed" and report_calls[-1]["limit"] == 5
+
+        # Room.card's not_found answer is a live capability result, never a hard error.
+        monkeypatch.setattr(
+            marks_bridge.Room,
+            "card",
+            lambda self, program: {"ok": False, "error": {"code": "not_found", "message": "no card"}},
+            raising=False,
+        )
+        st, _h, body = _v2_fetch(port, "/api/v2/programs/KHCNY3/card")
+        assert st == 200
+        missing = json.loads(body)
+        assert missing["available"] is True and missing["found"] is False and missing["card"] is None
+
+        assert v2server.inspect_process_fds(engine_db)["engine_fds"] == 0
+    finally:
+        _stop_stageb_server(httpd, thread)
+
+
+def test_stageb_reports_endpoint_fail_closed_and_invalid_state(tmp_path: Path):
+    """GET /api/v2/reports returns {available:false, items:[]} when Room.reports is absent and
+    400 for a state outside open|writing|landed|archived."""
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+
+    httpd, port, thread = _stageb_programs_server(tmp_path, engine_db)
+    try:
+        httpd.v2_reader.notify(set(), programs_snapshot=[], room_sessions={})
+
+        st, _h, body = _v2_fetch(port, "/api/v2/reports")
+        assert st == 200
+        data = json.loads(body)
+        assert data["ok"] is True and data["available"] is False and data["items"] == []
+        assert "Room.reports" in data["reason"]
+
+        st, _h, body = _v2_fetch(port, "/api/v2/reports?state=bogus")
+        assert st == 400 and json.loads(body)["ok"] is False
+
+        assert v2server.inspect_process_fds(engine_db)["engine_fds"] == 0
+    finally:
+        _stop_stageb_server(httpd, thread)
+
+
+def test_c13_c15_meta_only_never_absorbs_rev_bump_in_commit_before_notify_window(tmp_path: Path):
+    """C13/C15 Path 1 (production order commit() before notify()): a meta_dirty cache entry must never
+    absorb a sessions.rev bump without loading turns; polling in the commit-before-notify window must
+    deliver both in-place streaming prose on the last turn and an earlier patch_tool_result."""
+    db_path = tmp_path / "v2.sqlite3"
+    sid = "cc-c1315a01-1111-2222-3333-444444444401"
+    conn = v2db.open_rw(db_path)
+    v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=sid[3:], title="MetaDirtyRace", state="open")
+    for i in range(21):
+        tools = (
+            [{"id": "call-5", "name": "shell", "status": "running", "in_preview": "ls", "in_bytes": 2, "out_preview": "", "out_bytes": 0}]
+            if i == 5
+            else None
+        )
+        v2db.upsert_turn(
+            conn,
+            session_id=sid,
+            role="user" if i % 2 == 0 else "assistant",
+            ts=1000 + i * 100,
+            text=f"turn-{i}-initial",
+            tools=tools,
+            native_turn_id=f"m{i}",
+        )
+    conn.commit()
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
+    try:
+        init = rdr.get_turns(sid)
+        assert init is not None and init["turn_count"] == 21
+        r0 = init["rev"]
+        assert init["turns"][5]["tools"][0]["status"] == "running"
+        assert init["turns"][20]["text"] == "turn-20-initial"
+
+        # 1. Room metadata notify marks cached entry meta_dirty=True, dirty=False.
+        rdr.notify({}, meta_changed_sids={sid})
+        assert rdr._lru[sid]["meta_dirty"] is True and rdr._lru[sid]["dirty"] is False
+
+        # 2. Updater commits in-place updates (streaming prose on seq=20 + patch_tool_result on seq=5) BEFORE notify().
+        seq20, mut20 = v2db.upsert_turn(
+            conn,
+            session_id=sid,
+            role="user",
+            ts=4000,
+            text="streaming-tail-chunk",
+            native_turn_id="m20",
+            merge_existing=True,
+        )
+        assert seq20 == 20 and mut20 is True
+        patched_seq = v2db.patch_tool_result(
+            conn,
+            sid,
+            "call-5",
+            status="ok",
+            out_preview="tool-5-completed",
+            out_bytes=16,
+        )
+        assert patched_seq == 5
+        conn.commit()  # Production order: commit() happens BEFORE notify()
+
+        # 3. Poll 1 lands inside the commit-before-notify window while entry is meta_dirty.
+        p1 = rdr.get_turns(sid, after_seq=20, rev=r0)
+        assert p1 is not None
+        delivered_by_seq = {t["seq"]: t for t in p1["turns"]}
+
+        # 4. Updater now calls notify() for the committed in-place changes.
+        rdr.notify({sid: 5})
+
+        # 5. Poll 2 after notify() with client's advanced rev from Poll 1.
+        p2 = rdr.get_turns(sid, after_seq=20, rev=p1["rev"])
+        assert p2 is not None
+        for t in p2["turns"]:
+            delivered_by_seq[t["seq"]] = t
+
+        # Across Poll 1 + Poll 2 (and already on Poll 1 because meta_only falls through), the client MUST receive
+        # both the patched seq=5 tool result and the updated seq=20 streaming prose (never stranded by changed: False).
+        assert p1["changed"] is True
+        assert 5 in {t["seq"] for t in p1["turns"]} and 20 in {t["seq"] for t in p1["turns"]}
+        assert 5 in delivered_by_seq, f"seq=5 stranded! p1={p1['changed']}/{len(p1['turns'])}, p2={p2['changed']}/{len(p2['turns'])}"
+        assert delivered_by_seq[5]["tools"][0]["status"] == "ok"
+        assert delivered_by_seq[5]["tools"][0]["out_preview"] == "tool-5-completed"
+        assert 20 in delivered_by_seq, f"seq=20 stranded! p1={p1['changed']}/{len(p1['turns'])}, p2={p2['changed']}/{len(p2['turns'])}"
+        assert "streaming-tail-chunk" in delivered_by_seq[20]["text"]
+
+        # 6. Steady-state Poll 3 converges cleanly to changed=False (no infinite resend loop).
+        p3 = rdr.get_turns(sid, after_seq=20, rev=p2["rev"])
+        assert p3 is not None and p3["changed"] is False and p3["turns"] == []
+
+        # 7. Sub-case: get_session() lands in the commit-before-notify window while meta_dirty;
+        #    subsequent client get_turns() with prior rev must still receive the updated turn.
+        r_before = p2["rev"]
+        rdr.notify({}, meta_changed_sids={sid})
+        v2db.upsert_turn(
+            conn,
+            session_id=sid,
+            role="user",
+            ts=4500,
+            text="second-streaming-chunk",
+            native_turn_id="m20",
+            merge_existing=True,
+        )
+        conn.commit()
+        sess_res = rdr.get_session(sid)
+        assert sess_res is not None and sess_res["rev"] > r_before
+        rdr.notify({sid: 20})
+        p4 = rdr.get_turns(sid, after_seq=20, rev=r_before)
+        assert p4 is not None and p4["changed"] is True
+        p4_by_seq = {t["seq"]: t for t in p4["turns"]}
+        assert 20 in p4_by_seq and "second-streaming-chunk" in p4_by_seq[20]["text"]
+    finally:
+        rdr.close()
+        conn.close()
+
+
+def test_c13_c15_partial_dirty_from_commit_before_notify_delivers_earlier_patch_tool_result(tmp_path: Path):
+    """C13/C15 Path 2 (production order commit() before notify()): when a cached entry already has
+    dirty_from=18 and a concurrent patch_tool_result on seq=5 commits before notify({sid: 5}), Poll 1
+    in the commit-before-notify window advances cached rev while loading only seq>=18; after notify({sid: 5}),
+    Poll 2 must deliver seq=5 (not fast-path changed: False), while subsequent appends still resend only the append."""
+    db_path = tmp_path / "v2.sqlite3"
+    sid = "cc-c1315b02-1111-2222-3333-444444444402"
+    conn = v2db.open_rw(db_path)
+    v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=sid[3:], title="PartialDirtyRace", state="open")
+    for i in range(21):
+        tools = (
+            [{"id": "call-5", "name": "shell", "status": "running", "in_preview": "rg", "in_bytes": 2, "out_preview": "", "out_bytes": 0}]
+            if i == 5
+            else None
+        )
+        v2db.upsert_turn(
+            conn,
+            session_id=sid,
+            role="user" if i % 2 == 0 else "assistant",
+            ts=2000 + i * 100,
+            text=f"msg-{i}",
+            tools=tools,
+            native_turn_id=f"m{i}",
+        )
+    conn.commit()
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
+    try:
+        init = rdr.get_turns(sid)
+        assert init is not None and init["turn_count"] == 21
+        r0 = init["rev"]
+
+        # 1. Earlier update on seq=18 commits and notifies, leaving cached entry dirty=True, dirty_from_seq=18.
+        seq18, mut18 = v2db.upsert_turn(
+            conn,
+            session_id=sid,
+            role="user",
+            ts=5000,
+            text="tail-update-18",
+            native_turn_id="m18",
+            merge_existing=True,
+        )
+        assert seq18 == 18 and mut18 is True
+        conn.commit()
+        rdr.notify({sid: 18})
+        assert rdr._lru[sid]["dirty"] is True and rdr._lru[sid]["dirty_from_seq"] == 18
+
+        # 2. Concurrent in-place patch_tool_result on seq=5 commits BEFORE notify({sid: 5}).
+        patched_seq = v2db.patch_tool_result(
+            conn,
+            sid,
+            "call-5",
+            status="ok",
+            out_preview="early-seq5-result",
+            out_bytes=17,
+        )
+        assert patched_seq == 5
+        conn.commit()  # Production order: commit() happens BEFORE notify()
+
+        # 3. Poll 1 (Client A & Client B) lands in the commit-before-notify window:
+        #    loads only seq>=18 and advances cached rev to include the committed rev bump.
+        p1 = rdr.get_turns(sid, after_seq=20, rev=r0)
+        assert p1 is not None and p1["changed"] is True
+        p1_seqs = [t["seq"] for t in p1["turns"]]
+        assert p1_seqs == [18, 19, 20], p1_seqs  # seq=5 was skipped by partial dirty_from=18
+        client_rev = p1["rev"]
+
+        # 4. Updater now finishes its tick and calls notify({sid: 5}).
+        rdr.notify({sid: 5})
+
+        # 5. Poll 2 (Client A at after_seq=20, rev=client_rev) MUST NOT fast-path changed=False;
+        #    it must deliver the patched seq=5 (without resending seq 0..4).
+        p2 = rdr.get_turns(sid, after_seq=20, rev=client_rev)
+        assert p2 is not None and p2["changed"] is True, f"seq=5 stranded by changed=False: {p2}"
+        assert p2["rev"] > client_rev
+        p2_by_seq = {t["seq"]: t for t in p2["turns"]}
+        assert min(p2_by_seq) == 5, sorted(p2_by_seq)
+        assert p2_by_seq[5]["tools"][0]["status"] == "ok"
+        assert p2_by_seq[5]["tools"][0]["out_preview"] == "early-seq5-result"
+
+        # 5b. A second tab (Client B) that also held client_rev still gets seq=5 even after Client A cleared dirty.
+        p2_tab_b = rdr.get_turns(sid, after_seq=20, rev=client_rev)
+        assert p2_tab_b is not None and p2_tab_b["changed"] is True
+        assert 5 in {t["seq"] for t in p2_tab_b["turns"]}
+
+        # 6. Steady-state Poll 3 converges cleanly to changed=False (no infinite resend loop).
+        p3 = rdr.get_turns(sid, after_seq=20, rev=p2["rev"])
+        assert p3 is not None and p3["changed"] is False and p3["turns"] == []
+
+        # 7. Subsequent normal append (seq=21) still uses exact-rev delta resend (ONLY seq=21, no full resend).
+        seq21, mut21 = v2db.upsert_turn(
+            conn,
+            session_id=sid,
+            role="assistant",
+            ts=6000,
+            text="fresh-append-21",
+            native_turn_id="m21",
+        )
+        assert seq21 == 21 and mut21 is True
+        conn.commit()
+        rdr.notify({sid: 21})
+        p4 = rdr.get_turns(sid, after_seq=20, rev=p2["rev"])
+        assert p4 is not None and p4["changed"] is True
+        assert [t["seq"] for t in p4["turns"]] == [21], [t["seq"] for t in p4["turns"]]
+        assert p4["turns"][0]["text"] == "fresh-append-21"
+    finally:
+        rdr.close()
+        conn.close()
+
+
+def test_c11_room_sessions_drain_truncation_logs_loud_error_and_health_counter(tmp_path: Path):
+    """C11 guard: _load_room_full counts pages per state drain, stops at the 20-page cap, logs one loud error
+    when has_more remains True, and exposes updater.room_sessions_truncated (keyed by state) in metrics/health."""
+    db_path = tmp_path / "v2.sqlite3"
+    log_path = tmp_path / "c11.log"
+    httpd = v2server.build_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        start_updater=False,
+        quiet_logs=True,
+        log_file=log_path,
+        updater_kwargs={"engine_db_path": None},
+    )
+    logged_errors: list[str] = []
+    upd = v2updater.V2Updater(
+        db_path,
+        reader=httpd.v2_reader,
+        claude_roots=(),
+        opencode_db_path=tmp_path / "missing.db",
+        agy_brain_root=tmp_path / "no-brain",
+        agy_runs_root=tmp_path / "no-runs",
+        engine_db_path=None,
+        log_error=lambda msg, **_kw: logged_errors.append(msg),
+    )
+    httpd.v2_updater = upd
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+
+    closed_pages_called = {"n": 0}
+
+    class FakeRoom:
+        def programs(self, **_kw):
+            return {"items": [], "has_more": False}
+
+        def sessions(self, **kw):
+            if kw.get("backend") == "claude" and kw.get("state") == "closed":
+                closed_pages_called["n"] += 1
+                page = closed_pages_called["n"]
+                return {
+                    "items": [{"id": f"cc-closed-p{page}", "backend": "claude", "state": "closed", "title": f"Closed {page}"}],
+                    "has_more": True,
+                    "next_cursor": f"cursor-{page + 1}",
+                }
+            return {"items": [], "has_more": False}
+
+        def sessions_by_id(self, sids):
+            return {}
+
+        def tenures(self, *_a, **_kw):
+            return {"items": [], "has_more": False}
+
+        def marks(self, **_kw):
+            return {"items": [], "has_more": False, "data": {}}
+
+        def mark_revisions(self, **_kw):
+            return {"ok": True, "data": {"round_reads_since": None, "revisions": {}}}
+
+    try:
+        # Clean baseline before truncation.
+        base_m = upd.metrics()
+        assert base_m["room_sessions_truncated"] == {}
+        assert base_m["room_sessions_truncated_total"] == 0
+        assert base_m["room_sessions_page_cap"] == v2updater.ROOM_SESSIONS_MAX_PAGES == 20
+
+        upd._load_room_full(FakeRoom())
+        assert closed_pages_called["n"] == 20
+        assert len(logged_errors) == 1
+        assert "claude:closed" in logged_errors[0]
+        assert "20-page cap" in logged_errors[0]
+
+        m = upd.metrics()
+        assert m["room_sessions_truncated"] == {"claude:closed": 1}
+        assert m["room_sessions_truncated_total"] == 1
+
+        st, _h, body = _v2_fetch(port, "/api/v2/health")
+        assert st == 200
+        health = json.loads(body)
+        assert health["updater"]["room_sessions_truncated"] == {"claude:closed": 1}
+        assert health["updater"]["room_sessions_truncated_total"] == 1
+        assert health["updater"]["room_sessions_page_cap"] == 20
+    finally:
+        upd.stop()
+        httpd.shutdown()
+        httpd.server_close()
+        httpd.v2_reader.close()
+        thread.join(timeout=2)
+
+
+def test_server_aborted_client_pipes_count_as_client_disconnects_not_http_errors(tmp_path: Path, monkeypatch):
+    """Aborted client sockets (BrokenPipeError / ConnectionResetError) escaping finish_request or handle_error
+    classify as client_disconnects rather than inflating http_errors."""
+    db_path = tmp_path / "v2.sqlite3"
+    log_path = tmp_path / "pipes.log"
+    httpd = v2server.build_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        start_updater=False,
+        quiet_logs=True,
+        log_file=log_path,
+    )
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        orig_finish = httpd.finish_request
+        faults = [BrokenPipeError("broken pipe on flush"), ConnectionResetError(104, "peer reset on keep-alive")]
+
+        def pipe_finish(req, addr):
+            if faults:
+                raise faults.pop(0)
+            return orig_finish(req, addr)
+
+        monkeypatch.setattr(httpd, "finish_request", pipe_finish)
+        for _ in range(2):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                c.request("GET", "/api/v2/health")
+                with pytest.raises(http.client.HTTPException):
+                    c.getresponse()
+            finally:
+                c.close()
+        monkeypatch.setattr(httpd, "finish_request", orig_finish)
+
+        st, _h, body = _v2_fetch(port, "/api/v2/health")
+        assert st == 200
+        h = json.loads(body)
+        assert h["client_disconnects"] >= 2
+        assert h["http_errors"] == 0
+        assert h["last_http_error"] is None
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        httpd.v2_reader.close()
+        thread.join(timeout=2)
+
+
+def test_v2_rounds_pane_clears_removed_last_tag_synchronously_without_touching_other_sessions():
+    """Removing the last tag on an unstarred/unnoted turn omits it from session_marks.turns; v2-rounds-pane
+    must clear it.tags synchronously in the subscriber before poll(true) resolves, while preserving other sessions' tags."""
+    body = r"""
+    const SID_A = 'cc-7a7a7a7a-1111-2222-3333-444444444401';
+    const SID_B = 'cc-7b7b7b7b-1111-2222-3333-444444444402';
+    const SUBJ_A = 'turn:' + SID_A + '@m1';
+    const SUBJ_B = 'turn:' + SID_B + '@m1';
+    const tagDefs = [
+      { tag_id: 't1aaaaaa', name: 'One', color: 'gray', created_at: 1 },
+    ];
+    let holdNextPoll = false;
+    let releasePoll = null;
+    const client = M.createMarksClient({
+      doc,
+      fetchImpl: routeFetch((u, opts) => {
+        if (u.includes('/api/v2/managers')) return jsonResp(200, { ok: true, available: true, managers: [] });
+        if (u.includes('/api/v2/marks') && opts && opts.method === 'POST') {
+          // Removing the last tag omits SUBJ_A from session_marks.turns.
+          return jsonResp(200, {
+            ok: true,
+            scope: 'session',
+            session: SID_A,
+            subject: SUBJ_A,
+            session_marks: {
+              ok: true,
+              available: true,
+              session_id: SID_A,
+              tag_defs: tagDefs,
+              round_reads_since: null,
+              session: { starred: false, pinned: false, name: null, manager_session: null, tags: [] },
+              turns: {},
+            },
+          });
+        }
+        if (u.includes('/api/v2/rounds')) {
+          if (holdNextPoll) {
+            return new Promise(resolve => {
+              releasePoll = () => resolve(jsonResp(200, {
+                ok: true,
+                available: true,
+                scope: 'all',
+                rev: 2,
+                round_reads_since: null,
+                tag_defs: tagDefs,
+                unread_count: 0,
+                items: [
+                  mkRoundsItem(SUBJ_A, SID_A, 1, { tags: [] }),
+                  mkRoundsItem(SUBJ_B, SID_B, 1, { tags: ['t1aaaaaa'] }),
+                ],
+              }));
+            });
+          }
+          return jsonResp(200, {
+            ok: true,
+            available: true,
+            scope: 'all',
+            rev: 1,
+            round_reads_since: null,
+            tag_defs: tagDefs,
+            unread_count: 0,
+            items: [
+              mkRoundsItem(SUBJ_A, SID_A, 1, { tags: ['t1aaaaaa'] }),
+              mkRoundsItem(SUBJ_B, SID_B, 1, { tags: ['t1aaaaaa'] }),
+            ],
+          });
+        }
+        return jsonResp(200, { ok: true });
+      }),
+    });
+
+    const rounds = R.mountV2Rounds(newHost(), { marksClient: client, defaultScope: 'all', pollIntervalMs: 999999, callbacks: {} });
+    await flush(24);
+
+    let capturedA = null;
+    let capturedB = null;
+    const origOpen = client.openTagPopover;
+    client.openTagPopover = (anchorEl, subject, label, opts) => {
+      if (subject === SUBJ_A) capturedA = opts;
+      if (subject === SUBJ_B) capturedB = opts;
+      return origOpen(anchorEl, subject, label, opts);
+    };
+
+    const tagBtns = [];
+    const walkBtns = el => {
+      if (!el) return;
+      if (el.tagName === 'BUTTON' && String(el.textContent || '').includes('🏷')) tagBtns.push(el);
+      for (const ch of (el.children || [])) walkBtns(ch);
+    };
+    walkBtns(rounds.listEl);
+    eq(tagBtns.length, 2, 'two turn tag buttons in All scope');
+    tagBtns[0].onclick({ stopPropagation() {} });
+    tagBtns[1].onclick({ stopPropagation() {} });
+    ok(capturedA && capturedB, 'captured tag getters for both sessions');
+    eq(JSON.stringify(capturedA.getTags()), JSON.stringify(['t1aaaaaa']), 'initial tag on SID_A');
+    eq(JSON.stringify(capturedB.getTags()), JSON.stringify(['t1aaaaaa']), 'initial tag on SID_B');
+
+    // Hold the follow-up poll(true) so we prove the synchronous update happens BEFORE poll resolves.
+    holdNextPoll = true;
+    await client.postMark({ action: 'untag', subject: SUBJ_A, tag_id: 't1aaaaaa' });
+    eq(JSON.stringify(capturedA.getTags()), JSON.stringify([]), 'SID_A removed tag clears synchronously before poll resolves');
+    eq(JSON.stringify(capturedB.getTags()), JSON.stringify(['t1aaaaaa']), 'SID_B tag untouched by SID_A session_marks snapshot');
+
+    if (releasePoll) releasePoll();
+    await flush(12);
+    rounds.destroy();
+    """
+    _run_node_js(body)

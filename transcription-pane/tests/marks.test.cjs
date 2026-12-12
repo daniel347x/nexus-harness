@@ -1045,38 +1045,6 @@ test('U17 a keyed versions 404 does not make the kind gone and a list lookup is 
   assert.equal(roots.status(),'ok');
 });
 
-test('P4.26 the actual marks client decides marked and unmarked rounds', async()=>{
-  const {makeScaleFixture}=require('./conversation-harness.cjs');
-  const {projectEvent}=require('../static/conversation-row.js');
-  const sample=makeScaleFixture({source:'host-stored',rows:6});
-  const [,old,alsoOld,recent,,unmarked]=sample.events;
-  const olderKey=old.star.key, recentKey=recent.star.key;
-  const fake=server({since:recent.time}),{marks}=load(fake),reads=marks.kind('round-reads');
-  fake.shards.set(sample.sessionKey,{[olderKey]:{read:false,at:1},[recentKey]:{read:true,at:2}});
-  reads.watch(olderKey);await settle();
-  const peek=await reads.peek(sample.sessionKey);
-  const items=sample.events.map(event=>{
-    const {round,rowId,semanticKind,prose}=projectEvent(event,{backend:'claude',history:false});
-    return {...round,seq:event.seq,rowId,semanticKind,hasProse:prose.hasProse,shown:round.content};
-  });
-  const ctx={setTimeout,clearTimeout};vm.runInNewContext(seenSource,ctx);
-  const win={frameElement:null,IntersectionObserver:class {observe(){}}};
-  const tracker=ctx.opcSeenLatest.create({ownerDocument:{hidden:false,defaultView:win},getClientRects:()=>[{}]});
-  const s=tracker.rounds(sample.sessionKey,items,{epoch:sample.epoch,reads});
-  assert.deepEqual(plain(s.rounds.filter(e=>e.info.readKey).map(e=>[e.info.readKey,e.read])),
-    [[olderKey,false],[alsoOld.star.key,true],[recentKey,true],[unmarked.star.key,false]]);
-  assert.equal(s.total,2);
-  assert.equal(ctx.opcSeenLatest.unread(items,{reads:peek}),2);
-  assert.equal(reads.explicit(alsoOld.star.key),null);
-  assert.equal(reads.explicit(unmarked.star.key),null);
-  const unknown=server({since:null}),readUnknown=load(unknown).marks.kind('round-reads');
-  readUnknown.watch(unmarked.star.key);await settle();
-  assert.equal(readUnknown.since(),null);
-  assert.equal(tracker.rounds(sample.sessionKey,items,{epoch:sample.epoch,reads:readUnknown}).total,0);
-  assert.equal(fake.requests.filter(r=>r.method==='POST').length,0);
-  assert.equal(unknown.requests.filter(r=>r.method==='POST').length,0);
-});
-
 test('P4.29 unavailable marks keep last good values and read controls', async()=>{
   const fake=server({since:100}),{marks}=load(fake),reads=marks.kind('round-reads');
   const selected=key('fixture-first'), neighbour=key('fixture-next');

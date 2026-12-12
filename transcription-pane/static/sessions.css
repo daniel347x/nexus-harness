@@ -258,13 +258,14 @@ body.phone-programs.sessions-compact-header #sessions-freshness { display:block 
 .new-added-menu[hidden], .new-added-menu [hidden] { display:none; }
 .new-added-menu button { display:grid; text-align:left; }
 .new-added-menu small { font-size:var(--fs-micro); color:var(--text-2); }
-#sessions-notice { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--text-2); }
+#sessions-notice { flex:none; margin:0 2px 4px; font-size:var(--fs-micro); color:var(--text-2); }
 #sessions-notice[hidden] { display:none; }
+aside > #quota-bar, aside > #standing-agents { flex:none; }
 #sessions-freshness { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--text-2); }
 #sessions-host-load, #sessions-reaping { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--text-2); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 #sessions-host-load[hidden], #sessions-reaping[hidden] { display:none; }
 /* quota row: one line, full width; narrow lists shorten then drop the bracketed time left, then the provider words, then the window names (all on hover) */
-.quota-bar { container-type:inline-size; display:flex; align-items:center; gap:8px; margin:0 0 5px; padding:2px 6px; min-height:19px;
+.quota-bar { flex:none; container-type:inline-size; display:flex; align-items:center; gap:8px; margin:0 0 5px; padding:2px 6px; min-height:19px;
   border:1px solid var(--quota-border); border-radius:4px; background:var(--quota-bg); color:var(--quota-text);
   font-size:var(--quota-fs); line-height:1.3; white-space:nowrap; overflow:hidden; cursor:pointer; user-select:none; }
 .quota-bar:empty::before { content:'allotments …'; color:var(--quota-provider); }
@@ -715,16 +716,7 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 .pane-switch button { padding:1px 10px; font-size:var(--ribbon-fs); line-height:1.35; border:0; border-radius:4px; background:transparent; color:var(--text-2); }
 .pane-switch button:hover { background:var(--surface-3); }
 .pane-switch button[aria-pressed=true] { background:var(--surface-hi); color:var(--text); font-weight:650; }
-/* Tiny V1/V2 pane version switch sitting at the top-right of Programs (until Stage B retires V1 Programs). */
-.v2-pane-toggle { position:absolute; top:1px; right:4px; z-index:5; display:inline-flex; align-items:center; gap:1px; padding:1px; border:1px solid var(--line); border-radius:4px; background:var(--surface); }
-.v2-pane-toggle button { padding:0 5px; height:16px; font-size:10px; line-height:14px; font-weight:700; letter-spacing:.03em; border:0; border-radius:3px; background:transparent; color:var(--text-dim); }
-.v2-pane-toggle button:hover { color:var(--text); background:var(--surface-3); }
-.v2-pane-toggle button[aria-pressed=true] { background:var(--surface-hi); color:var(--pane-title); }
-.v2-pane-frame { flex:1 1 auto; display:block; width:100%; height:100%; min-height:0; border:0; background:var(--bg); }
-.v2-pane-frame[hidden] { display:none !important; }
-body.side-dragging .v2-pane-frame { pointer-events:none; }
-aside.v2-active > :not(.pane-title):not(#v2-programs-toggle):not(#v2-programs-frame) { display:none !important; }
-/* Direct-mount V2 hosts inside desktop Conversation (#history) and Rounds (#rounds-pane) columns. */
+/* Direct-mount V2 hosts inside desktop Programs (aside), Conversation (#history), and Rounds (#rounds-pane) columns. */
 .v2-host { flex:1 1 auto; display:flex; flex-direction:column; min-width:0; min-height:0; overflow:hidden; }
 .v2-boot-unavail { margin:10px; padding:8px 11px; border:1px solid #6b5328; border-radius:5px; background:#2b2316; color:#f3d59c; font-size:12.5px; }
 /* Overlay V1's existing New Manager / Sub-session dialog cleanly above direct-mounted V2 Conversation when opened. */

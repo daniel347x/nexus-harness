@@ -9,49 +9,8 @@
 </head>
 <body>
   <div id="v2-app" class="v2-app">
-    <aside id="v2-programs-pane" class="v2-programs-pane v2-mount" aria-label="Programs and sessions">
-      <div class="v2-paste-bar">
-        <input id="v2-paste-input" type="text" spellcheck="false" autocomplete="off"
-               placeholder="Paste ID (cc-…, ses_…, agy-…, UUID, or v1 summary)">
-        <button id="v2-paste-go" type="button">Go</button>
-      </div>
-
-      <div id="v2-programs-list-view" class="v2-programs-view">
-        <div class="v2-side-meta">
-          <span id="v2-programs-status">Loading…</span>
-          <button id="v2-programs-refresh" type="button" class="v2-mini" title="Refresh list">⟳</button>
-        </div>
-        <div id="v2-prog-filters" class="v2-prog-filters" role="group" aria-label="Filter programs by mark">
-          <button type="button" class="v2-filter-btn active" data-filter="all">All</button>
-          <button type="button" class="v2-filter-btn" data-filter="starred" title="Starred programs">★</button>
-          <button type="button" class="v2-filter-btn" data-filter="pinned" title="Pinned programs">📌</button>
-          <button type="button" class="v2-filter-btn" data-filter="bookmarked" title="Bookmarked programs">🔖</button>
-        </div>
-        <div class="v2-prog-legend" title="A yellow border means Room reports an active turn (turn_live) on this program right now.">
-          <span class="v2-legend-swatch" aria-hidden="true"></span>
-          <span>Yellow border = active turn right now</span>
-        </div>
-        <div id="v2-programs-scroll" class="v2-programs-scroll">
-          <div class="v2-section-head">Programs</div>
-          <div id="v2-programs-list"></div>
-          <div class="v2-section-head">Recent / Freestanding</div>
-          <div id="v2-recent-list"></div>
-        </div>
-      </div>
-
-      <div id="v2-program-detail-view" class="v2-programs-view" hidden>
-        <div class="v2-detail-nav">
-          <button id="v2-program-back" type="button" class="v2-btn v2-back-btn" title="Back to Programs (Esc)">← Programs</button>
-          <span id="v2-detail-handle" class="v2-meta-chip"></span>
-          <span class="v2-spacer"></span>
-          <button id="v2-detail-refresh" type="button" class="v2-mini" title="Refresh">⟳</button>
-        </div>
-        <div id="v2-detail-header" class="v2-detail-header"></div>
-        <div id="v2-program-sessions-scroll" class="v2-programs-scroll">
-          <div id="v2-detail-sessions-head" class="v2-section-head">Sessions</div>
-          <div id="v2-program-sessions-list"></div>
-        </div>
-      </div>
+    <aside id="v2-programs-pane" class="v2-programs-pane" aria-label="Programs and sessions">
+      <div id="v2-programs-host" class="v2-host"></div>
     </aside>
 
     <section id="v2-conv-pane" class="v2-conv-pane" aria-label="Conversation">
@@ -65,6 +24,7 @@
 
   <script src="markdown.js"></script>
   <script src="v2-marks-client.js"></script>
+  <script src="v2-programs-pane.js"></script>
   <script src="v2-conversation-core.js"></script>
   <script src="v2-rounds-pane.js"></script>
   <script src="app.js"></script>

@@ -1,6 +1,15 @@
 <!doctype html><meta charset="utf-8"><title>The banner on an older Manager · actual integrated Manager App, inert reads</title>
 <style>body{margin:0}#pane{width:1400px;height:930px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="pane"></iframe><pre id="results">running…</pre>
+<!-- stageb:retired-assets --><script>
+/* Stage B: the retired V1 assets answer an empty 200 so a fixture never injects a 404 page as script or markup. */
+(()=>{const REAL=globalThis.fetch.bind(globalThis);
+const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','conversation-rounds.js','conversation-row.js','conversation-selection.js','conversation.js','m-programs.html','m-programs.css','running-strip.js','running-strip.css','running-gauges.js','program-shape.js','program-reports.css','running-menu-fixture.js']);
+globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
+  try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
+  if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
+  return REAL(input,init);})();})();
+</script>
 <script>
 // Dan twice dictated to an older Manager by mistake. The editor's Send target, not the conversation on screen, decides: when it
 // is a Manager older than the top of Programs (the sessions frame's newestManagerRow), a bar above the text box says so, with one

@@ -46,6 +46,7 @@ ALLOWED_STATIC = frozenset((
     "v2-marks-client.js",
     "v2-conversation-core.js",
     "v2-rounds-pane.js",
+    "v2-programs-pane.js",
     "v2-widgets.css",
 ))
 _CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
@@ -212,6 +213,8 @@ class V2HTTPServer(ThreadingHTTPServer):
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:
             self.finish_request(request, client_address)
+        except _CLIENT_GONE:
+            self.record_client_disconnect()
         except Exception:  # noqa: BLE001
             try:
                 self.handle_error(request, client_address)
@@ -220,10 +223,16 @@ class V2HTTPServer(ThreadingHTTPServer):
         finally:
             try:
                 self.shutdown_request(request)
+            except _CLIENT_GONE:
+                pass
             except Exception as exc:  # noqa: BLE001
                 self.v2_log.error(f"shutdown_request faulted for {client_address}: {exc}", exc_info=True)
 
     def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, _CLIENT_GONE):
+            self.record_client_disconnect()
+            return
         self.record_http_error(f"unhandled request exception from {client_address}", exc_info=True)
 
     def server_health_metrics(self) -> dict[str, Any]:
@@ -323,9 +332,9 @@ def inspect_process_fds(engine_db_path: Path | str | None = None) -> dict[str, i
 
 # @beacon[
 #   id=opc-v2@V2Handler,
-#   slice_labels=opc-v2,opc-v2-reader,
+#   slice_labels=opc-v2,opc-v2-reader,opc-programs,opc-cards-reports,
 #   kind=ast,
-#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, dynamic engine.store.default_path() FD health checks, and loud 500/error reporting serving universal /v2/<asset> direct-mount JS/CSS modules plus /api/v2/{health,programs,managers,rounds,decisions/<ruling_id>,notes/<kind>/<id>,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, on-demand Room lookups (tenures, sessions, turns, decision, note, marks, notes), and MarkStore writes.,
+#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, dynamic engine.store.default_path() FD health checks, and loud 500/error reporting serving universal /v2/<asset> direct-mount JS/CSS modules (incl. v2-programs-pane.js) plus /api/v2/{health,programs,programs/<handle>/card,reports,managers,rounds,decisions/<ruling_id>,notes/<kind>/<id>,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, fail-closed Room lookups (card, reports, tenures, sessions, turns, decision, note, marks, notes), and MarkStore writes.,
 # ]
 class V2Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -480,6 +489,10 @@ class V2Handler(BaseHTTPRequestHandler):
             return self._handle_health()
         if path == "/api/v2/programs":
             return self._handle_programs()
+        if path.startswith("/api/v2/programs/"):
+            return self._handle_program_subroute(path[len("/api/v2/programs/"):])
+        if path == "/api/v2/reports":
+            return self._handle_reports(query)
         if path == "/api/v2/managers":
             return self._handle_managers()
         if path == "/api/v2/rounds":
@@ -539,6 +552,41 @@ class V2Handler(BaseHTTPRequestHandler):
 
     def _handle_programs(self) -> None:
         self._json(200, self.server.v2_reader.get_programs())
+
+    def _handle_program_subroute(self, tail: str) -> None:
+        parts = [unquote(p) for p in tail.split("/") if p != ""]
+        if len(parts) != 2 or parts[1] != "card":
+            self._json(404, {"ok": False, "error": "unknown program route"})
+            return
+        engine_db = self._engine_db_arg()
+        caps = self.server.v2_reader.room_capabilities()
+        try:
+            res = marks_bridge.read_program_card(engine_db, parts[0], room_caps=caps)
+        except marks_bridge.MarkBridgeError as exc:
+            self._json(exc.code, {"ok": False, "status": exc.status, "error": str(exc)})
+            return
+        self._json(200, res)
+
+    def _handle_reports(self, query: dict[str, list[str]]) -> None:
+        engine_db = self._engine_db_arg()
+        caps = self.server.v2_reader.room_capabilities()
+        home_program = (query.get("home_program") or [None])[0]
+        program = (query.get("program") or [None])[0]
+        state = (query.get("state") or [None])[0]
+        limit = _qint(query, "limit", 20)
+        try:
+            res = marks_bridge.read_reports(
+                engine_db,
+                home_program=home_program,
+                program=program,
+                state=state,
+                limit=limit,
+                room_caps=caps,
+            )
+        except marks_bridge.MarkBridgeError as exc:
+            self._json(exc.code, {"ok": False, "status": exc.status, "error": str(exc)})
+            return
+        self._json(200, res)
 
     def _handle_managers(self) -> None:
         engine_db = self._engine_db_arg()

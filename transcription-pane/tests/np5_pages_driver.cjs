@@ -123,8 +123,7 @@ function makeDesktop(counters, getNow) {
     fetch: pageFetch,
   };
   const files = [
-    'conversation-reader.js', 'conversation-row.js', 'conversation.js', 'conversation-rounds.js',
-    'conversation-selection.js', 'conversation-presenter.js', 'marks.js', 'seen-latest.js',
+    'conversation-reader.js', 'marks.js', 'seen-latest.js',
     'quota-halt.js', 'manager-order.js', 'sessions.js',
   ];
   const shared = fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'), 'utf8');
@@ -208,7 +207,7 @@ function makePhone(counters, getNow) {
   };
   vm.createContext(ctx);
   const deps = [
-    'conversation-reader.js', 'conversation.js', 'conversation-selection.js',
+    'conversation-reader.js',
     'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js',
     'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js',
     'phone-composer.js', 'composer-delivery.js', 'manager-order.js', 'quota-halt.js', 'seen-latest.js',

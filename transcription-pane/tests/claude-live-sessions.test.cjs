@@ -2,13 +2,13 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8')+(fs.existsSync(path.join(__dirname,'../static/conversation-rounds.js'))?'\n'+fs.readFileSync(path.join(__dirname,'../static/conversation-rounds.js'),'utf8'):'');})();
+const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+(fs.existsSync(path.join(__dirname,'../static/conversation.js'))?fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8'):'')+(fs.existsSync(path.join(__dirname,'../static/conversation-rounds.js'))?'\n'+fs.readFileSync(path.join(__dirname,'../static/conversation-rounds.js'),'utf8'):'');})();
 const source=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
 // U23 conditional bootstrap: the actual conversation-selection.js bytes when that asset exists, and the
 // unchanged base shell when it does not (T12). No stub, skip or expected-failure marker.
 const selectionAssetPath=path.join(__dirname,'../static/conversation-selection.js');
 const selectionSource=fs.existsSync(selectionAssetPath)?fs.readFileSync(selectionAssetPath,'utf8'):'';
-const presenterSource=fs.readFileSync(path.join(__dirname,'../static/conversation-presenter.js'),'utf8');
+const presenterSource=(fs.existsSync(path.join(__dirname, '../static/conversation-presenter.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-presenter.js'), 'utf8') : '');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const marksSource=fs.readFileSync(path.join(__dirname,'../static/marks.js'),'utf8');
@@ -1220,7 +1220,7 @@ test('U2.2 setView owns week/month/all queries, stays page-local, and never filt
   }
   assert.equal(writes.length,0,'the selector is not a stored preference');
   assert.equal(fixture(undefined,{storage}).api.setView(),'week','a new page resets the view');
-  for(const filename of ['sessions.html','m-programs.html']){
+  for(const filename of ['sessions.html']){
     const markup=fs.readFileSync(path.join(__dirname,'../static',filename),'utf8');
     assert.match(markup,/id="sessions-view"[^>]*>.*value="week">Last 7 days.*value="month">30 days.*value="all">Everything live/s);
   }
@@ -1498,7 +1498,7 @@ for(const sidebarOnly of [false,true])test(`Pinned showcase section and only fil
   await f.api.toggleShowcase('program:PINFL1');
   assert.equal(f.api.state.placed.get('p:PINFL1'),'running','unpin restores the prior Running now/favorite placement');
   assert.deepEqual(JSON.parse(JSON.stringify(f.api.state.stars)),stars);
-  for(const file of ['sessions.html','m-programs.html'])assert.match(fs.readFileSync(path.join(__dirname,'../static',file),'utf8'),/<option value="showcase">📌 Pinned only<\/option>/);
+  assert.match(fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8'),/<option value="showcase">📌 Pinned only<\/option>/);
 });
 
 for(const sidebarOnly of [false,true])test(`Pinned showcase is unpaged for programs and free roots, and only mode has a quiet empty line on ${sidebarOnly?'phone':'desktop'}`,()=>{

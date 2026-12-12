@@ -60,7 +60,7 @@ function phone({providerText = 'Clean words.', holdProvider = false, holdSend = 
       return streamResponse(messageEvents({stop_reason: 'end_turn', content: [{type: 'text', text: providerText}]}));
     }};
   vm.createContext(ctx);
-  vm.runInContext(['conversation-reader.js', 'conversation.js', 'conversation-selection.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js',
+  vm.runInContext(['conversation-reader.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js',
     'context-service.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js',
     'phone-composer.js', 'composer-delivery.js'].map(read).join('\n;\n') + '\n;\n' +
     read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone = phoneManager;', ctx);

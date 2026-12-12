@@ -39,7 +39,7 @@ button:disabled { opacity: .5; cursor: default; }
 #m-page { max-width: 900px; margin: auto; padding: 0 var(--m-page-right) max(12px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
 #m-app { height: 100vh; height: 100svh; min-height: 460px; display: flex; flex-direction: column; gap: 8px;
   padding: max(8px, env(safe-area-inset-top)) 0 max(8px, env(safe-area-inset-bottom)); }
-#m-chat-view, #m-programs, #m-running, #m-context, #m-glimpse { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+#m-chat-view, #m-programs, #m-context, #m-glimpse { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 /* Primary views: a switch whose buttons share the row but never shrink below a thumb's width;
    past three or four they slide sideways instead of squeezing. The ☀ glare switch sits at the row's end. */
 #m-top { display: flex; flex-direction: column; gap: 6px; }
@@ -620,50 +620,8 @@ textarea[readonly] { background: #181e2a; }
   color: var(--account-attention, #ffb454); font-size: 18px; font-weight: 750; line-height: 1.4;
 }
 
-/* Programs: the desktop sidebar page, read-only, in a frame of its own */
-#m-programs-frame { flex: 1 1 0; width: 100%; min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: #151820; }
-/* Running takes the screen below the view bar; the same composer/draft returns untouched in every other view. */
-body[data-view="running"] :is(#m-composer, #m-extras) { display: none; }
-#m-running { position: relative; min-width: 0; overflow: hidden; }
-#m-running-source { position: absolute; width: 0; height: 0; border: 0; visibility: hidden; pointer-events: none; }
-#m-running-strip.running-strip { display: flex; font-size: 13px; line-height: 1.35; }
-#m-running-strip[hidden] { display: none; }
-#m-running-strip .rs-span[hidden] { display: block !important; visibility: hidden; }
-.m-running-hint { flex: none; margin: 0; font-size: 12px; line-height: 1.35; color: var(--dim); }
-#m-running:has(#m-running-strip:not([hidden])) .m-running-loading { display: none; }
-#m-running-strip .rs-list { gap: 4px; }
-/* Phone rows share their tracks with the existing entry button: the name gets every column beside the spark bar.
-   The activity span, state/marks, reports and menu sit below it; optional progress and notes keep their own lines.
-   Subgrids preserve the button, sibling controls and DOM order. Empty progress/note tracks take no height. */
-#m-running-strip .rs-line { min-height: 44px;
-  grid-template-columns: auto var(--rs-gauge-track, 0px) auto minmax(0, 1fr) auto; align-items: center; }
-#m-running-strip .rs-entry { grid-column: 2 / -1; grid-row: 1 / 5; grid-template-columns: subgrid; grid-template-rows: subgrid; align-items: center; }
-#m-running-strip .rs-name { grid-column: 2 / -1; grid-row: 1; }
-#m-running-strip .rs-span { grid-column: 2; grid-row: 2; }
-#m-running-strip .rs-row-marks { grid-column: 4; grid-row: 2; min-width: 0; flex-wrap: wrap; align-items: center; }
-#m-running-strip .rs-menu { grid-column: 5; grid-row: 2; align-self: center; margin: 0; }
-#m-running-strip .rs-select { grid-row: 1 / 5; }
-#m-running-strip .rs-progress { grid-column: 2 / -1; grid-row: 3; }
-#m-running-strip .rs-note { grid-column: 2 / -1; grid-row: 4; }
-#m-running-strip .rs-seal { grid-column: 2 / -1; grid-row: 5; }
-#m-running-strip :is(.rs-menu, .rs-reports, .program-select, .rs-selection button, .rs-selection .sidebar-menu-toggle, .rs-seal button) { min-width: 44px; min-height: 44px; }
-body[data-view="running"] .rs-bulk-menu > [role="menuitem"] { min-height: 44px; }
-#m-running-strip .rs-line { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; touch-action: pan-y pinch-zoom; }
-#m-running-strip .rs-name { white-space: normal; overflow-wrap: anywhere; }
-#m-running-strip .rs-state { font-size: 11px; }
-/* A slightly taller spark bar spans the name and controls, with at least a 44px chart hit area. */
-#m-running-strip .rs-gauge { grid-row: 1 / -1; box-sizing: content-box; min-height: 24px; padding-block: 10px; cursor: pointer; }
-#m-running-strip :is(.rs-toggle, .rs-recent-toggle, .rs-range, .rs-recent-count, .rs-recent-range, .rs-recent-kinds, .rs-key-roles) { min-height: 44px; }
-#m-running-strip .rs-key-roles { align-items: center; cursor: pointer; }
-#m-running-strip .rs-recent-head { gap: 4px; }
-#m-running-strip .rs-card { pointer-events: auto; max-width: calc(100% - 8px); max-height: calc(var(--m-viewport-height, 100svh) - 16px); overflow-y: auto; }
-#m-running-strip :is(.rs-card-close, .rs-card-open, .rs-card-action) { display: block; width: 100%; min-height: 44px; margin-top: 6px; }
-/* Programs' card sheet fills the screen, not merely the space below the Programs heading. */
-body.m-program-cards #m-programs.m-maximized-panel { padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); gap:0; }
-/* In maximized Programs the Show row inside its frame owns Restore; no duplicate caption row. */
-body[data-maximized="programs"] #m-programs > .m-bar { display:none; }
-body.m-program-cards #m-programs > .m-bar { display:none; }
-body.m-program-cards #m-programs-frame { border:0; border-radius:0; }
+/* Programs: direct-mounted shared Room-only V2 Programs pane (zero iframe) */
+#m-programs-host { flex: 1 1 0; width: 100%; min-height: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #151820; }
 /* View: the View page (glimpse.html) in a frame of its own; it scrolls its document inside itself */
 #m-glimpse-frame { flex: 1 1 0; width: 100%; min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: #151922; }
 

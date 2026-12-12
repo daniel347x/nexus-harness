@@ -1,16 +1,14 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Managers and stored history · Manager App</title><link rel="stylesheet" href="/sessions.css"><link rel="stylesheet" href="/program-reports.css"><link rel="stylesheet" href="/read-aloud.css"><link rel="stylesheet" href="/note-editor.css"><link rel="stylesheet" href="/model-picker.css"><link rel="stylesheet" href="/v2/v2-widgets.css"></head>
+<title>Managers and stored history · Manager App</title><link rel="stylesheet" href="/sessions.css"><link rel="stylesheet" href="/read-aloud.css"><link rel="stylesheet" href="/note-editor.css"><link rel="stylesheet" href="/model-picker.css"><link rel="stylesheet" href="/v2/v2-widgets.css"></head>
 <body>
 <header><h1>Managers and stored history</h1><a href="/" target="pane-editor">Open the existing editor</a>
 <p>In the integrated pane, selecting a validated OpenCode Manager or live/reconnectable Claude Manager targets Send/Refine automatically. Workers and subagents stay read-only. Browsing never launches/resumes a process; Inspect never changes the target.</p></header>
 <main>
-<aside aria-label="Session inventory">
+<aside aria-label="Programs and sessions">
 <!-- Each desktop pane opens with its title (sessions.css .pane-title; the editor's two in style.css). -->
 <div class="pane-title">Programs</div>
-<div id="v2-programs-toggle" class="v2-pane-toggle" role="group" aria-label="Programs view version"><button type="button" data-v2-ver="v1" aria-pressed="true" title="Show V1 Programs pane">V1</button><button type="button" data-v2-ver="v2" aria-pressed="false" title="Show V2 Programs pane">V2</button></div>
-<div class="side-top">
 <section id="claude-new-manager-row" class="new-manager" aria-label="Start a new Manager" hidden>
 <div class="new-manager-buttons"><button id="claude-new-manager" title="Start a fresh, named Manager conversation and select it for Send; its default first message goes out as soon as it is ready. The current Manager keeps running untouched.">＋ New Manager</button><button id="claude-new-sub" title="New sub-session of the newest Manager-Session (the next letter): its first message, with room for the reason, then Send starts it">↳ Sub-session</button></div>
 <!-- The one box: both forms and the status line. It sits here, or under the conversation's top row when opened from there (the editor's placeNewBox). -->
@@ -48,36 +46,11 @@
 <div id="claude-new-status" role="status"></div>
 </div>
 </section>
-<div id="quota-bar" class="quota-bar" role="button" tabindex="0" aria-label="Subscription allotments used (Claude, ChatGPT); activate to read the providers now" title="Subscription allotments used · click to read the providers now"></div>
-<div class="side-bar"><select id="sessions-role" aria-label="Show a section, pinned entries or sessions of one role" title="Sections and Pinned keep trees, headings and home stubs; roles show flat matches"><option value="all">Show: every session</option><option value="showcase">📌 Pinned only</option>
-<optgroup label="Sections · keep trees and headings">
-<option value="section:programs:running">Running</option>
-<option value="section:programs:full">Section: Full programs</option><option value="section:programs:quick">Section: Quick programs</option>
-<option value="section:folder:quick-worker">Section: Quick workers and helpers</option><option value="section:folder:forklifts">Section: Forklifts</option>
-<option value="section:programs:favorite">Section: Favorite programs</option><option value="section:managers">Section: Manager Sessions</option>
-<option value="section:folder:manager-sessions">Section: manager-sessions folder (not Managers)</option><option value="section:other">Section: Other</option>
-</optgroup><optgroup label="Sealing · every program the app knows"><option value="seal:unfinished">⏳ Not finished</option><option value="seal:finished">🔓 Finished, not sealed</option><option value="seal:sealed">🔒 Sealed</option></optgroup><optgroup label="Roles · flat matches"><option value="manager">Managers only</option><option value="conductor">Conductors only</option><option value="lead-seat">Lead seats only</option><option value="quick-worker">Quick workers only</option><option value="helper">Helpers only</option><option value="worker">Workers only</option><option value="subagent">Native subagents only</option><option value="base">Base sessions only</option><option value="history">Other history only (no known role)</option><option value="unknown">Unknown host role only</option></optgroup></select>
-<button id="sessions-compact-header" type="button" class="icon" aria-pressed="false" aria-label="Compact Programs header" title="Expand the list area: hide header extras and keep the Show row; list sections, filters and folds stay unchanged">⤢</button>
-<button id="sessions-collapse" class="icon" data-next="collapse" title="Close every program and freestanding tree (what is inside them stays as it was) and fold the home sections; Running now stays open. Click again for only what is running" aria-label="Collapse programs and home sections">⊟</button>
-<button id="sessions-favorites" type="button" class="icon" title="Show starred sessions: minimal paths through every program and freestanding tree" aria-label="Show starred sessions">★</button>
-<button id="sessions-refresh" class="icon" title="Reload the whole session list now (it also refreshes itself every 10 s)" aria-label="Reload the session list">⟳</button><span id="sessions-actions"></span></div>
-<div class="side-bar" id="sessions-view-row"><select id="sessions-view" aria-label="Live session universe"><option value="week">Last 7 days</option><option value="month">30 days</option><option value="all">Everything live</option><option value="history">📦 History</option></select></div>
-<p id="sessions-host-load" role="status" aria-live="off" hidden></p>
-<p id="sessions-reaping" role="status" aria-live="off" hidden></p>
-<p id="sessions-freshness" role="status">Loading current activity…</p>
 <p id="sessions-notice" role="status" hidden></p>
-<div id="sessions-pinned" hidden></div>
-</div>
-<div id="sessions-scroll">
-<details class="mini-more" id="sessions-info"><summary>list info · key to the telemetry</summary><p id="sessions-status" role="status"></p><p id="sessions-filter-status"></p><div id="telemetry-key" class="tele-key"></div></details>
-<details id="sessions-native-history" class="mini-more"><summary>Stored native history</summary><p>Host sessions above include ended programs. Unmanaged transcripts load only here, not during activity refresh.</p><button id="sessions-load-history" class="link">Load / refresh stored transcripts</button></details>
-<!-- 🎛️ 📥 Standing agents (standing-agents.js): the allocator and inbox agents' status, conversations and history; a child of the scroller, so the list's reading anchor holds through its changes. -->
+<div id="quota-bar" class="quota-bar" role="button" tabindex="0" aria-label="Subscription allotments used (Claude, ChatGPT); activate to read the providers now" title="Subscription allotments used · click to read the providers now"></div>
+<!-- 🎛️ 📥 Standing agents (standing-agents.js): the allocator and inbox agents' status, conversations and history. -->
 <link rel="stylesheet" href="/standing-agents.css"><section id="standing-agents" class="standing-agents" aria-label="Standing agents"></section>
-<div id="sessions-list"></div>
-</div>
-<section id="subagents-block" class="session-children" aria-label="Selected parent subagents" hidden><div id="subagents-list" class="child-list"></div>
-<div class="children-foot"><span id="subagents-status" role="status"></span><button id="subagents-refresh" class="link" title="Refresh subagents: return to the first page and resume automatic discovery" hidden>refresh</button><button id="subagents-more" class="link" disabled hidden>more</button></div></section>
-<iframe id="v2-programs-frame" class="v2-pane-frame" title="Manager App v2 Programs" hidden></iframe>
+<div id="v2-programs-host" class="v2-host"></div>
 </aside>
 <div id="sessions-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Session list width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow the session list; remembered in this browser"></div>
 <section id="history" aria-label="Stored conversation">
@@ -98,8 +71,6 @@
 <div id="view-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="View width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow View; remembered in this browser"></div>
 <div id="desktop-view" class="desktop-view" aria-label="View"><div class="pane-title">View<button type="button" data-view-back="desktop-view-frame" title="Return to the View you were reading" hidden>← Back</button></div><iframe id="desktop-view-frame" title="View: NEXUS documents" allow="fullscreen"></iframe></div>
 </main>
-<!-- The large reader over this page (item-stars.js openBig): an entry's ⤢ Expand, a rounds row's whole message; a click outside or Escape closes it. -->
-<div id="item-stars" class="opc-stars-host" role="dialog" aria-modal="true" aria-label="The large reader" hidden></div>
 <script src="/tool-record-text.js"></script><script src="/tool-preview-core.js"></script>
 <!-- 🧱 The Edit Note window's structure pass (noteStructure, Leg 15): read only as a window opens, so it may load before its own dependencies. -->
 <script src="/structure-pass.js"></script>
@@ -112,5 +83,5 @@
 <script src="/page-source.js"></script>
 <link rel="stylesheet" href="/view-frame.css"><script src="/view-frame.js"></script>
 <!-- U59 loads A4 for native long-source admission, not a live View opener. -->
-<script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/tool-reading.js"></script><script src="/refine-defaults.js"></script><script src="/refine-core.js"></script><script src="/refine-settings.js"></script><script src="/context-service.js"></script><script src="/edit-records.js"></script><script src="/note-editor.js"></script><script src="/marks.js"></script><script src="/item-stars.js"></script><script src="/item-tags.js"></script><script src="/seen-latest.js"></script><script src="/quota-halt.js"></script><script src="/manager-order.js"></script><script src="/read-aloud-doc.js"></script><script src="/read-aloud.js"></script><script src="/v2/markdown.js"></script><script src="/v2/v2-marks-client.js"></script><script src="/v2/v2-conversation-core.js"></script><script src="/v2/v2-rounds-pane.js"></script><script src="/sessions.js"></script><script src="/sessions-quota.js"></script><script src="/standing-agents.js"></script><script src="/handle-links.js"></script>
+<script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/tool-reading.js"></script><script src="/refine-defaults.js"></script><script src="/refine-core.js"></script><script src="/refine-settings.js"></script><script src="/context-service.js"></script><script src="/edit-records.js"></script><script src="/note-editor.js"></script><script src="/manager-order.js"></script><script src="/read-aloud-doc.js"></script><script src="/read-aloud.js"></script><script src="/v2/markdown.js"></script><script src="/v2/v2-marks-client.js"></script><script src="/v2/v2-programs-pane.js"></script><script src="/v2/v2-conversation-core.js"></script><script src="/v2/v2-rounds-pane.js"></script><script src="/sessions.js"></script><script src="/sessions-quota.js"></script><script src="/standing-agents.js"></script><script src="/handle-links.js"></script>
 </body></html>
