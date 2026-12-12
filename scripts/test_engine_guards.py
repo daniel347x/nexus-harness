@@ -92,8 +92,8 @@ C23 (W6-Archive-Export, [ap:J9RX59] §6 AT-B10..AT-B12) adds three: no `is_quick
 in `scripts/oc_export*.py`, no `git grep "node: "` in `oc_export.py` / `git ls-files ... CARD.md` in `oc_desk.py` /
 `parse_header` outside `oc_export_manifest.py:backfill_from_git` & `oc_export_layout.py`, and no `--AP--` path regex
 in `memory/l3_nexus.py` or uppercase `'Manager'` archive `sessions.role` writes/queries in `oc_history.py` &
-`memory/l1_history.py` (never banning live host-catalog `sources.antigravity_list(role="Manager")` at
-`memory/manager_turns.py:120`).
+`memory/l1_history.py`. Upstream host-enum exceptions remain distinct from archive roles; W6-Host-Store moves
+the live Neon Manager memory inventory to typed `Room.sessions(backend="antigravity", kind="manager")`.
 
 W6-Engine-Typed P8 (LOCKED [ap:L7WER9] rev 6 §9) adds its ten C23 guards, each planted and shown to bite: a SQL
 ``json_extract`` under ``scripts/engine/`` outside the two one-time schema backfills, a returned
@@ -5907,8 +5907,7 @@ def test_w6_archive_at_b11_no_git_grep_ls_files_card_or_live_parse_header(tmp_pa
 
 
 def test_w6_archive_at_b12_no_l3_path_regex_or_uppercase_archive_manager_role(tmp_path):
-    """AT-B12: no ``--AP--`` path regex in L3 and no uppercase archive role in History; planted uses bite, and the
-    live host catalog's ``antigravity_list(role="Manager")`` stays exactly as it is."""
+    """AT-B12: planted archive violations bite; live Neon Manager inventory uses Room after the W6 cutover."""
     planted_l3 = tmp_path / "planted-l3"
     (planted_l3 / "memory").mkdir(parents=True)
     (planted_l3 / "memory" / "l3_nexus.py").write_text(
@@ -5948,10 +5947,27 @@ def test_w6_archive_at_b12_no_l3_path_regex_or_uppercase_archive_manager_role(tm
     assert all("manager_turns.py" not in finding
                for finding in _w6_archive_b12_uppercase_manager_role_findings(planted_turns))
 
-    # The repository: the retired L3 regex and uppercase archive roles are gone; the live host select is kept.
+    # The archive rule still distinguishes an upstream host enum, but memory no longer calls that retired reader.
     assert _w6_archive_b12_l3_path_regex_findings(SCRIPTS) == []
     assert _w6_archive_b12_uppercase_manager_role_findings(SCRIPTS) == []
-    assert _w6_archive_live_manager_role_select(SCRIPTS) != []
+    assert _w6_archive_live_manager_role_select(SCRIPTS) == []
+    manager_source = (SCRIPTS / "memory" / "manager_turns.py").read_text(encoding="utf-8")
+
+    def room_manager_inventory(source):
+        tree = ast.parse(source)
+        owner = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                     and node.name == "AntigravityLive")
+        method = next(node for node in owner.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "conversations")
+        return any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and node.func.attr == "sessions"
+                   and {keyword.arg: keyword.value.value for keyword in node.keywords
+                        if isinstance(keyword.value, ast.Constant)}.items()
+                   >= {"backend": "antigravity", "kind": "manager"}.items()
+                   for node in ast.walk(method))
+
+    assert room_manager_inventory(manager_source)
+    assert not room_manager_inventory(manager_source.replace('kind="manager"', 'kind="worker"'))
 
 
 # ------------------------------------------------------------------ W6-Engine-Typed P8 ([ap:L7WER9] rev 6 §9): C23
