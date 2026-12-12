@@ -122,7 +122,7 @@ def test_at_t3_08_prog_cards_reports_rows_schemas_cas_and_disjointness():
     rows_mod = importlib.import_module("engine.prog.rows")
     from engine.prog import bookkeeping as w4d_bookkeeping
     from engine.prog import boom as w4c_boom
-    from engine.prog import schema as w4b_schema
+    import engine.prog as w4b_schema
 
     assert cards_mod.SCHEMA_NAME == "prog.cards"
     assert reports_mod.SCHEMA_NAME == "prog.reports"
