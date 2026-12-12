@@ -704,7 +704,7 @@ class Room:
     #   id=engine-room@allocator,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read policy plus global and program look closures through posture's shared meter mapping including OpenRouter cash caps, retaining exact provenance and versions. Unknown meters, unreadable storage or validation failure return unknown coverage without a fallback.,
+    #   comment=Read policy plus global and program look closures through allocator_providers.meter_families() including OpenRouter cash caps, retaining exact provenance and versions. Unknown meters, unreadable storage or validation failure return unknown coverage without a fallback.,
     # ]
     def allocator(self, program: str | None) -> dict:
         """Read policy and look closures only from admitted storage; programless work uses the global look."""
@@ -718,9 +718,10 @@ class Room:
                 raise CoverageError("allocator tables are not present")
             policy = read_policy(self.store, p) if p else None
             global_look, program_look = read_look(self.store, p)
-            from oc_posture import METER_FAMILIES
+            from allocator_providers import meter_families
             from oc_seat_posture import neon_validation_closed
             neon = neon_validation_closed()
+            meters = meter_families()
             where = {}
             for family in (policy or {}).get("closed_families", []):
                 where.setdefault(family, []).append("policy")
@@ -728,7 +729,7 @@ class Room:
             for look in looks:
                 for account in set(look["hard_accounts"]) | set(look["closed_routes"]):
                     meter = str(account).split(":", 1)[0]
-                    family = METER_FAMILIES.get(meter)
+                    family = meters.get(meter)
                     if family is None:
                         raise CoverageError(f"unknown allocator meter account: {account}")
                     look_closed.add(family)

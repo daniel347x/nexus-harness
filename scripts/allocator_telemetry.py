@@ -28,7 +28,7 @@ import statistics
 import time
 
 from usage_db_report import (
-    PRELOAD_REWRITE_AT, RATE_METERS, _pool_fits, iso, quota_fits, rate_band,
+    PRELOAD_REWRITE_AT, _pool_fits, iso, quota_fits, rate_band,
 )
 from usage_db_store import DEFAULT_DB
 from engine.meta.rules import program_of_row   # one rule for a ledger row's program (spec VXED27 §5 M11)

@@ -155,6 +155,7 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
     crunch file's replacement for the role while config/claude-crunch.json names one, else the page's, else the
     role's built-in default."""
     from background_seat_policy import check_launch, is_neon
+    from allocator_providers import deepseek_pools
     name, _, env, default = BOOM_ROLES[role]
     if reading is None:
         bands, at, why = ({}, None, None) if posture.disabled() else posture.read_bands()
@@ -194,7 +195,7 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
         first_model = posture.seat_model(open_rungs[0], agents) if open_rungs else None
         pick = posture.step_down("", (), available, families, company_facing=no_chinese, ladder_name=name,
                                  agents=agents,
-                                 model=first_model if posture.family_of(first_model, families) in posture.DEEPSEEK_POOLS
+                                 model=first_model if posture.family_of(first_model, families) in deepseek_pools()
                                  else None, bands=bands)
         if not pick:
             break

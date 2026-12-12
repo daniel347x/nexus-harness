@@ -65,7 +65,8 @@ def read(commitment: dict) -> tuple[bool, str]:
     start will choose, naming a move; an explicit --model is not an ordinary by-room request."""
     program, agent = commitment.get("program"), commitment.get("agent")
     from oc_posture import QUEUE_PAGE, parse_queue
-    from oc_seat_posture import DEEPSEEK_POOLS, call_families, closed_families, family_of, read_bands, seat_model
+    from oc_seat_posture import call_families, closed_families, family_of, read_bands, seat_model
+    from allocator_providers import deepseek_pools
     from oc_view_research import company_facing
     try:
         entry = next((e for e in parse_queue(_note(QUEUE_PAGE))["entries"] if e["program"] == program), None)
@@ -99,7 +100,7 @@ def read(commitment: dict) -> tuple[bool, str]:
         return False, f"the families' bands could not be read ({why})"
     command = commitment.get("command") or []
     fixed = any(str(arg) == "--model" or str(arg).startswith("--model=") for arg in command)
-    if _helper(commitment) and (named or family in DEEPSEEK_POOLS and (not fixed or company_facing(program))):
+    if _helper(commitment) and (named or family in deepseek_pools() and (not fixed or company_facing(program))):
         try:
             rung = _step_down(agent, model, closure.families, program, bands=bands)
         except Exception as error:  # noqa: BLE001 — doubt fails

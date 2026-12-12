@@ -34,7 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from allocator_providers import is_model_scoped_window, window_period_hours  # noqa: E402
+from allocator_providers import call_families, is_model_scoped_window, meter_families, peak_families, primary_windows, window_period_hours  # noqa: E402
 import usage_db_quota as quota  # noqa: E402
 from oc_subscriptions import read_all as subscription_readings  # noqa: E402
 from oc_backend import native_quick_workers  # noqa: E402
@@ -56,18 +56,6 @@ COLD_BELOW, HOT_OVER = 0.7, 1.3
 WALL_MARGIN = 3.0                # every login within 3 points of its switch line: wall
 REFILL_WITHIN_H = 3.0            # a login this close to its reset counts as refilled
 BANDS = ("cold", "on line", "hot", "wall")
-# Shared by posture and Room.allocator, including the look engine's daily cash meter.
-METER_FAMILIES = {"claude": "claude", "chatgpt": "chatgpt", "grok": "grok", "kimi": "kimi", "zai": "glm",
-                  "ollama": "ollama", "opencode-go": "go", "commandcode": "cmdcode", "opendesign": "opendesign",
-                  "neon": "neon", "openrouter": "openrouter"}
-CALL_FAMILIES = {"anthropic": "claude", "openai": "chatgpt", "xai": "grok", "kimi-code-plan-global": "kimi",
-                 "zai-coding-plan": "glm", "opencode-go": "go", "openrouter": "openrouter",
-                 "ollama-cloud": "ollama", "commandcode": "cmdcode", "opendesign": "opendesign"}
-CALL_FAMILIES.update({row["backend"]: row["family"] for row in native_quick_workers().values()
-                      if row.get("family")})
-PRIMARY_WINDOW = {"claude": "weekly", "chatgpt": "weekly", "grok": "weekly", "kimi": "monthly", "glm": "weekly",
-                    "ollama": "monthly", "go": "monthly", "cmdcode": "monthly", "opendesign": "weekly", "neon": "weekly"}
-PEAK_FAMILIES = {"glm", "go"}
 GROUPS = ("conductor", "authors", "auditors", "doing", "other")
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "opencode-companion"
 
@@ -360,7 +348,7 @@ def meter_point_scale(unit, limit_value) -> float:
 #   id=oc-posture@read_logins,
 #   slice_labels=opc-allocator-agent,opc-neon-usage,opc-provider-billing,opc-usage-store,
 #   kind=ast,
-#   comment=Read quota windows with source age and exclude sampled Neon rows from live and historical family arithmetic; the normalized Neon batch is its sole live account projection, never a second copy beside retained samples.,
+#   comment=Read quota windows with source age and exclude sampled Neon rows from live and historical family arithmetic; the normalized Neon batch is its sole live account projection, never a second copy beside retained samples. Every meter's family comes from allocator_providers.meter_families() rather than a local table.,
 # ]
 def read_logins(conn, now: float, until: float | None, aim: float,
                 db_path: Path | None = None, *, read_only: bool = False) -> tuple[list[dict], list[dict]]:
@@ -380,13 +368,14 @@ def read_logins(conn, now: float, until: float | None, aim: float,
         rows = quota.pace_report(str(db_path), aim=aim, now=now, until=until)
     logins, balances = [], []
     real_readers = {provider for provider in ("opendesign", "opencode-go", "commandcode") if _reader_configured(provider)}
+    meters = meter_families()
     for row in rows:
         if row["provider"] == "neon":
             continue
-        family = METER_FAMILIES.get(row["provider"])
+        family = meters.get(row["provider"])
         if row["provider"] == "ledger":
             sources = (row.get("provider_data") or {}).get("opencode_providers") or []
-            mapped = {METER_FAMILIES[p] for p in sources if p in METER_FAMILIES}
+            mapped = {meters[p] for p in sources if p in meters}
             family = next(iter(mapped)) if len(mapped) == 1 else None
             if any(provider in real_readers for provider in sources):
                 continue
@@ -437,15 +426,16 @@ def read_logins(conn, now: float, until: float | None, aim: float,
 # ----------------------------------------------------------------------------- spend by program
 
 def spend_family(provider, *, split_other=False) -> str:
-    return CALL_FAMILIES.get(provider) or (f"provider:{provider}" if split_other and provider else "other")
+    return call_families().get(provider) or (f"provider:{provider}" if split_other and provider else "other")
 
 
 def primary_family_points(logins) -> dict[str, float]:
     """The six-hour burn in points on each family's primary window, summed across logins."""
     points: dict[str, float] = {}
+    primaries = primary_windows()
     for login in logins:
         family = login["family"]
-        if login["window"] == PRIMARY_WINDOW.get(family) and login["burn_h6"] is not None:
+        if login["window"] == primaries.get(family) and login["burn_h6"] is not None:
             points[family] = points.get(family, 0.0) + max(login["burn_h6"], 0.0) * (login["span_h6"] or 6.0)
     return points
 
@@ -655,7 +645,7 @@ def neon_logins(reading, now, aim):
 #   id=oc-posture@family_table,
 #   slice_labels=opc-allocator-agent,opc-allocator,opc-provider-billing,
 #   kind=ast,
-#   comment=One family's rows of the posture: each fresh account window's line at the 95% aim, its 1 h and 6 h burn, their ratio to the line and the band every start reads (cold, on line, hot, wall). A stale meter adds no room; missing Neon burn stays unknown, not zero.,
+#   comment=One family's rows of the posture: each fresh account window's line at the 95% aim, its 1 h and 6 h burn, their ratio to the line and the band every start reads (cold, on line, hot, wall). A stale meter adds no room; missing Neon burn stays unknown, not zero. Family order, peak-band families and primary windows come from allocator_providers (meter_families, peak_families, primary_windows) rather than a local table.,
 # ]
 def family_table(logins: list[dict], spend: dict, *, aim: float, buffer_a_day: float) -> list[dict]:
     """Aggregate only fresh logins, retaining stale rows as evidence; no fresh reading means unknown.
@@ -664,8 +654,11 @@ def family_table(logins: list[dict], spend: dict, *, aim: float, buffer_a_day: f
     families: dict[str, dict] = {}
     for login in logins:
         families.setdefault(login["family"], {}).setdefault(login["window"], []).append(login)
+    meter_order = list(meter_families().values())
+    peaks = peak_families()
+    primaries = primary_windows()
     table = []
-    for family in sorted(families, key=lambda f: list(METER_FAMILIES.values()).index(f)):
+    for family in sorted(families, key=lambda f: meter_order.index(f) if f in meter_order else len(meter_order)):
         kinds = []
         for window, members in sorted(families[family].items()):
             fresh = [m for m in members if not m["stale"]]
@@ -693,13 +686,13 @@ def family_table(logins: list[dict], spend: dict, *, aim: float, buffer_a_day: f
                 row["ratio_h1"] = burn1 / denominator if burn1 is not None else None
             else:
                 row["ratio"] = row["ratio_h1"] = None
-            row["band"] = _band(row["ratio"], fresh, aim, row["peak_now"] and family in PEAK_FAMILIES)
+            row["band"] = _band(row["ratio"], fresh, aim, row["peak_now"] and family in peaks)
             if row["band"] is None and denominator is not None and denominator <= 0 and burn6 is not None and burn6 > 0:
                 row["band"] = "hot"  # no room left after the buffer, and programs still burn
             row["logins"] = members
             kinds.append(row)
         banded = [k for k in kinds if k["band"]]
-        worst = (max(banded, key=lambda k: (BANDS.index(k["band"]), k["window"] == PRIMARY_WINDOW.get(family)))
+        worst = (max(banded, key=lambda k: (BANDS.index(k["band"]), k["window"] == primaries.get(family)))
                  if banded else None)
         table.append({"family": family, "band": worst["band"] if worst else None,
                       "decided_by": worst["window"] if worst else None, "windows": kinds})
@@ -784,12 +777,13 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
     """Propose from fresh quota, keeping unknown quota separate from the existing sign-in alternatives."""
     from oc_usage import CLAUDE_ANNUAL_SOURCE, claude_observation_current
 
+    primaries = primary_windows()
     proposals = []
     for family in ("claude", "chatgpt"):
         auth = {item["label"]: item for item in claude_logins} if family == "claude" else {}
         annual = {label: login["credential_binding"] for label, login in auth.items()
                   if isinstance(login.get("credential_binding"), dict)}
-        members = [l for l in logins if l["family"] == family and l["window"] == PRIMARY_WINDOW[family]]
+        members = [l for l in logins if l["family"] == family and l["window"] == primaries[family]]
         if family == "claude":
             members = [
                 l for l in members
@@ -837,7 +831,7 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
             proposals.append(proposal)
             continue
         if current is not None and (current.get("stale") or current["used"] is None):
-            proposal["why"] = f"{choice}: current {PRIMARY_WINDOW[family]} quota unknown"
+            proposal["why"] = f"{choice}: current {primaries[family]} quota unknown"
             proposals.append(proposal)
             continue
         members = [l for l in members if l["account"] not in unusable
