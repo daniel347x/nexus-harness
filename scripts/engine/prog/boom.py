@@ -412,15 +412,18 @@ class Boom:
 
     @staticmethod
     def _answer_program(store: Any, program: str) -> str:
-        """Resolve a registered Boom alias, UUID, handle or unique hex prefix using SQLite alone."""
+        """Resolve registered aliases, UUIDs, handles and unique dashed or compact hex prefixes in SQLite alone."""
         norm = str(program).strip().lower()
         rows = store.read("SELECT program_uuid FROM prog_boom_aliases WHERE alias_norm = ?", (norm,))
         if not rows:
             rows = store.read(
                 "SELECT program_uuid FROM prog_boom_programs WHERE program_uuid = ? OR lower(program) = ?",
                 (norm, norm))
-        if not rows and 8 <= len(norm) <= 32 and all(c in "0123456789abcdef" for c in norm):
-            rows = store.read("SELECT program_uuid FROM prog_boom_programs WHERE program_uuid LIKE ?", (norm + "%",))
+        compact = norm.replace("-", "")
+        if not rows and 8 <= len(compact) <= 32 and all(c in "0123456789abcdef" for c in compact):
+            rows = store.read(
+                "SELECT program_uuid FROM prog_boom_programs WHERE replace(program_uuid, '-', '') LIKE ?",
+                (compact + "%",))
         ids = {row["program_uuid"] for row in rows}
         if len(ids) > 1:
             raise BoomAnswerError("ambiguous_boom_answer_key", f"More than one Boom program matches {program!r}.")
@@ -449,7 +452,7 @@ class Boom:
     #   id=prog-boom@Boom.read_account_meta,
     #   slice_labels=opc-boom,opc-room-api,
     #   kind=ast,
-    #   comment=SQLite-only answer resolution after require_migrated: indexed record_id or published_run_id, then run_id and its account or retained permanent record identity. Detects cross-account ambiguity, supports registered aliases and global CLI lookups, and returns detached metadata with zero blob I/O for the Room snapshot and App Hub lock boundary.,
+    #   comment=SQLite-only answer resolution after require_migrated: indexed record_id or published_run_id, then run_id and its account or retained permanent record identity. Detects cross-account ambiguity, supports registered aliases, dashed or compact UUID prefixes and global CLI lookups, and returns detached metadata with zero blob I/O for the Room snapshot and App Hub lock boundary.,
     # ]
     @staticmethod
     def read_account_meta(store: Any, program: str | None, key: str) -> dict:

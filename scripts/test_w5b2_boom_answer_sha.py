@@ -93,6 +93,12 @@ def test_w5b2_null_record_uses_published_run_and_its_effective_record(answer_lab
     assert B.Boom.verify_and_load_answer(meta)["record"]["runId"] == "record"
 
 
+@pytest.mark.parametrize("prefix", [U[:13], U.replace("-", "")[:12]])
+def test_w5b2_long_uuid_prefixes_resolve_registered_programs(answer_lab, prefix):
+    publish(answer_lab)
+    assert B.Boom.read_account_meta(answer_lab.store, prefix, "published")["program_uuid"] == U
+
+
 def test_w5b2_actual_lookup_plan_uses_both_partial_indexes(answer_lab, monkeypatch):
     lab = answer_lab
     publish(lab)
