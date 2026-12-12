@@ -1,9 +1,9 @@
-"""C1 (P1 [ap:NQ6Z23] §6 R6): History's Neon reads follow H1's pages. `reduce_antigravity` loops `inputs` on
-`has_more` / `next_after`, and `Sources.antigravity_list` loops the role `select`; a fixture execution with 450 inputs,
-and 450 role-selected cards, reduce exactly as the unpaged (today's) answers do. In-memory host doubles only."""
+"""History reads large Neon file prefixes without host input pages; control inventory still follows select pages."""
 from __future__ import annotations
 
 import dataclasses
+import json
+import sqlite3
 import uuid
 
 import oc_history
@@ -87,16 +87,26 @@ def sources(host, tmp_path):
     return src
 
 
-def test_450_inputs_reduce_exactly_as_the_unpaged_reduction(tmp_path):
-    record = {"execution_id": EID, "cwd": "/w", "first_launched_at": 1_700_000_000}
+def test_450_inputs_reduce_without_host_input_or_receipt_pages(tmp_path):
+    native = "11111111-2222-4333-8444-555555555555"
+    path, database = tmp_path / "transcript_full.jsonl", tmp_path / "host.sqlite3"
+    raw = [{"step_index": row["step_index"], "type": "USER_INPUT" if row["kind"] == "user" else "PLANNER_RESPONSE",
+            "source": "USER_EXPLICIT" if row["kind"] == "user" else "MODEL",
+            "status": "DONE", "content": row["text"], "created_at": row["time"]} for row in rows()]
+    path.write_text("".join(json.dumps(row) + "\n" for row in raw))
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE agy_records(kind TEXT, host_uuid TEXT, body TEXT, record_key TEXT DEFAULT '')")
+        for n, item in enumerate(inputs()):
+            receipt = {**item, "original": f"input {n}", "native_session_id": native, "consumption_step": 2 * n}
+            db.execute("INSERT INTO agy_records(kind,host_uuid,body) VALUES ('receipt',?,?)", (EID[4:], json.dumps(receipt)))
+    record = {"execution_id": EID, "cwd": "/w", "first_launched_at": 1_700_000_000,
+              "native_session_id": native, "transcript_path": str(path), "host_db": str(database)}
     paged, today = NeonHost(paged=True), NeonHost(paged=False)
     got = sources(paged, tmp_path).antigravity_reduce(record)
     want = sources(today, tmp_path).antigravity_reduce(record)
     assert dataclasses.asdict(got) == dataclasses.asdict(want)
     assert sum(t.get("origin") == "synthetic" for t in got.turns) == len(range(0, COUNT, 3))
-    asked = [(op, p.get("after")) for op, p in paged.asked if op == "inputs"]
-    assert asked == [("inputs", None), ("inputs", message(199)), ("inputs", message(399))]
-    assert [op for op, _ in today.asked].count("inputs") == 1
+    assert paged.asked == today.asked == []
 
 
 def test_450_role_selected_cards_list_exactly_as_the_unpaged_select(tmp_path):

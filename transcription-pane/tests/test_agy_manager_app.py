@@ -7,6 +7,7 @@ production socket is touched.
 """
 import scratch_settings
 import copy
+import hashlib
 import http.client
 import json
 import os
@@ -35,6 +36,9 @@ from claude_headless import card_writer
 from claude_headless.errors import SEND_BUSY, error_object
 from claude_live import ClaudeFacade
 from claude_reader import ClaudeReader, ReaderError
+from engine.mark.store import MarkStore
+from engine.prog.store import ProgRecords
+from engine.store import Store
 
 AGY_UUID = '11111111-2222-4333-8444-555555555555'
 AGY_EXEC = 'agy-' + AGY_UUID
@@ -243,6 +247,37 @@ class AgyHostFixture:
         self.agy_version += 1
         self.agy_changes_log.append((self.agy_version, eid))
 
+    def agy_epoch(self, execution_id):
+        """One stable fixture witness epoch; ToolHost may replace it to prove stale handles."""
+        return getattr(self, 'epoch', None) or f'agy-rows/1:{self.store_id}:{self.agy[execution_id]["host_uuid"]}'
+
+    def agy_session(self, execution_id, *, include_tool_bodies=False, **_):
+        """Project the fixture's already-projected rows into the shared adapter's snapshot shape.
+
+        The adapter itself is proved against real files by ``scripts/test_w6_host_p4.py``; these
+        bridge tests exercise the App wire contract and mutate fixture rows between reads, so they
+        serve the same row dialect directly through the facade's one adapter seam.
+        """
+        record = self.agy.get(execution_id)
+        if record is None:
+            raise FileNotFoundError(execution_id)
+        rows = []
+        for index, row in enumerate(self.rows.get(execution_id, [])):
+            projected = copy.deepcopy(row)
+            projected.setdefault('seq', index)
+            projected.setdefault('offset', 0)
+            projected.setdefault('end', 0)
+            projected.setdefault('generation', record.get('generation', 1))
+            projected.setdefault('recordSha256', hashlib.sha256(
+                f'fixture row {projected.get("step_index")}'.encode()).hexdigest())
+            rows.append(projected)
+        return {'schema_version': 2, 'execution_id': execution_id, 'host_uuid': record['host_uuid'],
+                'generation': record.get('generation', 1), 'epoch': self.agy_epoch(execution_id),
+                'rows': rows, 'total': len(rows),
+                'witness': {'kind': 'antigravity-native', 'execution': execution_id, 'files': []},
+                'sources': [{'native_session_id': record.get('native_session_id'), 'generation': 1,
+                             'run_dir': None, 'path': None}]}
+
     def call(self, method, **params):
         self.calls.append((method, copy.deepcopy(params)))
         if method == 'health':
@@ -429,6 +464,15 @@ class NeonManagerAppTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        # The follower's launch labels and program records read the private engine store; admit this
+        # fresh scratch store's mark and program gates once, exactly as the App's other fixtures do.
+        store = Store.open()
+        try:
+            MarkStore(store).admit_fresh()
+            ProgRecords.ensure(store)
+            ProgRecords(store).mark_migrated()
+        finally:
+            store.close()
         self.host = AgyHostFixture(
             agy_records=[make_agy_record(AGY_UUID)],
             cc_records=[make_cc_record(CC_UUID)],
@@ -446,6 +490,11 @@ class NeonManagerAppTests(unittest.TestCase):
             clock=lambda: self.now[0],
         )
         self.facade.claude_list.autostart = False
+        # Neon conversation pages now come from the shared on-disk adapter; the fixture serves its
+        # in-memory row dialect through that one seam, so wire tests stay independent of real files.
+        self._agy_adapter = patch.object(claude_live.agy_transcript, 'read_session',
+                                         side_effect=self.host.agy_session)
+        self._agy_adapter.start()
         self.follow()
 
         self.stars_store = server.ItemStars(self.root / 'item_stars', self.root / 'item_stars.lock')
@@ -470,6 +519,7 @@ class NeonManagerAppTests(unittest.TestCase):
         self.httpd.server_close()
         self.thread.join(timeout=5)
         self.facade.claude_list.close()
+        self._agy_adapter.stop()
         self.temp.cleanup()
 
     def follow(self):

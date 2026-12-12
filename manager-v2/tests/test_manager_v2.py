@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import gzip
+import hashlib
 import http.client
 import json
 import os
@@ -27,6 +28,7 @@ import reader as v2reader
 import server as v2server
 import tool_fetch
 import updater as v2updater
+from claude_headless.agy_result_codec import partition_utf8, render_chunks
 
 
 def _make_opencode_db(path: Path) -> sqlite3.Connection:
@@ -221,6 +223,14 @@ def test_antigravity_acp_mapping_btrd_compaction_and_tool_fetch(tmp_path):
     log_dir.mkdir(parents=True)
     tpath = log_dir / "transcript_full.jsonl"
     huge_payload = "# BIG WORKFLOWY NODE\n" + ("payload line " * 1500)
+    payload_raw = huge_payload.encode("utf-8")
+    frame = render_chunks({"native_session_id": brain_uuid, "tool_call_id": "call_1",
+                           "result_id": "result-deadbeef-1111", "tool_name": "mcp_workflowy_node",
+                           "original_error": {"state": "not_error", "native_error": None},
+                           "source_bytes": len(payload_raw),
+                           "source_sha256": hashlib.sha256(payload_raw).hexdigest(),
+                           "context_epoch": 0},
+                          partition_utf8(payload_raw, budget=len(payload_raw)), version=2)[0]
     steps = [
         {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-12T01:30:00Z", "content": "<USER_REQUEST>\nBuild V2 fast.\n</USER_REQUEST>"},
         {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-12T01:30:01Z", "model": "gemini-4-neon-xhigh",
@@ -229,7 +239,7 @@ def test_antigravity_acp_mapping_btrd_compaction_and_tool_fetch(tmp_path):
         {"step_index": 2, "type": "GENERIC", "created_at": "2026-12-12T01:30:02Z", "status": "DONE",
          "content": "[result-deadbeef-1111] retained, not yet delivered (20000 B, 1 chunk); auto-injecting next step."},
         {"step_index": 3, "type": "USER_INPUT", "created_at": "2026-12-12T01:30:02Z", "status": "DONE",
-         "content": '<USER_REQUEST>\nBEGIN TOOL RESULT DATA v2\n{"r":"result-deadbeef-1111","t":"mcp_workflowy_node","c":"call_1","i":0,"n":1}\n' + huge_payload + "\n</USER_REQUEST>"},
+         "content": '<USER_REQUEST>\n' + frame + "\n</USER_REQUEST>"},
         {"step_index": 4, "type": "PLANNER_RESPONSE", "created_at": "2026-12-12T01:30:03Z", "model": "gemini-4-neon-xhigh",
          "content": "Read it! Ready to proceed."},
     ]

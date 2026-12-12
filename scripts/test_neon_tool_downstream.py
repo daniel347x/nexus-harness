@@ -1,5 +1,4 @@
-"""The shared stored Neon projection changes call display, never prose or L1 authorship."""
-import copy
+"""The shared on-disk Neon projection changes call display, never prose or L1 authorship."""
 import json
 from types import SimpleNamespace
 import uuid
@@ -21,32 +20,23 @@ def expected_turns(rig):
          **({'model': 'gemini-4-neon-xhigh'} if role == 'assistant' else {})}
         for seq, (step, role, text) in enumerate((
             (0, 'user', HUMAN), (1, 'assistant', INTERMEDIATE),
-            (11, 'assistant', FOLLOW_UP), (13, 'assistant', FINAL)))]
+             (11, 'assistant', FOLLOW_UP), (13, 'assistant', FINAL)))]
+
+def reduce(rig):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("History may not request stored host conversation pages")
+    return history.reduce_antigravity(forbidden, rig.eid, record={
+        **rig.record, 'transcript_path': rig.source['transcriptPath'],
+        'host_db': str(rig.store.root / 'host.sqlite3')})
 
 
 def test_history_reduction_turns_unchanged_and_tool_free(tool_rig):
     rig = tool_rig
-    reduced = history.reduce_antigravity(rig.call, rig.eid, record=rig.record, page_size=3)
+    reduced = reduce(rig)
     assert reduced.turns == expected_turns(rig)
     assert history.valid_turns(reduced.turns)
-    assert json.loads(reduced.witness)['epoch'].startswith('agy-rows/2:')
-    assert json.loads(reduced.witness)['rows'] == 18
-    # Reconstruct version 1's only changed row fields from this same stored fixture.
-    def version_one(method, **params):
-        result = rig.call(method, **params)
-        if params['operation'] != 'events':
-            return result
-        result = copy.deepcopy(result)
-        result.update(schema_version=1, epoch=result['epoch'].replace('agy-rows/2:', 'agy-rows/1:', 1))
-        for row in result['rows']:
-            if row['native_type'] == 'GENERIC' and row['native_source'] == 'MODEL':
-                row.update(kind='meta', isMeta=True, calls=[],
-                           text=rig.outputs[row['step_index']],
-                           textBytes=len(rig.outputs[row['step_index']].encode()))
-        return result
-    old = history.reduce_antigravity(version_one, rig.eid, record=rig.record, page_size=2)
-    assert old.turns == reduced.turns
-    assert old.witness != reduced.witness
+    assert json.loads(reduced.witness)['files'][0]['path'] == rig.source['transcriptPath']
+    assert json.loads(reduced.witness)['files'][0]['offset'] > 0
     text = history.compact(reduced.turns)
     for excluded in (*rig.outputs.values(), *rig.frames, 'BEGIN TOOL RESULT DATA', 'private thinking'):
         assert excluded not in text
@@ -54,7 +44,7 @@ def test_history_reduction_turns_unchanged_and_tool_free(tool_rig):
 
 def test_l1_said_excludes_tool_activity(tool_rig, tmp_path):
     rig = tool_rig
-    reduced = history.reduce_antigravity(rig.call, rig.eid, record=rig.record)
+    reduced = reduce(rig)
     conv = manager_turns.Conversation(
         'antigravity:' + rig.eid, rig.eid, 'Manager-Session-366-synthetic',
         history.stamp_ms(STAMP), source='live', backend='antigravity', record=rig.record)
@@ -81,5 +71,5 @@ def test_intermediate_prose_survives_before_tool_carrier(tool_rig):
     assert rows[1]['text'] == INTERMEDIATE and rows[1]['kind'] == 'assistant' and rows[1]['calls'] == []
     assert rows[2]['text'] == '' and len(rows[2]['calls']) == 1 and rows[2]['kind'] == 'assistant'
     assert rows[13]['text'] == FINAL and rows[13]['calls'] == []
-    reduced = history.reduce_antigravity(rig.call, rig.eid, record=rig.record)
+    reduced = reduce(rig)
     assert [turn['text'] for turn in reduced.turns] == [HUMAN, INTERMEDIATE, FOLLOW_UP, FINAL]

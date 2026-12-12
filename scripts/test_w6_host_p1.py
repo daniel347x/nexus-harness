@@ -541,7 +541,7 @@ def test_phase1_production_reader_writer_and_preservation_contract():
     assert 'def seed_readback(' in (SCRIPTS / 'claude_headless/host.py').read_text()
     assert 'def _seed(' in (SCRIPTS / 'engine/meta/closes.py').read_text()
     assert 'def _reclaim_working_store_step(' in (SCRIPTS / 'claude_headless/host.py').read_text()
-    assert 'export_original' in (SCRIPTS / 'history_host_prune.py').read_text()
+    assert 'forget_neon' in (SCRIPTS / 'history_host_prune.py').read_text()
     for filename in ('history_host_prune.py', 'history_trim.py'):
         source = (SCRIPTS / filename).read_text()
         assert 'active_session_references' in source and 'first_launched_at' in source

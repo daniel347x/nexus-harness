@@ -139,6 +139,7 @@ def test_search_agy_sid_tools_grep_changes_offline_and_index_parity(monkeypatch,
     import oc_claude_view as cv
     import oc_history_settings
     from oc_backend import SeatError
+    from adapters import agy_transcript
 
     AGY_SID = "agy-88888888-8888-4888-8888-888888888888"
     rows = [
@@ -154,6 +155,9 @@ def test_search_agy_sid_tools_grep_changes_offline_and_index_parity(monkeypatch,
          "step_index": 2, "native_type": "PLANNER_RESPONSE", "native_source": "MODEL", "native_status": "DONE",
          "text": "FOUND_PROSE_TOKEN", "model": "gemini-4-neon", "calls": []},
     ]
+    rows[1]["_tool_bodies"] = [{"call": rows[1]["calls"][0], "bodyLimit": False,
+                                "input": '{"CommandLine":"echo SECRET_TOOL_OUT"}',
+                                "output": "SECRET_TOOL_OUT", "outputFailure": None}]
     card = {"execution_id": AGY_SID, "id": AGY_SID, "agent": "quick-neon-xhigh", "model": "gemini-4-neon",
             "labels": {"title": "Neon Search Session"}, "created": 1796700000, "recency": 1796700004,
             "owner": "gone", "phase": "done"}
@@ -161,7 +165,7 @@ def test_search_agy_sid_tools_grep_changes_offline_and_index_parity(monkeypatch,
 
     class FakeHost:
         health = {"antigravity_interface": 1, "antigravity_feed": 1, "antigravity_events": 1,
-                  "antigravity_operations": ["select", "changes", "resolve", "events", "tool_step"]}
+                  "antigravity_operations": ["select", "changes", "resolve"]}
         def call(self, method, **p):
             op = p["operation"]
             ops.append(op)
@@ -173,14 +177,16 @@ def test_search_agy_sid_tools_grep_changes_offline_and_index_parity(monkeypatch,
                 return {"rows": [card], "has_more": False}
             if op == "changes":
                 return {"rows": [card], "has_more": False, "version": 1}
-            if op == "events":
-                return {"execution_id": AGY_SID, "epoch": "ep1", "store": "s", "generation": 1,
-                        "offset": 0, "total": len(rows), "has_more": False, "next_offset": None, "rows": rows}
-            if op == "tool_step":
-                return {"call": rows[1]["calls"][0], "bodyLimit": False,
-                        "input": '{"CommandLine":"echo SECRET_TOOL_OUT"}',
-                        "output": "SECRET_TOOL_OUT", "outputFailure": None}
             raise AssertionError(op)
+
+    def _page(sid, **kwargs):
+        return {"execution_id": sid, "host_uuid": sid[4:], "rows": [dict(row) for row in rows],
+                "total": len(rows), "epoch": "agy-files/1:test", "witness": {},
+                "sources": [{"native_session_id": "n1", "generation": 1}]}
+
+    monkeypatch.setattr(agy_transcript, "read_session", _page)
+    monkeypatch.setattr(agy_transcript, "read_synthetic_steps",
+                        lambda *args, **kwargs: {"steps": set(), "step_index": set(), "hashes": set()})
 
     import dataclasses
     base_settings = dataclasses.replace(
@@ -190,21 +196,22 @@ def test_search_agy_sid_tools_grep_changes_offline_and_index_parity(monkeypatch,
     monkeypatch.setattr(oc_search, "claude_sessions", lambda *a, **kw: pytest.fail("agy- --sid must skip Claude host"))
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: FakeHost())
 
-    # --tools: zero tool_step calls
+    # --tools: no host event or tool-body IPC; the adapter page alone supplies the tool card
     monkeypatch.setattr(sys, "argv", ["oc_search.py", "--sid", "antigravity:" + AGY_SID, "--tools"])
     assert oc_search.main() == 0
     out_tools = capsys.readouterr().out
-    assert "run_command" in out_tools and "tool_step" not in ops
+    assert "run_command" in out_tools and "events" not in ops and "tool_step" not in ops
 
-    # --grep: hydrates tool_step and #N matches agy_events_to_messages index 1-to-1
+    # --grep: hydrates from the adapter envelope and #N matches agy_events_to_messages index 1-to-1
     ops.clear()
     monkeypatch.setattr(sys, "argv", ["oc_search.py", "--sid", AGY_SID, "--grep", "SECRET_TOOL_OUT"])
     assert oc_search.main() == 0
     out_grep = capsys.readouterr().out
-    assert "#1 " in out_grep and "SECRET_TOOL_OUT" in out_grep and "tool_step" in ops
+    assert "#1 " in out_grep and "SECRET_TOOL_OUT" in out_grep
+    assert "events" not in ops and "tool_step" not in ops
 
     # Prose hit is at #2 (matching peek's exact index)
-    peek_msgs = cv.agy_messages(AGY_SID, host=FakeHost(), include_tool_bodies=False)
+    peek_msgs = cv.agy_messages(AGY_SID, include_tool_bodies=False)
     assert peek_msgs[2]["content"][0]["text"] == "FOUND_PROSE_TOKEN"
     monkeypatch.setattr(sys, "argv", ["oc_search.py", "--sid", AGY_SID, "--grep", "FOUND_PROSE_TOKEN"])
     assert oc_search.main() == 0

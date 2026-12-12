@@ -893,7 +893,6 @@ def test_every_neon_reader_operation_has_an_agy_reads_answer_branch(tmp_path):
             'receipt': {'execution_id': eid, 'message_uuid': mid},
             'resolve': {'prefix': sid[:8]},
             'delivery': {'execution_id': eid},
-            'export_original': {'execution_id': eid, 'part': 'records'},
         }
         assert set(samples) == set(reader.NEON_READER_OPERATIONS)
         for operation, params in samples.items():

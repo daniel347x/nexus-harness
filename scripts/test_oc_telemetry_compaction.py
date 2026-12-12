@@ -223,7 +223,7 @@ def test_a_hooks_and_events_read_carries_the_count_to_the_pane_line(tmp_path, mo
 
 
 def test_steps_cached_before_the_count_existed_are_read_again(tmp_path, monkeypatch):
-    assert T.AGY_STEPS_VERSION == 5
+    assert T.AGY_STEPS_VERSION == 6
     monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "cache")
     s, events = compacted_host(tmp_path)
     stale = {"host_ident": [T.AGY_STEPS_VERSION - 1, "written before the count existed"], "steps": [], "reason": None}
