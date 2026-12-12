@@ -932,8 +932,9 @@ class RelayStore:
                      status=status)
             return self._leg_row(series, leg_num)
 
-    def update_leg(self, series_ap: str, leg_num: int, *, status=_UNSET, session_id=_UNSET,
-                   own_sessions=_UNSET, head_sha=_UNSET, ended_at=_UNSET, expected_version=None,
+    def update_leg(self, series_ap: str, leg_num: int, *, status: str | None = None, session_id: str | None = None,
+                   own_sessions: Sequence[str] | None = None, head_sha: str | None = None,
+                   ended_at: float | None = None, expected_version: int | None = None,
                    phase=_UNSET, role=_UNSET, agent=_UNSET, assigned_pieces=_UNSET, header=_UNSET,
                    agent_list=_UNSET, agent_index=_UNSET, start_error=_UNSET, unknown_since=_UNSET,
                    last_wait_code=_UNSET, last_wait_text=_UNSET, stall_status=_UNSET, stall_detail=_UNSET,
@@ -946,12 +947,15 @@ class RelayStore:
                    switches=_UNSET, git_diff_stat=_UNSET, git_files=_UNSET, git_acceptance=_UNSET,
                    facts_refreshed_at=_UNSET, facts_sessions=_UNSET, facts_calls=_UNSET, facts_tokens=_UNSET,
                    facts_tests=_UNSET, facts_last_errors=_UNSET, started_at=_UNSET, now=None) -> dict:
-        """CAS one leg's typed runtime and recovery fields, preserving every adopted session."""
+        """CAS runtime and recovery fields; legacy None arguments stay no-ops and new fields support explicit NULL."""
         values = self._arguments(locals(), json_fields=(
             "assigned_pieces", "header", "agent_list", "stall_value", "first_input_witness", "back_scope",
             "back_counts", "resumed_after", "checks", "observation_flags", "switches", "git_files", "git_acceptance",
             "facts_sessions", "facts_tokens", "facts_tests", "facts_last_errors"),
             exclude=("own_sessions", "destructive_ruling"))
+        for key in ("status", "session_id", "head_sha", "ended_at"):
+            if values.get(key) is None:
+                values.pop(key, None)
         values.update(self._destructive_fields(destructive_ruling))
         values = _fields("relay_legs", values)
         self.require_migrated(self.store)

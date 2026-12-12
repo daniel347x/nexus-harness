@@ -234,6 +234,11 @@ def test_live_attempts_leg_recovery_evaluations_and_atomic_credit(store):
                                   "data": {"checks": ["D1"]}}],
                       acceptance_recording={"kind": "P0", "paths": ["a.py"], "after": {"a.py": {"sha256": "c" * 64}}})
     assert rs.get_series(store, S)["credited_head_sha"] == "b" * 40
+    rs.update_leg(S, 1, head_sha="e" * 40, ended_at=T)
+    rs.update_leg(S, 1, status=None, session_id=None, own_sessions=None, head_sha=None, ended_at=None)
+    leg = rs.list_legs(store, S)[0]
+    assert leg["status"] == "processed" and leg["session_id"] == "ses_current"
+    assert leg["head_sha"] == "e" * 40 and leg["ended_at"] == T
     assert rs.list_evaluations(store, S)[0]["credited"] == 1
     assert rs.list_pieces(store, S)[0]["state"] == "done"
     assert rs.list_series_orders(store, S)[0]["step_up"] == {"piece": "P1", "reason": "Measured result"}
