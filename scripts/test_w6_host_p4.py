@@ -95,6 +95,31 @@ def test_native_identity_from_room_facts(tmp_path):
     assert agy.read_session(EID, room=Room(), runs_root=runs, brain_root=brains)["rows"][0]["text"] == "Hello"
 
 
+def test_public_room_native_identity_resolves_a_brain_without_logs_or_line_zero(tmp_path):
+    from engine.meta import Meta
+    from engine.room import Room
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+    _, runs, brains, directory = files(tmp_path, [native(text="No embedded host identifier")])
+    (directory / "native-acp.log").unlink()
+    store = make_meta_store(sessions=[{
+        "id": EID, "backend": "antigravity", "kind": "manager", "role": "Manager",
+        "facts": {"native_session_id": NATIVE, "card1": make_card1(EID, runtime="neon")}}])
+    try:
+        room = Room.over(store, meta=Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
+        statements = []
+        store.db.set_trace_callback(statements.append)
+        assert room.session(EID, index_only=True)["data"]["native_session_id"] == NATIVE
+        assert room.session(EID)["data"]["native_session_id"] == NATIVE
+        page = room.sessions(backend="antigravity", kind="manager")
+        assert page["items"][0]["native_session_id"] == NATIVE
+        snapshot = agy.read_session(EID, room=room, runs_root=runs, brain_root=brains)
+        assert snapshot["rows"][0]["text"] == "No embedded host identifier"
+        assert not any(sql.lstrip().upper().startswith(("CREATE", "ALTER", "INSERT", "UPDATE", "DELETE"))
+                       for sql in statements)
+    finally:
+        store.close()
+
+
 def test_line_zero_identity_fallback(tmp_path):
     path, runs, brains, _ = files(tmp_path, [native(text=EID)])
     (runs / HOST / "generation-1/native-acp.log").unlink()

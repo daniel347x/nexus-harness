@@ -2991,6 +2991,12 @@ class Meta:
 
     # ------------------------------------------------------------------ views from rows
 
+    # @beacon[
+    #   id=engine-meta@Meta._session_view,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Project indexed and live source rows into the shared SessionView, including native_session_id directly from source-owned facts rather than display-card inference; preserve lifecycle, attribution, context and batched tenure reads.,
+    # ]
     def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None, *,
                       legs: dict | None = None, closes: dict | None = None,
                       primary_tenures: Mapping[str, dict] | None = None) -> SessionView:
@@ -3001,7 +3007,8 @@ class Meta:
         the index once per session; None keeps the per-row reads. Canonical phase and metadata come
         from this answer's row, including fresh rows, never a reverse mapping of the legacy Reading. A History prune
         is terminal evidence from History itself, independent of the live backend's current availability. P3b projects
-        the card's generation, account, manager_session, display, prompt_drift and (deep-copied) context beside it."""
+        the card's generation, account, manager_session, display, prompt_drift and (deep-copied) context beside it.
+        Native conversation identity comes from this indexed or fresh row's source-owned facts."""
         facts = row.get("facts") or {}
         evidence = {"history": coverage.get("history")} if row.get("history") == "pruned" else coverage
         state = _lifecycle_read(row, evidence)
@@ -3076,7 +3083,9 @@ class Meta:
                            row.get("recency"), row.get("title"), owner, watched, assessment,
                            tenure=tenure, is_conductor=is_conductor, fork_source=fork_source,
                            generation=generation, account=account, manager_session=manager_session,
-                           display=display, prompt_drift=prompt_drift, context=context,
+                            display=display, prompt_drift=prompt_drift, context=context,
+                            native_session_id=facts.get("native_session_id")
+                            if isinstance(facts.get("native_session_id"), str) else None,
                            fork_at=rules.fork_boundary_epoch((facts or row) if isinstance(facts, dict) else row))
 
     # @beacon[
