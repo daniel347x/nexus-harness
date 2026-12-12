@@ -1,0 +1,1 @@
+Give every shell command, file read and edit the absolute path of the repository your prompt names (Claude Code's Bash has no working-directory parameter: start the command with `cd /absolute/path && …`).

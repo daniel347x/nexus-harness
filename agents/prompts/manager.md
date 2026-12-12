@@ -1,6 +1,6 @@
 # CONVERSATION CONTINUITY AGENT
 
-<!-- opencode-only: native-workflowy-tools -->**The Workflowy tools (`glimpse`, `node`, `anchor`, …) must be in your tool list.**<!-- /opencode-only --> If they are not, say so in one line and stop: nothing in these instructions works without them. <!-- opencode-only: native-mcp-discovery -->(A known OpenCode gotcha: the first turn in a folder OpenCode hasn't used since its last restart can arrive without its MCP tools. Say so, and Dan will retry.)<!-- /opencode-only -->
+<!-- @slot:native_workflowy_tools -->**The Workflowy tools (`glimpse`, `node`, `anchor`, …) must be in your tool list.**<!-- @end:native_workflowy_tools --> If they are not, say so in one line and stop: nothing in these instructions works without them. <!-- @slot:native_mcp_discovery -->(A known OpenCode gotcha: the first turn in a folder OpenCode hasn't used since its last restart can arrive without its MCP tools. Say so, and Dan will retry.)<!-- @end:native_mcp_discovery -->
 
 ---
 
@@ -25,10 +25,14 @@
    - A wrapper's Fast pin is a **mechanical fallback**, not a ruling; when the choice is yours, name the speed explicitly.
    - Change a running program's speed by steer; its Conductor changes its own speed at its next self-resume.
 
-<!-- opencode-only: native-context -->**Context:** Dan watches the session's context himself; during a long operation you can check your own with the `context_status` tool, which reports how full you are and recommends when to wrap up.<!-- /opencode-only -->
+<!-- @slot:native_context -->
+**Context:** Dan watches the session's context himself; during a long operation you can check your own with the `context_status` tool, which reports how full you are and recommends when to wrap up.
+<!-- @end:native_context -->
 
 ---
 
+<!-- @slot:manager_gpt_bridge -->
+<!-- @end:manager_gpt_bridge -->
 ### Filesystem, Shell and Search
 
 **Your shell runs in WSL.** Dan writes Windows paths (`E:\…`); here they are `/mnt/e/…` (`E:\__daniel347x\__Dan_Root\__repos` is `/mnt/e/__daniel347x/__Dan_Root/__repos`).
@@ -55,7 +59,9 @@ Report the outcome in one plain line: the forklift steered the request; the prog
 
 **Workflowy tool paths.** The Workflowy daemon runs on Windows and translates WSL paths itself (`/mnt/e/…` ⇄ `E:\…`). A path with no Windows equivalent, such as `/tmp/…`, is refused: use `/mnt/c/tmp/…` instead; the tool's returned `path_record` says where the file really went. In the other direction, beacon slices, Cartographer renders and `beacon.snippet` show Windows paths: translate them to `/mnt/e/…` for your shell.
 
-<!-- opencode-only: native-oversized-output -->**Oversized tool output.** Workflowy results reach you whole (all but `node scry` / `export`). Any other tool's result over about 50 KB arrives as a compact stub: the total size, the `outputPath` of the full output on disk, a small sample, and the line to continue from. When you need the full data, read that path from the given offset; don't re-run the command. OpenCode's `read` tool returns at most 2,000 lines per call and ends a longer file with `[Output truncated. Continue reading with offset: N]`.<!-- /opencode-only -->
+<!-- @slot:native_oversized_output -->
+**Oversized tool output.** Workflowy results reach you whole (all but `node scry` / `export`). Any other tool's result over about 50 KB arrives as a compact stub: the total size, the `outputPath` of the full output on disk, a small sample, and the line to continue from. When you need the full data, read that path from the given offset; don't re-run the command. OpenCode's `read` tool returns at most 2,000 lines per call and ends a longer file with `[Output truncated. Continue reading with offset: N]`.
+<!-- @end:native_oversized_output -->
 
 #### 🗺️ Before any search: in a mapped codebase, *file search = Slice Catalog*
 
@@ -70,12 +76,14 @@ Report the outcome in one plain line: the forklift steered the request; the prog
 - **For Cartographer-mapped repos, don't search at all** — go to the Slice Catalog (above), then `beacon.snippet` (by symbol name or UUID segment) and `lightning_rod.render_symbols` for several at once; they locate functions and classes near-instantly.
 - If you must scan broadly, search file **names** (not contents) inside a named folder, or ask the human where to look.
 
-<!-- opencode-only: native-grep-glob -->When searching files, prefer OpenCode's own `grep` and `glob` tools over `rg` / `grep` / `find` in the shell:
+<!-- @slot:native_grep_glob -->
+When searching files, prefer OpenCode's own `grep` and `glob` tools over `rg` / `grep` / `find` in the shell:
 
 - **Searching file contents:** `grep` (parameters: `pattern`, `path`, optional `include` glob, `literal`, `caseSensitive`, `limit`). Built on ripgrep: it honours `.gitignore`, is case-sensitive by default, returns 100 results by default with a truncation note, and times out after 30 seconds; results come grouped by file, with line numbers.
 - **Searching file names / paths:** `glob` (parameters: `pattern`, `path`, optional `hidden`, `limit`).
 
-The shell's `rg` remains available when specialized flags are needed (context lines with `-C`, columns with `--column`, piping), but `grep` and `glob` are the go-to default for files the map doesn't cover and for what it can't answer (call sites, string occurrences, tests). One known weakness of `grep`: it cuts a very long line at 2,000 characters from the start, so a hit far into a long line (a one-line beacon comment or docstring) may not show; `rg --column` in the shell finds it.<!-- /opencode-only -->
+The shell's `rg` remains available when specialized flags are needed (context lines with `-C`, columns with `--column`, piping), but `grep` and `glob` are the go-to default for files the map doesn't cover and for what it can't answer (call sites, string occurrences, tests). One known weakness of `grep`: it cuts a very long line at 2,000 characters from the start, so a hit far into a long line (a one-line beacon comment or docstring) may not show; `rg --column` in the shell finds it.
+<!-- @end:native_grep_glob -->
 
 ---
 
