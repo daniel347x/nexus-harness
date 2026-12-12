@@ -664,7 +664,7 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
 #   id=opc-pane@SnapshotBuilder,
 #   slice_labels=opc-programs,opc-host-callers,opc-room-api,opc-cards-reports,
 #   kind=ast,
-#   comment=One builder joins typed room cards pins seals and canonical Room program projections including missing display names and kinds. The production reader is one read-only pane_room follower driven by Room.changes over the canonical program kinds plus the typed prog.card_changed/prog.owed_changed/prog.report_changed facts, and the lap's ONE Room (shared with ProgramCards.all's typed card batch) is closed at the end of every lap (zero idle FDs so SQLite POSIX pUnused drains and WAL checkpoints advance): a cold start, a store_identity change or a retention reset performs one fast meta_program_summaries drain, while an idle lap makes zero Room.programs and zero seal-ledger/queue SQLite reads and a changed program refreshes only its own handles, skipping full snapshot rebuilds when projected card fields did not move. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation. Room's prog_migration_pending envelope raises ProgNotMigrated (never an empty program cache).,
+#   comment=Publish immutable Card snapshots from one read-only Room per lap shared with typed Card Owed and report batches; follow program and typed card events with quiet-grace memoization, preserve passive Seal and canonical pause policies, and close every reader. Store loss clears Card and program facts to unknown while retaining only previously published star membership, never JSON truth or an idle SQLite descriptor.,
 # ]
 class SnapshotBuilder:
     """The sole snapshot writer; HTTP readers take a pointer and copy at most 100 cores."""
@@ -859,7 +859,7 @@ class SnapshotBuilder:
             return self._fail_room()
 
     def _lap(self):
-        """Run one lap over one read-only Room: typed card inputs, changed cores only, no idle descriptor."""
+        """Use one read-only Room per lap; store loss clears Card facts without losing cached star membership."""
         previous = self._current
         cards_mark = _cards_mark(self.cards)
         pins_mark, pins_now = _pins_state(self.pins)
@@ -884,6 +884,7 @@ class SnapshotBuilder:
                 ledger_mark = ('room', self._room_store_id, self._seal_ledger_events_seen)
 
             cards_dirty = (not self._built_once
+                           or (room is None and bool(self._cards_cache))
                            or self._card_record_events_seen != self._card_record_events_built
                            or cards_mark is _UNMARKED or cards_mark != self._cards_mark)
             pins_dirty = (not self._built_once or pins_mark is _UNMARKED or pins_mark != self._pins_mark)
@@ -938,7 +939,18 @@ class SnapshotBuilder:
                         self._cards_mark = cards_mark
                         self._card_record_events_built = self._card_record_events_seen
                 if pins_dirty:
-                    raw_pins = pins_now if pins_now is not None else self.pins.all()
+                    if pins_now is not None:
+                        raw_pins = pins_now
+                    elif (room is None and pins_mark is _UNMARKED
+                          and _is_default_fn(getattr(type(self.pins), 'snapshot', None),
+                                             'oc_pins', 'SessionPins.snapshot')):
+                        # A lost engine also makes its mark reader unavailable.
+                        # Keep only the already-published star membership while
+                        # clearing Card/program facts to unknown, never a JSON
+                        # fallback or a fabricated fresh mark answer.
+                        raw_pins = self._pins_cache or {}
+                    else:
+                        raw_pins = self.pins.all()
                     self._pins_cache = {k: _freeze(v) for k, v in raw_pins.items()}
                     self._pins_mark = pins_mark
                 if rows_dirty:
