@@ -4,14 +4,17 @@
 # malformed file is an error, never a silent fallback.
 schema_version = 1
 
-# A scratch path: the prefixes below, matched at the start or (for the slashed ones) anywhere in the path.
+# Scratch prefixes match only at the start; scratch_substrings match embedded non-checkout spill fragments.
 scratch_prefixes = [
   "/tmp/",
   "/mnt/c/tmp/",
   "~/.cache/",
   ".cache/",
   "/oc-scratch/",
+]
+scratch_substrings = [
   "/.local/share/opencode/tool-output/",
+  "/.cache/",
   "/quick-worker/",
 ]
 

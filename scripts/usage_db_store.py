@@ -211,16 +211,17 @@ LIVE_TOTALS_SQL = f"SELECT c.*, {LIVE_TOTAL_METRICS} FROM calls c"
 
 
 def _totals_views(db):
-    """Publish the two projections as one schema change, including on a failed replacement."""
+    """Publish both projections atomically over the actual calls layout, before or after the v6 migration."""
+    call_cols = [row[1] for row in db.execute("PRAGMA table_info(calls)")]
     daily = {
-        **{key: f"d.{key}" for key in CALL_COLUMNS if key in DAILY_COLUMNS},
+        **{key: f"d.{key}" for key in call_cols if key in DAILY_COLUMNS},
         "id": "'daily:'||json_array(" + ",".join(f"d.{key}" for key in DAILY_KEYS) + ")",
         "session_id": "'daily:'||json_array(d.program_root,d.seat_role)",
         "timestamp": "d.day", "tool_count": "d.call_tools", "source": "'daily'",
         "model_start": "d.day", "model_end": "d.last_at",
         "usage_known": "d.unknown_usage=0",
     }
-    selected = ",".join(f"{daily.get(key, 'NULL')} AS {key}" for key in CALL_COLUMNS)
+    selected = ",".join(f"{daily.get(key, 'NULL')} AS {key}" for key in call_cols)
     selected += """,d.calls AS call_count,d.reasoning_null,d.unknown_usage,d.unpriced_calls,
         d.context_count,d.no_start,d.long_calls,d.model_seconds,d.first_call,d.last_call,
         d.first_at,d.last_at,1 AS folded,d.program_root AS folded_program_root,d.seat_role AS folded_seat_role"""
@@ -743,9 +744,29 @@ def _upsert(db, table, row, columns):
     return db.execute(sql, [row[k] for k in keys]).rowcount
 
 
+# @beacon[
+#   id=usage-db-store@upsert_call,
+#   slice_labels=opc-stores,opc-provider-billing,opc-usage-store,
+#   kind=ast,
+#   comment=The shared call-write seam preserves folded rows and normalizes missing v6 billing fields through allocator_providers; a source revisit that omits billing_account fills only the provider and never erases the billing writer's account attribution, while pre-v6 calls tables remain supported.,
+# ]
 def upsert_call(db, row):
+    """Write mutable call fields, filling v6 billing metadata only where the source supplies its account."""
     if skip_folded(db, "calls", row):
         return 0
+    if "billing_provider" in _table_columns(db, "calls"):
+        import allocator_providers
+
+        row = dict(row)
+        if "billing_account" in row:
+            if any(key not in row for key in V6_CALL_COLUMNS):
+                normalized = allocator_providers.normalize_billing_account(row.get("provider"), row["billing_account"])
+                for key, value in zip(V6_CALL_COLUMNS, normalized):
+                    row.setdefault(key, value)
+            if row["billing_account"] is not None:
+                row["billing_account"] = row["billing_account_label"]
+        elif "provider" in row and "billing_provider" not in row:
+            row["billing_provider"] = allocator_providers.normalize_billing_account(row["provider"], None)[0]
     return _upsert(db, "calls", row, CALL_COLUMNS)
 
 

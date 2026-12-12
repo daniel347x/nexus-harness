@@ -458,6 +458,64 @@ class RulesSwap(unittest.TestCase):
         _turns, calls = T.ledger_rows(SID, facts, "history")
         self.assertEqual((calls[0]["class"], calls[0]["class_rules"]), ("tests", T.TT_VERSION))
 
+    def test_custom_toml_version_names_its_tool_classes(self):
+        path = Path(self.tmp.name) / "tool_taxonomy.toml"
+        path.write_text(T.TOOL_TAXONOMY_PATH.read_text().replace('rules_version = "tt0.6"',
+                                                              'rules_version = "tt0.7"'), encoding="utf-8")
+        self.assertEqual(T.ToolClasses(path=path).version, "tt0.7")
+        self.assertEqual(T.ToolClasses("explicit", path=path).version, "explicit")
+
+    def test_toml_version_drives_default_reclass_and_ledger_rows(self):
+        from usage_db_store import state_get, state_put
+
+        facts = T.claude_facts(lines(user(0, "go", "a"), assistant(1, "m1", [
+            ("t1", "Bash", {"command": "pytest"})])), SID)
+        T.write_rows(self.db, SID, facts, "live")
+        self.db.execute("UPDATE tool_calls SET class='old', class_rules='tt0.6'")
+        state_put(self.db, "tool_calls_derivation", {"rules": "tt0.6", "waits": T.WAITS_VERSION, "done": True})
+        path = Path(self.tmp.name) / "tool_taxonomy.toml"
+        path.write_text(T.TOOL_TAXONOMY_PATH.read_text().replace('rules_version = "tt0.6"',
+                                                              'rules_version = "tt0.7"'), encoding="utf-8")
+        with mock.patch.object(T, "TOOL_TAXONOMY_PATH", path), mock.patch.object(T, "_CLASSES", {}):
+            self.assertEqual(T.reclass(self.db), 1)
+            self.assertEqual(tuple(self.db.execute("SELECT class, class_rules FROM tool_calls").fetchone()),
+                             ("tests", "tt0.7"))
+            self.assertEqual(state_get(self.db, "tool_calls_derivation")["rules"], "tt0.7")
+            self.assertEqual(T.reclass(self.db), 0)
+            self.assertIs(T.tool_classes(), T.tool_classes("tt0.7"))
+            self.assertEqual(T.class_of("Bash", '{"command":"pytest"}'), "tests")
+            facts["tool_calls"][0].update({"class": "old", "class_rules": "tt0.6"})
+            _turns, calls = T.ledger_rows(SID, facts, "history")
+            self.assertEqual((calls[0]["class"], calls[0]["class_rules"]), ("tests", "tt0.7"))
+            self.assertEqual(facts["tool_calls"][0]["class_rules"], "tt0.6")  # the source copy stays immutable
+
+    def test_reclass_cli_reports_the_loaded_taxonomy_version(self):
+        import contextlib
+        import io
+        import oc_usage_db
+
+        self.db.commit()
+        path = Path(self.tmp.name) / "tool_taxonomy.toml"
+        path.write_text(T.TOOL_TAXONOMY_PATH.read_text().replace('rules_version = "tt0.6"',
+                                                              'rules_version = "tt0.7"'), encoding="utf-8")
+        output = io.StringIO()
+        with mock.patch.object(T, "TOOL_TAXONOMY_PATH", path), mock.patch.object(T, "_CLASSES", {}):
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(oc_usage_db.main(["--db", str(Path(self.tmp.name) / "ledger.sqlite"),
+                                                  "reclass", "--json"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["rules"], "tt0.7")
+
+    def test_embedded_scratch_fragments_are_neutral_but_worktree_source_is_product(self):
+        import oc_telemetry as tel
+
+        for path in ("/home/daniel347x/.local/share/opencode/tool-output/capture.json",
+                     "/home/daniel347x/.cache/result.json",
+                     "/mnt/e/repos/quick-worker/capture.json"):
+            self.assertIsNone(tel.test_side_of([{"tool": "read", "path": path}]), path)
+        worktree_source = str(Path(T.__file__).parent / "oc_seat.py")
+        self.assertFalse(tel._repo_path_kinds()["is_scratch_path"](worktree_source))
+        self.assertEqual(tel.test_side_of([{"tool": "edit", "path": worktree_source}]), "product")
+
 
 CC_ID = "cc-0de487ed-aff1-4858-ac45-24ed5ac06140"
 OC_ID = "ses_e2b25d3e6ffeuHxeDnZ6WOjcnt"

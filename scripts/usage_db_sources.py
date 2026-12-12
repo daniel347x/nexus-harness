@@ -77,27 +77,27 @@ def _has_tap_state(db) -> bool:
 
 
 def _tap_cursor_get(db, path) -> dict:
-    """One tap file's stored cursor: tap_state first, then the legacy state row a pre-v6 ledger kept."""
-    key = "tap:" + str(path)
-    old = state_get(db, key, {}) or {}
+    """One tap file's cursor from tap_state on v6, or from state only before migration."""
     if _has_tap_state(db):
         row = db.execute("SELECT offset, inode, since, schema_v FROM tap_state WHERE path=?",
                          (str(path),)).fetchone()
-        if row is not None:
-            old = {"offset": row[0] or 0, "inode": row[1], "since": row[2], "schema": row[3]}
+        old = {"offset": row[0] or 0, "inode": row[1], "since": row[2], "schema": row[3]} if row is not None else {}
+    else:
+        old = state_get(db, "tap:" + str(path), {}) or {}
     if not isinstance(old.get("since"), (int, float)):
         old.pop("since", None)
     return old
 
 
 def _tap_cursor_put(db, path, *, offset, inode, since, schema=3):
-    """Store one tap file's cursor in tap_state, mirroring the legacy state row a pre-v6 reader still reads."""
+    """Store a cursor in tap_state on v6, or in state only before migration; never dual-write."""
     if _has_tap_state(db):
         db.execute("INSERT INTO tap_state(path, offset, inode, since, schema_v, updated_at) VALUES (?,?,?,?,?,?) "
                    "ON CONFLICT(path) DO UPDATE SET offset=excluded.offset, inode=excluded.inode, "
                    "since=excluded.since, schema_v=excluded.schema_v, updated_at=excluded.updated_at",
                    (str(path), int(offset), int(inode), since, int(schema), time.time()))
-    state_put(db, "tap:" + str(path), {"offset": offset, "inode": inode, "since": since, "schema": schema})
+    else:
+        state_put(db, "tap:" + str(path), {"offset": offset, "inode": inode, "since": since, "schema": schema})
 
 
 def _tap_cursor_delete(db, path):
@@ -691,10 +691,10 @@ def ingest_opencode(db, source, since, until):
 #   id=usage-db-sources@ingest_tap,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Streams every UTC day tap file and the transition file from its own persisted tap_state byte offset (the legacy state row mirrored for a pre-v6 reader), preserving session fold marks and counting skipped replays. Rechecks exact native matches across days by typed match_kind ('unmatched'/'supplemental', never a matched_call pattern), writes 'native' or a typed supplemental call, and its committed offsets authorize the build's seven-day deletion and the explicit single-file retirement.,
+#   comment=Streams every UTC day tap file and the transition file from its own persisted tap_state byte offset on v6 (state only before migration), preserving session fold marks and counting skipped replays. Rechecks exact native matches across days by typed match_kind ('unmatched'/'supplemental', never a matched_call pattern), writes 'native' or a typed supplemental call, and its committed offsets authorize the build's seven-day deletion and the explicit single-file retirement.,
 # ]
 def ingest_tap(db, path, since, until):
-    """Drain each present file, then match scalar witnesses; retired observations and calls stay untouched."""
+    """Drain files through v6 tap_state cursors, then match scalar witnesses; retired rows stay untouched."""
     skipped_before = fold_skip_counts(db)
     paths = tap_files(path)
     if not paths:

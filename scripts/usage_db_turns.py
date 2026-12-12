@@ -48,10 +48,9 @@ except ImportError:  # pragma: no cover - only before oc_stamp.py lands
     oc_stamp = None
 
 FACTS_VERSION = 1
-# The tool-time class rules, one TOML file read with the stdlib (no PyYAML, no second path): TT_VERSION names the
-# rules that classed a row; swap `rules_version` here and the next builds re-class stored rows (see reclass).
+# The tool-time rules have one TOML owner (stdlib, no PyYAML or second path): its rules_version supplies TT_VERSION
+# and the default classifier version; changing config/tool_taxonomy.toml makes later builds reclass stored rows.
 TOOL_TAXONOMY_PATH = Path(__file__).resolve().parent.parent / "config" / "tool_taxonomy.toml"
-TT_VERSION = "tt0.6"
 # The keys ToolClasses refuses to run without: a malformed taxonomy is an error, never a silent fallback.
 TOOL_TAXONOMY_KEYS = ("shell_tools", "classes", "prefix_strip", "link_classes")
 _UNSET = object()   # ingest_turns' "read the flip from engine.sqlite3 yourself" marker
@@ -118,11 +117,14 @@ def _load_tool_taxonomy(path: Path | None = None) -> dict:
     return rules
 
 
+TT_VERSION = _load_tool_taxonomy()["rules_version"]
+
+
 # @beacon[
 #   id=usage-db-turns@ToolClasses,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Loads the one tool-time taxonomy (config/tool_taxonomy.toml, tt0.6) with the stdlib tomllib and classifies stored tool calls in array order, splitting a wait into waiting_agent and a process wait linked to the work its own text names.,
+#   comment=Loads the one tool-time taxonomy (config/tool_taxonomy.toml) with stdlib tomllib, taking its version from rules_version unless explicitly overridden, and classifies stored tool calls in array order, splitting a wait into waiting_agent and a process wait linked to the work its own text names.,
 # ]
 class ToolClasses:
     """One rules version by name, read from the taxonomy TOML. Classes are tried in array order (first match wins); a
@@ -130,7 +132,7 @@ class ToolClasses:
     `extra_shell` patterns. `waiting` splits per row into waiting_agent (idle) and a process wait classed by what its
     own text runs."""
 
-    def __init__(self, version=TT_VERSION, *, path: Path | None = None):
+    def __init__(self, version: str | None = None, *, path: Path | None = None):
         rules = _load_tool_taxonomy(path)
         self.version = version or rules["rules_version"]
         self.shell_tools = set(rules["shell_tools"])
@@ -200,15 +202,21 @@ class ToolClasses:
 _CLASSES = {}
 
 
-def tool_classes(version=TT_VERSION):
+def tool_classes(version=None):
+    if not version:
+        if None not in _CLASSES:
+            classes = ToolClasses()
+            _CLASSES[None] = _CLASSES.setdefault(classes.version, classes)
+        return _CLASSES[None]
     if version not in _CLASSES:
         _CLASSES[version] = ToolClasses(version)
     return _CLASSES[version]
 
 
-def class_of(tool, stored_input, version=TT_VERSION):
+def class_of(tool, stored_input, version=None):
     """The class of one stored tool call under one rules version: a pure function of its tool name and its stored
     input (a shell command is stored whole, and every other tool is classed by its name alone)."""
+    version = version or tool_classes().version
     try:
         value = json.loads(stored_input) if isinstance(stored_input, str) else stored_input
     except ValueError:
@@ -302,12 +310,13 @@ def waits_of(tool, stored_input):
 #   id=usage-db-turns@reclass,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Re-derives stored tool_calls after a change of the tool-time rules (TT_VERSION) or of the wait derivation (WAITS_VERSION): class and waits_on from each row's stored tool name and input alone (class_of, waits_of), walking the table by rowid from a cursor kept in the ledger's state; bounded per call so the 15-minute build converges over a few runs, and free once a derivation is complete.,
+#   comment=Re-derives stored tool_calls when config/tool_taxonomy.toml rules_version or the wait derivation (WAITS_VERSION) changes: class and waits_on come from each row's stored tool name and input alone (class_of, waits_of), walking by rowid from the ledger's state cursor; an explicit version still overrides the TOML, calls can be bounded, and a completed derivation is free.,
 # ]
-def reclass(db, version=TT_VERSION, limit=None, waits=WAITS_VERSION):
-    """Bring every stored row to these rules and this wait derivation; returns rows visited. `limit` bounds one call
-    (None: all). Rows written meanwhile are already current."""
+def reclass(db, version=None, limit=None, waits=WAITS_VERSION):
+    """Bring stored rows to the TOML's rules_version (or an explicit override) and wait derivation; return rows
+    visited. `limit` bounds one call (None: all). Rows written meanwhile are already current."""
     from usage_db_store import state_get, state_put
+    version = version or tool_classes().version
     target = {"rules": version, "waits": waits}
     state = state_get(db, "tool_calls_derivation") or {}
     if {k: state.get(k) for k in target} == target and state.get("done"):
@@ -841,7 +850,8 @@ def host_receipts(host_db, natives):
 # ------------------------------------------------------------------------------------------------ ledger rows
 
 def ledger_rows(session_id, facts, source):
-    """(turn rows, tool-call rows) in the ledger's shape, seconds, from one session's facts (any source)."""
+    """Ledger rows in seconds from any source's facts, with tool classes updated to the loaded TOML version."""
+    version = tool_classes().version
     seconds = lambda ms: ms / 1000 if isinstance(ms, (int, float)) else None  # noqa: E731
     turns, used = [], set()
     previous = 0.0
@@ -862,8 +872,8 @@ def ledger_rows(session_id, facts, source):
                       "socket": t.get("socket"), "line": t.get("line")})
     calls = []
     for c in facts.get("tool_calls") or ():
-        if c.get("class_rules") != TT_VERSION:   # a copy classed under older rules: the ledger holds the current ones
-            c = {**c, "class": class_of(c.get("tool") or "unknown", c.get("input")), "class_rules": TT_VERSION}
+        if c.get("class_rules") != version:   # a copy classed under older rules: the ledger holds the current ones
+            c = {**c, "class": class_of(c.get("tool") or "unknown", c.get("input"), version), "class_rules": version}
         if facts.get("waits_rules") != WAITS_VERSION:   # an older copy (or none): derive what each wait waits on
             c = {**c, **dict(zip(("waits_on_kind", "waits_on"), waits_of(c.get("tool") or "unknown", c.get("input"))))}
         calls.append({"id": f"{session_id}:{c['call_id']}", "session_id": session_id, "call_id": c["call_id"],

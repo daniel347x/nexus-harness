@@ -4,6 +4,7 @@ import json
 import sqlite3
 from pathlib import Path
 import sys
+from unittest import mock
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -121,5 +122,91 @@ def test_totals_view_replacement_is_atomic_when_schema_publication_fails(tmp_pat
             store._totals_views(db)
         db.set_authorizer(None)
         assert db.execute("SELECT sum(call_count) FROM usage_totals").fetchone()[0] == 1
+    finally:
+        db.close()
+
+
+def test_pre_v6_writable_open_keeps_totals_readable_until_atomic_migration(tmp_path):
+    path = tmp_path / "pre-v6.sqlite"
+    # Deliberately use a different table order: the daily projection must follow this table, not a Python dict.
+    columns = [(key, decl) for key, decl in store.CALL_COLUMNS.items() if key not in store.V6_CALL_COLUMNS]
+    with sqlite3.connect(path) as seed:
+        seed.execute("CREATE TABLE calls (" + ",".join(f"{key} {decl}" for key, decl in reversed(columns)) + ")")
+        seed.execute("INSERT INTO calls(id,session_id,timestamp,provider,output) VALUES ('old','s',?,'test',3)", (BASE,))
+    db = store.connect(path)
+    try:
+        db.execute("INSERT INTO daily(day,provider,model,program_root,seat_role,billing_account,calls,output) "
+                   "VALUES (?,'test','m','','','',1,2)", (BASE - DAY,))
+        db.commit()
+        with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as reader:
+            assert not set(store.V6_CALL_COLUMNS) & store._table_columns(reader, "calls")
+            assert tuple(reader.execute("SELECT count(*),sum(output) FROM usage_totals").fetchone()) == (2, 5)
+            before = [row[1] for row in reader.execute("PRAGMA table_info(usage_totals)")]
+            assert before[:len(columns)] == [key for key, _decl in reversed(columns)]
+
+            # A failure after ALTER TABLE must publish neither half of the schema upgrade.
+            db.set_authorizer(lambda action, name, *args: sqlite3.SQLITE_DENY if (
+                action == sqlite3.SQLITE_CREATE_VIEW and name == "usage_totals") else sqlite3.SQLITE_OK)
+            with pytest.raises(sqlite3.DatabaseError):
+                store.migrate_v6(db)
+            db.set_authorizer(None)
+            assert not set(store.V6_CALL_COLUMNS) & store._table_columns(reader, "calls")
+            assert [row[1] for row in reader.execute("PRAGMA table_info(usage_totals)")] == before
+            assert reader.execute("SELECT count(*) FROM usage_totals").fetchone()[0] == 2
+
+            # A separate rolling reader still sees the complete old schema while the new views are built.
+            def observe_publication(action, name, *args):
+                if action == sqlite3.SQLITE_CREATE_VIEW and name == "usage_totals":
+                    assert not set(store.V6_CALL_COLUMNS) & store._table_columns(reader, "calls")
+                    assert reader.execute("SELECT count(*) FROM usage_totals").fetchone()[0] == 2
+                return sqlite3.SQLITE_OK
+
+            db.set_authorizer(observe_publication)
+            assert store.migrate_v6(db)["migrated"]
+            db.set_authorizer(None)
+            assert set(store.V6_CALL_COLUMNS) <= store._table_columns(reader, "calls")
+            assert set(store.V6_CALL_COLUMNS) <= store._table_columns(reader, "usage_totals")
+            assert tuple(reader.execute("SELECT count(*),sum(output) FROM usage_totals").fetchone()) == (2, 5)
+    finally:
+        db.close()
+
+
+def test_v6_tap_cursor_put_writes_only_tap_state_and_retirement_cleans_both(tmp_path):
+    import usage_db_sources as sources
+
+    db = store.connect(tmp_path / "usage.sqlite")
+    try:
+        old_path, new_path = tmp_path / "old.jsonl", tmp_path / "new.jsonl"
+        old = {"offset": 10, "inode": 20, "since": 30, "schema": 3}
+        store.state_put(db, "tap:" + str(old_path), old)
+        store.migrate_v6(db)
+        sources._tap_cursor_put(db, new_path, offset=100, inode=200, since=300)
+        assert store.state_get(db, "tap:" + str(new_path)) is None
+        assert tuple(db.execute("SELECT offset,inode,since,schema_v FROM tap_state WHERE path=?",
+                                (str(new_path),)).fetchone()) == (100, 200, 300, 3)
+        sources._tap_cursor_put(db, old_path, offset=40, inode=50, since=60)
+        assert store.state_get(db, "tap:" + str(old_path)) == old
+        sources._tap_cursor_delete(db, old_path)
+        assert store.state_get(db, "tap:" + str(old_path)) is None
+        assert db.execute("SELECT count(*) FROM tap_state WHERE path=?", (str(old_path),)).fetchone()[0] == 0
+    finally:
+        db.close()
+
+
+def test_v6_tap_cursor_get_never_reads_or_falls_back_to_legacy_state(tmp_path):
+    import usage_db_sources as sources
+
+    db = store.connect(tmp_path / "usage.sqlite")
+    try:
+        path = tmp_path / "tap.jsonl"
+        # Before migration, fixtures still use the legacy state branch.
+        sources._tap_cursor_put(db, path, offset=10, inode=20, since=30)
+        assert sources._tap_cursor_get(db, path) == {"offset": 10, "inode": 20, "since": 30, "schema": 3}
+        store.migrate_v6(db)
+        with mock.patch.object(sources, "state_get", side_effect=AssertionError("A v6 cursor read legacy state")):
+            assert sources._tap_cursor_get(db, path) == {"offset": 10, "inode": 20, "since": 30, "schema": 3}
+            db.execute("DELETE FROM tap_state WHERE path=?", (str(path),))
+            assert sources._tap_cursor_get(db, path) == {}  # the retained legacy row is not a fallback
+        assert store.state_get(db, "tap:" + str(path)) is not None
     finally:
         db.close()

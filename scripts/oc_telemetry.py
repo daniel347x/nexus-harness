@@ -2010,7 +2010,8 @@ def _path_segments(path: str) -> list[str]:
 def _repo_path_kinds(path: Path | None = None) -> dict:
     """The path vocabulary from `config/repo_path_kinds.toml`, validated fail-closed (schema version 1 and every
     required key), with its matchers compiled once beside it: is_doc, is_source, is_test_path, is_code_path,
-    is_scratch_path, the shell path token regex and the ambient scratch roots. Never a fallback list."""
+    is_scratch_path (anchored prefixes and embedded spill fragments), the shell path token regex and the ambient
+    scratch roots. Never a fallback list."""
     source = Path(path) if path is not None else REPO_PATH_KINDS_PATH
     rules = tomllib.loads(source.read_text(encoding="utf-8"))
     problems = [f"{source}: schema_version is not 1"] if rules.get("schema_version") != 1 else []
@@ -2024,6 +2025,7 @@ def _repo_path_kinds(path: Path | None = None) -> dict:
     test_prefixes = lowered(rules.get("test_file_prefixes"))
     test_names = set(lowered(rules.get("test_exact_names")))
     scratch_prefixes = tuple(str(prefix) for prefix in rules["scratch_prefixes"])
+    scratch_substrings = tuple(str(fragment) for fragment in rules.get("scratch_substrings") or ())
     extensions = "|".join(re.escape(extension.lstrip(".")) for extension in code_extensions)
     directories = "|".join(re.escape(name) for name in test_dirs)
     shell_path_token_rx = re.compile(
@@ -2048,9 +2050,9 @@ def _repo_path_kinds(path: Path | None = None) -> dict:
                 or any(name.endswith(suffix) for suffix in test_suffixes))
 
     def is_scratch_path(p: str) -> bool:
-        # Anchored: a checkout that merely lives under a scratch umbrella (a worktree beside the repositories) is
-        # still a checkout, and its files are that checkout's own.
-        return any(p.startswith(prefix) for prefix in scratch_prefixes)
+        # Embedded spills are scratch; an oc-scratch checkout is not an embedded spill fragment.
+        return (any(p.startswith(prefix) for prefix in scratch_prefixes)
+                or any(fragment in p for fragment in scratch_substrings))
 
     ambient = tuple(str(root) for root in rules.get("ambient_scratch_roots") or ())
     return {"is_doc": is_doc, "is_source": is_source, "is_test_path": is_test_path,

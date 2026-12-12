@@ -1306,46 +1306,57 @@ def _new_normalize(account: Account, raw: dict, ctx: Context) -> dict:
     return conform(raw, account)
 
 
+def _catalog_adapter(provider: str, title: str, legacy_key: str, discover, active, read_raw, normalize,
+                     capabilities, renew=None, *, defaults: dict | None = None) -> Adapter:
+    """Join executable hooks and non-null defaults to the catalog's credential and settings metadata."""
+    spec = _ap.provider_spec(provider)
+    credential_kind = spec["credential_kind"]
+    integration = spec["call_provider"] if credential_kind in ("opencode", "vela") else None
+    defaults = defaults or {}
+    undeclared = set(defaults) - set(spec["settings_keys"])
+    if undeclared:
+        raise RegistryError(f"{provider}: adapter defaults absent from settings_keys: {', '.join(sorted(undeclared))}")
+    settings = {key: defaults.get(key) for key in spec["settings_keys"]}
+    return Adapter(provider, title, credential_kind, integration, settings, legacy_key,
+                   discover, active, read_raw, normalize, capabilities, renew)
+
+
 # @beacon[
 #   id=oc-subscriptions@ADAPTERS,
 #   slice_labels=opc-basic,opc-neon-usage,opc-provider-billing,
 #   kind=ast,
-#   comment=Built-in account adapters in display order, one per meter id in config/allocator-providers.json (a fail-closed assert holds the two sets equal); Neon joins persisted native_verified identities to the local meter and derives active state from antigravity.login_account() without credential extraction or automated switching.,
+#   comment=Built-in account adapters in display order: executable hooks and non-null defaults here join credential_kind, call_provider and allowed settings_keys from config/allocator-providers.json through _catalog_adapter (the provider sets must agree and defaults must be declared). Neon joins persisted native_verified identities to the local meter and derives active state from antigravity.login_account() without credential extraction or automated switching.,
 # ]
 ADAPTERS: dict[str, Adapter] = {a.provider: a for a in (
-    Adapter("claude", "Claude Max", "enrolled", None, {}, "claude", _discover_claude, _active_claude,
-            _read_claude_raw, normalize_claude, _claude_capabilities, _renew_claude),
-    Adapter("chatgpt", "ChatGPT plan", "enrolled", None, {}, "chatgpt", _discover_chatgpt, _active_chatgpt,
-            _read_chatgpt_raw, normalize_chatgpt, _chatgpt_capabilities),
-    Adapter("kimi", "Kimi Code", "opencode", "kimi-code-plan-global", {"region": "global"}, "kimi",
-            _new_discover("kimi"), _new_active("kimi"), _new_reader("kimi"), _new_normalize, _new_capabilities("kimi")),
-    Adapter("zai", "Z.AI GLM Coding Plan", "opencode", "zai-coding-plan", {}, "zai",
-            _new_discover("zai"), _new_active("zai"), _new_reader("zai"), _new_normalize, _new_capabilities("zai")),
-    Adapter("grok", "Grok", "opencode", "xai", {}, "grok",
-            _new_discover("grok"), _new_active("grok"), _new_reader("grok"), _new_normalize, _new_capabilities("grok")),
-    Adapter("openrouter", "OpenRouter", "opencode", "openrouter", {"warn_below_usd": 50}, "openrouter",
-            _new_discover("openrouter"), _new_active("openrouter"), _new_reader("openrouter"), _new_normalize,
-            _new_capabilities("openrouter")),
-    Adapter("ollama", "Ollama Cloud", "opencode", "ollama-cloud", {}, "ollama",
-            _new_discover("ollama"), _new_active("ollama"), _new_reader("ollama"), _new_normalize,
-            _new_capabilities("ollama")),
-    Adapter("opendesign", "Open Design", "vela", "opendesign", {}, "opendesign",
-            lambda ctx: [], lambda rows, ctx: {a.id: None for a in rows},
-            _new_reader("opendesign"), _new_normalize, _new_capabilities("opendesign")),
-    Adapter("opencode-go", "OpenCode Go", "opencode", "opencode-go", {}, "opencode-go",
-            _new_discover("opencode-go"), _new_active("opencode-go"), _new_reader("opencode-go"),
-            _new_normalize, _new_capabilities("opencode-go")),
-    Adapter("commandcode", "Command Code", "opencode", "commandcode", {}, "commandcode",
-            _new_discover("commandcode"), _new_active("commandcode"), _new_reader("commandcode"),
-            _new_normalize, _new_capabilities("commandcode")),
-    Adapter("neon", "Neon", "local", None, {"selected_at": None}, "neon", _discover_neon,
-            _active_neon,
-            _new_reader("neon"), _new_normalize,
-            _new_capabilities("neon")),
-    Adapter("ledger", "Usage-ledger estimate", "ledger", None,
-            {"providers": None, "limits": None, "windows": None, "concurrency": None}, "ledger",
-            lambda ctx: [], lambda rows, ctx: {a.id: None for a in rows}, _new_reader("ledger"), _new_normalize,
-            _new_capabilities("ledger")),
+    _catalog_adapter("claude", "Claude Max", "claude", _discover_claude, _active_claude,
+                     _read_claude_raw, normalize_claude, _claude_capabilities, _renew_claude),
+    _catalog_adapter("chatgpt", "ChatGPT plan", "chatgpt", _discover_chatgpt, _active_chatgpt,
+                     _read_chatgpt_raw, normalize_chatgpt, _chatgpt_capabilities),
+    _catalog_adapter("kimi", "Kimi Code", "kimi", _new_discover("kimi"), _new_active("kimi"), _new_reader("kimi"),
+                     _new_normalize, _new_capabilities("kimi"), defaults={"region": "global"}),
+    _catalog_adapter("zai", "Z.AI GLM Coding Plan", "zai", _new_discover("zai"), _new_active("zai"), _new_reader("zai"),
+                     _new_normalize, _new_capabilities("zai")),
+    _catalog_adapter("grok", "Grok", "grok", _new_discover("grok"), _new_active("grok"), _new_reader("grok"),
+                     _new_normalize, _new_capabilities("grok")),
+    _catalog_adapter("openrouter", "OpenRouter", "openrouter", _new_discover("openrouter"), _new_active("openrouter"),
+                     _new_reader("openrouter"), _new_normalize, _new_capabilities("openrouter"),
+                     defaults={"warn_below_usd": 50}),
+    _catalog_adapter("ollama", "Ollama Cloud", "ollama", _new_discover("ollama"), _new_active("ollama"),
+                     _new_reader("ollama"), _new_normalize, _new_capabilities("ollama")),
+    _catalog_adapter("opendesign", "Open Design", "opendesign",
+                     lambda ctx: [], lambda rows, ctx: {a.id: None for a in rows},
+                     _new_reader("opendesign"), _new_normalize, _new_capabilities("opendesign")),
+    _catalog_adapter("opencode-go", "OpenCode Go", "opencode-go", _new_discover("opencode-go"),
+                     _new_active("opencode-go"), _new_reader("opencode-go"), _new_normalize,
+                     _new_capabilities("opencode-go")),
+    _catalog_adapter("commandcode", "Command Code", "commandcode", _new_discover("commandcode"),
+                     _new_active("commandcode"), _new_reader("commandcode"), _new_normalize,
+                     _new_capabilities("commandcode")),
+    _catalog_adapter("neon", "Neon", "neon", _discover_neon, _active_neon, _new_reader("neon"), _new_normalize,
+                     _new_capabilities("neon")),
+    _catalog_adapter("ledger", "Usage-ledger estimate", "ledger", lambda ctx: [],
+                     lambda rows, ctx: {a.id: None for a in rows}, _new_reader("ledger"), _new_normalize,
+                     _new_capabilities("ledger")),
 )}
 
 assert set(ADAPTERS) == set(_ap.subscription_providers()), (

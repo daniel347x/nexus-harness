@@ -318,10 +318,10 @@ EXIT_LOCKED = 75
 #   id=usage-db@main,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=The usage CLI shares one per-ledger lock between builds and applied horizon passes; horizon defaults to a read-only plan and report/rates/speed/pace (with lines --dry-run) open through the read-only seam that runs no DDL and no migration, while query and the other write commands open writable and retire_tap is an explicit activation act. Committed builds keep the nonfatal meter coverage alert and SQLite lock errors keep exit 75.,
+#   comment=The usage CLI shares one per-ledger lock between builds and applied horizon passes; horizon defaults to a read-only plan and report/rates/speed/pace (with lines --dry-run) open through the read-only seam that runs no DDL or migration, while query and other write commands open writable. Reclass reports the loaded TOML rules_version, retire_tap is explicit activation, committed builds keep the nonfatal meter coverage alert, and SQLite lock errors keep exit 75.,
 # ]
 def main(argv=None):
-    """Dispatch ledger commands, including explicit tap retirement, and check coverage after committed builds."""
+    """Dispatch ledger commands, report the loaded taxonomy on reclass, and check coverage after committed builds."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, default=Path(os.environ.get("OC_USAGE_DB", DEFAULT_DB)))
     sub = parser.add_subparsers(dest="command", required=True)
@@ -461,8 +461,8 @@ def main(argv=None):
                     print(json.dumps(result, indent=2))
                 return 0
             if args.command == "reclass":
-                from usage_db_turns import TT_VERSION, reclass
-                result = {"rules": TT_VERSION, "reclassed": reclass(db)}
+                from usage_db_turns import reclass, tool_classes
+                result = {"rules": tool_classes().version, "reclassed": reclass(db)}
                 db.commit()
                 if args.json:
                     print(json.dumps(result, indent=2))
