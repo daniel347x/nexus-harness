@@ -200,7 +200,7 @@ def test_schema_identity_cas_and_automatic_cancelled_readmission():
     assert admit(close, "cc-one", mode="handover")["version"] == retried["version"]
     assert admit(close, "cc-one", generation=2)["close_id"] == "close:cc-one:2"
     assert len(for_session(store, "cc-one")) == 2
-    assert store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0] == 8
+    assert store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0] == 10
 
 
 @pytest.mark.parametrize("runtime", ["cc", "agy"])
