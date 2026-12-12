@@ -172,12 +172,18 @@ def _anchor_point(field: str, value: Any) -> str:
     return handle.canonical
 
 
+# @beacon[
+#   id=msg@validate_envelope,
+#   slice_labels=opc-mail,opc-allocator,
+#   kind=ast,
+#   comment=Validate the closed Mail envelope and normalize stored fields; reject an exact empty body only for allocator program steers, preserving existing empty-body behavior for unrelated actors, kinds and non-program notices.,
+# ]
 def validate_envelope(*, key: str, kind: str, sender: str, body: str, authority: str, sender_actor: str,
                       sender_class: str, author_kind: str, when: str | None = None, program: str | None = None,
                       policy_kinds: _SequenceABC = (), delegation_ap: str | None = None,
                       resume_grant: str = "none", follow_up_ap: str | None = None,
                       disposition: str | None = None, wake_landed: bool = False) -> dict[str, Any]:
-    """Check every closed envelope field (raises ``InvalidEnvelope``) and return the values ``Mail.send`` stores."""
+    """Check the closed fields and allocator program-steer body, then return the values ``Mail.send`` stores."""
     _closed("kind", kind, KINDS)
     effective_when = DEFAULT_WHEN[kind] if when is None else when
     _closed("when", effective_when, WHENS)
@@ -210,6 +216,8 @@ def validate_envelope(*, key: str, kind: str, sender: str, body: str, authority:
         raise InvalidEnvelope("key is a non-empty string")
     if not isinstance(body, str):
         raise InvalidEnvelope("body is a string")
+    if body == "" and kind == "steer" and sender_actor == "allocator" and program is not None:
+        raise InvalidEnvelope("allocator program steer body must not be empty")
     return {
         "kind": kind,
         "when": effective_when,

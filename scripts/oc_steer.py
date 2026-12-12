@@ -1875,10 +1875,10 @@ async def run_standing(args: argparse.Namespace, resolved, text: str, nnn: str |
 #   role=run,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Unified steer routing: the caller's Conductor hold is checked from its already-read identity (never a second Room read), Desk and engine label overrides apply, then one canonical target resolves through Seats; --note and standing roles keep their routes, and every program/socket/session target is composed once and committed to Mail behind require_live (when=now default, --queue/--when idle opt-in) with no native send or CLI queue loop.,
+#   comment=Unified steer routing with Conductor hold checks and one Seats resolution: allocator program targets refuse with exit 2 before --note or Mail and direct callers to room allocator directive commit; --manager --allocator remains a Manager or inbox notice. Other program, socket, session and standing-role targets keep their existing Mail routes behind require_live with no native send or CLI queue loop.,
 # ]
 async def run(args: argparse.Namespace) -> int:
-    """Commit one labelled message to Mail; --allocator never relays Dan or needs a Manager stamp.
+    """Commit one labelled message to Mail; allocator program policy must use directive commit instead.
     A Conductor caller must still hold its own program before any send or record (read from its already-known
     identity); Managers, workers, the Desk and scripts are unaffected."""
     allocator = getattr(args, "allocator", False)
@@ -1963,6 +1963,31 @@ async def run(args: argparse.Namespace) -> int:
             print(f"⚠️ --session {args.session} ignored: {who['label']} is not a Manager, so the message is labelled "
                   "as yours")
 
+    allocator_resolved = None
+    if allocator:
+        target = str(args.sid or args.program or "").strip()
+        program_target = target.lower().startswith("program:")
+        if target and not program_target and not args.sid and not (
+                target.lower().startswith("session:") or re.fullmatch(r"(?:cc-|agy-|ses_).+", target)):
+            try:
+                allocator_resolved = _seats_resolve_fresh(
+                    target, fallback_program=getattr(args, "fallback_program", None))
+            except RuntimeError as error:
+                if _program_handle(target):
+                    program_target = True
+                else:
+                    print(f"REFUSED: {target}: {error}. Nothing sent.", file=sys.stderr)
+                    return 1
+            else:
+                program_target = (allocator_resolved.kind == "program"
+                                  or str(allocator_resolved.canonical or "").lower().startswith("program:"))
+        if program_target:
+            handle = (_program_handle(target) or (
+                _program_handle(allocator_resolved.canonical) if allocator_resolved else None) or target)
+            print(f'REFUSED: allocator program lines must use oc.sh room allocator directive commit "{handle}" '
+                  "--verb run|pause|halt|stop ... . Nothing sent.", file=sys.stderr)
+            return 2
+
     if getattr(args, "note", False):   # the record-only note, before any native send selection (contract §6.7)
         noted = await run_note(args, text, nnn, who=who, relay=relay, allocator=allocator)
         if noted is not None:
@@ -1989,7 +2014,8 @@ async def run(args: argparse.Namespace) -> int:
     if explicit:
         return await _enqueue_program_target(args, f"session:{explicit}", text, who=who, nnn=nnn)
     try:
-        resolved = _seats_resolve_fresh(target, fallback_program=getattr(args, "fallback_program", None))
+        resolved = (allocator_resolved if allocator_resolved is not None else
+                    _seats_resolve_fresh(target, fallback_program=getattr(args, "fallback_program", None)))
     except RuntimeError as error:
         print(f"REFUSED: {target}: {error}. Nothing sent.", file=sys.stderr)
         return 1

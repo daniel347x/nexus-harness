@@ -347,7 +347,7 @@ def test_directive_commit_honours_close_seat_audit_and_wait_flags(tmp_path):
                      "--wait-account", "claude:main")
         assert oc_room.exit_code(answer) == 0, answer
         directive = rows(store, "alloc_directives")[0]
-        assert json.loads(directive["closed_families_json"]) == ["claude", "chatgpt"]
+        assert json.loads(directive["closed_families_json"]) == ["chatgpt", "claude"]
         assert directive["has_closed_families"] == 1 and directive["has_seats"] == 1
         assert directive["audit_level"] == "thorough" and directive["has_audit_level"] == 1
         assert directive["has_wait"] == 1 and directive["wait_reason"] == "reset"
@@ -363,7 +363,7 @@ def test_directive_commit_honours_close_seat_audit_and_wait_flags(tmp_path):
         assert json.loads(policy["role_seats"]) == {"implementer": "quick-sol61-xhigh",
                                                     "auditor": "quick-neon-xhigh"}
         body = directive["rendered_text"]
-        for expected in ("closed families: claude, chatgpt", "audit: thorough", "wait: reset", "seats:",
+        for expected in ("closed families: chatgpt, claude", "audit: thorough", "wait: reset", "seats:",
                          "implementer ×1 → quick-sol61-xhigh"):
             assert expected in body, (expected, body)
         assert [row["rank_order"] for row in rows(
