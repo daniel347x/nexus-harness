@@ -31,7 +31,9 @@ from engine.store import default_path as _engine_default_path  # noqa: E402
 USE_DEFAULT_ENGINE_DB: Any = object()
 NAME_LIMIT = 80
 EXCERPT_LIMIT = 200
+CAPTURE_META_MAX_BYTES = 1024
 BATCH_READ_LIMIT = 2000
+_REPORT_STATES = frozenset(("open", "writing", "landed", "archived"))
 _PART_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 _TAG_ID_RE = re.compile(r"^[a-z0-9]{4,24}$")
 _CORE_RE = re.compile(r"^(?:\[ap:)?([A-Z0-9]{3,16})\]?$")
@@ -128,6 +130,7 @@ def compact_room_session(sdata: dict[str, Any]) -> dict[str, Any]:
         "title": sdata.get("title"),
         "manager_session": sdata.get("manager_session"),
         "created": sdata.get("created"),
+        "ended_at": sdata.get("ended_at"),
         "recency": sdata.get("recency"),
         "updated_at": epoch_ms(sdata.get("recency") or sdata.get("state_at") or sdata.get("created")) or 0,
         "turn_live": bool(sdata.get("turn_live")),
@@ -1269,6 +1272,260 @@ def read_note(
     return {"ok": True, "available": True, "note": data}
 
 
+def _build_capture_meta(fields: Any) -> dict[str, Any] | None:
+    """Build an explicit allowlisted capture_meta dict bounded to CAPTURE_META_MAX_BYTES UTF-8 bytes."""
+    meta = _extract_turn_meta(fields)
+    if not meta:
+        return None
+    meta = {k: v for k, v in meta.items() if v is not None and (k != "label" or bool(v))}
+    if not meta:
+        return None
+
+    def _encoded_len(obj: dict[str, Any]) -> int:
+        return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+
+    if _encoded_len(meta) <= CAPTURE_META_MAX_BYTES:
+        return meta
+    meta = dict(meta)
+    if isinstance(meta.get("label"), dict):
+        meta["label"] = dict(meta["label"])
+    for key in ("excerpt", "label"):
+        while _encoded_len(meta) > CAPTURE_META_MAX_BYTES and key in meta:
+            val = meta[key]
+            if isinstance(val, str) and val:
+                meta[key] = val[: len(val) // 2]
+            elif isinstance(val, dict) and val:
+                largest = max(val, key=lambda k: len(json.dumps(val[k], ensure_ascii=False)))
+                text = val[largest]
+                if isinstance(text, str) and len(text) > 1:
+                    val[largest] = text[: len(text) // 2]
+                else:
+                    val.pop(largest)
+                if not val:
+                    meta.pop(key)
+            else:
+                meta.pop(key)
+    while _encoded_len(meta) > CAPTURE_META_MAX_BYTES and meta:
+        meta.pop(max(meta, key=lambda k: len(json.dumps(meta[k], ensure_ascii=False))))
+    return meta or None
+
+
+def _normalize_program_handle(raw: str) -> str:
+    s = str(raw or "").strip()
+    m = _CORE_RE.fullmatch(s)
+    if not m:
+        raise MarkBridgeError(400, "schema", f"invalid program handle: {raw!r}")
+    return f"[ap:{m.group(1)}]"
+
+
+# @beacon[
+#   id=opc-v2@read_program_card,
+#   slice_labels=opc-v2,opc-v2-reader,opc-programs,opc-cards-reports,
+#   kind=ast,
+#   comment=On-demand fail-closed Room.card(program) reader for Stage B hover/touch program cards: short-circuits without touching the engine store when Room.card capability is absent, auto-lights once Train 4 publishes Room.card, returns available=false on any Room failure (never 500), and closes Room immediately in finally for 0 idle engine store FDs.,
+# ]
+def read_program_card(
+    engine_db_path: Path | str | None | Any,
+    program_handle: str,
+    *,
+    room_caps: dict[str, bool] | None = None,
+) -> dict[str, Any]:
+    """Read one program's card, owed items, and card-scoped reports strictly through Room.card()."""
+    handle = _normalize_program_handle(program_handle)
+    if isinstance(room_caps, dict) and room_caps.get("card") is False:
+        return {
+            "ok": True,
+            "available": False,
+            "program": handle,
+            "reason": "Room.card not on the running engine",
+            "card": None,
+            "owed": [],
+            "reports": [],
+        }
+    room = _open_room_for_path(engine_db_path)
+    if room is None:
+        return {
+            "ok": True,
+            "available": False,
+            "program": handle,
+            "reason": "engine store unavailable",
+            "card": None,
+            "owed": [],
+            "reports": [],
+        }
+    try:
+        if not hasattr(room, "card"):
+            return {
+                "ok": True,
+                "available": False,
+                "program": handle,
+                "reason": "Room.card not on the running engine",
+                "card": None,
+                "owed": [],
+                "reports": [],
+            }
+        ans = room.card(handle)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": True,
+            "available": False,
+            "program": handle,
+            "reason": f"Room.card unavailable: {type(exc).__name__}: {exc}",
+            "card": None,
+            "owed": [],
+            "reports": [],
+        }
+    finally:
+        try:
+            room.store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    if not isinstance(ans, dict):
+        return {
+            "ok": True,
+            "available": False,
+            "program": handle,
+            "reason": "Room.card returned invalid response",
+            "card": None,
+            "owed": [],
+            "reports": [],
+        }
+    if not ans.get("ok"):
+        err = ans.get("error") if isinstance(ans.get("error"), dict) else {}
+        code = str(err.get("code") or "read_error")
+        msg = str(err.get("message") or f"Room.card failed for {handle}")
+        if code == "not_found":
+            return {
+                "ok": True,
+                "available": True,
+                "found": False,
+                "program": handle,
+                "card": None,
+                "owed": [],
+                "reports": [],
+            }
+        return {
+            "ok": True,
+            "available": False,
+            "program": handle,
+            "reason": msg,
+            "card": None,
+            "owed": [],
+            "reports": [],
+        }
+
+    data = dict(ans.get("data") or {})
+    owed_raw = data.pop("owed", None)
+    owed_items = list(owed_raw.get("items") or []) if isinstance(owed_raw, dict) else (list(owed_raw) if isinstance(owed_raw, list) else [])
+    reports_raw = data.pop("reports", None)
+    reports_items = list(reports_raw) if isinstance(reports_raw, list) else []
+    return {
+        "ok": True,
+        "available": True,
+        "found": True,
+        "program": handle,
+        "card": data,
+        "owed": owed_items,
+        "reports": reports_items,
+    }
+
+
+# @beacon[
+#   id=opc-v2@read_reports,
+#   slice_labels=opc-v2,opc-v2-reader,opc-programs,opc-cards-reports,
+#   kind=ast,
+#   comment=THE ONE universal HTML-reports interface over Room.reports(home_program, program, state, limit) with item.links: short-circuits fail-closed without touching the engine store when Room.reports capability is absent, auto-lights once Train 4 publishes Room.reports, returns available=false with items=[] on any Room failure (never 500), and closes Room immediately in finally for 0 idle engine store FDs.,
+# ]
+def read_reports(
+    engine_db_path: Path | str | None | Any,
+    *,
+    home_program: str | None = None,
+    program: str | None = None,
+    state: str | None = None,
+    limit: int = 20,
+    room_caps: dict[str, bool] | None = None,
+) -> dict[str, Any]:
+    """Read HTML reports and their links strictly through the ONE universal Room.reports() interface."""
+    norm_home = _normalize_program_handle(home_program) if home_program else None
+    norm_prog = _normalize_program_handle(program) if program else None
+    clean_state: str | None = None
+    if state is not None and str(state).strip():
+        clean_state = str(state).strip().lower()
+        if clean_state not in _REPORT_STATES:
+            raise MarkBridgeError(400, "schema", "report state must be one of " + ", ".join(sorted(_REPORT_STATES)))
+    cap = max(1, min(int(limit), 200))
+
+    if isinstance(room_caps, dict) and room_caps.get("reports") is False:
+        return {
+            "ok": True,
+            "available": False,
+            "reason": "Room.reports not on the running engine",
+            "count": 0,
+            "items": [],
+        }
+    room = _open_room_for_path(engine_db_path)
+    if room is None:
+        return {
+            "ok": True,
+            "available": False,
+            "reason": "engine store unavailable",
+            "count": 0,
+            "items": [],
+        }
+    try:
+        if not hasattr(room, "reports"):
+            return {
+                "ok": True,
+                "available": False,
+                "reason": "Room.reports not on the running engine",
+                "count": 0,
+                "items": [],
+            }
+        ans = room.reports(home_program=norm_home, program=norm_prog, state=clean_state, limit=cap)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": True,
+            "available": False,
+            "reason": f"Room.reports unavailable: {type(exc).__name__}: {exc}",
+            "count": 0,
+            "items": [],
+        }
+    finally:
+        try:
+            room.store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    if not isinstance(ans, dict) or not ans.get("ok"):
+        err = ans.get("error") if isinstance(ans, dict) and isinstance(ans.get("error"), dict) else {}
+        msg = str(err.get("message") or "Room.reports unavailable")
+        return {
+            "ok": True,
+            "available": False,
+            "reason": msg,
+            "count": 0,
+            "items": [],
+        }
+
+    raw_items = ans.get("items")
+    if not isinstance(raw_items, list):
+        raw_items = (ans.get("data") or {}).get("items") if isinstance(ans.get("data"), dict) else []
+    items: list[dict[str, Any]] = []
+    for row in raw_items or []:
+        if not isinstance(row, dict):
+            continue
+        item = dict(row)
+        raw_links = item.get("links")
+        item["links"] = [
+            {"target_ap": str(lk.get("target_ap") or ""), "link_kind": str(lk.get("link_kind") or "")}
+            for lk in (raw_links if isinstance(raw_links, list) else [])
+            if isinstance(lk, dict)
+        ]
+        items.append(item)
+    return {"ok": True, "available": True, "count": len(items), "items": items}
+
+
 # --------------------------------------------------------------------------- Write via MarkStore (0 idle FDs)
 
 def _build_turn_star_capture(
@@ -1311,7 +1568,7 @@ def _build_turn_star_capture(
     role = str(turn.get("role") or "assistant")
 
     label: dict[str, str] = {}
-    title = meta.get("title")
+    title = meta.get("display_name") or meta.get("title")
     if isinstance(title, str) and title.strip() and title.isprintable():
         label["title"] = title.strip()[:400]
     srole = meta.get("role")
@@ -1322,6 +1579,11 @@ def _build_turn_star_capture(
         cm = _CORE_RE.fullmatch(prog.strip())
         if cm and len(cm.group(1)) == 6:
             label["program"] = cm.group(1)
+    ms_raw = meta.get("manager_session") or meta.get("managerSession") or (
+        (meta.get("marks") or {}).get("manager_session") if isinstance(meta.get("marks"), dict) else None
+    )
+    if is_manager_session(meta) and isinstance(ms_raw, str) and ms_raw.strip() and ms_raw.isprintable():
+        label["managerSession"] = ms_raw.strip()[:80]
 
     fields = {
         "kind": "message",
@@ -1374,6 +1636,7 @@ def _star_turn(
     fields, body_value = _build_turn_star_capture(subject, reader, fallback_capture, now)
     raw = json.dumps(body_value, ensure_ascii=False, separators=(",", ":"))
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    cap_meta = _build_capture_meta(fields)
     result = {"how": "captured"}
 
     def commit(store: MarkStore) -> None:
@@ -1389,7 +1652,7 @@ def _star_turn(
                 result["how"] = "restored"
             return
         store.set_mark(subject, "star", meta=dict(fields))
-        store.put_note("turn", note_id, text="", captured=raw, captured_sha256=digest)
+        store.put_note("turn", note_id, text="", captured=raw, captured_sha256=digest, capture_meta=cap_meta)
         result["how"] = "captured"
 
     marks.batch(commit)
@@ -1416,7 +1679,7 @@ def _star_program_or_session(marks: MarkStore, subject: str, on: bool, row: dict
 #   id=opc-v2@mutate_mark,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Applies one validated V2 mark or turn-note write: pre-state strictly through Room.marks and Room tag definitions (turn stars recheck atomically inside the mark transaction through Room.over on the writer Store), every mutation through engine.mark.MarkStore (resolved via engine.store.default_path()) with Room and MarkStore closed immediately in finally for 0 idle engine store FDs, using exact V1 subjects and semantics for read/unread, stars (+ turn captured note & program Keep/retention), full C8 turn notes (put_note/delete_note forwarding base, operation_id, retry, parts, expected_version), showcase pins, bookmarks, shared tags (attaching compact turn meta on never-starred turns), session names, batch_read, and create_tag.,
+#   comment=Applies one validated V2 mark or turn-note write: pre-state strictly through Room.marks and Room tag definitions (turn stars recheck atomically inside the mark transaction through Room.over on the writer Store), every mutation through engine.mark.MarkStore (resolved via engine.store.default_path()) with Room and MarkStore closed immediately in finally for 0 idle engine store FDs, using exact V1 subjects and semantics for read/unread, stars (+ turn captured note with explicit bounded capture_meta & label fields, plus program Keep/retention), full C8 turn notes (put_note/delete_note forwarding base, operation_id, retry, parts, expected_version, and explicit capture_meta), showcase pins, bookmarks, shared tags (attaching compact turn meta on never-starred turns), session names, batch_read, and create_tag.,
 # ]
 def mutate_mark(
     engine_db_path: Path | str | None | Any,
@@ -1634,13 +1897,16 @@ def mutate_mark(
                 return {"ok": True, "subject": subject, "kind": "note", "text": "", "active": False, "scope": "turn", "turn_items_changed": True}
             raw_cap: str | None = None
             cap_sha: str | None = None
+            cap_meta: dict[str, Any] | None = None
             try:
                 _fields, body_value = _build_turn_star_capture(subject, reader, payload.get("capture"), now)
                 raw_cap = json.dumps(body_value, ensure_ascii=False, separators=(",", ":"))
                 cap_sha = hashlib.sha256(raw_cap.encode("utf-8")).hexdigest()
+                cap_meta = _build_capture_meta(_fields)
             except MarkBridgeError:
                 raw_cap = None
                 cap_sha = None
+                cap_meta = _build_capture_meta(payload.get("meta"))
             row, outcome = marks.put_note(
                 "turn",
                 note_id,
@@ -1648,6 +1914,7 @@ def mutate_mark(
                 parts=parts,
                 captured=raw_cap,
                 captured_sha256=cap_sha,
+                capture_meta=cap_meta,
                 base=base,
                 operation_id=operation_id,
                 retry=retry,

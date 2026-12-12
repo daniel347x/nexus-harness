@@ -488,7 +488,8 @@ def test_f2a_negative_static_contracts():
     assert "LIVE_PHASES =" not in turn
     assert '("starting", "running", "waiting", "recovering")' not in history
     assert "_superseded_socket_workers" not in (root / "scripts/oc_view_now.py").read_text()
-    assert "STANDING_NAME" not in (root / "transcription-pane/static/running-gauges.js").read_text()
+    for retired in ("running-gauges.js", "running-strip.js", "running-strip.css", "program-shape.js", "m-programs.html", "m-programs.css"):
+        assert not (root / "transcription-pane/static" / retired).exists(), f"retired V1 asset still present: {retired}"
     assert "LANES =" not in (root / "transcription-pane/pane_tokens.py").read_text()
     for filename, symbol in [("oc_doorbell.py", "proc_witness"), ("oc_view_run.py", "witness_matches"),
                              ("oc_view_cache.py", "witness_matches"), ("oc_export_git.py", "proc_witness"),

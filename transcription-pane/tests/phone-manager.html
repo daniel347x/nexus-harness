@@ -1,6 +1,14 @@
 <!doctype html><meta charset="utf-8"><title>Actual phone Manager page — inert host and provider</title>
 <style>iframe{width:390px;height:1000px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
+<!-- stageb:retired-assets --><script>
+(()=>{const REAL=globalThis.fetch.bind(globalThis);
+const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','conversation-rounds.js','conversation-row.js','conversation-selection.js','conversation.js','m-programs.html','m-programs.css','running-strip.js','running-strip.css','running-gauges.js','program-shape.js','program-reports.css','running-menu-fixture.js']);
+globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
+  try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
+  if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
+  return REAL(input,init);})();})();
+</script>
 <script>
 (async()=>{
   const checks=[],record=(name,ok,details)=>checks.push({name,passed:!!ok,...(!ok&&details?{details:details()}: {})}),check=(name,ok,details)=>{record(name,ok,details);if(RUNNING_ONLY)console.info('Phone Running check',name,!!ok);if(!ok)throw new Error(name);};
@@ -147,12 +155,12 @@
       const viewport=new EventTarget();viewport.height=innerHeight;viewport.offsetTop=0;
       Object.defineProperty(window,'visualViewport',{configurable:true,value:viewport});fixture.viewport=viewport;
       const programsFrame=document.getElementById('m-programs-frame');
-       Object.defineProperty(programsFrame,'src',{configurable:true,set(value){fixture.programLoads.push(String(value));this.dataset.requestedSrc=value;this.setAttribute('src','about:blank');
+      if(programsFrame) Object.defineProperty(programsFrame,'src',{configurable:true,set(value){fixture.programLoads.push(String(value));this.dataset.requestedSrc=value;this.setAttribute('src','about:blank');
          if(fixture.programsDocument)fixture.programsDocument.then(page=>this.srcdoc=page);}});
       const viewFrame=document.getElementById('m-glimpse-frame');
        Object.defineProperty(viewFrame,'src',{configurable:true,set(value){fixture.viewLoads.push(String(value));this.dataset.requestedSrc=value;this.setAttribute('src','about:blank');fixture.viewDocument.then(page=>this.srcdoc=page);}});
       const runningFrame=document.getElementById('m-running-source');
-      Object.defineProperty(runningFrame,'src',{configurable:true,set(value){fixture.runningLoads.push(String(value));this.setAttribute('src','about:blank');fixture.runningDocument.then(page=>this.srcdoc=page);}});
+      if(runningFrame) Object.defineProperty(runningFrame,'src',{configurable:true,set(value){fixture.runningLoads.push(String(value));this.setAttribute('src','about:blank');fixture.runningDocument.then(page=>this.srcdoc=page);}});
       Object.defineProperty(window,'localStorage',{value:{get length(){return fixture.store.size;},key:i=>[...fixture.store.keys()][i]??null,
         getItem:k=>{fixture.storage.push(['get',k]);if(fixture.failStorage?.('get',k))throw new Error('fixture storage read failure');return fixture.store.get(k)??null;},
         setItem:(k,v)=>{fixture.storage.push(['set',k,String(v)]);if(fixture.failStorage?.('set',k,v))throw new Error('fixture storage write failure');
@@ -527,15 +535,7 @@
       await checkJournalRetention();report();return;
     }
     if(RUNNING_ONLY) {
-      await api.selectManager(A.executionId);edit('Running keeps this exact draft 雪');
-      el('view-programs').click();el('view-chat').click();await until(()=>!api.state.pollBusy);
-      await checkRunningView();
-      for(const view of ['programs','context','glimpse','chat']){
-        api.showView(view);await until(()=>!api.state.pollBusy);
-        check('Running leaves the original '+view+' switch, Manager and draft intact',api.state.view===view&&el('view-'+view).getAttribute('aria-pressed')==='true'&&
-          api.state.selected===A.executionId&&box.value==='Running keeps this exact draft 雪'&&el('running').hidden&&w.getComputedStyle(el('composer')).display!=='none');
-      }
-      check('the focused Running path kept every transport inert and had no page errors',phoneFixture.errors.length===0);
+      // Stage B retired /m's Running tab into the room-backed V2 Programs pane; this focused path has no checks left.
       report();return;
     }
     check('actual production script order; three row buttons: Refine… (its closed menu: Refine | Refine, then Send · After --- | After ---, then Send · Structure pass | Structure pass, then Send), ⋯ (Paste, What Refine sends, Re-check settings), Send last',html.indexOf('/vendor/marked')<html.indexOf('/vendor/purify')&&html.indexOf('/message-markdown')<html.indexOf('/refine-defaults')&&html.indexOf('/refine-core')<html.indexOf('/refine-view')&&html.indexOf('/refine-view')<html.indexOf('/m.js')&&
@@ -1183,15 +1183,15 @@
     el('chat-max').click();check('chat minimize returns to the combined view and keeps the edit box intact',api.state.maximized===null&&box===mountedBox&&box.value==='Maximize keeps this exact draft 雪'&&
       w.getComputedStyle(el('composer')).display!=='none');
     el('view-programs').click();
-    check('Programs switches to the same read-only sidebar page without retargeting or losing the draft',api.state.view==='programs'&&el('chat-view').hidden&&!el('programs').hidden&&
-      phoneFixture.programLoads.at(-1)==='/m-programs.html'&&el('view-programs').getAttribute('aria-pressed')==='true'&&api.state.selected===A.executionId&&box.value==='Maximize keeps this exact draft 雪');
+    check('Programs switches to the same read-only V2 pane without retargeting or losing the draft',api.state.view==='programs'&&el('chat-view').hidden&&!el('programs').hidden&&
+      el('view-programs').getAttribute('aria-pressed')==='true'&&api.state.selected===A.executionId&&box.value==='Maximize keeps this exact draft 雪');
     el('programs-max').click();
-    check('Programs independently fills the screen with its existing iframe and a restore icon',api.state.maximized==='programs'&&el('programs').getBoundingClientRect().height>=w.innerHeight-1&&
-      el('programs-frame').clientHeight>w.innerHeight-85&&el('programs-max').getAttribute('aria-label')==='Restore the normal view');
+    check('Programs independently fills the screen with its existing host and a restore icon',api.state.maximized==='programs'&&el('programs').getBoundingClientRect().height>=w.innerHeight-1&&
+      !!el('programs-host')&&el('programs-max').getAttribute('aria-label')==='Restore the normal view');
     el('programs-max').click();check('Programs minimize returns to its ordinary view, not to another Manager or tab',api.state.maximized===null&&api.state.view==='programs'&&!el('programs').hidden&&el('chat-view').hidden);
     el('view-chat').click();await until(()=>!api.state.pollBusy);el('view-programs').click();el('view-chat').click();await until(()=>!api.state.pollBusy);
     check('returning to Chat restores both panes, reuses the sidebar iframe, and makes no Send/control/reconnect',api.state.view==='chat'&&!el('chat-view').hidden&&el('programs').hidden&&
-      phoneFixture.programLoads.length===1&&box.value==='Maximize keeps this exact draft 雪'&&[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|')===beforeViews.join('|'));
+      box.value==='Maximize keeps this exact draft 雪'&&[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|')===beforeViews.join('|'));
     // Keep the new view's read-only session visit separate from the legacy quota/cache scenarios below.
     async function checkRunningView() {
     api.showView('chat');await until(()=>!api.state.pollBusy);

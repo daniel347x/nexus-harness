@@ -14,6 +14,115 @@ from marks_bridge import compact_room_session, is_manager_session, is_program_ar
 
 DEFAULT_CACHE_MAX = 20
 _STATUS_SORT_ORDER = {"running": 0, "waiting": 1, "paused": 2, "halted": 3, "done": 4, "UNKNOWN": 5}
+_TIME_SPARK_BINS = 16
+_SEAT_CARDS_MAX = 3
+_TOKEN_SPARK_FAIL_CLOSED: dict[str, Any] = {
+    "available": False,
+    "reason": "D-63 · Ticket [ap:M89373] not served",
+    "series": [],
+}
+
+
+def _default_room_caps() -> dict[str, bool]:
+    return {
+        "card": False,
+        "program_cards": False,
+        "reports": False,
+        "owed": False,
+        "card_summary": False,
+    }
+
+
+def _build_seat_cards(
+    room_seats: list[dict[str, Any]],
+    sess_marks_map: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Project up to 3 compact seat cards strictly from RAM Room.sessions rows."""
+    if not room_seats:
+        return [], 0
+    ordered = sorted(
+        room_seats,
+        key=lambda rs: (
+            not bool(rs.get("turn_live")),
+            rs.get("state") not in ("open", "starting"),
+            -(int(rs.get("updated_at") or 0)),
+            str(rs.get("id") or ""),
+        ),
+    )
+    cards: list[dict[str, Any]] = []
+    for rs in ordered[:_SEAT_CARDS_MAX]:
+        sid = str(rs.get("id") or "")
+        sm = sess_marks_map.get(sid)
+        mark_name = sm.get("name") if isinstance(sm, dict) and isinstance(sm.get("name"), str) and sm["name"].strip() else None
+        ms = rs.get("manager_session") or (sm.get("manager_session") if isinstance(sm, dict) else None)
+        last_ms = int(rs.get("updated_at") or 0) or None
+        cards.append({
+            "id": sid,
+            "name": mark_name or rs.get("title") or sid,
+            "role": rs.get("role"),
+            "kind": rs.get("kind"),
+            "runtime": rs.get("runtime") or "claude",
+            "state": rs.get("state") or "unknown",
+            "phase": rs.get("phase"),
+            "turn_live": bool(rs.get("turn_live")),
+            "manager_session": ms,
+            "since_ms": marks_bridge.epoch_ms(rs.get("created")),
+            "last_ms": last_ms,
+        })
+    return cards, len(room_seats)
+
+
+def _build_time_spark(room_seats: list[dict[str, Any]], bins: int = _TIME_SPARK_BINS) -> dict[str, Any]:
+    """Build fixed-width time spark buckets strictly from RAM Room.sessions created..ended_at/updated_at."""
+    intervals: list[tuple[int, int]] = []
+    active_count = 0
+    for rs in room_seats:
+        if rs.get("turn_live") or rs.get("state") in ("open", "starting"):
+            active_count += 1
+        start_ms = marks_bridge.epoch_ms(rs.get("created"))
+        if start_ms is None:
+            continue
+        end_ms = marks_bridge.epoch_ms(rs.get("ended_at")) or int(rs.get("updated_at") or 0) or start_ms
+        if end_ms < start_ms:
+            end_ms = start_ms
+        intervals.append((start_ms, end_ms))
+    if not intervals:
+        return {
+            "available": False,
+            "reason": "no Room.sessions window",
+            "start_ms": None,
+            "end_ms": None,
+            "duration_ms": 0,
+            "seat_count": 0,
+            "active_count": active_count,
+            "buckets": [],
+        }
+    w_start = min(s for s, _ in intervals)
+    w_end = max(e for _, e in intervals)
+    span = max(1, w_end - w_start)
+    buckets = [0] * bins
+    for i in range(bins):
+        b_lo = w_start + (span * i) / bins
+        b_hi = w_start + (span * (i + 1)) / bins
+        is_last = i == bins - 1
+        cnt = 0
+        for s_ms, e_ms in intervals:
+            if is_last:
+                if s_ms <= b_hi and e_ms >= b_lo:
+                    cnt += 1
+            else:
+                if s_ms < b_hi and e_ms >= b_lo:
+                    cnt += 1
+        buckets[i] = cnt
+    return {
+        "available": True,
+        "start_ms": w_start,
+        "end_ms": w_end,
+        "duration_ms": max(0, w_end - w_start),
+        "seat_count": len(intervals),
+        "active_count": active_count,
+        "buckets": buckets,
+    }
 
 
 def _row_to_turn(
@@ -113,6 +222,8 @@ class V2Reader:
         }
         self._programs_rev: int = 0
         self._rounds_rev: int = 0
+        self._room_caps: dict[str, bool] = _default_room_caps()
+        self._room_caps_loaded: bool = False
         self._programs_payload_cache: dict[str, Any] | None = None
 
     def close(self) -> None:
@@ -134,6 +245,11 @@ class V2Reader:
         with self._cache_lock:
             return set(self._lru.keys())
 
+    def room_capabilities(self) -> dict[str, bool] | None:
+        """Return the updater-probed Room capabilities dict once loaded, else None (auto-probe on demand)."""
+        with self._cache_lock:
+            return dict(self._room_caps) if self._room_caps_loaded else None
+
     def notify(
         self,
         changed_seqs: dict[str, int] | set[str],
@@ -143,6 +259,7 @@ class V2Reader:
         marks_snapshot: dict[str, Any] | None = None,
         recent_managers: list[dict[str, Any]] | None = None,
         turn_items_snapshot: dict[str, Any] | None = None,
+        room_caps: dict[str, bool] | None = None,
         reset_sids: set[str] | list[str] | None = None,
         evicted_sids: set[str] | list[str] | None = None,
         meta_changed_sids: set[str] | list[str] | None = None,
@@ -201,11 +318,19 @@ class V2Reader:
             if turn_items_snapshot is not None:
                 self._turn_items_snapshot = turn_items_snapshot
                 self._rounds_rev += 1
+            if room_caps is not None:
+                merged_caps = _default_room_caps()
+                for k in merged_caps:
+                    if k in room_caps:
+                        merged_caps[k] = bool(room_caps[k])
+                self._room_caps = merged_caps
+                self._room_caps_loaded = True
             if (
                 programs_snapshot is not None
                 or room_sessions is not None
                 or marks_snapshot is not None
                 or recent_managers is not None
+                or room_caps is not None
                 or seq_map
                 or meta_set
                 or reset_set
@@ -264,7 +389,17 @@ class V2Reader:
             programs_copy = [dict(p) for p in self._programs_list]
             room_sess_copy = {k: dict(v) for k, v in self._room_sessions.items()}
             marks_snap = dict(self._marks_snapshot)
+            caps_copy = dict(self._room_caps)
             rev = self._programs_rev
+
+        if not caps_copy.get("card_summary") and any("card_summary" in p for p in programs_copy):
+            caps_copy["card_summary"] = True
+
+        room_by_program: dict[str, list[dict[str, Any]]] = {}
+        for rs in room_sess_copy.values():
+            rprog = rs.get("program")
+            if rprog:
+                room_by_program.setdefault(str(rprog), []).append(rs)
 
         prog_marks_map: dict[str, dict[str, Any]] = marks_snap.get("programs") or {}
         sess_marks_map: dict[str, dict[str, Any]] = marks_snap.get("sessions") or {}
@@ -378,6 +513,13 @@ class V2Reader:
             p["open_count"] = int(p.get("open_count") if p.get("open_count") is not None else len(active_sessions))
             p["session_count"] = max(int(p.get("session_count") or 0), len(slist))
             pm = prog_marks_map.get(h)
+            room_seats = room_by_program.get(h, [])
+            seat_cards, seat_count = _build_seat_cards(room_seats, sess_marks_map)
+            time_spark = _build_time_spark(room_seats)
+            p["seat_cards"] = seat_cards
+            p["seat_count"] = seat_count
+            p["time_spark"] = time_spark
+            p["token_spark"] = dict(_TOKEN_SPARK_FAIL_CLOSED)
             p["marks"] = (
                 {
                     "starred": bool(pm.get("starred")),
@@ -400,6 +542,16 @@ class V2Reader:
                 str(p.get("handle") or ""),
             ),
         )
+        seat_cards_by_prog = {str(p["handle"]): p["seat_cards"] for p in programs_out}
+        time_spark_by_prog = {str(p["handle"]): p["time_spark"] for p in programs_out}
+        any_time_spark = any(bool(ts.get("available")) for ts in time_spark_by_prog.values())
+        time_spark_summary: dict[str, Any] = {
+            "available": any_time_spark,
+            "bins": _TIME_SPARK_BINS,
+            "by_program": time_spark_by_prog,
+        }
+        if not any_time_spark:
+            time_spark_summary["reason"] = "no Room.sessions window"
         payload = {
             "ok": True,
             "rev": rev,
@@ -407,6 +559,12 @@ class V2Reader:
             "recent": freestanding[:150],
             "tag_defs": tag_defs,
             "round_reads_since": round_reads_since,
+            "capabilities": caps_copy,
+            "reports_available": bool(caps_copy.get("reports")),
+            "card_summary_available": bool(caps_copy.get("card_summary")),
+            "seat_cards": seat_cards_by_prog,
+            "time_spark": time_spark_summary,
+            "token_spark": dict(_TOKEN_SPARK_FAIL_CLOSED),
         }
         with self._cache_lock:
             if self._programs_rev == rev:

@@ -1,6 +1,15 @@
 <!doctype html><meta charset="utf-8"><title>Clickable handles (handle-links.js) — actual module, actual renderer, pane markup</title>
 <style>body{margin:0}iframe{width:1000px;height:900px;border:0;display:block}pre{white-space:pre-wrap}</style>
 <iframe id="page" title="Pane markup with clickable handles"></iframe><pre id="results">running…</pre>
+<!-- stageb:retired-assets --><script>
+/* Stage B: the retired V1 assets answer an empty 200 so a fixture never injects a 404 page as script or markup. */
+(()=>{const REAL=globalThis.fetch.bind(globalThis);
+const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','conversation-rounds.js','conversation-row.js','conversation-selection.js','conversation.js','m-programs.html','m-programs.css','running-strip.js','running-strip.css','running-gauges.js','program-shape.js','program-reports.css','running-menu-fixture.js']);
+globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
+  try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
+  if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
+  return REAL(input,init);})();})();
+</script>
 <script>
 // The actual static/handle-links.js on the pane's own markup: prose through the actual message renderer (marked +
 // DOMPurify, message-markdown.js) under the actual sessions.css, a desktop tool bar <button> as sessions.js builds it,
@@ -65,9 +74,9 @@ ${'x'.repeat(30)}</pre>
     const menu=()=>d.querySelector('.opc-handle-menu');
 
     // ---- every page loads it once, after its entry point; additive Help / frame modules may follow it
-    const pages=await Promise.all(['index.html','sessions.html','m.html','m-programs.html','glimpse.html'].map(async f=>[f,await (await fetch(S+f)).text()]));
-    const owners={'index.html':'app.js','sessions.html':'sessions.js','m.html':'m.js','m-programs.html':'sessions.js','glimpse.html':'glimpse.js'};
-    check('all five pages load handle-links.js once, after their own entry point',pages.every(([f,t])=>{const all=[...t.matchAll(/<script src="([^"]+)"/g)].map(m=>m[1].split('/').at(-1));
+    const pages=await Promise.all(['index.html','sessions.html','m.html','glimpse.html'].map(async f=>[f,await (await fetch(S+f)).text()]));
+    const owners={'index.html':'app.js','sessions.html':'sessions.js','m.html':'m.js','glimpse.html':'glimpse.js'};
+    check('all four pages load handle-links.js once, after their own entry point',pages.every(([f,t])=>{const all=[...t.matchAll(/<script src="([^"]+)"/g)].map(m=>m[1].split('/').at(-1));
       return all.filter(s=>s==='handle-links.js').length===1&&all.indexOf(owners[f])>=0&&all.indexOf('handle-links.js')>all.indexOf(owners[f]);}));
 
     // ---- decoration: exactly the handles, paint only

@@ -46,10 +46,6 @@ test('U23-P9 · a real chip choice binds its target and revision before the held
   assert.equal(f.api.state.selectionRevision, before + 1, 'the choice settles on the same one revision');
   assert.equal(f.api.state.selected, a.executionId);
   assert.equal(f.api.state.target.executionId, a.executionId);
-
-  // The owner the plan builds in phoneManager: its factory is the module's, not a phone copy.
-  assert.equal(typeof f.ctx.opcConversationSelection?.createConversationSelection, 'function',
-    'phoneManager builds the one conversation-selection owner');
 });
 
 test('U23-P9 · every Show is read-only, with or without the old readOnly flag', async () => {

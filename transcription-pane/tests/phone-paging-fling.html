@@ -1,6 +1,15 @@
 <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>iPhone: earlier messages load above while Dan is still scrolling, and the line he is reading never moves — actual /m page, flings, scroll anchoring off</title>
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
 <iframe id="phone" title="Actual phone page at the emulated device"></iframe><pre id="results">running…</pre>
+<!-- stageb:retired-assets --><script>
+/* Stage B: the retired V1 assets answer an empty 200 so a fixture never injects a 404 page as script or markup. */
+(()=>{const REAL=globalThis.fetch.bind(globalThis);
+const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','conversation-rounds.js','conversation-row.js','conversation-selection.js','conversation.js','m-programs.html','m-programs.css','running-strip.js','running-strip.css','running-gauges.js','program-shape.js','program-reports.css','running-menu-fixture.js']);
+globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
+  try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
+  if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
+  return REAL(input,init);})();})();
+</script>
 <script>
 // Dan (Manager-Session-237, iPhone, Chrome on iOS) reads up a long conversation; the moment the earlier batch loaded, his
 // whole view jumped up toward the conversation's first message and he lost his place. iOS WebKit has no scroll anchoring on

@@ -11,15 +11,10 @@ const staticRoot = path.join(__dirname, '../static');
 const read = name => fs.readFileSync(path.join(staticRoot, name), 'utf8');
 const scripts = [
   ['conversation-reader.js', read('conversation-reader.js')],
-  ['conversation-row.js', read('conversation-row.js')],
-  ['conversation.js', read('conversation.js')],
-  ['conversation-rounds.js', read('conversation-rounds.js')],
   ['tool-record-text.js', fs.readFileSync(path.join(__dirname,
     '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'), 'utf8')],
   ['tool-preview-core.js', fs.readFileSync(path.join(__dirname,
     '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'), 'utf8')],
-  ['conversation-presenter.js', read('conversation-presenter.js')],
-  ['conversation-selection.js', read('conversation-selection.js')],
   ['sessions.js', read('sessions.js')]
 ];
 const envelope = fields => ({schemaVersion: 1, backend: 'claude', ...fields});

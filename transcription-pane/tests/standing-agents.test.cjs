@@ -116,7 +116,7 @@ test('each step says who acted: bookkeeping by the inbox, decisions as the prima
 });
 
 test('both Programs pages carry the hook: the section in the scroller before the list, its stylesheet, its script before handle-links.js', () => {
-  for (const page of ['sessions.html', 'm-programs.html']) {
+  for (const page of ['sessions.html']) {
     const html = fs.readFileSync(path.join(STATIC, page), 'utf8');
     assert.equal(html.match(/<section id="standing-agents"/g)?.length, 1, page);
     const scroll = html.slice(html.indexOf('<div id="sessions-scroll">'), html.indexOf('<div id="sessions-list">'));

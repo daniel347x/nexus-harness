@@ -1,11 +1,10 @@
 /* Read-only live/history viewer. One editor/target receiver and one server mailbox remain authoritative. */
 (() => {
   'use strict';
-  const DEFAULT_LIMITS=globalThis.opcConversation?.DEFAULT_LIMITS || Object.freeze({pageBytes:65536,maxWindowBytes:2097152,maxResidentRows:null,checkpoints:32});
+  const DEFAULT_LIMITS=Object.freeze({pageBytes:65536,maxWindowBytes:2097152,maxResidentRows:null,checkpoints:32});
   const SELECTION_ROLE_FIELDS=['role','displayRole','ocRole','kind'];
   const SELECTION_PROG_RE=/^[A-Z0-9]{6}$/;
   function selectionLib() {
-    if(globalThis.opcConversationSelection)return globalThis.opcConversationSelection;
     const plain=v=>!!v && typeof v==='object' && !Array.isArray(v);
     const txt=v=>typeof v==='string' && v!==''?v:null;
     const viewIdOf=id=>{const s=plain(id)?id:{};return txt(s.projection) && txt(s.sessionKey)?s.projection+':'+s.sessionKey+':'+(s.scope || '')+':'+(s.leaf || ''):null;};
@@ -118,9 +117,9 @@
   const CALL_STATUS = Object.freeze({'not-final-fragment':'streaming (not-final fragment)',streaming:'streaming',stored:'stored',error:'error','pending-or-missing':'pending-or-missing',ambiguous:'ambiguous'});
   // @beacon[
   //   id=opc-pane@createClaudeHistory,
-  //   slice_labels=opc-pane,opc-codenomad-tools,
+  //   slice_labels=opc-pane,opc-codenomad-tools,opc-v2,opc-v2-programs,
   //   kind=ast,
-  //   comment=Desktop Programs sidebar and direct-mounted V2 Conversation/Rounds shell adapter (plus phone m-programs.html sidebarOnly mode): owns sidebar inventory, program trees, Send/Refine target handoff, View, Dictation/Reply/Read-Aloud/Note-Editor/Tool-Inspector callbacks, and direct V2 mounts with zero conversation*.js dependencies on desktop.,
+  //   comment=Desktop V2 direct-mount shell adapter (Programs, Conversation, unified Rounds+Starred) with Send/Refine target handoff, View, Dictation/Reply/Read-Aloud/Note-Editor/Tool-Inspector callbacks, and zero V1 Programs/Running/Recent polling or conversation*.js dependencies on desktop.,
   // ]
   function createClaudeHistory(doc = document, {reader,clock:timers,limits={}} = doc.currentScript?.conversationDependencies || {}) {
     // C13 dependencies only: default IO/scheduling keep the original late browser lookup.
@@ -136,9 +135,8 @@
     const requestAnimationFrame=timers ? timers.requestAnimationFrame?.bind(timers) : (...args)=>globalThis.requestAnimationFrame(...args),
       cancelAnimationFrame=timers ? timers.cancelAnimationFrame?.bind(timers) : (...args)=>globalThis.cancelAnimationFrame(...args);
     const $ = name => doc.getElementById(name), clientId = id();
-    const sidebarOnly=doc.body?.dataset?.view === 'programs';
-    const v2Direct=!sidebarOnly && (!!$('v2-conv-host') || !!$('v2-rounds-host'));
-    let v2MarksClient=null, v2ConvCtrl=null, v2RoundsCtrl=null, v2BootTimer=null;
+    const v2Direct=!!$('v2-programs-host') || !!$('v2-conv-host') || !!$('v2-rounds-host');
+    let v2MarksClient=null, v2ProgramsCtrl=null, v2ConvCtrl=null, v2RoundsCtrl=null, v2BootTimer=null;
     // Retain these actual controls when a redraw moves them out of the empty child footer into row metadata.
     const childControls={refresh:$('subagents-refresh'),more:$('subagents-more')};
     const view = doc.defaultView, parentEditor = view?.frameElement?.id === 'claude-sessions-frame' && view.parent !== view ? view.parent : null;
@@ -178,7 +176,7 @@
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false, foldRoots:new Map(), auto:new Set(storedList(PROGRAM_AUTO)), autoSeen:new Map(),
       treeCycle:'collapsed', collapseSeeded:new Set(), programsVisible:null, programsAwayAt:null, programsPageHidden:false,
       programsPaneShown:!doc.documentElement?.classList?.contains('hide-sidebar') && !view?.frameElement?.closest?.('[hidden]'),
-      sections:storedSections(), activeOnly:new Map(), unfolded:new Set(), pinnedOpen:sidebarOnly && storedOpen(PINNED_OPEN), pinnedFold:null,
+      sections:storedSections(), activeOnly:new Map(), unfolded:new Set(), pinnedOpen:false, pinnedFold:null,
       listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listPress:false, listPressAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
     const selection=selLib.createConversationSelection({
       present:presentSelection,targetOwner:{choose:chooseTarget,settle:settleTarget},
@@ -314,7 +312,6 @@
       } finally {clearTimeout(timer);options.signal?.removeEventListener('abort',abort);}
     }
     function classifyTransport(httpStatus, body) {
-      if(globalThis.opcConversationReader?.classifyTransport)return globalThis.opcConversationReader.classifyTransport(httpStatus,body);
       const http=Number.isInteger(httpStatus)?httpStatus:0;
       const plain=!!body && typeof body==='object' && !Array.isArray(body);
       if(body!=null && !plain)return {outcome:'unavailable',httpStatus:http,serverStatus:null,error:'invalid protocol data'};
@@ -373,10 +370,6 @@
     // Inventory, subagent and Claude history pages expect Claude; only an OpenCode conversation page expects OpenCode.
     // Schema and backend check (delegates to conversation-reader.js when loaded on m-programs.html; inline on V2 desktop).
     function envelope(data,backend='claude') {
-      if(globalThis.opcConversationReader?.normalizePage) {
-        try { globalThis.opcConversationReader.normalizePage(data,{backend}); return; }
-        catch(e) { throw Object.assign(new Error('wrong history schema/backend'),{outcome:e.outcome==='changedBinding'?'unavailable':e.outcome}); }
-      }
       if(!data || typeof data!=='object' || data.schemaVersion!==1 || (backend && data.backend && data.backend!==backend))
         throw Object.assign(new Error('wrong history schema/backend'),{outcome:'unavailable'});
     }
@@ -620,9 +613,9 @@
     }
     function backendChip(backend) {
       const chip=element('span',backend==='opencode'?'OpenCode':backend==='antigravity'?'Neon':'Claude Code','backend-chip');chip.dataset.backend=backend;
-      chip.title=backend==='opencode'?(sidebarOnly?'An OpenCode session: tap for a glance; its Read conversation › opens the whole conversation in Chat':'An OpenCode session: click to read its whole conversation here (view only); 💬 opens a quick glance'):
-        backend==='antigravity'?(sidebarOnly?'A Neon (Antigravity) session: Read › opens its conversation in Chat (read-only)':'A Neon (Antigravity) session: click to open its conversation here'):
-        sidebarOnly?'A Claude Code session: Read › opens its conversation in Chat (read-only)':'A Claude Code session: click to open its conversation here';return chip;
+      chip.title=backend==='opencode'?'An OpenCode session: click to read its whole conversation here (view only); 💬 opens a quick glance':
+        backend==='antigravity'?'A Neon (Antigravity) session: click to open its conversation here':
+        'A Claude Code session: click to open its conversation here';return chip;
     }
     const shortModel=model=>typeof model==='string' && model?model.split('/').at(-1):null;
     // A recorded model id as Dan reads it: claude-opus-5-5 → Opus 5.5, claude-fable-5-2 → Fable 5.2,
@@ -929,12 +922,8 @@
         const sid=wait.match[1];seen.add(sid);const {row,oc,name}=waitTarget(sid);
         const link=element('span','↳ '+name,'wait-target');link.title=waitDescription(wait);
         const open=sid.startsWith('ses_')?{backend:'opencode',id:sid,title:row?.title || sid,label:'OpenCode'}:row?claudeOpen(row,displayName(row)):null;
-        if(sidebarOnly && open) {
-          const chip=readChip(open,'↳ '+name,'wait-target');chip.title=link.title;box.append(chip);
-        } else {
-          if(open)pressable(link,()=>{showPane('conversation');sid.startsWith('ses_')?void openOpenCode(oc || sid):void browse(row);});
-          box.append(link);
-        }
+        if(open)pressable(link,()=>{showPane('conversation');sid.startsWith('ses_')?void openOpenCode(oc || sid):void browse(row);});
+        box.append(link);
       }
       return seen.size?box:null;
     }
@@ -1064,7 +1053,7 @@
       state.showcase=marks.showcase.entries();state.bookmarks=marks.bookmarks.entries();
       state.sessionNotes=marks.notes.entries();state.sessionNotesAvailable=known(marks.notes);
     }
-    if(marks)for(const kind of Object.values(marks))kind.subscribe(()=>{adoptMarks();inventory();});
+    if(marks && !$('v2-programs-host'))for(const kind of Object.values(marks))kind.subscribe(()=>{adoptMarks();inventory();});
     // A read now (a seal that cleared stars, a card's Clear or Undo; callers of the page's API): the kind's own read, with rev.
     // A read now after an out-of-band write (a seal, Cards Clear or Undo): recoverRead, so a same-stamp restore is visible.
     const readNow=kind=>kind?.recoverRead?.() || kind?.refresh?.();
@@ -1139,7 +1128,7 @@
     }
     // The Edit Note window (note-editor.js): this page's own; the phone's Programs frame asks /m around it, as for ★ Starred.
     function noteEditor() {
-      if(!sidebarOnly && globalThis.opcNoteEditor?.open)return globalThis.opcNoteEditor;
+      if(globalThis.opcNoteEditor?.open)return globalThis.opcNoteEditor;
       try{return view?.parent && view.parent!==view && view.parent.opcNoteEditor?.open?view.parent.opcNoteEditor:globalThis.opcNoteEditor || null;}catch(_){return globalThis.opcNoteEditor || null;}
     }
     // A session note on its way: the window's status for its key ('pending' while an RA&S refines and saves it in the
@@ -1323,7 +1312,7 @@
     // ]
     async function loadProgramProgress() {
       const cards=state.cards,tree=state.tree;
-      if(cards.progressBusy || sidebarOnly || state.archive || !tree || !state.stripReadAt || Date.now()-state.stripReadAt>=15000)return;
+      if(cards.progressBusy || state.archive || !tree || !state.stripReadAt || Date.now()-state.stripReadAt>=15000)return;
       const cores=[...new Set([...tree.programs.filter(p=>activityOf(p.key).any).map(p=>p.core),...recentPrograms().map(p=>p.core)])].slice(0,64);
       if(!cores.length){cards.progress=new Map();return;}
       cards.progressBusy=true;cards.progressNextPoll=Date.now()+10000;
@@ -1340,89 +1329,10 @@
     function cardButton(label,cls,action) {
       const button=element('button',label,cls);button.type='button';pressable(button,action);return button;
     }
-    // @beacon[
-    //   id=opc-pane@programShape,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=A program's shape for the Running strip's pinned card (spec VXED27 §25 MA, Conversation view's terms WYIEQK): one GET /api/program-shape for one core, Meta's answer, asked by the strip when the card is pinned and again when its repaint finds that program's facts changed (opcSidebar.programShape); no timer, no cache, no walk, never a conversation path.,
-    // ]
-    function programShape(core) {
-      if(!/^[A-Z0-9]{6}$/.test(core || ''))return Promise.reject(new Error('no program core'));
-      return json('/api/program-shape?program='+core,{budgetMs:8000},1024*1024+4096);
-    }
-    // @beacon[
-    //   id=opc-pane@programReports,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=The one Reports list for cards and both row icons: full wrapping names link directly to stored addresses, creation metadata is shown in New York with ET and an honest unknown for old items, View uses the existing host bridge, and IDs copy. Missing addresses and unfinished start times stay explicit; earlier and hand-edited lines stay text. An anchor opens the wide responsive native popover in its visible document; no read or store.,
-    // ]
-    function programReports(reports,anchor=null) {
-      if(anchor && !anchor.isConnected)return null;
-      const host=anchor?.ownerDocument || doc,win=host.defaultView || view;
-      const list=host.createElement('ul');list.className='program-reports-list';list.setAttribute('data-opc-no-handles','');
-      const createdFormat=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
-      for(const item of reports || []) {
-        const row=host.createElement('li');
-        if(item.id) {
-          const name=host.createElement(item.address?'a':'span');name.className='program-report-name';name.textContent=item.name;
-          if(item.address){name.href=item.address;name.target='_blank';name.rel='noopener';name.onclick=event=>event.stopPropagation();}
-          const record=host.createElement('button');record.type='button';record.className='program-report-view';record.textContent='View';
-          record.title='Open report record in View';record.setAttribute('aria-label','Open '+item.name+' in View');
-          record.onclick=event=>{
-            event.stopPropagation();
-            const popup=list.closest('.program-reports-popup');popup?.hidePopover();
-            if(list.closest('.program-cards-overlay'))closeProgramCards();
-            const handle='[ap:'+item.id+']';
-            if(typeof win?.opcOpenInView==='function')win.opcOpenInView(handle);
-            else openInView(handle);
-          };
-          if(!item.address) {
-            row.className='program-report-writing';
-            const unavailable=host.createElement('span');unavailable.className='program-report-unavailable';
-            unavailable.textContent='Address unavailable'+(item.since?' · being written since '+item.since:'');
-            row.append(unavailable);
-          }
-          const id=host.createElement('button');id.type='button';id.className='program-report-id';
-          id.textContent='[ap:'+item.id+']';id.title='Copy '+id.textContent;id.setAttribute('aria-label',id.title);
-          id.onclick=async event=>{
-            event.stopPropagation();
-            const value='[ap:'+item.id+']';
-            try {await win.navigator.clipboard.writeText(value);}
-            catch(_) {
-              const area=host.createElement('textarea');area.value=value;host.body.append(area);area.select();
-              try {if(!host.execCommand('copy'))id.title='Could not copy '+value;}catch(_){id.title='Could not copy '+value;}
-              area.remove();
-            }
-          };
-          const date=Number.isFinite(item.created_at)?new Date(item.created_at*1000):null,known=date && Number.isFinite(date.getTime());
-          const created=host.createElement(known?'time':'span');created.className='program-report-created';
-          created.textContent=known?'Created '+createdFormat.format(date)+' ET':'Creation time unavailable';
-          if(known)created.dateTime=date.toISOString();
-          row.prepend(name,created);row.append(id,record);
-        } else row.textContent=Object.hasOwn(item,'earlier')?'+'+item.earlier+' earlier, tagged #prog-html under this program':item.text;
-        list.append(row);
-      }
-      if(!anchor)return list;
-      const old=host.getElementById('program-reports-popup'),same=old?.reportAnchor===anchor;
-      old?.hidePopover();old?.remove();if(same || !reports?.length)return null;
-      const popup=host.createElement('section');popup.id='program-reports-popup';popup.className='program-reports-popup';
-      popup.popover='auto';popup.reportAnchor=anchor;popup.setAttribute('aria-label','HTML reports');
-      const head=host.createElement('header'),title=host.createElement('strong'),close=host.createElement('button');
-      title.textContent='HTML reports';close.type='button';close.textContent='✕';close.setAttribute('aria-label','Close HTML reports');
-      close.onclick=()=>popup.hidePopover();head.append(title,close);popup.append(head,list);host.body.append(popup);
-      anchor.setAttribute('aria-expanded','true');
-      popup.addEventListener('toggle',event=>{if(event.newState==='closed'){anchor.setAttribute('aria-expanded','false');popup.remove();}});
-      popup.showPopover();
-      const at=anchor.getBoundingClientRect(),width=popup.offsetWidth,height=popup.offsetHeight;
-      popup.style.left=Math.max(4,Math.min(at.left,win.innerWidth-width-4))+'px';
-      popup.style.top=(at.bottom+2+height>win.innerHeight?Math.max(4,at.top-height-2):at.bottom+2)+'px';
-      return popup;
-    }
     function closeProgramCards() {
       const popup=state.cards.popup;if(!popup)return;
       clearTimeout(popup.timer);state.cards.popup=null;$('program-cards-overlay')?.remove();
       doc.removeEventListener?.('keydown',programCardsKey,true);
-      if(sidebarOnly)try{view.parent?.opcProgramCards?.(false);}catch(_){}
       if(popup.opener?.isConnected)popup.opener.focus?.({preventScroll:true});
     }
     function programCardsKey(event) {if(event.key==='Escape' && state.cards.popup){event.preventDefault?.();event.stopPropagation?.();closeProgramCards();}}
@@ -1436,7 +1346,6 @@
       if(state.archive && !core)return;
       closeProgramCards();
       const popup={core,readOnly:!!state.archive,expanded:new Set(),shown:null,touch:false,scrolled:0,timer:null,opener:doc.activeElement};state.cards.popup=popup;
-      if(sidebarOnly)try{view.parent?.opcProgramCards?.(true);}catch(_){}
       const overlay=element('div',undefined,'program-cards-overlay');overlay.id='program-cards-overlay';
       const panel=element('section',undefined,'program-cards-panel'),top=element('header',undefined,'program-cards-top'),body=element('div',undefined,'program-cards-body');
       panel.setAttribute('role','dialog');panel.setAttribute('aria-modal','true');panel.setAttribute('aria-label',core?'Program card':'Favorite program cards');
@@ -1538,7 +1447,6 @@
           if(popup.core || group.key!=='running') {
             part('Result',program.result?.text || 'No result yet',stamp(program.result));
           } else content.append(element('div','No current result yet','program-card-stamp'));
-          if(program.reports?.items?.length)part('Reports',programReports(program.reports.items),stamp(program.reports));
           if(popup.core || group.key!=='running')part('Owed',program.owed ? program.owed.items.join('\n') || 'none':'Not yet recorded',stamp(program.owed));
           content.append(element('div','from Workflowy, '+(clock(program.from_workflowy_at) || 'time not recorded'),'program-card-source'));card.append(content);
           const actions=element('div',undefined,'program-card-actions');
@@ -1590,7 +1498,7 @@
     // ------------------------------------------------------------- sealing from the app
     // The seal facts (the index's sealed and reopened programs) and the one server queue ride the ten-second cards answer
     // as `seals`; a press posts /api/program-seal and the server's queue runs the seal script. No poll of its own.
-    const SEAL_VIA=sidebarOnly?'app:phone':'app:desktop';
+    const SEAL_VIA='app:desktop';
     const KEEP_TITLE='Mark this starred program as Keep: an otherwise finished card stays in Needs you, and the daily archive will not automatically seal a done quick program. This does not pin Workflowy pages or block a manual Seal or Release.';
     const UNKEEP_TITLE='Remove only the Keep mark, leaving its star and program records unchanged. Normal card grouping and automatic quick-program sealing rules apply again.';
     const RELEASE_TITLE="For full programs, let finished, already-frozen pages leave Workflowy at the daily archive after a two-day grace; unfinished and pinned pages stay, and later work cancels the release. For quick programs, Release moves no pages at the daily archive: they leave whole when sealed. Keep, not Release, prevents automatic sealing of a done quick program. A manual archive cut can still use a quick program's release.";
@@ -2121,7 +2029,16 @@
     //   comment=The editor's read-only lookup for the banner and for Reply: the current Manager is Programs' top row, never reconnect's writable-first alternative. The banner asks about its selected target. Reply asks about the exact replied-in Manager and gets both registry hints without choosing a row or granting Send authority. History has no live list.,
     // ]
     function currentManager(target, forReply = false) {
-      const row=newestManagerRow();if(!row)return null;
+      const row=newestManagerRow();
+      if(!row) {
+        const mgrs=v2MarksClient?.getManagers?.() || [];
+        const top=mgrs.find(m=>m.is_primary) || mgrs[0] || null;
+        if(!top || forReply)return null;
+        const namesOf=m=>[m.display_name,m.manager_session,m.tenure_title,m.title].filter(Boolean);
+        const match=mgrs.find(m=>m.id===target?.sessionId || m.id===target?.executionId);
+        return {id:top.id,backend:top.runtime || v2SessionBackend(top.id),names:namesOf(top),
+          sendable:top.state!=='ended',targetNames:match?namesOf(match):null};
+      }
       const same=r=>isOpenCode(r)?r.id===target?.sessionId:!!target?.executionId && r.executionId===target.executionId;
       const listed=managerRows().find(same);
       if(forReply) {
@@ -2136,14 +2053,21 @@
     // The banner's tap: that same Manager, if it still is the current one, through its row's own path.
     function openCurrentManager(id) {
       const row=newestManagerRow();
-      if(!row || (isOpenCode(row)?row.id:row.executionId)!==id)return false;
+      if(!row) {
+        const mgrs=v2MarksClient?.getManagers?.() || [];
+        const top=mgrs.find(m=>m.is_primary) || mgrs[0] || null;
+        if(!top || top.id!==id)return false;
+        void selectFromV2(id);
+        return true;
+      }
+      if((isOpenCode(row)?row.id:row.executionId)!==id)return false;
       openManagerRow(row);return true;
     }
     // The top group is a browsing preference, never the editor's Send target. Explicit Manager choices
     // stick until another Manager is chosen; with none, the newest Manager's family stands in.
     function selectedManager() {
       if(state.archive)return null;
-      const row=sidebarOnly?state.sidebarManager:state.session;
+      const row=state.session;
       if(isManagerRow(row))state.topManager=row;
       return state.topManager || newestManagerRow();
     }
@@ -2169,8 +2093,8 @@
     // ]
     function paintManagerFamily(name,row) {
       const menu=$('history-manager-family');if(!menu)return;
-      const current=sidebarOnly || archived(row)?null:newestManagerRow(),viewed=isManagerRow(row);
-      if(sidebarOnly || !row || !viewed && !current) {
+      const current=archived(row)?null:newestManagerRow(),viewed=isManagerRow(row);
+      if(!row || !viewed && !current) {
         menu.ontoggle=null;menu.hidePopover();
         for(const attr of ['role','tabindex','aria-haspopup','aria-expanded','aria-controls'])name.removeAttribute(attr);
         name.onclick=null;name.onkeydown=null;name.onpointerdown=null;name.onpointercancel=null;managerFamilyPressOpen=false;return;
@@ -2235,55 +2159,9 @@
     //   kind=ast,
     //   comment=Who the always-visible top section holds. Desktop: the opened Manager's family and always the newest Manager's family (newestManagerRow), so opening an older Manager never sends the newest down to Running now or home; Manager order draws the newest first. Phone Programs: the selected family alone, because the phone reaches Managers through the /m chip strip, whose first chip is always the newest.,
     // ]
-    function inTopSection(row) { return sameManagerFamily(row) || !sidebarOnly && sameManagerFamily(row,newestManagerRow()); }
+    function inTopSection(row) { return sameManagerFamily(row) || sameManagerFamily(row,newestManagerRow()); }
     function familyRows(rows,opencode=false) {
       return (rows || []).filter(row=>(opencode?openCodeManagerClaim(row):realRole(row)==='manager' && role(row)!=='subagent') && inTopSection(row));
-    }
-    // @beacon[
-    //   id=opc-pane@paintPinnedFold,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Phone Programs: the pinned Manager family's one-line fold (m-programs.html #sessions-pinned-fold) above its rows. It says what it holds (how many Managers, their names as room allows), the family's unread rounds (its rows' unreadOf counts summed, read through this bar so a folded family is counted too; hidden at 0) and the hidden rows' ⛔ and busy/waiting count; a tap shows or folds the family, folded by default and remembered on this device (pane_sidebar_pinned_open). m-programs.css folds phone-sized frames only, so an iPad and the desktop keep the family as it was. Repaints only when what it says changes, so a tap is never rebuilt under the finger.,
-    // ]
-    function paintPinnedFold(entries) {
-      const bar=$('sessions-pinned-fold'),box=$('sessions-pinned');
-      if(!sidebarOnly || !bar || !box)return;
-      const open=state.pinnedOpen,names=entries.map(entry=>entry.node?nodeName(entry.node):displayName(entry.row));
-      const own=entries.map(entry=>activityOf(entry.key).own),busy=own.filter(s=>s==='busy').length,waiting=own.filter(s=>s==='waiting').length;
-      const halted=entries.map(entry=>haltOf(entry.row || entry.node.row)?.line).filter(Boolean);
-      const doing=[busy?busy+' busy':null,waiting?waiting+' waiting':null].filter(Boolean).join(' · ');
-      // The family's unread rounds, its rows' counts summed (unreadOf; read through this bar, which stays in view folded).
-      const unread=entries.reduce((sum,entry)=>{const row=entry.row || entry.node.row,oc=entry.node?.backend==='opencode',n=unreadOf(row,unreadKey(row,oc),oc,[bar],activityOf(entry.key).any);return sum+(Number.isSafeInteger(n)?n:0);},0);
-      box.dataset.folded=String(!open);bar.hidden=!entries.length;
-      const signature=JSON.stringify([open,names,doing,halted,unread]);if(signature===state.pinnedFold)return;
-      state.pinnedFold=signature;
-      const word=element('span',(names.length>1?names.length+' Managers':'Manager')+':','role-word');word.dataset.role='manager';
-      bar.replaceChildren(element('span',open?'▾':'▸','pinned-fold-toggle'),word,element('span',names.join(', '),'pinned-fold-names'));
-      const count=unreadBadge(unread);if(count){count.title=unread+(unread===1?' finished round':' finished rounds')+' unread in this Manager family';bar.append(count);}
-      if(halted.length){const flag=element('span','⛔','halt-flag');flag.setAttribute('aria-label',halted.join('\n'));bar.append(flag);}
-      if(doing){const badge=element('span',doing,'rollup-badge');badge.dataset.state=waiting?'waiting':'busy';bar.append(badge);}
-      bar.setAttribute('aria-expanded',String(open));
-      bar.title=(open?'Fold the pinned Manager family into this line':'Show the pinned Manager family')+': '+names.join(', ');
-      bar.setAttribute('aria-label',bar.title+(unread?' · '+unread+' unread':'')+(halted.length?' · ⛔ usage limit':'')+(doing?' · '+doing:''));
-    }
-    function togglePinned() {
-      state.pinnedOpen=!state.pinnedOpen;
-      try{doc.defaultView?.localStorage?.setItem(PINNED_OPEN,String(state.pinnedOpen));}catch(_){/* display preference only */}
-      inventory(true);
-    }
-    // @beacon[
-    //   id=opc-pane@selectManagerFamily,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Phone Programs keeps the last chosen Manager family while reading other sessions; the already-read full picker supplies every sibling and the newest-index fallback when no Manager is chosen. No extra reads, targeting, draft, star or fold changes.,
-    // ]
-    function selectManagerFamily(row,rows=[]) {
-      if(!sidebarOnly)return;
-      const signature=JSON.stringify([row,rows]);if(signature===state.sidebarManagerSignature)return;
-      state.sidebarManagerSignature=signature;
-      if(isManagerRow(row))state.sidebarManager=row;
-      state.managerFamilyRows={claude:rows.filter(r=>!isOpenCode(r) && isManagerRow(r)),opencode:rows.filter(r=>isOpenCode(r) && isManagerRow(r))};
-      inventory();
     }
     // @beacon[
     //   id=opc-pane@loadManagerFamily,
@@ -2292,7 +2170,7 @@
     //   comment=Desktop follows unwindowed Claude Manager summaries by version on the separate ten-second sidebar cycle; a full walk sends no since and publishes only when complete. OpenCode's Manager read remains independent. Both keep every numbered family including closed siblings; failed or superseded reads keep the last family without changing targeting.,
     // ]
     async function loadManagerFamily() {
-      if(sidebarOnly || state.archive)return;
+      if(state.archive)return;
       const source=state.sourceGeneration,key='all';
       if(state.familyLoad?.key===key)return; // the independent sidebar cycle owns the ten-second cadence
       const load={key};state.familyLoad=load;
@@ -2399,217 +2277,6 @@
         facts?facts.models+(facts.levels.length?' · '+facts.levels.join(', '):''):null,
         ...(claude?claudeTurnTimes(row):ocTurnLine(row)).split('\n')].filter(Boolean);
     }
-    // @beacon[
-    //   id=opc-pane@runningItems,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=The shared Running strip's plain-data projection of active full and quick programs then freestanding workers forks and forklifts; Managers stay out. Existing activity counts facts hover lines activity spans and ledger identities stay intact. Programs carry card progress and structured Reports items from the existing card requests. A strip read keeps the hidden Programs activity lane alive; no new read store or timer. The snapshot's source/error/observation carry the merged feed status: live while no feed is stale or unknown; stale while rows are held under a degraded feed or the App's own 15 s local evidence has expired (host inventory age, a host row's unknown/stale activity, or a stale OpenCode observation); unavailable when nothing is cached and both feeds are unknown. An absent server observation with fresh local evidence stays live.,
-    // ]
-    function runningItems() {
-      state.stripReadAt=Date.now();
-      const tree=state.tree,now=Date.now()/1000;
-      if(sidebarOnly)return {schemaVersion:1,source:'unavailable',items:[]};
-      if(state.archive)return {schemaVersion:1,source:'history',items:[]};
-      // One feed-status merge: an explicit server observation from either reader outranks local age, and the
-      // App's own expired evidence still degrades the snapshot; absent observation with fresh evidence stays live.
-      const claudeObs=state.claudeObservation,ocObs=state.opencodeObservation;
-      const hostFail=!!(state.hostActivityFailure && state.hostActivityFailure.at>(state.inventoryAt || 0));
-      // Local evidence ages out even when no server observation names it: the same 15 s rule the row helpers
-      // use (hostActivityFailure / sidebarActivity / ocEvidence) applies to the whole Running snapshot.
-      const nowMs=Date.now(),local=[];
-      if(state.inventoryAt>0 && nowMs-state.inventoryAt>OC_EVIDENCE_MS)local.push('last observation stale; refreshing');
-      else {
-        const hostRows=[...(tree?tree.byId.values():[])].filter(it=>it.backend==='claude' && it.row?.source==='host').map(it=>it.row)
-          .concat((state.sidebarRoots || []).filter(row=>row?.source==='host'));
-        if(hostRows.some(row=>hostActivityFailure(row)) || (state.activity instanceof Map && [...state.activity.values()].some(entry=>entry.unknown===true)))
-          local.push('last observation stale; refreshing');
-      }
-      const ocAt=[state.ocActivity?.observedAt,state.oc?.observedAt].filter(v=>typeof v==='number' && Number.isFinite(v));
-      if(state.oc.rows.length>0 && (!ocAt.length || nowMs-Math.max(...ocAt)>OC_EVIDENCE_MS))
-        local.push('last observation stale; refreshing');
-      let combinedObs=null;
-      if(claudeObs || ocObs || hostFail || local.length) {
-        const coverage={...(claudeObs?.coverage || {}),...(ocObs?.coverage || {})};
-        const times=[claudeObs?.asOf,ocObs?.asOf].filter(v=>typeof v==='number' && Number.isFinite(v));
-        const reasons=[...new Set([...(Array.isArray(claudeObs?.reasons)?claudeObs.reasons:[]),
-          ...(Array.isArray(ocObs?.reasons)?ocObs.reasons:[]),
-          ...(hostFail && state.hostActivityFailure?.error?[state.hostActivityFailure.error]:[]),
-          ...local])]
-          .filter(reason=>typeof reason==='string' && reason);
-        const status=claudeObs?.status==='unknown' || ocObs?.status==='unknown'?'unknown':
-          claudeObs?.status==='stale' || ocObs?.status==='stale' || hostFail || local.length?'stale':
-          typeof claudeObs?.status==='string' || typeof ocObs?.status==='string'?'current':null;
-        if(status)combinedObs={status,asOf:times.length?Math.max(...times):
-          (state.inventoryAt?state.inventoryAt/1000:null),coverage,reasons};
-      }
-      const error=combinedObs?combinedObs.reasons.join('; ') || state.hostActivityFailure?.error || 'Room observation degraded':null;
-      const noCachedData=!state.inventoryAt && !state.inventory.length && !state.oc.rows.length;
-      const bothUnknown=state.claudeObservation?.status==='unknown' && state.opencodeObservation?.status==='unknown';
-      const unknownSettled=combinedObs?.status==='unknown' && !state.inventoryBusy && state.oc.status!=='loading';
-      if(noCachedData && (bothUnknown || unknownSettled))
-        return {schemaVersion:1,source:'unavailable',error:error || 'Room observation degraded',observation:combinedObs,items:[]};
-      if(!tree)return {schemaVersion:1,source:'loading',items:[]};
-      const counts=a=>({busy:Number(a.own==='busy')+a.kids.busy+a.agents,waiting:Number(a.own==='waiting')+a.kids.waiting});
-      const programs=tree.programs.filter(p=>activityOf(p.key).any).sort((a,b)=>Number(a.kind==='quick')-Number(b.kind==='quick') || b.newest-a.newest).map(p=>{
-        const facts=p.facts,active=p.members.filter(ownActive).sort((a,b)=>a.created-b.created),starts=p.members.map(m=>m.created).filter(v=>v>0),started=starts.length?Math.min(...starts):null;
-        return {key:p.key,kind:p.kind==='quick'?'quick':'full',name:p.title,handle:'[ap:'+p.core+']',...counts(activityOf(p.key)),
-          progress:state.cards.progress.get(p.core) || null,reports:state.cards.reports?.get(p.core) || null,
-          ledger:{program:'[ap:'+p.core+']'},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,
-          title:p.title,lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from Manager-Session-'+p.managerSession:'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
-            ...turnTimes(facts.firstAt,facts.lastAt,facts.why).split('\n'),'Duration '+facts.durationLabel+' · started '+facts.ageLabel],
-          sessions:active.map(stripSession),opens:active.length===1?'its one active session':'its Conductor'};
-      });
-      const rank={forklift:2,fork:1,'quick-worker':0},freestanding=[];
-      for(const it of tree.forest?.top || []) {
-        if(!activityOf(it.key).any)continue;
-        const section=forestSection(it);if(section===MANAGER_SECTION)continue;
-        const members=subtree(it),active=members.filter(ownActive),title=it.backend==='claude'?it.lin.title || it.row.title:it.row.title;
-        const facts=programFacts(members.map(n=>({backend:n.backend,row:n.row})),now,state.listWindowDays);
-        const kind=section===FORKLIFT_SECTION?'forklift':shortTitle(title).startsWith('🍴')?'fork':'quick-worker';
-        freestanding.push({key:it.key,kind,name:nodeName(it),handle:treeHandle(it),created:it.created,...counts(activityOf(it.key)),
-          ledger:{sessions:members.map(node=>node.id)},started:it.created || null,firstAt:facts.firstAt ?? (it.created || null),lastAt:facts.activityAt,
-          title:nodeName(it),lines:stripRowLines(it),sessions:active.map(stripSession),opens:active.length===1?'its one active session':'it'});
-      }
-      // A quick worker or helper the launch tree does not hold (no lineage stamped): its flat row, as Programs lists it.
-      for(const row of state.sidebarRoots || []) {
-        const key='r:'+identityOf(row),a=activityOf(key);
-        if(!a.any || role(row)==='subagent' || groupOf(row)!==QUICK_SECTION)continue;
-        const doing=a.own==='quiet'?a.agents+' subagent'+(a.agents===1?'':'s')+' running':a.own;
-        const ledgerId=isOpenCode(row)?row.id:typeof row.executionId==='string'?row.executionId:CLAUDE_UUID.test(row.uuid || '')?'cc-'+row.uuid:null;
-        const started=inventoryCreated(row) || null,facts=programFacts([{backend:isOpenCode(row)?'opencode':'claude',row}],now,state.listWindowDays);
-        freestanding.push({key,kind:'quick-worker',name:displayName(row),handle:typeof row.socket==='string' && row.socket.trim()?row.socket.trim():null,created:inventoryCreated(row),...counts(a),
-          ledger:{sessions:typeof ledgerId==='string' && ledgerId?[ledgerId]:[]},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,
-          title:displayName(row),lines:[roleLabel(row),sessionStatus(row,false),...claudeTurnTimes(row).split('\n')],
-          sessions:[{key,text:roleLabel(row)+': '+displayName(row)+' · '+doing,waits:a.own==='waiting'?waitsOf(row).filter(w=>w.recogniser).map(waitDescription):[]}],opens:'it'});
-      }
-      freestanding.sort((a,b)=>rank[a.kind]-rank[b.kind] || b.created-a.created);
-      const items=[...programs,...freestanding.map(({created,...item})=>item)];
-      if(combinedObs && (combinedObs.status==='stale' || combinedObs.status==='unknown'))
-        return {schemaVersion:1,source:'stale',error,observation:combinedObs,items};
-      return {schemaVersion:1,source:'live',...(combinedObs?{observation:combinedObs}:{}),items};
-    }
-    // @beacon[
-    //   id=opc-pane@openRunning,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=A Running entry's one active session, else its newest Conductor or freestanding lead: desktop opens through browse/openOpenCode as before; an optional openSession callback receives the phone Read descriptor instead, without opening a hidden desktop conversation. Selection and returned key/role/name are unchanged; null when gone. The phone reuses this small adapter from its lazy desktop-inventory frame, leaving the phone Programs sidebar and its own mode untouched.,
-    // ]
-    function openRunning(key,openSession=null) {
-      const tree=state.tree;if(sidebarOnly || state.archive || !tree || typeof key!=='string')return null;
-      const open=it=>{
-        if(openSession)openSession(it.backend==='opencode'?{backend:'opencode',id:it.row.id,title:nodeName(it),label:ROLE_BADGE[nodeRole(it)] || 'OpenCode',program:sessionProgram(it.row),
-          kind:it.row.kind || null,role:typeof it.row.role==='string'?it.row.role:null,ocRole:nodeRole(it)}:claudeOpen(it.row,nodeName(it)));
-        else {showPane('conversation');if(it.backend==='opencode')void openOpenCode(it.row);else void browse(it.row);}
-        return {key:it.key,role:nodeRole(it),name:nodeName(it)};};
-      const p=tree.programs.find(x=>x.key===key);
-      if(p) {
-        const active=p.members.filter(ownActive),lead=[...p.slots.values()].sort((a,b)=>b.slot-a.slot)[0] ||
-          p.members.filter(m=>m.lin.kind==='conductor').sort((a,b)=>a.created-b.created).at(-1);
-        const pick=active.length===1?active[0]:lead || active[0];return pick?open(pick):null;
-      }
-      const it=[...tree.byId.values()].find(x=>x.key===key);
-      if(it){const active=subtree(it).filter(ownActive);return open(active.length===1?active[0]:it);}
-      const row=(state.sidebarRoots || []).find(r=>'r:'+identityOf(r)===key);
-      if(!row)return null;
-      if(openSession)openSession(claudeOpen(row,displayName(row)));else {showPane('conversation');void browse(row);}
-      return {key,role:realRole(row),name:displayName(row)};
-    }
-    // @beacon[
-    //   id=opc-pane@runningEntry,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Running-entry adapter over the loaded Programs tree and marks: canonical star/pin keys, program selection and exact lead notes (programs have no separate note store). runningAction delegates to toggleStar, toggleShowcase, openSessionNote and the existing sealControl / selectItem callbacks. runningControls lends those same seal controls, status lines and selectBox; runningSelection hosts the one paintSelectBar. No server read, poll, store or second action path.,
-    // ]
-    function runningEntry(key) {
-      const tree=state.tree;if(state.archive || !tree || typeof key!=='string')return null;
-      const p=tree.programs.find(p=>p.key===key),it=!p && key.startsWith('s:')?tree.byId.get(key.slice(2)):null;
-      const row=it?.row || (!p && (state.sidebarRoots || []).find(row=>'r:'+identityOf(row)===key));
-      const markKey=p?'program:'+p.core:row && showcaseKey({key,node:it,row});if(!markKey)return null;
-      return {markKey,core:p?.core || null,canSelect:!!p && !!marks,selected:!!p && state.select.cores.has(p.core),
-        starred:Object.hasOwn(state.stars,markKey),pinned:Object.hasOwn(state.showcase,markKey),
-        canStar:state.starsAvailable===true,canPin:!!marks && !marks.showcase.gone(),
-        noteKey:row && state.sessionNotesAvailable===true?markKey:null,note:row?sessionNote(markKey):'',
-        title:p?.title || (it?nodeName(it):displayName(row)),revealKey:key.startsWith('r:')?null:key};
-    }
-    async function runningAction(key,action,editor=null,host=null) {
-      const entry=runningEntry(key);if(!entry)throw Error('That entry is not listed any more');
-      if(action==='note')return entry.noteKey?openSessionNote(entry.noteKey,entry.title,editor || noteEditor()):false;
-      if(entry.core && (action==='select' || action.startsWith('program-'))) {
-        const controls=runningControls(key,'menu',host),control=controls.find(node=>action==='select'?node.classList.contains('program-select-item'):node.dataset.sealAction===action);
-        if(!control || control.disabled)return false;
-        const answer=await control.onclick();
-        if(action!=='select' && !answer)throw Error('Seal request was not saved');
-        return true;
-      }
-      const star=action==='star',before=star?entry.starred:entry.pinned;
-      if(star)await toggleStar(entry.markKey);else if(action==='pin')await toggleShowcase(entry.markKey);else return false;
-      const after=runningEntry(key);
-      if(after && (star?after.starred:after.pinned)===before)throw Error((star?marks?.stars:marks?.showcase)?.error() || 'The change was not saved');
-      return true;
-    }
-    // DOM controls are lent, not reimplemented: their original callbacks still belong to Programs.
-    function runningControls(key,place='menu',host=null) {
-      const entry=runningEntry(key);if(!entry?.core)return place==='menu'?[]:null;
-      if(place==='box')return selectBox(entry.core);
-      const controls=sealControl(entry.core,place==='line'?'line':'menu',undefined,false,host?.dataset.sealVia || SEAL_VIA);
-      return place==='line'?controls:[...controls,selectItem(entry.core,host)].filter(Boolean);
-    }
-    function runningSelection(host,keys=[],shown=true) {
-      const select=state.select,on=select.on && select.host===host && !state.archive;
-      if(on && !shown){if(state.actionMenu && select.bar?.contains(state.actionMenu.home))closeActionMenu();return {on};}
-      if(on){select.hostDrawn=new Set(keys.map(key=>runningEntry(key)?.core).filter(Boolean));paintSelectBar();}
-      return {on};
-    }
-    // @beacon[
-    //   id=opc-pane@recentItems,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Recently finished programs and freestanding workers forks and forklifts from the loaded tree, merged newest known activity first. Whole-tree spans ledger identities hover lines and card progress remain; programs also carry structured Reports items from the same card requests. The strip owns its window and count; History pauses it. No new read store poll or server source.,
-    // ]
-    function recentItems() {
-      const tree=state.tree;
-      if(sidebarOnly)return {schemaVersion:1,source:'unavailable',items:[]};
-      if(state.archive)return {schemaVersion:1,source:'history',items:[]};
-      if(!tree)return {schemaVersion:1,source:'loading',items:[]};
-      const items=recentPrograms().map(p=>{
-        const facts=p.facts,starts=p.members.map(m=>m.created).filter(v=>v>0),started=starts.length?Math.min(...starts):null;
-        return {key:p.key,kind:p.kind==='quick'?'quick':'full',name:p.title,handle:'[ap:'+p.core+']',endedAt:facts.activityAt,
-          ledger:{program:'[ap:'+p.core+']'},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,
-          progress:state.cards.progress.get(p.core) || null,reports:state.cards.reports?.get(p.core) || null,title:p.title,
-          lines:['[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.managerSession?' · from Manager-Session-'+p.managerSession:'')+' · '+p.count+' session'+(p.count===1?'':'s')+(p.conductorListed?'':' · Conductor not listed'),
-            ...turnTimes(facts.firstAt,facts.activityAt,facts.why).split('\n'),'Duration '+facts.durationLabel+' · started '+facts.ageLabel],
-          opens:'its Conductor'};
-      });
-      const now=Date.now()/1000;
-      for(const it of tree.forest?.top || []) {
-        if(activityOf(it.key).any)continue;
-        const section=forestSection(it);if(section===MANAGER_SECTION)continue;
-        const members=subtree(it),title=it.backend==='claude'?it.lin.title || it.row.title:it.row.title;
-        const facts=programFacts(members.map(n=>({backend:n.backend,row:n.row})),now,state.listWindowDays);
-        if(facts.activityAt===null)continue;
-        const kind=section===FORKLIFT_SECTION?'forklift':shortTitle(title).startsWith('🍴')?'fork':'quick-worker';
-        items.push({key:it.key,kind,name:nodeName(it),handle:treeHandle(it),busy:0,waiting:0,
-          ledger:{sessions:members.map(node=>node.id)},started:it.created || null,firstAt:facts.firstAt ?? (it.created || null),lastAt:facts.activityAt,endedAt:facts.activityAt,
-          title:nodeName(it),lines:stripRowLines(it),sessions:[],opens:'it'});
-      }
-      // The same no-lineage quick rows runningItems lists, using only the already loaded row.
-      for(const row of state.sidebarRoots || []) {
-        const key='r:'+identityOf(row);
-        if(activityOf(key).any || role(row)==='subagent' || groupOf(row)!==QUICK_SECTION)continue;
-        const ledgerId=isOpenCode(row)?row.id:typeof row.executionId==='string'?row.executionId:CLAUDE_UUID.test(row.uuid || '')?'cc-'+row.uuid:null;
-        const started=inventoryCreated(row) || null,facts=programFacts([{backend:isOpenCode(row)?'opencode':'claude',row}],now,state.listWindowDays);
-        if(facts.activityAt===null)continue;
-        items.push({key,kind:'quick-worker',name:displayName(row),handle:typeof row.socket==='string' && row.socket.trim()?row.socket.trim():null,busy:0,waiting:0,
-          ledger:{sessions:typeof ledgerId==='string' && ledgerId?[ledgerId]:[]},started,firstAt:facts.firstAt ?? started,lastAt:facts.activityAt,endedAt:facts.activityAt,
-          title:displayName(row),lines:[roleLabel(row),sessionStatus(row,false),...claudeTurnTimes(row).split('\n')],sessions:[],opens:'it'});
-      }
-      return {schemaVersion:1,source:'live',items:items.sort((a,b)=>b.endedAt-a.endedAt)};
-    }
-    // The loaded programs with nothing busy or waiting now, newest last activity first: the strip filters before its visible count; loadProgramProgress keeps its own request limit.
-    function recentPrograms() {
-      const tree=state.tree;if(!tree)return [];
-      return tree.programs.filter(p=>typeof p.facts?.activityAt==='number' && !activityOf(p.key).any).sort((a,b)=>b.facts.activityAt-a.facts.activityAt);
-    }
     function childButton(row,parent) {
       const tail=typeof row.title==='string' && row.title.includes(' ▸ ') ? row.title.slice(row.title.indexOf(' ▸ ')+3) : row.title;
       const type=row.agentType || String(tail || 'subagent').split(' · ')[0],desc=row.description || String(tail || '').split(' · ').slice(1).join(' · ');
@@ -2619,7 +2286,7 @@
       const facts=factsParts(row.turnFacts),levels=facts?.levels || [];
       const base=levels.length===1 && type.endsWith('-'+levels[0])?type.slice(0,-(levels[0].length+1)):type;
       const sub=facts?[desc?base:null,facts.models,levels.join(', ')].filter(Boolean).join(' · '):desc?type:'';
-      const button=element(sidebarOnly?'div':'button',undefined,sidebarOnly?'sidebar-child':undefined);button.type='button';button.append(element('span',desc || type,'child-title'));
+      const button=element('button');button.type='button';button.append(element('span',desc || type,'child-title'));
       if(sub)button.append(element('span',sub,'child-sub'));
       const times=rowTimes(row.turnFacts?.firstAt,row.turnFacts?.lastAt,claudeTurnTimes(row));
       if(times){times.classList.add('child-times');button.append(times);}
@@ -2629,7 +2296,7 @@
       button.dataset.anchor='a:'+identityOf(parent)+':'+(row.agentId || row.sessionRef);
       const star=sessionStar(button.children[0],starKey(row),button);
       // Native subagents have no children here: only their icon opens the desktop conversation.
-      if(!sidebarOnly)button.append(conversationChip(()=>{showPane('conversation');void browse(row);},isSelected(row)));
+      button.append(conversationChip(()=>{showPane('conversation');void browse(row);},isSelected(row)));
       const copy=element('span','⧉','session-copy');copy.title='Copy session ID';pressable(copy,()=>copyText(copy,row.uuid || row.agentId || row.sessionRef));
       button.append(overflowMenu([readable(row)?readChip(claudeOpen(row,desc || type)):null,star,noteButton(starKey(row),desc || type),copy],'Subagent actions','session-menu'));
       // Its note sits beside the row, never inside its button.
@@ -2668,7 +2335,7 @@
         archivedBackend:oc?'opencode':'claude',role:typeof row.role==='string'?row.role:null,displayRole:typeof row.displayRole==='string'?row.displayRole:null,
         roleSource:typeof row.roleSource==='string'?row.roleSource:null,ocRole:oc && typeof row.ocRole==='string'?row.ocRole:null,kind:typeof row.kind==='string'?row.kind:null};
     }
-    function readable(row) { return sidebarOnly && ref(row?.sessionRef) && Array.isArray(row.scopes) && !!row.scopes[0]?.scopeRef; }
+    function readable() { return false; }
     function pressable(node,action) {
       node.setAttribute('role','button');node.setAttribute('tabindex','0');
       node.onclick=event=>{event?.stopPropagation?.();return action();};
@@ -3043,9 +2710,13 @@
     //   comment=Shows one session or program for View: every-session filter, its own home (a freestanding forest is not a favorite-program entry) and actual Running now or Favorite programs section unfolded, ancestors opened and active-only/page limits bypassed, then scrolled and flashed without a glance or conversation change. Later inventory arrivals can complete the reveal within 20 s.,
     // ]
     function revealInList(key) {
+      if(v2ProgramsCtrl) {
+        if(doc.documentElement?.classList?.contains('hide-sidebar'))revealPane('sidebar');
+        return !!v2ProgramsCtrl.revealSession(key);
+      }
       if(typeof key!=='string' || !/^[sp]:/.test(key))return false;
       state.reveal={key,at:Date.now(),keys:new Set([key]),opened:false,done:false};
-      if(($('sessions-role').value || 'all')!=='all')$('sessions-role').value='all';
+      if($('sessions-role') && ($('sessions-role').value || 'all')!=='all')$('sessions-role').value='all';
       revealOpen();inventory(true);  // its redraw scrolls to the row once it is drawn (revealScroll)
       return state.reveal.done || revealScroll();
     }
@@ -3054,13 +2725,13 @@
     // position already worked out; a handle in the desktop conversation roots View at the turn it was tapped in; any
     // other handle here is a root from elsewhere.
     function originOf(handle,node) {
-      const where=sidebarOnly?'Programs':node?.closest?.('#history, #oc-header')?'the conversation':'the sidebar';
+      const where=node?.closest?.('#history, #oc-header')?'the conversation':'the sidebar';
       const anchor=node?.closest?.('[data-anchor]')?.dataset.anchor || '',key=handleKey(handle),tree=state.tree;
       const id=/^s:(.+?)(?::glance|:tele)?$/.exec(anchor)?.[1],it=id?tree?.byId.get(id):null;
       if(it && key && handleKey(String(treeHandle(it) || '').replace(/-\d{3}$/,''))===key)return {from:'programs',active:it.id,where,position:programPosition(handle,it.id)};
       const core=/^p:([A-Z0-9]{6})$/.exec(anchor)?.[1];
       if(core && key==='ap:'+core)return {from:'programs',active:null,where,position:programPosition(handle,null)};
-      const turn=sidebarOnly?null:turnAt(node);
+      const turn=turnAt(node);
       return turn?{from:'outside',where,turn}:{from:'outside',where};
     }
     // The conversation turn a handle was tapped in (the desktop's turnAt; the phone's is m.js's): this session, the row's
@@ -3147,7 +2818,7 @@
         frame._opcRefreshVisibility=true;frame.addEventListener?.('load',notify);
       }
       notify();
-      if(!on || was || sidebarOnly || !frame?.setAttribute)return;
+      if(!on || was || !frame?.setAttribute)return;
       if(!frame.getAttribute('src'))frame.src=(view?.opcSource?.frameUrl || globalThis.opcSource?.frameUrl)?.('/glimpse.html') ?? '/glimpse.html';
       else if(resume)void viewApi()?.resume?.();
     }
@@ -3155,10 +2826,10 @@
     //   id=opc-pane@desktopShowPane,
     //   slice_labels=opc-pane,opc-view,
     //   kind=ast,
-    //   comment=Shows the desktop View through its existing visibility owner and shared shown notification; first show loads glimpse.html and later show can resume changed history. openView suppresses duplicate resume; conversation and phone sidebar stay unchanged with no host-owned status observer.,
+    //   comment=Shows the desktop View through its existing visibility owner and shared shown notification; first show loads glimpse.html and later show can resume changed history. openView suppresses duplicate resume; conversation stays unchanged with no host-owned status observer.,
     // ]
     function showPane(pane,resume=true) {
-      if(sidebarOnly || !$('desktop-view') || !$('desktop-view-frame')?.setAttribute)return false;
+      if(!$('desktop-view') || !$('desktop-view-frame')?.setAttribute)return false;
       if(pane!=='view')return true;
       if(!resume)state.viewOn=true; // openView renders its own root: no resume on top of it
       if(viewShown())viewChanged(resume);else revealPane('view');
@@ -3174,7 +2845,7 @@
     //   comment=Desktop conversation and sidebar handle ingress: lazily load the shared View URL with its origin or pass it to the mounted controller then reveal that column without a second history resume. The shared controller owns the pending render and latest-reply fence; conversation and Send stay separate.,
     // ]
     function openView(handle,origin={from:'outside'}) {
-      const frame=$('desktop-view-frame');if(sidebarOnly || !frame?.setAttribute || !$('desktop-view'))return false;
+      const frame=$('desktop-view-frame');if(!frame?.setAttribute || !$('desktop-view'))return false;
       if(!frame.getAttribute('src')) {
         const query=new URLSearchParams({handle});
         for(const key of ['from','active','where'])if(typeof origin?.[key]==='string' && origin[key])query.set(key,origin[key]);
@@ -3220,17 +2891,8 @@
       const core=[listed,session.program,session.lineage?.program].find(v=>/^[A-Z0-9]{6}$/.test(v || ''));
       return core || null;
     }
-    // Phone /m Programs sidebar forwarder: the desktop ★ Starred panel is absorbed into V2 Rounds; /m keeps its own ★ tab.
-    // @beacon[
-    //   id=opc-pane@desktopOpenStars,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=On the phone's Programs page (sidebarOnly) the global menu asks /m for its Starred view. Desktop ★ Starred was absorbed into V2's unified Rounds pane.,
-    // ]
-    function openStars() {
-      if(sidebarOnly){try{view.parent?.opcStarredList?.('all');}catch(_){/* not this origin's page */}}
-      return false;
-    }
+    // Desktop ★ Starred panel is absorbed into V2's unified Rounds pane.
+    function openStars() { return false; }
     function lineageOpen(key,fallback) { return state.foldOpen.has(key)?state.foldOpen.get(key):state.lineageOpen.has(key)?state.lineageOpen.get(key):fallback; }
     // @beacon[
     //   id=opc-pane@programHeading,
@@ -3540,13 +3202,14 @@
     function programsShown(on) {
       if(typeof on==='boolean')state.programsPaneShown=on;
       const visible=state.programsPaneShown && !doc.hidden && !state.programsPageHidden;
+      if(v2ProgramsCtrl)v2ProgramsCtrl.setVisible(visible);
       if(visible===state.programsVisible)return;
       const was=state.programsVisible;state.programsVisible=visible;
       if(!visible){state.programsAwayAt=Date.now();return;}
       // Changes while it was off screen must not undo either the reset or a short trip's exact folds.
       state.autoSeen.clear();
       if(was===false && Date.now()-state.programsAwayAt>=PROGRAMS_AWAY_MS){
-        state.collapseSeeded.clear();state.treeCycle='collapsed';inventory(true);cycleLabel();
+        state.collapseSeeded.clear();state.treeCycle='collapsed';if($('sessions-list'))inventory(true);cycleLabel();
       }
       state.programsAwayAt=null;
     }
@@ -3611,7 +3274,7 @@
     }
     // The desktop ⊟ says what its next click does.
     function collapseLabel() {
-      const button=$('sessions-collapse');if(!button || sidebarOnly)return;
+      const button=$('sessions-collapse');if(!button)return;
       const collapse=treeExpanded();button.dataset.next=collapse?'collapse':'running';
       button.title=collapse?COLLAPSE_TITLE:'Open only what is busy or waiting: each running program and tree folds to its active and waiting sessions, and only the sections that draw them open';
       button.setAttribute('aria-label',collapse?'Collapse programs and home sections':'Show only running work');
@@ -3758,13 +3421,6 @@
     function glanceBox(id,who=null,large=false) {
       const claude=!id.startsWith('ses_'),g=state.glances.get(id) || {},d=g.data;
       const box=element('div',undefined,claude?'claude-glance':'oc-glance'),head=element('div',undefined,'glance-head');
-      // Phone: ⤢ Large (floated beside the head line) shows this glance as a large-type sheet; an open sheet follows this
-      // row's latest who (busy/idle, title).
-      if(sidebarOnly && !large) {
-        const big=element('span','⤢ Large','glance-large-open');big.title='Show this glance large: big bright text, every message whole';
-        big.setAttribute('aria-label',big.title);pressable(big,()=>openLargeGlance(id,who));box.append(big);
-        if(state.glanceLarge?.id===id){state.glanceLarge.who=who;Promise.resolve().then(()=>paintLargeGlance());}
-      }
       if(g.error)head.append(element('span',(claude?'Transcript unavailable: ':'OpenCode unavailable: ')+g.error+(d?' · showing the last glance':''),'glance-error'));
       else if(g.loading && !d)head.append(element('span','loading …'));
       const current=!claude && state.ocActivity?ocEvidence({id}):null;
@@ -3778,7 +3434,7 @@
         for(const m of d.messages) {
           const line=element('div',undefined,'glance-msg');line.dataset.role=m.role;
           line.append(element('span',(m.role==='user'?'prompt':m.role==='assistant'?'said':String(m.role))+(clock(m.time)?' · '+clock(m.time):''),'glance-who'),element('span',String(m.text),'glance-text'));
-          line.title=(Number.isSafeInteger(m.chars)?m.chars.toLocaleString('en-US')+' characters':'')+(String(m.text).endsWith('…')?(sidebarOnly?' (shortened here; Read conversation › shows it whole)':' (shortened here; click ▤ for the whole conversation)'):'');list.append(line);
+          line.title=(Number.isSafeInteger(m.chars)?m.chars.toLocaleString('en-US')+' characters':'')+(String(m.text).endsWith('…')?' (shortened here; click ▤ for the whole conversation)':'');list.append(line);
         }
         if(!d.messages.length)list.append(element('div','(no text messages yet)','glance-who'));
         if(d.partial)list.append(element('div','(any earlier ones lie further back than a glance reads)','glance-who'));
@@ -3788,15 +3444,11 @@
         for(const call of calls)box.append(glanceCall(call,busy && (current?Array.isArray(currentCalls) && currentCalls.length>0:currentCalls===null || currentCalls.length>0),current?.at ?? g.readAt,id,!!current));
         if(current?.toolStatus==='unavailable')box.append(element('div','Running tool details unavailable · busy/idle was read separately','glance-error'));
       }
-      if(!sidebarOnly && !claude)box.append(focusLine(id,d));
+      if(!claude)box.append(focusLine(id,d));
       const foot=element('div',undefined,'glance-foot'),copy=element('span','⧉','glance-copy'),refresh=element('button','refresh','link');
       copy.title='Copy '+id;copy.setAttribute('aria-label',claude?'Copy the session UUID':'Copy the OpenCode session id');pressable(copy,()=>copyText(copy,id));
       refresh.type='button';refresh.onclick=event=>{event?.stopPropagation?.();void loadGlance(id);};
-      // Phone: the whole conversation opens read-only in Chat; desktop: the row's ▤ icon opens it.
-      const read=!sidebarOnly?element('span','· whole conversation: click ▤','glance-who'):
-        claude?(who?.open?readChip(who.open,'Read conversation ›','glance-read'):null):
-        readChip({backend:'opencode',id,title:who?.title || d?.title || id,label:who?.label || 'OpenCode',program:who?.program || null,
-          kind:who?.kind || null,role:who?.role || null,ocRole:who?.ocRole || null,displayRole:who?.displayRole || null},'Read conversation ›','glance-read');
+      const read=element('span','· whole conversation: click ▤','glance-who');
       foot.append(element('span',id,'glance-id'),copy,refresh);if(read)foot.append(read);box.append(foot);
       if(read && large)read.addEventListener('click',closeLargeGlance); // off to Chat: the sheet is done
       return box;
@@ -4035,57 +3687,6 @@
     function unreadSig(row,oc) {
       return JSON.stringify(oc?[row.updatedAt,row.idleAt,row.busy===true]:[row.generation,row.fileEpoch,liveOf(row).last_activity_at,liveOf(row).state,row.turnFacts?.lastAt]);
     }
-    // The page around the phone's Programs frame: the pill of the Manager conversation its Chat shows ({key, total}).
-    function outerPill() {
-      try{return sidebarOnly && view.parent!==view?view.parent?.opcPillUnread?.() || null:null;}catch(_){return null;}
-    }
-    // One Rounds owner in Programs mode per Manager row's count (conversation-rounds.js), by its permanent key; the
-    // row object is refreshed on every count so a re-issued handle is read.
-    const rowsRounds=new Map();
-    function rowRounds(row,key,oc) {
-      let entry=rowsRounds.get(key);
-      if(!entry) {
-        const make=globalThis.opcConversationRounds?.createConversationRounds;if(!make)return null;  // without the module a row counts nothing, as the viewer's owner is then null
-        entry={row};
-        const scopeOf=()=>oc?null:(entry.row.scopes || []).find(s=>s.label==='main');
-        entry.owner=make({
-          descriptor:()=>({key:[key,'live','main'],projection:descriptorOf(oc?{...entry.row,backend:'opencode'}:entry.row),archive:null,manager:true}),
-          marks:()=>globalThis.opcMarks?.kind?.('round-reads') || null,
-          host:{readPage:async({fromSeq,fileEpoch,lean})=>{
-            const r=entry.row,scope=scopeOf();
-            if(!oc && (!ref(r.sessionRef) || !ref(scope?.scopeRef)))throw new Error('no conversation handle');
-            const q=oc?new URLSearchParams({id:r.id}):new URLSearchParams({sessionRef:r.sessionRef,scopeRef:scope.scopeRef});
-            if(fileEpoch)q.set('fileEpoch',fileEpoch);q.set('fromSeq',String(fromSeq));if(lean)q.set('lean','1');
-            const data=await json((oc?'/api/opencode/events?':'/api/claude/events?')+q);envelope(data,oc?'opencode':hostBackend(r));return data;},
-            validPage:(data,epoch)=>Array.isArray(data?.events) && (!epoch || data.fileEpoch===epoch) && (oc || data.sessionRef===entry.row.sessionRef && data.scopeRef===scopeOf()?.scopeRef),
-            changed:()=>inventory()}});
-        rowsRounds.set(key,entry);
-      }
-      entry.row=row;return entry.owner;
-    }
-    // @beacon[
-    //   id=opc-pane@unreadOf,
-    //   slice_labels=opc-pane,opc-rounds,
-    //   kind=ast,
-    //   comment=A Manager row's unread count (desktop sidebar and the phone's Programs alike; null = not known yet, 0 = none): the conversation on screen takes its own Rounds pill's total once that is complete (desktop state.pillUnread; the phone's Chat through opcPillUnread only while this row's own count is not complete); any other one its Rounds owner's total in Programs mode (rowRounds), recounted through the sidebar's detail slots when the owner says a count is due. Display only.,
-    // ]
-    function unreadOf(row,key,oc,nodes,active) {
-      if(!key)return null;
-      if(!sidebarOnly && state.pillUnread?.key===key && isSelected(row))return state.pillUnread.total;
-      const owner=rowRounds(row,key,oc);if(!owner)return null;
-      const total=owner.total(),sig=unreadSig(row,oc);
-      // The phone Chat's pill is taken only while this row's own count is not complete: it carries no completeness.
-      if(!total.complete){const outer=outerPill();if(outer?.key===key && Number.isSafeInteger(outer.total))return outer.total;}
-      if(owner.due({sig}))detailWant('unread:'+key,nodes,active,unreadActivity(row,oc) ?? row.createdAt ?? 0,()=>unreadRead(row,key,oc,sig));
-      return total.unread;
-    }
-    // @beacon[
-    //   id=opc-pane@unreadRead,
-    //   slice_labels=opc-pane,opc-rounds,
-    //   kind=ast,
-    //   comment=One Manager row's count: its Rounds owner's refresh (conversation-rounds.js: the round-reads peek, the zero shortcut, the whole outline with no page cap, the shared engine's unread).,
-    // ]
-    async function unreadRead(row,key,oc,sig) { return rowRounds(row,key,oc)?.refresh({sig,activity:unreadActivity(row,oc),epoch:oc?null:row.fileEpoch || null}); }
     // A Manager row's count beside its name: red, hidden at 0 and while not known yet.
     function unreadBadge(count) {
       if(!Number.isSafeInteger(count) || count<=0)return null;
@@ -4202,10 +3803,6 @@
       if(!block.children.length)return null;
       block.style.setProperty('--tele-cols',String(cols));
       block.title=teleText(entry,live);
-      if(sidebarOnly){
-        block.setAttribute('aria-expanded',String(state.teleOpen.has(sid)));
-        pressable(block,()=>{if(state.teleOpen.has(sid))state.teleOpen.delete(sid);else state.teleOpen.add(sid);inventory();});
-      }
       return block;
     }
     // @beacon[
@@ -4271,11 +3868,7 @@
       }
     }
     // Phone: the whole account under the row, opened by a tap on its telemetry.
-    function teleDetail(sid,busy) {
-      const entry=state.tele.get(sid);
-      if(!sidebarOnly || !entry || !state.teleOpen.has(sid))return null;
-      return element('div',teleText(entry,entry.segments.at(-1)?.live===true || busy),'tele-detail');
-    }
+    function teleDetail() { return null; }
     // A tree row's yellow ▸ children/descendants at the right end of its name line, just left of its controls: display only
     // (the row click opens them; on a desktop Manager, its ▸ chip), left out of ⧉'s copy; a row with nothing under it shows none.
     function kidsMark(it) {
@@ -4308,8 +3901,6 @@
       const recognised=background[0]?.recogniser,backgroundFlag=recognised && background.every(w=>w.recogniser===recognised)?recognised.flag:'waiting';
       item.classList.toggle('reveal-flash',flashing(it.key));
       const line=nameLine(roleName,handleName(nodeName(it),treeHandle(it)),waitText,blocking.length?(blocking.some(w=>w.recogniser.kind==='doorbell')?'🔔 Waiting on helper':'🗺️ Map refresh'):backgroundFlag,under);
-      // A root OpenCode Manager's unread rounds right after its name (unreadOf; hidden at 0).
-      const unread=unreadBadge(unreadOf(r,unreadKey(r,true),true,button,entry.any));if(unread)line.querySelector('.name-text')?.after(unread);
       const badge=rollupBadge(entry,{treeHidden,agentsHidden:false});if(badge)line.append(badge);button.append(line);
       const launch=launchLine(r.launchRow,roleName);if(launch)button.append(launch); // the role line, right under the name
       item.classList.toggle('in-active-program',!!crumb && it.home.active===true);
@@ -4343,9 +3934,8 @@
       if(it.note)button.append(element('span',it.note,'session-note'));
       if(crumb)button.append(element('span',crumb,'session-crumb'));
       // Only a Manager entry reverses the desktop click: never its forks, workers or subagents.
-      const managerClick=!sidebarOnly && roleName==='manager' && !r.parentId;
-      const how=sidebarOnly?(tap?'Tap to open or close the sessions it started; 💬 opens a glance.':'Tap for a glance under this row; its Read conversation › opens the whole conversation in Chat.'):
-        managerClick?managerClickHow(archived(r),!!tap):
+      const managerClick=roleName==='manager' && !r.parentId;
+      const how=managerClick?managerClickHow(archived(r),!!tap):
         'Click to open or close its immediate children (no action if it has none). ▤ opens its conversation'+(roleName==='manager'?' and selects the validated Manager for Send/Refine':' (view only)')+'; 💬 opens a quick glance under this row.';
       const title=()=>[ocTurnLine(r),r.title,r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,how].filter(Boolean).join('\n');
       button.title=title();
@@ -4353,29 +3943,18 @@
       button.onpointerenter=hover;button.onfocus=hover;
       detailWant('turn:'+r.id,button,entry.any,r.updatedAt || r.createdAt,()=>ocTurns(r).then(()=>{button.title=title();showTimes();}));
       const actions=element('span',undefined,'session-actions'),copy=element('span','⧉','session-copy');
-      copy.title=(sidebarOnly?'Copy session ID ':'Copy session summary · ')+r.id;copy.setAttribute('aria-label',sidebarOnly?'Copy session ID':'Copy session summary');
-      pressable(copy,()=>copyText(copy,sidebarOnly?r.id:sessionSummary(r.id,line,meta,tele)));actions.append(copy);
+      copy.title='Copy session summary · '+r.id;copy.setAttribute('aria-label','Copy session summary');
+      pressable(copy,()=>copyText(copy,sessionSummary(r.id,line,meta,tele)));actions.append(copy);
       const glanceChip=()=>{
         const chip=element('span','💬','oc-glance-chip');chip.title=(open?'Close':'Open')+' a glance at this OpenCode session';
         chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-expanded',String(open));pressable(chip,()=>void toggleGlance(r.id));return chip;
       };
-      if(sidebarOnly) {
-        // Phone: a row tap is a glance (or its tree, below); the glance's Read conversation › opens it in Chat.
-        button.setAttribute('aria-expanded',String(open));
-        button.onclick=()=>void toggleGlance(r.id);
-        item.append(button);
-        // Phone: a row with sessions under it opens or closes them; its glance moves to a small chip.
-        if(tap){button.onclick=tap.toggle;button.setAttribute('aria-expanded',String(tap.open));}
-        actions.append(readChip({backend:'opencode',id:r.id,title:r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode',program:sessionProgram(r),
-          kind:r.kind || null,role:typeof r.role==='string'?r.role:null,ocRole:roleName || null}));
-      } else {
-        // Desktop: row = children, ▤ = conversation/validated Manager target, 💬 = glance. A Manager entry: row = ▤, ▸ = children.
-        const selected=ocSelected(r.id),openConversation=()=>{showPane('conversation');void openOpenCode(r);};item.classList.toggle('selected',selected);
-        if(tap && !managerClick)button.setAttribute('aria-expanded',String(tap.open));
-        button.onclick=managerClick?()=>deliberateOpen(openConversation):()=>tap?.toggle();
-        actions.append(conversationChip(openConversation,selected,roleName==='manager'));
-        item.append(button);
-      }
+      // Desktop: row = children, ▤ = conversation/validated Manager target, 💬 = glance. A Manager entry: row = ▤, ▸ = children.
+      const selected=ocSelected(r.id),openConversation=()=>{showPane('conversation');void openOpenCode(r);};item.classList.toggle('selected',selected);
+      if(tap && !managerClick)button.setAttribute('aria-expanded',String(tap.open));
+      button.onclick=managerClick?()=>deliberateOpen(openConversation):()=>tap?.toggle();
+      actions.append(conversationChip(openConversation,selected,roleName==='manager'));
+      item.append(button);
       actions.append(glanceChip());if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);
       const pin=!crumb && it.home.forest && !it.parent?showcaseButton('session:opencode:'+r.id):null;if(pin)actions.append(pin);
       const star=sessionStar(line,'session:opencode:'+r.id,item);if(star)actions.append(star);
@@ -4482,8 +4061,9 @@
     //   comment=Rebuild shared sidebar trees with collapsed fresh-view defaults and shared family order, filters, marks, anchors and detail lanes. Favorite programs order by latest activity, full and quick together, unknown below; other sections keep their placement. The live Running filter shows only the existing Running now group, with the same placements and folds. While selecting (selectMode), each program section's heading gets Select all N shown over the program rows it draws, and the selection bar is repainted after the swap. An open actions menu holds background replacements even during its opening click: a viewport-fitted body portal can cause pointerleave before the click's list hint clears. Explicit actions and History authority stay unchanged.,
     // ]
     function inventory(now=false) {
+      if(!$('sessions-list') || !$('sessions-role'))return;
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
-      if(!sidebarOnly && !state.session)activity(); // the offer follows arriving inventories, even with Programs hidden
+      if(!state.session)activity(); // the offer follows arriving inventories, even with Programs hidden
       if(state.archive && ['showcase',RUNNING_FILTER,'seal:unfinished','seal:finished'].includes($('sessions-role').value))$('sessions-role').value='all';
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
       for(const row of state.inventory){const facts=state.claudeTurns.get(row.uuid);if(facts?.data && facts.generation===row.generation)row.turnFacts=facts.data;}
@@ -4516,7 +4096,7 @@
       for(const p of tree.programs){p.live=p.members.some(memberLive);p.active=activityOf(p.key).any;}
       // Fresh-load/reset bookkeeping, not visit history: seed each key once as asynchronous inventories arrive.
       // A row opened while a later page is loading is never closed again by that page.
-      foldTree(true,sidebarOnly,{render:false,unseen:state.collapseSeeded});
+      foldTree(true,false,{render:false,unseen:state.collapseSeeded});
       if(state.reveal && !state.reveal.opened && Date.now()-state.reveal.at<REVEAL_MS)revealOpen();
       renderChildren();
       if(state.renaming){state.inventoryDirty=true;return;} // never rebuild the DOM under a rename in progress
@@ -4623,12 +4203,12 @@
         const entry=activityOf(activityKey),kids=nested.get(key) || [],cached=state.childCache.get(key),wantAll=state.nativeAll.has(key),allNative=wantAll && cached?.all;
         const nativeKids=allNative?[...cached.rows,...kids,...(isWatched?state.children:[])]:isWatched && state.childLoaded?state.children:[...(cached?.rows || []),...kids];
         const canExpand=role(row)!=='subagent' && nativeKids.length>0;
-        const expanded=!!canExpand && (!sidebarOnly && tap?tap.open:isWatched?!state.collapsed.has(key):state.expanded.has(key));
+        const expanded=!!canExpand && (tap?tap.open:isWatched?!state.collapsed.has(key):state.expanded.has(key));
         item.classList.toggle('selected',isSelected(row));item.classList.toggle('live',writable(row));item.classList.toggle('active',entry.own==='busy');
         item.classList.toggle('in-active-program',inActive);
-        const open=element(sidebarOnly?'div':'button',undefined,'session-open');open.type='button';
+        const open=element('button',undefined,'session-open');open.type='button';
         // Only a Manager entry reverses the desktop click: never its forks, workers or subagents.
-        const managerClick=!sidebarOnly && realRole(row)==='manager' && role(row)!=='subagent' && !node?.parent,openConversation=()=>{showPane('conversation');void browse(row);};
+        const managerClick=realRole(row)==='manager' && role(row)!=='subagent' && !node?.parent,openConversation=()=>{showPane('conversation');void browse(row);};
         item.classList.toggle('reveal-flash',flashing(activityKey));
         const name=handleName(node?nodeName(node):displayName(row),node?treeHandle(node):typeof row.socket==='string'?row.socket.trim():null),background=backgroundCount(row);
         const waits=entry.own==='waiting'?waitsOf(row):[],recogniser=waits[0]?.recogniser;
@@ -4647,8 +4227,6 @@
           (background===null?'its background tasks complete':'one of its '+background+' background task'+(background===1?'':'s')+' completes')+'.'+
           (waitLines.length?'\n'+waitLines.join('\n'):''):null;
         const line=nameLine(realRole(row),name,waiting,waitingText,under),halted=haltOf(row);
-        // A Manager conversation's unread rounds right after its name (unreadOf; none on any other row, hidden at 0).
-        const unread=unreadBadge(unreadOf(row,unreadKey(row),false,open,entry.any));if(unread)line.querySelector('.name-text')?.after(unread);
         // A Claude Manager's context gauge replaces the green live dot (CSS drops the dot for .has-gauge).
         if(!isOpenCode(row) && row.source==='host' && role(row)==='manager'){line.append(managerGauge(row));item.classList.add('has-gauge');}
         // ⛔ a usage-limit halt (haltOf): the whole line on hover and in its glance.
@@ -4690,29 +4268,28 @@
         if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));
         open.title=[halted?.line,claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note,hostActivityFailure(row)?'Activity last known: '+hostActivityFailure(row):null].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.dataset.anchor=activityKey;
-        if(sidebarOnly)open.setAttribute('aria-pressed',String(isSelected(row)));item.append(open);
+        item.append(open);
         const noteTitle=node?nodeName(node):displayName(row),note=noteBlock(starKey(row),activityKey,noteTitle);if(note)item.append(note);
         const star=sessionStar(line,starKey(row),item);
         const visualPin=!crumb && (!node || node.home.forest && !node.parent)?showcaseButton(starKey(row)):null;
         const links=waitLinks(waits);if(links)item.append(links);
         const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
         const actions=element('span',undefined,'session-actions');
-        if(readable(row))actions.append(readChip(claudeOpen(row,displayName(row))));
         if(star)actions.append(star);
         const noteEdit=noteButton(starKey(row),noteTitle);if(noteEdit)actions.append(noteEdit);
-        if(!state.archive && !archived(row) && !sidebarOnly && role(row)!=='subagent' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.uuid || '')) {
+        if(!state.archive && !archived(row) && role(row)!=='subagent' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.uuid || '')) {
           const pencil=element('span','✎','session-rename');pencil.title='Rename this session (display name only; an empty name restores the automatic one)';
           pencil.setAttribute('aria-label','Rename session');pressable(pencil,()=>startRename(row,open));actions.append(pencil);
         }
-        if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title=(sidebarOnly?'Copy session UUID ':'Copy session summary · ')+row.uuid;copy.setAttribute('aria-label',sidebarOnly?'Copy session UUID':'Copy session summary');pressable(copy,()=>copyText(copy,sidebarOnly?row.uuid:sessionSummary(row.uuid,line,meta,tele)));actions.append(copy);}
-        if(!sidebarOnly)actions.append(conversationChip(openConversation,isSelected(row),role(row)==='manager'));
+        if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session summary · '+row.uuid;copy.setAttribute('aria-label','Copy session summary');pressable(copy,()=>copyText(copy,sessionSummary(row.uuid,line,meta,tele)));actions.append(copy);}
+        actions.append(conversationChip(openConversation,isSelected(row),role(row)==='manager'));
         if(twin) {
           const link=element('span','↳ its native transcript','session-twin');link.title='The same conversation as Claude Code stored it (may hold history from before the host owned it). View only.';
-          link.setAttribute('aria-pressed',String(isSelected(twin)));if(!sidebarOnly)pressable(link,()=>{showPane('conversation');void browse(twin);});item.append(link);
+          link.setAttribute('aria-pressed',String(isSelected(twin)));pressable(link,()=>{showPane('conversation');void browse(twin);});item.append(link);
         }
-        // Its glance (toggleGlance), as on an OpenCode row: the 💬 chip, or on the phone a tap on a row with nothing under it.
+        // Its glance (toggleGlance), as on an OpenCode row: the 💬 chip.
         const glanceId=role(row)!=='subagent' && CLAUDE_UUID.test(row.uuid || '')?row.uuid:null,glancing=!!glanceId && state.glances.has(glanceId);
-        const glanceTap=!!glanceId && sidebarOnly && !(tap || canExpand);item.classList.toggle('glancing',glancing);
+        item.classList.toggle('glancing',glancing);
         if(glanceId) {
           const chip=element('span','💬','session-glance-chip');chip.title=(glancing?'Close':'Open')+' a glance at this session: its latest messages and tool call';
           chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-expanded',String(glancing));pressable(chip,()=>void toggleGlance(glanceId,row.cwd || null));
@@ -4724,7 +4301,7 @@
         if(managerClick && (tap || canExpand))actions.append(managerFoldChip(tap?tap.open:expanded,tap?tap.toggle:toggleNative));
         if(actions.children.length)item.append(actions);
         if(glancing) {
-          const glance=glanceBox(glanceId,{title:name,label:ROLE_BADGE[realRole(row)] || 'Session',activity:entry.own,open:readable(row)?claudeOpen(row,displayName(row)):null,halt:halted?.line || null});
+          const glance=glanceBox(glanceId,{title:name,label:ROLE_BADGE[realRole(row)] || 'Session',activity:entry.own,open:null,halt:halted?.line || null});
           glance.dataset.anchor=activityKey+':glance';item.append(glance);
         }
         function toggleNative(mode=null) {
@@ -4743,21 +4320,12 @@
         if(managerClick) {
           open.onclick=()=>deliberateOpen(openConversation);
           open.title+='\n'+managerClickHow(archived(row),!!(tap || canExpand));
-        } else if(!sidebarOnly) {
+        } else {
           open.onclick=()=>{if(tap)tap.toggle();else if(canExpand)toggleNative();};
           if(tap || canExpand)open.setAttribute('aria-expanded',String(tap?tap.open:expanded));
           open.title+='\nClick to open or close its immediate children (no action if it has none). ▤ opens the conversation; 💬 opens a glance.';
         }
-        // Phone: the whole row opens or closes what is under it (its tree first, else its native subagents, else its glance).
-        if(sidebarOnly && (tap || canExpand)){pressable(open,tap?tap.toggle:toggleNative);open.setAttribute('aria-expanded',String(tap?tap.open:expanded));}
-        else if(glanceTap){pressable(open,()=>void toggleGlance(glanceId,row.cwd || null));open.setAttribute('aria-expanded',String(glancing));}
         if(canExpand) {
-          if(sidebarOnly) {
-            const known=new Set(nativeKids.map(r=>r.sessionRef)).size;
-            const toggle=element('span',expanded?'▾':'▸','session-toggle');toggle.title=(expanded?'Hide':'Show')+' native subagents';
-            toggle.setAttribute('aria-expanded',String(expanded));if(known)toggle.title+=' ('+known+')';
-            pressable(toggle,toggleNative);item.append(toggle);
-          }
           if(expanded && isWatched && state.childLoaded && block && !allNative){block.hidden=false;delete block.dataset.detached;item.append(block);placed=true;}
           else if(expanded) {
             const box=element('div',undefined,'session-children'),list=element('div',undefined,'child-list'),seen=new Set();
@@ -4768,7 +4336,7 @@
           }
         }
         // A discovery error must not force known children back open after a desktop row click.
-        if(isWatched && state.childError && !placed && block && (sidebarOnly || !canExpand || expanded)){block.hidden=false;delete block.dataset.detached;item.append(block);placed=true;}
+        if(isWatched && state.childError && !placed && block && (!canExpand || expanded)){block.hidden=false;delete block.dataset.detached;item.append(block);placed=true;}
         shown++;
         return item;
       }
@@ -4780,10 +4348,6 @@
           fold:()=>foldSubtree(it,entry,open?false:minimalOpen),expand:()=>foldSubtree(it,entry,true)}:null;
         if(kids.length) {
           state.treeDefaults.set(it.key,true);
-          if(sidebarOnly) {
-            const toggle=element('span',open?'▾':'▸','tree-toggle');toggle.title=(open?'Hide':'Show')+' the '+kids.length+' session'+(kids.length===1?'':'s')+' it started';
-            toggle.setAttribute('aria-expanded',String(open));pressable(toggle,tap.toggle);box.append(toggle);
-          }
         }
         const mark=kidsMark(it);
         box.append(it.backend==='claude'?item(it.row,{node:it,treeHidden:!!kids.length && !open,tap,under:mark,foldEntry:entry}):(shown++,ocItem(it,null,!!kids.length && !open,tap,mark)));
@@ -4827,14 +4391,6 @@
           box.classList.toggle('program-selected',state.select.cores.has(p.core));sectionCores.get(groupKey)?.push(p.core);}
         if(Object.hasOwn(state.bookmarks,'program:'+p.core)){const mark=element('span','🔖','program-bookmark-mark');
           mark.title='Bookmarked program · Remove bookmark in ⋯';mark.setAttribute('aria-label','Bookmarked program');title.append(mark);}
-        const reports=state.cards.reports ? state.cards.reports.get(p.core) : state.cards.byCore.get(p.core)?.reports?.items;
-        if(reports?.length) {
-          const button=cardButton('📑','program-reports-open',()=>programReports(reports,button));let timer;
-          button.title='HTML reports';button.setAttribute('aria-label','HTML reports for '+p.title);
-          button.setAttribute('aria-haspopup','dialog');button.setAttribute('aria-expanded','false');
-          button.onpointerenter=event=>{if(event.pointerType==='mouse')timer=setTimeout(()=>programReports(reports,button),120);};
-          button.onpointerleave=()=>clearTimeout(timer);button.onpointerdown=()=>clearTimeout(timer);title.append(button);
-        }
         const badge=rollupBadge(activityOf(p.key),{treeHidden:!open,agentsHidden:false});if(badge)title.append(badge);
         // The same scoped owner as the session controls: ◉ is always minimal, ⊟ closes everything,
         // and ⊞ explicitly opens every descendant and quiet bar. Auto remains program-only.
@@ -5000,7 +4556,6 @@
       }
       // The rows being read keep their place on screen across the swap (listAnchor), whatever moved above them.
       $('sessions-pinned').replaceChildren(pinned);$('sessions-pinned').hidden=!$('sessions-pinned').children.length;
-      paintPinnedFold(pinnedEntries); // before the telemetry fit and the detail reads measure the rows it may hide
       const nativeHistory=$('sessions-native-history');if(nativeHistory)nativeHistory.hidden=narrowed;
       const standingAgents=$('standing-agents');if(standingAgents)standingAgents.hidden=runningOnly;
       $('sessions-list').replaceChildren(fragment);
@@ -5555,7 +5110,7 @@
     //   comment=An archived tool call's ↳ child link: the press takes a selection intent and one GET /api/history/sessions?keys= for that archived key, then the child opens read-only in the same viewer (browse) under that same intent. An answer the press no longer owns returns silently before any notice, and the notice line speaks only while the press is current; a key the archive does not hold says so in the notice line, and nothing live is read.,
     // ]
     async function openArchived(key,{intent=null}={}) {
-      if(sidebarOnly || !HISTORY_KEY.test(key || ''))return;
+      if(!HISTORY_KEY.test(key || ''))return;
       try {
         const data=await json('/api/history/sessions?'+new URLSearchParams({keys:key}),{},Infinity);
         if(intent && !selection.current(intent))return;
@@ -5655,7 +5210,6 @@
     //   comment=The desktop OpenCode entry point: pass the caller's selection intent and read-only policy through both live and History browse paths. A genuine root Manager is GET-validated alongside history; read-only Shows never auto-target. History uses its archived reader, never validation. The phone's sidebar-only page never opens one here.,
     // ]
     async function openOpenCode(rowOrId,{readOnly=false,intent=null}={}) {
-      if(sidebarOnly)return;
       if(archived(rowOrId))return browse(historySession(rowOrId),null,null,{readOnly,intent}); // a 📦 History row: read-only, never /api/opencode/manager
       let session;
       try{session=openCodeSession(rowOrId);}catch(e){notice('Cannot open that OpenCode conversation: '+e.message,true);return;}
@@ -5693,7 +5247,7 @@
     //   comment=Updates direct-mounted V2 Rounds pane visibility on desktop pane toggles (zero iframe, zero V1 rounds outline work).,
     // ]
     function roundsHost() {
-      const on=!!parentEditor && !sidebarOnly && !!doc.documentElement?.classList?.contains('rounds-on');
+      const on=!!parentEditor && !!doc.documentElement?.classList?.contains('rounds-on');
       if(v2Direct) {
         if(v2RoundsCtrl)v2RoundsCtrl.setVisible(on);
         if(on)syncV2Selection();
@@ -5707,7 +5261,7 @@
     //   comment=Desktop tool-pane auto-clear: a held call belongs to the conversation it was inspected in, so once a different conversation shows (identityOf: re-opening or reconnecting the same one never clears) its mailbox selection is compare-and-cleared, which empties the pane in every tab; a newer click or a restart is never touched. This tab's own clicks are known exactly (state.held, kept across a reload); a call the pane holds from elsewhere (the CodeNomad extension, another tab) is judged by its own session: OpenCode by its ses_ id, Claude only against an OpenCode or History conversation.,
     // ]
     function leaveHeld() {
-      if(sidebarOnly || !state.session)return;
+      if(!state.session)return;
       const here=identityOf(state.session),own=state.held,gone=[];
       if(own && own.conversation!==here){gone.push(own);holdIn(null);}
       let pane=null;try{pane=doc.defaultView?.parent?.opcToolInspector?.held?.() || null;}catch(_){pane=null;}
@@ -5916,7 +5470,6 @@
       }
     }
     function syncCards(force=false) {
-      if(sidebarOnly)return;
       const ids=wantedCardIds(), key=ids.join(',');
       if(!state.cardsActive) { state.cardsIdsKey=key; return; }
       if(!force && key===state.cardsIdsKey && (state.cardsAbort || state.cardsTimer || !ids.length))return;
@@ -5927,7 +5480,6 @@
       if(ids.length)void cardsLoop(state.cardsLoopGen,ids);
     }
     function startCards() {
-      if(sidebarOnly)return;
       if(state.cardsActive){syncCards();return;}
       state.cardsActive=true;
       syncCards(true);
@@ -6030,19 +5582,17 @@
     }
     // @beacon[
     //   id=opc-pane@wireHistory,
-    //   slice_labels=opc-pane,
+    //   slice_labels=opc-pane,opc-v2,opc-v2-programs,
     //   kind=ast,
-    //   comment=Connects the desktop Programs sidebar controls, split dividers, editor message bridge, and wireV2Direct direct-mounted V2 Conversation and Rounds controllers (plus m-programs.html sidebarOnly mode) with zero dead V1 conversation/rounds DOM wiring.,
+    //   comment=Connects the desktop split dividers, editor message bridge, and wireV2Direct direct-mounted V2 Programs, Conversation, and Rounds controllers with zero dead V1 conversation/rounds/programs DOM wiring.,
     // ]
     function wire() {
       programsShown();
       doc.addEventListener?.('visibilitychange',()=>{programsShown();if(!doc.hidden && state.cardsActive)syncCards();});
       view?.addEventListener?.('pagehide',()=>{state.programsPageHidden=true;programsShown();stopCards();});
-      view?.addEventListener?.('pageshow',()=>{state.programsPageHidden=false;programsShown();if(!sidebarOnly)startCards();});
-      // The phone holds placements only for a real mouse: a touch pointer "leaves" on every lift,
-      // and rebuilding the list there replaced the row iOS was about to click (taps did nothing).
+      view?.addEventListener?.('pageshow',()=>{state.programsPageHidden=false;programsShown();if(!$('v2-programs-host'))startCards();});
       teleKey();
-      const hover=on=>event=>{if(!sidebarOnly || event?.pointerType==='mouse')setSidebarHover(on);};
+      const hover=on=>()=>{setSidebarHover(on);};
       $('sessions-scroll')?.addEventListener?.('pointerenter',hover(true));
       $('sessions-scroll')?.addEventListener?.('pointerleave',hover(false));
       // The list's own scroll anchoring (listAnchor): remembered on every scroll, background redraws held back
@@ -6098,43 +5648,31 @@
       if(childControls.refresh)childControls.refresh.onclick=event=>{event?.stopPropagation?.();state.childPaged=false;void children();};
       if(childControls.more)childControls.more.onclick=event=>{event?.stopPropagation?.();void children(state.childNext);};
       // ⟳ reads the list's own source again: 📦 History from its first page, the live list as before.
-      $('sessions-refresh').onclick=()=>{if(state.archive){useSource(true);void historyPage();return;}void list();void ocList();void pollOpenCodeActivity(true);};
+      if($('sessions-refresh'))$('sessions-refresh').onclick=()=>{if(state.archive){useSource(true);void historyPage();return;}void list();void ocList();void pollOpenCodeActivity(true);};
       if($('sessions-actions')){
         const cards=cardButton('📇','program-cards-open',()=>openProgramCards());cards.dataset.menuLabel='Favorite program cards';
-        $('sessions-refresh').dataset.menuLabel='Refresh the session list';
+        if($('sessions-refresh'))$('sessions-refresh').dataset.menuLabel='Refresh the session list';
         // ☑ Select programs: selection mode (selectMode), live list only; paintSelectBar keeps its words and hides it in History.
         const choose=cardButton('☑','sessions-select-mode',()=>selectMode(!state.select.on));choose.id='sessions-select-mode';
         choose.title='Select several programs, then apply one action (Unstar, Pin, Seal, Seal and accept …) to all of them';
-        const menuItems=[$('sessions-refresh'),cards,choose];
-        // On phone /m (sidebarOnly), keep ★ Starred in the Programs actions menu; desktop ★ Starred lives in V2 Rounds.
-        if(sidebarOnly){
-          const stars=cardButton('★','item-stars-open',()=>openStars());stars.dataset.menuLabel='★ Starred messages and tool calls';stars.hidden=true;
-          menuItems.push(stars);
-        }
+        const menuItems=[$('sessions-refresh'),cards,choose].filter(Boolean);
         $('sessions-actions').append(overflowMenu(menuItems,'Programs actions','global-menu'));
         paintSelectBar();
       }
-      if(sidebarOnly)void globalThis.opcItemStars?.ready.then(ok=>{for(const node of doc.querySelectorAll('.item-stars-open'))node.hidden=!ok;});
       $('sessions-load-history')?.addEventListener?.('click',()=>void list(true));
       $('sessions-native-history')?.addEventListener?.('toggle',()=>{if($('sessions-native-history').open && !state.nativeHistoryLoaded && !state.inventoryBusy)void list(true);});
-      compactHeader(!sidebarOnly && storedOpen(COMPACT_HEADER));
+      compactHeader(storedOpen(COMPACT_HEADER));
       if($('sessions-compact-header'))$('sessions-compact-header').onclick=()=>{
         const next=$('sessions-compact-header').getAttribute('aria-pressed')!=='true';
-        if(sidebarOnly && view?.parent!==view && typeof view?.parent?.opcProgramsMaximized==='function')view.parent.opcProgramsMaximized(next);
-        else compactHeader(next,true);
+        compactHeader(next,true);
       };
       if($('sessions-collapse')){$('sessions-collapse').onclick=()=>foldTree(treeExpanded(),false);collapseLabel();}
-      if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
       if($('sessions-favorites')){$('sessions-favorites').onclick=()=>foldFavorites();favoritesLabel();}
-      if(sidebarOnly && $('sessions-pinned-fold'))$('sessions-pinned-fold').onclick=togglePinned;
       sideDivider();sideDivider(COLUMNS.view);sideDivider(COLUMNS.rounds);
       // Choosing a live seal filter reads the latest status scan once (loadSealScan); a change drops an open Seal all preview.
-      $('sessions-role').onchange=()=>{state.seals.preview=null;if(!state.archive && ['seal:unfinished','seal:finished','seal:sealed'].includes($('sessions-role').value))void loadSealScan();inventory();};
+      if($('sessions-role'))$('sessions-role').onchange=()=>{state.seals.preview=null;if(!state.archive && ['seal:unfinished','seal:finished','seal:sealed'].includes($('sessions-role').value))void loadSealScan();inventory();};
       if($('sessions-view')){$('sessions-view').value=setView();$('sessions-view').onchange=()=>void setView($('sessions-view').value);}
-      // The phone's outdoor glare mode (glare.js) resizes the rows' text: redraw at once, so their telemetry is fitted again.
-      if(sidebarOnly)view?.addEventListener?.('opc-glare',()=>inventory(true));
-      setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))tickGlanceTimes();},1000);
-      if(sidebarOnly)return; // This page is the existing sidebar, not a second conversation/editor.
+      if($('sessions-list'))setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))tickGlanceTimes();},1000);
       // 📄 View on a page on its own (inside the editor its header's pane toggles do this, and the button is not shown).
       if($('pane-view'))$('pane-view').onclick=()=>{if(!viewShown())return void showPane('view');doc.documentElement.classList.remove('view-on');viewChanged();};
             try{if(typeof BroadcastChannel==='function'){state.channel=new BroadcastChannel('pane-target-v1');state.channel.onmessage=targetMessage;}}catch(_){/* visible failure on deliberate action */}
@@ -6148,13 +5686,15 @@
       view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 &&
         event.data?.type==='browse-opencode' && typeof event.data.sessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(event.data.sessionId)){showPane('conversation');void openOpenCode(event.data.sessionId);}});
       activity();wireV2Direct();
-      // Observe selected/watched-parent mark inputs between list reads; every rebuild derives
-      // all sidebar marks from a fresh activity map, never from streamed activity or an age guess.
-      setInterval(()=>{
-        if(doc.hidden || !state.session)return;
-        const marks=JSON.stringify([activeNow(state.session),backgroundCount(state.session),[...runningAgents(state.childParent || state.session)]]);
-        if(marks!==state.sidebarMarks){state.sidebarMarks=marks;inventory();renderChildren();}
-      },2000);
+      if($('sessions-list')) {
+        // Observe selected/watched-parent mark inputs between list reads; every rebuild derives
+        // all sidebar marks from a fresh activity map, never from streamed activity or an age guess.
+        setInterval(()=>{
+          if(doc.hidden || !state.session)return;
+          const marks=JSON.stringify([activeNow(state.session),backgroundCount(state.session),[...runningAgents(state.childParent || state.session)]]);
+          if(marks!==state.sidebarMarks){state.sidebarMarks=marks;inventory();renderChildren();}
+        },2000);
+      }
     }
     function v2CanonicalId(session) {
       if(!session)return null;
@@ -6171,18 +5711,13 @@
       if(typeof session.uuid==='string' && session.uuid)return 'cc-'+session.uuid;
       return null;
     }
-    function postToV2Frame(frameId, msg) {
-      const frame=$(frameId);
-      if(!frame?.getAttribute?.('src'))return;
-      try { frame.contentWindow?.postMessage({schemaVersion:1,...msg}, origin); } catch(_) {}
-    }
     function syncV2Selection(explicitId=null) {
       const sid=explicitId || v2CanonicalId(state.session);
       if(!sid)return;
       state.v2SelectedId=sid;
+      if(v2ProgramsCtrl)v2ProgramsCtrl.setActiveSession(sid);
       if(v2ConvCtrl)v2ConvCtrl.setSession(sid);
       if(v2RoundsCtrl)v2RoundsCtrl.setSession(sid);
-      postToV2Frame('v2-programs-frame',{type:'v2-active-session',sessionId:sid});
     }
     function v2SubjectToItemKey(subject) {
       if(typeof subject!=='string' || !subject.startsWith('turn:'))return null;
@@ -6348,17 +5883,18 @@
     }
     // @beacon[
     //   id=opc-v2@wireV2Direct,
-    //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,opc-v2-conversation,opc-v2-rounds,
+    //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,opc-v2-programs,opc-v2-conversation,opc-v2-rounds,
     //   kind=ast,
-    //   comment=Direct-mounts shared V2 Conversation and unified Rounds+Starred modules into desktop #v2-conv-host and #v2-rounds-host (zero iframes) sharing one opcV2Marks client, wires desktop callbacks (onInspectTool, onEditNote -> opcNoteEditor, onReply -> reply.js, onReadAloud -> read-aloud.js, onOpenView -> View, onSelectSession -> Dictation target sync, onNewSession -> V1 dialog overlay), handles :9912-down HTTP 503 bootstrap recovery via /api/v2/health retry + dynamic asset injection, and preserves desktop's narrow #v2-programs-toggle/#v2-programs-frame bridge until Stage B.,
+    //   comment=Direct-mounts shared V2 Programs, Conversation, and unified Rounds+Starred modules into desktop #v2-programs-host, #v2-conv-host, and #v2-rounds-host (zero iframes, zero V1/V2 toggle) sharing one opcV2Marks client, wires desktop callbacks (onInspectTool, onEditNote -> opcNoteEditor, onReply -> reply.js, onReadAloud -> read-aloud.js, onOpenView/onOpenProgram/onOpenReport -> View, onSelectSession -> Dictation target sync, onNewSession -> V1 dialog overlay), and handles :9912-down HTTP 503 bootstrap recovery via /api/v2/health retry + dynamic asset injection.,
     // ]
     function wireV2Direct() {
-      const convHost=$('v2-conv-host'), roundsHostEl=$('v2-rounds-host');
+      const programsHost=$('v2-programs-host'), convHost=$('v2-conv-host'), roundsHostEl=$('v2-rounds-host');
       const roundsPaneVisible=()=>!parentEditor || !!doc.documentElement?.classList?.contains('rounds-on');
+      const programsPaneVisible=()=>!parentEditor || !doc.documentElement?.classList?.contains('hide-sidebar');
 
       const showBootUnavailable=(msg)=>{
         const textMsg=msg || 'Manager App V2 unavailable (restarting?) — retrying…';
-        for(const host of [convHost,roundsHostEl]) {
+        for(const host of [programsHost,convHost,roundsHostEl]) {
           if(!host)continue;
           let box=host.querySelector('.v2-boot-unavail');
           if(!box){box=doc.createElement('div');box.className='v2-boot-unavail';box.setAttribute('role','status');host.replaceChildren(box);}
@@ -6384,16 +5920,41 @@
         (doc.head || doc.documentElement).append(link);
       };
 
+      const openNewDialog=kind=>{
+        const btn=$(kind==='sub'?'history-new-sub':'history-new-manager');
+        if(btn && typeof btn.onclick==='function')btn.click();
+        else v2ConvCtrl?.setStatus('New session controls require the Manager App editor (:9911).');
+      };
+
       const mountDirectModules=()=>{
         if(!v2Direct || !globalThis.opcV2Marks || !globalThis.opcV2Conversation || !globalThis.opcV2Rounds)return false;
+        if(programsHost && !globalThis.opcV2Programs)return false;
         if(v2BootTimer){clearInterval(v2BootTimer);v2BootTimer=null;}
         if(!v2MarksClient) {
           v2MarksClient=globalThis.opcV2Marks.createMarksClient({doc});
-          v2MarksClient.subscribe(ev=>{
-            if(ev.type==='marks') {
-              postToV2Frame('v2-programs-frame',{type:'v2-marks-changed',sessionId:state.v2SelectedId || null});
-            }
+        }
+        if(programsHost && !v2ProgramsCtrl && globalThis.opcV2Programs) {
+          programsHost.replaceChildren();
+          v2ProgramsCtrl=globalThis.opcV2Programs.mountV2Programs(programsHost,{
+            marksClient:v2MarksClient,
+            mode:'desktop',
+            sessionId:state.v2SelectedId || v2CanonicalId(state.session) || null,
+            visible:programsPaneVisible(),
+            showPasteForm:false,
+            showNewButtons:true,
+            callbacks:{
+              onSelectSession:sid=>void selectFromV2(sid),
+              onNewSession:openNewDialog,
+              onOpenProgram:handle=>openView(handle,{from:'programs'}),
+              onOpenReport:report=>{
+                if(report?.report_ap)openView(report.report_ap,{from:'programs'});
+              },
+              onEditNote:desktopV2EditNote,
+              onReadAloud:globalThis.opcReadAloud?.open?desktopV2ReadAloud:null,
+              onOpenView:(handle,orig)=>openView(handle,orig || {from:'programs'}),
+            },
           });
+          void v2MarksClient.fetchManagers(true).catch(()=>{});
         }
         if(convHost && !v2ConvCtrl) {
           convHost.replaceChildren();
@@ -6406,11 +5967,7 @@
             showRoundsToggle:false,
             callbacks:{
               onSelectSession:sid=>void selectFromV2(sid),
-              onNewSession:kind=>{
-                const btn=$(kind==='sub'?'history-new-sub':'history-new-manager');
-                if(btn && typeof btn.onclick==='function')btn.click();
-                else v2ConvCtrl?.setStatus('New session controls require the Manager App editor (:9911).');
-              },
+              onNewSession:openNewDialog,
               onInspectTool:desktopV2InspectTool,
               onEditNote:desktopV2EditNote,
               onReply:replyView()?desktopV2Reply:null,
@@ -6457,7 +6014,7 @@
               loadingAssets=true;
               ensureV2Stylesheet();
               const bust='?r='+Date.now();
-              for(const path of ['/v2/markdown.js','/v2/v2-marks-client.js','/v2/v2-conversation-core.js','/v2/v2-rounds-pane.js']) {
+              for(const path of ['/v2/markdown.js','/v2/v2-marks-client.js','/v2/v2-programs-pane.js','/v2/v2-conversation-core.js','/v2/v2-rounds-pane.js']) {
                 await loadScriptSequential(path+bust);
               }
               mountDirectModules();
@@ -6469,91 +6026,44 @@
           },3000);
         }
       }
-
-      // Narrow V1/V2 toggle for desktop Programs sidebar only (retired in Stage B).
-      const progToggle=$('v2-programs-toggle');
-      if(progToggle) {
-        const applyPrograms=(ver,save)=>{
-          const on=ver==='v2';
-          const container=doc.querySelector('aside'), frame=$('v2-programs-frame');
-          if(!container || !frame)return;
-          state.v2ProgramsOn=on;
-          container.classList.toggle('v2-active',on);
-          frame.hidden=!on;
-          for(const b of progToggle.querySelectorAll('button[data-v2-ver]')) {
-            b.setAttribute('aria-pressed',String(b.dataset.v2Ver===(on?'v2':'v1')));
-          }
-          if(save){try{doc.defaultView?.localStorage?.setItem('opc_v2_programs',on?'v2':'v1');}catch(_){}}
-          if(on) {
-            if(!frame.getAttribute('src'))frame.setAttribute('src','/v2/?embed=programs');
-            postToV2Frame('v2-programs-frame',{type:'v2-visibility',visible:true});
-            syncV2Selection();
-          } else {
-            postToV2Frame('v2-programs-frame',{type:'v2-visibility',visible:false});
-          }
-        };
-        for(const b of progToggle.querySelectorAll('button[data-v2-ver]')) {
-          b.onclick=()=>applyPrograms(b.dataset.v2Ver,true);
-        }
-        let stored='v1';
-        try{const raw=doc.defaultView?.localStorage?.getItem('opc_v2_programs');if(raw==='v2' || raw==='v1')stored=raw;}catch(_){}
-        applyPrograms(stored,false);
-
-        view?.addEventListener?.('message',event=>{
-          if(event.origin!==origin || !event.data || event.data.schemaVersion!==1)return;
-          const pWin=$('v2-programs-frame')?.contentWindow;
-          if(!pWin || event.source!==pWin)return;
-          if(event.data.type==='v2-ready') {
-            postToV2Frame('v2-programs-frame',{type:'v2-visibility',visible:!!state.v2ProgramsOn});
-            syncV2Selection(state.v2SelectedId || null);
-          } else if(event.data.type==='v2-select-session' && typeof event.data.sessionId==='string') {
-            void selectFromV2(event.data.sessionId);
-          } else if(event.data.type==='v2-marks-changed') {
-            if(v2MarksClient) {
-              if(state.v2SelectedId)void v2MarksClient.fetchSessionMarks(state.v2SelectedId);
-              v2MarksClient.notify({type:'marks'});
-            }
-          }
-        });
-      }
+    }
+    function desktopV2ManagerNames() {
+      const fromV1=(state.managerNames || []).map(names=>[...names]);
+      if(fromV1.length || !v2MarksClient)return fromV1;
+      const mgrs=v2MarksClient.getManagers?.() || [];
+      return mgrs.map(m=>[m.display_name,m.manager_session,m.tenure_title,m.title].filter(Boolean));
     }
     globalThis.opcItemStars?.setContext?.(starContext);
     wire();return {list,browse,poll,pollDelay,useTarget,targetMessage,state,activity,children,clock,fullTime,
-      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
+      inventory,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,runningControls,runningSelection,
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,roundsHost,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,conversationKey,currentManager,openCurrentManager,managerConversation,
-      openReports:(core,anchor)=>programReports(state.cards.reports ? state.cards.reports.get(core) : state.cards.byCore.get(core)?.reports?.items,anchor),programShape,
-      selectMode,bulkPlan,bulkRun,startCards,stopCards,syncCards,watchComposer,paintReaping};
+      selectMode,bulkPlan,bulkRun,startCards,stopCards,syncCards,watchComposer,paintReaping,
+      v2Direct:()=>({marks:v2MarksClient,programs:v2ProgramsCtrl,conv:v2ConvCtrl,rounds:v2RoundsCtrl}),desktopV2ManagerNames};
   }
     globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:Object.freeze({
     PAGE_BYTES:DEFAULT_LIMITS.pageBytes,WINDOW_BYTES:DEFAULT_LIMITS.maxWindowBytes,
     WINDOW_EVENTS:DEFAULT_LIMITS.maxResidentRows ?? Infinity,BOOKMARKS:DEFAULT_LIMITS.checkpoints})});
-  if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
-    if(globalThis.frameElement?.id==='claude-sessions-frame' || new URLSearchParams(globalThis.location?.search || '').get('embedded')==='1')document.body.classList.add('embedded');
-    const history=createClaudeHistory();document.currentScript?.conversationDependencies?.observe?.(history);void history.list();
-    if(document.body?.dataset?.view!=='programs')history.startCards();
-    (document.currentScript?.conversationDependencies?.clock || globalThis).setInterval(()=>void history.poll(),600);
-    // View's root widget asks this list where a socket sits and to show a session (through /m, or the desktop pane);
-    // the editor's ↳ New sub-session asks it for the listed Managers' names; the editor's Running strip reads what runs (running)
-    // and opens one entry's conversation (openRunning).
-    globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,
-      selectManager:history.selectManagerFamily,compactHeader:history.compactHeader,shown:history.programsShown,managerNames:()=>(history.state.managerNames || []).map(names=>[...names]),
-      running:history.runningItems,openRunning:history.openRunning,recent:history.recentItems,runningEntry:history.runningEntry,runningAction:history.runningAction,runningControls:history.runningControls,runningSelection:history.runningSelection,openReports:history.openReports,programShape:history.programShape});
-    globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
-    // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
-    // session shown in the list (View stays on screen), a conversation turn shown again, the current Manager (read, open) for the
-    // editor's older-Manager banner; the editor around this frame
-    // opens handles in View here, tells it when its 📄 View or 🔔 Rounds pane toggle changed (changed), and asks for the inspector's
-    // held call's turn (turnOf) and ☆ star (starOf).
-    if(document.body?.dataset?.view!=='programs') {
-      globalThis.opcProgramPosition=(handle,active)=>history.positionWhenReady(handle,active);
-      globalThis.opcRevealSession=key=>history.revealInList(key);
-      globalThis.opcShowTurn=turn=>history.showTurn(turn);
-      globalThis.opcCurrentManager=Object.freeze({read:history.currentManager,open:history.openCurrentManager});
-      globalThis.opcDesktopView=Object.freeze({open:(handle,origin)=>history.openView(handle,origin || {from:'outside'}),show:pane=>history.showPane(pane || 'view'),
-        changed:()=>{history.viewChanged();history.roundsHost();},turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef),
-        watchComposer:(id,listener)=>history.watchComposer(id,listener)});
+  if(typeof document!=='undefined' && (document.getElementById('v2-programs-host') || document.getElementById('v2-conv-host') || document.getElementById('sessions-list'))) {
+    if(globalThis.frameElement?.id==='claude-sessions-frame')document.body.classList.add('embedded');
+    const history=createClaudeHistory();document.currentScript?.conversationDependencies?.observe?.(history);
+    if(!document.getElementById('v2-programs-host')) {
+      void history.list();
+      history.startCards();
+      (document.currentScript?.conversationDependencies?.clock || globalThis).setInterval(()=>void history.poll(),600);
     }
+    // View's root widget asks this sidebar where a socket sits and to show a session;
+    // the editor's ↳ New sub-session asks it for the listed Managers' names.
+    globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,
+      compactHeader:history.compactHeader,shown:history.programsShown,managerNames:history.desktopV2ManagerNames});
+    globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
+    globalThis.opcProgramPosition=(handle,active)=>history.positionWhenReady(handle,active);
+    globalThis.opcRevealSession=key=>history.revealInList(key);
+    globalThis.opcShowTurn=turn=>history.showTurn(turn);
+    globalThis.opcCurrentManager=Object.freeze({read:history.currentManager,open:history.openCurrentManager});
+    globalThis.opcDesktopView=Object.freeze({open:(handle,origin)=>history.openView(handle,origin || {from:'outside'}),show:pane=>history.showPane(pane || 'view'),
+      changed:()=>{history.viewChanged();history.roundsHost();},turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef),
+      watchComposer:(id,listener)=>history.watchComposer(id,listener)});
   }
 })();

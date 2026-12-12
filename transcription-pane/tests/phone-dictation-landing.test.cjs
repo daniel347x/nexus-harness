@@ -58,7 +58,7 @@ function fixture() {
     } };
   vm.createContext(ctx);
   vm.runInContext('globalThis.window=globalThis;window.matchMedia=()=>({matches:true,addEventListener(){}});', ctx);
-  for (const name of ['conversation.js', 'conversation-reader.js', 'conversation-selection.js', 'refine-defaults.js', 'refine-core.js',
+  for (const name of ['conversation-reader.js', 'refine-defaults.js', 'refine-core.js',
     'refine-settings.js', 'context-service.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js',
     'composer-view.js', 'phone-composer.js', 'composer-delivery.js']) vm.runInContext(read(name), ctx);
   // Only audio/transcription is replaced. All text ownership, ordering, provider

@@ -215,17 +215,16 @@ class PhoneRemoteTests(unittest.TestCase):
                 self.assertEqual(self.request(route, [('Host', f'127.0.0.1:{self.port}')])[0], 200)
         self.assertEqual(self.host.writes, [])
 
-    def test_phone_program_page_has_the_same_origin_guard_as_the_chat_page(self):
-        route = '/m-programs.html'
+    def test_phone_page_carries_the_v2_programs_host_and_the_same_origin_guard(self):
+        route = '/m'
         self.assertEqual(self.request(route, self.headers())[0], 403)
         self.assertEqual(self.request(route, [('Host', f'127.0.0.1:{self.port}')])[0], 200)
         self.enable()
         code, headers, page = self.request(route, self.headers(origin=None, site='none'))
         self.assertEqual(code, 200)
-        self.assertIn(b'data-view="programs"', page)
-        self.assertIn(f'src="/src/companion/{self.COMPANION_COMMIT}/sessions.js"'.encode(), page)
-        self.assertNotIn(b'src="/sessions.js"', page)
-        self.assertNotIn(b'id="history-target"', page)
+        self.assertIn(b'id="m-programs-host"', page)
+        self.assertIn(b'v2/v2-programs-pane.js', page)
+        self.assertNotIn(b'm-programs.html', page)
         self.assertNotIn('Access-Control-Allow-Origin', headers)
         for fields in (self.headers(login=None), self.headers(login='wrong'), self.headers(site='cross-site'),
                        self.headers(site='same-site'), self.headers(origin='https://foreign.invalid'),

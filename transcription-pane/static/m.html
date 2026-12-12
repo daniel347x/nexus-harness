@@ -7,8 +7,6 @@
   <title>Managers</title>
   <link rel="manifest" href="/m.webmanifest" crossorigin="use-credentials">
   <link rel="stylesheet" href="/m.css">
-  <link rel="stylesheet" href="/running-strip.css">
-  <link rel="stylesheet" href="/program-reports.css">
   <link rel="stylesheet" href="/model-picker.css">
   <link rel="stylesheet" href="/account-switch.css">
   <link rel="stylesheet" href="/phone-warning-stack.css">
@@ -40,7 +38,6 @@
             <div id="m-views" role="group" aria-label="Phone views">
               <button id="m-view-chat" type="button" aria-pressed="true">Chat</button>
               <button id="m-view-programs" type="button" aria-pressed="false">Programs</button>
-              <button id="m-view-running" type="button" aria-pressed="false" title="Running and recently finished programs and workers">Running</button>
               <button id="m-view-context" type="button" aria-pressed="false">Context</button>
               <button id="m-view-glimpse" type="button" aria-pressed="false" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it">View</button>
             </div>
@@ -142,21 +139,9 @@
           </section>
         </div>
         <section id="m-programs" aria-label="Programs and sessions" hidden>
-          <div class="m-bar"><span class="m-caption">Programs and sessions · live, read-only</span>
+          <div class="m-bar"><span class="m-caption">Programs and sessions</span>
             <button id="m-programs-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize programs" title="Maximize programs"></button></div>
-          <iframe id="m-programs-frame" title="Programs and sessions (the desktop sidebar, read-only)"></iframe>
-        </section>
-        <!-- The desktop Running strip, mounted only on its first tab visit. Its own lazy desktop inventory frame
-             supplies the existing running/recent API; the phone Programs frame and its sidebar-only mode stay untouched. -->
-        <section id="m-running" aria-label="Running and recently finished programs and workers" hidden>
-          <section id="m-running-strip" class="running-strip" aria-label="Running" hidden>
-            <div class="rs-head"><button type="button" class="rs-toggle" aria-expanded="true">▾ Running</button><span class="rs-summary"></span></div>
-            <p class="m-running-hint">Tap an entry to read it. Tap a chart or the color key for details.</p>
-            <div class="rs-list"></div>
-            <div class="rs-card" hidden></div>
-          </section>
-          <p class="m-running-loading m-running-hint" role="status">Reading the Running list…</p>
-          <iframe id="m-running-source" title="Running list data" aria-hidden="true" tabindex="-1"></iframe>
+          <div id="m-programs-host" class="v2-host"></div>
         </section>
         <!-- View: the whole /glimpse.html page in a same-origin frame (loaded on the first tap; a page container, not a sandbox). -->
         <section id="m-glimpse" aria-label="View: NEXUS documents" hidden>
@@ -424,9 +409,6 @@
   <script src="/dictation-flow.js"></script>
   <script src="/boom-question.js"></script>
   <script src="/tokens-core.js"></script>
-  <script src="/running-gauges.js"></script>
-  <script src="/program-shape.js"></script>
-  <script src="/running-strip.js"></script>
   <script src="/composer-core.js"></script>
   <script src="/composer.js"></script>
   <script src="/composer-view.js"></script>
@@ -436,6 +418,7 @@
   <script src="/page-source.js"></script>
   <script src="/v2/markdown.js"></script>
   <script src="/v2/v2-marks-client.js"></script>
+  <script src="/v2/v2-programs-pane.js"></script>
   <script src="/v2/v2-conversation-core.js"></script>
   <script src="/v2/v2-rounds-pane.js"></script>
   <script src="/m.js"></script>

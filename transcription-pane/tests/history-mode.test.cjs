@@ -4,10 +4,10 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
-const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8')+(fs.existsSync(path.join(__dirname,'../static/conversation-rounds.js'))?'\n'+fs.readFileSync(path.join(__dirname,'../static/conversation-rounds.js'),'utf8'):'');})();
+const __u23Selection = (fs.existsSync(path.join(__dirname, '../static/conversation-selection.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8') : '');
+const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+(fs.existsSync(path.join(__dirname,'../static/conversation.js'))?fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8'):'')+(fs.existsSync(path.join(__dirname,'../static/conversation-rounds.js'))?'\n'+fs.readFileSync(path.join(__dirname,'../static/conversation-rounds.js'),'utf8'):'');})();
 const source=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
-const presenterSource=fs.readFileSync(path.join(__dirname,'../static/conversation-presenter.js'),'utf8');
+const presenterSource=(fs.existsSync(path.join(__dirname, '../static/conversation-presenter.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-presenter.js'), 'utf8') : '');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
@@ -140,6 +140,5 @@ test('📦 History: a glance reads /api/history/glance by the archive key and ch
   assert.ok(f.live.slice(liveAt).some(url=>url.startsWith('/api/opencode/programs')));
   assert.deepEqual([...f.api.state.inventory.map(r=>r.sessionRef)],['live-row'],'no archived row stays in the live list');
   assert.equal(f.api.state.glances.size,0,'History glances do not follow into the live list');
-  for(const file of ['sessions.html','m-programs.html'])
-    assert.match(fs.readFileSync(path.join(__dirname,'../static',file),'utf8'),/value="all">Everything live<\/option><option value="history">📦 History<\/option><\/select>/,file+': the fourth entry');
+  assert.match(fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8'),/value="all">Everything live<\/option><option value="history">📦 History<\/option><\/select>/,'sessions.html: the fourth entry');
 });

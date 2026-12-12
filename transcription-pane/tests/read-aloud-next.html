@@ -1,6 +1,15 @@
 <!doctype html><meta charset="utf-8"><title>Read Aloud's ✓ Read &amp; next, Next unread (with its count) and auto-play — actual /m page and desktop viewer, actual read-aloud.js and marks.js, one in-memory store</title>
 <style>body{margin:0}#phone{width:390px;height:844px;border:0}#desk{width:1000px;height:700px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="phone" title="Actual phone page"></iframe><iframe id="desk" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
+<!-- stageb:retired-assets --><script>
+/* Stage B: the retired V1 assets answer an empty 200 so a fixture never injects a 404 page as script or markup. */
+(()=>{const REAL=globalThis.fetch.bind(globalThis);
+const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','conversation-rounds.js','conversation-row.js','conversation-selection.js','conversation.js','m-programs.html','m-programs.css','running-strip.js','running-strip.css','running-gauges.js','program-shape.js','program-reports.css','running-menu-fixture.js']);
+globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
+  try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
+  if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
+  return REAL(input,init);})();})();
+</script>
 <script>
 // The Read Aloud player's two buttons (read-aloud.js spec.next, built by m.js phoneReadAloudNext and sessions.js
 // readAloudNext over the page's own rounds ledger and the actual marks.js round-reads store kept HERE): both buttons at the

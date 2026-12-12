@@ -23,7 +23,7 @@ from urllib.parse import unquote, urlsplit
 
 from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 
-FIXTURE_ALIASES = {'phone-running': 'phone-manager.html?running=1', 'phone-storage': 'phone-manager.html?storage=1',
+FIXTURE_ALIASES = {'phone-storage': 'phone-manager.html?storage=1',
                    'phone-storage-baseline': 'phone-manager.html?storage=1&baseline=1', 'phone-journal': 'phone-manager.html?journal=1',
                    # U23: each query flag builds an existing fixture's real frame(s) and runs only that piece's checks; without
                    # the flag those fixtures' URLs, drivers, check sets and results are unchanged.
@@ -45,10 +45,10 @@ BASELINE_SUITES['u25-p55-piece-narrow'] = 'u25-p55-piece-check.html?control=1&wi
 BASELINE_SUITES['u25-p55-piece-narrow-tool'] = 'u25-p55-piece-check.html?control=1&width=390&settled=1&only=tool%20row%20empty'
 # The original class-restoration controls and the native-anchor ablation are opt-in evidence, never default acceptance.
 EVIDENCE_SUITES = ('u25-p55-piece-control', 'u25-p55-piece-narrow', 'u25-p55-piece-narrow-tool', 'phone-storage-baseline', 'starred-hide-witness-no-anchor')
-SUITES = ('elevenlabs-refine-scopes', 'mobile-reply-dictation', 'model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode', 'phone-running', 'phone-storage', 'phone-journal',
+SUITES = ('elevenlabs-refine-scopes', 'mobile-reply-dictation', 'model-picker', 'claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode', 'phone-storage', 'phone-journal',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'claude-login-renewal', 'message-markdown', 'phone-table-widths', 'view-table-widths', 'conversation-status-line',
           'claude-follow', 'refine-context', 'refine-edited', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-quiet-hold', 'phone-thinking', 'phone-glare', 'help-modal', 'opencode-conversations',
-          'teams-break', 'paste-markdown', 'diff-view', 'glimpse-view', 'boom-view', 'tokens-view', 'running-gauges', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
+          'teams-break', 'paste-markdown', 'diff-view', 'glimpse-view', 'boom-view', 'tokens-view', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
           'standing-agents', 'backup-warning',
           'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast',
           'opencode-managers', 'phone-opencode-managers', 'held-send', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'history', 'ribbon-sidebar', 'phone-programs-max',
@@ -69,7 +69,6 @@ SUITES += ('rounds-tags',)
 SUITES += ('view-tags',)
 MEASUREMENT_SUITES['rounds-tags-scale'] = 'rounds-tags.html?scale=1'
 MEASUREMENT_SUITES['view-tags-scale-3000'] = 'view-tags.html?scale=3000'
-SUITES += ('running-menu',)
 SUITES += ('phone-first-dictated-send',)
 # Neon (Antigravity) Managers on the actual editor/sessions and phone pages: the New Manager runtime choice and its
 # typed launch, the adopted host identity, ordered conversation rows, no native runtime controls while idle Send is
@@ -96,8 +95,6 @@ FIXTURE_ALIASES['phone-draft-storage-mirror-busy'] = 'phone-draft-storage.html?c
 SUITES += ('phone-draft-storage-mirror-busy',)
 SUITES += ('view-frame-back',)
 SUITES += ('phone-warning-stack',)
-SUITES += ('program-reports',)
-SUITES += ('running-strip',)
 # ⚖️ The Desk's decisions (desk-history.js): alone, and in View's actual sheet on the phone and the desktop.
 SUITES += ('desk-history',)
 SUITES += ('desk-explain',)
@@ -106,7 +103,6 @@ SUITES += ('desk-one',)
 SUITES += ('desk-window',)
 SUITES += ('desk-surfaces',)
 SUITES += ('desk-rounds',)
-SUITES += ('running-time-hover',)
 # U23's suites join SUITES so the Conductor's full event runs them; the done-when `run` lines name them.
 SUITES += U23_SUITES
 SUITES += ('u31-p8-refine-context', 'u31-p10-note-editor', 'u31-p11-reply')
@@ -122,7 +118,7 @@ FIXTURE_ALIASES['u29-phone-renewal-geometry'] = 'u29-phone-renewal.html?case=geo
 # browser layout restore. Real frames settle those effects without relaxing either fixture's strict pixel assertions.
 # The phone Manager fixtures await the native dialog close notification before checked release settles. Virtual time
 # can exhaust their unchanged wait before Chrome delivers that event; the existing real-frame driver observes it.
-NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers', 'phone-running', 'phone-storage', 'phone-storage-baseline', 'phone-journal',
+NATIVE_DIALOG_SUITES = ('phone-manager', 'phone-opencode-managers', 'phone-storage', 'phone-storage-baseline', 'phone-journal',
                         'u23-p9-phone-opencode-managers')
 CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'captured-read-operations', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'u08-chain-focus', 'conversation-status-line', 'refine-edited') + NATIVE_DIALOG_SUITES + tuple(BASELINE_SUITES) + tuple(MEASUREMENT_SUITES)
 CDP_SUITES += ('read-dot-boundaries',)
@@ -138,8 +134,6 @@ CDP_SUITES += ('phone-glare',)
 CDP_SUITES += ('item-stars',)
 CDP_SUITES += ('view-frame-back',)
 CDP_SUITES += ('phone-warning-stack',)
-CDP_SUITES += ('program-reports',)
-CDP_SUITES += ('running-strip',)
 # The Starred hide witness needs real frames: a folded note body's geometry is real layout, and hide/show and
 # leave/return must settle across actual frames before the next action.
 CDP_SUITES += ('starred-hide-witness', 'starred-hide-witness-no-anchor')
@@ -190,10 +184,8 @@ CDP_OBSERVER_MS['conversation-baseline-host-replay-965'] = 180000
 # with real frames, which a ResizeObserver needs and virtual time does not give; View's table grips, which only a real
 # mouse drags: a scripted event never moves Chrome's resizer).
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs', 'old-program-menus': 'run_sidebar_click_browser.cjs', 'view-table-widths': 'run_sidebar_click_browser.cjs', 'assistant-colors': 'run_sidebar_click_browser.cjs'}
-CDP_DRIVERS.update({'running-menu': 'run_sidebar_click_browser.cjs'})
 CDP_DRIVERS.update(dict.fromkeys(('neon-header', 'neon-header-measure'), 'run_sidebar_click_browser.cjs'))
 CDP_DRIVERS.update({'desk-conversation': 'run_sidebar_click_browser.cjs'})
-CDP_DRIVERS.update({'program-reports': 'run_sidebar_click_browser.cjs'})
 # U41 observes real click tasks and native same-origin frame messages.
 CDP_DRIVERS.update(dict.fromkeys(('u41-handshake', 'u41-send-binds'), 'run_sidebar_click_browser.cjs'))
 # Match the existing trusted-input driver's observation room, not an application deadline.

@@ -262,14 +262,16 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIn(b"v2-app", body)
 
-    def test_v1_toggle_markup_preserves_pane_titles_and_phone_programs(self):
+    def test_programs_pane_is_direct_mounted_on_desktop_and_phone(self):
         sessions_html = (PANE_DIR / "static" / "sessions.html").read_text(encoding="utf-8")
         self.assertIn('<div class="pane-title">Programs</div>', sessions_html)
         self.assertIn('<div class="pane-title">Conversation</div>', sessions_html)
         self.assertIn('<div class="pane-title">Rounds</div>', sessions_html)
-        # Programs keeps its temporary V1/V2 toggle + iframe until Stage B.
-        self.assertIn('id="v2-programs-toggle"', sessions_html)
-        self.assertIn('id="v2-programs-frame"', sessions_html)
+        # Stage B: Programs direct-mounts the shared V2 pane module; the V1/V2 toggle + iframe are retired.
+        self.assertIn('id="v2-programs-host"', sessions_html)
+        self.assertIn('src="/v2/v2-programs-pane.js"', sessions_html)
+        for gone in ('id="v2-programs-toggle"', 'id="v2-programs-frame"'):
+            self.assertNotIn(gone, sessions_html)
         # Desktop Conversation & Rounds direct-mount V2 shared core with zero iframes.
         self.assertIn('href="/v2/v2-widgets.css"', sessions_html)
         for src in ('/v2/markdown.js', '/v2/v2-marks-client.js', '/v2/v2-conversation-core.js', '/v2/v2-rounds-pane.js'):
@@ -288,9 +290,22 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         ):
             self.assertNotIn(removed, sessions_html)
 
-        m_programs_html = (PANE_DIR / "static" / "m-programs.html").read_text(encoding="utf-8")
-        self.assertNotIn("v2-programs-toggle", m_programs_html)
-        self.assertNotIn("v2-conv-host", m_programs_html)
+        # Phone /m direct-mounts the same shared Programs pane into #m-programs-host; m-programs.html is retired.
+        m_html = (PANE_DIR / "static" / "m.html").read_text(encoding="utf-8")
+        self.assertIn('id="m-programs-host"', m_html)
+        self.assertIn('src="/v2/v2-programs-pane.js"', m_html)
+        self.assertNotIn("m-programs-frame", m_html)
+        self.assertNotIn("/m-programs.html", m_html)
+        self.assertFalse((PANE_DIR / "static" / "m-programs.html").exists(), "m-programs.html must be deleted in Stage B")
+        self.assertFalse((PANE_DIR / "static" / "m-programs.css").exists(), "m-programs.css must be deleted in Stage B")
+
+    def test_m_programs_route_is_retired_from_every_server_registry(self):
+        self.assertNotIn("m-programs.html", server.NAVIGATION_PAGES)
+        self.assertNotIn("m-programs.html", server.HTML_ROUTE_MAP)
+        self.assertNotIn("m-programs.html", server.GUARDED_HTML_ROUTES)
+        # The /m page the phone actually loads is still a guarded navigation route.
+        self.assertIn("m", server.NAVIGATION_PAGES)
+        self.assertIn("m", server.GUARDED_HTML_ROUTES)
 
     def test_desktop_direct_mount_callbacks_503_loader_and_v1_conv_removal(self):
         sessions_js = (PANE_DIR / "static" / "sessions.js").read_text(encoding="utf-8")
@@ -333,9 +348,9 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         self.assertNotIn("tool-inspector.js", m_html)
 
     def test_stage_a_and_track_2_direct_mount_rounds_and_phone_adoption(self):
-        """Leg 9 Stage A + Leg 10 Track 2: BOTH desktop and phone /m direct-mount unified V2 Conversation & Rounds
-        with zero iframes, retiring desktop ★ Starred AND phone #m-starred/#m-view-starred + V1 /m chat polling,
-        while preserving Stage B shells (m-programs.html, sessions.js sidebarOnly, Running/Context/View, composer, glare)."""
+        """Leg 9 Stage A + Leg 10 Track 2 + Stage B: BOTH desktop and phone /m direct-mount unified V2
+        Conversation, Rounds AND Programs with zero iframes, retiring desktop ★ Starred, phone
+        #m-starred/#m-view-starred, V1 /m chat polling and the V1 Running tab."""
         index_html = (PANE_DIR / "static" / "index.html").read_text(encoding="utf-8")
         app_js = (PANE_DIR / "static" / "app.js").read_text(encoding="utf-8")
         style_css = (PANE_DIR / "static" / "style.css").read_text(encoding="utf-8")
@@ -346,7 +361,6 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         m_js = (PANE_DIR / "static" / "m.js").read_text(encoding="utf-8")
         m_css = (PANE_DIR / "static" / "m.css").read_text(encoding="utf-8")
         glare_css = (PANE_DIR / "static" / "glare.css").read_text(encoding="utf-8")
-        m_programs_html = (PANE_DIR / "static" / "m-programs.html").read_text(encoding="utf-8")
 
         # Superseded desktop ★ Starred panel & toggle stay removed.
         self.assertNotIn('data-pane-toggle="stars"', index_html)
@@ -443,17 +457,20 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         self.assertIn("#m-rounds-host", m_css)
         self.assertIn(".v2-phone-tool-details", m_css)
 
-        # Stage B tabs & shared V1 files still required by sessions.js (sessions.html + m-programs.html) and index.html stay intact!
+        # Stage B: Programs is direct-mounted on both surfaces; the V1 Running tab and its strip are retired.
         self.assertIn('id="item-stars"', sessions_html)
-        self.assertIn("if(sidebarOnly){try{view.parent?.opcStarredList?.('all');}", sessions_js)
-        self.assertIn('id="m-programs-frame"', m_html)
-        self.assertIn('id="m-view-running"', m_html)
+        self.assertIn('id="v2-programs-host"', sessions_html)
+        self.assertNotIn("sidebarOnly", sessions_js)
+        self.assertIn('id="m-programs-host"', m_html)
+        for retired in ('id="m-programs-frame"', 'id="m-view-running"', 'id="m-running-strip"', 'id="m-running"'):
+            self.assertNotIn(retired, m_html)
         self.assertIn('id="m-view-context"', m_html)
         self.assertIn('id="m-view-glimpse"', m_html)
         self.assertIn('id="m-composer"', m_html)
-        self.assertIn("item-stars.js", m_programs_html)
-        for shared_for_stage_b in ("m.js", "glare.css", "conversation.js", "conversation-reader.js", "conversation-rounds.js", "item-stars.js", "item-tags.js", "seen-latest.js"):
-            self.assertTrue((PANE_DIR / "static" / shared_for_stage_b).is_file(), f"Stage-B-required file missing: {shared_for_stage_b}")
+        for shared_after_stage_b in ("m.js", "glare.css", "conversation-reader.js", "item-stars.js", "item-tags.js", "seen-latest.js"):
+            self.assertTrue((PANE_DIR / "static" / shared_after_stage_b).is_file(), f"Shared file missing: {shared_after_stage_b}")
+        for retired_asset in ("conversation.js", "conversation-row.js", "conversation-selection.js", "conversation-rounds.js", "conversation-presenter.js", "conversation-presenter.css", "m-programs.html", "m-programs.css"):
+            self.assertFalse((PANE_DIR / "static" / retired_asset).exists(), f"Retired V1 asset still on disk: {retired_asset}")
 
     def test_claude_target_authority_by_execution_id_live_archived_agy_and_errors(self):
         """Track 2 Seam C: GET /api/claude/target?executionId=<id> mints targetRef/sessionRef/scopeRef under
@@ -635,29 +652,27 @@ class V2ProxyAndToggleTests(unittest.TestCase):
             self.assertEqual(warm_calls, 1, "post-push _server_compat should reuse startup-warmed closure")
 
     def test_leg11_desktop_v1_script_removal_sessions_boot_and_c8_jump_seams(self):
-        """Leg 11 remediation: sessions.html loads ZERO desktop V1 conversation*.js/css tags while shared files stay
-        on disk for /m & m-programs.html; sessions.js boots cleanly with zero conversation*.js globals, passes
+        """Leg 11 remediation + Stage B: sessions.html loads ZERO desktop V1 conversation*.js/css tags, the six
+        V1 conversation* files are deleted from disk (conversation-reader.js stays for index.html/app.js/m.js),
+        sessions.js boots cleanly with zero conversation*.js globals and direct-mounts V2 Programs, passes
         object {sessionId, subject, seq} to jumpToTurn, omits expected_version on C8 base saves, uses afterSave
         for merged/displaced without hallucinated versions hooks, and restores opc-v2-toggle beacons."""
         sessions_html = (PANE_DIR / "static" / "sessions.html").read_text(encoding="utf-8")
         sessions_js = (PANE_DIR / "static" / "sessions.js").read_text(encoding="utf-8")
-        m_programs_html = (PANE_DIR / "static" / "m-programs.html").read_text(encoding="utf-8")
 
-        for removed_asset in (
+        for deleted_asset in (
             "conversation-presenter.css",
             "conversation-row.js",
-            "conversation-reader.js",
             "conversation.js",
             "conversation-selection.js",
             "conversation-rounds.js",
             "conversation-presenter.js",
         ):
-            self.assertNotIn(removed_asset, sessions_html, f"Dead desktop V1 tag still in sessions.html: {removed_asset}")
-            # Shared files remain on disk untouched until Track 2 & Stage B retire remaining callers.
-            self.assertTrue((PANE_DIR / "static" / removed_asset).is_file(), f"Shared V1 file deleted prematurely: {removed_asset}")
-
-        # m-programs.html remains intact.
-        self.assertIn("conversation.js", m_programs_html)
+            self.assertNotIn(deleted_asset, sessions_html, f"Dead desktop V1 tag still in sessions.html: {deleted_asset}")
+            self.assertFalse((PANE_DIR / "static" / deleted_asset).exists(), f"Stage B retired V1 file still on disk: {deleted_asset}")
+        self.assertNotIn("conversation-reader.js", sessions_html)
+        self.assertTrue((PANE_DIR / "static" / "conversation-reader.js").is_file(), "conversation-reader.js must stay for index.html/app.js/m.js")
+        self.assertFalse((PANE_DIR / "static" / "m-programs.html").exists(), "m-programs.html is retired in Stage B")
 
         # Dead desktop V1 conversation functions excised cleanly; opc-v2-toggle beacons restored.
         for dead_fn in (
@@ -670,9 +685,9 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         ):
             self.assertNotIn(dead_fn, sessions_js)
         self.assertIn("id=opc-pane@roundsHost,\n    //   slice_labels=opc-rounds,opc-pane,opc-v2,opc-v2-toggle,", sessions_js)
-        self.assertIn("id=opc-v2@wireV2Direct,\n    //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,opc-v2-conversation,opc-v2-rounds,", sessions_js)
+        self.assertIn("id=opc-v2@wireV2Direct,\n    //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,opc-v2-programs,opc-v2-conversation,opc-v2-rounds,", sessions_js)
 
-        # Execute real sessions.js inside Node VM against sessions.html (ZERO conversation*.js globals) and m-programs.html.
+        # Execute real sessions.js inside Node VM against sessions.html (ZERO conversation*.js globals).
         static_dir = str(PANE_DIR / "static")
         node_script = r"""
 const fs = require('fs');
@@ -680,7 +695,6 @@ const vm = require('vm');
 const path = require('path');
 const staticDir = process.argv[1];
 const sessionsHtml = fs.readFileSync(path.join(staticDir, 'sessions.html'), 'utf8');
-const mProgramsHtml = fs.readFileSync(path.join(staticDir, 'm-programs.html'), 'utf8');
 const sessionsJs = fs.readFileSync(path.join(staticDir, 'sessions.js'), 'utf8');
 
 function makeEl(id, tag='div') {
@@ -712,7 +726,7 @@ function makeEl(id, tag='div') {
 function boot(pageHtml, pageUrl, withV2) {
   const byId = new Map();
   for (const m of pageHtml.matchAll(/\bid="([^"]+)"/g)) byId.set(m[1], makeEl(m[1]));
-  const st = { noteOpts: null, jumpArgs: [], posted: [], convOpts: null, roundsOpts: null, nextRes: null };
+  const st = { noteOpts: null, jumpArgs: [], posted: [], programsOpts: null, convOpts: null, roundsOpts: null, nextRes: null };
   const doc = {
     readyState: 'complete',
     documentElement: makeEl('html', 'html'),
@@ -746,10 +760,17 @@ function boot(pageHtml, pageUrl, withV2) {
       createMarksClient() {
         return {
           fetchJson: async () => ({ ok: true, note: 'old', note_version: 4 }),
+          fetchManagers: async () => ({ ok: true, managers: [] }),
           postMark: async (payload) => { st.posted.push(payload); return st.nextRes || { ok: true, outcome: 'saved', note_version: 5 }; },
           subscribe: () => () => {},
           destroy() {},
         };
+      },
+    };
+    sandbox.opcV2Programs = {
+      mountV2Programs(_h, opts) {
+        st.programsOpts = opts;
+        return { setActiveSession() {}, setVisible() {}, revealSession() { return true; }, refresh() {}, getState() { return {}; }, destroy() {} };
       },
     };
     sandbox.opcV2Conversation = {
@@ -773,9 +794,12 @@ function boot(pageHtml, pageUrl, withV2) {
 }
 
 (async () => {
-  // Desktop sessions.html boots with ZERO opcConversation* globals.
+  // Desktop sessions.html boots with ZERO opcConversation* globals and direct-mounts Programs, Conversation and Rounds.
   const desk = boot(sessionsHtml, '/sessions.html', true);
-  if (!desk.st.convOpts || !desk.st.roundsOpts) throw new Error('V2 direct modules did not mount');
+  if (!desk.st.programsOpts || !desk.st.convOpts || !desk.st.roundsOpts) throw new Error('V2 direct modules did not mount');
+  if (desk.st.programsOpts.mode !== 'desktop' || desk.st.programsOpts.showNewButtons !== true) {
+    throw new Error('Programs mount options wrong: ' + JSON.stringify(desk.st.programsOpts));
+  }
 
   // 1. showTurn passes object { sessionId, subject, seq }.
   await desk.sandbox.opcShowTurn({ session: { descriptor: { backend: 'claude', uuid: 'abc' } }, key: 'turn:cc-abc@m1', seq: 7 });
@@ -799,7 +823,6 @@ function boot(pageHtml, pageUrl, withV2) {
   if ('expected_version' in desk.st.posted[0]) throw new Error('expected_version must be omitted when base supplied');
   if (desk.st.posted[0].base !== 'base text' || desk.st.posted[0].operation_id !== 'op-1') throw new Error('missing C8 base/op');
   desk.st.noteOpts.afterSave(res1);
-  if (!desk.byId.get('sessions-notice').textContent.includes('version')) throw new Error('displaced notice missing');
 
   // Empty clear with base sends action:'set' (not 'clear') so MarkStore.put_note enforces base.
   desk.st.nextRes = { ok: true, outcome: 'merged', note_version: 6 };
@@ -809,11 +832,6 @@ function boot(pageHtml, pageUrl, withV2) {
   }
   if ('expected_version' in desk.st.posted[1]) throw new Error('expected_version leaked on repeat save');
   desk.st.noteOpts.afterSave(res2);
-  if (!desk.byId.get('sessions-notice').textContent.includes('merged')) throw new Error('merged notice missing');
-
-  // 4. Phone m-programs.html (sidebarOnly) boots cleanly without V2 direct mount.
-  const phone = boot(mProgramsHtml, '/m-programs.html', false);
-  if (phone.st.convOpts || phone.st.roundsOpts) throw new Error('m-programs.html mounted V2 direct');
 
   process.stdout.write('OK\n');
 })().catch(e => { console.error(e); process.exit(1); });

@@ -1,6 +1,6 @@
 'use strict';
 // P3 §4.8 & §5 W2.5r:
-// 1. Health strip (#sessions-reaping beside #sessions-host-load in sessions.html & m-programs.html, no new pane)
+// 1. Health strip (#sessions-reaping beside #sessions-host-load in sessions.html, no new pane)
 //    paints the §4.8 reaping line from fixture health.lifecycle + Meta.reaping, hides in History and on failure.
 // 2. Closed resumable sessions read "closed · resumable", clearly apart from "gone", across desktop (sessions.js + app.js)
 //    and phone (m.js), and "gone" is never reconnectable.
@@ -87,7 +87,7 @@ function sessionsFixture(transport, {sidebarOnly = false} = {}) {
   };
   const shared = fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'), 'utf8');
   const core = fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'), 'utf8');
-  const files = ['conversation-reader.js', 'conversation-row.js', 'conversation.js', 'conversation-rounds.js', 'conversation-presenter.js', 'conversation-selection.js', 'sessions.js'];
+  const files = ['conversation-reader.js', 'sessions.js'];
   vm.runInNewContext(shared + '\n;\n' + core + '\n;\n' + files.map(read).join('\n;\n'), ctx);
   ctx.document = doc;
   const api = ctx.opcClaudeHistory.create(doc);
@@ -95,8 +95,9 @@ function sessionsFixture(transport, {sidebarOnly = false} = {}) {
   return {api, el, flush};
 }
 
-test('W2.5r markup: #sessions-reaping sits beside #sessions-host-load in both desktop and phone Programs (no new pane)', () => {
-  for (const file of ['sessions.html', 'm-programs.html']) {
+test('W2.5r markup: #sessions-reaping sits beside #sessions-host-load in desktop Programs (no new pane)', () => {
+  {
+    const file = 'sessions.html';
     const html = read(file);
     assert.match(html, /<p id="sessions-host-load"[^>]*><\/p>\s*<p id="sessions-reaping"[^>]*><\/p>/, file);
   }

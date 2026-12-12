@@ -109,6 +109,13 @@ class V2Updater:
         self._room_managers: list[dict[str, Any]] | None = None
         self._room_marks: dict[str, Any] | None = None
         self._room_turn_items: dict[str, Any] | None = None
+        self._room_caps: dict[str, bool] = {
+            "card": False,
+            "program_cards": False,
+            "reports": False,
+            "owed": False,
+            "card_summary": False,
+        }
         self._room_marks_witness: tuple[tuple[str, str], ...] = ()
         self._room_cursor: int = 0
         self._room_initialized: bool = False
@@ -304,6 +311,7 @@ class V2Updater:
             marks_snapshot=self._room_marks if programs_changed else None,
             recent_managers=list(self._room_managers) if (programs_changed and self._room_managers is not None) else None,
             turn_items_snapshot=self._room_turn_items if programs_changed else None,
+            room_caps=dict(self._room_caps) if programs_changed else None,
             reset_sids=reset_sids,
             evicted_sids=evicted_sids,
             meta_changed_sids=meta_changed_sids,
@@ -1237,6 +1245,13 @@ class V2Updater:
                 "updated_at": _epoch_ms(holder.get("state_at")) or _epoch_ms(p.get("quiet_since")) or 0,
             })
         self._room_programs = programs
+        self._room_caps = {
+            "card": hasattr(room, "card"),
+            "program_cards": hasattr(room, "program_cards"),
+            "reports": hasattr(room, "reports"),
+            "owed": hasattr(room, "owed"),
+            "card_summary": any("card_summary" in p for p in prog_items),
+        }
 
     def _load_room_full(self, room: Any, *, meta_sids: set[str] | None = None) -> None:
         self._load_room_programs(room)

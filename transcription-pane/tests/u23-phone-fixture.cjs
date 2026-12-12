@@ -441,7 +441,7 @@ function phoneRules(server, { storage = new Storage(), itemStars = false, refine
   if (itemStars) vm.runInContext(MARKS + '\n' + ITEM_STARS, ctx);
   if (selectionSource) vm.runInContext(selectionSource, ctx);
   let source = PHONE.replace(/\nphoneManager\.start\(\);\s*$/, '\n');
-  vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8'), ctx);
+  vm.runInContext((fs.existsSync(path.join(__dirname, '../static/conversation.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation.js'), 'utf8') : ''), ctx);
   vm.runInContext(source + '\nglobalThis.__phone=phoneManager;', ctx);
   const api = ctx.__phone;
   assert.equal(typeof api?.selectManager, 'function', 'the real m.js still exposes the phone owner');

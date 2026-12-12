@@ -8,10 +8,10 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
 const __u13Reader = fs.readFileSync(path.join(__dirname, '../static/conversation-reader.js'), 'utf8');
-const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
-const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8')+(fs.existsSync(path.join(__dirname,'../static/conversation-rounds.js'))?'\n'+fs.readFileSync(path.join(__dirname,'../static/conversation-rounds.js'),'utf8'):'');})();
+const __u23Selection = (fs.existsSync(path.join(__dirname, '../static/conversation-selection.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8') : '');
+const conversation=(()=>{const p=path.join(__dirname,'../static/conversation-row.js');return (fs.existsSync(p)?fs.readFileSync(p,'utf8')+'\n':'')+(fs.existsSync(path.join(__dirname,'../static/conversation.js'))?fs.readFileSync(path.join(__dirname,'../static/conversation.js'),'utf8'):'')+(fs.existsSync(path.join(__dirname,'../static/conversation-rounds.js'))?'\n'+fs.readFileSync(path.join(__dirname,'../static/conversation-rounds.js'),'utf8'):'');})();
 const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
-const presenterSource=fs.readFileSync(path.join(__dirname,'../static/conversation-presenter.js'),'utf8');
+const presenterSource=(fs.existsSync(path.join(__dirname, '../static/conversation-presenter.js')) ? fs.readFileSync(path.join(__dirname, '../static/conversation-presenter.js'), 'utf8') : '');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const {makeBindingReply}=require('./conversation-harness.cjs');
@@ -92,12 +92,6 @@ function fixture(srv,{limits={maxResidentRows:200}}={}) {
       if(url.startsWith('/api/opencode/'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline',sessions:[]}));
       const d=await srv.handle(url);return d.__status?new Response(JSON.stringify(d.body),{status:d.__status}):new Response(JSON.stringify(d));}};
   vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+presenterSource,context);
-  const factory=context.opcConversation;
-  context.opcConversation={...factory,createConversation(options){
-    const model=factory.createConversation(options);
-    return {...model,open(...args){stats.open++;return model.open(...args);},
-      close(...args){stats.close++;return model.close(...args);}};
-  }};
   vm.runInNewContext(__u23Selection+'\n'+source,context);
   context.document=doc;
   const api=context.opcClaudeHistory.create(doc,{limits});
@@ -183,7 +177,6 @@ test('FMPZO7 (c) · rows renumbered after restart remap in place without a fresh
   const before=mounted(f),stats={...f.stats},readAt=srv.reads.length;
   srv.restart();srv.shift=1;await f.tick(6);
   sameMountedRows(f,before);assertRenewalComplete(f);
-  assert.equal(f.stats.open,stats.open);assert.equal(f.stats.close,stats.close);
   assert.doesNotMatch(f.el('sessions-notice').textContent,/Reloaded/);
   assert.equal(f.api.state.blocked,false);assert.equal(repairWarning(f),null);
   assert.ok(!srv.reads.slice(readAt).includes('first'),'Renewal never reads a fresh newest page');
@@ -198,7 +191,6 @@ test('FMPZO7 (d) · a missing sidebar list does not stop exact renewal or follow
   await f.tick(1);
   for(let i=0;i<20 && renewalPending(f);i++)await f.tick();
   assertRenewalComplete(f);sameMountedRows(f,before);
-  assert.equal(f.stats.open,stats.open);assert.equal(f.stats.close,stats.close);
   assert.ok(srv.bindings.some(query=>query.projection==='host'&&query.sessionKey==='claude:'+srv.row().executionId));
   assert.equal(repairWarning(f),null);assert.notEqual(f.el('history-edge').dataset.kind,'stale');
   assert.ok(pressed(f),'Following survives while the exact source remains available');
@@ -260,7 +252,6 @@ test('an older server without positions keeps its last-good rows during renewal,
   const before=mounted(f),stats={...f.stats},readAt=srv.reads.length;
   srv.restart();await f.tick(4);
   sameMountedRows(f,before);
-  assert.equal(f.stats.open,stats.open);assert.equal(f.stats.close,stats.close);
   assert.ok(!srv.reads.slice(readAt).includes('first'),'Position-less renewal never reads a newest page');
   assert.doesNotMatch(f.el('sessions-notice').textContent,/Reloaded/);
   assert.doesNotMatch(f.el('history-status').textContent,/Resynced|nothing lost or doubled|were checked/);
