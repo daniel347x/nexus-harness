@@ -364,9 +364,13 @@ def test_f_solver_race_is_checked_at_production_commit_inside_BEGIN_IMMEDIATE(tm
         tenures.ensure(store)
         with store.write("meta") as tx:
             index.put_program(tx, {"handle": P, "core": "PROG01", "name": "A program", "kind": "full",
-                                   "conductor": "ses_old", "status": "running", "updated_at": NOW})
-            index.put_tenures(tx, P, [{"program": P, "number": 1, "session": "ses_old",
-                                       "state": "active", "since": NOW-100}])
+                                   "conductor": "ses_old", "status": "running", "updated_at": NOW,
+                                   "version": 0})
+        with store.write("seats") as tx:
+            # W4-A: the observed Conductor's live tenure is a program-scoped seats_tenures row, not meta_tenures.
+            tx.execute("INSERT INTO seats_tenures(scope, role, number, title, session, backend, state, started_at) "
+                       "VALUES (?, 'conductor', 1, 'Conductor', 'ses_old', 'opencode', 'open', ?)",
+                       (f"program:{P}", NOW - 100))
         insert(store, "alloc_ladders", ladder_id="ladder", scope_kind="global", scope_key="*",
                ladder_name="implementers", updated_at=NOW, updated_by="fixture", source="dan")
         insert(store, "alloc_ladder_rungs", ladder_id="ladder", tier="preferred", ordinal=0, agent="sol61-xhigh")
@@ -386,7 +390,11 @@ def test_f_solver_race_is_checked_at_production_commit_inside_BEGIN_IMMEDIATE(tm
                 elif race == "Conductor handoff":
                     with other.write("meta") as tx:
                         tx.execute("UPDATE meta_programs SET conductor='ses_new' WHERE handle=?", (P,))
-                        tx.execute("UPDATE meta_tenures SET state='handed_over',until=? WHERE program=?", (NOW, P))
+                    with other.write("seats") as tx:
+                        # W4-A: the handover ends the program-scoped Conductor tenure the look observed.
+                        tx.execute("UPDATE seats_tenures SET state='ended', ending='handed_over', ended_at=? "
+                                   "WHERE scope=? AND role='conductor' AND session=?",
+                                   (NOW, f"program:{P}", "ses_old"))
                 else:
                     owner = api().Allocator(other)
                     if race == "queue edit":

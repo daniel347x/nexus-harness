@@ -97,9 +97,14 @@ def meta_tables(store, *, programs=(), tenure_rows=()):
             tx.execute("INSERT INTO meta_programs(handle, core, status, name, version, updated_at, records) "
                        "VALUES (?,?,?,?,0,?,?)",
                        (handle, core, status, f"Program {core}", NOW, records))
-        for program, number, session, state, until in tenure_rows:
-            tx.execute("INSERT INTO meta_tenures(program, number, session, state, since, until) "
-                       "VALUES (?,?,?,?,?,?)", (program, number, session, state, NOW - 500, until))
+    if tenure_rows:
+        # W4-A: ``seats_tenures`` is the one tenure authority; a program Conductor's tenure is scoped to its
+        # program and carries its explicit state (open/ended), never a retired ``meta_tenures`` row.
+        with store.write("seats") as tx:
+            for program, number, session, state, until in tenure_rows:
+                tx.execute("INSERT INTO seats_tenures(scope, role, number, title, session, backend, state, "
+                           "started_at, ended_at) VALUES (?, 'conductor', ?, 'Conductor', ?, 'opencode', ?, ?, ?)",
+                           (f"program:{program}", number, session, state, NOW - 500, until))
 
 
 @contextmanager
@@ -147,7 +152,11 @@ def old_store(path):
 
 
 def w4a_store(tmp_path, *, status="active"):
-    """A ``W4-A``-shaped store: ``meta_tenures`` dropped, ``seats_tenures`` widened with ``scope`` and ``state``."""
+    """A ``W4-A``-shaped store: ``meta_tenures`` dropped, ``seats_tenures`` widened with ``scope`` and ``state``.
+
+    The joined modules already ship that shape (``meta_index.ensure`` drops the retired table and
+    ``tenures.ensure`` creates the widened one), so the compatibility surgery below applies only to a store an
+    older module built: it never resurrects ``meta_tenures``."""
     from engine.meta import index as meta_index
     from engine.seats import tenures
     from engine.store import Store
@@ -162,9 +171,14 @@ def w4a_store(tmp_path, *, status="active"):
             tx.execute("INSERT INTO meta_programs(handle, core, status, name, version, updated_at) "
                        "VALUES (?,?,?,?,0,?)", (Q, "PROG02", "active", "Program PROG02", NOW))
     with closing(sqlite3.connect(path)) as conn:
-        conn.execute("DROP TABLE meta_tenures")
-        conn.execute("ALTER TABLE seats_tenures ADD COLUMN scope TEXT")
-        conn.execute("ALTER TABLE seats_tenures ADD COLUMN state TEXT")
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "meta_tenures" in tables:
+            conn.execute("DROP TABLE meta_tenures")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(seats_tenures)")}
+        if "scope" not in columns:
+            conn.execute("ALTER TABLE seats_tenures ADD COLUMN scope TEXT")
+        if "state" not in columns:
+            conn.execute("ALTER TABLE seats_tenures ADD COLUMN state TEXT")
         conn.commit()
     return path
 
@@ -252,20 +266,25 @@ def test_wo4_sealed_program_and_handed_over_tenure_refuse(tmp_path):
             writer.set_queue_entry(queue_key=P, note="Denied", caller_conductor_session=CONDUCTOR, now=NOW)
         with store.write("meta") as tx:
             tx.execute("UPDATE meta_programs SET status='active' WHERE handle=?", (P,))
-            tx.execute("UPDATE meta_tenures SET state='handed_over', until=? WHERE program=?", (NOW, P))
-        with pytest.raises(api().ConductorRetiredError, match="no longer holds the program"):
+        with store.write("seats") as tx:
+            # W4-A: a handover ends the program-scoped Conductor tenure; the fence answers from seats_tenures.
+            tx.execute("UPDATE seats_tenures SET state='ended', ending='handed_over', ended_at=? "
+                       "WHERE scope=? AND role='conductor' AND session=?",
+                       (NOW, f"program:{P}", CONDUCTOR))
+        with pytest.raises(api().ConductorRetiredError, match="holds no live tenure"):
             writer.set_queue_entry(queue_key=P, note="Denied", caller_conductor_session=CONDUCTOR, now=NOW)
 
 
 def test_wo4_require_live_conductor_falls_through_to_seats_tenures(tmp_path):
-    """``meta_tenures`` exists but has no row for the program: the seats tenure decides, and only a live one passes."""
+    """No tenure for the program refuses; the one ``seats_tenures`` row scoped to it, open, is what passes."""
     with database(tmp_path / "engine.sqlite3", meta=True, programs=PROGRAMS) as (store, writer):
         seed_mutator_fixtures(store)
         with pytest.raises(api().ConductorRetiredError, match="holds no live tenure"):
             writer.set_queue_entry(queue_key=P, note="Denied", caller_conductor_session=CONDUCTOR, now=NOW)
         with store.write("seats") as tx:
-            tx.execute("INSERT INTO seats_tenures(role, number, title, session, backend, started_at) "
-                       "VALUES (?,1,'Conductor',?,'opencode',?)", (P, CONDUCTOR, NOW - 100))
+            tx.execute("INSERT INTO seats_tenures(scope, role, number, title, session, backend, state, started_at) "
+                       "VALUES (?, 'conductor', 1, 'Conductor', ?, 'opencode', 'open', ?)",
+                       (f"program:{P}", CONDUCTOR, NOW - 100))
         writer.set_queue_entry(queue_key=P, note="Allowed", caller_conductor_session=CONDUCTOR, now=NOW)
         assert rows(store, "alloc_queue", "WHERE queue_key=?", (P,))[0]["note"] == "Allowed"
 
@@ -306,7 +325,7 @@ def test_wo4_w4a_seats_tenure_must_be_open_and_scoped_to_the_program(tmp_path):
                        "VALUES ('conductor',1,'Conductor',?,'opencode',?,?,'open')",
                        (CONDUCTOR, NOW - 100, f"program:{Q}"))
             tx.execute("INSERT INTO seats_tenures(role, number, title, session, backend, started_at, ended_at, "
-                       "scope, state) VALUES ('conductor',2,'Conductor',?,'opencode',?,?,?,'closed')",
+                       "scope, state) VALUES ('conductor',2,'Conductor',?,'opencode',?,?,?,'ended')",
                        (CONDUCTOR, NOW - 100, NOW - 50, f"program:{P}"))
         with pytest.raises(api().ConductorRetiredError, match="holds no live tenure"):
             writer.set_queue_entry(queue_key=P, note="Denied", caller_conductor_session=CONDUCTOR, now=NOW)
@@ -601,8 +620,16 @@ def test_wo9_unreadable_proc_fails_closed(tmp_path, monkeypatch):
         _external_row(store, "start-1", slot=0, child_pgid=2)
 
         class Unreadable:
+            """A ``/proc`` root whose every stat read and directory listing fails as an unreadable mount."""
+
             def __init__(self, *args, **kwargs):
                 pass
+
+            def __truediv__(self, other):
+                return self
+
+            def read_text(self, *args, **kwargs):
+                raise OSError("/proc is unavailable")
 
             def iterdir(self):
                 raise OSError("/proc is unavailable")
