@@ -136,7 +136,7 @@ OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
 
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
 STORE_FILE = "engine" + ".sqlite3"   # spelled apart, so this guard does not find itself
-STORE_PLACE = ("engine.store", "OC_ENGINE_DIR", "opencode-companion/engine")   # where the store's path is found
+STORE_PLACE = ("default_path", "OC_ENGINE_DIR", "opencode-companion/engine", STORE_FILE)
 
 
 def _f2_retired_closure_readers(scripts):
@@ -398,12 +398,47 @@ STORE_FILE_READERS = frozenset({           # established read-only evidence read
 })
 
 
+def _sqlite_connection_targets_store(tree: ast.AST) -> bool:
+    """Judge each SQLite target, not unrelated provenance or a different database elsewhere in the file."""
+    parents = {id(child): parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
+    def scope(node):
+        while node is not None and not isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
+            node = parents.get(id(node))
+        return id(node)
+
+    bindings = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name) and node.value is not None:
+                    bindings.setdefault((scope(node), target.id), []).append(node.value)
+
+    def engine_target(node, owner, seen=frozenset()):
+        if any(place in ast.unparse(node) for place in STORE_PLACE):
+            return True
+        for name in (part.id for part in ast.walk(node) if isinstance(part, ast.Name)):
+            key = (owner, name)
+            if key in seen:
+                continue
+            values = bindings.get(key, bindings.get((id(tree), name), ()))
+            if any(engine_target(value, owner, seen | {key}) for value in values):
+                return True
+        return False
+
+    return any(isinstance(node, ast.Call) and ast.unparse(node.func) == "sqlite3.connect"
+               and any(engine_target(arg, scope(node))
+                       for arg in [*node.args, *(keyword.value for keyword in node.keywords)])
+               for node in ast.walk(tree))
+
+
 def store_file_openers(repo: Path, engine: Path, *, besides: tuple[Path, ...] = ()) -> list[str]:
     """Python outside the engine that names the store's file, or opens SQLite while naming the store's place.
 
     Tests, fixtures and the established read-only evidence/backup readers are out of scope: the guard judges the
     production code that could bypass the Store, never a fixture that names the file it builds or the backup tools
-    that read it read-only."""
+    that read it read-only. Comments and leading docstrings are documentation, not executable paths."""
     found = []
     for path in python_files(repo):
         if engine in path.parents or path in besides:
@@ -415,11 +450,65 @@ def store_file_openers(repo: Path, engine: Path, *, besides: tuple[Path, ...] = 
         if rel in STORE_FILE_READERS or rel.startswith("scripts/backup/"):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(text)
+        prose = _w6_prose(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Expr) and id(node.value) in prose:
+                node.value = ast.Constant(value=None)
+        text = ast.unparse(tree)   # drops comments too; executable string literals and SQLite calls stay visible
         if STORE_FILE in text:
             found.append(f"{rel} names {STORE_FILE}")
-        elif "sqlite3.connect" in text and any(place in text for place in STORE_PLACE):
+        elif "sqlite3.connect" in text and _sqlite_connection_targets_store(tree):
             found.append(f"{rel} opens SQLite where the engine's store lives")
     return found
+
+
+def test_t3_store_file_guard_ignores_documentation_but_catches_executable_paths(tmp_path):
+    scripts, engine = tmp_path / "scripts", tmp_path / "scripts" / "engine"
+    engine.mkdir(parents=True)
+    probe = scripts / "oc_probe.py"
+    documentation = (
+        f'"""The Store owns {STORE_FILE}; consumers use engine.store."""\n'
+        f"# No direct SQLite opening of {STORE_FILE} is permitted here.\n"
+        "class Reader:\n"
+        f'    """The Store owns {STORE_FILE}."""\n'
+        "    def read(self):\n"
+        f'        """Read through the Store, not {STORE_FILE}."""\n'
+        "        return None\n")
+    probe.write_text(documentation, encoding="utf-8")
+    assert store_file_openers(tmp_path, engine) == []
+    probe.write_text(documentation + f"DB_PATH = '{STORE_FILE}'\n", encoding="utf-8")
+    assert store_file_openers(tmp_path, engine) == [f"scripts/oc_probe.py names {STORE_FILE}"]
+    probe.write_text(documentation + "import sqlite3\nDB = sqlite3.connect('/tmp/other.db')\n", encoding="utf-8")
+    assert store_file_openers(tmp_path, engine) == []   # a docstring's engine.store is not a source import
+    probe.write_text(documentation + "import sqlite3\nfrom engine.store import default_path\n"
+                     "DB = sqlite3.connect(default_path())\n", encoding="utf-8")
+    assert store_file_openers(tmp_path, engine) == [
+        "scripts/oc_probe.py opens SQLite where the engine's store lives"]
+
+
+def test_t3_store_file_guard_resolves_native_usage_and_engine_targets_in_their_own_scopes(tmp_path):
+    scripts, engine = tmp_path / "scripts", tmp_path / "scripts" / "engine"
+    engine.mkdir(parents=True)
+    probe = scripts / "oc_probe.py"
+    native_and_store = (
+        "import os, sqlite3\nfrom engine.store import Store, default_path\n"
+        "path = default_path()\n"
+        "def relay_reader():\n    return Store.reader(path)\n"
+        "def ledger():\n"
+        "    path = os.environ.get('OC_USAGE_DB', 'usage.sqlite')\n"
+        "    return sqlite3.connect(path)\n")
+    probe.write_text(native_and_store, encoding="utf-8")
+    assert store_file_openers(tmp_path, engine) == []
+    for expression in ("default_path()", "os.environ['OC_ENGINE_DIR']",
+                       "'/state/opencode-companion/engine/data.db'"):
+        probe.write_text(native_and_store + "def bypass():\n"
+                         f"    path = {expression}\n    return sqlite3.connect(path)\n", encoding="utf-8")
+        assert store_file_openers(tmp_path, engine) == [
+            "scripts/oc_probe.py opens SQLite where the engine's store lives"]
+    probe.write_text(native_and_store + "def bypass():\n    return sqlite3.connect(path)\n", encoding="utf-8")
+    assert store_file_openers(tmp_path, engine) == [
+        "scripts/oc_probe.py opens SQLite where the engine's store lives"]   # resolves the module binding
 
 
 # ------------------------------------------------------------------ planted violations, in a copy of the engine
@@ -634,14 +723,35 @@ def meta_tables_outside(repo: Path, engine: Path, *, besides: tuple[Path, ...] =
     for path in python_files(repo):
         if (engine / "meta") in path.parents or path in besides or path.name.startswith("test_"):
             continue
-        if path == engine / "seats" / "tenures_backfill.py":
-            continue   # Tier 3(a): the one-time migration names the programs it reads; it never writes a meta table
+        if path in (engine / "seats" / "tenures_backfill.py", engine / "seats" / "forks_migrate.py"):
+            continue   # exact one-time importers only: read the indexed cohort, never write a Meta table
         text = path.read_text(encoding="utf-8", errors="replace")
         for table in META_TABLES:
             if table in text:
                 found.append(f"{path.relative_to(repo)} names {table}")
                 break
     return found
+
+
+def test_t3_fork_importer_meta_read_exception_is_file_exact_and_keeps_write_import_guards(tmp_path):
+    engine = tmp_path / "scripts" / "engine"
+    seats = engine / "seats"
+    seats.mkdir(parents=True)
+    cohort_read = "SQL = 'SELECT * FROM meta_sessions'\n"
+    for name in ("tenures_backfill.py", "forks_migrate.py"):
+        (seats / name).write_text(cohort_read, encoding="utf-8")
+    assert meta_tables_outside(tmp_path, engine) == []
+    for name in ("forks.py", "forks_migrate_extra.py", "address.py"):
+        path = seats / name
+        path.write_text(cohort_read, encoding="utf-8")
+        assert meta_tables_outside(tmp_path, engine) == [f"scripts/engine/seats/{name} names meta_sessions"]
+        path.unlink()
+    importer = seats / "forks_migrate.py"
+    importer.write_text(cohort_read + "from ..meta import Meta\n", encoding="utf-8")
+    assert seats_imports_meta_or_switchboard(engine)[0].startswith("seats/forks_migrate.py:2 imports ")
+    importer.write_text(cohort_read + "def steal(store):\n    with store.write('meta') as tx:\n"
+                        "        tx.execute('DELETE FROM meta_sessions')\n", encoding="utf-8")
+    assert foreign_writes(engine) == ["seats/forks_migrate.py:3 seats code writes as 'meta'"]
 
 
 @pytest.mark.parametrize("line", ["from ..switchboard import watches", "import engine.door", "from ..keeper import Keeper",
