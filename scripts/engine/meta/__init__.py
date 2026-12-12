@@ -994,13 +994,14 @@ class Meta:
     #   id=engine-meta@_plan,
     #   slice_labels=opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Plan changed ownership, lifecycle and accepted assignment facts with their clocks and a deduplicated newest-32 history. Native registration alone assigns no work; preserve prior accepted evidence across feed refreshes and retain existing card, watch and event ownership. Emit one coalesced session.context when a tracked live session's twelve card/1.context figures changed and the record-only session.changed when an already-indexed tracked session's displayed phase or busy bit moves, each only when no other event for it already fired in the pass.,
+    #   comment=Plan ownership, lifecycle and accepted assignment facts without treating registration as work. Preserve baseline news rules and emit a coalesced record-only session.changed for a new or semantically changed persisted row not already carried by another event, including baseline and untracked inventory rows, so the Hub's single event feed never misses indexed membership or display changes. Updated-at and version-only churn emit nothing.,
     # ]
     def _plan(self, changed: dict[str, dict], now: float, report: dict, silent: dict, looked: dict) -> "_Plan":
         """Owners, places and events for every changed session (the detail reads happen here, only on a change).
         A session seen for the first time is news (``seat.started``, its inputs) only when it is new since the
         previous look at its backend; on a cold start, or for an older session first seen now, it is the baseline:
-        indexed, never announced, its newest input history."""
+        indexed, never announced, its newest input history. Record-only invalidations
+        still carry a new baseline row to already-running inventory readers."""
         plan = _Plan()
         if not changed:
             return plan
@@ -1039,6 +1040,11 @@ class Meta:
             migrating = old is not None and _card(old) is None     # indexed before Meta read cards: a baseline
             plan.sessions[sid] = row
             if not row["tracked"]:
+                if old is None or any(row.get(key) != old.get(key) for key in index.SESSION_COLUMNS
+                                      if key not in ("updated_at", "version")):
+                    plan.events.append(("session.changed", now, {
+                        "program": row.get("program"), "session": sid,
+                        "subject": _core(row.get("socket")), "backend": row["backend"]}))
                 continue
             prior_event_count = len(plan.events)     # P3b: any event this pass already carries the session's change
             program = row["program"]
@@ -1160,6 +1166,10 @@ class Meta:
                 plan.events.append(("session.changed", now, {**who, "backend": row["backend"]}))
             if context_changed:
                 plan.events.append(("session.context", now, {**who, "backend": row["backend"]}))
+            if len(plan.events) == prior_event_count and (
+                    old is None or any(row.get(key) != old.get(key) for key in index.SESSION_COLUMNS
+                                       if key not in ("updated_at", "version"))):
+                plan.events.append(("session.changed", now, {**who, "backend": row["backend"]}))
         return plan
 
     # @beacon[

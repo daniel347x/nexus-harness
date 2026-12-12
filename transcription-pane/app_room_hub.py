@@ -69,6 +69,7 @@ class HubSnapshot:
     sessions_by_id: Mapping = field(default_factory=dict)
     engine_rows_by_id: Mapping = field(default_factory=dict)
     engine_writer: Mapping = field(default_factory=dict)
+    coverage: Mapping = field(default_factory=dict)
     programs_by_handle: Mapping = field(default_factory=dict)
     cards_by_program: Mapping = field(default_factory=dict)
     marks: Mapping = field(default_factory=dict)
@@ -134,6 +135,7 @@ class AppRoomHub:
         self._stop = threading.Event()
         self._thread = None
         self._snapshot = HubSnapshot()
+        self._publication = 0
         self._callbacks = ()
         self._raw_marks = None
         self._health = None
@@ -153,7 +155,10 @@ class AppRoomHub:
         """Register a RAM-only notification, called after the reader has closed."""
         with self._condition:
             self._callbacks = (*self._callbacks, callback)
-        return callback
+        def unsubscribe():
+            with self._condition:
+                self._callbacks = tuple(cb for cb in self._callbacks if cb is not callback)
+        return unsubscribe
 
     def start(self):
         with self._condition:
@@ -199,6 +204,7 @@ class AppRoomHub:
     def _publish(self, shot):
         with self._condition:
             self._snapshot = shot
+            self._publication += 1
             callbacks = self._callbacks
             self._condition.notify_all()
         for callback in callbacks:
@@ -280,7 +286,12 @@ class AppRoomHub:
         if old is not None and witness == self._cards_witness:
             if not dirty:
                 return old
-            cores = {_core(p) for p in dirty}
+            # Only existing authored card files have local sections to refresh.
+            # The Room vocabulary also admits historical handles which the card
+            # file codec cannot name; their program facts still publish normally.
+            cores = {_core(p) for p in dirty} & set(old)
+            if not cores:
+                return old
             result = {core: value for core, value in old.items() if core not in cores}
             result.update(self.cards.all(cores=sorted(cores), store=store))
         else:
@@ -306,7 +317,8 @@ class AppRoomHub:
 
     def _cold(self, store, room, marks, witness, head):
         sessions = {row["id"]: row for row in self._drain(room, "sessions")}
-        evidence = _answer(room.session_evidence(sessions))["data"]
+        evidence_ans = _answer(room.session_evidence(sessions))
+        evidence = evidence_ans["data"]
         programs = {row["program"]: row for row in self._drain(room, "programs", include_sealed=True)}
         migrated, prog_migrated = marks.is_migrated(), ProgRecords.is_migrated(store)
         raw = ({}, {}, {}, {}, {}, {})
@@ -324,6 +336,7 @@ class AppRoomHub:
             status="ready", reasons=(), cursor=head, witness=witness, as_of=self.clock(),
             sessions_by_id=sessions, programs_by_handle=programs,
             engine_rows_by_id=evidence["rows"], engine_writer=evidence["writer"],
+            coverage=evidence_ans.get("coverage") or {},
             cards_by_program=self._cards(store) if prog_migrated else {},
             marks=self._project(raw), marks_migrated=migrated, prog_migrated=prog_migrated,
             primary_holder=_answer(room.holder("primary", index_only=True), allow_missing=True).get("data"),
@@ -337,7 +350,11 @@ class AppRoomHub:
         engine_rows = dict(old.engine_rows_by_id)
         raw = tuple(dict(part) for part in self._raw_marks)
         dirty, changed, forgotten = set(), set(), set()
-        holder, seals, queue = old.primary_holder, old.seals_latest, old.seal_queue
+        # Existing standing-role binds do not all emit tenure.changed. Keep the
+        # one primary holder lookup in this same lap/Store so numbering remains
+        # reactive without a request-thread reader or an extra standing loop.
+        holder = _answer(room.holder("primary", index_only=True), allow_missing=True).get("data")
+        seals, queue = old.seals_latest, old.seal_queue
         for ev in events:
             kind, sid, program = ev["kind"], ev.get("session"), ev.get("program")
             if sid and kind in SESSION_EVENT_KINDS:
@@ -346,8 +363,6 @@ class AppRoomHub:
                 forgotten.add(sid)
             if program and (kind in PROGRAM_CARD_EVENT_KINDS or kind == "leg.changed"):
                 dirty.add(program)
-            if kind.startswith("seat.") or kind == "tenure.changed":
-                holder = _answer(room.holder("primary", index_only=True), allow_missing=True).get("data")
             if kind in MARK_EVENT_KINDS:
                 self._patch_mark(marks, raw, ev)
         for handle, row in programs.items():
@@ -355,6 +370,17 @@ class AppRoomHub:
             deadline = pause.get("until") if isinstance(pause, Mapping) else None
             if isinstance(deadline, (float, int)) and old.as_of < deadline <= self.clock():
                 dirty.add(handle)
+        evidence_ans = _answer(room.session_evidence(changed))
+        evidence = evidence_ans["data"]
+        coverage = evidence_ans.get("coverage") or {}
+        affected = {backend for backend in ("claude", "opencode", "antigravity")
+                    if old.coverage.get(backend) != coverage.get(backend)}
+        coverage_ids = {sid for sid, row in sessions.items() if row.get("backend") in affected} - changed
+        if coverage_ids:
+            changed.update(coverage_ids)
+            dirty.update(sessions[sid]["program"] for sid in coverage_ids if sessions[sid].get("program"))
+            extra = _answer(room.session_evidence(coverage_ids))["data"]
+            evidence = {**evidence, "rows": {**evidence["rows"], **extra["rows"]}}
         if changed:
             rows = room.sessions_by_id(sorted(changed))
             if not isinstance(rows, dict) or rows.get("ok") is False:
@@ -364,7 +390,6 @@ class AppRoomHub:
                     sessions[sid] = rows[sid]
                 else:
                     sessions.pop(sid, None)
-        evidence = _answer(room.session_evidence(changed))["data"]
         for sid in changed:
             if sid in evidence["rows"] and sid not in forgotten:
                 engine_rows[sid] = evidence["rows"][sid]
@@ -394,6 +419,7 @@ class AppRoomHub:
             status="ready", reasons=(), cursor=cursor, witness=old.witness, as_of=self.clock(),
             sessions_by_id=sessions, programs_by_handle=programs,
             engine_rows_by_id=engine_rows, engine_writer=evidence["writer"],
+            coverage=coverage,
             cards_by_program=self._cards(store, old.cards_by_program, dirty) if prog_migrated else {},
             marks=self._project(raw) if any(ev["kind"] in MARK_EVENT_KINDS for ev in events) else old.marks,
             marks_migrated=migrated, prog_migrated=prog_migrated,
@@ -461,15 +487,22 @@ class AppRoomHub:
             return self.snapshot()
         if getattr(self._in_hub_io, "active", False):
             raise HubReentrancyError("refresh_domain_sync must run after the writer and outside Hub I/O")
-        self.start()
         deadline = time.monotonic() + timeout
-        self._wake.set()
         with self._condition:
+            publication = self._publication
+            self.start()
+            self._wake.set()
             while True:
                 shot = self.snapshot()
                 if shot.status == "ready" and shot.cursor >= min_event_id:
-                    return shot
-                if shot.status == "unavailable" and shot.as_of:
+                    try:
+                        stat = self.path.stat()
+                        same_file = shot.witness is None or shot.witness[:2] == (stat.st_ino, stat.st_dev)
+                    except OSError:
+                        same_file = False
+                    if same_file:
+                        return shot
+                if shot.status == "unavailable" and self._publication > publication:
                     raise HubUnavailableError("; ".join(shot.reasons), committed_event_id=min_event_id)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -485,6 +518,39 @@ class AppRoomHub:
         item = shot.marks[kind]
         return {"schemaVersion": 1, "kind": kind, "revision": item.revision,
                 "entries": thaw(item.entries), **thaw(item.data)}
+
+    def refresh_cards_sync(self, timeout=2.0):
+        """Publish a deliberate card-file heal before the cards builder answers it."""
+        from pane_program_cards import _cards_mark
+        target = _cards_mark(self.cards)
+        deadline = time.monotonic() + timeout
+        with self._condition:
+            publication = self._publication
+            self.start()
+            self._wake.set()
+            while True:
+                shot = self.snapshot()
+                if self._publication > publication:
+                    if shot.status != "ready":
+                        raise HubUnavailableError("; ".join(shot.reasons))
+                    if self._cards_witness == target:
+                        return shot
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise HubRefreshTimeout("the healed card is not visible in the Hub yet")
+                self._condition.wait(remaining)
+
+    def conductor_hold_refusal(self, program, session):
+        """Keep the existing Conductor hold fence on the serialized Room boundary."""
+        from conductor_fence import _unverifiable, program_handle
+        handle = program_handle(program)
+        with self._io() as store:
+            ans = _answer(Room(store).holds(f"program:{handle}", session=session,
+                                            role="conductor", index_only=True))
+        data = ans.get("data") or {}
+        if data.get("ok") is True:
+            return None
+        return data.get("refusal") or _unverifiable(handle, "the holder authority is unreadable")
 
     def mark_item_body(self, subject_kind, item_id):
         with self._io() as store:

@@ -3677,12 +3677,16 @@ def w5b1_app_reader_violations(repo: Path) -> list[str]:
                 reason = "read-only marks bypass"
             if name.endswith(("oc_meta.open_meta", "oc_meta.places", "oc_seal_ledger.latest", "oc_seal_ledger.read")):
                 reason = "external engine read helper"
-            if name.endswith("program_cards.pauses") and not any(
+            if name == "program_cards.pauses" and not any(
                 k.arg in {"snapshot", "hub", "room_evidence"} for k in node.keywords
             ):
                 reason = "pause helper without Hub evidence"
             if not hub and owner in {"ProgramCards", "cards", "_program_cards", "program_cards"} and method in {"load", "all"}:
                 reason = "ProgramCards engine read"
+            if owner in {"ProgramCards", "cards", "_program_cards"} and method == "sync" and not any(
+                k.arg == "room_evidence" for k in node.keywords
+            ):
+                reason = "card healing without Hub evidence"
             if owner in {"SessionPins", "pins", "_pins", "session_pins"} and method in {
                 "all", "snapshot", "get", "standing", "retained"
             }:
@@ -3757,6 +3761,7 @@ def test_w5b1_deleted_paths_live():
     "program_cards.pauses()",
     "cards.load(core)",
     "cards.all()",
+    "cards.sync(wf, root)",
     "pins.all()",
     "pins.get(key)",
     "pins.snapshot()",

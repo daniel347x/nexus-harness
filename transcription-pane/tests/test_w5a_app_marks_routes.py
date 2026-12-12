@@ -23,7 +23,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_w5a_mark_core import (AGY, CC, OC, T0, UUID, scenario, seed_view, sql_rows)
+import hub_fixture  # noqa: E402  (one real Hub over this test's private store)
 
 SESSION = "session:claude:" + CC
 ITEM = "item:claude:" + CC + "@msg_1"
@@ -42,6 +44,9 @@ def no_legacy(settings):
 def pane(tmp_path, monkeypatch, *, migrated=True):
     path, settings = scenario(tmp_path, monkeypatch, migrated=migrated)
     monkeypatch.syspath_prepend(str(ROOT / "transcription-pane"))
+    # One real Hub over this private store, warmed before the server's first GET. A pre-migration fixture keeps the
+    # mark gate closed (only the unrelated program-records migration is admitted).
+    hub_fixture.bind(path, import_marks=migrated)
     # Imports occur after private settings, including server's global stores.
     import server
     import marks
@@ -175,6 +180,7 @@ def test_all_ten_marks_kinds_and_legacy_aliases_wire_parity(tmp_path, monkeypatc
 def test_saved_and_recent_views_independent_notes(tmp_path, monkeypatch):
     with pane(tmp_path, monkeypatch) as (path, settings, _, request, _captures):
         view_id = seed_view(path)
+        hub_fixture.bind(path)  # the seeded view row is in the first lap, not a raw insert after it
         key = "view:" + view_id
         saved = request("/api/marks/view-saved")[1]
         recent = request("/api/marks/view-roots")[1]
@@ -197,6 +203,8 @@ def test_round_reads_and_item_favorites_end_to_end(tmp_path, monkeypatch):
     with pane(tmp_path, monkeypatch) as (path, settings, _, request, _captures):
         with sqlite3.connect(path) as db:
             db.execute("INSERT INTO mark_meta VALUES ('round_reads_since',?,?)", (str(T0 - 50), T0))
+        # A raw seed emits no event: one cold lap over the same store sees the baseline.
+        hub_fixture.bind(path)
         other = "item:claude:" + CC + "@msg_2"
         code, read, _ = request("/api/marks/round-reads", "POST",
             {"schemaVersion": 1, "session": "claude:" + CC, "set": {ITEM: True, other: False}})
@@ -281,6 +289,7 @@ def test_pre_migration_http_503_and_prefixed_rename_and_writer_result(tmp_path, 
 def test_session_names_bare_uuid_reader_contract(tmp_path, monkeypatch):
     path, settings = scenario(tmp_path, monkeypatch)
     monkeypatch.syspath_prepend(str(ROOT / "transcription-pane"))
+    hub_fixture.bind(path)
     from claude_launch import SessionNames
     names = SessionNames()
     names.set(UUID, "Manager-Session-901", manager_session="901")

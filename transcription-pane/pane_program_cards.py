@@ -892,7 +892,8 @@ def fresh(cards, core, factory, seconds=2):
     async def read():
         try:
             await asyncio.wait_for(cards.sync(FreshWorkflowy(factory, time.monotonic() + seconds),
-                                             f'[ap:{core}]', source='fresh'), timeout=seconds)
+                                             f'[ap:{core}]', source='fresh',
+                                             room_evidence=get_hub().require_ready()), timeout=seconds)
             return 'checked'
         except Exception:
             return 'unavailable'

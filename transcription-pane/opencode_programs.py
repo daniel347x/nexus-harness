@@ -1000,14 +1000,26 @@ class OpenCodeNativeObserver:
     #   id=opc-pane@OpenCodeNativeObserver.activity,
     #   slice_labels=opc-pane,opc-room-api,
     #   kind=ast,
-    #   comment=GET /api/opencode/activity: preserve native busy calls shells clocks and stale disclosure beside fresh canonical projections read strictly from the Hub snapshot in RAM; no Room inventory drain, no request-thread engine read, and a session the Hub does not hold or marks unknown is suppressed fail-closed rather than rescued by native busy.,
+    #   comment=GET /api/opencode/activity overlays the current immutable Hub generation on the independently cached native activity, strictly in RAM. A newly unknown or pruned ID is suppressed immediately even while the native cache is warm; no engine reader, inventory drain, historical expansion or native rescue of unknown truth.,
     # ]
     def activity(self) -> dict:
-        """Serve the native activity map with Hub-unknown precedence; the raw read already suppressed it."""
+        """Overlay current Hub truth even when the independent native cache is still warm."""
         shot = _hub_snapshot(self.hub)
         if not _snapshot_ready(shot):
             return self._activity_failure(_hub_unavailable_reason(shot))
-        return self._activity_raw()
+        result = dict(self._activity_raw())
+        wanted = set(result.get("active") or ())
+        wanted.update(row.get("id") for row in result.get("sessions") or () if isinstance(row, dict))
+        wanted.update(result.get("projections") or ())
+        wanted.discard(None)
+        views = {sid: _plain(row) for sid, row in _snapshot_sessions(shot).items() if sid in wanted}
+        projected = project_turn_truth([{"id": sid} for sid in sorted(wanted)], views)
+        unknown = {row["id"] for row in projected if row.get("phase") == "unknown"}
+        result["active"] = [sid for sid in result.get("active") or () if sid not in unknown]
+        result["sessions"] = [row for row in result.get("sessions") or () if row.get("id") not in unknown]
+        result["projections"] = {row["id"]: {key: row[key] for key in
+            ("projected", "phase", "turn_live", "settled", "process_kept")} for row in projected}
+        return result
 
     def _activity_raw(self) -> dict:
         """Busy turns and owned running shells (idle owners included), single-flight cached ~1 s."""
@@ -1248,6 +1260,8 @@ class OpenCodeNativeObserver:
             with self.lock:
                 follower_views = dict(self._room_by_id)
                 unknown_ids = set(self._room_unknown)
+            with self.activity_cond:
+                previous = dict((self.activity_cached[1].get("projections") or {}) if self.activity_cached else {})
             hub_ready = _snapshot_ready(_hub_snapshot(self.hub))
             # Select activity evidence in RAM; historical idle rows need no per-tick projection.
             interesting = {
@@ -1258,6 +1272,8 @@ class OpenCodeNativeObserver:
                     or (item.get('state') or 'unknown') == 'unknown'
                 )
             }
+            interesting.update(sid for sid, row in previous.items()
+                               if row.get("phase") != (follower_views.get(sid) or {}).get("phase"))
             wanted = sorted(live_ids | interesting)
             if self.room is not None:
                 views = self._room_envelopes(wanted)

@@ -1,6 +1,10 @@
-"""Actual-wire cards API, isolated stores and inert Workflowy; never the live pane."""
+"""Actual-wire cards API, isolated stores and inert Workflowy; never the live pane.
+
+The App's engine reads are the one App Room Hub publication: the fixture runs a real Hub over the
+private migrated engine store the tests write (cards, stars, seal records), and a private immutable
+publication for the builder. There is no Room follower, no direct pins/card read and no per-request
+store open left to align with."""
 import scratch_settings
-from dataclasses import replace
 import fcntl
 import http.client
 from http.server import ThreadingHTTPServer
@@ -13,13 +17,19 @@ import time
 import unittest
 from unittest.mock import patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
+from app_room_hub import AppRoomHub, set_hub
+from engine.meta import index as meta_index
+from engine.prog import ProgRecords, ensure as ensure_prog
+from engine.store import Store
 from pane_program_cards import SnapshotBuilder
 from oc_pins import SessionPins
 from program_cards import ProgramCards, render_note
 from universe import UniverseEvidence
-from oc_history_settings import load
+from _mark_store_fixture import scenario
 
 
 class CardsRoutes(unittest.TestCase):
@@ -36,49 +46,64 @@ class CardsRoutes(unittest.TestCase):
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        settings = replace(load(), library_dir=str(Path(self.temp.name) / 'library'),
-                           lock_dir=str(Path(self.temp.name) / 'locks'))
+        # A private migrated engine store (mark tables and prog records) is the one source for the real Hub:
+        # SessionPins writes its star rows; the Hub publishes the cards, stars, seals and pauses in RAM.
+        self.monkey = pytest.MonkeyPatch()
+        self.addCleanup(self.monkey.undo)
+        self.engine_path, settings = scenario(Path(self.temp.name), self.monkey)
+        store = Store.open(self.engine_path)
+        ensure_prog(store)
+        ProgRecords(store).mark_migrated()
+        meta_index.ensure(store)
+        store.close()
         self.path = Path(settings.mark_path('stars'))
+        self.assertNotIn('ManagerLibrary', settings.library_dir)
         self.pins = SessionPins(self.path, settings.mark_lock('stars'), clock=lambda: 1234.5)
         self.cards = ProgramCards(settings.mark_path('cards'), settings.mark_lock('cards'))
         self.ledger = {}
         self.evidence = UniverseEvidence(settings=settings, pins=self.pins, ledger=lambda: self.ledger)
         # Room.programs' canonical per-core answer (turn_live, quiet_since, pause, lifecycle), stubbed here.
         self.room_programs = {}
+        self.hub = AppRoomHub(self.engine_path, cards=self.cards, interval=3600)
+        set_hub(self.hub)
+        self.assertTrue(self.hub._lap().status == 'ready', self.hub.snapshot().reasons)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.session_pins = self.pins
         self.httpd.program_cards = self.cards
         self.httpd.session_universe = self.evidence
         self.calls = []
         self.httpd.glimpse_client_factory = self.client
-        # The route no longer joins the whole store. Publish through its one production builder,
-        # and explicitly advance that fixture writer after each test's direct store edits.
-        observer = object.__new__(server.Handler)
-        observer.server = self.httpd
+        # The route no longer joins the whole store. Publish through its one production builder, and explicitly
+        # advance the Hub and that fixture writer after each test's direct store or card-file edits.
         self.builder = SnapshotBuilder(self.cards, self.pins, self.evidence, interval=3600,
-                                       programs=lambda: self.room_programs,
-                                       pauses=lambda cores: observer._pauses(self.cards, self.httpd.session_pins, self.evidence),
-                                       seals=observer._seal_block).start()
+                                       programs=lambda: self.room_programs).start()
         self.httpd.program_card_snapshot = self.builder
-        self.builder.refresh(wait=True)
+        self.refresh()
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.close)
+
+    def refresh(self):
+        """Publish this test's direct writes, then rebuild the cards answer from that publication."""
+        self.assertTrue(self.hub._lap().status == 'ready', self.hub.snapshot().reasons)
+        self.builder.refresh(wait=True)
 
     def close(self):
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join()
         self.builder.close()
+        self.hub.stop()
         self.temp.cleanup()
 
     def client(self):
         raise AssertionError('a local read contacted Workflowy')
 
-    def request(self, route='/api/program-cards', method='GET', data=None, headers=None, raw=None):
-        if route.split('?', 1)[0] in ('/api/program-cards', '/api/program-cards/clear', '/api/program-cards/restore'):
-            self.builder.pins = self.httpd.session_pins
-            self.builder.refresh(wait=True)
+    def request(self, route='/api/program-cards', method='GET', data=None, headers=None, raw=None, refresh=None):
+        if refresh is None:
+            refresh = route.split('?', 1)[0].startswith('/api/program-cards')
+        if refresh:
+            self.refresh()
         connection = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=5)
         body = raw if raw is not None else json.dumps(data).encode() if data is not None else None
         fields = {'Content-Type': 'application/json'} if body is not None else {}
@@ -103,6 +128,15 @@ class CardsRoutes(unittest.TestCase):
                  'written_at': at, 'source': 'write'}
         self.cards.folder.mkdir(parents=True, exist_ok=True)
         (self.cards.folder / f'{core}.json').write_text(json.dumps(value), encoding='utf-8')
+        # A named program in the keeper index: ProgramCards.sync's _state asks Room.program for the kind, and an
+        # indexed program answers from the index rather than reaching the live Workflowy feed.
+        with Store.open(self.engine_path) as store:
+            with store.write('meta') as tx:
+                meta_index.put_program(tx, {
+                    'handle': f'[ap:{core}]', 'core': core, 'root_id': f'root-{core}', 'name': 'Program ' + core,
+                    'kind': 'quick', 'promoted': None, 'status': 'running', 'registry': None, 'conductor': None,
+                    'conductor_n': None, 'launched_by': None, 'read_at': at, 'version': 1, 'updated_at': at,
+                    'records': {'pause': None, 'card': {'state': result or 'running', 'at': at}}})
         if starred:
             self.pins.set('program:' + core)
         return value
@@ -159,18 +193,19 @@ class CardsRoutes(unittest.TestCase):
         first = self.seed('CARD01', progress='~40% · the App')
         self.seed('CARD02', progress='two lines underway', starred=False)
         self.seed('CARD03', result=None)
+        self.refresh()  # publish the seeded cards once; the route itself must neither rescan nor reload
         with patch.object(self.cards, 'all', side_effect=AssertionError('progress scanned all cards')), \
-             patch.object(self.cards, 'load', wraps=self.cards.load) as read:
-            code, answer = self.request('/api/program-cards/progress?cores=CARD01,CARD03,CARD04,%5Bap:CARD01%5D')
-        self.assertEqual(code, 200, answer)
-        self.assertEqual(answer['schemaVersion'], 1)
-        self.assertIsInstance(answer['as_of'], float)
-        self.assertEqual(answer['progress'], {'CARD01': first['progress']})
-        self.assertEqual([call.args[0] for call in read.call_args_list], ['CARD01', 'CARD03', 'CARD04'])
-        code, answer = self.request('/api/program-cards/progress?cores=CARD02')
-        self.assertEqual((code, answer['progress']['CARD02']['text']), (200, 'two lines underway'))
-        code, answer = self.request('/api/program-cards/progress?cores=')
-        self.assertEqual((code, answer['progress']), (200, {}))
+             patch.object(self.cards, 'load', side_effect=AssertionError('progress reloaded one card')):
+            code, answer = self.request('/api/program-cards/progress?cores=CARD01,CARD03,CARD04,%5Bap:CARD01%5D',
+                                        refresh=False)
+            self.assertEqual(code, 200, answer)
+            self.assertEqual(answer['schemaVersion'], 1)
+            self.assertIsInstance(answer['as_of'], float)
+            self.assertEqual(answer['progress'], {'CARD01': first['progress']})
+            code, answer = self.request('/api/program-cards/progress?cores=CARD02', refresh=False)
+            self.assertEqual((code, answer['progress']['CARD02']['text']), (200, 'two lines underway'))
+            code, answer = self.request('/api/program-cards/progress?cores=', refresh=False)
+            self.assertEqual((code, answer['progress']), (200, {}))
         self.assertEqual(self.calls, [])
 
     def test_progress_schema_and_method(self):
@@ -191,10 +226,11 @@ class CardsRoutes(unittest.TestCase):
         old = self.seed('CARD02', result=None, starred=False, reports=items[:1])
         self.seed('CARD03', result=None)
         before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.cards.folder.glob('*.json')}
+        self.refresh()  # the one scan that publishes every seeded card
         with patch.object(self.cards, 'all', wraps=self.cards.all) as scan:
-            code, answer = self.request()
+            code, answer = self.request(refresh=False)
+            self.assertEqual(scan.call_count, 0, 'the answer reuses the published Hub card snapshot')
         self.assertEqual(code, 200, answer)
-        self.assertEqual(scan.call_count, 1, 'the report index reuses the already loaded snapshot')
         entry = next(p for g in answer['groups'] for p in g['programs'] if p['core'] == 'CARD01')
         self.assertEqual(entry['reports'], first['reports'])
         self.assertEqual(answer['reports'], {'CARD01': items, 'CARD02': items[:1]})
@@ -202,12 +238,12 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual(self.single('CARD02')['program']['reports'], old['reports'])
         self.assertIsNone(self.single('CARD03')['program']['reports'])
         with patch.object(self.cards, 'all', side_effect=AssertionError('progress scanned all cards')), \
-             patch.object(self.cards, 'load', wraps=self.cards.load) as read:
-            code, answer = self.request('/api/program-cards/progress?cores=CARD01,CARD02,CARD03,GONE01')
+             patch.object(self.cards, 'load', side_effect=AssertionError('progress reloaded one card')):
+            code, answer = self.request('/api/program-cards/progress?cores=CARD01,CARD02,CARD03,GONE01',
+                                        refresh=False)
         self.assertEqual(code, 200, answer)
         self.assertEqual(answer['reports'], {'CARD01': items, 'CARD02': items[:1]})
         self.assertEqual(answer['progress'], {'CARD01': first['progress']})
-        self.assertEqual([call.args[0] for call in read.call_args_list], ['CARD01', 'CARD02', 'CARD03', 'GONE01'])
         self.assertEqual(self.request('/api/program-cards/progress?cores=')[1]['reports'], {})
         self.assertEqual({p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.cards.folder.glob('*.json')}, before)
         self.assertEqual(self.calls, [])
@@ -278,10 +314,19 @@ class CardsRoutes(unittest.TestCase):
         value['purpose']['text'] = 'Hand edited 雪'
         value['purpose']['at'] = value['workflowy_modified']
         self.fake_workflowy(value)
-        data = self.single(fresh=True)
+        import inspect
+        from engine.store import Store
+        original = Store.reader
+        def traced(*args, **kwargs):
+            assert any(frame.function == "_io" and frame.filename.endswith("app_room_hub.py")
+                       for frame in inspect.stack()), "fresh opened an engine reader outside AppRoomHub"
+            return original(*args, **kwargs)
+        with patch.object(Store, "reader", side_effect=traced):
+            data = self.single(fresh=True)
         self.assertEqual(data['fresh_status'], 'checked')
+        self.assertEqual(self.cards.load('CARD01')['source'], 'fresh')   # the Workflowy heal itself happened
+        # The named Hub refresh publishes the file heal before the builder answers it.
         self.assertEqual(data['program']['purpose']['text'], 'Hand edited 雪')
-        self.assertEqual(self.cards.load('CARD01')['source'], 'fresh')
         self.assertEqual([(f, v) for f, v, _, _ in self.calls], [('node', 'scry')])
         self.assertTrue(0 < self.calls[0][3] <= 2)
         self.assertEqual(self.calls[0][2]['depth'], 1)
@@ -379,7 +424,7 @@ class CardsRoutes(unittest.TestCase):
         code, reply = self.change('restore', cleared=cleared['cleared'])
         self.assertEqual((code, reply['pins']), (200, original))
         self.assertEqual(reply['restored'], cleared['cleared'])
-        self.assertEqual(json.loads(self.path.read_text()).get('retained', {}), {})
+        self.assertEqual(self.pins.retained(), {})  # the mark store keeps no cleared program star after Undo
 
     def test_off_on_and_clear_restar_return_card_order_and_leave_text_untouched(self):
         for core, at in [('CARD03', 30), ('CARD02', 10), ('CARD01', 10)]:
@@ -455,7 +500,7 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual(restored['operationId'], 'cards-op-7')
         self.assertEqual(restored['restored'], retry['reconciled'])
         self.assertEqual(self.pins.all(), original)
-        self.assertEqual(json.loads(self.path.read_text()).get('retained', {}), {})
+        self.assertEqual(self.pins.retained(), {})  # the mark store keeps no cleared program star after Undo
 
     def test_clear_without_an_operation_id_gets_a_server_name(self):
         self.seed('CARD01')
@@ -568,12 +613,6 @@ class CardsRoutes(unittest.TestCase):
         self.seed('STAR01')
         self.evidence.publish('opencode', [{'program': 'UNIV01', 'live': False,
                                             'last_at': (time.time() - 700) * 1000}])
-
-        class Scan:
-            def status(self):
-                return {'as_of': 7, 'programs': [{'core': 'SCAN01'}], 'seal_notes': [], 'notes_as_of': None,
-                        'error': None, 'running': False}
-        self.httpd.seal_scan = Scan()
         asked = []
 
         def read(cores):
@@ -581,6 +620,8 @@ class CardsRoutes(unittest.TestCase):
             return {}
         self.httpd.pause_reader = read
         pause = self.paused()
+        # SCAN01 has no card, star or evidence row: the canonical program answer alone names it, and the deleted
+        # scan-based core discovery is not a second pause source.
         self.room_programs.update({core: {'turn_live': False, 'quiet_since': None,
                                           'pause': dict(pause), 'lifecycle': None}
                                   for core in ('LOCA01', 'STAR01', 'UNIV01', 'SCAN01')})
@@ -601,15 +642,13 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual(set(self.pins.all()), {'program:PAUS01'})
         self.assertEqual(self.ledger, {})
 
-    def test_u03_cards_read_as_before_without_a_pause_reader_and_never_500_on_one_that_raises(self):
+    def test_u03_cards_read_as_before_without_a_pause_reader(self):
         self.seed('CARD01')
         code, plain = self.request()
         self.assertEqual((code, plain['pauses']), (200, {}))
         self.assertEqual(self.request('/api/program-cards?core=CARD01')[1]['pauses'], {})
-
-        def broken(cores):
-            raise RuntimeError('Program Core is down')
-        self.httpd.pause_reader = broken
+        # The published cards answer owns its pauses: a leftover custom pause reader is not on this route at all.
+        self.httpd.pause_reader = lambda cores: (_ for _ in ()).throw(RuntimeError('Program Core is down'))
         code, answer = self.request()
         self.assertEqual(code, 200, answer)
         self.assertEqual(answer['pauses'], {})

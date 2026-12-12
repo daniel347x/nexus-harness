@@ -20,6 +20,45 @@ CC = 'cc-11111111-1111-4111-8111-111111111111'
 NODES = ancestor_nodes(SAMPLE)
 
 
+class WriterHub:
+    """Closed RAM source for attribution unit tests; no engine or native fallback."""
+    def __init__(self):
+        self.rows, self.contexts, self.sources = {}, {}, []
+
+    def require_ready(self):
+        return SimpleNamespace(sessions_by_id=self.rows)
+
+    def session_lookup(self, sid):
+        return self.rows.get(sid)
+
+    def view_root_context(self, handle, **kwargs):
+        return self.contexts.get(handle, {
+            "sessions": [r for r in self.rows.values() if r.get("socket") == handle or r.get("program") == handle],
+            "tenures": [], "program": None})
+
+    def view_turns(self, sid, **kwargs):
+        source = next((source for source in self.sources if sid in source._indexes), None)
+        indexed = source._indexes[sid] if source else None
+        items = [{"message_id": m.data["id"], "role": m.data.get("type") or "assistant",
+                  "ts": (m.data.get("time") or {}).get("created", 0) / 1000,
+                  "tools": m.data.get("content") or []} for m in getattr(indexed, "messages", ())]
+        return items, {"ok": True, "items": items, "has_more": False}
+
+
+@pytest.fixture(autouse=True)
+def writer_hub(owned_app_room_hubs, monkeypatch):
+    import app_room_hub
+    hub = WriterHub()
+    monkeypatch.setattr(app_room_hub, "_default_hub", hub)
+    original = WriterSources.__init__
+    def create(source, *args, **kwargs):
+        kwargs.setdefault("hub", hub)
+        original(source, *args, **kwargs)
+        hub.sources.append(source)
+    monkeypatch.setattr(WriterSources, "__init__", create)
+    return hub
+
+
 def seat(sid=SID, created=10):
     return {'id': sid, 'backend': 'claude' if sid.startswith('cc-') else 'opencode', 'created': created, 'title': sid}
 
@@ -174,10 +213,8 @@ program_interface:
     target = ancestor_nodes(client.markdown)[0]
     assert target['handle'] == handle
     assert writing_call([message(tool(handle='[ap:SOCKET1]'))], target) == []
-    with patch('oc_client.oc_sessions', return_value=[{'metadata': {'socket': '[ap:SOCKET1]'}}]), \
-            patch('oc_seat.socket_rows', return_value=[]) as rows:
-        WriterSources().seats(target)
-        assert [call.args[0] for call in rows.call_args_list] == [handle, handle[:8]]
+    with patch('oc_client.oc_sessions', side_effect=AssertionError("native inventory fallback")):
+        assert WriterSources().seats(target) == []
     # The program's owners come from Room's tenures now (no root-note read); the AP creation time still does.
     assert [(family, verb) for family, verb, _ in client.calls] == [
         ('node', 'ancestors'), ('anchor', 'point.read')]
@@ -281,17 +318,16 @@ def test_claude_turn_uses_server_refs_and_one_events_page_without_selecting_mana
     facade.events.assert_called_once_with(sessionRef='opaque-session', scopeRef='opaque-scope')
 
 
-def test_seats_reuses_socket_rows_with_only_one_opencode_inventory():
+def test_seats_reads_only_the_hub_socket_context(writer_hub):
     sources = WriterSources()
-    with patch('oc_client.oc_sessions', return_value=[{'id': SID}]) as inventory, \
-            patch('oc_seat.socket_rows', return_value=[(10000, SID, '?', 'seat', 'worker')]) as rows:
+    writer_hub.rows[SID] = {**seat(), "socket": NODES[0]["handle"], "title": "worker"}
+    with patch('oc_client.oc_sessions', side_effect=AssertionError("native inventory fallback")) as inventory:
         assert sources.seats(NODES[0])[0] == seat() | {'title': 'worker'}
-        sources.seats(NODES[1])
-        inventory.assert_called_once()
-        assert rows.call_args_list[0].args == ('[ap:3OXL1Q]', [{'id': SID}], False, {})
+        assert sources.seats(NODES[1]) == []
+        inventory.assert_not_called()
 
 
-def test_manager_inventory_matches_exact_number_and_real_role_not_worker_title():
+def test_manager_inventory_matches_exact_number_and_real_role_not_worker_title(writer_hub):
     rows = [
         {'id': SID, 'backend': 'opencode', 'kind': 'manager', 'title': 'Manager-Session-254', 'created': 10000},
         {'id': 'ses_other123', 'backend': 'opencode', 'kind': 'manager', 'title': 'Manager-Session-254-a', 'created': 9999},
@@ -312,15 +348,12 @@ def test_manager_inventory_matches_exact_number_and_real_role_not_worker_title()
             return {'ok': True, 'data': {'id': sid, 'backend': row['backend'], 'title': row['title'],
                                          'created': row['created']}, 'coverage': {'store': 'ok'}}
 
-    room = Room()
+    writer_hub.rows.update((row['id'], row) for row in rows)
     sources = WriterSources()
     sources._sessions = [{'id': 'ses_stale', 'title': 'Manager-Session-254', 'agent': 'manager'}]
     sources.host_managers = lambda: (_ for _ in ()).throw(AssertionError('the removed Claude fallback was used'))
-    with patch('view_writer.pane_room.open_room', return_value=room), \
-            patch('view_writer.pane_room.close_room', lambda value: None):
-        found = sources.managers('Manager-Session-254 ⚓')
+    found = sources.managers('Manager-Session-254 ⚓')
     assert {c['id'] for c in found} == {SID}
-    assert room.calls == [('manager', 200, None)]
 
 
 def native(n):
@@ -337,6 +370,10 @@ def seed_program_tenures(handle, rows):
             put_tenures(tx, handle, rows)
     finally:
         store.close()
+    from app_room_hub import get_hub
+    get_hub().contexts[handle] = {
+        "sessions": [], "program": None,
+        "tenures": [{**row, "started_at": row.get("started_at")} for row in rows if row.get("session")]}
 
 
 def host_record(n, role, *, title=None, label=None, days=1.0, first=None, created=None, archived=None):
@@ -443,9 +480,8 @@ def test_narrow_claude_reads_answer_as_the_whole_inventory_did(honour):
     # P3: managers reads Room.sessions(kind='manager') alone; with no readable Room it answers none
     # and spends no Claude-host inventory read on the question.
     before = len(host.calls)
-    with patch('view_writer.pane_room.open_room', return_value=None):
-        for name in MANAGER_NAMES:
-            assert sources.managers(name) == [], name
+    for name in MANAGER_NAMES:
+        assert sources.managers(name) == [], name
     assert len(host.calls) == before
     assert sources.candidate('claude', UNKNOWN) == {'backend': 'claude', 'id': UNKNOWN, 'title': UNKNOWN, 'created': 0}
     # One narrow read per session id, never a whole-inventory read.
@@ -453,7 +489,7 @@ def test_narrow_claude_reads_answer_as_the_whole_inventory_did(honour):
     assert not host.whole
 
 
-def test_writer_sources_never_read_the_whole_claude_inventory():
+def test_writer_sources_never_read_the_whole_claude_inventory(writer_hub):
     host = NarrowHost(INVENTORY)
     program = f'''```yaml
 program_interface:
@@ -485,10 +521,14 @@ program_interface:
         def program(self, handle, *, sessions=False, limit=20, cursor=None, **kwargs):
             return {'ok': True, 'data': None, 'items': [], 'has_more': False, 'next_cursor': None}
 
-    room = ManagerRoom()
-    with patch('oc_client.oc_sessions', return_value=[]), patch('oc_seat.socket_rows', return_value=[]), \
-            patch('view_writer.pane_room.open_room', return_value=room), \
-            patch('view_writer.pane_room.close_room', lambda value: None):
+    writer_hub.rows.update((r["execution_id"], {
+        "id": r["execution_id"], "backend": "claude", "kind": "manager",
+        "title": r.get("label") or (r.get("labels") or {}).get("title") or r["execution_id"],
+        "created": r.get("first_launched_at") or r.get("created_at") or 0})
+        for r in INVENTORY if r.get("role") == "Manager")
+    writer_hub.contexts["[ap:PROG01]"] = {"sessions": [], "program": None, "tenures": [
+        {"session": "cc-" + native(7), "started_at": 1_700_000_500}, {"session": UNKNOWN, "started_at": 0}]}
+    with patch('oc_client.oc_sessions', side_effect=AssertionError("native inventory fallback")):
         by_program = resolve_writer('[ap:LEAF01]', Client(chain('Root', '[ap:PROG01] Program #prog-root', '[ap:LEAF01] Report'),
                                                           program, 1_800_000_000), WriterSources(host))
         dock = 'Manager-Session-254 #wfy-ns--local ▸7 · desc:17 · self:57B · tree:290.1KiB ⚓ Ⓛ'
@@ -496,11 +536,10 @@ program_interface:
     assert by_program['found'] and by_program['via'] == 'program' and by_program['chosen']['id'] == 'cc-' + native(7)
     assert by_program['chosen']['title'] == '⚖️ Conductor · a program'
     assert by_manager['found'] and by_manager['via'] == 'manager' and by_manager['chosen']['id'] == 'cc-' + native(1)
-    assert by_program['turn'] is None and by_manager['turn'] is None
-    with patch('view_writer.pane_room.open_room', return_value=room), \
-            patch('view_writer.pane_room.close_room', lambda value: None):
-        selected = resolve_writer('[ap:LEAF01]', Client(chain('Root', dock, '[ap:LEAF01] hand-written')),
-                                  narrow_sources(host), candidate_id='cc-' + native(1))
+    assert by_program['turn']['readOnly'] is True
+    assert by_manager['turn'] is None and by_manager['ambiguous']
+    selected = resolve_writer('[ap:LEAF01]', Client(chain('Root', dock, '[ap:LEAF01] hand-written')),
+                              narrow_sources(host), candidate_id='cc-' + native(1))
     assert selected['turn']['session']['descriptor']['sessionRef'] == 'session:cc-' + native(1) + ':1'
     assert host.calls and not host.whole
     assert all('execution_ids' in params or 'role' in params for _, params in host.calls)

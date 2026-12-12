@@ -68,8 +68,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                    and operation observations through fixed oc.sh view routes off the request thread
                                    (boom_bridge.py). Questions go on stdin; exact CLI answers are not re-derived.
                                    Ordinary program reuse lasts 600 s unless refresh; same origin policy as /m
-  GET  /api/standing-agents[?refresh=1]  🎛️ 📥 the allocator agent's and the inbox agent's own `status --json`, unchanged,
-                                   each read by an oc.sh child off the request thread (standing_agents.py), reused 15 s
+  GET  /api/standing-agents[?refresh=1]  🎛️ 📥 declared roles from AppRoomHub's demand-driven health and holder reading,
+                                   projected by standing_agents.py and reused 15 s; no status child or idle SQL poll
   GET  /api/neon/sessions          fresh distinct session and native process counts from `oc.sh neon_switch quiet --json`,
                                    enriched optionally from `health.lifecycle.neon.live` and keyed host cards; no cache or timeout
   GET  /api/claude/open-sessions   a fresh open Claude session count from `oc.sh unbog show --json`;
@@ -216,7 +216,7 @@ from engine.mark import MarkMigrationPendingError  # noqa: E402  (every live mar
 from view_writer import resolve_writer, WriterSources  # noqa: E402  (read-only View attribution, request-local)
 import boom_bridge  # noqa: E402  (💥 Boom: oc.sh view --json children off the request thread)
 import pane_tokens  # noqa: E402  (📊 Tokens: the usage ledger read-only, off the request thread)
-import standing_agents  # noqa: E402  (🎛️ 📥 Standing agents: status and the inbox's log, oc.sh children off the request thread)
+import standing_agents  # noqa: E402  (🎛️ 📥 Hub health and the inbox log child)
 import backup_status  # noqa: E402  (💾 the backup warning box: oc.sh backup status --json, a child off the request thread)
 import native_status  # noqa: E402  (🧬 runtime compatibility: oc.sh native status --json, a child off the request thread)
 import desk_history  # noqa: E402  (⚖️ the Desk's decisions: oc.sh desk history --json, a child off the request thread)
@@ -395,7 +395,7 @@ _hub = get_hub()
 _boom = boom_bridge.BoomBridge(activity=_activity)  # 💥 Boom's one owner; a child it runs holds start.sh restart
 _boom.hub = _hub
 _tokens = pane_tokens.PaneTokens()  # 📊 Tokens' one owner: read-only ledger answers, kept until the next build
-_standing = standing_agents.StandingAgents()  # 🎛️ 📥 the Standing agents group's one owner: oc.sh status/log readings
+_standing = standing_agents.StandingAgents()  # 🎛️ 📥 Hub health and inbox log readings
 _backup = backup_status.BackupStatus()  # 💾 the backup warning box's one owner: oc.sh backup status readings
 _native = native_status.NativeStatus()  # 🧬 the runtime-compatibility item's one owner: oc.sh native status readings
 _desk = desk_history.DeskHistory()  # ⚖️ the Desk's decisions' one owner: oc.sh desk history readings, read-only
@@ -4730,7 +4730,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._standing_agents_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/standing-agents (both standing agents' status) and GET /api/standing-agents/inbox-log?since=24h|7d|all (the inbox's history) behind the shared loopback/Serve origin guard, GET only, refresh=1 optional: standing_agents.StandingAgents (server.standing_agents in tests, else the one _standing) reads them through oc.sh children off the request thread, answered under the 16 MiB final-wire convention (status: 200 with each agent's reading or its own error; a log: 200, or 502 with a plain error; 400 a bad query, 404 another path). A page gone while waiting gets no answer.,
+    #   comment=Guarded standing-role status from AppRoomHub health and holder RAM, plus the independent inbox-log child; GET and optional refresh preserve existing envelopes and final wire bounds. Status never launches an oc.sh child or an engine reader here; unreadable health remains unavailable. A departed page gets no answer.,
     # ]
     def _standing_agents_route(self, path, query):
         """🎛️ 📥 Standing agents: fixed readings only; the commands and children belong to standing_agents."""
@@ -5345,6 +5345,7 @@ class Handler(BaseHTTPRequestHandler):
                     checked = pane_program_cards.fresh(cards, core,
                                 getattr(self.server, 'glimpse_client_factory', GlimpseClient))
                     if checked == 'checked':
+                        get_hub().refresh_cards_sync()
                         builder.refresh(wait=True)
                 answer = builder.read(core=core, **page)
                 if checked is not None:

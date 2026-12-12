@@ -2,6 +2,9 @@
 from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+import http.client
+from http.server import ThreadingHTTPServer
+import json
 import threading
 import sys
 from types import MappingProxyType, SimpleNamespace
@@ -135,6 +138,21 @@ def test_cold_pages_share_one_reader_and_close_before_publication(fake):
         shot.cursor = 8
 
 
+def test_cold_start_drains_every_page_beyond_two_thousand_rows(fake, monkeypatch):
+    pages = []
+    def sessions(room, *, limit, cursor=None, **kwargs):
+        pages.append((limit, cursor))
+        start = int(cursor or 0)
+        end = min(start + limit, 4501)
+        return answer([{"id": f"ses_{i}", "backend": "opencode"} for i in range(start, end)],
+                      more=end < 4501, cursor=str(end) if end < 4501 else None)
+    monkeypatch.setattr(module.Room, "sessions", sessions)
+    shot = fake.hub._lap()
+    assert shot.status == "ready" and len(shot.sessions_by_id) == 4501
+    assert pages == [(2000, None), (2000, "2000"), (2000, "4000")]
+    assert len(fake.opened) == 1 and fake.opened[0].closed
+
+
 @pytest.mark.parametrize("failure", ["raise", "envelope", "cursor"])
 def test_failed_later_page_discards_every_partial_row(fake, failure):
     fake.state.fail = failure
@@ -188,6 +206,14 @@ def test_incremental_exact_ids_pruned_rows_forgotten_and_leg_events(fake):
     assert set(old.sessions_by_id) == {"ses_first", "ses_second"}
 
 
+def test_primary_holder_catches_event_free_standing_bindings_in_the_same_lap(fake):
+    assert fake.hub._lap().primary_holder["session"] == "ses_primary"
+    fake.state.holder = "ses_successor"
+    shot = fake.hub._lap()
+    assert shot.status == "ready" and shot.primary_holder["session"] == "ses_successor"
+    assert len(fake.opened) == 2 and all(store.closed for store in fake.opened)
+
+
 @pytest.mark.parametrize("program", [None, "[ap:ABC123]"])
 def test_seal_queue_global_and_program_events_refresh_ram_and_notify(fake, program):
     fake.hub._lap()
@@ -211,6 +237,8 @@ def test_refresh_receipt_timeout_unavailable_and_noop(fake, monkeypatch):
         fake.hub.refresh_domain_sync(2, timeout=0.001)
     assert failed.value.committed_event_id == 2
     fake.hub._publish(HubSnapshot(as_of=1, reasons=("the engine is unreadable",)))
+    monkeypatch.setattr(fake.hub, "start", lambda: fake.hub._publish(
+        HubSnapshot(as_of=2, reasons=("the engine is still unreadable",))))
     with pytest.raises(HubUnavailableError) as failed:
         fake.hub.refresh_domain_sync(2)
     assert failed.value.committed_event_id == 2
@@ -356,4 +384,174 @@ def test_real_mark_events_patch_ram_without_whole_kind_rescans(real_hub, monkeyp
     assert "program:P00000" in second.marks["stars"].entries
     assert second.marks["stars"].revision != first.marks["stars"].revision
     assert calls == [(("program:[ap:P00000]", "star"), {"include_cleared": True})]
+    assert not _engine_fds(real_hub.path)
+
+
+def test_backend_coverage_transition_reprojects_only_affected_cached_ids(real_hub):
+    from engine.store import Store
+    from engine.meta import index
+    first = real_hub._lap()
+    assert first.status == "ready"
+    ids = [sid for sid, row in first.sessions_by_id.items() if row["backend"] == "opencode"]
+    with Store.open(real_hub.path) as store:
+        index.ensure(store)
+        with store.write("meta") as tx:
+            index.set_silent(tx, "opencode", "a backend outage without a session event", now=real_hub.clock())
+    second = real_hub._lap()
+    assert second.status == "ready", second.reasons
+    assert second.cursor == first.cursor
+    assert second.coverage["opencode"] == "silent"
+    assert all(second.sessions_by_id[sid]["state"] == "unknown" for sid in ids)
+
+
+@contextmanager
+def http_hub(hub):
+    """The real HTTP entry point and mark/pin routes with inert unrelated services."""
+    import server
+    import marks
+    from oc_pins import SessionPins
+    from seal_queue import SealQueue
+    module.set_hub(hub)
+    class Handler(server.Handler):
+        def log_message(self, *args):
+            pass
+        def _claude_origin(self, **kwargs):
+            pass
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    httpd.session_pins = SessionPins()
+    httpd.marks = marks.Registry({"stars": marks.StarsKind(httpd.session_pins)})
+    httpd.seal_queue = SealQueue()
+    httpd.program_card_snapshot = SimpleNamespace(refresh=lambda **kw: None,
+                                                  forgettable=lambda: ["P00000"])
+    worker = threading.Thread(target=lambda: httpd.serve_forever(poll_interval=0.01), daemon=True)
+    worker.start()
+
+    def request(path, method="GET", data=None):
+        conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+        try:
+            conn.request(method, path, body=json.dumps(data).encode() if data is not None else None,
+                         headers={"Content-Type": "application/json"} if data is not None else {})
+            res = conn.getresponse()
+            return res.status, json.loads(res.read()), dict(res.getheaders())
+        finally:
+            conn.close()
+    try:
+        yield httpd, request
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        worker.join(3)
+
+
+@pytest.mark.parametrize("error_type", [HubRefreshTimeout, HubUnavailableError])
+@pytest.mark.parametrize("route,payload", [
+    ("/api/pins", {"schemaVersion": 1, "key": "program:P00000", "pinned": True}),
+    ("/api/marks/bookmarks", {"schemaVersion": 1, "set": {"program:P00000": {}}}),
+    ("/api/program-seal", {"schemaVersion": 1, "action": "seal", "via": "app:desktop", "items": [{"core": "P00000"}]}),
+])
+def test_real_http_postcommit_failure_is_503_with_commit_receipt(real_hub, monkeypatch, error_type, route, payload):
+    from engine.mark import MarkStore
+    from engine.store import Store
+    assert real_hub._lap().status == "ready"
+    seen = []
+
+    def fail(event_id, timeout=2.0):
+        assert event_id is not None
+        seen.append(event_id)
+        raise error_type("the committed event is not yet visible", committed_event_id=event_id)
+
+    monkeypatch.setattr(real_hub, "refresh_domain_sync", fail)
+    with http_hub(real_hub) as (httpd, request):
+        code, result, headers = request(route, "POST", payload)
+        assert code == 503, result
+        assert result["ok"] is False and result["committed"] is True and result["snapshot_fresh"] is False
+        assert result["error"] == error_type.code and result["committed_event_id"] == seen[-1]
+        assert headers["Cache-Control"] == "no-store"
+    with Store.reader(real_hub.path) as store:
+        if route == "/api/program-seal":
+            from engine.prog import ProgRecords
+            assert ProgRecords.seal_queue_status(store)["entries"]
+        else:
+            kind = "star" if route == "/api/pins" else "bookmark"
+            assert MarkStore(store).get_mark("program:[ap:P00000]", kind) is not None
+
+
+def test_http_mark_and_pin_lists_have_zero_reader_opens_outside_hub(real_hub, monkeypatch):
+    import inspect
+    assert real_hub._lap().status == "ready"
+    original = module.Store.reader
+    calls = []
+
+    def reader(path=None):
+        callers = inspect.stack()
+        assert any(frame.filename.endswith("app_room_hub.py") and frame.function == "_io" for frame in callers)
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(module.Store, "reader", reader)
+    with http_hub(real_hub) as (httpd, request):
+        for kind in ("stars", "showcase", "bookmarks", "session-notes", "model-choices", "item-tags", "view-saved"):
+            code, reply, headers = request("/api/marks/" + kind)
+            assert code == 200, (kind, reply)
+        code, reply, headers = request("/api/pins")
+        assert code == 200 and "pins" in reply
+    assert calls == []
+    assert not _engine_fds(real_hub.path)
+
+
+def test_normal_http_reader_families_share_the_hub_boundary(real_hub, tmp_path, monkeypatch):
+    import inspect
+    import pane_program_cards
+    from test_w4e_opencode_claude_followers import _claude_follower, _scratch_settings, _universe
+    from test_w1e2_unknown_outage import NativeSources, native_row
+    from opencode_programs import OpenCodeNativeObserver
+    assert real_hub._lap().status == "ready"
+    module.set_hub(real_hub)
+    settings = _scratch_settings(tmp_path, monkeypatch)
+    facade, host_observer = _claude_follower(settings)
+    host_observer.request_view("all")
+    host_observer.follow()
+    sid = next(sid for sid in real_hub.snapshot().sessions_by_id if sid.startswith("ses_"))
+    native = OpenCodeNativeObserver(request=NativeSources([native_row(sid, core="P00000")]),
+                                    hub=real_hub, universe_state=_universe(settings))
+    native._follow_once()
+    original_program = module.Meta.program
+    def program(meta, handle, **kwargs):
+        if kwargs.get("shape"):
+            return SimpleNamespace(shape={"schemaVersion": 1, "program": handle})
+        return original_program(meta, handle, **kwargs)
+    monkeypatch.setattr(module.Meta, "program", program)
+    monkeypatch.setattr(module.Room, "turns", lambda *a, **kw: answer(
+        [{"message_id": "one", "role": "assistant", "ts": 1}], data={"session": "fixture"}))
+    original = module.Store.reader
+    calls = []
+    def reader(*args, **kwargs):
+        assert any(frame.function == "_io" and frame.filename.endswith("app_room_hub.py")
+                   for frame in inspect.stack()), "an HTTP route opened a reader outside AppRoomHub"
+        calls.append(args)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(module.Store, "reader", reader)
+    builder = pane_program_cards.SnapshotBuilder(real_hub.cards, _universe(settings).pins, _universe(settings)).start()
+    builder.refresh(wait=True)
+    try:
+        with http_hub(real_hub) as (httpd, request):
+            httpd.claude_reader = facade
+            httpd.opencode_programs = native
+            httpd.program_card_snapshot = builder
+            routes = [
+                "/api/cards?ids=" + sid, "/api/claude/sessions?view=all",
+                "/api/claude/turns?uuid=11111111-2222-4333-8444-555555555555",
+                "/api/claude/launch-defaults", "/api/opencode/programs?view=all",
+                "/api/opencode/activity", "/api/program-shape?program=P00000",
+                "/api/program-cards", "/api/program-cards/progress?cores=P00000", "/api/program-seal",
+            ]
+            for route in routes:
+                code, reply, headers = request(route)
+                assert code == 200, (route, code, reply)
+        assert len(calls) >= 2
+    finally:
+        builder.close()
+        host_observer.close()
+        native.close()
+        real_hub.stop()
     assert not _engine_fds(real_hub.path)

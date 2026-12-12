@@ -703,7 +703,7 @@ async def _terrain(wf, root):
     return answer['root'], answer.get('children') or []
 
 
-def _state(root, *, room=None):
+def _state(root, *, room=None, room_evidence=None):
     from oc_common import extract_yaml_block
     # Some cached root notes store their YAML with HTML-escaped quotes (&quot;).
     note = html.unescape(root.get('note') or '')
@@ -713,7 +713,9 @@ def _state(root, *, room=None):
         # A named program's kind is Room's alone: an unknown or unreadable Room is never re-read from the note,
         # so a promoted full program cannot be taken for a quick one by its historical policy fence.
         try:
-            if room is None:
+            if room_evidence is not None:
+                kind = (room_evidence.programs_by_handle.get(f"[ap:{match.group(1)}]") or {}).get("kind")
+            elif room is None:
                 from engine.room import Room
                 opened = Room.open()
                 try:
@@ -899,13 +901,26 @@ class ProgramCards:
         self._cache = {}
         self._cache_lock = threading.Lock()
 
-    def _require_hold(self, core):
+    def _require_hold(self, core, *, room_evidence=None):
         """Use the shared caller-bound fence before local or Workflowy writes, including a new root's card."""
-        from conductor_fence import require_conductor_hold
+        from conductor_fence import require_conductor_hold, conductor_program
         from engine.meta import calling_session
         if not calling_session():
             return  # Dan's CLI has no Conductor session to fence.
-        require_conductor_hold()
+        if room_evidence is None:
+            require_conductor_hold()
+            return
+        caller = room_evidence.sessions_by_id.get(calling_session()) or {}
+        bound = conductor_program(dict(caller), caller.get("role"), caller.get("program"))
+        if bound is None and ({caller.get("role"), caller.get("lifetime_class"), caller.get("kind")}
+                              & {"conductor", "conductor_fork"}):
+            bound = caller.get("program")
+        if bound is not None:
+            from app_room_hub import get_hub
+            refusal = get_hub().conductor_hold_refusal(bound, calling_session())
+            if refusal is not None:
+                print(refusal, file=sys.stderr)
+                raise SystemExit(5)
 
     def _path(self, core):
         return self.folder / f'{core_of(core)}.json'
@@ -1035,14 +1050,15 @@ class ProgramCards:
                 found[core_of(core)] = display_card({**raw, **batch.get(handle, {})})
         return found
 
-    def _save(self, card):
+    def _save(self, card, *, local_sections=None):
         """Publish the rebuildable cache without any local-only section; return the same display view as load."""
         payload = {key: value for key, value in card.items() if key not in _LOCAL_KEYS}
         path = self._path(payload['core'])
         mark_files.publish(path, (json.dumps(payload, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
         with self._cache_lock:
             self._cache.pop(path, None)
-        return display_card({**payload, **self._written_locals(payload['core'])})
+        local = self._written_locals(payload['core']) if local_sections is None else local_sections
+        return display_card({**payload, **local})
 
     @contextmanager
     def _local_write(self):
@@ -1062,9 +1078,9 @@ class ProgramCards:
         """The card record after a local write: the rebuildable cache merged with the fresh prog_records sections."""
         return display_card({**raw, **self._written_locals(core)})
 
-    def _project(self, root, card, parts, previous, source, kind=None, *, room=None):
+    def _project(self, root, card, parts, previous, source, kind=None, *, room=None, room_evidence=None):
         core = _identity(root)
-        observed_kind, state = _state(root, room=room)
+        observed_kind, state = _state(root, room=room, room_evidence=room_evidence)
 
         return {'schemaVersion': SCHEMA_VERSION, 'core': core, 'root': f'[ap:{core}]',
                 'card': card['id'], 'title': program_title(root['name']), 'kind': kind or observed_kind,
@@ -1220,9 +1236,9 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.sync,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Verify a bound Conductor's Room hold before local healing; then retain part precision under the program flock, publishing the rebuildable cache with no local-only section (prog_records owns them and load merges them back). Never replace newer card data with older data or persist derived Progress.,
+    #   comment=Heal the rebuildable Workflowy card cache under the existing program flock, preserving raw part precision and newer local data. App fresh reads inject Hub evidence for prior locals and program kind, use the Hub's named hold check for known Conductors, and never open an engine reader or retain a writable Store; CLI sync keeps its existing read path.,
     # ]
-    async def sync(self, wf, root, *, source='sync'):
+    async def sync(self, wf, root, *, source='sync', room_evidence=None):
         """No Workflowy writes. source='fresh' for a single-card popup read.
 
         The pane/CLI owns the read's observer deadline/fail-soft presentation.
@@ -1234,10 +1250,17 @@ class ProgramCards:
         if source not in ('sync', 'fresh'):
             raise ValueError('sync source must be sync or fresh')
         core = await _root_core(wf, root)
-        self._require_hold(core)
+        self._require_hold(core, room_evidence=room_evidence)
         async with self._async_locked(core):
             identity, children = await _terrain(wf, f'[ap:{core}]')
-            previous = self.load(core, strict=True)
+            if room_evidence is None:
+                previous = self.load(core, strict=True)
+                local = None
+            else:
+                prior = room_evidence.cards_by_program.get(core) or {}
+                local = {key: prior[key] for key in _LOCAL_KEYS if key in prior}
+                raw = self._read_raw(core, strict=True)
+                previous = {**raw, **local} if raw is not None else None
             found = find_card(children, warn=self.warn)
             if found is None:
                 return display_card(previous)
@@ -1247,7 +1270,8 @@ class ProgramCards:
                 return display_card(previous)
             parts = _retain_precision(parse_note(found.get('note') or ''), previous, modified, children=children)
             return self._save(self._project(identity, found, parts, previous, source,
-                                            room=getattr(wf, '_state_room', None)))
+                                            room=getattr(wf, '_state_room', None),
+                                            room_evidence=room_evidence), local_sections=local)
 
     # @beacon[
     #   id=program-cards@ProgramCards.resume,
