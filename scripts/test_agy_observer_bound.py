@@ -1695,7 +1695,7 @@ def without_reconciled_reconstruction():
     from claude_headless import antigravity
     reconstruct = antigravity.Runtime.reconstruct
 
-    def unreconstructing(runtime, record):
+    def unreconstructing(runtime, record, **kwargs):
         store, record_put, get = runtime.store, runtime.store.agy_put, runtime.store.agy_get
 
         def unreconciled(kind, sid, body, key=''):
@@ -1707,7 +1707,7 @@ def without_reconciled_reconstruction():
             return record_put(kind, sid, body, key)
         store.agy_put = unreconciled
         try:
-            return reconstruct(runtime, record)
+            return reconstruct(runtime, record, **kwargs)
         finally:
             store.agy_put = record_put
     antigravity.Runtime.reconstruct = unreconstructing
@@ -2008,6 +2008,10 @@ def twin_of(base, sid):
     twin = over(point, sid, store=store)
     try:
         twin.synchronous()
+        # A restarted live host verifies the complete adopted prefix, beyond the observer's tail window.
+        # Give the twin that same evidence before comparing whole source records, including their hash.
+        twin.session.adopted = True
+        asyncio.run(twin.runtime.verify_adopted_prefixes())
         contents = {key: text for key, text in masked(twin.store.db, sid, copy_run).items() if key[0] != 'execution'}
         keys = {key: copy.deepcopy(twin.record.get(key)) for key in TWIN_RECORD_KEYS}
         context = context_facts(context_report(twin.store, twin.record, twin.session.delivery))
@@ -2047,7 +2051,7 @@ def write_between(client, base, state, binding, planned, writer):
               what='the ACP task update projected')
         return update
     closed = client.call('antigravity', operation='close', execution_id=state['execution_id'], force=True,
-                         authority='the close route of the scratch-host writer test')
+                         decider={'kind': 'dan', 'ref': 'scratch-host writer test'})
     assert closed['closed'] is True, closed
     return None
 
