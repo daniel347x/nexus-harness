@@ -111,7 +111,8 @@ def test_at_pb04_preserved_deliberate_policies():
     with pytest.raises(ValueError, match="Neon is forbidden"):
         bsp.check_launch(model="antigravity/gemini-4-neon", standing_role="allocator")
     with pytest.raises(ValueError, match="Neon is forbidden"):
-        bsp.check_launch(model="antigravity/gemini-4-neon", row="ANALYST.tower")
+        # Dan L1 [ap:3GYGDH] lifted ANALYST.tower on main; MGR_TOOL stays forbidden as background work.
+        bsp.check_launch(model="antigravity/gemini-4-neon", row="MGR_TOOL")
     # Ordinary program worker on Neon stays permitted.
     bsp.check_launch(model="antigravity/gemini-4-neon", row="IMPL.primary")
 

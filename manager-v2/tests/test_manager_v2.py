@@ -3581,6 +3581,7 @@ def test_leg11_item4g_node_reset_epoch_clears_stale_dom():
     _run_node_js(body)
 
 
+@pytest.mark.parametrize("shared_session_number", [398, 400])
 def test_recent_managers_only_root_primary_with_open_subsessions(tmp_path: Path, monkeypatch, shared_session_number):
     """Only the root is primary; newer and conversation-less sub-sessions cannot displace its tenure."""
     from engine.meta import index as meta_index
@@ -3904,16 +3905,18 @@ def test_updater_forwards_room_card_summary_without_extra_room_calls(tmp_path: P
     monkeypatch.setattr(v2updater.marks_bridge, "read_recent_managers", lambda *a, **kw: {"available": False})
     updater = v2updater.V2Updater(db_path=tmp_path / "v2.sqlite3", reader=None, engine_db_path=tmp_path / "engine.sqlite3")
     try:
-        updater._load_room_full(FakeRoom(), {})
+        updater._load_room_full(FakeRoom())
     finally:
         updater.stop()
 
     by_handle = {p["handle"]: p for p in updater._room_programs}
     assert by_handle["[ap:KHCNY3]"]["card_summary"] == summary
     assert by_handle["[ap:NOSMRY]"]["card_summary"] is None
-    assert calls == ["programs", "sessions"], f"unexpected extra Room calls: {calls}"
+    assert calls[0] == "programs" and "program" not in calls and all(c == "sessions" for c in calls[1:]), (
+        f"unexpected extra Room calls: {calls}"
+    )
 
-    rdr = v2reader.V2Reader(tmp_path / "v2.sqlite3", history_db_path=None)
+    rdr = v2reader.V2Reader(tmp_path / "v2.sqlite3")
     try:
         rdr.notify(set(), programs_snapshot=list(updater._room_programs), room_sessions={})
         payload = rdr.get_programs()

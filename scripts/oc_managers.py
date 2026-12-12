@@ -374,8 +374,7 @@ def _ap(handle) -> str | None:
 
 def _leading_ap(name: str | None) -> str | None:
     """Extract a leading AP handle from a full Dock title, independently of its decoration and tags."""
-    match = re.match(r"^\s*\[ap:([A-Z0-9]{2,})\]", str(name or ""), re.I)
-    return f"[ap:{match.group(1).upper()}]" if match else None
+    return anchor_ids.own_ap(name)
 
 
 def kind_of(who: dict | None) -> str:

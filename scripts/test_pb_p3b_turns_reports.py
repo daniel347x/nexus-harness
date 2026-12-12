@@ -346,21 +346,26 @@ def test_at_pb07_host_receipts_promoted_columns_and_wording_kind_cutover_product
     assert legacy_facts["turns"][1]["kind"] == "steer" and legacy_facts["turns"][1]["kind_source"] == "wording"
     assert any("post-flip carry on" in c["text"] for c in spy_calls)
 
-    # 6. End-to-end ingest_turns reads engine.sqlite3:msg_counters (cutover_state='live' + cutover_flipped_at).
+    # 6. End-to-end ingest_turns reads engine.sqlite3:msg_counters (cutover_state='live' + cutover_flipped_at)
+    # through Store.reader() + engine.msg.cutover.cutover_flipped_at_epoch (LG-338).
+    from engine.msg.store import Mail
+    from engine.store import Store as EngineStore
+
     eng_dir = tmp_path / "engine"
     eng_dir.mkdir()
     eng_db = eng_dir / "engine.sqlite3"
-    econn = sqlite3.connect(eng_db)
-    econn.execute("CREATE TABLE msg_counters(key TEXT PRIMARY KEY, value INTEGER, text_value TEXT, updated_at REAL)")
-    econn.executemany(
-        "INSERT INTO msg_counters(key, value, text_value, updated_at) VALUES (?,?,?,?)",
-        [
-            ("cutover_state", 1, "live", float(T_s)),
-            ("cutover_flipped_at", T_s, _iso_utc(T_s), float(T_s)),
-        ],
-    )
-    econn.commit()
-    econn.close()
+    with EngineStore.open(eng_db) as estore:
+        Mail.ensure(estore)
+        with estore.write("msg") as tx:
+            tx.executemany(
+                "INSERT INTO msg_counters(key, value, text_value, updated_at) VALUES (?,?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, text_value=excluded.text_value, "
+                "updated_at=excluded.updated_at",
+                [
+                    ("cutover_state", 1, "live", float(T_s)),
+                    ("cutover_flipped_at", T_s, _iso_utc(T_s), float(T_s)),
+                ],
+            )
     monkeypatch.setenv("OC_ENGINE_DIR", str(eng_dir))
 
     projects_dir = tmp_path / "projects"

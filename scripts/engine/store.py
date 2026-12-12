@@ -210,13 +210,12 @@ _READS = {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, s
 _READ_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list",
                  "journal_mode", "synchronous", "busy_timeout", "foreign_keys", "user_version", "data_version",
                  "page_count", "page_size", "freelist_count", "integrity_check", "quick_check"}   # read, never set
-# The six introspection pragmas always carry the table/index name in SQLite's arg2; they never write. quick_check and
-# integrity_check join them because SQLite validates a CHECK-constrained ALTER TABLE ADD COLUMN with an internal
-# quick_check that carries the table name; all of them only read. Every other readable pragma above is a value-bearing
-# one (journal_mode, busy_timeout, …) and stays argument-free here. W2-A called the same set
-# ``_PRAGMA_ARGUMENT_READS`` and W5-A ``_TABLE_READ_PRAGMAS``; main's name is the one kept.
-_INTROSPECTION_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list",
-                          "quick_check", "integrity_check"}
+# The six introspection pragmas always carry the table/index name in SQLite's arg2; they never write. Parameterized
+# quick_check(table) is admitted separately inside _authorize only during _in_schema on an owned module table
+# (W5-B.5a), while argumentless PRAGMA quick_check / integrity_check (arg2 is None) remain allowed via _READ_PRAGMAS.
+# Every other readable pragma above is value-bearing (journal_mode, busy_timeout, …) and stays argument-free here.
+# W2-A called the same set ``_PRAGMA_ARGUMENT_READS`` and W5-A ``_TABLE_READ_PRAGMAS``; main's name is the one kept.
+_INTROSPECTION_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"}
 # action → which callback arguments name what it writes (each must carry the module's prefix)
 _WRITES = {
     sqlite3.SQLITE_INSERT: (0,), sqlite3.SQLITE_UPDATE: (0,), sqlite3.SQLITE_DELETE: (0,),

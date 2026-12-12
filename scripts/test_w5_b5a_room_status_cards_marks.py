@@ -454,7 +454,7 @@ def test_claude_display_quota_generation_filter():
 
 
 def test_pre_cutover_quota_fault_projects_public_display():
-    card = make_card1("cc-b5afixture", faults=[{
+    card = make_card1("cc-00000000-0000-4000-8000-00000000b5a1", faults=[{
         "code": "quota_halt", "detail": {"generation": 2, "status": "quota", "secret": "drop"}}])
     card["display"] = {"cwd": "/fixture"}
     with make_meta_store(sessions=[card]) as store:

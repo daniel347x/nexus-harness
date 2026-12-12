@@ -10,7 +10,7 @@ copy back into ledger rows with no transcript at all.
   `metadata.stamp`), else a host receipt fact (`stamp_row`, `recovery_id`), else the runtime (a Claude task
   notification, an OpenCode synthetic notice), else today's wording (the label grammar of oc_steer and oc_ask, lifted
   from leg 3's legs_wakes.py). `kind_source` says which. Once the message store has flipped live
-  (`engine.sqlite3:msg_counters`, `cutover_state='live'` with `cutover_flipped_at` in epoch seconds), a live turn at or
+  (the engine store's `msg_counters`, `cutover_state='live'` with `cutover_flipped_at` in epoch seconds), a live turn at or
   after the flip takes its kind from structure alone: no wording is read for it.
 - **Legs** are drawn exactly as `calls.segment_id` draws them (oc_telemetry `own_steps` + `segment_bounds` over the
   same steps), united with stamped `launch` / `follow-up` turns; `leg_check` flags a start only one side marks.
@@ -53,7 +53,7 @@ FACTS_VERSION = 1
 TOOL_TAXONOMY_PATH = Path(__file__).resolve().parent.parent / "config" / "tool_taxonomy.toml"
 # The keys ToolClasses refuses to run without: a malformed taxonomy is an error, never a silent fallback.
 TOOL_TAXONOMY_KEYS = ("shell_tools", "classes", "prefix_strip", "link_classes")
-_UNSET = object()   # ingest_turns' "read the flip from engine.sqlite3 yourself" marker
+_UNSET = object()   # ingest_turns' "read the flip from the engine store yourself" marker
 # What a wait waits on (waits_on): its own derivation, versioned like the class; bump it when waits_of changes and
 # the next builds (or `usage_db reclass`) re-derive every stored row from its stored input.
 WAITS_VERSION = "w1"
@@ -924,39 +924,25 @@ def write_rows(db, session_id, facts, source, signature=None):
 
 
 def _read_cutover_flipped_at():
-    """The live message store's flip, in epoch seconds, from `engine.sqlite3:msg_counters` read strictly read-only;
-    None when the store is missing, not flipped live, or unreadable. `cutover_state`'s `text_value` must be "live" and
-    `cutover_flipped_at`'s `value` an int; the counter's text value is a date, never the unit read here."""
-    folder = os.environ.get("OC_ENGINE_DIR")
-    if folder:
-        path = Path(folder) / "engine.sqlite3"
-    else:
-        try:
-            from engine.store import default_path
-            path = Path(default_path())
-        except Exception:  # noqa: BLE001 - no engine module or no store: the flip is simply unknown
-            return None
+    """The live message store's flip, in epoch seconds, read strictly read-only through Store.reader() and
+    engine.msg.cutover.cutover_flipped_at_epoch; None when the store is missing, not flipped live, or unreadable."""
     try:
-        if not path.is_file():
-            return None
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
-            db.execute("PRAGMA query_only=ON")
-            rows = {row[0]: (row[1], row[2]) for row in db.execute(
-                "SELECT key, value, text_value FROM msg_counters "
-                "WHERE key IN ('cutover_state', 'cutover_flipped_at')")}
-    except (sqlite3.Error, OSError):
+        from engine.msg.cutover import cutover_flipped_at_epoch
+        from engine.store import Store, StoreError
+    except Exception:  # noqa: BLE001 - no engine module: the flip is simply unknown
         return None
-    if (rows.get("cutover_state") or (None, None))[1] != "live":
+    try:
+        with Store.reader() as store:
+            return cutover_flipped_at_epoch(store)
+    except (StoreError, sqlite3.Error, OSError):
         return None
-    value = (rows.get("cutover_flipped_at") or (None, None))[0]
-    return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 # @beacon[
 #   id=usage-db-turns@ingest_turns,
 #   slice_labels=opc-basic,opc-stores,opc-data-map,opc-usage-store,
 #   kind=ast,
-#   comment=Fills turns and tool_calls for changed live sources through write_rows, preserving each session's folded prefix and counting skipped replays. Reads engine.sqlite3:msg_counters once per pass for the live flip (cutover_state='live', cutover_flipped_at in epoch seconds) and hands it to the live factories, so a post-flip turn is classed structurally; retains stamp and runtime kinds, leg evidence, split OpenCode parts, tool clocks and classes, wait targets and source signatures; a bad session is counted, never fatal.,
+#   comment=Fills turns and tool_calls for changed live sources through write_rows, preserving each session's folded prefix and counting skipped replays. Reads the Mail live flip once per pass through Store.reader() and engine.msg.cutover.cutover_flipped_at_epoch (cutover_state='live', cutover_flipped_at in epoch seconds) and hands it to the live factories, so a post-flip turn is classed structurally; retains stamp and runtime kinds, leg evidence, split OpenCode parts, tool clocks and classes, wait targets and source signatures; a bad session is counted, never fatal.,
 # ]
 def ingest_turns(db, source, records, projects, host_db, since, until, *, everything=False, commit_every=None,
                  cutover_flipped_at=_UNSET):

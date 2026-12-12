@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 import hashlib
 import json
+import re
 import time
 import uuid
 
@@ -984,8 +985,7 @@ class MarkStore:
         cols = ("*" if include_captured else
                 "id, subject, subject_kind, subject_id, text, NULL AS captured, captured_sha256, "
                 "created_at, updated_at, noted_at, state, version")
-        if not include_captured and any(
-                row["name"] == "capture_meta_json" for row in self._store.read("PRAGMA table_info(mark_notes)")):
+        if not include_captured and re.search(r"\bcapture_meta_json\b", (self._store.table_sql("mark_notes") or "").lower()):
             cols += ", capture_meta_json"
         sql = f"SELECT {cols} FROM mark_notes" + (f" WHERE {' AND '.join(where)}" if where else "")
         rows = self._store.read(sql + " ORDER BY updated_at DESC, id", tuple(args))

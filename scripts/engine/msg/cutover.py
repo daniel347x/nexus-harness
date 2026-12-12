@@ -1317,6 +1317,17 @@ def cutover_status(store) -> dict:
     }
 
 
+def cutover_flipped_at_epoch(store) -> int | None:
+    """Strictly read-only Mail live flip timestamp in epoch seconds, or None when not flipped live."""
+    state = _counter_pair(store, "msg_counters", "cutover_state")
+    if not state or state[1] != "live":
+        return None
+    flipped = _counter_pair(store, "msg_counters", "cutover_flipped_at")
+    if not flipped:
+        return None
+    return flipped[0] if isinstance(flipped[0], int) and not isinstance(flipped[0], bool) else None
+
+
 # ---------------------------------------------------------------------------- cohort file validation
 
 def _state_root(state_dir: Path | None) -> Path:
