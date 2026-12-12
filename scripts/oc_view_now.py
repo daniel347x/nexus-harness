@@ -562,7 +562,11 @@ def session_status(window: Window, sid: str) -> str | None:
     room = getattr(window, "room", None) or {}
     if not room.get("ok"):
         return None
-    return (room.get("tokens") or {}).get(sid)
+    token = (room.get("tokens") or {}).get(sid)
+    from engine.meta.rules import backend_of
+    if window.source_status.get(backend_of(sid)) == "unavailable" and token in (None, "idle"):
+        return None  # Missing shell or native coverage cannot prove the absence of background work.
+    return token
 
 
 def display_status(window: Window) -> dict:
@@ -988,7 +992,7 @@ def _launched_by(lead_ids, *, room=None) -> set:
 #   id=oc-view-now@program_rows,
 #   slice_labels=opc-basic,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Classify NOW rows on canonical Room program turn_live quiet_since active_sessions and holder facts read in one batched Room.programs call, with retired Conductors excluded by the shared owner and job forklift kinds from one indexed launched_by launcher read. Job rows use Room's running page alone; preserve relevant coverage UNKNOWN labels cards pauses marks seals and native display recency without deriving another verdict.,
+#   comment=Classify NOW rows from one batched Room program projection, including pause, kind, holder and execution facts; one indexed launcher read identifies forklifts of any age. Missing native or shell coverage qualifies negative work evidence as unknown without replacing positive Room work. Preserve cards, marks, seals and display recency without a second state oracle.,
 # ]
 def program_rows(window: Window, *, cards=None, now_ms=None, room=None) -> list[Row]:
     """Classify logical entries once; program liveness is Room's answer, never a backend's busy list."""
@@ -1052,6 +1056,9 @@ def program_rows(window: Window, *, cards=None, now_ms=None, room=None) -> list[
                 active, live, quiet_since = set(info["active_sessions"]), info["turn_live"], info["quiet_since"]
                 if holder.get("status") == "unknown":
                     live = None
+                if live is False and any(window.source_status.get(backend_of(s["id"])) == "unavailable"
+                                         for s in e.members if isinstance(s, dict) and s.get("id")):
+                    live, quiet_since = None, None
             else:
                 # Room holds no program answer for it: its live members are still Room's, but its whole answer is
                 # unknown, so nothing is read not-live (and nothing reads stuck).
@@ -1775,7 +1782,9 @@ def program_reach(rows: list[Row], window: Window, *, room=None) -> None:
     store_ok = state("store") == "ok"
     history_state = state("history")
     history_unread = history_state in ("silent", "unknown", "stale", "not_indexed")
-    partial = answer.get("error") is not None or not store_ok or history_unread
+    partial = (answer.get("error") is not None or not store_ok or history_unread
+               or any(window.source_status.get(backend) == "unavailable"
+                      for backend in ("opencode", "claude", "antigravity")))
     for r in programs:
         facts = per.get(r.handle) if isinstance(per.get(r.handle), dict) else {}
         count = facts.get("session_count")

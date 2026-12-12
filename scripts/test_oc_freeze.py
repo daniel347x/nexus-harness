@@ -255,6 +255,7 @@ def test_oc_sh_routes_the_six_names_to_oc_freeze(tmp_path):
     scripts.mkdir(parents=True)
     write_bound_snapshot_manifest(snap)
     (scripts / "oc.sh").write_text((here / "oc.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    (scripts / "_oc_cli_run.py").write_text((here / "_oc_cli_run.py").read_text(encoding="utf-8"), encoding="utf-8")
     (scripts / "_oc_wsl_env.sh").write_text("PY=python3\n", encoding="utf-8")
     (scripts / "oc_freeze.py").write_text("import sys, json\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
     for name in ("freeze", "unfreeze", "frozen", "pin", "unpin", "release"):
