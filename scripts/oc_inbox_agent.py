@@ -1856,7 +1856,10 @@ def render_event(e: dict) -> str:
 RECORD_ONLY = ("pause.changed", "session.closed", "session.captured", "session.forgotten", "session.context",
                "hold.admitted", "hold.released", "hold.refused", "hold.orphaned",
                "program.changed", "tenure.changed", "session.changed",
-               "prog.pause_changed", "prog.config_changed")
+               "prog.pause_changed", "prog.config_changed",
+               "relay.series_changed", "relay.leg_changed", "relay.piece_check_changed", "relay.audit_changed",
+               "prog.card_changed", "prog.owed_changed", "prog.report_changed", "prog.row_changed",
+               "fork.reported")
 DEFAULT_LOG_SINCE = "6h"
 DEFAULT_LOG_LIMIT = 50
 # High-volume Program Core / Switchboard journal kinds omitted from default `inbox_agent log` so recent inbox activity
