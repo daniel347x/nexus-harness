@@ -12,6 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server  # noqa: F401  (puts scripts/ on sys.path the way production does)
 from claude_live import ClaudeFacade
 from claude_reader import ClaudeReader, ReaderError
+from claude_headless import card_writer
+from session_card import assess
+from test_claude_live import InertHost, host_room, inert_universe
 
 UUID = '0f0f0f0f-1111-4111-8111-222222222222'
 EX = 'cc-' + UUID
@@ -19,13 +22,17 @@ EX = 'cc-' + UUID
 
 def dead(**fields):
     record = {'execution_id': EX, 'native_uuid': UUID, 'generation': 1, 'role': 'Manager', 'cwd': '/w',
-              'state': 'exited', 'owner': 'gone', 'initialized': True, 'pid': 77,
+              'role': 'Manager', 'state': 'exited', 'owner': 'gone', 'initialized': True, 'pid': 77,
               'process_witness': {'pid': 77, 'start_ticks': '1', 'boot_id': 'b'}}
     record.update(fields)
+    assessment = assess(card_writer.claude_card(record, live=(record['owner'] == 'host', None)))
+    record.update(lifecycle=assessment['lifecycle'], process_kept=assessment['lifecycle']['process_kept'])
     return record
 
 
 class Host:
+    _card_row = InertHost._card_row
+
     def __init__(self, record):
         self.record, self.calls = record, []
 
@@ -35,8 +42,16 @@ class Host:
             return dict(self.record)
         if method == 'list':
             return [dict(self.record)]
+        if method == 'health':
+            return {'implemented': ['list', 'session', 'changes', 'state']}
+        if method == 'session':
+            return {'row': self._card_row(1), 'store': 'inert', 'version': 1,
+                    'writer': {'tick_age_ms': 0, 'stalled': False}}
+        if method == 'changes':
+            return {'rows': [], 'has_more': False, 'store': 'inert', 'version': 1}
         if method == 'reconnect':
-            return {**self.record, 'generation': 2, 'state': 'initializing', 'owner': 'host'}
+            self.record = {**self.record, 'generation': 2, 'state': 'initializing', 'owner': 'host'}
+            return dict(self.record)
         if method == 'get_settings':
             self.readbacks = getattr(self, 'readbacks', 0) + 1
             return {'state': 'applied', 'applied': True, 'model': 'claude-opus-5-5', 'effort': 'high',
@@ -53,7 +68,8 @@ class ReconnectAgreement(unittest.TestCase):
 
     def facade(self, record):
         host = Host(record)
-        return ClaudeFacade(ClaudeReader([{'id': 'f', 'root': self.temp.name}]), host), host
+        return ClaudeFacade(ClaudeReader([{'id': 'f', 'root': self.temp.name}]), host,
+                            room=host_room(host), universe_state=inert_universe()), host
 
     def test_a_stale_flag_on_a_dead_record_is_offered_only_when_the_host_releases_it(self):
         old_host = dead(protocol_attention=True)                       # no stamp: the running older host
@@ -94,7 +110,8 @@ class RecheckSettings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             live = dead(state='ready', owner='host', setting_control_pending=True, settings_mismatch=True)
             host = Host(live)
-            facade = ClaudeFacade(ClaudeReader([{'id': 'f', 'root': temp}]), host)
+            facade = ClaudeFacade(ClaudeReader([{'id': 'f', 'root': temp}]), host,
+                                  room=host_room(host), universe_state=inert_universe())
             ref = facade._ref('target', (EX, 1))
             result = facade.manager_operation('control', ref, EX, 1, requestId='12345678-1234-4234-8234-123456789abc',
                                               operation='get_settings')

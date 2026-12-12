@@ -17,8 +17,9 @@ import pytest
 from claude_headless import syncer
 from claude_headless.catalog import rules
 from claude_headless.collection import collect_session
-from test_claude_adoption import (IDLE, Scratch, caught_up, emit, host_store_record, incidents, kill_child, line,
-                                  result_frame, rows_of, serving, write_record)
+from claude_headless.host import NativeSession
+from test_claude_adoption import (IDLE, Scratch, caught_up, emit, host_frames, incidents, line,
+                                  result_frame, serving)
 from test_claude_headless_host import until
 
 
@@ -39,13 +40,13 @@ def turn(scratch, row, text='finish a turn'):
     return mid
 
 
-def own_pushes(host, sid, after_adoption):
-    """The times of the session's own session_state_changed pushes, before (or after) the adoption: read from the
-    journal's event rows, never from the rule under test."""
-    rows = rows_of(host, sid)
-    adopted = min(row['seq'] for row in rows if row['kind'] == 'generation_adopted')
-    return [row['time'] for row in rows if (row['seq'] > adopted) == after_adoption and row['kind'] == 'native_frame'
-            and json.loads(row['detail']).get('subtype') == 'session_state_changed']
+def answered_readback(host, row):
+    """The real native initialize readback and its surviving typed control receipt."""
+    readbacks = [frame for frame in host_frames(row) if frame.get('type') == 'control_request'
+                 and frame.get('request', {}).get('subtype') == 'initialize'
+                 and 'hooks' not in frame['request']]
+    assert readbacks
+    return host.store.get('controls', row['native_uuid'], readbacks[-1]['request_id'])['status'] == 'success'
 
 
 def card_recency(host, sid):
@@ -63,6 +64,7 @@ def test_a_warm_restart_and_its_catch_up_readback_leave_idle_sessions_at_their_r
         rows = [scratch.launch(), scratch.launch()]
         for row in rows:
             turn(scratch, row)
+        activity = {row['native_uuid']: scratch.state(row)['last_activity_at'] for row in rows}
         time.sleep(1.2)  # the restart's moment is measurably later than any real activity
         scratch.stop_host(signal.SIGTERM)  # a warm restart: the CLIs keep running
 
@@ -72,8 +74,8 @@ def test_a_warm_restart_and_its_catch_up_readback_leave_idle_sessions_at_their_r
                 for row in rows:
                     session = host.sessions[row['native_uuid']]
                     await caught_up(host, session)
-                    assert rows_of(host, session.sid, 'gap_readback_observed')  # the readback was answered
-                    real = own_pushes(host, session.sid, after_adoption=False)[-1]
+                    assert answered_readback(host, row)
+                    real = activity[session.sid]
                     assert real < started
                     assert session.record['last_activity_at'] == real  # never the adoption or its readback
                     await until(lambda: (host.store.get('sessions', session.sid) or {}).get('last_activity_at') == real)
@@ -83,7 +85,7 @@ def test_a_warm_restart_and_its_catch_up_readback_leave_idle_sessions_at_their_r
         asyncio.run(scenario())
 
 
-def test_new_output_the_cli_wrote_while_no_host_ran_counts_when_the_catch_up_reads_it(tmp_path, sync):
+def test_new_output_the_cli_wrote_while_no_host_ran_counts_when_the_catch_up_reads_it(tmp_path, sync, monkeypatch):
     """Output the CLI wrote between the two hosts is the session's own activity: the catch-up's read dates it (its
     frames' arrival), and the readback that follows does not move it again."""
     with Scratch(tmp_path) as scratch:
@@ -97,14 +99,21 @@ def test_new_output_the_cli_wrote_while_no_host_ran_counts_when_the_catch_up_rea
         emit(row, line(result_frame(mid)) + line(IDLE))
         stdout = Path(row['run_dir'], 'stdout.bin')
         scratch.wait(lambda: b'missed-assistant' in stdout.read_bytes() and b'"result"' in stdout.read_bytes())
+        arrivals, original = [], NativeSession.frame
+
+        def frame(session, data, offset, length, **options):
+            if data is not None and json.loads(data).get('subtype') == 'session_state_changed':
+                arrivals.append(options['arrival_time'])
+            return original(session, data, offset, length, **options)
+        monkeypatch.setattr(NativeSession, 'frame', frame)
 
         async def scenario():
             started = time.time()
             async with serving(scratch) as host:
                 session = host.sessions[row['native_uuid']]
                 await caught_up(host, session)
-                assert rows_of(host, session.sid, 'gap_readback_observed')
-                read = own_pushes(host, session.sid, after_adoption=True)[-1]  # the idle push the catch-up read
+                assert answered_readback(host, row)
+                read = arrivals[-1]  # the idle push's actual direct-frame arrival, not the rule under test
                 assert read >= started
                 assert session.record['last_activity_at'] == read
                 await until(lambda: (host.store.get('sessions', session.sid) or {}).get('last_activity_at') == read)
@@ -159,7 +168,8 @@ def test_a_collection_s_readback_and_end_session_never_stamp_last_activity(tmp_p
             clock.value += host.collector.grace_for('manager') + 1
             assert await collect_session(host, session)
             await until(lambda: session.record.get('owner') == 'gone')
-            assert rows_of(host, session.sid, 'collection_readback_requested')
+            proof = session.record['collection_proof']
+            assert proof['request_id'] and proof['response_cursor'] and proof['snapshot_cursor']
             assert session.record['close_reason'] == 'collected'
             assert session.record['last_activity_at'] == before
             assert host.store.get('sessions', session.sid)['last_activity_at'] == before

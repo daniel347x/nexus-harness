@@ -393,7 +393,11 @@ def overnight(host, lh, tmp_path, socket, out):
                           agent='quick-opus55-high', labels={'title': 't', 'kind': 'seat'}, host=host,
                           settings=oc_backend.load_settings(config={}, environ={}), out=out, poll=0.02)
     eid = res['execution_id']
-    assert oc_claude.wait(eid, max_s=30, host=host, out=out, poll=0.05) == 0
+    observed = []
+    def report(line):
+        observed.append(line)
+        out(line)
+    assert oc_claude.wait(eid, max_s=30, host=host, out=report, poll=0.05) == 0, observed
     lh.logged_in = False
     record = host.call('state', execution_id=eid)
     oc_claude.deliver(host, eid, record['generation'], 'crash', out=out, poll=0.02)
@@ -410,10 +414,25 @@ def overnight(host, lh, tmp_path, socket, out):
     return eid, rec['recovery_id']
 
 
-def test_the_morning_after_follow_up_cancel_and_resolve_all_work(tmp_path):
+def test_the_morning_after_follow_up_cancel_and_resolve_all_work(tmp_path, monkeypatch):
     lh = LoginHost(tmp_path)
     try:
         host = oc_backend.connect(lh.host.socket_path)
+        from engine.meta import Meta
+        from engine.meta.feeds import HostClaude, MemoryHistory, MemoryRecords
+        from engine.room import Room
+        from engine.store import Store
+        from engine.meta import index
+
+        def private_room(cls, path=None):
+            """Use real Room projection over only this fixture's host, with no live engine or records."""
+            store = Store.memory()
+            index.ensure(store)
+            source = HostClaude()
+            source._call = host.call
+            meta = Meta(store, feeds={'claude': source, 'records': MemoryRecords(), 'history': MemoryHistory()})
+            return cls.over(store, meta=meta)
+        monkeypatch.setattr(Room, 'open', classmethod(private_room))
         assert oc_claude.host_releases_inputs(host)
         lines = []
         kw = dict(host=host, settings=oc_backend.load_settings(config={}, environ={}), out=lines.append, poll=0.02)

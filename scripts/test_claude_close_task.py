@@ -17,7 +17,7 @@ def test_claude_waits_after_eof_then_escalates_or_records_natural_exit(monkeypat
                   'pid': PROOF['pid']}
         process = Process()
         session = SimpleNamespace(sid='fixture', record=record, process=process, tasks=[], lock_fd=None,
-                                  update=lambda **values: record.update(values), event=lambda *a: None)
+                                  update=lambda **values: record.update(values))
         session.input_ended = asyncio.Event()
         owner = SimpleNamespace(sessions={'fixture': session}, syncer=None)
         signals, waits = [], []
@@ -52,7 +52,7 @@ def test_claude_raises_one_close_stuck_then_only_waits(monkeypatch):
                   'owner': 'host', 'process_witness': PROOF, 'pid': PROOF['pid']}
         process = Process()
         session = SimpleNamespace(sid='fixture', record=record, process=process, tasks=[], lock_fd=None,
-            update=lambda **values: record.update(values), event=lambda *a: None, input_ended=asyncio.Event())
+            update=lambda **values: record.update(values), input_ended=asyncio.Event())
         owner = SimpleNamespace(sessions={'fixture': session}, syncer=None)
         signals, waits = [], []
 
@@ -81,10 +81,10 @@ def test_claude_raises_one_close_stuck_then_only_waits(monkeypatch):
 
 
 @pytest.mark.parametrize('journaled', [False, True])
-def test_adoption_uses_the_eof_journal_even_for_a_legacy_close_record(tmp_path, journaled):
+def test_adoption_uses_the_eof_column_even_for_a_legacy_close_record(tmp_path, journaled):
     from claude_headless.store import Store
     from test_claude_adoption import (
-        Scratch, caught_up, host_frames, host_store_record, rows_of, serving, write_record)
+        Scratch, caught_up, host_frames, host_store_record, serving, write_record)
 
     with Scratch(tmp_path) as scratch:
         scratch.start()
@@ -95,9 +95,10 @@ def test_adoption_uses_the_eof_journal_even_for_a_legacy_close_record(tmp_path, 
         record.update(state='input_closing', close_reason='manual')
         write_record(scratch, record)
         store = Store(scratch.root)
-        store.event(record['native_uuid'], 1, 'input_close_authorized', {'reason': 'manual'})
         if journaled:
-            store.event(record['native_uuid'], 1, 'stdin_closed')
+            store.db.execute('UPDATE sessions SET stdin_closed_generation=? WHERE sid=?',
+                             (record['generation'], record['native_uuid']))
+            store.db.commit()
         store.db.close()
 
         async def scenario():
@@ -108,7 +109,8 @@ def test_adoption_uses_the_eof_journal_even_for_a_legacy_close_record(tmp_path, 
                 if journaled:
                     assert session.input_ended.is_set() and session.sid in owner.close_tasks
                 else:
-                    assert rows_of(owner, session.sid, 'close_not_written')
+                    assert not session.input_ended.is_set()
+                    assert session.record['state'] == 'ready' and session.record['close_reason'] is None
                 assert not [frame for frame in host_frames(row)
                             if frame.get('request', {}).get('subtype') == 'end_session']
         asyncio.run(scenario())
