@@ -3,30 +3,41 @@ its launch lock, from cards, before any admission or spawn; a refusal writes not
 
 They cover only facts the Claude host owns: ``socket_idle`` (no busy non-Manager Claude session on that socket, the
 Claude half of the scripts' socket guard) and ``seats_below`` (fewer busy Claude seats than N, counted exactly as
-``oc_backend.quota_guard`` counts: roles worker, helper and base, busy by ``rules.is_busy``, Dan's ruling D5, less the
-Conductor forks, whose card labels carry ``fork_source: conductor``: a Conductor's own work, never counted). The
+``oc_backend.quota_guard`` counts: the concurrency-capped roles config/seat_roles.toml declares (worker, helper and
+base today), busy by ``rules.is_busy``, Dan's ruling D5, less the Conductor forks, whose card labels carry
+``fork_source: conductor``: a Conductor's own work, never counted). The
 OpenCode half of the socket guard, the Conductor one-active rule, a title clash and the quota stay in the scripts that
 see both backends; the socket run number never waits and never refuses. Without ``preconditions`` a launch is
 judged as today. A precondition this core cannot judge (no Catalog, or its cards not yet complete) is refused, never
 ignored; the scripts pass preconditions only while ``health`` announces ``launch_preconditions``.
 """
 import json
+import sys
+from pathlib import Path
 
 from . import rules
 from ..errors import OPERATION_FAILED, SEAT_CAP, SOCKET_BUSY, error_object
 
-SEAT_ROLES = ("worker", "helper", "base")   # = oc_backend.SEAT_ROLES: the roles the seat cap counts
+# SEAT_ROLES: config/seat_roles.toml's concurrency-capped roles, the roles the seat cap counts.
+try:  # scripts/ is sys.path[0] under claude_host.sh; a bare `python3 -I` host has no script directory
+    from seat_roles import SEAT_ROLES, excluded_from_cap_fork_sources
+except ImportError:  # only then does the registry need this file's own scripts/ directory on sys.path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from seat_roles import SEAT_ROLES, excluded_from_cap_fork_sources
+
 PRECONDITIONS = ("socket_idle", "seats_below")
 
 
 def conductor_fork(card) -> bool:
-    """Whether a card body (``rules.card_of``) is a Conductor fork: label ``fork_source: conductor``, the one test
-    oc_backend.counted_seat makes on a summary row (contract [ap:CCKOJZ] §9.7, ruling R11). Unreadable: False."""
+    """Whether a card body names a TOML-declared cap-excluded fork source, like oc_backend.counted_seat.
+
+    An unreadable card is False; invalid role configuration propagates instead of changing the cap silently.
+    """
     try:
         labels = (json.loads(card) if isinstance(card, str) else card or {}).get("labels") or {}
-        return isinstance(labels, dict) and labels.get("fork_source") == "conductor"
     except (ValueError, AttributeError):
         return False
+    return isinstance(labels, dict) and labels.get("fork_source") in excluded_from_cap_fork_sources()
 
 _probing = False
 
@@ -87,7 +98,7 @@ def _terms(preconditions):
 #   id=opc@catalog.launch.check_launch,
 #   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
-#   comment=Host.launch's preconditions under the launch lock, before any admission or spawn, from cards: socket_idle refuses socket_busy naming the busy non-Manager sessions on that socket; seats_below refuses seat_cap naming the busy seats (worker, helper, base, less Conductor forks by their card's fork_source label: quota_guard's count). Nothing written either way; no preconditions judges nothing; an unjudgeable one is a ValueError, never ignored.,
+#   comment=Host.launch's preconditions under the launch lock, before any admission or spawn, from cards: socket_idle refuses socket_busy naming the busy non-Manager sessions on that socket; seats_below refuses seat_cap naming the busy seats (config/seat_roles.toml's concurrency-capped roles, less Conductor forks by their card's fork_source label: quota_guard's count). Nothing written either way; no preconditions judges nothing; an unjudgeable one is a ValueError, never ignored.,
 # ]
 def check_launch(host, params) -> None:
     """Judge one launch's ``preconditions`` (``params['preconditions']``; None: nothing to judge). Synchronous and
