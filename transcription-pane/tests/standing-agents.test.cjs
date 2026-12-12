@@ -115,13 +115,16 @@ test('each step says who acted: bookkeeping by the inbox, decisions as the prima
   assert.match(P.stepLine('unanswered', {batch: 'B0002'})[1], /nothing guessed/);
 });
 
-test('both Programs pages carry the hook: the section in the scroller before the list, its stylesheet, its script before handle-links.js', () => {
+test('both Programs pages carry the hook: the section above the Programs host, its stylesheet, its script before handle-links.js', () => {
   for (const page of ['sessions.html']) {
     const html = fs.readFileSync(path.join(STATIC, page), 'utf8');
     assert.equal(html.match(/<section id="standing-agents"/g)?.length, 1, page);
-    const scroll = html.slice(html.indexOf('<div id="sessions-scroll">'), html.indexOf('<div id="sessions-list">'));
-    assert.ok(scroll.includes('<section id="standing-agents" class="standing-agents" aria-label="Standing agents"></section>'), page);
-    assert.ok(scroll.includes('<link rel="stylesheet" href="/standing-agents.css">'), page);
+    const asideStart = html.indexOf('<aside');
+    const hostStart = html.indexOf('<div id="v2-programs-host"');
+    assert.ok(asideStart >= 0 && hostStart > asideStart, page);
+    const sidebar = html.slice(asideStart, hostStart);
+    assert.ok(sidebar.includes('<section id="standing-agents" class="standing-agents" aria-label="Standing agents"></section>'), page);
+    assert.ok(sidebar.includes('<link rel="stylesheet" href="/standing-agents.css">'), page);
     const scripts = [...html.matchAll(/<script src="([^"]+)"/g)].map(m => m[1]);
     assert.equal(scripts.filter(s => s === '/standing-agents.js').length, 1, page);
     assert.ok(scripts.indexOf('/standing-agents.js') > scripts.indexOf('/sessions.js'), page);

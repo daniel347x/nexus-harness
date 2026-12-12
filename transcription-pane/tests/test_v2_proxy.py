@@ -268,8 +268,16 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         self.assertIn('<div class="pane-title">Conversation</div>', sessions_html)
         self.assertIn('<div class="pane-title">Rounds</div>', sessions_html)
         # Stage B: Programs direct-mounts the shared V2 pane module; the V1/V2 toggle + iframe are retired.
+        # Desktop quota bar and Standing Agents remain above #v2-programs-host.
         self.assertIn('id="v2-programs-host"', sessions_html)
         self.assertIn('src="/v2/v2-programs-pane.js"', sessions_html)
+        host_idx = sessions_html.index('id="v2-programs-host"')
+        for kept_above in ('id="quota-bar"', 'href="/standing-agents.css"', 'id="standing-agents"'):
+            idx = sessions_html.find(kept_above)
+            self.assertGreater(idx, 0, f"Missing desktop sidebar widget in sessions.html: {kept_above}")
+            self.assertLess(idx, host_idx, f"{kept_above} must sit above #v2-programs-host")
+        self.assertIn('src="/sessions-quota.js"', sessions_html)
+        self.assertIn('src="/standing-agents.js"', sessions_html)
         for gone in ('id="v2-programs-toggle"', 'id="v2-programs-frame"'):
             self.assertNotIn(gone, sessions_html)
         # Desktop Conversation & Rounds direct-mount V2 shared core with zero iframes.
@@ -726,7 +734,7 @@ function makeEl(id, tag='div') {
 function boot(pageHtml, pageUrl, withV2) {
   const byId = new Map();
   for (const m of pageHtml.matchAll(/\bid="([^"]+)"/g)) byId.set(m[1], makeEl(m[1]));
-  const st = { noteOpts: null, jumpArgs: [], posted: [], programsOpts: null, convOpts: null, roundsOpts: null, nextRes: null };
+  const st = { noteOpts: null, jumpArgs: [], posted: [], programsOpts: null, convOpts: null, roundsOpts: null, nextRes: null, convSessions: [], progSessions: [] };
   const doc = {
     readyState: 'complete',
     documentElement: makeEl('html', 'html'),
@@ -770,13 +778,13 @@ function boot(pageHtml, pageUrl, withV2) {
     sandbox.opcV2Programs = {
       mountV2Programs(_h, opts) {
         st.programsOpts = opts;
-        return { setActiveSession() {}, setVisible() {}, revealSession() { return true; }, refresh() {}, getState() { return {}; }, destroy() {} };
+        return { setActiveSession(id) { st.progSessions.push(id); }, setVisible() {}, revealSession() { return true; }, refresh() {}, getState() { return {}; }, destroy() {} };
       },
     };
     sandbox.opcV2Conversation = {
       mountV2Conversation(_h, opts) {
         st.convOpts = opts;
-        return { setSession() {}, setStatus() {}, jumpToTurn(arg) { st.jumpArgs.push(arg); }, jumpLatest() {}, destroy() {} };
+        return { setSession(id) { st.convSessions.push(id); }, setStatus() {}, jumpToTurn(arg) { st.jumpArgs.push(arg); }, jumpLatest() {}, destroy() {} };
       },
     };
     sandbox.opcV2Rounds = {
@@ -832,6 +840,20 @@ function boot(pageHtml, pageUrl, withV2) {
   }
   if ('expected_version' in desk.st.posted[1]) throw new Error('expected_version leaked on repeat save');
   desk.st.noteOpts.afterSave(res2);
+
+  // 4. opcSidebar.openRunning routes 's:' + sid (Allocator / Inbox Standing Agents) straight to selectFromV2(sid).
+  const openedInbox = desk.sandbox.opcSidebar.openRunning('s:ses_inbox0001abcd');
+  if (!openedInbox || openedInbox.key !== 's:ses_inbox0001abcd') throw new Error('openRunning inbox failed: ' + JSON.stringify(openedInbox));
+  if (!desk.st.convSessions.includes('ses_inbox0001abcd') || !desk.st.progSessions.includes('ses_inbox0001abcd')) {
+    throw new Error('openRunning did not select inbox in V2: ' + JSON.stringify({ conv: desk.st.convSessions, prog: desk.st.progSessions }));
+  }
+  const openedAlloc = desk.sandbox.opcSidebar.openRunning('s:cc-24c06f08-958c-4225-ae2b-9bc83632d943');
+  if (!openedAlloc || !desk.st.convSessions.includes('cc-24c06f08-958c-4225-ae2b-9bc83632d943')) {
+    throw new Error('openRunning allocator failed: ' + JSON.stringify(openedAlloc));
+  }
+  if (desk.sandbox.opcSidebar.openRunning('p:NOPE00') !== null || desk.sandbox.opcSidebar.openRunning('s:') !== null) {
+    throw new Error('openRunning should return null for non-session keys');
+  }
 
   process.stdout.write('OK\n');
 })().catch(e => { console.error(e); process.exit(1); });

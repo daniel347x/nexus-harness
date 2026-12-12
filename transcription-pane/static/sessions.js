@@ -6040,7 +6040,8 @@
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,roundsHost,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,conversationKey,currentManager,openCurrentManager,managerConversation,
       selectMode,bulkPlan,bulkRun,startCards,stopCards,syncCards,watchComposer,paintReaping,
-      v2Direct:()=>({marks:v2MarksClient,programs:v2ProgramsCtrl,conv:v2ConvCtrl,rounds:v2RoundsCtrl}),desktopV2ManagerNames};
+      v2Direct:()=>({marks:v2MarksClient,programs:v2ProgramsCtrl,conv:v2ConvCtrl,rounds:v2RoundsCtrl}),desktopV2ManagerNames,
+      openRunning:key=>{const sid=typeof key==='string'&&key.startsWith('s:')?key.slice(2).trim():'';if(!sid)return null;void selectFromV2(sid);return {key:'s:'+sid,id:sid};}};
   }
     globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:Object.freeze({
     PAGE_BYTES:DEFAULT_LIMITS.pageBytes,WINDOW_BYTES:DEFAULT_LIMITS.maxWindowBytes,
@@ -6056,7 +6057,7 @@
     // View's root widget asks this sidebar where a socket sits and to show a session;
     // the editor's ↳ New sub-session asks it for the listed Managers' names.
     globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,
-      compactHeader:history.compactHeader,shown:history.programsShown,managerNames:history.desktopV2ManagerNames});
+      compactHeader:history.compactHeader,shown:history.programsShown,managerNames:history.desktopV2ManagerNames,openRunning:history.openRunning});
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     globalThis.opcProgramPosition=(handle,active)=>history.positionWhenReady(handle,active);
     globalThis.opcRevealSession=key=>history.revealInList(key);
