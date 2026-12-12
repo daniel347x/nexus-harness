@@ -1,5 +1,5 @@
-"""The boom's history (contract [ap:NO3P6I] §1.1–1.6, B1): slim records, the backfill and the sweep, who asked, the answer
-nodes, --asked and --answer, --keep-under, --standalone ignored, the packet's exclusion and the older-question lines.
+"""The Boom's permanent history: SQLite-indexed answer reads, immutable per-run records, Boom-owned reclamation,
+who asked, answer nodes, --asked and --answer, --keep-under, the packet's exclusion and older-question lines.
 Offline: owned temporary roots and fake Workflowy clients only."""
 import asyncio
 import copy
@@ -97,8 +97,9 @@ def test_every_answer_gets_its_own_slim_record_and_a_refresh_never_loses_the_ear
     seed(cache)  # the standing account
     monkeypatch.setattr(oc_managers, "caller_identity",
                         lambda env, runtime=None: {"kind": "session", "fork": True, "program": None})
+    # Caller identity is a typed claim column, not a mutable JSON receipt detail.
+    monkeypatch.setattr(R, "_caller_now", lambda: ("claude", "cc-fork-0001"))
     run = tool_observe(cache)["update"]
-    R._save_run(cache, run, callerSession="cc-fork-0001", callerRuntime="claude")
     wf = NodeWF()
     first = run_owner(cache, run, ToolBuild(tool_packet(), handoff_render(), answer_text=ANSWER), wf)
     assert first["state"] == "ready", first.get("error")
@@ -124,63 +125,17 @@ def test_every_answer_gets_its_own_slim_record_and_a_refresh_never_loses_the_ear
     assert [row["answer"] for row in cache.questions()] == ["THE NEWER ANSWER.", ANSWER]
     assert [row["runId"] for row in cache.questions(limit=1)] == [second["runId"]]
     assert [row["runId"] for row in cache.questions(since=12000)] == [second["runId"]]
-    # The seven-day sweep takes the idle entries, never the history.
+    # Reclamation belongs to Boom, not the retired Cache.cache_sweep reader.
+    from engine.prog.boom import Boom
+    from engine.store import Store
     idle = 12500 + C.IDLE_SECONDS + 1
-    counts = C.cache_sweep(cache.directory.parent, cache.scratch, now=idle, force=True)
-    assert counts["accounts"] >= 1 and cache.load_entry(run["key"]) is None
+    with Store.open() as store:
+        boom = Boom(store, root=cache.root, scratch=cache.scratch, spawner=lambda *a, **k: None)
+        boom.sweep_idle_blobs(now=idle)
+        reclaimed = boom.reclaim_step(now=idle)
+        assert reclaimed["reclaimed"] >= 1 and not reclaimed["errors"]
+    assert cache.load_entry(run["key"]) is None
     assert [row["runId"] for row in cache.questions()] == [second["runId"], run["runId"]]
-
-
-def test_a_second_publication_cycle_of_one_run_writes_its_own_record():
-    run = {"runId": "a" * 32, "priorCycles": []}
-    assert R._record_id(run) == "a" * 32
-    assert R._record_id({**run, "priorCycles": [{"finishedAt": 1}]}) == "a" * 32 + "-2"
-
-
-def test_the_backfill_writes_one_record_per_stored_question_once_and_never_replaces_one(cache):
-    seed(cache)  # the standing account is not a question
-    dans = stored_question(cache, "Dan's earlier question", at=9000, run_id="run00001")
-    stored_question(cache, "The author's question", at=9100, run_id="run00002", promptAuthor=True)
-    stored_question(cache, "A failed question", at=9200, run_id="run00003")
-    failed_key = C.account_key(PROGRAM, "A failed question", tools=True)
-    cache.save_entry(failed_key, {**cache.load_entry(failed_key), "account": {"status": "failed", "text": ""}})
-    cache.save_run("run00001", {"state": "ready", "startedAt": 8800, "callerSession": "cc-manager-01",
-                                "callerRuntime": "claude"})
-    kept = slim(cache, "run00009", "Already recorded", at=9300)
-    assert cache.backfill_questions() == 2
-    rows = {row["runId"]: row for row in cache.questions()}
-    assert set(rows) == {"run00001", "run00002", "run00009"}
-    assert rows["run00001"]["asker"] == {"kind": "manager", "session": "cc-manager-01", "runtime": "claude",
-                                         "program": None, "own": False}
-    assert rows["run00001"]["askedAt"] == 8800 and rows["run00001"]["key"] == dans
-    assert rows["run00002"]["asker"]["kind"] == "prompt_author" and rows["run00002"]["askedAt"] is None
-    assert rows["run00009"] == kept and (cache.directory / C.QUESTIONS / C.BACKFILL_MARK).is_file()
-    assert cache.backfill_questions() == 0  # once
-
-
-def test_the_sweep_writes_a_record_before_an_entry_goes_and_keeps_an_entry_it_cannot_record(tmp_path):
-    root, scratch = tmp_path / "v2", tmp_path / "scratch"
-    old = 1_000.0
-    now = old + C.IDLE_SECONDS + 100
-    caches = []
-    for name in ("11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"):
-        cache = C.Cache(name, root, scratch)
-        cache.save_entry(C.account_key(name, None), {"program": name, "hint": None, "mode": "summary",
-                                                     "account": {"status": "ready", "text": "Standing.", "at": old + 50},
-                                                     "lastUseAt": old})
-        key = C.account_key(name, "An old question", tools=True)
-        cache.save_entry(key, {"program": name, "hint": "An old question", "mode": "tools",
-                               "account": {"status": "ready", "text": "The old answer.", "at": old, "runId": "oldrun01"},
-                               "lastUseAt": old})
-        caches.append((cache, key))
-    (caches[1][0].directory / C.QUESTIONS).write_text("not a folder", encoding="utf-8")  # its record cannot be written
-    counts = C.cache_sweep(root, scratch, now=now, force=True)
-    (first, first_key), (second, second_key) = caches
-    assert counts["questions"] == 1 and first.load_entry(first_key) is None
-    assert first.load_question("oldrun01")["answer"] == "The old answer."
-    assert second.load_entry(second_key) is not None  # never lost: kept until its record can be written
-    C.cache_sweep(root, scratch, now=now + C.IDLE_SECONDS, force=True)
-    assert first.load_question("oldrun01") is not None and (first.directory / C.QUESTIONS).is_dir()
 
 
 # ----------------------------------------------------------------------------- 1.5 · the asker
@@ -265,7 +220,7 @@ def test_the_answer_node_is_written_once_per_parent_verified_and_recorded(cache,
     assert cache.load_question("run00001")["answer"] == ANSWER
 
 
-def test_the_owner_writes_under_every_keep_under_target_and_a_late_joiner_s_too(tools_env):
+def test_owner_keeps_joined_targets_and_later_opens_preserve_terminal_run(tools_env):
     cache = tools_env.cache
     run = tool_observe(cache, keep_under=["[ap:AUTHR1]"])["update"]
     assert run["keepUnder"] == ["[ap:AUTHR1]"]
@@ -279,12 +234,12 @@ def test_the_owner_writes_under_every_keep_under_target_and_a_late_joiner_s_too(
     assert run_owner(cache, cache.load_run(run["runId"]), ToolBuild(tool_packet(), answer_text=ANSWER), wf)["state"] == "ready"
     assert sorted(wf.parents.values()) == ["[ap:AUTHR1]", "[ap:FORK01]"]  # never the 🧰 Boom answer socket then
     receipt = cache.load_run(run["runId"])
-    assert [row["ok"] for row in receipt["answerNodes"]] == [True, True] and "warning" not in receipt
-    # A caller that joined after the nodes were written and before `ready`: the owner's last pass writes only its node.
-    R._save_run(cache, receipt, keepUnder=[*receipt["keepUnder"], "[ap:LATE01]"])
-    rows = asyncio.run(R._answer_nodes(cache, cache.load_run(run["runId"]) | {"scratch": str(cache.scratch / "x")},
-                                       wf, only_new=True))
+    record = cache.load_question(run["runId"])
+    assert sorted(item["parent"] for item in record["nodes"]) == ["[ap:AUTHR1]", "[ap:FORK01]"]
+    # An open after publication keeps the permanent answer; terminal run columns are no longer mutable receipts.
+    rows = asyncio.run(R.keep_answer(cache, run["runId"], ["[ap:LATE01]"], wf=wf))
     assert [row["parent"] for row in rows] == ["[ap:LATE01]"] and len(wf.notes) == 3
+    assert rows[0]["ok"] and cache.load_run(run["runId"]) == receipt
 
 
 def test_a_failed_node_write_warns_and_never_fails_the_answer(tools_env):
@@ -318,6 +273,7 @@ def seed_tool_answer(cache, text="THE STORED TOOL ANSWER."):
              "account": {"status": "ready", "text": text, "at": 9000, "runId": "storedrun1", "answerer": ANSWERER},
              "cut": {"nodes": {}}, "deltaCount": 0, "lastFullAt": 9000, "cardPurpose": R._purpose(row().card)}
     cache.save_entry(key, entry)
+    slim(cache, "storedrun1", QUESTION, answer=text, at=9000, key=key)
     return key, entry
 
 
