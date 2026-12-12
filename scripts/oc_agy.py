@@ -241,159 +241,37 @@ def turn_reply(host, eid: str, message_uuid: str | None = None) -> dict | None:
     return call(host, "turn_reply", execution_id=eid, **extra)
 
 
-def _validate_events_page(eid: str, page) -> tuple[str, int, list[dict]]:
-    """Validate one host `events` v2 page envelope; raises typed SeatError on None or malformed shapes."""
-    from claude_headless.errors import EXECUTION_NOT_FOUND
-    if page is None:
-        raise SeatError(f"❌ no Antigravity host session {eid}", EXIT_ERROR, code=EXECUTION_NOT_FOUND)
-    if not isinstance(page, dict) or page.get("execution_id") != eid:
-        raise SeatError(f"❓ {eid}: Antigravity events page is malformed", EXIT_UNKNOWN, code="malformed_page")
-    epoch = page.get("epoch")
-    total = page.get("total")
-    rows = page.get("rows")
-    if (not isinstance(epoch, str) or not epoch
-            or type(total) is not int or total < 0
-            or not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows)):
-        raise SeatError(f"❓ {eid}: Antigravity events page is malformed", EXIT_UNKNOWN, code="malformed_page")
-    return epoch, total, rows
-
-
 # @beacon[
 #   id=oc-agy@events_all,
 #   slice_labels=opc-claude-seats,opc-host-callers,opc-neon-host,
 #   kind=ast,
-#   comment=Finite, epoch-anchored forward page walk over host stored events v2 (events_all), paired with backward-paged events_tail_until and O(1) tool_step: anchors (execution_id, epoch, cut_total) on page 0, follows 1 MiB byte-cut next_offset continuations strictly within the fixed cut, permits at most one full restart on epoch flip or total shrink, and never emits a partial or mixed-epoch prefix as complete.,
+#   comment=Read one finite complete-line Neon conversation directly through the shared pure transcript adapter; events_all and its tail selector retain the public row dialect without host events or tool_step IPC or card-publication races.,
 # ]
-def events_all(host, eid: str, *, page_size: int = 200) -> dict:
-    """Read one finite snapshot [0, cut_total) of stored Antigravity `events` v2 under a single epoch (A2)."""
+def events_all(host, eid: str, *, page_size: int = 200, **source) -> dict:
+    """Read one finite on-disk snapshot; ``host`` is not queried."""
+    from adapters.agy_transcript import read_session
     if type(page_size) is not int or page_size < 1:
         raise ValueError("page_size must be a positive integer")
-    for attempt in range(2):
-        first = call(host, "events", execution_id=eid, offset=0, limit=page_size)
-        cut_epoch, cut_total, page_rows = _validate_events_page(eid, first)
-        if cut_total == 0:
-            return {"execution_id": eid, "epoch": cut_epoch, "store": first.get("store"),
-                    "generation": first.get("generation"), "total": 0, "rows": []}
-        if not page_rows:
-            raise SeatError(f"❓ {eid}: Antigravity events prefix is incomplete at offset 0",
-                            EXIT_UNKNOWN, code="incomplete_prefix")
-        rows = list(page_rows[:cut_total])
-        if len(rows) >= cut_total:
-            return {"execution_id": eid, "epoch": cut_epoch, "store": first.get("store"),
-                    "generation": first.get("generation"), "total": cut_total, "rows": rows}
-        next_off = first.get("next_offset")
-        if next_off is None:
-            raise SeatError(f"❓ {eid}: Antigravity events prefix is incomplete at offset 0",
-                            EXIT_UNKNOWN, code="incomplete_prefix")
-        if type(next_off) is not int or next_off != len(page_rows) or next_off <= 0:
-            raise SeatError(f"❓ {eid}: Antigravity events page did not advance at offset 0",
-                            EXIT_UNKNOWN, code="malformed_page")
-        offset = next_off
-        restarted = False
-        while len(rows) < cut_total:
-            page = call(host, "events", execution_id=eid, offset=offset, limit=min(page_size, cut_total - offset))
-            page_epoch, page_total, page_rows = _validate_events_page(eid, page)
-            if page_epoch != cut_epoch or page_total < cut_total:
-                if attempt == 0:
-                    restarted = True
-                    break
-                raise SeatError(f"❓ {eid}: Antigravity conversation epoch changed during read",
-                                EXIT_UNKNOWN, code="epoch_changed")
-            if not page_rows:
-                raise SeatError(f"❓ {eid}: Antigravity events prefix is incomplete at offset {offset}",
-                                EXIT_UNKNOWN, code="incomplete_prefix")
-            remaining = cut_total - len(rows)
-            rows.extend(page_rows[:remaining])
-            if len(rows) >= cut_total:
-                break
-            next_off = page.get("next_offset")
-            if next_off is None:
-                raise SeatError(f"❓ {eid}: Antigravity events prefix is incomplete at offset {offset}",
-                                EXIT_UNKNOWN, code="incomplete_prefix")
-            if type(next_off) is not int or next_off != offset + len(page_rows) or next_off <= offset:
-                raise SeatError(f"❓ {eid}: Antigravity events page did not advance at offset {offset}",
-                                EXIT_UNKNOWN, code="malformed_page")
-            offset = next_off
-        if restarted:
-            continue
-        return {"execution_id": eid, "epoch": cut_epoch, "store": first.get("store"),
-                "generation": first.get("generation"), "total": cut_total, "rows": rows}
-    raise SeatError(f"❓ {eid}: Antigravity conversation epoch changed during read", EXIT_UNKNOWN, code="epoch_changed")
+    return read_session(eid, **source)
 
 
-def events_tail_until(host, eid: str, stop_pred, *, page_size: int = 200) -> dict:
-    """Bounded backward page walk over stored `events` v2 anchored at (epoch, cut_total) (A3).
-
-    Anchors (epoch, cut_total) with offset=0, limit=1, then fetches consecutive slices [max(0, hi - page_size), hi)
-    walking hi down toward 0 (following any 1 MiB forward next_offset cuts inside each slice under the same epoch,
-    with at most 1 full restart on epoch flip/shrink) until stop_pred(rows) returns True or lo == 0.
-    `rows` passed to stop_pred and returned is always oldest-first for [lo, cut_total).
-    """
+def events_tail_until(host, eid: str, stop_pred, *, page_size: int = 200, **source) -> dict:
+    """Select backward from one fixed native-file snapshot, never mix repeated host pages."""
     if type(page_size) is not int or page_size < 1:
         raise ValueError("page_size must be a positive integer")
-    for attempt in range(2):
-        head = call(host, "events", execution_id=eid, offset=0, limit=1)
-        cut_epoch, cut_total, head_rows = _validate_events_page(eid, head)
-        if cut_total == 0:
-            return {"execution_id": eid, "epoch": cut_epoch, "store": head.get("store"),
-                    "generation": head.get("generation"), "total": 0, "offset": 0, "complete": True, "rows": []}
-        if not head_rows:
-            raise SeatError(f"❓ {eid}: Antigravity events prefix is incomplete at offset 0",
-                            EXIT_UNKNOWN, code="incomplete_prefix")
-        hi = cut_total
-        rows: list[dict] = []
-        restarted = False
-        while hi > 0:
-            lo = max(0, hi - page_size)
-            slice_rows: list[dict] = []
-            if lo == 0 and hi == 1:
-                slice_rows = list(head_rows[:1])
-            else:
-                cur = lo
-                while cur < hi:
-                    page = call(host, "events", execution_id=eid, offset=cur, limit=hi - cur)
-                    page_epoch, page_total, page_rows = _validate_events_page(eid, page)
-                    if page_epoch != cut_epoch or page_total < cut_total:
-                        if attempt == 0:
-                            restarted = True
-                            break
-                        raise SeatError(f"❓ {eid}: Antigravity conversation epoch changed during tail read",
-                                        EXIT_UNKNOWN, code="epoch_changed")
-                    if not page_rows:
-                        raise SeatError(f"❓ {eid}: Antigravity events tail incomplete at offset {cur}",
-                                        EXIT_UNKNOWN, code="incomplete_prefix")
-                    need = hi - cur
-                    part = page_rows[:need]
-                    slice_rows.extend(part)
-                    if len(part) >= need:
-                        cur = hi
-                        break
-                    next_off = page.get("next_offset")
-                    if next_off is None:
-                        raise SeatError(f"❓ {eid}: Antigravity events tail incomplete at offset {cur}",
-                                        EXIT_UNKNOWN, code="incomplete_prefix")
-                    if type(next_off) is not int or next_off != cur + len(page_rows) or next_off <= cur:
-                        raise SeatError(f"❓ {eid}: Antigravity events tail page did not advance at offset {cur}",
-                                        EXIT_UNKNOWN, code="malformed_page")
-                    cur = next_off
-                if restarted:
-                    break
-            rows = slice_rows + rows
-            hi = lo
-            if lo == 0 or (stop_pred is not None and stop_pred(rows)):
-                return {"execution_id": eid, "epoch": cut_epoch, "store": head.get("store"),
-                        "generation": head.get("generation"), "total": cut_total, "offset": lo,
-                        "complete": lo == 0, "rows": rows}
-        if restarted:
-            continue
-    raise SeatError(f"❓ {eid}: Antigravity conversation epoch changed during tail read",
-                    EXIT_UNKNOWN, code="epoch_changed")
+    snapshot = events_all(host, eid, **source)
+    total, low = snapshot["total"], snapshot["total"]
+    while low:
+        low = max(0, low - page_size)
+        if low == 0 or stop_pred is not None and stop_pred(snapshot["rows"][low:]):
+            break
+    return {**snapshot, "offset": low, "complete": low == 0, "rows": snapshot["rows"][low:]}
 
 
-def tool_step(host, eid: str, native_session_id: str, step_index: int, block: int = 0) -> dict | None:
-    """Single O(1) read of one committed Antigravity tool step's arguments and output bodies."""
-    return call(host, "tool_step", execution_id=eid, native_session_id=native_session_id,
-                step_index=step_index, block=block)
+def tool_step(host, eid: str, native_session_id: str, step_index: int, block: int = 0, **source) -> dict:
+    """Read one native tool step through the pure shared adapter, with no host tool_step verb."""
+    from adapters.agy_transcript import tool_step as read_tool_step
+    return read_tool_step(eid, native_session_id, step_index, block, **source)
 
 
 def close(host, eid: str, *, generation: int | None = None, only_if_idle: bool = True,

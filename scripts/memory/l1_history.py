@@ -470,12 +470,13 @@ def ingest(args, cfg, *, sessions=None, archive_path=None, agy=None) -> dict:
 #   id=opc-memory@live_turns,
 #   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Reads current recent Manager transcripts through History's reducer and host role check, and live Neon Manager executions through the same shared Antigravity source, into transient dated words and named Reply context; every live source fails on its own, and a Neon turn enters only on its own clock inside the window; never reads a past transcript version.,
+#   comment=Read recent Claude Manager transcripts and Room-discovered Neon Manager prefixes through History's shared reducers; read-only automated Send attribution keeps synthetic Neon inputs out of L1, each source fails independently, and each turn enters only on its own clock.,
 # ]
 def live_turns(db, hours=6, *, sessions=None, host=None, reducer=None, projects=None, now_ms=None,
                agy=None) -> list[dict]:
     """Read live Manager words without writing them; each live source fails on its own. ``agy`` is the shared live
-    Antigravity source (None: oc_history-backed; False: not read; an object: conversations()/turns())."""
+    Antigravity source (None: Room inventory and shared native adapter; False: not read;
+    an object: conversations()/turns()). Synthetic turns remain excluded by documents()."""
     now_ms = now_ms or int(time.time() * 1000)
     cutoff = now_ms - hours * 3600000
     result, names, stamps = [], set(), []

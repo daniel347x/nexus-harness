@@ -89,10 +89,10 @@ def _folder(root: Path, cwd: str) -> Path:
 #   id=opc-memory@antigravity_live,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=The one live Neon (Antigravity) Manager source shared by the Desk conversation feed and memory's live search: committed executions through oc_history.Sources (typed Managers only, memory seats excluded) reduced by History's one native reducer, so live and archived turns carry the same key, message id and clock.,
+#   comment=The live Neon Manager source shared by the Desk feed and memory: discover typed Managers through Room.sessions and reduce their on-disk native prefixes through History's shared adapter and read-only automated Send attribution; no host select or events reader remains.,
 # ]
 class AntigravityLive:
-    """Live Neon (Antigravity) Manager conversations through History's one read-only committed-Store interface.
+    """Room-discovered Neon Manager conversations through History's pure native reducer.
 
     ``sources`` is an ``oc_history.Sources`` (or a fixture with its three Antigravity methods: ``antigravity_list``,
     ``antigravity_session`` and ``antigravity_reduce``); None builds the default one lazily, so importing this module
@@ -100,8 +100,9 @@ class AntigravityLive:
     ref History later archives, and each turn's own clock is preserved by the shared reducer.
     """
 
-    def __init__(self, sources=None):
+    def __init__(self, sources=None, *, room=None):
         self._sources = sources
+        self._room = room
 
     @property
     def sources(self):
@@ -111,26 +112,45 @@ class AntigravityLive:
         return self._sources
 
     def conversations(self) -> list[Conversation]:
-        """Typed Managers only; a Desk, proxy or claim-writer seat is never Dan's Manager feed."""
+        """Typed Room Managers only; a Desk, proxy or claim writer never enters Dan's feed."""
+        from engine.room import Room
         sources = self.sources
         build = getattr(sources, "antigravity_session", None)
         if build is None:
             from oc_history import antigravity_session as build
-        found = []
-        for record in sources.antigravity_list(role="Manager") or ():
-            row = build(record)
-            key, sid = str(row.get("key") or ""), str(row.get("id") or "")
-            if not key or not sid or str(row.get("role", "")).lower() != "manager":
-                continue
-            if l1_history.excluded_source(row):
-                continue
-            found.append(Conversation(key=key, id=sid,
-                                      name=row.get("chosen_name") or row.get("title") or sid,
-                                      last_at=int(row.get("last_at") or row.get("created_at") or 0),
-                                      source="live", backend="antigravity", record=record))
+        found, cursor = [], None
+        room = self._room or Room.open()
+        try:
+            while True:
+                page = room.sessions(backend="antigravity", kind="manager", limit=200, cursor=cursor)
+                if page.get("error"):
+                    raise ValueError("Room Manager inventory is unavailable: " + str(page["error"]))
+                for item in page.get("items") or ():
+                    record = {**item, "execution_id": item["id"], "host_uuid": item["id"][4:],
+                              "first_launched_at": item.get("created")}
+                    row = build(record)
+                    key, sid = str(row.get("key") or ""), str(row.get("id") or "")
+                    if not key or not sid or str(row.get("role", "")).lower() != "manager":
+                        continue
+                    if l1_history.excluded_source(row):
+                        continue
+                    found.append(Conversation(key=key, id=sid,
+                                              name=row.get("chosen_name") or row.get("title") or sid,
+                                              last_at=int(row.get("last_at") or row.get("created_at") or 0),
+                                              source="live", backend="antigravity", record=record))
+                if not page.get("more"):
+                    break
+                following = page.get("cursor")
+                if not following or following == cursor:
+                    raise ValueError("Room Manager inventory did not advance")
+                cursor = following
+        finally:
+            if self._room is None:
+                room.store.close()
         return found
 
     def turns(self, conversation: Conversation) -> list[dict]:
+        """Read shared native-file turns with the same synthetic attribution as History."""
         return list(self.sources.antigravity_reduce(conversation.record).turns)
 
 

@@ -29,7 +29,7 @@ ORDER_BATCH = 500  # kept-order rows one backfill batch writes, catches up or de
 ORDER_RETRY_MS = 1000  # order_pending's retry_after_ms (§5.3)
 CARD_PENDING, CARD_STALE = 'card_pending', 'card_stale'
 CONTEXT_PENDING = {'ok': False, 'reason': 'card_pending: the context report is published with the card'}
-OPERATIONS = ('state', 'list', 'changes', 'select', 'context', 'card', 'resolve', 'delivery', 'export_original',
+OPERATIONS = ('state', 'list', 'changes', 'select', 'context', 'card', 'resolve', 'delivery',
               'inputs', 'events', 'tool_step', 'turn_reply')
 PREFIX_AMBIGUOUS, PREFIX_NOT_FOUND = 'prefix_ambiguous', 'prefix_not_found'  # `resolve`'s codes (§5.3)
 # §5.8's byte rule, in this module only: a multi-row page stops before 1 MiB (its envelope's keys inside it), with at
@@ -1460,57 +1460,6 @@ def delivery_page(conn, execution_id, after=None, limit=None):
             'next_after': page[-1]['result_id'] if more else None, 'version': head(conn)}
 
 
-# ------------------------------------------------------------------------------------------ the stored original
-
-# @beacon[
-#   id=opc-neon-host@agy_reads.export_original_page,
-#   slice_labels=opc-neon-host,
-#   kind=ast,
-#   comment=One execution's stored original, paged: agy_records by key and agy_events by seq under one cut, nothing derived; History's full original reads it,
-# ]
-def export_original_page(conn, execution_id, part, after=None, limit=None):
-    """``export_original`` (§5.3, rev 13): one page of one execution's stored rows, read-only, nothing derived.
-    ``part`` ``records``: its ``agy_records`` rows in ``(kind, record_key)`` order, each ``{kind, record_key, body}``
-    with the body as stored, ``next_after`` ``[kind, record_key]``, and on the first page ``record``, the execution
-    record whole. ``part`` ``events``: its ``agy_events`` rows in ``seq`` order, each ``{seq, generation, time, kind,
-    body}``, ``next_after`` the last ``seq``. Every page carries ``cut`` (``records_version`` and the largest event
-    ``seq``, read in this page's read transaction): the pages are one original only when every cut is equal. At most
-    ``limit`` (200) rows and 1 MiB, at least one row. None for an execution the host does not hold."""
-    from .antigravity import host_id
-    sid = host_id(execution_id)
-    if part not in ('records', 'events'):
-        raise ValueError("export_original part is 'records' or 'events'")
-    limit = _limit(limit)
-    held = conn.execute('SELECT records_version FROM agy_versions WHERE host_uuid=?', (sid,)).fetchone()
-    if held is None:
-        return None
-    cut = {'records_version': held[0], 'events_through': conn.execute(
-        'SELECT COALESCE(MAX(seq), 0) FROM agy_events WHERE host_uuid=?', (sid,)).fetchone()[0]}
-    answer = {'execution_id': 'agy-' + sid, 'part': part}
-    if part == 'records':
-        if after is not None and not (isinstance(after, list) and len(after) == 2
-                                      and all(isinstance(value, str) for value in after)):
-            raise ValueError('after is the next_after [kind, record_key] of the previous records page')
-        past, args = ('', ()) if after is None else (' AND (kind, record_key) > (?, ?)', tuple(after))
-        rows = conn.execute(f'SELECT kind, record_key, body FROM agy_records WHERE host_uuid=?{past} '
-                            'ORDER BY kind, record_key LIMIT ?', (sid, *args, limit + 1)).fetchall()
-        page, more = _page(rows, lambda row: {'kind': row[0], 'record_key': row[1],
-                                                     'body': json.loads(row[2])}, limit)
-        answer.update(rows=page, has_more=more,
-                      next_after=[page[-1]['kind'], page[-1]['record_key']] if more else None, cut=cut)
-        if after is None:
-            answer['record'] = get(conn, 'execution', sid)
-        return answer
-    if after is not None and type(after) is not int:
-        raise ValueError('after is the next_after seq of the previous events page')
-    rows = conn.execute('SELECT seq, generation, time, kind, body FROM agy_events WHERE host_uuid=? AND seq>? '
-                        'ORDER BY seq LIMIT ?', (sid, after or 0, limit + 1)).fetchall()
-    page, more = _page(rows, lambda row: {'seq': row[0], 'generation': row[1], 'time': row[2],
-                                                 'kind': row[3], 'body': json.loads(row[4])}, limit)
-    answer.update(rows=page, has_more=more, next_after=page[-1]['seq'] if more else None, cut=cut)
-    return answer
-
-
 # -------------------------------------------------------------------------------------------------- the answer
 
 def _encoded(row):
@@ -1650,7 +1599,7 @@ def _context(conn, execution_id, generation, **_):
 def answer(conn, operation, **params):
     """The one answer for a stored Neon operation over ``conn`` (the core's connection, or a Reader worker's
     read-only one, in its one read transaction): ``state``, ``card``, ``list``, ``changes``, ``select``,
-    ``receipt``, ``resolve``, ``delivery``, ``export_original``, unbound ``context`` and the kept-order reads
+    ``receipt``, ``resolve``, ``delivery``, unbound ``context`` and the kept-order reads
     ``inputs``, ``events``, ``tool_step`` and ``turn_reply``, from stored rows: never a write, an observation, a
     card or a report computation, or a sort of an execution's history. ``limit`` and the id lists are bounded
     (§5.3, §5.8); multi-row pages by rows and bytes (§5.8)."""
@@ -1686,8 +1635,6 @@ def answer(conn, operation, **params):
             return resolve(conn, params['prefix'])
         if operation == 'delivery':
             return delivery_page(conn, **params)
-        if operation == 'export_original':
-            return export_original_page(conn, **params)
         if operation == 'receipt':
             from .antigravity import host_id
             return get(conn, 'receipt', host_id(params['execution_id']), params['message_uuid'])

@@ -75,7 +75,7 @@ COMPONENTS = {"payload_proxy": "oc_payload_proxy.py", "manager_app": "transcript
 STORED_NEON_READ_OPS = frozenset(
     f"antigravity.{op}" for op in (
         "state", "card", "list", "changes", "select", "inputs", "events",
-        "tool_step", "turn_reply", "receipt", "resolve", "delivery", "export_original",
+        "tool_step", "turn_reply", "receipt", "resolve", "delivery",
     )
 )
 

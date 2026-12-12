@@ -33,10 +33,10 @@ from proc_witness import proc_witness
 from .errors import (ADMISSION_MISSING, DURABILITY_UNAVAILABLE, EXECUTION_EXISTS, EXECUTION_NOT_FOUND,
                      FORK_UNAVAILABLE, INPUT_PENDING, INVALID_LIST_CURSOR, NATIVE_NOT_READY, OPERATION_FAILED,
                      OWN_TURN_BUSY, QUESTIONS_NOT_READY, RECOVERY_ACTIVE, REPLY_CHANNEL_CLOSED, RETRY_ACTIVE,
-                     SEND_BUSY, SETTINGS_PENDING, UNKNOWN_METHOD, LIMIT_TOO_LARGE, INVALID_REQUEST, coded,
+                     SEND_BUSY, SETTINGS_PENDING, UNKNOWN_METHOD, INVALID_REQUEST, coded,
                      error_object, failure_envelope)
 from . import agy_reads
-from .store import (AGY_KINDS, FORGET_TABLES, INVENTORY_DUPLICATES_FLOOR, JUNK_TABLES, LEGACY_CHILD_TABLES,
+from .store import (FORGET_TABLES, INVENTORY_DUPLICATES_FLOOR, JUNK_TABLES, LEGACY_CHILD_TABLES,
                     NEON_FORGET_TABLES, Store,
                     _CANDIDATE_END_OF_SID, _CANDIDATE_SET_BATCH, _compact_stream_retired,
                     _floor_compactable, _is_end_of_sid_key, _origin_seq, _parse_candidate_after,
@@ -3004,7 +3004,6 @@ class Host:
         self.forget_max_transaction_ms = 0
         # N1.3 (P4 rev 2.8 §6.1): each Neon restore in progress, host_uuid -> {part, after, records, events}; the
         # durable mark is the tombstone's forgotten.reinstating, and a start meets it with nothing here.
-        self.neon_reinstates = {}
         # N2 (P4 rev 2.7 §12): the three once-only and never-forgotten slices' in-memory progress; the duplicate
         # walk's and the observation pass's cursors persist in meta.
         self._n2_duplicates_done = False
@@ -3275,14 +3274,10 @@ class Host:
     #   id=opc@Host.reinstate,
     #   slice_labels=opc-basic,opc-history,
     #   kind=ast,
-    #   comment=Lift a completed forget tombstone or insert the original host record without state overlays, clearing any tombstone working_store metadata; preserve ids/labels/cwd and rebase only run/transcript paths, seeding raw stream ends in the same batch so reconstruction never treats restored bytes as gaps. No file writes or derived-row rebuild. An agy- id takes Neon's paged branch (reinstate_neon, P4 N1.3).,
+    #   comment=Lift a completed Claude forget tombstone or insert its original record without state overlays; preserve identity and labels and seed restored raw stream ends. Neon originals are file-only restores and never reinstate host rows.,
     # ]
     def reinstate(self, params):
-        """The host alone reinstates its record, after the caller has restored native files. An ``agy-`` id is Neon's
-        paged restore (:meth:`reinstate_neon`, P4 rev 2.8 §6.1 N1.3)."""
-        eid = params.get('execution_id')
-        if isinstance(eid, str) and eid.startswith('agy-'):
-            return self.reinstate_neon(params)
+        """Reinstate a Claude record after the caller restores its native files."""
         if set(params) != {'execution_id', 'record', 'transcript_path'}:
             raise ValueError('reinstate requires exactly execution_id, record and transcript_path')
         record, transcript = params['record'], params['transcript_path']
@@ -3321,140 +3316,6 @@ class Host:
                                       (sid, base['generation'], stream, size))
         return {'reinstated': True, 'from': 'tombstone' if stored is not None else 'record',
                 'run_dir': base.get('run_dir'), 'native_transcript_path_expected': base.get('native_transcript_path_expected')}
-
-    @staticmethod
-    def _neon_restore_rows(part, rows):
-        """A restore page's rows checked and encoded for ``Store.agy_reinstate_page`` (P1 §5.3's shapes, ``body`` a
-        decoded JSON value), with each row's place in the original's order: ``(kind, record_key)`` or ``seq``. A page
-        is at most 200 rows and 1 MiB (a single larger row is a page by itself). Raises before any write."""
-        if not isinstance(rows, list):
-            raise ValueError('rows is a list')
-        if len(rows) > agy_reads.LIST_LIMIT:
-            raise coded(ValueError(f'a restore page holds at most {agy_reads.LIST_LIMIT} rows: page it'), LIMIT_TOO_LARGE)
-        shape = {'kind', 'record_key', 'body'} if part == 'records' else {'seq', 'generation', 'time', 'kind', 'body'}
-        encoded, places, size = [], [], 0
-        for row in rows:
-            if not isinstance(row, dict) or set(row) != shape:
-                raise ValueError(f'a {part} row is exactly {{{", ".join(sorted(shape))}}} (P1 §5.3)')
-            text = json.dumps(row['body'], ensure_ascii=False)
-            size += len(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) + 1
-            if part == 'records':
-                kind, key = row['kind'], row['record_key']
-                if kind not in AGY_KINDS or not isinstance(key, str):
-                    raise ValueError('a records row names an Antigravity record kind and a string record_key')
-                if kind == 'execution' and key == '':
-                    raise ValueError('the execution row is the commit\'s, never a page\'s')
-                encoded.append((kind, key, text))
-                places.append((kind, key))
-            else:
-                seq, generation, at, kind = row['seq'], row['generation'], row['time'], row['kind']
-                if (type(seq) is not int or seq < 1 or type(generation) is not int
-                        or type(at) not in (int, float) or not isinstance(kind, str)):
-                    raise ValueError('an events row is {seq: int, generation: int, time: number, kind: str, body}')
-                encoded.append((generation, at, kind, text))
-                places.append(seq)
-        if len(rows) > 1 and size > 1 << 20:
-            raise coded(ValueError('a restore page holds at most 1 MiB of rows: page it'), LIMIT_TOO_LARGE)
-        if any(later <= earlier for earlier, later in zip(places, places[1:])):
-            raise ValueError(f'a {part} page is in the original\'s order, each row after the one before')
-        return encoded, places
-
-    # @beacon[
-    #   id=opc-neon-host@Host.reinstate_neon,
-    #   slice_labels=opc-neon-host,opc-history,opc-host-store,opc-stores,
-    #   kind=ast,
-    #   comment=Host side of a paged Neon restore: accepts {execution_id, part: records|events, rows} pages (at most 200 rows and 1 MiB, original order) each in one transaction under the tombstone (the first marking forgotten.reinstating), then {execution_id, commit: {record}} restores the execution row, clears forgotten, and re-marks card and event order owed. Answers live for non-forgotten executions and refuses pending forgets; interrupted or mismatched half-restores hand off to the forget deleter.,
-    # ]
-    def reinstate_neon(self, params):
-        """The host's side of a Neon restore (P4 rev 2.8 §6.1 N1.3; the index's seam 7 ``[binding]``), in pages:
-
-        * ``{"execution_id": "agy-‹uuid›", "part": "records" | "events", "rows": [...]}``, History sending the
-          original's rows in ``export_original``'s own pages and order (records, then events), every kind but the
-          execution row. Each page is one transaction under the tombstone; the first marks ``forgotten.reinstating``.
-          Events take new numbers at the end of the global sequence, in their ``seq`` order (``seq`` orders events
-          only). It answers the running totals of this restore, which a caller can compare with what it sent.
-        * ``{"execution_id", "commit": {"record": ‹the execution row's body›}}``: one small transaction puts the row back
-          without ``forgotten`` and sets ``agy_backfill`` to ``card = 0, ordered = 0, forgotten = 0``, so P1's
-          publisher and backfill rebuild what is derived. Answers ``{reinstated: true, from: 'tombstone', run_dir,
-          native_session_id}``.
-
-        An execution that is not forgotten answers ``{reinstated: false, from: 'live'}``; a forget still ``pending`` is
-        refused. Where the restore stands lives in this process (``neon_reinstates``) beside the durable mark: a page
-        that does not continue it (a new restore, or a page sent again), or a page or commit that meets the mark with
-        nothing in this process (a host start came between), hands the half restore to the forget's deleter, which
-        removes its rows in batches and clears the mark, and is refused: the restore starts again from its first page.
-        A commit with no mark is refused the same way. No file is read or written here."""
-        from .antigravity import host_id
-        sid = host_id(params.get('execution_id'))
-        if set(params) == {'execution_id', 'part', 'rows'} and params['part'] in ('records', 'events'):
-            part, commit = params['part'], None
-            rows, places = self._neon_restore_rows(part, params['rows'])
-        elif (set(params) == {'execution_id', 'commit'} and isinstance(params['commit'], dict)
-              and set(params['commit']) == {'record'} and isinstance(params['commit']['record'], dict)):
-            part, commit = None, params['commit']['record']
-            if commit.get('host_uuid') != sid or commit.get('execution_id') != 'agy-' + sid:
-                raise ValueError('the commit record\'s identity must match execution_id')
-        else:
-            raise ValueError('Neon reinstate takes pages {execution_id, part: records|events, rows}, then '
-                             '{execution_id, commit: {record}} (P4 N1.3); never one packet')
-        store = self.store
-        record = store.agy_get('execution', sid)
-        if record is None:
-            raise coded(ValueError(f'agy-{sid}: this host holds no record or tombstone to reinstate'),
-                        EXECUTION_NOT_FOUND)
-        forgotten = record.get('forgotten')
-        if not forgotten:
-            self.neon_reinstates.pop(sid, None)
-            return {'reinstated': False, 'from': 'live', 'run_dir': record.get('run_dir'),
-                    'native_session_id': record.get('native_session_id')}
-        if forgotten.get('pending'):
-            raise ValueError("forget is still removing this conversation's rows and run folder; restore again when "
-                             'it is done')
-        marked = forgotten.get('reinstating') is not None
-        state = self.neon_reinstates.get(sid)
-        if marked and (state is None or (part is not None and not self._neon_restore_continues(state, part, places))):
-            self.neon_reinstates.pop(sid, None)
-            self.queue_forget('agy-' + sid)  # the forget's deleter: the half restore's rows in batches, then the mark
-            raise ValueError(f'agy-{sid}: a restore stopped before its commit; its restored rows are being removed; '
-                             'restore again from the first page')
-        if commit is not None:
-            if not marked:
-                raise ValueError(f'agy-{sid}: no restore is in progress; send the original\'s pages first, then the '
-                                 'commit (an original with no other row sends one empty page)')
-            restored = {key: value for key, value in commit.items() if key != 'forgotten'}
-            store.agy_reinstate_commit(sid, restored)  # its agy_put wakes the card publisher
-            self.neon_reinstates.pop(sid, None)
-            order = getattr(self.antigravity, 'order', None)
-            if order is not None:  # a plan that met the tombstone parked it; the restored execution is owed its order
-                order.skip.discard(sid)
-                order.retry.pop(sid, None)
-            self.antigravity.card_retry.pop(sid, None)
-            self.changed.set()
-            return {'reinstated': True, 'from': 'tombstone', 'run_dir': restored.get('run_dir'),
-                    'native_session_id': restored.get('native_session_id')}
-        tombstone = None
-        if not marked:
-            tombstone = {**record, 'forgotten': {**forgotten, 'reinstating': {'at': self.supervisor.clock()}}}
-            state = {'part': 'records', 'after': None, 'records': 0, 'events': 0}
-        store.agy_reinstate_page(sid, part, rows, tombstone)
-        if tombstone is not None:
-            self.antigravity.cards_woken.discard(sid)  # its tombstone card was published in the page's transaction
-        if part != state['part']:
-            state = {**state, 'part': part, 'after': None}
-        state = {**state, part: state[part] + len(rows), 'after': places[-1] if places else state['after']}
-        self.neon_reinstates[sid] = state
-        return {'reinstated': False, 'reinstating': True, 'from': 'tombstone', 'part': part, 'rows': len(rows),
-                'restored': {'records': state['records'], 'events': state['events']}}
-
-    @staticmethod
-    def _neon_restore_continues(state, part, places):
-        """Whether a page continues the restore in progress, in the original's order: records pages, then events
-        pages, each row after the last one restored. An empty page continues its part."""
-        if state['part'] == 'events' and part == 'records':
-            return False
-        if part != state['part'] or not places or state['after'] is None:
-            return True
-        return places[0] > state['after']
 
     @staticmethod
     def _forget_label(sid):
@@ -3969,8 +3830,8 @@ class Host:
                 if facts is not None and self._n1_quiet.get(uid) == facts:
                     continue
                 label = 'agy-' + uid
-                if label in self.forget_queue or self.forget_current == label or uid in self.neon_reinstates:
-                    continue  # its forget, or its restore, owns its rows
+                if label in self.forget_queue or self.forget_current == label:
+                    continue  # its forget owns its rows
                 closed = agy_reads.closure_bound(db, uid)
                 if closed is None or closed[0] < 1:  # not closed with proof, card not current, or a tombstone
                     self._n1_quiet[uid] = facts
@@ -4049,9 +3910,7 @@ class Host:
             raise
 
     def resume_forgets(self):
-        """After bind only: pending tombstones (the cards' forget_pending index while the Catalog serves), Neon
-        tombstones whose restore stopped before its commit (N1.3: the deleter removes its rows and clears the mark) and
-        the junk marker resume on the one worker."""
+        """After bind, resume pending Claude and Neon forget tombstones and the junk marker."""
         for sid in self.cards_where('forget_pending=1'):
             try:
                 record = self.store.get('sessions', sid)
@@ -4060,8 +3919,6 @@ class Host:
             if record and record.get('archived') and record.get('forget_pending'):
                 self.queue_forget(sid)
         for host_uuid in self.store.agy_forgotten_pending():  # N1.2: every Neon tombstone still pending
-            self.queue_forget('agy-' + host_uuid)
-        for host_uuid in self.store.agy_reinstating():  # N1.3: a restore that stopped before its commit
             self.queue_forget('agy-' + host_uuid)
         junk = self.store.db.execute("SELECT value FROM meta WHERE key='forget_empty_sid'").fetchone()
         if junk and json.loads(junk[0]).get('status') == 'started':
@@ -6281,7 +6138,7 @@ class Host:
             if self.stopping and not (
                     operation in (
                         'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs', 'events', 'tool_step',
-                        'turn_reply', 'card', 'resolve', 'export_original')
+                        'turn_reply', 'card', 'resolve')
                     or (operation == 'neon_gate' and params.get('action') == 'status')):
                 raise RuntimeError('host stopping; mutating work not admitted')
             answer = await self.antigravity.dispatch(**params)

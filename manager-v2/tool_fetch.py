@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from parsers import extract_text_content
+from adapters import agy_transcript
 
 DEFAULT_OPENCODE_DB = Path.home() / ".local/share/opencode/opencode.db"
 MAX_DETAIL_BYTES = 2 * 1024 * 1024  # 2 MB cap per field
@@ -53,7 +54,7 @@ def _pretty_input(value: Any) -> str:
 #   id=opc-v2@fetch_tool_detail,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=Reads one full tool call input and output directly from its native runtime store in O(1) via stored byte offset or OpenCode primary key, capped at 2 MB and never persisted to v2.sqlite3.,
+#   comment=Read one native tool body by exact byte offset or OpenCode primary key, routing every Neon JSONL decode through the shared pure transcript adapter; preserve the existing 2 MB detail view and never persist bodies in v2.sqlite3.,
 # ]
 def fetch_tool_detail(
     tool_entry: dict[str, Any],
@@ -61,6 +62,7 @@ def fetch_tool_detail(
     opencode_db_path: Path | str = DEFAULT_OPENCODE_DB,
     max_bytes: int = MAX_DETAIL_BYTES,
 ) -> dict[str, Any]:
+    """Fetch a selected runtime body; Neon decoding belongs to the shared transcript adapter."""
     ref = tool_entry.get("ref") or {}
     kind = ref.get("kind")
     base = {
@@ -156,7 +158,7 @@ def fetch_tool_detail(
         raw_input: Any = None
         call_offset = ref.get("call_offset")
         if call_offset is not None:
-            call_obj = _read_jsonl_at(path, int(call_offset))
+            call_obj = agy_transcript.read_record(path, int(call_offset))
             if call_obj is not None:
                 calls = call_obj.get("tool_calls") or []
                 idx = int(ref.get("call_idx") or 0)
@@ -166,12 +168,12 @@ def fetch_tool_detail(
         btrd_offsets = ref.get("btrd_offsets") or []
         if btrd_offsets:
             for off in btrd_offsets:
-                chunk_obj = _read_jsonl_at(path, int(off))
+                chunk_obj = agy_transcript.read_record(path, int(off))
                 if chunk_obj is not None:
                     output_parts.append(str(chunk_obj.get("content") or ""))
         res_offset = ref.get("result_offset")
         if res_offset is not None and not output_parts:
-            res_obj = _read_jsonl_at(path, int(res_offset))
+            res_obj = agy_transcript.read_record(path, int(res_offset))
             if res_obj is not None:
                 output_parts.append(str(res_obj.get("content") or ""))
         in_text, in_bytes, in_trunc = _truncate(_pretty_input(raw_input), max_bytes)

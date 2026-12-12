@@ -1044,7 +1044,7 @@ def claude_phase_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str
 # writing) has no separate clock and stays `other`.
 
 AGY_PREFIX = "agy-"
-AGY_STEPS_VERSION = 5                        # 4: hooks.bin + events v2 usage/outputBytes; 5: each invocation's clock.checkpoints
+AGY_STEPS_VERSION = 6                        # 5: each invocation's clock.checkpoints; 6: shared transcript rows + native-file cache identity
 AGY_TOOLS ={"run_command": "bash", "read_file": "read", "view_file": "read", "write_file": "write",
              "edit_file": "edit", "list_dir": "list", "grep_search": "grep", "find_by_name": "glob"}
 AGY_RESULT_DATA = "BEGIN TOOL RESULT DATA"   # a large tool result delivered in parts as user-role data, not a human turn
@@ -1102,7 +1102,7 @@ def _probe_agy_usage_state(host=None) -> str:
 
 # The execution record names only the latest run_dir. Every event generation
 # below it has its own file; both the reader and its probe use this inventory.
-def _agy_hook_inventory(con, s, path, *, usage_state: str | None = None):
+def _agy_hook_inventory(con, s, path):
     host = (s.get("record") or {}).get("host_uuid") or s["sid"].removeprefix(AGY_PREFIX)
     row = con.execute("select body from agy_records where kind='execution' and host_uuid=? and record_key=''",
                       (host,)).fetchone()
@@ -1137,16 +1137,36 @@ def _agy_hook_inventory(con, s, path, *, usage_state: str | None = None):
         records_version = None
     record_signature = json.dumps({key: record.get(key) for key in ("run_dir", "forgotten")}, sort_keys=True)
     return {"host": host, "record": record, "head": head, "files": files, "file_signature": signature,
-            "record_signature": record_signature, "order_epoch": order_epoch, "records_version": records_version,
-            "usage_state": usage_state,
-            "identity": [AGY_STEPS_VERSION, str(path), path.stat().st_ino, *head, record_signature, signature,
-                         usage_state, order_epoch, records_version]}
+            "record_signature": record_signature, "order_epoch": order_epoch, "records_version": records_version}
+
+
+def _agy_transcript_identity(execution_id: str, record: dict | None) -> list | None:
+    """Cheap ``(path, inode, size, mtime_ns)`` per resolved native transcript; None when it cannot be resolved.
+
+    Native files append before any publisher catches up, so the disk timeline's own file identity is the cache's
+    change signal. The complete-prefix frontier (`offset` + `prefix_sha256`) is recorded beside it once read.
+    """
+    from adapters.agy_transcript import resolve_sources
+    try:
+        _, sources = resolve_sources(execution_id, record=record or {})
+    except (OSError, ValueError, TypeError):
+        return None
+    identity = []
+    for source in sources:
+        try:
+            st = Path(source["path"]).stat()
+        except OSError:
+            return None
+        identity.append([source["path"], int(st.st_ino), int(st.st_size), int(st.st_mtime_ns)])
+    return identity
 
 
 def _enrich_agy_steps(steps: list[dict], rows: list[dict], *, usage_offered: bool) -> None:
     """Enrich hooks.bin steps with stored `events` v2 outputBytes and planner usage by exact identity (A1).
 
-    Tool output sizes (`out_len`) upgrade ONLY on exact 4-tuple (generation, native_session_id, stepIdx, toolCall.id).
+    Tool output sizes (`out_len`) upgrade ONLY on exact 4-tuple (generation, native_session_id, stepIdx, toolCall.id);
+    a retained original or a complete transcript-chunk reconstruction is authoritative for the size, and any larger
+    observed committed output wins.
     Planner occupancy (`occ = input_tokens + cache_read_tokens`) pairs ONLY when exact count == 1 unclaimed committed
     DONE PLANNER_RESPONSE/MODEL row lies in the hook-bounded native interval with zero CHECKPOINT or non-DONE
     PLANNER_RESPONSE collisions and (for tool-calling invocations) zero PLANNER_RESPONSE rows in (S_min, S_max].
@@ -1191,7 +1211,7 @@ def _enrich_agy_steps(steps: list[dict], rows: list[dict], *, usage_offered: boo
                     out_bytes = gcall.get("outputBytes")
                     out_source = gcall.get("outputSource")
                     if type(out_bytes) is int and out_bytes >= 0:
-                        if out_source == "retained-original" or out_bytes > (cm["call"].get("out_len") or 0):
+                        if out_source in ("retained-original", "transcript-chunks") or out_bytes > (cm["call"].get("out_len") or 0):
                             cm["call"]["out_len"] = out_bytes
         conv = meta.get("native_session_id")
         if type(gen) is int and isinstance(conv, str) and conv:
@@ -1299,30 +1319,39 @@ def _enrich_agy_steps(steps: list[dict], rows: list[dict], *, usage_offered: boo
 #   id=oc-telemetry@agy_steps,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read every Neon generation's hook payloads from its own hooks.bin by the retained native-hook event's offset and bytes and enrich them from ONE paged oc_agy.events_all stored-host read: exact 4-tuple GENERIC outputBytes upgrades retained-original sizes, A1 hook-bounded interval pairing attaches committed DONE PLANNER_RESPONSE occupancy (occ) without equal-count guessing, and each invocation's clock.checkpoints counts the native CHECKPOINT compactions so far. Cache identity includes AGY_STEPS_VERSION, host antigravity_events_usage capability, order_epoch and records_version (A5); transient offline/order_pending degradations keep hooks.bin timings with agy_events_unavailable and never poison disk cache.,
+#   comment=Read every Neon generation's hook payloads from its own hooks.bin by the retained native-hook event's offset and bytes and enrich them from ONE shared scripts/adapters/agy_transcript.read_session disk read (no host IPC, no stored body copies): exact 4-tuple GENERIC outputBytes upgrades retained-original and reconstructed transcript-chunk sizes, A1 hook-bounded interval pairing attaches committed DONE PLANNER_RESPONSE occupancy (occ) without equal-count guessing, and each invocation's clock.checkpoints counts the native CHECKPOINT compactions so far. The disk cache is keyed on the native transcript's own file identity and complete-prefix frontier plus the hook head and record signature (A5), so a native append invalidates a cached timeline before any host record or card catches up; transient order_pending/epoch_changed/absent-transcript/torn-read degradations keep hooks.bin timings with agy_events_unavailable and never poison disk cache.,
 # ]
 def agy_steps(s: dict, use_cache: bool = True, *, events_reader=None, usage_state: str | None = None) -> tuple[list[dict], str | None]:
-    """One hooks.bin path for open and closed generations, enriched from stored host `events` v2 (A1, A5).
+    """One hooks.bin path for open and closed generations, enriched from the shared transcript adapter (A1, A5).
 
-    The stored execution record supplies the execution root; stored host `events` v2 supplies exact retained-original
-    `outputBytes`, optional committed `DONE` planner `usage`, and the native CHECKPOINT count each invocation's
-    `clock.checkpoints` carries. Transiently degraded reads (`offline`, `order_pending`, `epoch_changed`) keep
-    hooks.bin timings with `agy_events_unavailable` and are never persisted to disk cache.
+    The stored execution record supplies the execution root; the transcript's own rows supply exact retained-original
+    and reconstructed-chunk `outputBytes`, optional committed `DONE` planner `usage`, and the native CHECKPOINT count
+    each invocation's `clock.checkpoints` carries. `events_reader` is the tests' row-injection seam; `usage_state` is
+    accepted from older callers and no longer probes the host. Transiently degraded reads (`order_pending`,
+    `epoch_changed`, transcript absent or torn) keep hooks.bin timings with `agy_events_unavailable` and are never
+    persisted to disk cache.
+
+    The disk cache is keyed on the native transcript's own file identity (path, inode, size, mtime_ns) and its complete
+    prefix frontier (`offset` + `prefix_sha256`), so an append invalidates it before any host record or card catches up.
+    The torn-tail reuse path additionally requires every non-transcript identity component (hook head, hooks.bin
+    signature, record signature) to be unchanged, so a hook-only append can never serve stale timings.
     """
     path = Path(s["host_db"]) if s.get("host_db") else HOST_DB
     if not path.exists():
         return [], "no host database"
-    if usage_state is None:
-        usage_state = "injected" if events_reader is not None else _probe_agy_usage_state()
     coverage = dict.fromkeys(("expected", "read", "missing", "short", "mismatch"), 0)
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)) as con:
         con.execute("begin")
-        inventory = _agy_hook_inventory(con, s, path, usage_state=usage_state)
+        inventory = _agy_hook_inventory(con, s, path)
         if inventory["record"].get("forgotten"):
             return [], "conversation was trimmed; read its History copy"
         cache_key = s["sid"] + "-agy-steps"
+        transcript = _agy_transcript_identity(s["sid"], inventory["record"])
+        prefix = [AGY_STEPS_VERSION, str(path), *inventory["head"], inventory["record_signature"],
+                  inventory["file_signature"], transcript]
         cached = cache_get(cache_key) if use_cache else None
-        if cached and cached.get("host_ident") == inventory["identity"]:
+        cached_identity = cached.get("host_ident") if isinstance(cached, dict) else None
+        if cached_identity is not None and cached_identity[:len(prefix)] == prefix:
             return cached["steps"], cached.get("reason")
         hooks, streams = [], {}
         try:
@@ -1384,6 +1413,7 @@ def agy_steps(s: dict, use_cache: bool = True, *, events_reader=None, usage_stat
                 step["clock"].setdefault("flags", []).append("agy_hooks_partial")
     reason = None
     transient_degraded = False
+    witness = None
     if not any(st["k"] == "assistant" for st in steps):
         reason = ("no native hook records for this session" if not coverage["expected"] else
                   f"hooks.bin timeline unavailable: {coverage['read']} of {coverage['expected']} hooks read "
@@ -1391,7 +1421,6 @@ def agy_steps(s: dict, use_cache: bool = True, *, events_reader=None, usage_stat
                   "no readable model invocation")
     else:
         from claude_headless.errors import EVENT_NOT_RETAINED, EXECUTION_NOT_FOUND, ORDER_PENDING
-        import oc_agy
         from oc_backend import EXIT_NO_HOST, SeatError
         events_rows = None
         usage_offered = usage_state != "no_usage"
@@ -1399,13 +1428,14 @@ def agy_steps(s: dict, use_cache: bool = True, *, events_reader=None, usage_stat
             if events_reader is not None:
                 page = events_reader(s["sid"])
                 events_rows = page["rows"] if isinstance(page, dict) and isinstance(page.get("rows"), list) else page
-            elif usage_state == "offline":
-                transient_degraded = True
             else:
-                conn = oc_agy.connect(wait=False)
-                usage_offered = oc_agy.supports_events_usage(conn)
-                page = oc_agy.events_all(conn, s["sid"])
-                events_rows = page["rows"]
+                from adapters.agy_transcript import read_session
+                page = read_session(s["sid"], record=inventory["record"])
+                events_rows = page.get("rows") if isinstance(page, dict) else None
+                witness = page.get("witness") if isinstance(page, dict) else None
+                usage_offered = True      # the transcript's own planner rows carry the token usage
+                if not isinstance(events_rows, list):
+                    transient_degraded = True
         except SeatError as error:
             if error.code == EVENT_NOT_RETAINED:
                 for st in steps:
@@ -1415,9 +1445,17 @@ def agy_steps(s: dict, use_cache: bool = True, *, events_reader=None, usage_stat
                 transient_degraded = True
             elif error.code != EXECUTION_NOT_FOUND:
                 transient_degraded = True
-        except OSError:
+        except (OSError, ValueError, TypeError):
             transient_degraded = True
         if isinstance(events_rows, list):
+            if (cached is not None and cached.get("witness") == witness
+                    and cached_identity[:len(prefix) - 1] == prefix[:-1]):
+                # Same complete transcript prefix AND same hook/record side: a torn tail, not new conversation.
+                if use_cache:
+                    cache_put(cache_key, {**cached, "host_ident": [*prefix, witness]})
+                for st in steps:
+                    st.pop("_agy_hook", None)
+                return cached["steps"], cached.get("reason")
             _enrich_agy_steps(steps, events_rows, usage_offered=usage_offered)
         else:
             for st in steps:
@@ -1428,7 +1466,7 @@ def agy_steps(s: dict, use_cache: bool = True, *, events_reader=None, usage_stat
     for st in steps:
         st.pop("_agy_hook", None)
     if use_cache and not transient_degraded:
-        cache_put(cache_key, {"backend": "antigravity", "host_ident": inventory["identity"],
+        cache_put(cache_key, {"backend": "antigravity", "host_ident": [*prefix, witness], "witness": witness,
                               "steps": steps, "reason": reason, "hook_coverage": coverage})
     return steps, reason
 
@@ -2021,8 +2059,8 @@ class Inventory:
 
 def load_steps(inv: Inventory, s: dict, use_cache: bool = True) -> tuple[list[dict], str]:
     """A session's compact steps, from the cache plus whatever is new; (steps, how) where how says what was read."""
-    if s["backend"] == "antigravity":   # the host's hook records + stored events v2 enrichment (agy_steps)
-        steps, reason = agy_steps(s, use_cache, usage_state=inv.agy_events_usage_state())
+    if s["backend"] == "antigravity":   # the host's hook records + shared transcript rows (agy_steps)
+        steps, reason = agy_steps(s, use_cache)
         if reason:
             raise RuntimeError(f"{s['sid']}: {reason}")
         return steps, "read"
@@ -3168,14 +3206,14 @@ def unsupported_lines(items: list[dict]) -> list[str]:
 #   id=oc-telemetry@probe,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Probe source changes without reading message bodies: OpenCode row and split-part clocks, Claude transcript and retained event head, and Neon native-hook head plus per-generation hooks.bin signature, stored tombstone, AGY_STEPS_VERSION, host antigravity_events_usage capability, order_epoch and records_version (A5). A host warm restart enabling usage or file damage invalidates both pane_batch and disk caches.,
+#   comment=Probe source changes without reading message bodies: OpenCode row and split-part clocks, Claude transcript and retained event head, and Neon native-hook head plus per-generation hooks.bin signature, stored tombstone, AGY_STEPS_VERSION, host antigravity_events_usage capability, order_epoch, records_version and the native transcript's own file identity (A5). A host warm restart enabling usage, file damage or a native transcript append invalidates both pane_batch and disk caches.,
 # ]
 def probe(inv: Inventory, s: dict) -> tuple | None:
     """A session's change signature without reading a message: OpenCode (rows, last seq, last update, then parts and
     last part update when it has OpenCode 2.4.2's split parts), Claude (transcript inode/size AND retained host event
     head); native partial streams invalidate the pane before a final transcript block is appended; Antigravity (its
     native-hook event head, each generation's hooks.bin identity, stored tombstone, AGY_STEPS_VERSION, host
-    antigravity_events_usage capability, order_epoch and records_version).
+    antigravity_events_usage capability, order_epoch, records_version and each native transcript's file identity).
     None when both sources are missing."""
     try:
         if s["backend"] == "antigravity":
@@ -3185,10 +3223,12 @@ def probe(inv: Inventory, s: dict) -> tuple | None:
             usage_state = inv.agy_events_usage_state()
             with closing(sqlite3.connect(f"file:{host}?mode=ro", uri=True)) as con:
                 con.execute("begin")
-                inventory = _agy_hook_inventory(con, s, host, usage_state=usage_state)
+                inventory = _agy_hook_inventory(con, s, host)
+            transcript = _agy_transcript_identity(s["sid"], inventory["record"])
             return (str(host), *inventory["head"], inventory["record_signature"],
                     tuple(tuple(file) for file in inventory["file_signature"]),
-                    AGY_STEPS_VERSION, usage_state, inventory["order_epoch"], inventory["records_version"]) if (
+                    AGY_STEPS_VERSION, usage_state, inventory["order_epoch"], inventory["records_version"],
+                    tuple(map(tuple, transcript)) if transcript else None) if (
                         inventory["head"][1] or inventory["record"].get("forgotten")) else None
         if s["backend"] == "opencode":
             if inv.con is None:
@@ -4491,7 +4531,7 @@ def phase_run(inv: Inventory, targets: list[dict], use_cache: bool = True, since
                 except (RuntimeError, OSError, sqlite3.Error):
                     loaded = own  # phase clocks remain usable when the separate native transcript is absent
             elif s["backend"] == "antigravity":
-                own, reason = agy_steps(s, use_cache, usage_state=inv.agy_events_usage_state())   # hooks + stored events v2
+                own, reason = agy_steps(s, use_cache)   # hooks + shared transcript rows
                 if reason:
                     unsupported.append({"sid": s["sid"], "reason": reason})
                     continue

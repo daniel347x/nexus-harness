@@ -3,16 +3,23 @@ from __future__ import annotations
 
 import datetime
 import json
-import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from adapters.agy_transcript import (  # noqa: E402 — the one shared pure on-disk Neon decoder
+    extract_agy_host_id_from_line0 as _extract_agy_host_id_from_line0,
+    parse_antigravity_delta as _parse_antigravity_delta,
+    scan_agy_acp_logs as _scan_agy_acp_logs,
+)
+
 PREVIEW_CHARS = 120
-_AGY_HOST_ID_RE = re.compile(r"\b(agy-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.IGNORECASE)
-_ACP_SESSION_RE = re.compile(r"front:\s+session\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+served by worker", re.IGNORECASE)
 _UUID_ONLY_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
-_USER_REQ_WRAP = re.compile(r"^\s*<USER_REQUEST>\s*\n?(.*?)\n?\s*</USER_REQUEST>\s*$", re.DOTALL)
 
 
 def compact_json(value: Any, limit: int = PREVIEW_CHARS) -> tuple[str, int]:
@@ -262,234 +269,35 @@ def parse_claude_delta(path: Path, byte_offset: int = 0, prev_inode: int | None 
 
 # --------------------------------------------------------------------------- Antigravity / Neon
 
-def _is_btrd_payload(content: str) -> bool:
-    head = content[:200]
-    return "BEGIN TOOL RESULT DATA" in head
-
-
-def _parse_btrd_header(content: str) -> tuple[dict[str, Any], str]:
-    """Parse BEGIN TOOL RESULT DATA v2 metadata JSON and extract body preview text."""
-    lines = content.splitlines()
-    meta: dict[str, Any] = {}
-    body_start = 0
-    for idx, line in enumerate(lines[:6]):
-        s = line.strip()
-        if s.startswith("{") and s.endswith("}"):
-            try:
-                parsed = json.loads(s)
-                if isinstance(parsed, dict):
-                    meta = parsed
-                    body_start = idx + 1
-                    break
-            except ValueError:
-                pass
-    body = "\n".join(lines[body_start:])
-    return meta, body
-
-
 def extract_agy_host_id_from_line0(path: Path) -> str | None:
     """Inspect only line 0 of transcript_full.jsonl for an agy-<host_uuid> identifier."""
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            first = fh.readline(16384)
-    except OSError:
-        return None
-    m = _AGY_HOST_ID_RE.search(first)
-    return m.group(1).lower() if m else None
+    return _extract_agy_host_id_from_line0(path)
 
 
 # @beacon[
 #   id=opc-v2@scan_agy_acp_logs,
 #   slice_labels=opc-v2,opc-v2-updater,
 #   kind=ast,
-#   comment=Incrementally scans claude-headless/antigravity host generation native-acp.log files using cached directory mtimes to map native Antigravity brain IDs to host agy-uuid IDs with zero host.sqlite3 reads.,
+#   comment=Delegate the incremental claude-headless/antigravity generation native-acp.log scan to the shared pure on-disk Neon transcript adapter, which maps native Antigravity brain IDs to host agy-uuid IDs with zero host.sqlite3 reads.,
 # ]
 def scan_agy_acp_logs(
     agy_runs_root: Path,
-    dir_mtimes: dict[str, int],
+    dir_mtimes: dict[str, Any],
     native_to_host: dict[str, str],
 ) -> None:
-    """Update native_to_host[brain_uuid] = 'agy-<host_uuid>' incrementally without touching host.sqlite3."""
-    if not agy_runs_root.is_dir():
-        return
-    try:
-        entries = list(os.scandir(agy_runs_root))
-    except OSError:
-        return
-    for entry in entries:
-        if not entry.is_dir(follow_symlinks=False):
-            continue
-        host_uuid = entry.name.lower()
-        if not _UUID_ONLY_RE.match(host_uuid):
-            continue
-        try:
-            mtime_ns = entry.stat(follow_symlinks=False).st_mtime_ns
-        except OSError:
-            continue
-        # Check generation subdirs only when host dir or a generation dir changed.
-        cached = dir_mtimes.get(host_uuid)
-        if cached == mtime_ns:
-            continue
-        try:
-            gen_entries = list(os.scandir(entry.path))
-        except OSError:
-            continue
-        found_any = False
-        for gen in gen_entries:
-            if not gen.name.startswith("generation-") or not gen.is_dir(follow_symlinks=False):
-                continue
-            log_path = os.path.join(gen.path, "native-acp.log")
-            if not os.path.isfile(log_path):
-                continue
-            try:
-                with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
-                    text = fh.read(32768)
-            except OSError:
-                continue
-            for m in _ACP_SESSION_RE.finditer(text):
-                native_to_host[m.group(1).lower()] = "agy-" + host_uuid
-                found_any = True
-        if found_any:
-            dir_mtimes[host_uuid] = mtime_ns
+    """Update native_to_host[brain_uuid] = 'agy-<host_uuid>' incrementally through the shared transcript adapter."""
+    _scan_agy_acp_logs(agy_runs_root, dir_mtimes, native_to_host)
 
 
 # @beacon[
 #   id=opc-v2@parse_antigravity_delta,
 #   slice_labels=opc-v2,opc-v2-updater,
 #   kind=ast,
-#   comment=Seeks an Antigravity/Neon transcript_full.jsonl to its byte offset, parses USER_INPUT, PLANNER_RESPONSE, GENERIC, and SYSTEM_MESSAGE steps, and compacts injected BEGIN TOOL RESULT DATA USER_INPUT chunks into tool-result references.,
+#   comment=Delegate the Antigravity/Neon transcript_full.jsonl delta to the shared pure on-disk Neon transcript adapter, which seeks the stored byte offset and returns USER_INPUT, PLANNER_RESPONSE, GENERIC, and SYSTEM_MESSAGE steps and compacts injected BEGIN TOOL RESULT DATA chunks at exact offsets.,
 # ]
 def parse_antigravity_delta(path: Path, byte_offset: int = 0, prev_inode: int | None = None) -> tuple[list[dict[str, Any]], int, int, bool]:
-    raw_lines, new_offset, inode, reset = _read_complete_lines(path, byte_offset, prev_inode)
-    events: list[dict[str, Any]] = []
-    path_str = str(path)
-    mtime_ms = int(path.stat().st_mtime * 1000)
-
-    for line_offset, raw in raw_lines:
-        stripped = raw.strip()
-        if not stripped:
-            continue
-        try:
-            obj = json.loads(stripped)
-        except ValueError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        rec_type = obj.get("type")
-        step_idx = obj.get("step_index")
-        ts = iso_to_ms(obj.get("created_at"), fallback_ms=mtime_ms)
-
-        if rec_type == "USER_INPUT":
-            content = str(obj.get("content") or "")
-            if not content.strip():
-                continue
-            if _is_btrd_payload(content):
-                meta, body = _parse_btrd_header(content)
-                preview, nbytes = compact_text(body)
-                events.append({
-                    "kind": "agy_btrd",
-                    "ts": ts,
-                    "step_index": step_idx,
-                    "tool_name": str(meta.get("t") or "tool_data"),
-                    "native_call_id": str(meta.get("c") or ""),
-                    "result_id": str(meta.get("r") or ""),
-                    "chunk_idx": meta.get("i"),
-                    "chunk_total": meta.get("n"),
-                    "out_preview": preview,
-                    "out_bytes": nbytes,
-                    "result_offset": line_offset,
-                    "path": path_str,
-                })
-                continue
-            m = _USER_REQ_WRAP.match(content)
-            clean_text = m.group(1).strip() if m else content.strip()
-            if clean_text:
-                events.append({
-                    "kind": "turn",
-                    "role": "user",
-                    "ts": ts,
-                    "native_turn_id": f"step-{step_idx}" if step_idx is not None else f"u-{line_offset}",
-                    "text": clean_text,
-                    "thinking": None,
-                    "tools": [],
-                    "merge": False,
-                })
-
-        elif rec_type == "PLANNER_RESPONSE":
-            text = str(obj.get("content") or "")
-            thinking = obj.get("thinking")
-            thinking_str = str(thinking) if thinking else None
-            raw_calls = obj.get("tool_calls") or []
-            tools: list[dict[str, Any]] = []
-            for idx, tc in enumerate(raw_calls):
-                if not isinstance(tc, dict):
-                    continue
-                call_id = str(tc.get("id") or f"step-{step_idx}-{idx}")
-                name = str(tc.get("name") or "tool")
-                in_prev, in_bytes = compact_json(tc.get("args", tc.get("input")))
-                tools.append({
-                    "id": call_id,
-                    "name": name,
-                    "status": "running",
-                    "in_preview": in_prev,
-                    "in_bytes": in_bytes,
-                    "out_preview": "",
-                    "out_bytes": 0,
-                    "ref": {
-                        "kind": "antigravity",
-                        "path": path_str,
-                        "call_offset": line_offset,
-                        "call_idx": idx,
-                    },
-                })
-            if not text and not thinking_str and not tools:
-                continue
-            events.append({
-                "kind": "turn",
-                "role": "assistant",
-                "ts": ts,
-                "native_turn_id": f"step-{step_idx}" if step_idx is not None else f"a-{line_offset}",
-                "text": text,
-                "thinking": thinking_str,
-                "tools": tools,
-                "model": obj.get("model"),
-                "input_tokens": _int_or_none(obj.get("input_tokens")),
-                "output_tokens": _int_or_none(obj.get("output_tokens")),
-                "cache_read_tokens": _int_or_none(obj.get("cache_read_tokens")),
-                "merge": False,
-            })
-
-        elif rec_type == "GENERIC":
-            content = str(obj.get("content") or "")
-            out_prev, out_bytes = compact_text(content)
-            # Detect retained-result pointer token [result-...] so subsequent BEGIN TOOL RESULT DATA can link to this call.
-            res_match = re.search(r"\[(result-[0-9a-f-]+)\]", content)
-            events.append({
-                "kind": "agy_generic",
-                "ts": ts,
-                "step_index": step_idx,
-                "status": "error" if obj.get("status") == "ERROR" else "ok",
-                "out_preview": out_prev,
-                "out_bytes": out_bytes,
-                "result_offset": line_offset,
-                "result_id": res_match.group(1) if res_match else "",
-            })
-
-        elif rec_type == "SYSTEM_MESSAGE":
-            content = str(obj.get("content") or "").strip()
-            if content:
-                events.append({
-                    "kind": "turn",
-                    "role": "system",
-                    "ts": ts,
-                    "native_turn_id": f"step-{step_idx}" if step_idx is not None else f"s-{line_offset}",
-                    "text": content,
-                    "thinking": None,
-                    "tools": [],
-                    "merge": False,
-                })
-
-    return events, new_offset, inode, reset
+    """Delegate the manager-v2 event dialect to the one shared pure on-disk Neon transcript decoder."""
+    return _parse_antigravity_delta(path, byte_offset, prev_inode)
 
 
 # --------------------------------------------------------------------------- OpenCode

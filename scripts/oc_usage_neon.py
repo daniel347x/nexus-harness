@@ -3,7 +3,7 @@
 One durable hourly owner invokes the official current-login quota command. Its
 observations retain public attribution and original clocks, never credentials.
 The separate pooled diagnostic reads exact host-recorded transcript references
-and immutable invocation rows. Unrecognized history is unknown, never zero.
+and the shared pure transcript adapter's committed native prefixes. Unrecognized history is unknown, never zero.
 Direct script execution shares this provider's module identity with later imports.
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ import threading
 import time
 from urllib.parse import quote
 
+from adapters import agy_transcript
 import oc_usage_api as api
 
 HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
@@ -821,10 +822,10 @@ def _merge(calls, row):
 #   id=oc-usage-neon@_transcript,
 #   slice_labels=opc-neon-usage,
 #   kind=ast,
-#   comment=Reuse unchanged scalar parses; on growth verify the previous complete byte prefix and decode only its suffix. Replacements rewrites and truncations replay from zero; unfinished trailing rows remain pending and only scalar counts plus in-memory prefix hashes survive.,
+#   comment=Decode exact scalar usage through the shared pure transcript adapter: an unchanged complete prefix reuses its parse, growth decodes only the appended suffix after the previous prefix SHA-256 verifies, and replacements, rewrites and truncations replay from zero. Unfinished trailing rows stay pending; only scalar counts and in-memory prefix witnesses survive.,
 # ]
 def _transcript(path, native, cached, *, include_checkpoints=False):
-    """Read exact scalar usage, decoding only appended rows after a verified complete prefix."""
+    """Read exact scalar usage through the one shared adapter; decode only a verified suffix."""
     path = Path(path)
     stat = path.stat()
     signature = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
@@ -834,36 +835,22 @@ def _transcript(path, native, cached, *, include_checkpoints=False):
         return old, True
     prefix_key = (str(path), native, include_checkpoints)
     previous = _TRANSCRIPT_PREFIXES.get(prefix_key)
-    offset, hasher = 0, hashlib.sha256()
+    offset, previous_inode = 0, None
+    if (previous is not None and previous[0] == old.get("signature")
+            and old.get("native") == native and signature[:2] == previous[0][:2]
+            and stat.st_size > previous[0][2]
+            and (not include_checkpoints or "checkpoints" in old)
+            and _verified_prefix(path, previous[1], previous[2])):
+        offset, previous_inode = previous[1], previous[3]
+    try:
+        snapshot = agy_transcript.read_transcript(path, byte_offset=offset, prev_inode=previous_inode)
+    except ValueError as error:
+        raise api.ProviderError(f"Neon transcript is unknown: {error}") from None
     calls, checkpoints = {}, {}
-    with path.open("rb") as stream:
-        if (previous is not None and previous[0] == old.get("signature")
-                and old.get("native") == native and signature[:2] == previous[0][:2]
-                and stat.st_size > previous[0][2]
-                and (not include_checkpoints or "checkpoints" in old)):
-            remaining = previous[1]
-            while remaining:
-                chunk = stream.read(min(1024 * 1024, remaining))
-                if not chunk:
-                    break
-                hasher.update(chunk)
-                remaining -= len(chunk)
-            if not remaining and hasher.digest() == previous[2].digest():
-                offset = previous[1]
-                calls = {(call["native"], call["step"]): call for call in old["calls"]}
-                checkpoints = {(call["native"], call["step"]): call for call in old.get("checkpoints", [])}
-            else:
-                stream.seek(0)
-                hasher = hashlib.sha256()
-        # Snapshot the current byte extent; a later append belongs to the next read.
-        raw = stream.read(stat.st_size - offset)
-        current = os.fstat(stream.fileno())
-    if (current.st_dev, current.st_ino) != (stat.st_dev, stat.st_ino) or len(raw) < stat.st_size - offset:
-        raise api.ProviderError("Neon transcript changed identity or shrank during the read")
-    for line in raw.splitlines(keepends=True):
-        if not line.endswith(b"\n"):
-            break  # A native writer has not committed this last record yet.
-        row = json.loads(line)
+    if offset:
+        calls = {(call["native"], call["step"]): call for call in old["calls"]}
+        checkpoints = {(call["native"], call["step"]): call for call in old.get("checkpoints", [])}
+    for _, _, row in snapshot["entries"]:
         if (not isinstance(row, dict) or row.get("type") not in
                 {"USER_INPUT", "SYSTEM_MESSAGE", "GENERIC", "CHECKPOINT", "PLANNER_RESPONSE", "ERROR_MESSAGE"}
                 or not isinstance(row.get("source"), str)
@@ -879,73 +866,139 @@ def _transcript(path, native, cached, *, include_checkpoints=False):
         call = _call(row, native, include_checkpoints=include_checkpoints)
         if call is not None:
             _merge(checkpoints if call.get("kind") == "checkpoint" else calls, call)
-        hasher.update(line)
-        offset += len(line)
-    _TRANSCRIPT_PREFIXES[prefix_key] = (signature, offset, hasher)
+    signature = [snapshot["source_identity"][0], snapshot["file_identity"][0],
+                 snapshot["file_identity"][1], snapshot["file_identity"][2]]
+    _TRANSCRIPT_PREFIXES[prefix_key] = (signature, snapshot["offset"], snapshot["prefix_sha256"], snapshot["inode"])
     return {"signature": signature, "native": native, "calls": list(calls.values()),
              **({"checkpoints": list(checkpoints.values())} if include_checkpoints else {})}, False
+
+
+def _verified_prefix(path, length, digest):
+    """Return whether the first ``length`` bytes still hash to the recorded complete prefix."""
+    try:
+        with Path(path).open("rb") as stream:
+            raw = stream.read(length)
+    except OSError:
+        return False
+    return len(raw) == length and hashlib.sha256(raw).hexdigest() == digest
+
+
+def _candidate_source(source):
+    """One source row with a committed absolute frontier and no already-typed continuity failure."""
+    path, offset = source.get("path"), source.get("offset")
+    if not isinstance(path, str) or not Path(path).is_absolute():
+        return False
+    if type(offset) is not int or offset < 0:
+        return False
+    if source.get("continuity_lost") is True or source.get("prefix_ok") is False:
+        return False
+    return source.get("ok") is not False or source.get("pending") is True
+
+
+def _verify_source_snapshot(source, snapshot):
+    """Return an unknown-usage reason when the supplied source witnesses disagree with the read prefix."""
+    expected_identity = source.get("file_identity")
+    if expected_identity is not None and expected_identity != snapshot["source_identity"]:
+        return "Neon source file identity changed or was replaced; usage is unknown"
+    expected_prefix = source.get("prefix_sha256")
+    if isinstance(expected_prefix, str) and expected_prefix != snapshot["prefix_sha256"]:
+        return "Neon source prefix checksum changed; usage is unknown"
+    expected_tail = source.get("tail_sha256")
+    if isinstance(expected_tail, str) and expected_tail != snapshot["tail_sha256"]:
+        return "Neon source tail checksum changed; usage is unknown"
+    if not isinstance(expected_prefix, str) and not isinstance(expected_tail, str) and snapshot["offset"] > 0:
+        return "Neon source prefix has no verification witness; usage is unknown"
+    return None
+
+
+def _source_scalars(source_path, native, source, include_checkpoints):
+    """Project one committed source prefix through the shared adapter and verify every supplied witness."""
+    try:
+        target = Path(source_path)
+        stat = target.stat()
+        frontier = source["offset"]
+        expected = (tuple(source["file_identity"]) if isinstance(source.get("file_identity"), (list, tuple))
+                    else source.get("file_identity"),
+                    source.get("prefix_sha256"), source.get("tail_sha256"), native, include_checkpoints)
+        key = (str(target.resolve()), stat.st_dev, stat.st_ino, stat.st_size,
+               stat.st_mtime_ns, frontier, *expected)
+        with _NATIVE_LOCK:
+            cached = _NATIVE_SCALARS.get(key)
+        if cached is not None:
+            return cached
+        try:
+            snapshot = agy_transcript.read_transcript(target, through=frontier)
+        except (OSError, ValueError) as error:
+            failure = f"Neon source prefix is unavailable: {type(error).__name__}: {error}"
+            result = ([], failure)
+        else:
+            failure = _verify_source_snapshot(source, snapshot)
+            if failure is not None:
+                result = ([], failure)
+            else:
+                calls = {}
+                try:
+                    for _, _, row in snapshot["entries"]:
+                        call = _call(row, native, include_checkpoints=include_checkpoints)
+                        if call is not None:
+                            _merge(calls, call)
+                except api.ProviderError as error:
+                    result = ([], str(error))
+                else:
+                    result = (list(calls.values()), None)
+        with _NATIVE_LOCK:
+            if len(_NATIVE_SCALARS) > 1024:
+                _NATIVE_SCALARS.clear()
+            _NATIVE_SCALARS[key] = result
+        return result
+    except OSError as error:
+        return [], f"Neon source is unavailable: {type(error).__name__}: {error}"
 
 
 # @beacon[
 #   id=oc-usage-neon@_native_rows,
 #   slice_labels=opc-neon-usage,
 #   kind=ast,
-#   comment=Memoize native usage scalar projections by database inode and the existing trigger-maintained records_version of their source rows. Requery only changed source record sets including updates deletes and replacements; older schemas use the original query. No lifecycle or program state is read or decided.,
+#   comment=Project each host-observed Neon source row's committed complete-line prefix through the shared pure transcript adapter, verifying supplied file identity, prefix SHA-256 and tail SHA-256 witnesses and memoizing by actual file identity, size, mtime_ns and byte frontier. Unknown usage and continuity failures surface as read_calls' existing issue path; no stored native body rows, record-set versions or SQLite triggers are read.,
 # ]
 def _native_rows(db, path, include_checkpoints):
-    """Reuse only unchanged usage inputs within the caller's read-only SQLite snapshot."""
-    query = (
-        "SELECT host_uuid, json_extract(body, '$.native_session_id', '$.normalized.step_index', "
-        "'$.normalized.model', '$.status', '$.created_at', '$.input_tokens', "
-        "'$.cache_read_tokens', '$.output_tokens', '$.normalized.type', '$.normalized.source', "
-        "'$.generation') FROM agy_records WHERE kind='native' AND "
-        "((json_extract(body,'$.normalized.type')='PLANNER_RESPONSE' "
-        "AND json_extract(body,'$.normalized.source')='MODEL')" +
-        (" OR (json_extract(body,'$.normalized.type')='CHECKPOINT' "
-         "AND json_extract(body,'$.normalized.source')='SYSTEM')" if include_checkpoints else "") + ")")
-
-    def extract(host=None):
-        rows = []
-        for owner, encoded in db.execute(query if host is None else query + " AND host_uuid=?",
-                                         () if host is None else (host,)):
-            native, step, model, status, created, fresh, cached, output, kind, origin, gen = json.loads(encoded)
-            call, error = None, None
-            try:
-                call = _call({"type": kind, "source": origin, "step_index": step,
-                              "model": model, "status": status, "created_at": created,
-                              "input_tokens": fresh, "cache_read_tokens": cached, "output_tokens": output}, native,
-                             include_checkpoints=include_checkpoints)
-            except api.ProviderError as failure:
-                error = str(failure)
-            rows.append((owner, native, step, gen, call, error))
-        return rows
-
-    # records_version is a record-set change witness, not a session status or lifecycle verdict.
-    # Its three existing triggers cover INSERT, UPDATE and DELETE, including older host writers.
-    triggers = {row[0] for row in db.execute(
-        "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN "
-        "('agy_records_version_insert','agy_records_version_update','agy_records_version_delete')")}
-    if len(triggers) != 3:
-        return extract()
-    revisions = dict(db.execute("SELECT host_uuid, records_version FROM agy_versions"))
-    hosts = [row[0] for row in db.execute("SELECT DISTINCT host_uuid FROM agy_records WHERE kind='native'")]
-    stat = Path(path).stat()
-    identity = (str(Path(path).resolve()), stat.st_dev, stat.st_ino)
-    with _NATIVE_LOCK:
-        if _NATIVE_SCALARS.get("identity") != identity:
-            _NATIVE_SCALARS.clear()
-            _NATIVE_SCALARS["identity"] = identity
-        old = _NATIVE_SCALARS.get(include_checkpoints, {})
-        kept, rows = {}, []
-        for host in hosts:
-            revision = revisions.get(host)
-            entry = old.get(host)
-            if revision is None or entry is None or entry[0] != revision:
-                entry = (revision, extract(host))
-            if revision is not None:
-                kept[host] = entry
-            rows.extend(entry[1])
-        _NATIVE_SCALARS[include_checkpoints] = kept
+    """Read host source metadata, then verified adapter rows for each committed prefix."""
+    executions = {}
+    for host, raw_body in db.execute("SELECT host_uuid, body FROM agy_records WHERE kind='execution'"):
+        try:
+            body = json.loads(raw_body)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(body, dict) and isinstance(body.get("native_session_id"), str):
+            executions[host] = body["native_session_id"]
+    sources = []
+    for host, record_key, raw_body in db.execute(
+            "SELECT host_uuid, record_key, body FROM agy_records WHERE kind='source'"):
+        try:
+            row = json.loads(raw_body)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        if (isinstance(record_key, str) and record_key.isdigit() and int(record_key) >= 1
+                and str(int(record_key)) == record_key):
+            row = {**row, "generation": row.get("generation", int(record_key))}
+        sources.append((host, row))
+    rows = []
+    for host, source in sources:
+        native = source.get("native_session_id")
+        native = native if isinstance(native, str) and native else executions.get(host)
+        generation = source.get("generation")
+        if not isinstance(native, str) or not native or type(generation) is not int or generation < 1:
+            continue
+        if not _candidate_source(source):
+            continue
+        calls, failure = _source_scalars(source["path"], native, source, include_checkpoints)
+        if failure is not None:
+            rows.append((host, native, None, generation, None, failure))
+            continue
+        for call in calls:
+            rows.append((host, native, call["step"], generation, call, None))
     return rows
 
 
@@ -953,7 +1006,7 @@ def _native_rows(db, path, include_checkpoints):
 #   id=oc-usage-neon@read_calls,
 #   slice_labels=opc-basic,opc-neon-usage,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Read the exact usage snapshot with native scalar projections reused only at unchanged record revisions and verified transcript suffixes. Source classification and possible-generation completeness stay unchanged; partial recovery never becomes a strict quota estimate.,
+#   comment=Read the exact usage snapshot with native scalar projections projected from host source metadata and the shared adapter's committed complete-line prefixes, and transcript suffixes verified against their previous prefix. Source classification and possible-generation completeness stay unchanged; partial recovery never becomes a strict quota estimate.,
 # ]
 def read_calls(path, cache, *, partial=False, include_executions=False, include_checkpoints=False):
     """Read one exact usage snapshot incrementally; preserve strict and partial source semantics."""

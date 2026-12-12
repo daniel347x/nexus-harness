@@ -2563,11 +2563,11 @@ class Native:
     #   id=opc-manager@Native.send,
     #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Linearize only_if_idle admission through one synchronous pre_write_gate in Native.writer after the final durable() with zero awaits before stdin.write; admit active mid-turn inputs when only_if_idle=False and no input is unconsumed; reconcile the transcript before capturing native_before_step on parked-wait sends (Condition 4a) so turn_reply never reads empty; keep unconsumed_inputs, active_responses, typed pre-input pending_input, the original turn step, running tasks on concurrent prompts and the named active/parked-wait boundaries across continuous turns and multi-RPC tasks; strictly pre-input SendBusy with exact duplicate re-admission after not-admitted rollback; persist validated mail_meta separate from stamp and stamp the generation context epoch beside the accepted clock.,
+    #   comment=Linearize idle-gated Send after durable admission with no await before stdin.write; keep active responses and parked-wait reconciliation intact, persist exact original and submitted bytes, validated mail and native-session identity for deterministic cross-generation synthetic attribution without host receipt IPC.,
     # ]
     async def send(self, generation, message_uuid, original, submitted, stamp=None,
                    only_if_idle=False, result_boundary=None, mail_meta=None):
-        """Durably admit exact input once, joining active turns without hiding their reads; persist validated mail."""
+        """Admit exact input once with native identity, mail and generation-bound consumption evidence."""
         from .host import SendBusy, validate_mail_meta, validate_stamp
         import session_card
         if type(generation) is not int or generation != self.record['generation']:
@@ -2665,6 +2665,7 @@ class Native:
             identity = str(uuid.uuid4())
             receipt = {'backend': 'antigravity', 'execution_id': self.record['execution_id'],
                        'message_uuid': message_uuid, 'generation': generation,
+                       'native_session_id': self.record.get('native_session_id'),
                        'original': original, 'submitted': submitted,
                        'original_sha256': sha(original.encode()), 'submitted_sha256': sha(submitted.encode()),
                        'stamp': validate_stamp(stamp), 'rpc_id': identity,
@@ -4775,7 +4776,7 @@ class Runtime:
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
                                           'changes', 'select', 'inputs', 'events', 'tool_step', 'turn_reply', 'close',
                                           'hold', 'release', 'fork', 'resume', 'load', 'fork_call', 'card',
-                                          'resolve', 'delivery', 'export_original', 'neon_gate', 'drain', 'quota_read'],
+                                          'resolve', 'delivery', 'neon_gate', 'drain', 'quota_read'],
                 'antigravity_native_lifecycle': 'fresh, fork, resume and load implemented (section 3.5.5)',
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
@@ -6524,7 +6525,7 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch stored reads (state, list, changes, select, unbound context, inputs, events, tool_step, turn_reply, card, resolve, export_original) via agy_reads.answer without observation or clock changes; mutations (launch, fork, resume, load, hold, release, and decider-bearing close) await the ACP owner and card publication; routes neon_gate, drain and quota_read through the shared spawn lock. Native boundaries (hooks, generation-bound context) stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report. _hook_emitted for a generation N1.1 retired (its hook row gone, retired names it) answers emitted false with code event_not_retained and writes nothing.,
+    #   comment=Dispatch stored control reads through agy_reads.answer without observation; mutations await their ACP owner and card publication, while native boundaries reconcile and answer fresh context. Neon original export is retired: History archives native and run-folder files directly.,
     # ]
     async def dispatch(self, operation, **params):
         """Dispatch native work and exact Manager call evidence; stored reads including events and tool_step delegate to agy_reads.answer."""

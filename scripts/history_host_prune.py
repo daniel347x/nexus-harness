@@ -262,7 +262,6 @@ def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, l
             raise RuntimeError('active session references unreadable: ' + reference_error)
         state_root = health.get('state_root')
         implemented = set(health.get('implemented') or ())
-        agy_ops = set(health.get('antigravity_operations') or ())
         columns = 'key,unit_key,backend,id,native_uuid,program_core,parent_key,kind,role,title,source_json,raw_bytes,pruned_at,witness'
         if 'restored_at' in {r[1] for r in con.execute('PRAGMA table_info(sessions)')}:
             columns += ',restored_at'
@@ -368,7 +367,7 @@ def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, l
                 continue
 
             if backend == 'antigravity':
-                if 'forget_neon' not in implemented or 'export_original' not in agy_ops:
+                if 'forget_neon' not in implemented:
                     hold('antigravity:host-capability-missing')
                     continue
                 if _is_manager(row, archived) or role in NEON_HELD_ROLES:
