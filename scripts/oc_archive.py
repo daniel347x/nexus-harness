@@ -26,7 +26,9 @@ import time
 # Also on the real CLI: imported owners must not leave bytecode in their checkout.
 sys.dont_write_bytecode = True
 import oc_history_settings
+import record_kinds
 from claude_headless.store import FORGET_TABLES
+from nexus_adapter import NexusAdapterError, read_manifest_snapshot
 from sqlite_errors import is_sqlite_notadb
 
 RESULT_SCHEMA = 'oc-archive-measure'
@@ -41,7 +43,6 @@ CLAUDE_TASK_OUTPUT_ROOT = Path('/tmp/claude-1000')
 UTC = timezone.utc
 RESULT_RE = re.compile(r'^measure-\d{8}T\d{6}\.\d{6}Z\.json$')
 TEMP_RE = re.compile(r'^\.measure-\d{8}T\d{6}\.\d{6}Z\.json\.[0-9a-f]+\.tmp$')
-PROGRAM_RE = re.compile(r'(?:^|\s)#prog-root(?:\s|$)')
 LOG_RE = re.compile(r'^workflowy-mcp-server-(\d+)\.log$')
 TIME_RE = re.compile(r'^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]')
 SYNC_RE = re.compile(r'^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] .*?\[CACHE_SYNC\] (.*)$')
@@ -79,6 +80,12 @@ class SourceError(Exception):
         super().__init__(self.detail)
 
 
+# nexus_adapter's coded refusals map onto the measure result's own status vocabulary; a code this table does not
+# name is an unexpected format, never a silently measured one.
+ERROR_STATUS = {'missing': 'missing', 'unreadable': 'unreadable', 'malformed': 'malformed',
+                'manifest_advanced': 'changed_during_read', 'epoch_mismatch': 'changed_during_read'}
+
+
 def read_json(path):
     try:
         with Path(path).open(encoding='utf-8') as stream:
@@ -100,15 +107,9 @@ def local_path(value):
 
 
 def runtime_path():
-    # The existing lookup lists names only; never call _token or read its contents.
-    from oc_view import _token_candidates
-    for candidate in _token_candidates():
-        try:
-            if Path(candidate).exists():
-                return Path(candidate).parent
-        except OSError:
-            continue
-    return None
+    """The daemon runtime folder; nexus_adapter owns the one candidate lookup."""
+    import nexus_adapter
+    return nexus_adapter.runtime_path()
 
 
 def walk_files(paths, *, accept=None, exclude=None, child_bytes=None):
@@ -202,6 +203,7 @@ def measure_cache(runtime, *, include_nodes=False):
     The default result and record-byte metric are unchanged. Consumers must not publish node_records as a report.
     """
     root = runtime / 'cartographer_jobs/.coherence' if runtime else None
+    prog_re = re.compile(rf'(?:^|\s)#{re.escape(record_kinds.program_root_tag())}(?:\s|$)')
     result = section('cache', {'coherence': str(root) if root else None},
         file_bytes=None, nodes=None, epoch_number=None, snapshot_timestamp=None,
         manifest_updated_at=None, journal={'files': None, 'bytes': None},
@@ -213,42 +215,26 @@ def measure_cache(runtime, *, include_nodes=False):
         if root is None:
             raise SourceError('missing', 'Daemon runtime not found from token candidate existence')
         try:
-            with os.scandir(root) as entries:
-                accounts = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
-        except FileNotFoundError as error:
-            raise SourceError('missing', error) from error
-        if len(accounts) != 1 or not re.fullmatch('[0-9a-f]{32}', accounts[0].name):
-            raise SourceError('unexpected_format', 'Expected exactly one account folder named 32 lowercase hex')
-        manifest_path = accounts[0] / 'manifest.json'
-        result['source']['manifest'] = str(manifest_path)
-        manifest = read_json(manifest_path)
-        if not isinstance(manifest, dict) or not isinstance(manifest.get('base_snapshot_path'), str):
-            raise SourceError('unexpected_format', 'Manifest base_snapshot_path must be a string')
-        path = local_path(manifest['base_snapshot_path'])
-        result['source']['snapshot'] = str(path)
-        try:
-            info = path.stat()
-            snapshot = read_json(path)
-        except (FileNotFoundError, SourceError) as error:
-            if isinstance(error, SourceError) and error.status != 'missing':
-                raise
-            again = read_json(manifest_path)
-            if not isinstance(again, dict) or not isinstance(again.get('base_snapshot_path'), str):
-                raise SourceError('unexpected_format', 'Re-read manifest base_snapshot_path must be a string')
-            changed = again['base_snapshot_path'] != manifest['base_snapshot_path']
-            raise SourceError('changed_during_read' if changed else 'missing',
-                              'Manifest now names another snapshot' if changed else 'Named snapshot is absent') from error
-        if not isinstance(snapshot, dict) or not isinstance(snapshot.get('nodes_export'), dict):
-            raise SourceError('unexpected_format', 'Expected snapshot nodes_export object')
-        nodes = snapshot['nodes_export'].get('nodes')
-        if not isinstance(nodes, list) or any(not isinstance(n, dict) or not isinstance(n.get('id'), str)
-                or not isinstance(n.get('name', ''), str) or not isinstance(n.get('parent_id'), (str, type(None))) for n in nodes):
-            raise SourceError('unexpected_format', 'Expected nodes_export.nodes list of id/name/parent records')
-        if snapshot.get('epoch_number') != manifest.get('epoch_number'):
-            raise SourceError('changed_during_read', 'Snapshot and manifest epoch_number differ')
+            manifest, snap = read_manifest_snapshot(runtime, require_single_account=True)
+        except NexusAdapterError as error:
+            raise SourceError(ERROR_STATUS.get(error.code, 'unexpected_format'), error) from error
+        result['source']['manifest'] = str(manifest.manifest_path)
+        snapshot_path = snap.source_path or manifest.snapshot_path
+        result['source']['snapshot'] = str(snapshot_path)
+        nodes = snap.nodes
+        if any(not isinstance(n, dict) or not isinstance(n.get('id'), str)
+               or not isinstance(n.get('name', ''), str) or not isinstance(n.get('parent_id'), (str, type(None)))
+               for n in nodes):
+            raise SourceError('unexpected_format', 'Expected nodes list of id/name/parent records')
         rows = {n['id']: n for n in nodes}
         if len(rows) != len(nodes):
             raise SourceError('unexpected_format', 'Duplicate node ids')
+        try:
+            info = snapshot_path.stat()
+        except OSError as error:
+            raise SourceError('unreadable', error) from error
+        if snap.epoch_number != manifest.epoch_number:
+            raise SourceError('changed_during_read', 'Snapshot and manifest epoch_number differ')
         try:
             sizes = {key: len(compact(row).encode('utf-8')) for key, row in rows.items()}
         except (ValueError, UnicodeError) as error:
@@ -274,7 +260,7 @@ def measure_cache(runtime, *, include_nodes=False):
                     unreachable.add(item)
                 else:
                     row = rows[item]
-                    kinds[item] = ('programs' if PROGRAM_RE.search(row.get('name', '')) else
+                    kinds[item] = ('programs' if prog_re.search(row.get('name', '')) else
                                    'maps' if item == SOURCE_MAPS_ROOT else
                                    'manager_sessions' if item == MANAGER_SESSIONS_DOCK else
                                    kinds.get(parents[item], 'static'))
@@ -297,19 +283,20 @@ def measure_cache(runtime, *, include_nodes=False):
                                'name': short(name, 80), 'nodes': values[key][0], 'record_bytes': values[key][1]})
             return answer
 
-        programs = [key for key, row in rows.items() if PROGRAM_RE.search(row.get('name', ''))]
+        programs = [key for key, row in rows.items() if prog_re.search(row.get('name', ''))]
         kind_totals = {kind: {'nodes': 0, 'record_bytes': 0} for kind in result['kinds']}
         for key, kind in kinds.items():
             kind_totals[kind]['nodes'] += 1
             kind_totals[kind]['record_bytes'] += sizes[key]
         kind_totals['programs']['roots'] = len(programs)
-        journal = walk_files([accounts[0] / 'journal'])
+        journal = walk_files([manifest.manifest_path.parent / 'journal'])
         missing = [name for name, key in (('Manager Sessions', MANAGER_SESSIONS_DOCK), ('SOURCE MAPS', SOURCE_MAPS_ROOT)) if key not in rows]
         details = (['Absent container: ' + ', '.join(missing)] if missing else [])
         if journal['status'] not in ('ok', 'missing'):
             details.append('Journal stat: ' + str(journal['detail']))
-        result.update(file_bytes=info.st_size, nodes=len(nodes), epoch_number=snapshot.get('epoch_number'),
-                      snapshot_timestamp=snapshot.get('snapshot_timestamp'), manifest_updated_at=manifest.get('updated_at'),
+        result.update(file_bytes=snap.file_bytes if snap.file_bytes is not None else info.st_size, nodes=len(nodes),
+                      epoch_number=snap.epoch_number,
+                      snapshot_timestamp=snap.snapshot_timestamp, manifest_updated_at=manifest.updated_at,
                       journal={'files': 0 if journal['status'] == 'missing' else journal['files'],
                                'bytes': 0 if journal['status'] == 'missing' else journal['bytes']},
                       kinds=kind_totals, record_bytes_total=sum(sizes.values()), unreachable_nodes=len(unreachable),

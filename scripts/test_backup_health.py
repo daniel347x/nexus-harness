@@ -56,7 +56,7 @@ def _make_multi_tier_env(tmp_path: Path):
     daemon = tmp_path / "daemon"
     (home / ".config" / "opencode").mkdir(parents=True)
     (home / ".config" / "opencode" / "cfg.json").write_text('{"a": 1}\n', encoding="utf-8")
-    coh = daemon / "cartographer_jobs" / ".coherence" / "main"
+    coh = daemon / "cartographer_jobs" / ".coherence" / ("a" * 32)
     coh.mkdir(parents=True)
     nodes_file = daemon / "nodes.json"
     # A real NEXUS v1 envelope: snapshot_schema_version 1 with the list under nodes_export.nodes.
@@ -150,8 +150,9 @@ def test_unrelated_tier_publish_never_masks_stale_15m_or_advances_last_success(t
 
     h0 = json.loads((local_root / "receipts" / "health.json").read_text(encoding="utf-8"))
     assert h0["state"] == "ok"
+    assert h0["schema"] == "backup-health/2"
     assert h0["tiers"]["15m"]["stale"] is False
-    ls_before = json.loads((local_root / "receipts" / "last-success.json").read_text(encoding="utf-8"))
+    assert not (local_root / "receipts" / "last-success.json").exists()
 
     # Now 65 minutes pass WITHOUT any 15m run, and an hourly 1h run publishes at T0+65m!
     t_late = t0 + timedelta(minutes=65)
@@ -160,14 +161,14 @@ def test_unrelated_tier_publish_never_masks_stale_15m_or_advances_last_success(t
     assert code == 0
 
     # 1h publish MUST preserve 15m's last_good_at, mark 15m stale, keep health.json state=='red',
-    # AND MUST NOT advance last-success.json (so legacy watchdog still alerts)!
+    # AND MUST NOT write the retired last-success.json shim!
     h_late = json.loads((local_root / "receipts" / "health.json").read_text(encoding="utf-8"))
     assert h_late["tiers"]["15m"]["last_good_at"] == h0["tiers"]["15m"]["last_good_at"]
     assert h_late["tiers"]["15m"]["stale"] is True
     assert h_late["tiers"]["1h"]["stale"] is False
     assert h_late["state"] == "red"
-    ls_after = json.loads((local_root / "receipts" / "last-success.json").read_text(encoding="utf-8"))
-    assert ls_after["finished_at"] == ls_before["finished_at"]
+    assert h_late["schema"] == "backup-health/2"
+    assert not (local_root / "receipts" / "last-success.json").exists()
 
 
 def test_evaluate_health_is_strictly_read_only_and_observer_reads_missing_as_red(tmp_path):
@@ -262,11 +263,10 @@ def test_degraded_revelation_from_run_1_ignore_exit_and_unit_failure(tmp_path):
     assert "consecutive=1" in text
     assert "pinned=20261209T1000Z-daily" in text
 
-    # publish_health on degraded DOES advance last-success.json (legacy watchdog stays quiet).
-    (local_root / "receipts" / "last-success.json").unlink()
+    # publish_health on degraded writes health.json and never the retired last-success.json shim.
     publish_health(v_deg, local_root)
-    ls = json.loads((local_root / "receipts" / "last-success.json").read_text(encoding="utf-8"))
-    assert ls["outcome"] == "degraded"
+    assert not (local_root / "receipts" / "last-success.json").exists()
+    assert json.loads((local_root / "receipts" / "health.json").read_text(encoding="utf-8"))["state"] == "degraded"
 
     # Active ignore decision returns state cleanly to ok and clears pin (C1).
     Path(bad_path).write_text("dummy", encoding="utf-8")

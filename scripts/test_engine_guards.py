@@ -1386,7 +1386,7 @@ def test_w2a_seats_never_imports_the_mailbox_or_the_strand(tmp_path, line):
     assert found and all(item.startswith("seats/planted.py:1 ") for item in found)
 # ------------------------------------------------------------------ W1-F3 negative postconditions (P8)
 
-W1F3_W7_QUICK_POLICY = frozenset({"oc_archive_daily.py", "oc_archive_alerts.py", "oc_export.py"})
+W1F3_W7_QUICK_POLICY = frozenset({"oc_export.py"})
 W1F3_DELETED_POLICY_SYMBOLS = ("program_quick_maps", "root_policy_maps", "read_running_roots", "agy_busy_rows",
                                "claude_busy_rows", "stopped_background_warning", "other_busy_conductors")
 W1F3_CONSUMERS = ("oc_launch.py", "conductor_bookkeeping.py", "oc_view_sources.py", "oc_view_story.py",
@@ -1587,7 +1587,7 @@ def test_w1f3_external_quick_policy_retired_except_w7_allowlist(tmp_path):
     (scripts / "engine" / "meta").mkdir(parents=True)
     (scripts / "engine" / "meta" / "typed_migrate.py").write_text("def f(n):\n    return quick_policy(n)\n")
     (scripts / "oc_common.py").write_text("def quick_policy(n):\n    return None\n")
-    (scripts / "oc_archive_daily.py").write_text("quick_policy('x')\n")
+    (scripts / "oc_export.py").write_text("quick_policy('x')\n")
     assert w1f3_quick_policy_callers(scripts) == []
     # W6 Guard 9 narrows the engine/meta home to the one-time migrator: another module there now bites.
     (scripts / "engine" / "meta" / "views.py").write_text("def f(n):\n    return quick_policy(n)\n")
@@ -2900,6 +2900,13 @@ W2C_BASE_PIN_KNOWN_RED = {
         'transcription-pane/tests/test_round_reads.py names engine.sqlite3',
         'transcription-pane/tests/test_session_notes.py names engine.sqlite3',
         'transcription-pane/tests/test_view_roots.py names engine.sqlite3',
+        # W7-Backup-Archive: the offline-boundary docstring names the stopped store; the four acceptance
+        # fixtures write/seed their own tmp_path databases. No production caller opens the live store here.
+        'scripts/nexus_adapter.py names engine.sqlite3',
+        'scripts/test_w7_p2_room_host_health.py names engine.sqlite3',
+        'scripts/test_w7_p3_backup_v2.py names engine.sqlite3',
+        'scripts/test_w7_p4_census.py names engine.sqlite3',
+        'scripts/test_w7_p5b_archiving_mail.py names engine.sqlite3',
     ),
     "meta_tables": (
         'engine/keeper.py names meta_sessions',
@@ -2909,8 +2916,6 @@ W2C_BASE_PIN_KNOWN_RED = {
     "private_witnesses": (
         'proxy/stream_observation.py: reads a private process stat',
         'proxy/stream_observation.py: uses signal-zero liveness',
-        'scripts/backup/decisions.py: reads a private process stat',
-        'scripts/backup/decisions.py: uses signal-zero liveness',
         'scripts/claude_headless/collection.py: reads a private process stat',
         'scripts/claude_headless/observations.py: reads a private process stat',
         'scripts/claude_headless/reader.py: reads a private process stat',

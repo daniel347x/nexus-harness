@@ -41,6 +41,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+import nexus_adapter
+
 from . import catalog as _catalog
 from . import decisions as _decisions
 from . import health as _health
@@ -955,60 +957,11 @@ def pack_sqlite_group(
     return result
 
 
-def _parse_nexus_snapshot_v1(parsed: Any) -> dict[str, Any]:
-    """Decode the ONE authoritative NEXUS v1 snapshot envelope: `snapshot_schema_version == 1` and `nodes_export.nodes`.
-
-    Strict boundary, zero fallback: a bare top-level `nodes` list, a missing or unsupported
-    `snapshot_schema_version`, or a missing `nodes_export.nodes` raises `SnapshotError` loudly — never a
-    silent `nodes=None`, never a second reader. Isolated so it can move verbatim into
-    `scripts/nexus_adapter.py` when the Engine Room boundary adapter lands ([ap:PIOK4P]).
-    """
-    if not isinstance(parsed, dict):
-        raise SnapshotError(f"a NEXUS snapshot must be a JSON object, not {type(parsed).__name__}")
-    version = parsed.get("snapshot_schema_version")
-    if version != 1:
-        raise SnapshotError(f"unsupported NEXUS snapshot_schema_version {version!r} (only 1 is understood)")
-    export = parsed.get("nodes_export")
-    if not isinstance(export, dict):
-        raise SnapshotError("a NEXUS v1 snapshot must carry a nodes_export object")
-    nodes = export.get("nodes")
-    if not isinstance(nodes, list):
-        raise SnapshotError("a NEXUS v1 snapshot must carry nodes_export.nodes as a list")
-    return {
-        "nodes": len(nodes),
-        "snapshot_schema_version": 1,
-        "epoch_number": parsed.get("epoch_number"),
-        "epoch_id": parsed.get("epoch_id"),
-        "snapshot_timestamp": parsed.get("snapshot_timestamp"),
-        "publication_kind": parsed.get("publication_kind"),
-    }
-
-
-def _nodes_snapshot(folder: Path | str) -> tuple[Path | None, str]:
-    """Return (snapshot_path, manifest_path) from the daemon's coherence manifest without listing cartographer_jobs."""
-    manifests: list[tuple[str, str, dict[str, Any]]] = []
-    unsupported: list[str] = []
-    for path in glob.glob(str(Path(folder) / "cartographer_jobs" / ".coherence" / "*" / "manifest.json")):
-        data = read_json(path)
-        if not (isinstance(data, dict) and data.get("base_snapshot_path")):
-            continue
-        if data.get("schema_version") != 1:
-            unsupported.append(f"{path}: unsupported coherence manifest schema_version {data.get('schema_version')!r}")
-            continue
-        manifests.append((str(data.get("updated_at") or ""), path, data))
-    if not manifests:
-        if unsupported:
-            return None, "; ".join(unsupported)[:300]
-        return None, "no coherence manifest names a nodes-cache snapshot"
-    _, path, data = max(manifests)
-    return Path(windows_to_wsl(data["base_snapshot_path"])), path
-
-
 # @beacon[
 #   id=backup@pack_nodes_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Packs Group G (Workflowy nodes-cache snapshot named by the daemon coherence manifest, manifest schema_version strictly 1) read-only into G.json.gz with one manifest retry, decoding the NEXUS v1 envelope by _parse_nexus_snapshot_v1 (nodes_export.nodes, zero fallback) and recording nodes/snapshot_schema_version/epoch_number/epoch_id for floor_only shrink checks and catalog_fingerprint stamping.,
+#   comment=Packs Group G (Workflowy nodes-cache snapshot named by the daemon coherence manifest) read-only into G.json.gz with one manifest retry, decoding exclusively through nexus_adapter.read_manifest_snapshot (strict v1 manifest and snapshot envelopes, zero fallback) and recording nodes/snapshot_schema_version/epoch_number/epoch_id for floor_only shrink checks and catalog_fingerprint stamping.,
 # ]
 def pack_nodes_group(cat: Catalog, asset: Asset, tmpdir: Path) -> dict[str, Any]:
     started = time.monotonic()
@@ -1022,36 +975,32 @@ def pack_nodes_group(cat: Catalog, asset: Asset, tmpdir: Path) -> dict[str, Any]
         "notices": [],
     }
     for _attempt in range(2):
-        source, manifest = _nodes_snapshot(root)
-        if source is None:
-            result["attempts"].append(manifest)
-            continue
+        raw_bytes: list[bytes] = []
         try:
-            fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            with os.fdopen(fd, "rb") as handle:
-                size = os.fstat(handle.fileno()).st_size
-                data = handle.read()
-            if len(data) != size:
-                raise SnapshotError(f"read {len(data)} of {size} bytes")
-            parsed = json.loads(data)
+            manifest, snap = nexus_adapter.read_manifest_snapshot(
+                root, require_single_account=False, raw_bytes_out=raw_bytes
+            )
+        except nexus_adapter.NexusAdapterError as error:
+            prefix = ""
+            if error.code == "unsupported_manifest_schema":
+                prefix = "unsupported coherence manifest schema_version: "
+            elif error.code in ("unsupported_snapshot_schema", "invalid_snapshot_envelope"):
+                prefix = "NEXUS snapshot_schema_version / nodes_export error: "
+            result["attempts"].append(f"{prefix}{error}"[:300])
+            continue
         except (OSError, ValueError, SnapshotError) as error:
-            result["attempts"].append(f"{source.name}: {type(error).__name__}: {error}"[:300])
+            result["attempts"].append(f"{type(error).__name__}: {error}"[:300])
             continue
-        try:
-            meta = _parse_nexus_snapshot_v1(parsed)
-        except SnapshotError as error:
-            result["attempts"].append(f"{source.name}: {error}"[:300])
-            continue
-        del parsed
+        data = raw_bytes[0]
         result.update(
-            source=str(source),
-            source_name=source.name,
-            manifest=manifest,
+            source=str(manifest.snapshot_path),
+            source_name=manifest.snapshot_path.name,
+            manifest=str(manifest.manifest_path),
             bytes=len(data),
-            nodes=meta["nodes"],
-            snapshot_schema_version=meta["snapshot_schema_version"],
-            epoch_number=meta["epoch_number"],
-            epoch_id=meta["epoch_id"],
+            nodes=snap.node_count,
+            snapshot_schema_version=snap.snapshot_schema_version,
+            epoch_number=snap.epoch_number,
+            epoch_id=snap.epoch_id,
             measure={"bytes": len(data)},
             packed=[_gzip_bytes(data, tmpdir / f"{name}.json.gz", asset.level)],
         )
@@ -1684,7 +1633,7 @@ def copy_git_to_second_disk(cat: Catalog, local: Path, receipt: dict[str, Any], 
     try:
         for item in receipt["groups"]["K"]["packed"]:
             _copy_file(local / "snapshots" / snapshot / item["file"], tmpdir / item["file"], item["sha256"])
-        write_json_new(tmpdir / "receipt.json", receipt)
+        write_json_new(tmpdir / "receipt.json", {**receipt, "schema": receipt.get("schema") or "backup-snapshot/1"})
         _publish_snapshot(tmpdir, final)
     finally:
         with contextlib.suppress(GuardError, OSError):
@@ -2995,6 +2944,7 @@ def _pack_unit(
     now_iso = iso(started)
     receipt: dict[str, Any] = {
         "tool": "oc-backup",
+        "schema": "backup-snapshot/1",
         "version": 2,
         "snapshot": unit,
         "tier": tier,
@@ -4376,6 +4326,7 @@ def _library_locked(
                 continue
             receipt = {
                 "tool": "oc-backup",
+                "schema": "backup-snapshot/1",
                 "version": 2,
                 "set": sname,
                 "kind": kind,
@@ -4730,6 +4681,16 @@ def _verify_delete_receipts(root: Path) -> dict[str, Any]:
     return {"status": "ok", "receipts": checked}
 
 
+def _snapshot_receipt_schema_error(receipt: Any) -> str | None:
+    """None for a v2 receipt with no `schema` (historical) or `backup-snapshot/1`; else the refusal text."""
+    if not isinstance(receipt, dict):
+        return None
+    schema = receipt.get("schema")
+    if schema is None or schema == "backup-snapshot/1":
+        return None
+    return f"unsupported backup snapshot schema {schema!r}"
+
+
 def _verify_plan_local(cat: Catalog, snaps: list[dict[str, Any]], snapshot: str | None) -> tuple[list[tuple[str, dict[str, Any], Any, str | None]], list[str]]:
     by_name = {s["name"]: s for s in snaps}
     picks: list[tuple[str, dict[str, Any], Any, str | None]] = []
@@ -4745,6 +4706,10 @@ def _verify_plan_local(cat: Catalog, snaps: list[dict[str, Any]], snapshot: str 
         chosen = [(g, newest[g]) for g in cat.groups if g in newest]
         absent = [g for g in cat.groups if g not in newest and cat.groups[g].criticality == "critical"]
     for g, snap in chosen:
+        schema_error = _snapshot_receipt_schema_error(snap["receipt"])
+        if schema_error is not None:
+            picks.append((g, snap, None, schema_error))
+            continue
         gentry = snap["receipt"]["groups"][g]
         if not is_clean_group_receipt(gentry):
             # An operator-named snapshot is verified honestly: an incomplete group reports the
@@ -4755,6 +4720,10 @@ def _verify_plan_local(cat: Catalog, snaps: list[dict[str, Any]], snapshot: str 
         holder = gentry.get("copy_in") or (gentry.get("held_in") if gentry.get("mode") == "unchanged" else None)
         if holder and holder != snap["name"]:
             held = by_name.get(holder)
+            held_schema_error = _snapshot_receipt_schema_error((held or {}).get("receipt"))
+            if held_schema_error is not None:
+                picks.append((g, snap, None, f"{holder}: {held_schema_error}"))
+                continue
             gentry = (((held or {}).get("receipt") or {}).get("groups") or {}).get(g)
             if not held or not is_clean_group_receipt(gentry):
                 picks.append((g, snap, None, f"its copy lives in {holder}, which is missing or is not a clean copy"))
@@ -5026,19 +4995,19 @@ def _verify_locked(
                 parsed = got.pop("parsed")
                 checks[g].update(bytes=got["bytes"])
                 if nexus:
-                    meta = _parse_nexus_snapshot_v1(parsed)
+                    snap = nexus_adapter.parse_snapshot_v1(parsed)
                     checks[g].update(
-                        nodes=meta["nodes"],
-                        snapshot_schema_version=meta["snapshot_schema_version"],
-                        epoch_number=meta["epoch_number"],
-                        epoch_id=meta["epoch_id"],
+                        nodes=snap.node_count,
+                        snapshot_schema_version=snap.snapshot_schema_version,
+                        epoch_number=snap.epoch_number,
+                        epoch_id=snap.epoch_id,
                     )
-                    if gentry.get("nodes") is not None and meta["nodes"] != gentry["nodes"]:
-                        checks[g].update(status="failed", error=f"{meta['nodes']} nodes, the receipt says {gentry['nodes']}")
+                    if gentry.get("nodes") is not None and snap.node_count != gentry["nodes"]:
+                        checks[g].update(status="failed", error=f"{snap.node_count} nodes, the receipt says {gentry['nodes']}")
                 del parsed
             except FileNotFoundError as error:
                 checks[g].update(status="failed", error=f"missing: {error.filename}")
-            except (SnapshotError, ValueError, EOFError, zlib.error, gzip.BadGzipFile) as error:
+            except (nexus_adapter.NexusAdapterError, SnapshotError, ValueError, EOFError, zlib.error, gzip.BadGzipFile) as error:
                 checks[g].update(status="failed", error=f"does not read back as NEXUS v1 JSON: {type(error).__name__}: {error}"[:300])
             except OSError as error:
                 checks[g].update(status="skipped", error=f"could not be read now: {error}"[:300])

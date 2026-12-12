@@ -17,22 +17,30 @@ program*; *Release, Keep and Seal*). Numbers live in `config/session-history.jso
 (the work-day window, the release grace, the day zone) and in the code (`--min-mib`
 1 MiB per cut, two quiet days before a done quick program seals itself).
 
+Every reader and writer here is on the two locked W7 seams: **Seam 2** (`Room`, the
+read-only control-plane API: `programs`, `program`, `policy`, `sessions`, `session`,
+`tenures`, `holder`, `marks`, `closes`, `health`) and **Seam 1** (`Mail.send`, the one
+durable mailbox). No archiving path reads `quick_policy`, `.oc_config.json`,
+`SessionPins` or a private runtime list, and no notice writes a `.admitted`,
+`.dispatched` or `.seen` sidecar.
+
 ## The daily run, end to end
 
 ```mermaid
 flowchart TD
     Timer["oc-archive-daily.timer (system unit)<br/>19:00 UTC, installed only by<br/>archive_schedule --install (Dan's switch)"]
+    Retry["retry_pending_notices(folder)<br/>every --apply tick, whatever the slot says:<br/>a still-owed archive-notice/1 commits to Mail.send"]
     Slot["oc_archive_schedule.scheduled_run<br/>claims one UTC slot in slot.json;<br/>missed slots are reported, never caught up"]
     Size["start_size_check → oc.sh wfsize --scheduled<br/>separate child, never waited on<br/>(see opc-workflowy-size.md)"]
-    Daily["oc.sh archive_daily --apply --sweep-apply --json<br/>(run_archive → oc_archive_daily.main,<br/>under the cut lock oc_archive_cut.lock)"]
-    Discover["discover: unsealed full programs<br/>(oc_seal_status.unsealed)"]
-    One["one_program, per full program"]
-    Batch["oc_archive_sealed.archive_batch<br/>seal quiet done quick programs,<br/>stage sealed program roots"]
+    Daily["oc.sh archive_daily --apply --sweep-apply --json<br/>(run_archive → oc_archive_daily.main,<br/>under the cut lock oc_archive_cut.lock;<br/>W6-Ops-IPC --receipt-file preserved)"]
+    Discover["discover: Room.programs(include_sealed=False, limit=500)<br/>never a kind filter; only valid quick programs skip"]
+    One["one_program, per full program:<br/>Room.policy(fresh=True) + Room.program (Dan's pause)"]
+    Batch["oc_archive_sealed.archive_batch<br/>seal quiet done quick programs (Room.marks kind='keep'),<br/>stage sealed program roots"]
     Export["export_pending<br/>export → refresh → freeze.verify → delete"]
-    Receipt["daily-‹UTC›.json receipt<br/>+ cuts.jsonl ledger"]
-    Notice["report_issues / standing_holds<br/>notice to the Manager on duty or the inbox<br/>(oc_steer.run_manager); clean runs stay silent"]
+    Receipt["archive-daily-receipt/1<br/>+ cuts.jsonl ledger"]
+    Notice["report_issues / standing_holds<br/>one archive-notice/1 under the permanent<br/>notices/.notices.lock, committed through commit_notice_to_mail<br/>→ Mail.send (sender='archive', author_kind='system_notice');<br/>clean runs stay silent"]
 
-    Timer --> Slot
+    Timer --> Retry --> Slot
     Slot --> Size
     Slot --> Daily
     Daily --> Discover --> One
@@ -44,19 +52,19 @@ flowchart TD
 `archive_daily` without `--apply` is a dry run that moves nothing; `--apply` never
 implies `--sweep-apply`; the scheduled slot passes both. `oc.sh archive_schedule
 --status` (`oc_archive_alerts.status`) reads the timer, the last slot and the held
-programs from local files only.
+programs from local files plus the notice's embedded `delivery` state only.
 
 ## One full program: plan, cut, then sweep
 
 ```mermaid
 flowchart TD
     Read["oc_archive_cut.read_program<br/>one complete tab-free scry of the subtree<br/>+ the Conductor registry (naming only)"]
-    Quick{"quick program?"}
+    Quick{"Room.policy says quick?"}
     QuickOut["never cut or swept:<br/>it leaves whole when sealed"]
-    Facts["oc_archive_cut.read_facts<br/>oc_freeze.program_facts: freeze.status register,<br/>activity journal → work_days, release;<br/>live_sessions → live_sockets; freeze.verify"]
-    Plan["oc_archive_cut.plan_cut (pure)<br/>frozen roots without a frozen ancestor;<br/>ripeness per root"]
-    Hold{"a fact unreadable?"}
-    Held["program held: named in the notice<br/>(nothing moves)"]
+    Facts["oc_archive_cut.read_facts<br/>oc_freeze.program_facts on Room: freeze.status register,<br/>activity journal → work_days, release;<br/>live_sessions → live_sockets + typed hold_codes; freeze.verify"]
+    Plan["oc_archive_cut.plan_cut (pure)<br/>frozen roots without a frozen ancestor;<br/>ripeness per root, typed HoldCode records"]
+    Hold{"a fact unreadable or held?"}
+    Held["program held: named in the notice<br/>(nothing moves; recheck_kept_codes kept)"]
     Ripe["ripe: frozen, uncontested, W work days<br/>(or a release past its grace), verify equal,<br/>no pin inside, no live socket at, in or above"]
     Apply["oc_archive_cut.apply_cut<br/>per root: read_move_evidence recheck,<br/>then one node.move into the<br/>'earlier record' Dock beside the root"]
     Ledger["cuts.jsonl 'cut' event<br/>(pending until exported and deleted)"]
@@ -72,12 +80,19 @@ flowchart TD
 ```
 
 The cut reads facts only (the register, the journal, the live sessions, the
-inventory); it never reads a note or a title to decide what may leave. The sweep runs
-after the cut so this run's new freezes are never seen by this run's plan: nothing
-frozen today can ripen today. A page is frozen in three other ways besides the sweep:
-the act that finishes it (an acceptance, a recorded steer or Q&A through
-`oc_freeze.mark_quietly`, a closed Conductor-sessions part), `oc.sh freeze`, or Dan
-typing the tag.
+inventory); it never reads a note or a title to decide what may leave. `read_facts`
+goes through `Room` only: `oc_freeze.live_sessions` reads all three runtimes' sessions
+and assessments from `Room`, keeps the typed `host_unreachable` / `live_sessions_unclear`
+hold codes, and applies the unconditional `CF-20` durability cut-holds (including
+`incident_unpersisted`, projected into `assessment.diagnostics.codes` by
+`card_writer.claude_card`) before any `ended`/`gone` verdict. `oc_archive_inventory`
+decodes the daemon snapshot exclusively through `nexus_adapter` (`parse_inventory_snapshot`
+for a pre-W7 `--inventory-out`, `parse_snapshot_v1` for the live cache), and
+`record_kinds.program_root_tag()` supplies the program-root tag. The sweep runs after the
+cut so this run's new freezes are never seen by this run's plan: nothing frozen today
+can ripen today. A page is frozen in three other ways besides the sweep: the act that
+finishes it (an acceptance, a recorded steer or Q&A through `oc_freeze.mark_quietly`, a
+closed Conductor-sessions part), `oc.sh freeze`, or Dan typing the tag.
 
 The cut, the daily run's inventory and the freeze sweep ask one module what a Dock is:
 `scripts/nexus_vocab.py` reads the configured `config/nexus_vocab.toml` snapshot and
@@ -110,17 +125,20 @@ sequenceDiagram
 
 A changed or unknown verify answer, a refresh that joined an earlier download, a short
 export or a failed Git checkpoint keeps the material live and is reported; a kept
-verified export is never overwritten (the next try writes `-retry-N`).
+verified export is never overwritten (the next try writes `-retry-N`). Every verified
+archive file is decoded through `nexus_adapter.read_archive_export` (strict
+`{archive, nodes}` shape, unique string ids, UTF-8 BOM tolerated), never by a local
+whole-document parser.
 
 ## Whole programs and old Manager Sessions
 
 ```mermaid
 flowchart LR
     Seal["oc.sh seal / the App's Seal<br/>(oc_seal: Program Seal note + seal ledger)"]
-    SelfSeal["archive_batch: done quick program,<br/>quiet 2 days, no Keep, not paused<br/>→ self_seal"]
-    Stage["stage: export the sealed root<br/>to the Library"]
+    SelfSeal["archive_batch: done quick program,<br/>quiet 2 days, no Room Keep mark, not paused<br/>→ self_seal"]
+    Stage["stage: export the sealed root<br/>to the Library (nexus_adapter.decode)"]
     Commit["commit_staged after the witness refresh:<br/>verify, then archive_delete"]
-    Carry["oc.sh carry_forward (by hand)<br/>Planner → move_forward live work<br/>→ archive_block → archive_delete"]
+    Carry["oc.sh carry_forward (by hand)<br/>Room.holder('primary') + Room.tenures('primary')<br/>→ Planner → move_forward live work<br/>→ archive_block → archive_delete"]
     Archive["ManagerLibrary\workflowy\*.json<br/>loaded into the daemon's memory"]
 
     Seal --> Stage
@@ -129,9 +147,15 @@ flowchart LR
 ```
 
 A quick program is never cut: it leaves whole once sealed. A full program's root stays
-live while its ripe frozen pages leave; it leaves whole only when sealed.
-`carry_forward` is not in the timer: a Manager runs it, dry run first, to move live work
-out of old Manager Session Docks and archive the rest into one verified file.
+live while its ripe frozen pages leave; it leaves whole only when sealed. A Keep is read
+strictly from `Room.marks(kind="keep")` — never from `oc_pins.SessionPins` — and an
+unreadable or unmigrated store fails closed instead of sealing around a Keep it cannot
+see. `carry_forward` is not in the timer: a Manager runs it, dry run first. It names the
+current primary's record Dock through `Room.holder("primary")` and
+`Room.tenures("primary")`, takes each root's live blockers from
+`oc_freeze.live_sessions` on `Room`, and decodes the block's witness export through
+`nexus_adapter`; it moves live work into one container and archives the rest into one
+verified file.
 
 ## What grows, and what is unbounded today
 
@@ -139,5 +163,5 @@ out of old Manager Session Docks and archive the rest into one verified file.
   read (for example a live session's socket that resolves to no node) is held whole.
 - Every archive file stays loaded in the daemon's memory (the warm tier); nothing here
   moves old files to a cold tier.
-- The local receipts (`cuts.jsonl`, `daily/daily-*.json`, `daily/schedule/`) are kept;
-  no code in this area thins them.
+- The local receipts (`cuts.jsonl`, `daily/daily-*.json`, `daily/schedule/`, the
+  `archive-notice/1` files and their evidence) are kept; no code in this area thins them.

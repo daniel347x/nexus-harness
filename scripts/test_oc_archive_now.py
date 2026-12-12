@@ -19,6 +19,38 @@ from oc_freeze import is_working_notes
 from test_oc_archive_frozen import NOW, FreezeDaemon, ripe_facts
 
 
+class RoomAnswer:
+    """The Room one_program reads: a full program whose policy reads, no pause and no bound Conductor."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def policy(self, handle, **kwargs):
+        return {"ok": True, "coverage": {"store": "ok"}, "error": None,
+                "data": {"program": handle, "kind": "full", "policy": {}, "policy_coverage": "ok",
+                         "policy_last_error": None}}
+
+    def program(self, handle, **kwargs):
+        return {"ok": True, "coverage": {"store": "ok"}, "error": None,
+                "data": {"program": handle, "kind": "full", "pause": {}}}
+
+    def holder(self, target, **kwargs):
+        return {"ok": True, "coverage": {"store": "ok"}, "error": None,
+                "data": {"status": "no_row", "session": None}}
+
+    def session(self, sid, **kwargs):
+        return {"ok": True, "coverage": {"store": "ok"}, "error": None, "data": {}}
+
+
+@pytest.fixture(autouse=True)
+def room_answers(monkeypatch):
+    """one_program asks Room.policy and Room.program: answer them here; a test may still install its own."""
+    monkeypatch.setattr(D.oc_meta, "open_room", lambda *args, **kwargs: RoomAnswer())
+
+
 def row(n, name, parent="root", ap=None, **kw):
     return {"uuid": f"{n:08x}-1111-2222-3333-444444444444", "parent_id": parent,
             "name": name, "ap_id": ap, "tags": [], "self_bytes": 10, "created_at": 1,
@@ -445,7 +477,8 @@ class FrozenWorkflowy(FakeWorkflowy):
 
     async def call(self, family, verb, params=None):
         if verb == "export":
-            self.target.write_text(json.dumps({"nodes": [{"id": "dock-1", "name": "Dock"},
+            self.target.write_text(json.dumps({"archive": {"name": params.get("archive_name")},
+                                               "nodes": [{"id": "dock-1", "name": "Dock"},
                                                          {"id": "m1", "name": "⚡ moved #frozen", "parent_id": "dock-1"},
                                                          {"id": "m9", "name": "an older frozen page #frozen"}]}))
         if verb == "freeze.verify":

@@ -16,6 +16,8 @@ import oc_pins
 import oc_view
 import program_cards
 
+_REAL_PRIMARY_DOCK = cf.primary_dock
+
 ARCHIVES, SEALS = cf.ARCHIVES_DOCK, "seals-dock"
 PRIMARY = "primary"
 REAL_LIVE_BLOCKERS = cf.live_blockers          # the env fixture replaces cf.live_blockers; keep the real one
@@ -921,22 +923,108 @@ def test_the_carry_reads_room_programs_and_never_needs_known_cores(env):
     assert receipt(env)["plan"]["forward"]
 
 
-def test_live_blockers_reads_the_registry_by_program_handle_never_the_root_note(monkeypatch):
-    """W4-B regression: registry_history reads Room.tenures by a program handle, so live_blockers() must pass
-    ``f"[ap:{core}]"`` even when the caller hands it the multi-line quick-program root note (the Planner's call)."""
+def test_live_blockers_reads_room_by_program_handle_never_the_root_note(monkeypatch):
+    """The Room-backed live reader receives the program handle even when the planner carries a root note."""
     seen = []
 
-    async def registry(_wf, program):
+    def live_sessions(program):
         seen.append(program)
-        return [{"number": 1, "state": "closed"}]
+        return {"readable": True, "sessions": []}
 
-    def quiescence(rows, handle):
-        assert seen == [f"[ap:DONE01]"] and handle == f"[ap:DONE01]"
-        return True, [], []
-
-    monkeypatch.setattr(cf.seal, "registry_history", registry)
-    monkeypatch.setattr(cf.seal, "quiescence", quiescence)
+    monkeypatch.setattr(cf.oc_freeze, "live_sessions", live_sessions)
     note = program_note("[ap:QJOB01]")
     assert asyncio.run(REAL_LIVE_BLOCKERS(SimpleNamespace(), "DONE01", note)) == []
     assert seen == ["[ap:DONE01]"]                   # never the note text
 
+
+
+# --------------------------------------------------------------------------- W7-Backup-Archive WO-2
+# The real primary_dock() -> carry() path: Room.holder plus Room.tenures only (the env fixture patches
+# Room.open for the planner's marks/cores, so only oc_meta.open_room needs this fixture's Room).
+
+class _PrimaryRoom:
+    """holder("primary") and one tenures page; enough for the unmocked primary_dock()."""
+
+    def __init__(self, tenures, holder=None):
+        self._tenures = [dict(row) for row in tenures]
+        self._holder = holder or {"ok": True, "coverage": {"store": "ok"}, "error": None,
+                                  "data": {"number": 325, "session": "cc-325"}}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def holder(self, target, **kwargs):
+        assert target == "primary"
+        return self._holder
+
+    def tenures(self, target, **kwargs):
+        assert target == "primary"
+        return {"ok": True, "coverage": {"store": "ok"}, "error": None,
+                "items": [dict(row) for row in self._tenures], "has_more": False, "next_cursor": None}
+
+
+def real_primary(monkeypatch, tenures, holder=None):
+    """Restore the unmocked primary_dock and give it one in-memory Room through oc_meta.open_room."""
+    import oc_meta
+    monkeypatch.setattr(cf, "primary_dock", _REAL_PRIMARY_DOCK)
+    room = _PrimaryRoom(tenures, holder=holder)
+    monkeypatch.setattr(oc_meta, "open_room", lambda *args, **kwargs: room)
+    return room
+
+
+def test_open_sub_session_of_current_primary_gets_an_id_and_uuid(env, monkeypatch, capsys):
+    """The current primary's open sub-session is a page with canonical id/uuid, so the plan runs (no KeyError)
+    and the same Dock inside --from is protected by its UUID."""
+    real_primary(monkeypatch, [
+        {"number": 325, "session": "cc-325", "record_dock_uuid": PRIMARY, "sub_ordinal": None, "ended_at": None},
+        {"number": 325, "session": "cc-325-a", "record_dock_uuid": "sub-325a", "sub_ordinal": "a", "ended_at": None},
+    ])
+    assert run(env) == 0
+    capsys.readouterr()
+    env.wf.add("sub-325a", "Active sub-session working Dock", "s300")
+    assert run(env) == 1
+    assert "sub-325a" in receipt(env)["stop"]
+    assert not {"move", "delete", "point.capture", "dock.promote"} & set(env.wf.ops())
+
+
+def test_open_older_sub_session_is_protected_and_a_closed_one_is_not(env, monkeypatch, capsys):
+    """Every open sub-session tenure, from any Manager Session number, blocks a move: by title through open_ids
+    and by Dock UUID through protected; a closed one does not block."""
+    real_primary(monkeypatch, [
+        {"number": 325, "session": "cc-325", "record_dock_uuid": PRIMARY, "sub_ordinal": None, "ended_at": None},
+        {"number": 300, "session": "cc-300-a", "record_dock_uuid": "sub-300a", "sub_ordinal": "a", "ended_at": None},
+        {"number": 300, "session": "cc-300-b", "record_dock_uuid": "sub-300b", "sub_ordinal": "b", "ended_at": 1000.0},
+    ])
+    env.wf.add("other-id", "Manager-Session-300-a — still open", "s300")
+    assert run(env) == 1
+    assert "300-a" in receipt(env)["stop"]
+    assert not {"move", "delete", "point.capture", "dock.promote"} & set(env.wf.ops())
+    del env.wf.nodes["other-id"]
+    capsys.readouterr()
+    env.wf.add("sub-300a", "Older sub-session Dock", "s300")
+    assert run(env) == 1
+    assert "sub-300a" in receipt(env)["stop"]
+    assert not {"move", "delete", "point.capture", "dock.promote"} & set(env.wf.ops())
+    del env.wf.nodes["sub-300a"]
+    capsys.readouterr()
+    env.wf.add("sub-300b", "Manager-Session-300-b — closed", "s300")
+    assert run(env) == 0
+
+
+def test_primary_tenure_with_only_dock_ap_matches_to_and_applies(env, monkeypatch, capsys):
+    """A tenure carrying only dock_ap matches --to's own leading AP-ID for the check, the re-check and the
+    container's parent; a wrong --to and the primary itself in --from are still refused."""
+    env.wf.nodes[PRIMARY]["name"] = "[ap:PRI325] Manager-Session-325 #wfy-ns--local"
+    real_primary(monkeypatch, [
+        {"number": 325, "session": "cc-325", "record_dock_uuid": None, "dock_ap": "[ap:PRI325]",
+         "sub_ordinal": None, "ended_at": None},
+    ])
+    assert run(env) == 0
+    assert cf.main(["--from", "block", "--to", "[ap:PRI325]"]) == 0
+    assert cf.main(["--from", "block", "--to", "s300"]) == 1
+    assert cf.main(["--from", PRIMARY, "--to", PRIMARY]) == 1
+    capsys.readouterr()
+    assert apply_after_dry_run(env) == 0

@@ -1,5 +1,6 @@
 """Fixture tests for the daily archive's hold reasons, sizes, alert classes and health status. No live calls."""
 import asyncio
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 
@@ -8,7 +9,7 @@ import pytest
 import oc_archive_alerts as alerts
 import oc_archive_daily as daily
 import oc_archive_schedule as schedule
-import oc_steer
+import oc_meta
 
 MIB = alerts.MIB
 NOW = datetime(2026, 11, 24, 19, 0, 5, tzinfo=timezone.utc)
@@ -43,6 +44,56 @@ quick_state:
 """
 
 
+def envelope(*, data=None, coverage=None, error=None, items=None):
+    """One Room answer in the shape every production reader sees."""
+    return {"ok": error is None, "as_of": 1000.0, "coverage": coverage or {"store": "ok"},
+            "data": data, "items": items or [], "has_more": False, "next_cursor": None, "stale": [], "error": error}
+
+
+class FakeRoom:
+    """The Room answers a test needs, one call each; nothing here reads a store or a runtime."""
+
+    def __init__(self, *, policy=None, program=None, holder=None, session=None):
+        self.answers = {"policy": policy, "program": program, "holder": holder, "session": session}
+        self.calls = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def _ask(self, name, value, default):
+        self.calls.append((name, value))
+        answer = self.answers[name]
+        if answer is None:
+            return default
+        return answer(value) if callable(answer) else answer
+
+    def policy(self, handle, **kwargs):
+        self.calls.append(("policy", handle, kwargs))
+        answer = self.answers["policy"]
+        return answer(handle) if callable(answer) else answer
+
+    def program(self, handle, **kwargs):
+        return self._ask("program", handle, envelope(data={"kind": None, "pause": {}}))
+
+    def holder(self, target, **kwargs):
+        return self._ask("holder", target, envelope(data={"status": "no_row", "session": None}))
+
+    def session(self, sid, **kwargs):
+        return self._ask("session", sid, envelope(data={}))
+
+
+def install(monkeypatch, room):
+    """Patch the one Room opener the readers use, so no test reaches a live store."""
+    @contextmanager
+    def opened(*args, **kwargs):
+        yield room
+    monkeypatch.setattr(oc_meta, "open_room", opened)
+    return room
+
+
 def test_yaml_errors_name_the_problem_and_the_note_line():
     errors = alerts.yaml_errors(BAD_QUICK_ROOT, "policy")
     assert len(errors) == 1 and "unknown escape character 'w'" in errors[0]
@@ -50,11 +101,21 @@ def test_yaml_errors_name_the_problem_and_the_note_line():
     assert alerts.yaml_errors(BAD_QUICK_ROOT, "program_interface") == []
 
 
-def test_a_quick_root_whose_records_do_not_parse_is_named_not_read_as_full():
-    reason = alerts.quick_records_error({"seed": {"kind": "quick"}}, BAD_QUICK_ROOT)
+def test_a_quick_root_whose_policy_does_not_parse_is_named_from_room_never_read_as_full(monkeypatch):
+    """The typed parse verdict is Room.policy's; the reader never guesses from the note's text again."""
+    detail = "found unknown escape character 'w' at note line 17"
+    malformed = envelope(data={"program": "[ap:QUICK1]", "kind": "quick", "policy": None,
+                               "policy_coverage": "stage_config_unparseable", "policy_last_error": detail},
+                         error={"code": "stage_config_unparseable", "message": detail})
+    room = install(monkeypatch, FakeRoom(policy=malformed))
+    reason = alerts.quick_records_error("[ap:QUICK1]", BAD_QUICK_ROOT, room=room)
     assert reason.startswith("quick program records do not parse") and "note line 17" in reason
+    assert ("policy", "[ap:QUICK1]", {"fresh": True}) in room.calls
+    healthy = install(monkeypatch, FakeRoom(policy=envelope(
+        data={"program": "[ap:QUICK1]", "kind": "quick", "policy": {"profile": "quick"}, "policy_coverage": "ok"})))
+    assert alerts.quick_records_error("[ap:QUICK1]", BAD_QUICK_ROOT, room=healthy) is None
+    # A target that names no program asks no Room at all.
     assert alerts.quick_records_error({"seed": {"kind": "quick"}}, BAD_QUICK_ROOT.replace("\\", "/")) is None
-    assert alerts.quick_records_error({"seed": {"kind": "full"}}, "no policy here") is None
 
 
 def row(program, outcome="held", holds=(), hold_records=None, size=0, title="Program"):
@@ -111,7 +172,7 @@ def test_the_notice_is_never_cropped_and_leads_with_the_pile_up(tmp_path):
     text = schedule.notice_text(notice, tmp_path / "notices" / "2026-11-24.json")
     assert "In Workflowy: held 63.2 MiB in 13 programs (5 need a fix)." in text
     assert all(f"[ap:ERR{n:03}]" in text for n in range(12)) and "more in the local notice" not in text
-    assert len(text) > oc_steer.MANAGER_CAP and len(text) < oc_steer.ARCHIVE_CAP and "[ap:G5MLJR]" in text
+    assert len(text) > 3_000 and len(text) < schedule.NOTICE_BUDGET and "[ap:G5MLJR]" in text
 
 
 def fake_systemctl(enabled="enabled", result="success", active="inactive"):
@@ -171,79 +232,66 @@ def test_status_before_the_grace_does_not_call_todays_slot_missed(tmp_path):
     assert alerts.status(folder, NOW + timedelta(minutes=30), systemctl=fake_systemctl(active="active"))["ok"]
 
 
-def test_owner_states_say_whether_a_steer_reaches_the_conductor():
+def test_owner_states_say_whether_a_steer_reaches_the_conductor(monkeypatch):
     base = {"conductor": "-234", "backend": "claude", "session": "cc-x"}
     assert alerts.owner_short({**base, "reach": "open"}) == "owner -234 · alive"
     assert "a steer resumes it first" in alerts.owner_short({**base, "reach": "resume"})
     assert "NOT REACHABLE" in alerts.owner_short({**base, "reach": "refuse"})
     assert alerts.owner_short({"conductor": None, "reach": "none"}) == "owner: no Conductor bound"
-    assert alerts.owner_probe({"sessions": []})["reach"] == "none"
+    room = install(monkeypatch, FakeRoom(holder=envelope(data={"status": "no_row", "session": None})))
+    assert alerts.owner_probe("[ap:NONE01]", room=room)["reach"] == "none"
 
 
-def test_owner_probe_handles_antigravity_conductors_and_never_calls_unknown_gone(monkeypatch):
-    import oc_agy
-    import oc_backend
-    aid = "agy-12345678-1234-4234-8234-1234567890ab"
-    iface = {"sessions": [{"number": 1, "opencode_session_id": "ses_old1"},
-                          {"number": 2, "execution": {"backend": "antigravity", "id": aid}}]}
-    connect_calls = []
-    state_holder = {}
-    monkeypatch.setattr(oc_agy, "connect", lambda **kw: connect_calls.append(kw) or object())
-    monkeypatch.setattr(oc_agy, "state", lambda _host, eid: state_holder["rec"] if eid == aid else None)
-    monkeypatch.setattr(alerts, "_opencode_ids", lambda: pytest.fail("Antigravity row must not query OpenCode"))
+def test_owner_probe_reads_room_and_never_calls_an_unreadable_session_gone(monkeypatch):
+    """owner_probe asks Room.holder and Room.session only; unknown coverage or a refused send is named, never 'gone'."""
+    def probe(row, *, coverage=None, sent=None, number=2):
+        session = sent if sent is not None else envelope(data=row, coverage=coverage or {"store": "ok", "claude": "ok"})
+        room = install(monkeypatch, FakeRoom(
+            holder=envelope(data={"status": "live", "session": "cc-1", "number": number, "backend": "claude"}),
+            session=session))
+        return alerts.owner_probe("[ap:OWNER1]", room=room)
 
-    # Live idle -> open (alive)
-    state_holder["rec"] = {"execution_id": aid, "owner": "owned", "durability": "verified",
-                           "phase": "done", "own_turn": "idle", "fully_idle": True, "reasons": []}
-    p = alerts.owner_probe(iface)
-    assert (p["conductor"], p["backend"], p["session"], p["reach"]) == ("-002", "antigravity", aid, "open")
-    assert alerts.owner_short(p) == "owner -002 · alive"
-    assert connect_calls == [{"wait": False}]
+    def row(lifecycle="open", phase="done", send=None):
+        return {"id": "cc-1", "backend": "claude", "phase": phase, "state": lifecycle,
+                "assessment": {"observation": {"status": "current"}, "lifecycle": {"state": lifecycle},
+                               "work": {"can_receive_now": send if send is not None else {"ok": True}}}}
 
-    # Live running/waiting/starting -> wait (alive)
-    for phase in ("starting", "running", "waiting"):
-        state_holder["rec"] = {"execution_id": aid, "owner": "owned", "durability": "verified",
-                               "phase": phase, "own_turn": "running" if phase == "running" else "idle"}
-        p = alerts.owner_probe(iface)
-        assert p["reach"] == "wait" and alerts.owner_short(p) == "owner -002 · alive"
+    live = probe(row())
+    assert (live["conductor"], live["backend"], live["session"], live["reach"]) == ("-002", "claude", "cc-1", "open")
+    assert alerts.owner_short(live) == "owner -002 · alive"
+    assert probe(row(send={"ok": False, "status": "refused: operator", "code": "operator_force_closed"}))["reach"] == "refuse"
+    assert "NOT REACHABLE" in alerts.owner_short(probe(row(lifecycle="ended")))
+    assert probe(row(phase="gone"))["reach"] == "gone"
+    assert probe(row(send={"ok": True, "resume": True}))["reach"] == "resume"
+    assert probe(row(phase="running", send={"ok": False, "code": "own_turn"}))["reach"] == "steer"
+    assert probe(row(phase="waiting", send={"ok": False, "code": "not_ready"}))["reach"] == "wait"
+    # Unreadable coverage, an unknown phase or a refused session read is unknown, NEVER gone.
+    for unknown in (probe(row(), coverage={"store": "ok", "claude": "unknown"}),
+                    probe(row(lifecycle="unknown", phase="unknown")),
+                    probe(None, sent=envelope(error={"code": "unknown_coverage", "message": "no answer"}))):
+        assert unknown["reach"] == "unknown" and "reach unknown" in alerts.owner_short(unknown)
 
-    # Ended process (owner gone, verified) -> gone (NOT REACHABLE)
-    state_holder["rec"] = {"execution_id": aid, "owner": "gone", "durability": "verified", "phase": "done"}
-    p = alerts.owner_probe(iface)
-    assert p["reach"] == "gone" and "NOT REACHABLE" in alerts.owner_short(p)
 
-    # Missing record -> gone
-    state_holder["rec"] = None
-    assert alerts.owner_probe(iface)["reach"] == "gone"
-
-    # Owned attention -> refuse
-    state_holder["rec"] = {"execution_id": aid, "owner": "owned", "durability": "verified",
-                           "phase": "attention", "own_turn": "idle", "fully_idle": True,
-                           "reasons": ["required delivery incomplete"]}
-    p = alerts.owner_probe(iface)
-    assert p["reach"] == "refuse" and "required delivery" in p["why"]
-
-    # Unknown ownership or unverified durability -> unknown, NEVER gone
-    for rec in (
-        {"execution_id": aid, "owner": "unknown", "durability": "verified", "phase": "unknown"},
-        {"execution_id": aid, "owner": "gone", "durability": "unknown", "phase": "unknown"},
-        {"execution_id": aid, "owner": "owned", "durability": "verified", "phase": "unknown", "own_turn": "idle"},
-    ):
-        state_holder["rec"] = rec
-        p = alerts.owner_probe(iface)
-        assert p["reach"] == "unknown" and alerts.owner_short(p) == "owner -002 · reach unknown"
-
-    # Host unreachable -> unknown, NEVER gone
-    def down(**_kw):
-        raise oc_backend.SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
-    monkeypatch.setattr(oc_agy, "connect", down)
-    p = alerts.owner_probe(iface)
-    assert p["reach"] == "unknown" and "could not ask" in p["why"]
-
-    # Invalid binding (e.g. legacy agy- in opencode_session_id) -> refuse without querying OpenCode
-    bad_iface = {"sessions": [{"number": 1, "opencode_session_id": aid}]}
-    p = alerts.owner_probe(bad_iface)
-    assert (p["backend"], p["reach"]) == ("invalid", "refuse")
+def test_a_force_closed_session_assessed_from_its_real_card_refuses_never_reads_gone(monkeypatch):
+    """session_card.assess always ends a force-closed session, so its refusal must be judged before that ending."""
+    from fixtures.w1_fixtures import make_card1
+    import session_card
+    sid = "cc-11111111-1111-4111-8111-111111111111"
+    card = make_card1(sid, operator_force_closed={"at": 1000.0, "decider": {"kind": "dan"}})
+    assessment = session_card.assess(card, context={"coverage_state": "ok"}, now=1000.0)
+    assert assessment["lifecycle"]["state"] == "ended"
+    assert assessment["work"]["can_receive_now"]["code"] == "operator_force_closed"
+    assert assessment["work"]["can_receive_now"]["status"] == "refused"
+    room = install(monkeypatch, FakeRoom(
+        holder=envelope(data={"status": "live", "session": sid, "number": 3, "backend": "claude"}),
+        session=envelope(data={"id": sid, "backend": "claude", "phase": assessment["work"]["phase"],
+                               "state": assessment["lifecycle"]["state"],
+                               "socket_occupied": assessment["lifecycle"]["socket_occupied"],
+                               "assessment": assessment},
+                         coverage={"store": "ok", "claude": "ok"})))
+    probe = alerts.owner_probe("[ap:OWNER1]", room=room)
+    assert probe["reach"] == "refuse"
+    assert "NOT REACHABLE" in alerts.owner_short(probe)
 
 
 def test_repair_text_is_a_ready_to_send_instruction_for_the_owning_conductor():
@@ -293,8 +341,9 @@ class SizeOnlyWorkflowy:
         return json.dumps({"rows": [{"metrics": {"subtree_bytes": 1234}}]})
 
 
-@pytest.mark.parametrize("policy, outcome", [("profile: quick\n  job: x", "quick"), (None, "held")])
-def test_one_program_reads_a_healthy_quick_program_as_quick_never_as_a_state_failure(monkeypatch, policy, outcome):
+@pytest.mark.parametrize("policy, outcome", [("profile: quick", "quick"), (None, "held")])
+def test_one_program_reads_room_policy_and_never_calls_a_healthy_quick_program_a_state_failure(
+        monkeypatch, policy, outcome):
     note = "```yaml\nprogram_interface:\n  seed:\n    kind: quick\n```\n" + (
         f"```yaml\npolicy:\n  {policy}\n\nquick_state:\n  state: running\n```\n" if policy else
         '```yaml\npolicy:\n  profile: quick\n\nquick_state:\n  record: "C:\\work"\n```\n')
@@ -305,11 +354,18 @@ def test_one_program_reads_a_healthy_quick_program_as_quick_never_as_a_state_fai
 
     monkeypatch.setattr(daily.cut, "read_program", read_program)
     monkeypatch.setattr(daily.cut, "plan_cut", lambda *a, **k: pytest.fail("a quick program is never planned"))
+    broken = outcome == "held"
+    detail = "found unknown escape character 'w' at note line 17"
+    answer = envelope(data={"program": "[ap:QUICK1]", "kind": "quick", "policy": None,
+                            "policy_coverage": "stage_config_unparseable" if broken else "ok",
+                            "policy_last_error": detail if broken else None},
+                      error={"code": "stage_config_unparseable", "message": detail} if broken else None)
+    install(monkeypatch, FakeRoom(policy=answer, program=envelope(data={"kind": "quick", "pause": {}})))
     args = type("Args", (), {"min_mib": 1.0, "apply": False})()
     result = asyncio.run(daily.one_program(SizeOnlyWorkflowy(), "[ap:QUICK1]", args))
     assert result["outcome"] == outcome and result["tree_bytes"] == 1234
     assert not any("ConductorState" in h for h in result.get("holds") or [])
-    if outcome == "held":
+    if broken:
         assert result["holds"][0].startswith("quick program records do not parse") and alerts.hold_class(result) == "error"
 
 
@@ -407,9 +463,11 @@ def test_five_programs_needing_a_fix_are_all_named_on_status_and_managers(tmp_pa
 
 
 
-def test_a_promoted_program_without_a_broken_policy_block_is_no_parse_error():
+def test_a_promoted_program_whose_room_policy_reads_is_no_parse_error(monkeypatch):
     promoted = "```yaml\nprogram_interface:\n  seed:\n    kind: quick\n```\nPromoted to the full procedure.\n"
-    assert alerts.quick_records_error({"seed": {"kind": "quick"}}, promoted) is None
+    room = install(monkeypatch, FakeRoom(policy=envelope(
+        data={"program": "[ap:PROMO1]", "kind": "full", "policy": {"profile": "full"}, "policy_coverage": "ok"})))
+    assert alerts.quick_records_error("[ap:PROMO1]", promoted, room=room) is None
 
 
 def test_an_older_narrow_dry_run_never_stands_for_the_pile_up(tmp_path):
@@ -504,12 +562,13 @@ def test_u03_the_daily_lines_paused_fact_reads_paused_since():
 def test_u03_one_program_records_dans_pause_on_a_full_program_the_notice_then_shows(monkeypatch):
     """§6.5, A4: one_program asks the shared pause_hold for a full program and keeps its paused fact on the row (the cut's
     own rules untouched); line_for then prints ⏸ paused since … (Dan's: no seal is offered). A dry run only."""
-    import oc_meta
-    from test_engine_meta import PAUSED, meta_indexed, pause_block
-    note = "```yaml\nprogram_interface:\n  schema_version: 1\n  sessions: []\n```\n" + pause_block()
-    meta = meta_indexed(roots={"[ap:FULL01]": {"name": "[ap:FULL01] 🧰 PROGRAM · Full program", "note": note,
-                                               "registry": []}})
-    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+    from test_engine_meta import PAUSED
+    note = "```yaml\nprogram_interface:\n  schema_version: 1\n  sessions: []\n```\n"
+    install(monkeypatch, FakeRoom(
+        policy=envelope(data={"program": "[ap:FULL01]", "kind": "full", "policy": {}, "policy_coverage": "ok"}),
+        program=envelope(data={"program": "[ap:FULL01]", "kind": "full",
+                               "pause": {"in_force": True, "since": PAUSED, "by": "Dan",
+                                         "why": "coming back to it after the trial"}})))
     root = {"id": "root", "uuid": "root", "name": "[ap:FULL01] 🧰 PROGRAM · Full program", "note": note,
             "parent_id": "parent"}
 
@@ -543,15 +602,16 @@ HOST_UNREACHABLE = ("live sessions unclear: the Claude host does not answer (❌
                     "Claude host unavailable; Claude sessions UNKNOWN")
 
 
-def test_host_unreachable_recheck_keep_is_not_needs_a_fix_and_reads_retries_next_run(tmp_path):
+def test_typed_host_unreachable_recheck_keep_is_not_needs_a_fix_and_reads_retries_next_run(tmp_path):
     """Regression (12-05 FEJ9TL): a partial cut whose unmoved subtrees were kept only because a session host did not
     answer lands in Held on purpose with 'retries at the next run', never Needs a fix; mixed or unlogged keeps stay
-    Needs a fix."""
+    Needs a fix. The decision is the cut's typed recheck_kept_codes, never the English log."""
     kept_log = "\n".join(f"KEPT NOW (program): [ap:LOG{i:03}] Conductor log · {i} — {HOST_UNREACHABLE}" for i in range(2))
     cut_row = {"program": "[ap:FEJ9TL]", "title": "PROGRAM · Build Fable's Conductor cost plan", "outcome": "cut",
                "dock": "[ap:TSV7HW]", "moved": 10, "planned": 12, "moved_bytes": 3 * MIB, "tree_bytes": 32 * MIB,
                "eligible": 3 * MIB, "holds": [], "waiting": {"roots": 4, "bytes": 19 * MIB, "by": {"window": 4}},
-               "freeze_facts": {"work_days": ["2026-12-04"], "release": None, "live": []}, "log": kept_log}
+               "freeze_facts": {"work_days": ["2026-12-04"], "release": None, "live": []},
+               "recheck_kept_codes": ["host_unreachable"], "log": kept_log}
     groups = schedule.report_issues({"apply": True, "archives": [], "programs": [cut_row]}, grouped=True)
     assert groups["needs_a_fix"] == []
     assert any("cut 10 of 12 planned subtrees" in line and "retries at the next run" in line
@@ -561,27 +621,27 @@ def test_host_unreachable_recheck_keep_is_not_needs_a_fix_and_reads_retries_next
                                 tmp_path / "notice.json")
     assert text.startswith("Daily archive report") and "No faults need a repair" in text
 
-    # Mixed keep (one host hiccup, one verify changed) or missing log stays Needs a fix.
-    mixed = {**cut_row, "log": f"KEPT NOW (program): [ap:LOG001] x — {HOST_UNREACHABLE}\n"
-                               "KEPT NOW (program): [ap:LOG002] y — verify: changed"}
+    # Mixed typed keeps (one host hiccup, one other fault) or none typed at all stay Needs a fix.
+    mixed = {**cut_row, "recheck_kept_codes": ["host_unreachable", "verify_failed"]}
     assert any("cut 10 of 12" in line for line in schedule.report_issues(
         {"apply": True, "archives": [], "programs": [mixed]}, grouped=True)["needs_a_fix"])
-    unlogged = {**cut_row, "log": ""}
+    untyped = {**cut_row, "recheck_kept_codes": []}
     assert any("cut 10 of 12" in line for line in schedule.report_issues(
-        {"apply": True, "archives": [], "programs": [unlogged]}, grouped=True)["needs_a_fix"])
+        {"apply": True, "archives": [], "programs": [untyped]}, grouped=True)["needs_a_fix"])
 
 
-@pytest.mark.parametrize("hold, is_retry", [
-    ([HOST_UNREACHABLE], True),
-    (["live sessions unclear: the Antigravity host does not answer (EOF): its sessions are unclear"], True),
-    (["live sessions unclear: OpenCode sessions unreadable (timeout): its sessions are unclear"], True),
-    (["live sessions unclear: [ap:GONE01] resolves to no node (not found)"], False),
-    ([f"{HOST_UNREACHABLE}; [ap:GONE01] resolves to no node (not found)"], False),
-    ([HOST_UNREACHABLE, "the freeze register has 1 malformed lines"], False),
-    (["live sessions unclear: not read"], False),
+@pytest.mark.parametrize("kinds, is_retry", [
+    (["host_unreachable"], True),
+    (["host_unreachable", "host_unreachable"], True),
+    (["live_sessions_unclear"], False),
+    (["host_unreachable", "live_sessions_unclear"], False),
+    (["host_unreachable", "freeze_register_malformed"], False),
+    (["live_socket_unclear"], False),
 ])
-def test_plan_time_and_all_recheck_host_unreachable_holds_classify_without_masking_faults(hold, is_retry, tmp_path):
-    held = row("[ap:HICCUP]", holds=hold, size=10 * MIB, title="Program · Hiccup")
+def test_typed_host_unreachable_holds_classify_without_masking_faults(kinds, is_retry, tmp_path):
+    records = [alerts.hold_record(kind, f"typed detail {n}") for n, kind in enumerate(kinds)]
+    held = row("[ap:HICCUP]", holds=[r["detail"] for r in records], hold_records=records,
+               size=10 * MIB, title="Program · Hiccup")
     assert alerts.notice_class(held) == ("held_on_purpose" if is_retry else "needs_a_fix")
     line = alerts.program_issue(held)
     if is_retry:
@@ -592,10 +652,9 @@ def test_plan_time_and_all_recheck_host_unreachable_holds_classify_without_maski
     else:
         assert "Fix:" in line
 
-    if len(hold) == 1:
-        all_recheck = {**row("[ap:ALLKEP]", holds=["all planned frozen roots were kept by their recheck"], size=10 * MIB),
-                       "moved": 0, "planned": 1, "log": f"KEPT NOW (program): [ap:A] x — {hold[0]}"}
-        assert alerts.notice_class(all_recheck) == ("held_on_purpose" if is_retry else "needs_a_fix")
+    all_recheck = {**row("[ap:ALLKEP]", holds=["all planned frozen roots were kept by their recheck"], size=10 * MIB),
+                   "moved": 0, "planned": 1, "recheck_kept_codes": sorted(set(kinds))}
+    assert alerts.notice_class(all_recheck) == ("held_on_purpose" if is_retry else "needs_a_fix")
 
 
 def test_day_one_sweep_freeze_on_released_program_is_held_on_purpose():

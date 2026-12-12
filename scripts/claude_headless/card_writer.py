@@ -170,7 +170,7 @@ def _neon_context(ctx, record):
 #   id=opc@card_writer.claude_card,
 #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Publish Claude card/1 from stored settlement and consumed-input facts, preserving background waits, failed-launch provenance, the force-close latch and the public account/display/context facts. Carry exact generation release and previous checklists through Meta so Close reconciles without another host RPC.,
+#   comment=Publish Claude card/1 from stored settlement and consumed-input facts, preserving background waits, failed-launch provenance, the force-close latch and the public account/display/context facts. Carry exact generation release and previous checklists through Meta so Close reconciles without another host RPC. An incident the host could not persist is an additive incident_unpersisted fault, so its durability cut-hold reaches assessment diagnostics with no new host call.,
 # ]
 def claude_card(record, *, live):
     """``card/1`` for one Claude session record. ``live`` is the Catalog's live fields, ``(resident, settled_at,
@@ -216,6 +216,8 @@ def claude_card(record, *, live):
             'recovery': 'pending_recovery' in codes, 'native_idle': None, 'advisories': []}
     faults = ([{'code': 'infrastructure_error', 'detail': str(record['infrastructure_error'])}]
               if 'infrastructure_error' in codes else [])
+    if record.get('incident_unpersisted'):
+        faults.append({'code': 'incident_unpersisted', 'detail': 'host incident did not persist'})
     halt = record.get('quota_halt')
     if isinstance(halt, dict) and halt.get('generation') == generation:
         faults.append({'code': 'quota_halt', 'detail': {'generation': generation, 'status': halt.get('status')}})
@@ -341,7 +343,7 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Publish Neon card/1 from stored execution source and delivery facts, preserving own-turn, consumed-input, force-close, observation and schedule evidence; an absent process never reads a running turn and a non-admitted mid-turn exit of its own generation is named as a fault. Carry the public account with epoch and the stored context report bounded as evidence.,
+#   comment=Publish Neon card/1 from stored execution source and delivery facts, preserving own-turn, consumed-input, force-close, observation and schedule evidence; an absent process never reads a running turn and a non-admitted mid-turn exit of its own generation is named as a fault. Carry the public account with epoch and the stored context report bounded as evidence. A durability value that is neither absent nor verified is an uncertain_input fault even without a protocol reason.,
 # ]
 def neon_card(record, *, source, delivery=None, context=None):
     """Build Neon's ``card/1`` (§3.5, rev 2.6), never observe, reconcile or decide a phase.
@@ -498,8 +500,9 @@ def neon_card(record, *, source, delivery=None, context=None):
     if record.get('setup_complete') and not choices.get('verified'):
         faults.append({'code': 'choices_unverified',
                        'detail': choices.get('reason') or 'model/effort choices are not verified'})
-    if record.get('protocol_unknown_reason'):
-        faults.append({'code': 'uncertain_input', 'detail': record['protocol_unknown_reason']})
+    if record.get('protocol_unknown_reason') or record.get('durability') not in (None, 'verified'):
+        faults.append({'code': 'uncertain_input',
+                       'detail': record.get('protocol_unknown_reason') or f"durability={record.get('durability')!r}"})
     if delivery is None:
         unknown.append('delivery')
     else:

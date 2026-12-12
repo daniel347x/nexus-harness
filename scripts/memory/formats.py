@@ -16,7 +16,7 @@ import unicodedata
 
 import yaml
 
-from memory import ids  # the one Desk/Memory id codec (stdlib-only)
+from memory import ids, ids as memory_ids  # the one Desk/Memory id codec (stdlib-only)
 
 
 class FormatError(ValueError):

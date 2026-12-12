@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,6 +33,8 @@ MANAGER_ACTION = ("Fix only the Needs a fix section under Dan's standing ruling 
 NOTICE_BUDGET = 200_000  # oc_steer.ARCHIVE_CAP: the notice is never cropped below this (Dan's ruling [ap:32YZXP])
 NOTICE_SECTIONS = (("needs_a_fix", "Needs a fix"), ("held_on_purpose", "Held on purpose"),
                    ("waiting_on_dan", "Waiting on Dan's word"))
+NOTICE_KINDS = frozenset({"archive_daily", "workflowy_size"})
+LOCK_NAME = ".notices.lock"   # one permanent directory lock: created, never unlinked
 
 
 def schedule_dir():
@@ -54,6 +59,101 @@ def write_json(path, value):
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def utc_iso_from_mtime(path):
+    """One pre-W7 sidecar's clock, as the UTC instant the delivery fields carry."""
+    return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+# @beacon[
+#   id=oc-archive-schedule@notices_lock,
+#   slice_labels=opc-archive,opc-history,
+#   kind=ast,
+#   comment=The notices directory's ONE permanent flock (.notices.lock, created here and never unlinked): every notice writer, the ack stamp and oc_wfsize.prune serialize on this exact inode, and it is never held across Mail.send.,
+# ]
+@contextmanager
+def notices_lock(notices_dir):
+    """Hold the notices directory's one permanent lock; the file stays after the lock is released."""
+    notices_dir = Path(notices_dir)
+    notices_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = notices_dir / LOCK_NAME
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield lock_path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _mail_key(notice, path):
+    """The frozen Mail key of one notice: its name and its immutable semantic text, never its delivery block."""
+    digest = hashlib.sha256(notice_text(notice, path).encode("utf-8")).hexdigest()[:12]
+    return f"archive-notice:{Path(path).name}:{digest}"
+
+
+def _unlink_legacy_sidecars(path):
+    """Retire one notice's pre-W7 delivery sidecars; reads of them survive only for an untouched legacy file."""
+    for suffix in (".admitted", ".seen", ".dispatched"):
+        Path(path).with_suffix(suffix).unlink(missing_ok=True)
+
+
+def _legacy_delivery(path, key, doc):
+    """Absorb a pre-W7 notice's sidecars into the delivery block the upgraded file carries."""
+    delivery = {"mail_id": None, "mail_key": key, "committed_at": None, "acked_at": None}
+    admitted, seen = path.with_suffix(".admitted"), path.with_suffix(".seen")
+    if admitted.exists():
+        try:
+            row = read_json(admitted)
+        except (OSError, ValueError):
+            row = None
+        mail_id = row.get("mail_id") if isinstance(row, dict) else None
+        delivery["mail_id"] = mail_id or "legacy-admitted"
+        delivery["committed_at"] = utc_iso_from_mtime(admitted)
+    if seen.exists():
+        delivery["acked_at"] = utc_iso_from_mtime(seen)
+    elif doc.get("kind") == "workflowy_size" and not admitted.exists() and path.with_suffix(".dispatched").exists():
+        delivery["legacy_dispatched"] = True
+    return delivery
+
+
+# @beacon[
+#   id=oc-archive-schedule@write_notice,
+#   slice_labels=opc-archive,opc-history,
+#   kind=ast,
+#   comment=The one writer of a retained archive notice: stamps schema archive-notice/1, freezes the semantic Mail key over the notice's immutable fields, keeps an idempotent same-content rerun's delivery verbatim (absorbing pre-W7 .admitted/.seen/.dispatched), starts a fresh pending delivery for new content, and retires the legacy sidecars under the permanent notices lock.,
+# ]
+def write_notice(path, payload):
+    """Write or refresh one notice and its delivery key under the permanent directory lock."""
+    path = Path(path)
+    doc = dict(payload or {})
+    doc["schema"] = "archive-notice/1"
+    doc["notice_kind"] = doc.get("notice_kind") or (
+        "workflowy_size" if doc.get("kind") == "workflowy_size" else "archive_daily")
+    if doc["notice_kind"] not in NOTICE_KINDS:
+        raise ValueError(f"unregistered notice kind: {doc['notice_kind']!r}")
+    if doc["notice_kind"] == "archive_daily":
+        for field in ("groups", "sections"):
+            groups = doc.get(field) if isinstance(doc.get(field), dict) else {}
+            doc[field] = {section: list(groups.get(section) or ()) for section, _ in NOTICE_SECTIONS}
+    with notices_lock(path.parent):
+        new_key = _mail_key(doc, path)
+        existing = read_json(path) if path.is_file() else None
+        if isinstance(existing, dict):
+            delivery = existing.get("delivery")
+            old_key = delivery.get("mail_key") if isinstance(delivery, dict) else _mail_key(existing, path)
+            if old_key == new_key:  # an idempotent same-content rerun keeps its delivery state
+                doc["delivery"] = dict(delivery) if isinstance(delivery, dict) else _legacy_delivery(path, new_key, doc)
+                write_json(path, doc)
+                _unlink_legacy_sidecars(path)
+                return path
+        doc["delivery"] = {"mail_id": None, "mail_key": new_key, "committed_at": None, "acked_at": None}
+        write_json(path, doc)
+        _unlink_legacy_sidecars(path)
+    return path
 
 
 def sudo(*command, input_text=None):
@@ -250,22 +350,69 @@ def show_status(folder, now):
     return 0 if state["ok"] else 1
 
 
+# @beacon[
+#   id=oc-archive-schedule@pending,
+#   slice_labels=opc-archive,opc-mail,
+#   kind=ast,
+#   comment=Whether a notice still owes the Manager a Mail commit and no acknowledgement: a W7 notice answers from its delivery block alone (mail_id and acked_at both absent), an untouched pre-W7 file from its legacy .admitted/.seen sidecars.,
+# ]
 def pending(path):
+    """One generation-aware answer: a W7 delivery block is the sole authority, a legacy file keeps its sidecars."""
+    path = Path(path)
+    if not path.is_file():
+        return False
+    notice = read_json(path)
+    delivery = notice.get("delivery")
+    if isinstance(delivery, dict):
+        return delivery.get("mail_id") is None and delivery.get("acked_at") is None
     return not (path.with_suffix(".admitted").exists() or path.with_suffix(".seen").exists())
 
 
+def _stamp_ack(current, path):
+    """Mark one notice read in its delivery block, absorbing a pre-W7 .admitted id, under the writer's lock."""
+    delivery = dict(current.get("delivery") or {})
+    if not delivery:
+        delivery = {"mail_id": None, "mail_key": _mail_key(current, path), "committed_at": None, "acked_at": None}
+        admitted = path.with_suffix(".admitted")
+        if admitted.exists():
+            try:
+                row = read_json(admitted)
+            except (OSError, ValueError):
+                row = None
+            if isinstance(row, dict) and row.get("mail_id"):
+                delivery["mail_id"] = row["mail_id"]
+    delivery.pop("legacy_dispatched", None)
+    delivery["acked_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    current["schema"] = "archive-notice/1"
+    current["delivery"] = delivery
+
+
+def ack_notice(path):
+    """Acknowledge one notice file under the permanent lock; a missing file is a clean no-op."""
+    path = Path(path)
+    with notices_lock(path.parent):
+        if not path.is_file():
+            return 0
+        current = read_json(path)
+        _stamp_ack(current, path)
+        write_json(path, current)
+        _unlink_legacy_sidecars(path)
+    return 0
+
+
 def show_pending(folder):
+    """Print every undelivered or unacknowledged notice; displaying a size notice is its acknowledgement."""
     for path in sorted((folder / "notices").glob("*.json")):
-        if pending(path):
-            notice = read_json(path)
-            print(notice_text(notice, path))
-            if notice.get("kind") == "workflowy_size":
-                # Display is this notice's delivery to the next Manager. There
-                # is no acknowledgement task, and it is not shown again.
-                path.with_suffix(".seen").touch()
-                print()
-            else:
-                print(f"After reading this report: oc.sh archive_schedule --ack {notice['day']}\n")
+        if not pending(path):
+            continue
+        notice = read_json(path)
+        print(notice_text(notice, path))
+        if notice.get("kind") == "workflowy_size":
+            # Display is this notice's delivery to the next Manager: there is no acknowledgement task.
+            ack_notice(path)
+            print()
+        else:
+            print(f"After reading this report: oc.sh archive_schedule --ack {notice['day']}\n")
     return 0
 
 
@@ -318,52 +465,105 @@ def local_duty(state):
     primary_labels = {label for conv in state["conversations"].values() for label in conv["numbers"] if label.isdigit()}
     if not primary_labels or number != max(primary_labels, key=int):
         return state
-    print(f"Workflowy directory unavailable; using the local primary stamp and matching Manager conversation: {number}.")
+    print(f"Workflowy directory unavailable; using Room's primary holder and matching Manager conversation: {number}.")
     return oc_managers.assemble((int(number), {}), [], state["conversations"], state["reads"], state["caller"],
                                 notes=state["notes"], inbox=state["inbox_agent"])
+
+
+# @beacon[
+#   id=oc-archive-schedule@commit_notice_to_mail,
+#   slice_labels=opc-archive,opc-mail,
+#   kind=ast,
+#   comment=The ONE notice commit: under the permanent notices lock it reads the notice and freezes its key, releases the lock, then Mail.send (sender=archive, author_kind=system_notice, kind=notice, when=now, wake_landed=False, exit 75 while Mail is not live) and re-acquires the lock for a Phase C mail_key CAS that preserves a concurrent ack, refuses to clobber a same-day replacement and never resurrects a pruned file. A legacy-dispatched size notice returns 1 without sending.,
+# ]
+def commit_notice_to_mail(path):
+    """Commit one retained notice to the Manager's Mail: Phase A under the lock, Phase B bare, Phase C under it."""
+    path = Path(path)
+    with notices_lock(path.parent):
+        if not path.is_file() or not pending(path):
+            return 0
+        notice = read_json(path)
+        delivery = notice.get("delivery") if isinstance(notice.get("delivery"), dict) else None
+        legacy_dispatched = (delivery.get("legacy_dispatched") is True if delivery is not None else None)
+        if legacy_dispatched is None:
+            legacy_dispatched = path.with_suffix(".dispatched").exists() and not (
+                path.with_suffix(".admitted").exists() or path.with_suffix(".seen").exists())
+        if notice.get("kind") == "workflowy_size" and legacy_dispatched:
+            return 1  # sent before W7: a lost reply never permits a second send; displaying it acknowledges it
+        sent_key = (delivery or {}).get("mail_key") or _mail_key(notice, path)
+        text = notice_text(notice, path)
+    from engine.msg import Mail, MailNotLive
+    from engine.seats import Seats
+    from engine.store import Store
+
+    store = Store.open()  # never inside notices_lock: SQLite must not wait on the notice directory
+    try:
+        Mail.ensure(store)
+        mail = Mail(store, Seats(store))
+        mail.require_live()
+        row = mail.send(key=sent_key, kind="notice", when="now", sender="archive", recipient="manager", body=text,
+                        authority="system", sender_actor="archive", sender_class="system",
+                        author_kind="system_notice", wake_landed=False)
+    except MailNotLive:
+        print("NOT LIVE: Mail cutover_state is not live; the archive notice is retained (exit 75).", file=sys.stderr)
+        return 75
+    finally:
+        store.close()
+    mail_id = f"M-{row['id']}"
+    with notices_lock(path.parent):
+        if not path.is_file():
+            return 0  # pruned while sending: never resurrected
+        current = read_json(path)
+        delivery = current.get("delivery") if isinstance(current.get("delivery"), dict) else None
+        current_key = (delivery or {}).get("mail_key") or _mail_key(current, path)
+        if current_key != sent_key:
+            return 0  # a same-day replacement keeps its own pending commit
+        merged = dict(current.get("delivery") or {})
+        acked_at = merged.get("acked_at")
+        merged["mail_id"] = mail_id
+        merged["mail_key"] = sent_key
+        merged["committed_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        merged["acked_at"] = acked_at
+        merged.pop("legacy_dispatched", None)
+        current["schema"] = "archive-notice/1"
+        current["delivery"] = merged
+        write_json(path, current)
+        _unlink_legacy_sidecars(path)
+    print(f"✅ pending: {mail_id} → manager · notice · now · committed to Mail")
+    return 0
+
+
+# @beacon[
+#   id=oc-archive-schedule@retry_pending_notices,
+#   slice_labels=opc-archive,opc-mail,
+#   kind=ast,
+#   comment=Commit every notice that still owes the Manager, at the top of every --apply tick and for --deliver-pending; one notice's failure never stops the others, the last non-zero code is returned.,
+# ]
+def retry_pending_notices(folder):
+    """Commit every pending notice under one notices folder; 0 only when all of them committed or were skipped."""
+    code = 0
+    for path in sorted((folder / "notices").glob("*.json")):
+        if not pending(path):
+            continue
+        try:
+            result = commit_notice_to_mail(path)
+        except Exception as error:  # noqa: BLE001 — the next notice still gets its commit
+            print(f"Archive notice {path} could not be committed: {error}", file=sys.stderr)
+            result = 1
+        if result:
+            code = result
+    return code
 
 
 # @beacon[
 #   id=oc-archive-schedule@deliver_notice,
 #   slice_labels=opc-archive,opc-mail,
 #   kind=ast,
-#   comment=Commit one retained archive notice to the Manager through Mail.send behind Mail.require_live (exit 75 pre-cutover), with kind=notice, when=now and wake_landed=False; the .admitted receipt carries the Mail id/state, a size notice also writes .dispatched, and a pending path returns 1. No native send, duty resolver or Workflowy capture runs here.,
+#   comment=One retained archive notice committed through the shared commit_notice_to_mail; the coroutine shape is kept for its callers, which may also use the sync commit directly.,
 # ]
 async def deliver_notice(path):
-    """Commit one retained archive notice to the Manager through Mail. Size notices use the local directory and never write Workflowy."""
-    import hashlib
-
-    from engine.msg import Mail, MailNotLive
-    from engine.seats import Seats
-    from engine.store import Store
-
-    if not pending(path):
-        return 0
-    notice = read_json(path)
-    size_notice = notice.get("kind") == "workflowy_size"
-    if size_notice and path.with_suffix(".dispatched").exists():
-        return 1  # A lost reply is not permission to send the same notice twice; --pending still shows it.
-    text = notice_text(notice, path)
-    store = Store.open()
-    try:
-        Mail.ensure(store)
-        mail = Mail(store, Seats(store))
-        mail.require_live()
-        sha12 = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
-        row = mail.send(key=f"archive-notice:{path.name}:{sha12}", kind="notice", when="now", sender="engine",
-                        recipient="manager", body=text, authority="system", sender_actor="engine",
-                        sender_class="system", author_kind="system_notice", wake_landed=False)
-        receipt = {"mail_id": f"M-{row['id']}", "id": row["id"], "state": row["state"]}
-        write_json(path.with_suffix(".admitted"), receipt)
-        if size_notice:
-            write_json(path.with_suffix(".dispatched"), receipt)
-        print(f"✅ pending: {receipt['mail_id']} → manager · notice · now · committed to Mail")
-        return 1 if pending(path) else 0
-    except MailNotLive:
-        print("NOT LIVE: Mail cutover_state is not live; the archive notice is retained (exit 75).", file=sys.stderr)
-        return 75
-    finally:
-        store.close()
+    """Commit one retained archive notice through the shared Mail commit."""
+    return commit_notice_to_mail(path)
 
 
 # @beacon[
@@ -382,10 +582,13 @@ def start_size_check(folder):
 #   id=oc-archive-schedule@scheduled_run,
 #   slice_labels=opc-basic,opc-history,opc-archive,
 #   kind=ast,
-#   comment=The timer's one run (archive_schedule --apply): claim today's 19:00 UTC slot in slot.json (missed slots are reported, never caught up), start the detached Workflowy size child, then run archive_daily --apply --sweep-apply --json and read its receipt. Classify every held, failed or still-large program into the notice sections and deliver the notice to the Manager; a clean run stays silent. The size child never changes the archive's exit code.,
+#   comment=The timer's one run (archive_schedule --apply): first commit every notice that still owes the Manager (retry_pending_notices, whatever the slot says), then claim today's 19:00 UTC slot in slot.json (missed slots are reported, never caught up), start the detached Workflowy size child, run archive_daily --apply --sweep-apply --json and read its receipt. Classify every held, failed or still-large program into the notice sections, write the notice under the permanent lock and commit it through the shared Mail send; a clean run stays silent. The size child never changes the archive's exit code.,
 # ]
 def scheduled_run(folder, now):
     """Run the current slot only and persist the classified notice; a killed run retains its attempted date."""
+    waiting = retry_pending_notices(folder)  # every tick retries what still owes the Manager, before any slot check
+    if waiting:
+        print(f"An archive notice is still waiting for the Manager ({folder / 'notices'})", file=sys.stderr, flush=True)
     state_path = folder / "slot.json"
     today = now.date()
     state = read_json(state_path) if state_path.exists() else {"next_due": today.isoformat()}
@@ -436,14 +639,16 @@ def scheduled_run(folder, now):
     # `groups` owns classification; keep the old flat field for existing local notice readers.
     issues = [line for key, _ in NOTICE_SECTIONS for line in groups[key]]
     if issues:
-        write_json(path, {"day": today.isoformat(), "receipt": str(receipt) if receipt else None,
-                          "summary": summary, "groups": groups, "issues": issues})
+        write_notice(path, {"notice_kind": "archive_daily", "day": today.isoformat(),
+                            "receipt": str(receipt) if receipt else None, "summary": summary,
+                            "sections": {key: list(groups[key]) for key, _ in NOTICE_SECTIONS},
+                            "groups": {key: list(groups[key]) for key, _ in NOTICE_SECTIONS}, "issues": issues})
     write_json(state_path, {"next_due": state["next_due"]})
     if issues:
         print(f"Archive notice: {path}", flush=True)
         try:
-            subprocess.run(["/bin/bash", str(LAUNCHER), "archive_schedule", "--deliver", str(today)], timeout=240)
-        except (OSError, subprocess.TimeoutExpired) as error:
+            commit_notice_to_mail(path)
+        except Exception as error:  # noqa: BLE001 — the notice stays local and pending for the next tick
             print(f"Archive notice delivery did not finish: {error}", file=sys.stderr)
         if pending(path):
             print(f"Archive notice is waiting for the next Manager: {path}", file=sys.stderr)
@@ -454,7 +659,7 @@ def scheduled_run(folder, now):
 #   id=oc-archive-schedule@main,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Install the system units, run the archive slot with its independent size child or preview, report archive health and read pending notices. Archive notices keep their acknowledgement command; a retained size notice clears on display without acknowledgement and delivers through a local-only Manager directory.,
+#   comment=Install the system units, run the archive slot with its independent size child or preview, commit or retry waiting notices, report archive health and read pending notices. Archive notices keep their acknowledgement command; a retained size notice clears on display without acknowledgement. Every mode that commits a notice goes through the one shared Mail commit.,
 # ]
 def main(argv=None):
     """Dispatch installation, a dry run, the systemd service's apply or local Manager notice operations."""
@@ -471,6 +676,8 @@ def main(argv=None):
     mode.add_argument("--ack", type=date.fromisoformat, metavar="YYYY-MM-DD", help="mark a retained notice read")
     mode.add_argument("--deliver", type=date.fromisoformat, help=argparse.SUPPRESS)
     mode.add_argument("--deliver-size", type=Path, help=argparse.SUPPRESS)
+    mode.add_argument("--deliver-pending", action="store_true",
+                      help="commit every retained notice that still owes the Manager")
     args = parser.parse_args(argv)
     folder, now = schedule_dir(), datetime.now(timezone.utc)
     try:
@@ -484,12 +691,10 @@ def main(argv=None):
             return show_repair(folder, args.repair)
         if args.pending:
             return show_pending(folder)
+        if args.deliver_pending:
+            return retry_pending_notices(folder)
         if args.ack:
-            path = notice_path(folder, args.ack)
-            if not path.is_file():
-                raise ValueError(f"no archive notice for {args.ack}")
-            path.with_suffix(".seen").touch()
-            return 0
+            return ack_notice(notice_path(folder, args.ack))
         if args.deliver:
             return asyncio.run(deliver_notice(notice_path(folder, args.deliver)))
         if args.deliver_size:

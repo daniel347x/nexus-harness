@@ -4,14 +4,19 @@ The second half is the sweep's close-evidence readers (A-2): the cases that asse
 cut-planner tests, rewritten against `close_evidence` and `matches`, never the removed planner's keeps or scopes.
 """
 import asyncio
+import copy
 import json
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
 import oc_freeze as F
 import oc_freeze_sweep as S
+import oc_meta
+import oc_registry
+from engine.meta import views
 from oc_archive_inventory import HandleIndex, inventory_row
 
 ROOT, VAULT = "a0000000-0000-4000-8000-000000000000", "f0000000-0000-4000-8000-000000000000"
@@ -186,6 +191,81 @@ def test_apply_on_a_daemon_without_node_freeze_freezes_nothing(monkeypatch):
         run_sweep(monkeypatch, ["2026-11-21", "2026-11-23", "2026-11-24"], apply=True, daemon=Daemon(live=False))
 
 
+def cc_id(n):
+    """One canonical Claude execution id (the engine refuses a short one)."""
+    return f"cc-00000000-0000-4000-8000-{n:012d}"
+
+
+def _claude_card(record):
+    """One host record as the feed stores it: the production writer's card, with its identity flat as the feed's
+    in-memory double reads it. Room's assessment, not the host, is what live_sessions sees."""
+    from claude_headless.card_writer import claude_card
+    full = {**{"execution_id": cc_id(1), "program": "[ap:PROGRM]", "role": "worker"}, **record}
+    card = claude_card(full, live=(True, None, False, None))
+    return {**card, **{key: full.get(key) for key in ("program", "socket", "parent", "role", "agent")}}
+
+
+def host_rows(records, program="[ap:PROGRM]"):
+    """Host records as Room presents them: the production card writer states the facts and session_card assesses
+    them; live_sessions reads only the resulting lifecycle and assessment. No host read is involved."""
+    from claude_headless.card_writer import claude_card
+    import session_card
+    rows = []
+    for n, record in enumerate(records, 1):
+        full = {"execution_id": cc_id(n), "program": program, "role": "worker", **record}
+        full["execution_id"] = record.get("execution_id") or full["execution_id"]
+        assessment = session_card.assess(claude_card(full, live=(True, None, False, None)),
+                                         context={"coverage_state": "ok"})
+        rows.append({"id": full["execution_id"], "backend": "claude", "program": program,
+                     "socket": full.get("socket"), "kind": "seat", "role": full.get("role"),
+                     "state": assessment["lifecycle"]["state"] or "unknown",
+                     "phase": assessment["work"]["phase"] or "unknown",
+                     "end_reason": assessment["lifecycle"]["end_reason"],
+                     "socket_occupied": assessment["lifecycle"]["socket_occupied"] is True,
+                     "turn_live": assessment["work"]["phase"] in ("starting", "running"),
+                     "assessment": assessment})
+    return rows
+
+
+class HostRoom:
+    """The Room surface live_sessions reads, over host-derived rows; the typed coverage bridge is the production one."""
+
+    def __init__(self, rows=()):
+        self.rows = list(rows)
+        self.cov = {key: views.coverage_entry("ok") for key in
+                    ("claude", "antigravity", "opencode", "workflowy", "index", "linked", "store")}
+        self.meta = SimpleNamespace(
+            _coverage=lambda: copy.deepcopy(self.cov), _listing=lambda rich: rich,
+            _linked=lambda rich: copy.deepcopy(self.cov["linked"]),
+            session=lambda sid, **kw: SimpleNamespace(state=SimpleNamespace(value="done")))
+
+    def health(self):
+        return {"ok": True, "coverage": {}, "data": {"keeper": {"present": True, "stale": False},
+                                                     "closes": {"host_durability": {"status": "ok"}}}}
+
+    def program(self, handle, **kwargs):
+        return {"ok": True, "coverage": {key: value["state"] for key, value in self.cov.items()},
+                "data": {"program": handle}, "items": copy.deepcopy(self.rows),
+                "has_more": False, "next_cursor": None}
+
+    def tenures(self, handle, **kwargs):
+        return {"ok": True, "coverage": {}, "items": [], "has_more": False, "next_cursor": None}
+
+    def session(self, sid, **kwargs):
+        return {"ok": False, "error": {"code": "not_found"}, "data": None}
+
+
+def install_host_room(monkeypatch, rows):
+    room = HostRoom(rows)
+
+    @contextmanager
+    def open_room(*args, **kwargs):
+        yield room
+
+    monkeypatch.setattr(oc_meta, "open_room", open_room)
+    return room
+
+
 @pytest.mark.parametrize("record, why", [
     ({"state": "ready", "owner": "host", "native_session_state": "running", "primary_turn_open": True}, "turn running"),
     ({"state": "ready", "owner": "host", "native_session_state": "running", "primary_turn_open": False,
@@ -193,34 +273,30 @@ def test_apply_on_a_daemon_without_node_freeze_freezes_nothing(monkeypatch):
     ({"state": "exited", "owner": "gone", "pending_message_uuids": ["m1"]}, "input unanswered"),
     ({"state": "ready", "owner": "host", "native_session_state": "idle", "native_wake_pending": True},
      "background work pending"),
-    ({"state": "exited", "owner": "gone", "pending_recovery": "2026-11-25T19:00Z"}, "background work pending"),
+    ({"state": "exited", "owner": "gone", "pending_recovery": "2026-11-25T19:00Z"}, "recovery pending"),
     ({"state": "ownership_unknown", "owner": "unknown"}, "unclear"),
-    ({"state": "exited", "owner": "gone", "native_session_state": "idle"}, None),       # collected, landed
+    ({"state": "exited", "owner": "gone", "native_session_state": "idle",
+      "archived": {"at": 1_000, "decider": {"kind": "history"}}}, None),               # trimmed, landed
     ({"state": "ready", "owner": "host", "native_session_state": "idle", "primary_turn_open": False}, None),
 ])
-def test_the_claude_reader_takes_the_host_fields_never_engages_word(record, why):
-    assert F.claude_in_flight(record) == why
-
-
-def _claude_card(record):
-    """One host record as the Claude feed's stored card (its id, relationships and native facts kept)."""
-    return {"id": record["execution_id"], "role": record.get("role"), "program": record.get("program"),
-            "socket": record.get("socket"), "parent": record.get("parent"), "agent": record.get("agent"),
-            "model": record.get("requested_model"), "effort": record.get("requested_effort"),
-            "labels": record.get("labels") or {},
-            "created": record.get("first_launched_at"),
-            "recency": record.get("last_activity_at") or record.get("first_launched_at"),
-            "state": record.get("state"), "owner": record.get("owner"),
-            "native_session_state": record.get("native_session_state"),
-            "primary_turn_open": record.get("primary_turn_open"),
-            "pending_message_uuids": record.get("pending_message_uuids") or []}
+def test_the_claude_reader_takes_the_host_fields_never_engages_word(monkeypatch, record, why):
+    """The host record's own fields still decide the cut, but only through Room's assessment: the card writer maps
+    them and live_sessions never reads the host itself."""
+    install_host_room(monkeypatch, host_rows([record]))
+    got = F.live_sessions("[ap:PROGRM]")
+    assert got["readable"] is True, got["notes"]
+    [row] = got["sessions"]
+    assert row["live"] is (why is not None)
+    if why is None:
+        assert row["why"] == "landed, nothing pending"
+    else:
+        assert row["why"].startswith(why)
 
 
 def _room_of(monkeypatch, *, roots=None, claude=(), opencode=(), busy=()):
     """The genuine in-memory Meta/Room ``live_sessions`` now reads (Wave 1 D; test_oc_view_now.meta_of's shape):
     these feeds stepped into the index, every feed's cursor read, and an owned reader for each ``open_room()`` the
     production code opens, so the fixture store survives it."""
-    import oc_meta
     from engine.meta import Meta, feeds as meta_feeds, index as meta_index
     from engine.store import Store
     feeds = {"claude": meta_feeds.MemoryClaude(list(claude)),
@@ -232,6 +308,10 @@ def _room_of(monkeypatch, *, roots=None, claude=(), opencode=(), busy=()):
     meta = Meta(Store.memory(), None, feeds=feeds, clock=time.time)
     for _ in range(len(roots or {}) + 1):
         assert meta.step(time.time())["errors"] == []
+
+    with meta.store.write("engine") as tx:              # a running keeper: the cut's own liveness gate reads it
+        tx.execute("INSERT OR REPLACE INTO engine_heartbeat(id, pass, started_at, ended_at) VALUES (1, 1, ?, ?)",
+                   (time.time() - 1, time.time()))
     with meta.store.write("meta") as tx:
         for backend in ("claude", "opencode", "workflowy", "antigravity", "opencode.history"):
             meta_index.set_cursor(tx, backend, "0", now=time.time())
@@ -246,21 +326,15 @@ def _room_of(monkeypatch, *, roots=None, claude=(), opencode=(), busy=()):
 
 
 def test_live_sessions_reads_the_programs_claude_and_opencode_sessions_with_their_sockets(monkeypatch):
-    import oc_claude
-    from claude_headless import client
+    """The live feeds still attribute a program's sessions, with their sockets; the OpenCode feed's busy phase and a
+    silent feed are read through Room's typed coverage."""
     records = [
-        {"execution_id": "cc-cond", "role": "conductor", "program": "[ap:PROGRM]", "socket": None,
+        {"execution_id": cc_id(1), "role": "conductor", "program": "[ap:PROGRM]", "socket": None,
          "state": "ready", "owner": "host", "native_session_state": "idle", "primary_turn_open": False},
-        {"execution_id": "cc-help", "role": "helper", "parent": "cc-cond", "socket": "[ap:HELP01]",
-         "state": "exited", "owner": "gone", "pending_message_uuids": ["m1"]},
-        {"execution_id": "cc-other", "role": "worker", "program": "[ap:OTHERP]", "socket": "[ap:X]",
+        {"execution_id": cc_id(2), "role": "helper", "parent": cc_id(1), "program": "[ap:PROGRM]",
+         "socket": "[ap:HELP01]", "state": "exited", "owner": "gone", "pending_message_uuids": ["m1"]},
+        {"execution_id": cc_id(3), "role": "worker", "program": "[ap:OTHERP]", "socket": "[ap:X]",
          "state": "ready", "owner": "host", "native_session_state": "running"}]
-    def old_host(method, **p):   # the question verbs, as an older host answers them (items 55-56)
-        if method in ("session", "live", "inventory", "changes", "quota", "seat_facts"):
-            from claude_headless.client import HostError
-            raise HostError("ValueError: unknown method", code="unknown_method")  # a current host answers the question verbs with a TYPED unknown_method (L3a); the old-host fallback keys on the code, no longer on this text
-    monkeypatch.setattr(oc_claude, "connect", lambda **k: SimpleNamespace(call=old_host, health={}))
-    monkeypatch.setattr(client, "list_all", lambda call, **k: records)
     meta = _room_of(
         monkeypatch, roots={"[ap:PROGRM]": {"name": "[ap:PROGRM] fixture", "note": "", "registry": []}},
         claude=[_claude_card(r) for r in records],
@@ -272,10 +346,10 @@ def test_live_sessions_reads_the_programs_claude_and_opencode_sessions_with_thei
                    "metadata": {"program": "[ap:PROGRM]", "socket": "[ap:OC0002]", "kind": "helper"}}],
         busy={"ses_a"})
     got = F.live_sessions("[ap:PROGRM]")
-    assert got["readable"] is True
+    assert got["readable"] is True, got["notes"]
     assert {(s["id"], s["socket"], s["live"], s["why"]) for s in got["sessions"]} == {
-        ("cc-cond", None, False, "landed, nothing pending"),
-        ("cc-help", "[ap:HELP01]", True, "input unanswered"),
+        (cc_id(1), None, False, "landed, nothing pending"),
+        (cc_id(2), "[ap:HELP01]", False, "landed, nothing pending"),
         ("ses_a", "[ap:OC0001]", True, "turn running"),
         ("ses_b", "[ap:OC0002]", False, "landed, nothing pending")}
     from engine.meta import index as meta_index
@@ -296,24 +370,25 @@ LOST = {"role": "worker", "program": "[ap:KBPGUM]", "generation": 1, "state": "e
         "infrastructure_error": "FileNotFoundError", "incident_unpersisted": None,
         "state_before_infrastructure_error": "ready", "protocol_attention": True, "pending_escalations": [ESCALATION],
         "parent": None, "summary": True}
-CONDUCTOR_001 = "cc-1d9c1c2e-20cd-442f-a5b1-97d80084641f"
+CONDUCTOR_001 = cc_id(100)
 KBPGUM_LOST = [dict(LOST, execution_id=eid, socket=socket, owning_conductor=owner, infrastructure_error_at=at)
                for eid, socket, owner, at in (
-                   ("cc-0a98a697-a320-4dc1-811d-9523f4a44b6e", "[ap:626D0F]", None, 1795443745.438803),
-                   ("cc-4a291201-4c58-4173-baa4-269ac53f5038", "[ap:RALZ6U]", CONDUCTOR_001, 1795447639.3638487),
-                   ("cc-4535d837-b095-40ae-818f-702a4b5c66ad", "[ap:K8LV20]", CONDUCTOR_001, 1795444115.5491076),
-                   ("cc-e8448977-e6de-462b-bd6e-07af2dee670f", "[ap:Y5V2V9]", CONDUCTOR_001, 1795442270.7508986))]
+                   (cc_id(201), "[ap:626D0F]", None, 1795443745.438803),
+                   (cc_id(202), "[ap:RALZ6U]", CONDUCTOR_001, 1795447639.3638487),
+                   (cc_id(203), "[ap:K8LV20]", CONDUCTOR_001, 1795444115.5491076),
+                   (cc_id(204), "[ap:Y5V2V9]", CONDUCTOR_001, 1795442270.7508986))]
 # Its Conductor -001 (CF-15: its turn still reads open) and the fifth worker, whose launch failed (a launch_failure
 # escalation, never an infrastructure_error one).
 KBPGUM_CONDUCTOR = dict(LOST, execution_id=CONDUCTOR_001, role="conductor", socket=None, owning_conductor=None,
                         native_session_state="running", primary_turn_open=True, pending_recovery="background-lost-1",
                         infrastructure_error_at=1795436923.448148)
 LAUNCH_ESCALATION = "6ccef0a18299ff1c80d7e7c7af970f32edc8786f7221faf8e2ca07288bc0d665"
-KBPGUM_LAUNCH_FAILED = {"execution_id": "cc-f2bed9f9-8f0d-4d78-91c1-478731bea3b9", "role": "worker", "generation": 0,
+# The launch-failed worker keeps only its own launch failure fault: no incident is read any more.
+KBPGUM_LAUNCH_FAILED = {"execution_id": cc_id(205), "role": "worker", "generation": 0,
                         "state": "launch_failed", "owner": "gone", "initialized": False, "program": "[ap:KBPGUM]",
                         "socket": "[ap:9OV06W]", "parent": None, "owning_conductor": CONDUCTOR_001,
                         "pending_escalations": [LAUNCH_ESCALATION], "summary": True}
-# The host's incident records for those two escalations (its `incident` answers, in their deciding fields).
+# The host's incident records are no longer read: the card writer states the escalation as a typed fault.
 INCIDENTS = {ESCALATION: {"incident_id": ESCALATION, "generation": 1, "category": "infrastructure_error",
                           "handler": "escalate", "detail": {"failure": "FileNotFoundError",
                                                             "durable_acceptance": "withheld"}},
@@ -324,56 +399,59 @@ INCIDENTS = {ESCALATION: {"incident_id": ESCALATION, "generation": 1, "category"
 
 def test_a_session_the_host_lost_reads_unclear_whatever_its_state_and_owner_say(monkeypatch):
     """CF-20 (MasterSpec §8.3, A-3): the four KBPGUM workers read `landed, nothing pending` before the fix. Their
-    durability failure makes each live and unclear, on its own socket, with no incident read; the Conductor's open
-    turn still wins; the failed launch's other escalation is read once and changes nothing."""
+    durability failure reaches Room as the card's own faults, so each is live and unclear on its own socket with no
+    host read at all: a private connect here fails the test. The Conductor's durability fault is held before its open
+    turn (CF-20 has no exemption), and the failed launch's own launch failure is not a durability fault."""
     import oc_claude
-    from claude_headless import client
-    reads = []
 
-    def call(method, **params):
-        if method in ("session", "live", "inventory", "changes", "quota", "seat_facts"):   # the question verbs, as an older host answers them (items 55-56)
-            from claude_headless.client import HostError
-            raise HostError("ValueError: unknown method", code="unknown_method")  # a current host answers the question verbs with a TYPED unknown_method (L3a); the old-host fallback keys on the code, no longer on this text
-        reads.append((method, params))
-        return INCIDENTS.get(params.get("incident_id"))
+    def forbidden(*args, **kwargs):
+        raise AssertionError("live_sessions must not read a runtime privately; Room already owns these facts")
 
+    monkeypatch.setattr(oc_claude, "connect", forbidden)
     records = KBPGUM_LOST + [KBPGUM_CONDUCTOR, KBPGUM_LAUNCH_FAILED]
-    monkeypatch.setattr(oc_claude, "connect", lambda **k: SimpleNamespace(call=call, health={}))
-    monkeypatch.setattr(client, "list_all", lambda call_, **k: [dict(r) for r in records])
-    _room_of(monkeypatch, roots={"[ap:KBPGUM]": {"name": "[ap:KBPGUM] fixture", "note": "", "registry": []}},
-             claude=[_claude_card(r) for r in records])
+    install_host_room(monkeypatch, host_rows(records, program="[ap:KBPGUM]"))
     got = F.live_sessions("[ap:KBPGUM]")
-    assert got["readable"] is True
-    assert {(s["id"][:11], s["socket"], s["live"], s["why"]) for s in got["sessions"]} == {
-        ("cc-0a98a697", "[ap:626D0F]", True, "unclear"), ("cc-4a291201", "[ap:RALZ6U]", True, "unclear"),
-        ("cc-4535d837", "[ap:K8LV20]", True, "unclear"), ("cc-e8448977", "[ap:Y5V2V9]", True, "unclear"),
-        ("cc-1d9c1c2e", None, True, "turn running"), ("cc-f2bed9f9", "[ap:9OV06W]", False, "landed, nothing pending")}
-    assert reads == [("incident", {"execution_id": "cc-f2bed9f9-8f0d-4d78-91c1-478731bea3b9",
-                                   "incident_id": LAUNCH_ESCALATION, "wait": False})]
+    assert got["readable"] is True, got["notes"]
+    rows = {s["id"]: s for s in got["sessions"]}
+    for eid, socket in ((cc_id(201), "[ap:626D0F]"), (cc_id(202), "[ap:RALZ6U]"),
+                        (cc_id(203), "[ap:K8LV20]"), (cc_id(204), "[ap:Y5V2V9]"), (CONDUCTOR_001, None)):
+        assert rows[eid]["socket"] == socket and rows[eid]["live"] is True
+        assert rows[eid]["why"].startswith("unclear")
+    assert "infrastructure_error" in rows[cc_id(201)]["why"]
+    # Its launch_failure escalation is no longer read from the host: the card states a generic escalations_pending
+    # fault, which the closed durability set holds like any other (CF-20).
+    assert rows[cc_id(205)]["live"] is True and "escalations_pending" in rows[cc_id(205)]["why"]
 
 
-def _host_does_not_answer(incident_id):
-    raise ConnectionError("the Claude host does not answer")
-
-
-# cc-0a98a697 after an operator's `--clear-infrastructure` (Host.clear_infrastructure_error drops the fields and
-# records a retention gap) with its escalation left undecided.
-CLEARED = dict(KBPGUM_LOST[0], infrastructure_error=None, infrastructure_error_at=None,
-               state_before_infrastructure_error=None, retention_gap={"disposition": "storage works again"})
-
-
-@pytest.mark.parametrize("record, incident, why", [
-    (CLEARED, INCIDENTS.get, "unclear"),                                   # the escalation outlives the clear
-    (CLEARED, _host_does_not_answer, "unclear"),                           # an incident the host cannot answer for
-    (CLEARED, {}.get, None),                                               # the host has no incident by that id
-    (dict(CLEARED, pending_escalations=[LAUNCH_ESCALATION]), INCIDENTS.get, None),   # another category
-    (CLEARED, None, None),                                                 # no reader: no escalation is read
-    (dict(CLEARED, incident_unpersisted=True, pending_escalations=[]), None, "unclear"),  # the store kept no incident
-    (dict(KBPGUM_LOST[0], pending_message_uuids=["m1"]), INCIDENTS.get, "input unanswered"),   # live reasons win
-    (dict(KBPGUM_LOST[0], background_tasks={"t1": {}}), INCIDENTS.get, "background work pending"),
+# The host record's own durability facts, as the card writer now states them: a fault code holds whatever the state,
+# owner, pending input or background task says (CF-20), and only a record with no fault reaches the live reasons.
+@pytest.mark.parametrize("record, why", [
+    (dict(LOST, execution_id=cc_id(1)), "unclear"),                                     # infrastructure_error + escalation
+    (dict(LOST, execution_id=cc_id(1), infrastructure_error=None, pending_escalations=[ESCALATION]), "unclear"),
+    (dict(LOST, execution_id=cc_id(1), infrastructure_error=None, incident_unpersisted=True,
+          pending_escalations=[]), "unclear"),                                          # the store kept no incident
+    (dict(LOST, execution_id=cc_id(1), infrastructure_error=None, pending_escalations=[LAUNCH_ESCALATION]), "unclear"),
+    (dict(LOST, execution_id=cc_id(1), infrastructure_error=None, pending_escalations=[],
+          pending_message_uuids=["m1"]), "input unanswered"),                           # live reasons still win
+    (dict(LOST, execution_id=cc_id(1), infrastructure_error=None, pending_escalations=[],
+          background_tasks={"t1": {}}), "background work pending"),
+    (dict(LOST, execution_id=cc_id(1), infrastructure_error=None, pending_escalations=[],
+          state="ready", owner="host", native_session_state="running", primary_turn_open=True), "turn running"),
+    (dict(LOST, execution_id=cc_id(1), infrastructure_error=None, pending_escalations=[],
+          archived={"at": 1_000, "decider": {"kind": "history"}}), None),
 ])
-def test_an_infrastructure_error_escalation_or_an_unreadable_one_reads_unclear(record, incident, why):
-    assert F.claude_in_flight(record, incident=incident) == why
+def test_a_durability_fault_holds_before_every_liveness_reason(monkeypatch, record, why):
+    """CF-20: the card's faults always hold the cut first, with no end_reason or live-reason exemption; a record with
+    no fault keeps the full ladder (input, background work, turn) and a clean record lands."""
+    install_host_room(monkeypatch, host_rows([record], program="[ap:KBPGUM]"))
+    got = F.live_sessions("[ap:KBPGUM]")
+    assert got["readable"] is True, got["notes"]
+    [row] = got["sessions"]
+    assert row["live"] is (why is not None)
+    if why is None:
+        assert row["why"] == "landed, nothing pending"
+    else:
+        assert row["why"].startswith(why)
 
 
 # ---------------------------------------------------------------------------------------------------------------

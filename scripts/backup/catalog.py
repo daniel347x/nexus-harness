@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import nexus_adapter
+
 from .decisions import (
     DECISIONS_DIR_ENV,
     DEFAULT_DECISIONS_REL,
@@ -30,6 +32,8 @@ from .decisions import (
     GuardError,
     load_active,
 )
+
+import nexus_adapter
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "backup.json"
 VALID_KINDS = ("tree", "sqlite", "nodes", "rebuild", "git")
@@ -278,11 +282,74 @@ def _dedupe_preserve(items: list[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _home_relative(value: str, home_path: Path) -> Path:
+    """Resolve a configured path against the catalog's home: only a leading `~/` means home, never $HOME."""
+    if value == "~":
+        return home_path
+    if value.startswith("~/"):
+        return home_path / value[2:]
+    return Path(value)
+
+
+def _resolve_library_repository(
+    cfg: dict[str, Any],
+    home_path: Path,
+    config_path: Path,
+) -> dict[str, Any] | None:
+    """Resolve `library_repository.source` from `export.json`, fail-closed; `default_source` ONLY when it is absent.
+
+    An existing settings file that cannot be read, is not a UTF-8 JSON object, or names a missing/empty/relative
+    repository raises `GuardError`: a broken relocation file must never silently fall back to a stale repository.
+    """
+    raw = cfg.get("library_repository")
+    if not isinstance(raw, dict):
+        return None
+    lib_repo = dict(raw)
+    if "source" in lib_repo:
+        return lib_repo
+    env_settings = os.environ.get("OC_EXPORT_SETTINGS")
+    if env_settings is not None and env_settings.strip():
+        settings_path = Path(env_settings.strip()).expanduser()
+    else:
+        raw_sp = lib_repo.get("export_settings_path") or "~/.config/opencode-companion/export.json"
+        if not isinstance(raw_sp, str) or not raw_sp.strip():
+            raise GuardError(f"{config_path}: library_repository.export_settings_path must be a non-empty path")
+        settings_path = _home_relative(raw_sp.strip(), home_path)
+    try:
+        text = settings_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        default_src = lib_repo.get("default_source")
+        if not isinstance(default_src, str) or not default_src.strip() or not os.path.isabs(default_src):
+            raise GuardError(
+                f"{config_path}: {settings_path} does not exist and library_repository.default_source "
+                f"is not a non-empty absolute path ({default_src!r})"
+            )
+        lib_repo["source"] = default_src
+        return lib_repo
+    except (OSError, UnicodeError) as error:
+        raise GuardError(f"{config_path}: cannot read {settings_path}: {error}") from error
+    try:
+        data = json.loads(text)
+    except ValueError as error:
+        raise GuardError(f"{config_path}: {settings_path} is not valid JSON: {error}") from error
+    if not isinstance(data, dict):
+        raise GuardError(f"{config_path}: {settings_path} must hold a JSON object")
+    repository = data.get("repository")
+    if not isinstance(repository, str) or not repository.strip():
+        raise GuardError(f"{config_path}: {settings_path} must name a non-empty 'repository' string")
+    repo = _home_relative(repository.strip(), home_path)
+    repo = nexus_adapter.windows_to_wsl(repo)
+    if not os.path.isabs(str(repo)):
+        raise GuardError(f"{config_path}: {settings_path} names a relative repository {repository!r}")
+    lib_repo["source"] = str(repo)
+    return lib_repo
+
+
 # @beacon[
 #   id=backup@load_catalog,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Loads config/backup.json v2 merged with active allowlist decisions; refuses bare catch-all critical roots and relative/forbidden roots; validates watched_roots, known_unbacked, known_ephemeral, and retention_domains.,
+#   comment=Loads config/backup.json v2 merged with active allowlist decisions; refuses bare catch-all critical roots and relative/forbidden roots; validates watched_roots, known_unbacked, known_ephemeral, and retention_domains; resolves library_repository.source strictly from export.json (default_source ONLY when that file is absent; any unreadable, malformed, non-object, empty or relative repository fails closed).,
 # ]
 def load_catalog(
     config_path: Path | str | None = None,
@@ -513,7 +580,7 @@ def load_catalog(
         local_root=Path(cfg["local_root"]),
         library_root=Path(cfg["library_root"]) if cfg.get("library_root") is not None else None,
         library_credentials=library_credentials,
-        library_repository=dict(cfg["library_repository"]) if isinstance(cfg.get("library_repository"), dict) else None,
+        library_repository=_resolve_library_repository(cfg, home_path, resolved_cfg_path),
         state_dir=Path(cfg["state_dir"]),
         decisions_dir=resolved_dec_dir,
         universal_excludes=universal_excludes,

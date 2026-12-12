@@ -9,6 +9,7 @@ import base64
 import builtins
 import copy
 import json
+import math
 import time
 
 import session_card
@@ -23,6 +24,10 @@ MAX_TERMINATING_PER_RUNTIME = 4
 CLOSE_STUCK_S = 60.0
 RELEASE_STUCK_S = 300.0
 HANDOVER_SELF_SHELL_DRAIN_S = 30.0
+HOST_HEALTH_STALE_S = 120.0
+LIFECYCLE_MEMORY_INTERVAL_S = 900.0
+LIFECYCLE_MEMORY_STALE_S = 3600.0
+CLOCK_SKEW_TOLERANCE_S = 30.0
 MAX_SEED_READBACKS_PER_PASS = 4
 PAGE = 64
 CLOSE_MODES_DB = frozenset({"automatic", "handover", "operator", "force", "final", "setup_cleanup"})
@@ -278,6 +283,80 @@ def health_summary(store, *, host_health=None):
     return summary
 
 
+def _valid_num(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _cleared_health_memo(error, polled_at: float) -> dict:
+    return {
+        "error": error or "host_unreachable",
+        "polled_at": float(polled_at),
+        "lifecycle": None,
+        "antigravity": None,
+        "implemented": None,
+        "lifecycle_memory": None,
+        "lifecycle_memory_at": None,
+    }
+
+
+def _carry_lifecycle_memory(prior, now: float) -> tuple[dict | None, float | None]:
+    if not isinstance(prior, dict) or prior.get("error"):
+        return None, None
+    lm = prior.get("lifecycle_memory")
+    lm_at = prior.get("lifecycle_memory_at")
+    if (isinstance(lm, dict) and _valid_num(lm_at)
+            and -CLOCK_SKEW_TOLERANCE_S <= (now - float(lm_at)) <= LIFECYCLE_MEMORY_STALE_S):
+        return dict(lm), float(lm_at)
+    return None, None
+
+
+def host_health_view(store, *, now: float, keeper_stale: bool, store_restore_marker: str | None) -> dict:
+    """Read-time projection of memoized host health with wall-clock staleness, keeper-age and restore gating."""
+    now = float(now)
+    memo = _memo(store, "health")
+    has_memo = isinstance(memo, dict) and bool(memo)
+    raw_polled = memo.get("polled_at") if has_memo else None
+    polled_at = float(raw_polled) if _valid_num(raw_polled) else None
+    age_s = (now - polled_at) if polled_at is not None else None
+    has_error = bool(has_memo and memo.get("error"))
+    base_fresh = bool(
+        has_memo
+        and not has_error
+        and not keeper_stale
+        and store_restore_marker is None
+        and polled_at is not None
+        and -CLOCK_SKEW_TOLERANCE_S <= (now - polled_at) <= HOST_HEALTH_STALE_S
+    )
+    raw_lm = memo.get("lifecycle_memory") if has_memo else None
+    raw_lm_at = memo.get("lifecycle_memory_at") if has_memo else None
+    lm_at = float(raw_lm_at) if _valid_num(raw_lm_at) else None
+    lm_fresh = bool(
+        base_fresh
+        and isinstance(raw_lm, dict)
+        and lm_at is not None
+        and -CLOCK_SKEW_TOLERANCE_S <= (now - lm_at) <= LIFECYCLE_MEMORY_STALE_S
+    )
+    ag = memo.get("antigravity") if (has_memo and isinstance(memo.get("antigravity"), dict)) else {}
+    implemented = (memo.get("implemented")
+                   if (has_memo and isinstance(memo.get("implemented"), (builtins.list, tuple))) else ())
+    status = "ok" if base_fresh else ("error" if has_error else "stale" if has_memo else "missing")
+    return {
+        "status": status,
+        "present": base_fresh,
+        "stale": not base_fresh,
+        "polled_at": polled_at,
+        "age_s": age_s,
+        "observer_active": isinstance(ag.get("observer"), dict) if base_fresh else False,
+        "lifecycle_active": isinstance(memo.get("lifecycle"), dict) if base_fresh else False,
+        "forget_neon": ("forget_neon" in implemented) if base_fresh else False,
+        "antigravity_native": dict(ag["native"]) if (base_fresh and isinstance(ag.get("native"), dict)) else None,
+        "lifecycle": dict(memo["lifecycle"]) if (base_fresh and isinstance(memo.get("lifecycle"), dict)) else None,
+        "lifecycle_memory": dict(raw_lm) if lm_fresh else None,
+        "lifecycle_memory_at": lm_at if lm_fresh else None,
+        "lifecycle_memory_stale": not lm_fresh,
+    }
+
+
 def project_assessment(assessment, rows):
     """Attach durable close/release facts without changing the pure F1 oracle or hiding old generations."""
     if not rows:
@@ -331,6 +410,7 @@ class Close:
         self._pending = {}
         self._seed_pending = {}
         self._health_pending = None
+        self._health_req_seq = 0
         self._retirement_pending = {}
         self.read_holds = None        # Keeper injects Room.holds, retaining its real envelope.
 
@@ -496,19 +576,70 @@ class Close:
         return (_cas(self.store, row, **changed) or row) if changed else row
 
     def _poll_health(self, now, supplied):
+        now = float(now)
         if supplied is not None:
-            _remember(self.store, "health", supplied, now)
-            return supplied
-        if self._health_pending is not None and self._health_pending.done():
-            try:
-                value = self._health_pending.result()
-            except Exception:
-                value = {"error": "host_unreachable"}
-            _remember(self.store, "health", value, now)
+            # An explicit observation invalidates any in-flight poll: its late result must never overwrite this.
+            self._health_req_seq += 1
             self._health_pending = None
+            if not isinstance(supplied, dict) or supplied.get("error"):
+                error = supplied.get("error") if isinstance(supplied, dict) else "invalid_health_reply"
+                record = _cleared_health_memo(error, now)
+                _remember(self.store, "health", record, now)
+                return record
+            prior = _memo(self.store, "health")
+            record = dict(supplied)
+            record.pop("error", None)
+            record["polled_at"] = float(supplied["polled_at"]) if _valid_num(supplied.get("polled_at")) else now
+            if isinstance(supplied.get("lifecycle_memory"), dict):
+                record["lifecycle_memory_at"] = (float(supplied["lifecycle_memory_at"])
+                                                 if _valid_num(supplied.get("lifecycle_memory_at")) else now)
+                record["lifecycle_memory_error"] = None
+            else:
+                lm, lm_at = _carry_lifecycle_memory(prior, now)
+                record["lifecycle_memory"] = lm
+                record["lifecycle_memory_at"] = lm_at
+            _remember(self.store, "health", record, now)
+            return record
+        if self._health_pending is not None:
+            seq, started_at, requested_mem, fut = self._health_pending
+            if seq != self._health_req_seq:
+                self._health_pending = None      # a late result from an invalidated poll is discarded
+            elif fut.done():
+                self._health_pending = None
+                try:
+                    value = fut.result()
+                except Exception:
+                    value = {"error": "host_unreachable"}
+                if not isinstance(value, dict) or value.get("error"):
+                    error = value.get("error") if isinstance(value, dict) else "invalid_health_reply"
+                    record = _cleared_health_memo(error, started_at)   # fail closed: never carry old host facts
+                else:
+                    prior = _memo(self.store, "health")
+                    record = dict(value)
+                    record.pop("error", None)
+                    # The conservative lower bound of when the observation could have been taken, never late `now`.
+                    record["polled_at"] = float(started_at)
+                    if isinstance(value.get("lifecycle_memory"), dict):
+                        record["lifecycle_memory_at"] = float(started_at)
+                        record["lifecycle_memory_error"] = None
+                    elif requested_mem:
+                        record["lifecycle_memory"] = None
+                        record["lifecycle_memory_at"] = None
+                        record["lifecycle_memory_error"] = "missing"
+                    else:
+                        lm, lm_at = _carry_lifecycle_memory(prior, now)
+                        record["lifecycle_memory"] = lm
+                        record["lifecycle_memory_at"] = lm_at
+                _remember(self.store, "health", record, now)
+        current = _memo(self.store, "health")
         if self._health_pending is None and hasattr(self.door, "begin_health"):
-            self._health_pending = self.door.begin_health()
-        return _memo(self.store, "health")
+            lm_at = current.get("lifecycle_memory_at") if isinstance(current, dict) else None
+            want_mem = ((not _valid_num(lm_at)) or ((now - float(lm_at)) >= LIFECYCLE_MEMORY_INTERVAL_S)
+                        or (now < float(lm_at) - CLOCK_SKEW_TOLERANCE_S))
+            seq = self._health_req_seq
+            fut = self.door.begin_health(lifecycle_memory=want_mem)
+            self._health_pending = (seq, now, want_mem, fut)
+        return current
 
     def _candidate_page(self):
         """Include cold current cards whose unknown work has not yet yielded a lifecycle value."""

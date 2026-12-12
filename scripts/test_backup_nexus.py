@@ -96,7 +96,7 @@ def _make_nodes_env(
     lib_root = tmp_path / "library" if with_library else None
     (home / ".config" / "opencode").mkdir(parents=True)
     (home / ".config" / "opencode" / "cfg.json").write_text('{"a": 1}\n', encoding="utf-8")
-    coh = daemon / "cartographer_jobs" / ".coherence" / "scope"
+    coh = daemon / "cartographer_jobs" / ".coherence" / ("a" * 32)
     coh.mkdir(parents=True)
     snapshot = daemon / "20261209-100000_nodes_export_snapshot.json"
     _write_nexus_snapshot(snapshot, nodes, **(snapshot_kwargs or {}))
@@ -210,9 +210,10 @@ def test_group_g_rejects_anything_but_a_strict_v1_envelope(tmp_path, snapshot_kw
 def test_group_g_rejects_a_coherence_manifest_without_schema_version_1(tmp_path, manifest_schema):
     """The CoherenceManifest itself must carry schema_version 1 before base_snapshot_path is trusted."""
     cat, _home, _local_root, daemon, _snapshot, _lib = _make_nodes_env(tmp_path, manifest_schema=manifest_schema)
-    resolved, why = engine._nodes_snapshot(daemon)
-    assert resolved is None
-    assert "unsupported coherence manifest schema_version" in why
+    import nexus_adapter
+    with pytest.raises(nexus_adapter.NexusAdapterError) as caught:
+        nexus_adapter.find_coherence_manifest(daemon)
+    assert caught.value.code == "unsupported_manifest_schema"
 
     pack_dir = tmp_path / "pack"
     pack_dir.mkdir()

@@ -19,6 +19,9 @@ import re
 import tempfile
 import time
 
+import anchor_ids
+import manager_session_ids
+import nexus_adapter
 import oc_archive_cut as cut
 import oc_freeze
 from oc_archive_inventory import subtree_ids, unix_time
@@ -26,17 +29,27 @@ from oc_common import MANAGER_SESSIONS_DOCK
 import oc_seal as seal
 import oc_seal_ledger as ledger
 import oc_seal_status as status
-from oc_pins import SessionPins
 from program_cards import ProgramCards
+import record_kinds
 from workflowy_invocation import ReplyTooLarge
 
 AUTHORITY = ("Dan, Manager-Session-320, 2026-11-22 [ap:XEDMKE] — "
              "Yes, please GO on all four. We need to be archiving constantly where possible.")
 QUIET_SECONDS = 2 * 24 * 60 * 60
 CARRY_SLACK = 300   # seconds between carry_forward's recorded move and the modifiedAt Workflowy stamps on the moved root
-AP = re.compile(r"\[ap:([A-Z0-9]{6})\]")
-ROOT_TAG = re.compile(r"(?<!\S)#prog-root(?=\s|$)")
-MANAGER_DOCK = re.compile(r"Manager-Session-\d+(?:-[a-z])?(?:\s+#\S+)*\s*$")
+
+
+def root_tag_pattern():
+    """The live program-root marker from record_kinds (never a literal): the one tag a program root carries."""
+    return re.compile(rf"(?<!\S)#{re.escape(record_kinds.program_root_tag())}(?=\s|$)")
+
+
+def keep_entity(subject):
+    """One Room mark subject in the wire key the sealed batch asks about: program:<CORE>."""
+    if isinstance(subject, str) and subject.startswith("program:"):
+        core = anchor_ids.ap_core(subject) or subject.split(":", 1)[1].strip()
+        return f"program:{core.upper()}"
+    return subject
 
 
 class Hold(RuntimeError):
@@ -65,8 +78,8 @@ def name_of(node):
 
 
 def core_of(node):
-    match = AP.match(name_of(node))
-    return match[1] if match else None
+    match = anchor_ids.leading_ap(name_of(node))
+    return match[1].upper() if match else None
 
 
 def title_of(node):
@@ -81,20 +94,36 @@ def protected_dock(node, seals_dock):
     title = title_of(node)
     core = core_of(node)
     return (node["id"] in (MANAGER_SESSIONS_DOCK, seals_dock) or (core and program_handle(core) == seals_dock)
-            or MANAGER_DOCK.fullmatch(title) or title == "🔒 Seals of archived programs")
+            or manager_session_ids.extract_from_dock_name(title) is not None
+            or title == "🔒 Seals of archived programs")
 
 
 def identity(node, core, seals_dock):
     """Resolve only actual program roots, never the containing Docks."""
     if protected_dock(node, seals_dock):
         raise Hold(f"protected Dock: {title_of(node)}")
-    if core_of(node) != core or not ROOT_TAG.search(name_of(node)):
-        raise Hold("the index handle does not identify a #prog-root node")
+    if core_of(node) != core or not root_tag_pattern().search(name_of(node)):
+        raise Hold(f"the index handle does not identify a #{record_kinds.program_root_tag()} node")
+
+
+def read_export_file(path):
+    """One verified export file's records document, decoded by nexus_adapter (a legacy raw document still reads)."""
+    try:
+        export = nexus_adapter.read_archive_export(path)
+    except nexus_adapter.NexusAdapterError as error:
+        raise Hold(f"the verified export cannot be read ({error})") from None
+    return {"archive": export.archive, "nodes": export.nodes}
 
 
 def records_of(payload, root_id):
     """The raw record dictionary; reject a short, duplicate or disconnected tree."""
-    rows = payload.get("nodes")
+    if isinstance(payload, dict) and "archive" in payload:
+        try:
+            rows = nexus_adapter.parse_archive_export(payload).nodes
+        except nexus_adapter.NexusAdapterError as error:
+            raise Hold(f"the export cannot be decoded ({error})") from None
+    else:
+        rows = payload.get("nodes") if isinstance(payload, dict) else None
     if payload.get("error") or payload.get("success") is False or not isinstance(rows, list):
         raise Hold("no complete subtree records returned")
     records = {row["id"]: row for row in rows}
@@ -119,7 +148,7 @@ async def cached_records(wf, root_id):
             local = Path(folder) / "witness.json"
             target = cut.workflowy_folder() / local.parent.name / local.name
             ack = await write_export(wf, root_id, target, local)
-            data = json.loads(local.read_bytes())
+            data = read_export_file(local)
             if len(data.get("nodes", ())) != ack["node_count"]:
                 raise Hold("the subtree witness file and its receipt disagree")
     return records_of(data, root_id)
@@ -158,7 +187,7 @@ def nested_roots(records, root_id, seals_dock):
             continue
         if protected_dock(row, seals_dock):
             raise Hold(f"contains a protected Dock: {title_of(row)}")
-        if ROOT_TAG.search(name_of(row)):
+        if root_tag_pattern().search(name_of(row)):
             core = core_of(row)
             if not core or core in nested:
                 raise Hold(f"cannot identify nested program: {title_of(row)}")
@@ -207,7 +236,8 @@ def owed_followups(records, root_id, job):
 
     cited = {core for row in records.values()
              if parent_id(row) == root_id and re.match(r"^(?:⚖️?\s*)?DECISION\b", title_of(row))
-             for core in AP.findall(name_of(row) + "\n" + status.unescape(row.get("note")))}
+             for ap in anchor_ids.find_ap_citations(name_of(row) + "\n" + status.unescape(row.get("note")))
+             if (core := anchor_ids.ap_core(ap))}
     return [name_of(row) for row in records.values() if parent_id(row) == job_id
             and title_of(row).startswith("↪ Follow-up") and core_of(row) not in cited]
 
@@ -391,7 +421,7 @@ async def stage(wf, core, root, row, *, apply, locks, claimed, seals_dock):
                                      temporary, archive_name=name)
             if ack["node_count"] != len(records):
                 raise Hold(f"exported {ack['node_count']} nodes; expected {len(records)}")
-            exported = records_of(json.loads(temporary.read_bytes()), root_id)
+            exported = records_of(read_export_file(temporary), root_id)
             if exported != records:
                 raise Hold("the verified file differs from the pre-export read")
             os.link(temporary, local)
@@ -468,6 +498,39 @@ def print_rows(rows, *, states=None):
         print(f"🗄️ {row['title']} {row['program']} · {out}" + (f": {detail}" if detail else ""), flush=True)
 
 
+# @beacon[
+#   id=oc-archive-sealed@keep_marks,
+#   slice_labels=opc-archive,opc-room-api,
+#   kind=ast,
+#   comment=The active Keep marks through Room.marks(kind="keep") only, paged to the last page and keyed by program:<CORE> so either the bracketed or the bare entity form answers. An unmigrated store or a refused page raises instead of returning an empty set, so the batch never seals around a Keep it could not see.,
+# ]
+def keep_marks():
+    """{program:<CORE>: {'mark': 'keep'}} from Room.marks only; an unreadable or unmigrated store fails closed."""
+    import oc_meta
+    from engine.mark import MarkMigrationPendingError
+    marks, cursor = {}, None
+    try:
+        with oc_meta.open_room() as room:
+            while True:
+                page = room.marks(kind="keep", limit=500, cursor=cursor)
+                error = page.get("error") if isinstance(page, dict) else None
+                code = error.get("code") if isinstance(error, dict) else error
+                if page.get("ok") is not True:
+                    raise Hold(f"the Keep marks cannot be read ({code or 'no answer'})")
+                for row in page.get("items") or ():
+                    subject = row.get("subject") if isinstance(row, dict) else None
+                    if isinstance(subject, str):
+                        marks[keep_entity(subject)] = {"mark": "keep"}
+                if not page.get("has_more"):
+                    break
+                cursor = page.get("next_cursor")
+    except (Hold, MarkMigrationPendingError):
+        raise
+    except Exception as error:  # noqa: BLE001 — cannot see the Keeps is a hold, never an empty set
+        raise Hold(f"the Keep marks cannot be read ({error_line(error)})") from None
+    return marks
+
+
 def row_for(core, root):
     return {"core": core, "program": program_handle(core), "title": title_of(root) or "Program",
             "id": root.get("id")}
@@ -478,9 +541,9 @@ async def selected_cores(wf, handles):
         return None
     cores = set()
     for handle in handles:
-        match = AP.fullmatch(handle)
-        if match:
-            cores.add(match[1])
+        core = anchor_ids.ap_core(handle)
+        if core:
+            cores.add(core)
         elif (root := await status.read_root(wf, handle)) and (core := core_of(root)):
             cores.add(core)
     return cores
@@ -490,7 +553,7 @@ async def selected_cores(wf, handles):
 #   id=oc-archive-sealed@archive_batch,
 #   slice_labels=opc-basic,opc-history,opc-archive,
 #   kind=ast,
-#   comment=The daily run's whole-program step: for each open quick program, self-seal it when its records say done, it has been quiet two days and it carries no Keep or pause (each a named hold); then stage every sealed program root (a verified export into the Library's workflowy folder) and hand export_pending the post-refresh pass (commit_staged: compare, freeze.verify, archive_delete). Seal refusals stay exact; a dry run writes no Workflowy page.,
+#   comment=The daily run's whole-program step: for each open quick program, self-seal it when its records say done, it has been quiet two days and it carries no Keep (Room.marks, read before any automatic seal) or pause (each a named hold); then stage every sealed program root (a verified export into the Library's workflowy folder, decoded by nexus_adapter) and hand export_pending the post-refresh pass (commit_staged: compare, freeze.verify, archive_delete). Seal refusals stay exact; a dry run writes no Workflowy page.,
 # ]
 async def archive_batch(wf, args, export_pending):
     """Report seals and archives using the shared root reader, with specific record, Keep and quiet-age holds."""
@@ -504,7 +567,7 @@ async def archive_batch(wf, args, export_pending):
     entries = ledger.read()
     open_cores = sorted(known - entries.keys())
     cards = ProgramCards().all(open_cores)
-    marks = SessionPins().all()
+    marks = keep_marks()
     moves = carry_moves()
     limit = args.limit
     seals, heads, staged, previews, new, failed_seals = [], [], [], [], [], set()

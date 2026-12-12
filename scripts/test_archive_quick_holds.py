@@ -72,7 +72,7 @@ def test_scheduled_notice_persists_the_three_sections_without_running_an_archive
     receipt.write_text(json.dumps(report))
     monkeypatch.setattr(schedule, "run_archive", lambda *, apply: (0, receipt, ""))
     sends = []
-    monkeypatch.setattr(schedule.subprocess, "run", lambda *a, **k: sends.append(a))
+    monkeypatch.setattr(schedule, "commit_notice_to_mail", lambda path: sends.append(path) or 0)
     folder = tmp_path / "schedule"
     now = datetime(2026, 12, 2, 19, 0, 1, tzinfo=timezone.utc)
     assert schedule.scheduled_run(folder, now) == 0

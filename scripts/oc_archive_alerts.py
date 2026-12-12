@@ -16,11 +16,8 @@ a fact it cannot read (MasterSpec [ap:NMAS6N] §6.3, A-3), never for a note.
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
-import html
 import json
 import os
-from pathlib import Path
-import re
 import subprocess
 
 MIB = 1024 * 1024
@@ -30,7 +27,13 @@ SLOT_UTC = time(19, tzinfo=timezone.utc)
 SLOT_GRACE = timedelta(hours=3)  # a slot not claimed this long after 19:00 UTC was missed
 UNIT = "oc-archive-daily"
 # Typed hold kinds and their alert class: 'error' holds need a fix (alert every run); 'record' holds wait until large
-# and standing. Producers attach hold_records = [{"kind", "class", "detail"}] alongside human-readable holds.
+# and standing. Producers attach hold_records = [{"kind", "class", "detail"}] alongside human-readable holds. The set
+# is closed: a hold code is a contract, so an unregistered one is refused at the producer, never guessed at here.
+HOLD_CODES = frozenset({
+    "parse_error", "parent_cycle", "freeze_register_malformed", "freeze_facts_unread",
+    "verify_failed", "freeze_unavailable", "host_unreachable", "live_sessions_unclear",
+    "live_socket_unclear", "offline", "recheck_kept_all",
+})
 HOLD_CLASSES = {
     "parse_error": "error",
     "parent_cycle": "error",
@@ -38,17 +41,19 @@ HOLD_CLASSES = {
     "freeze_facts_unread": "error",
     "verify_failed": "error",
     "freeze_unavailable": "record",
+    "host_unreachable": "record",
     "live_sessions_unclear": "record",
     "live_socket_unclear": "record",
     "offline": "record",
     "recheck_kept_all": "record",
 }
-FENCE = re.compile(r"```(?:yaml|yml)?\s*\n(.*?)```", re.S)
 
 
 def hold_record(kind: str, detail: str, *, hold_class_: str | None = None) -> dict:
-    """One typed hold record emitted alongside the human-readable hold sentence."""
-    cls = hold_class_ or HOLD_CLASSES.get(kind, "record")
+    """One typed hold record emitted alongside the human-readable hold sentence; the code must be registered."""
+    if kind not in HOLD_CODES:
+        raise ValueError(f"unregistered hold code: {kind!r}")
+    cls = hold_class_ or HOLD_CLASSES[kind]
     return {"kind": kind, "class": cls, "detail": detail}
 
 
@@ -72,19 +77,44 @@ def yaml_errors(note, key):
     return [text] if text else []
 
 
-def quick_records_error(interface, root_note):
-    """A quick program whose root policy/quick_state block does not parse reads as a full program: say why."""
-    from oc_seal_status import marked_quick
-    text = html.unescape(root_note or "")
-    if not marked_quick(text, interface):
+def program_core(target):
+    """The canonical AP core of a program handle or a row that names one, else None."""
+    from anchor_ids import ap_core
+    value = target.get("program") if isinstance(target, dict) else target
+    return ap_core(value)
+
+
+def _policy_parse_code(room, program):
+    """Room.policy's typed parse verdict for one program: (code, message), or (None, None) when it reads."""
+    policy = room.policy(program, fresh=True)
+    data = policy.get("data") or {}
+    error = policy.get("error") or {}
+    code = data.get("policy_coverage") or data.get("policy_error_code") or error.get("code")
+    message = data.get("policy_last_error") or error.get("message")
+    return code, message
+
+
+# @beacon[
+#   id=oc-archive-alerts@quick_records_error,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=A quick program whose root policy Room cannot parse reads as a full program: say why from Room.policy's typed root_policy_unparseable or stage_config_unparseable verdict and its last error, never from an English parse guess.,
+# ]
+def quick_records_error(target, root_note=None, *, room=None):
+    """Why Room says this program's policy does not parse; None when it parses or the target names no program."""
+    core = program_core(target)
+    if not core:
         return None
-    from oc_common import quick_policy
-    if quick_policy(text):
+    program = f"[ap:{core}]"
+    if room is not None:
+        code, message = _policy_parse_code(room, program)
+    else:
+        import oc_meta
+        with oc_meta.open_room() as opened:
+            code, message = _policy_parse_code(opened, program)
+    if code not in ("root_policy_unparseable", "stage_config_unparseable"):
         return None
-    errors = yaml_errors(text, "policy")
-    if not errors:
-        return None  # no policy block that fails to parse (a promoted program, say): only a real parse error holds
-    return f"quick program records do not parse (root note policy/quick_state: {errors[0]})"
+    return f"quick program records do not parse ({code}: {message or 'malformed policy'})"
 
 
 async def tree_bytes(wf, handle):
@@ -97,87 +127,79 @@ async def tree_bytes(wf, handle):
         return None
 
 
-_OPENCODE = {}
+def _reach_sentence(send, lifecycle, row, why=""):
+    """The eight reach states in their one precedence order; unknown is never reported as gone."""
+    code = send.get("code")
+    status = str(send.get("status") or "")
+    if (code in ("operator_force_closed", "closing", "account_unknown")
+            or (send.get("ok") is False and (status == "refused" or status.startswith("refused:"))
+                and code not in ("not_ready", "forgotten", "unknown"))):
+        return "refuse", why or (send.get("message") or "its session refuses a send")
+    if (lifecycle.get("state") == "ended" or row.get("phase") == "gone" or code == "forgotten"):
+        return "gone", why or "its session ended"
+    if row.get("phase") == "attention":
+        return "refuse", why or (send.get("message") or "its session refuses a send")
+    if send.get("ok") is True and send.get("resume") is True:
+        return "resume", why or "its process ended: a steer resumes it first"
+    if send.get("ok") is True:
+        return "open", why or "its session is live and idle"
+    if code == "own_turn" or row.get("phase") == "running":
+        return "steer", why or "its session is in its own turn"
+    if code in ("not_ready", "pending_input", "wake_due", "retry", "bg_rpc_open", "episode_open") or row.get(
+            "phase") in ("starting", "waiting", "recovering"):
+        return "wait", why or "its session is starting or waiting"
+    return "unknown", why or "its reach is unknown"
 
 
-def _opencode_ids():
-    if "ids" not in _OPENCODE:
-        try:
-            import oc_steer
-            _OPENCODE["ids"] = {s.get("id") for s in oc_steer.oc_sessions()}
-        except Exception:  # noqa: BLE001 — unknown, never 'gone'
-            _OPENCODE["ids"] = None
-    return _OPENCODE["ids"]
-
-
-def _agy_owner_reach(record) -> tuple[str, str]:
-    """Read-only reachability of an Antigravity Conductor from one oc_agy.state record; unknown is never 'gone'."""
-    if record is None:
-        return "gone", "its Antigravity session no longer exists on the host"
-    owner = record.get("owner")
-    durability = record.get("durability")
-    phase = str(record.get("phase") or "unknown")
-    reasons = record.get("reasons") or []
-    if isinstance(reasons, str):
-        reasons = [reasons]
-    reason_text = "; ".join(str(x) for x in reasons)[:120]
-    if owner == "gone":
-        if durability != "verified":
-            return "unknown", f"Antigravity durability is {durability or 'unknown'}"
-        return "gone", "its Antigravity process has ended"
-    if owner == "owned":
-        if durability != "verified":
-            return "refuse", f"Antigravity durability is {durability or 'unknown'}"
-        if (phase in ("starting", "running", "waiting") or record.get("own_turn") == "running"
-                or record.get("active_response") or record.get("pending_inputs")):
-            return "wait", f"Antigravity session is {phase}"
-        if phase == "attention":
-            return "refuse", reason_text or "Antigravity session needs attention"
-        if phase == "done" or (record.get("own_turn") == "idle" and record.get("fully_idle") is True
-                               and phase != "unknown"):
-            return "open", "its Antigravity session is live and idle"
-        return "unknown", reason_text or "Antigravity session state is unknown"
-    return "unknown", reason_text or f"Antigravity ownership is {owner or 'unknown'}"
+def _owner_reach(room, core):
+    """Who must repair this program and whether a steer reaches it now, from Room.holder and Room.session only."""
+    program = f"program:{core}"
+    holder = room.holder(program)
+    data = holder.get("data") if isinstance(holder, dict) and holder.get("ok") else None
+    if not isinstance(data, dict):
+        error = (holder.get("error") or {}).get("message") if isinstance(holder, dict) else None
+        return {"conductor": None, "reach": "unknown", "why": f"the holder cannot be read ({error or 'no answer'})"}
+    if data.get("status") == "no_row" or not data.get("session"):
+        return {"conductor": None, "reach": "none", "why": "no Conductor is bound"}
+    sid, number, backend = data["session"], data.get("number"), data.get("backend")
+    out = {"conductor": f"-{int(number):03d}" if isinstance(number, int) else None, "backend": backend, "session": sid}
+    answer = room.session(sid)
+    if not isinstance(answer, dict) or answer.get("ok") is not True:
+        error = (answer.get("error") or {}).get("message") if isinstance(answer, dict) else None
+        out.update(reach="unknown", why=f"its session cannot be read ({error or 'no answer'})")
+        return out
+    coverage = answer.get("coverage") or {}
+    row = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+    name = row.get("backend") or backend
+    observation = (row.get("assessment") or {}).get("observation") or {}
+    lifecycle = (row.get("assessment") or {}).get("lifecycle") or {}
+    send = (((row.get("assessment") or {}).get("work") or {}).get("can_receive_now") or {})
+    if (coverage.get("store") != "ok" or (name and coverage.get(name) not in (None, "ok"))
+            or observation.get("status") != "current" or row.get("state") == "unknown"
+            or row.get("phase") == "unknown"):
+        out.update(reach="unknown", why="its session's coverage or observation is not current")
+        return out
+    reach, why = _reach_sentence(send, lifecycle, row)
+    out.update(reach=reach, why=why)
+    return out
 
 
 # @beacon[
 #   id=oc-archive-alerts@owner_probe,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Who must repair a held program's records and whether a steer reaches it now: the newest bound registry row (its current Conductor) and the Claude host's own Send gate (oc_steer.claude_gate: open, steer, wait, resume when its process ended, refuse), Antigravity's read-only oc_agy.state projection, or OpenCode's session list. Read-only, no wait on a host restart; unknown is never 'gone'.,
+#   comment=Who must repair a held program's records and whether a steer reaches it now, from Room only: Room.holder(program:CORE) names the bound Conductor and its session, Room.session reads that session's lifecycle and Send gate, and the eight reach states (open, steer, wait, resume, refuse, gone, none, unknown) follow one precedence order where unknown is never reported as gone. Read-only; the Room may be injected.,
 # ]
-def owner_probe(interface):
+def owner_probe(target, *, room=None):
     """{'conductor': '-NNN', 'backend', 'session', 'reach': open|steer|wait|resume|refuse|gone|none|unknown, 'why'}."""
-    from oc_common import row_backend, row_binding, row_session_id
-    rows = [r for r in ((interface or {}).get("sessions") or []) if isinstance(r, dict) and row_binding(r)]
-    if not rows:
-        return {"conductor": None, "reach": "none", "why": "no Conductor is bound in its registry"}
-    row = max(rows, key=lambda r: int(r.get("number") or 0))
-    sid, backend = row_session_id(row), row_backend(row)
-    out = {"conductor": f"-{int(row.get('number') or 0):03d}", "backend": backend, "session": sid}
-    try:
-        if backend == "claude":
-            import oc_backend
-            import oc_claude
-            from oc_steer import claude_gate
-            host = oc_claude.connect(require_seats=False, wait=False)
-            record = host.call("state", execution_id=oc_backend.resolve_claude_id(sid, host), wait=False)
-            out["reach"], out["why"] = claude_gate(record)
-        elif backend == "antigravity":
-            import oc_agy
-            host = oc_agy.connect(wait=False)
-            record = oc_agy.state(host, sid)
-            out["reach"], out["why"] = _agy_owner_reach(record)
-        elif backend == "invalid":
-            out["reach"], out["why"] = "refuse", "its registry binding is invalid"
-        else:
-            ids = _opencode_ids()
-            out["reach"], out["why"] = (("unknown", "OpenCode did not answer") if ids is None else
-                                        ("open", "its OpenCode session exists") if sid in ids else
-                                        ("gone", "its OpenCode session no longer exists"))
-    except Exception as error:  # noqa: BLE001
-        out["reach"], out["why"] = "unknown", f"could not ask: {' '.join(str(error).split())[:120]}"
-    return out
+    core = program_core(target)
+    if not core:
+        return {"conductor": None, "reach": "unknown", "why": "the program handle cannot be read"}
+    if room is not None:
+        return _owner_reach(room, core)
+    import oc_meta
+    with oc_meta.open_room() as opened:
+        return _owner_reach(opened, core)
 
 
 def owner_short(owner):
@@ -263,25 +285,16 @@ def surfaced(report):
 HINT = "This is a hint. It might not be correct."
 
 
+# @beacon[
+#   id=oc-archive-alerts@host_unreachable,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=True when a hold or a kept recheck was caused only by a session host that did not answer, decided from typed hold codes alone (host_unreachable and nothing else), never from English hold prose.,
+# ]
 def host_unreachable(row):
-    """True when a keep or partial cut was caused only by an unreachable session host, never another fault."""
-    def only_host(text):
-        text = str(text)
-        return (text.startswith("live sessions unclear: ")
-                and any(s in text for s in ("host does not answer", "OpenCode sessions unreadable"))
-                and not any(s in text for s in ("resolves to no node", "nodes of the program")))
-
-    outcome, holds = row.get("outcome"), row.get("holds") or []
-    if outcome == "held" and holds and all(only_host(h) for h in holds):
-        return True
-    recheck = (outcome == "cut" and (row.get("moved") or 0) < (row.get("planned") or 0)) or (
-        outcome == "held" and holds == ["all planned frozen roots were kept by their recheck"])
-    if not recheck:
-        return False
-    kept = [line.rsplit(" — ", 1)[1] for line in (row.get("log") or "").splitlines()
-            if line.startswith("KEPT NOW (") and " — " in line]
-    expected = (row.get("planned") or 0) - (row.get("moved") or 0)
-    return bool(kept) and (expected <= 0 or len(kept) == expected) and all(only_host(k) for k in kept)
+    """True only for a typed host_unreachable hold or recheck; every other, mixed or prose hold is not one."""
+    codes = [str(code) for code in (row.get("recheck_kept_codes") or ()) if code]
+    return _hold_kinds(row) == {"host_unreachable"} or (bool(codes) and set(codes) == {"host_unreachable"})
 
 
 # @beacon[
@@ -352,6 +365,7 @@ def program_issue(row, extra=""):
     Seal choice for a program Dan has paused (U03 A4)."""
     title = (row.get("title") or "").split(" · ", 1)[-1]
     title = title if len(title) <= 60 else title[:59] + "…"
+    program = row.get("program") or "program discovery"
     remaining = size_text(row)
     archived = mib(row.get("moved_bytes"))
     why = "; ".join(row.get("holds") or ()) or row.get("error") or ""
@@ -365,9 +379,9 @@ def program_issue(row, extra=""):
         why = "no work days recorded and no work in flight; the program stays live"
         hint = ("leave it as it is, or ask Dan whether to ⏸ Pause it, Release its already-frozen pages or Seal the "
                 "program; no pause, release or seal is inferred")
-        return f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · {why} · Choice: {hint}"
+        return f"{title} {program} · archived {archived} · remaining {remaining}{extra} · {why} · Choice: {hint}"
     if category == "held_on_purpose" and hold_class(row) and host_unreachable(row):
-        return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · "
+        return (f"{title} {program} · archived {archived} · remaining {remaining}{extra} · "
                 "kept while a host did not answer · retries at the next run")
     if category == "held_on_purpose" and row.get("paused"):
         from program_cards import since_day
@@ -378,7 +392,7 @@ def program_issue(row, extra=""):
             said = f"paused by {who} since {day}"
         else:
             said = str(pause.get("why") or "paused as far as can be told")
-        return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · "
+        return (f"{title} {program} · archived {archived} · remaining {remaining}{extra} · "
                 f"{said} · Release of its already-frozen pages stays his choice · no seal is offered")
     if category == "held_on_purpose":
         if row.get("outcome") == "quick":
@@ -389,11 +403,11 @@ def program_issue(row, extra=""):
             why = "frozen pages are waiting on " + ", ".join(sorted((row.get("waiting") or {}).get("by") or {}))
         if row.get("outcome") == "nothing_to_cut" and 0 < (row.get("eligible") or 0) < MIB:
             why += f"; {mib(row['eligible'])} ripe, under the 1 MiB cut line"
-        return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · {why}"
+        return (f"{title} {program} · archived {archived} · remaining {remaining}{extra} · {why}"
                 " · no repair or release is requested")
     hint = clears(row)
     certain = "parse_error" in _hold_kinds(row)  # the helper's repairs are re-parsed, so certain
-    return (f"{title} {row.get('program')} · archived {archived} · remaining {remaining}{extra} · {why}"
+    return (f"{title} {program} · archived {archived} · remaining {remaining}{extra} · {why}"
             + (f" · {owner}" if owner else "") + f" · Fix: {hint}" + ("" if certain else f" ({HINT})"))
 
 
@@ -561,8 +575,8 @@ def status(folder, now=None, *, systemctl=_systemctl):
             details.append(f"the {slot['running']} slot is running now")
         else:
             problems.append(f"the {slot['running']} slot ended without a recorded result")
-    notices = [p for p in (folder / "notices").glob("*.json")
-               if not (p.with_suffix(".admitted").exists() or p.with_suffix(".seen").exists())]
+    import oc_archive_schedule
+    notices = [p for p in (folder / "notices").glob("*.json") if oc_archive_schedule.pending(p)]
     if notices:
         problems.append(f"{len(notices)} archive notice(s) never reached a Manager: oc.sh archive_schedule --pending")
     receipt, report = newest_receipt(folder.parent)  # the newest whole run, apply or dry run

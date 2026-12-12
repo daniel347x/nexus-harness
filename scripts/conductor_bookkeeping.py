@@ -29,6 +29,8 @@ from pathlib import Path
 
 import yaml
 
+from nexus_adapter import NexusAdapterError, parse_archive_export, parse_inventory_snapshot
+
 SCHEMA_VERSION = 1
 SECTIONS = ("What came back", "Decided", "For the next seat", "If it happens again", "For the human", "Run")
 CLASSES = ("threads", "rules", "owed")
@@ -8037,15 +8039,17 @@ def _retained_anchor_order(nodes, events, root_id, program_ap, placements):
         if found.get("error"):
             return None, f"the archive export named by the marker ({name}) {found['error']}"
         parsed = found["json"]
-        header = parsed.get("archive") if isinstance(parsed, dict) else None
-        if not isinstance(header, dict):
-            return None, f"the archive export named by the marker ({name}) has no archive header"
+        try:
+            exported = parse_archive_export(parsed, source_path=Path(name))
+        except NexusAdapterError as error:
+            return None, f"the archive export named by the marker ({name}) is not a verified export: {error}"
+        header = exported.archive
         if str(row["id"]) not in [str(r) for r in header.get("root_ids") or ()]:
             return None, f"the archive export named by the marker ({name}) does not hold the root in its root_ids"
         if header.get("exported_at") != marker.get("exported_at"):
             return None, (f"the archive export named by the marker ({name}) was exported at "
                           f"{header.get('exported_at')!r}, not the marker's {marker.get('exported_at')!r}")
-        claimed = [r for r in parsed.get("nodes") or () if isinstance(r, dict) and r.get("id") == row["id"]]
+        claimed = [r for r in exported.nodes if r.get("id") == row["id"]]
         if len(claimed) != 1:
             return None, (f"the archive export named by the marker ({name}) holds {len(claimed)} "
                           f"records for the root, not exactly one")
@@ -8063,7 +8067,11 @@ def _retained_anchor_order(nodes, events, root_id, program_ap, placements):
         parsed = found["json"]
         if not isinstance(parsed, dict) or not parsed.get("inventory_complete"):
             return None, f"the cited snapshot ({name}) is not marked inventory_complete"
-        if parent_cycles((parsed.get("nodes_export") or {}).get("nodes") or ()):
+        try:
+            snapshot = parse_inventory_snapshot(parsed, source_path=Path(name))
+        except NexusAdapterError as error:
+            return None, f"the cited snapshot ({name}) cannot be read: {error}"
+        if parent_cycles(snapshot.nodes):
             return None, f"the cited snapshot ({name}) holds a parent-pointer cycle"
         try:
             terrain = inventory_from_snapshot(parsed, root_id)

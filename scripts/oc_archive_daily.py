@@ -45,19 +45,17 @@ import re
 import sys
 import tempfile
 
-import html
-
+import nexus_adapter
 import oc_archive_alerts as alerts
 import oc_archive_cut as cut
 import oc_freeze
 import oc_freeze_sweep
 from oc_archive_inventory import InventoryIncomplete
-from oc_common import quick_policy
+import oc_meta
 from workflowy_invocation import tool_error_code
 from oc_archive_sealed import archive_batch
 import oc_receipt
 from oc_seal import SealClient as Workflowy
-import oc_seal_status
 
 MIB = 1024 * 1024
 
@@ -75,6 +73,16 @@ def report_dir():
 def plan_holds(plan):
     """Reasons an unattended run leaves this plan for a person; empty means clean."""
     return list(plan.get("holds") or [])
+
+
+def pause_fact(pause):
+    """Dan's pause on the notice's own terms (U03 §5.5) from Room's typed pause record: in force, or unanswerable."""
+    from program_cards import since_day
+    if pause.get("in_force") is True:
+        return {"since": pause.get("since"), "by": pause.get("by") or "Dan", "confirmed": True,
+                "why": "paused since " + since_day(pause.get("since"))}
+    return {"since": None, "by": None, "confirmed": False,
+            "why": f"paused as far as can be told: its pause block {pause.get('unknown')}"}
 
 
 def short(text, n=60):
@@ -137,45 +145,72 @@ async def run_sweep(wf, program, root, rows, args, log):
         return {"apply": apply, "error": f"{type(error).__name__}: {str(error)[:200]}"}
 
 
+# @beacon[
+#   id=oc-archive-daily@discover,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=Every live unsealed program in one paged Room.programs read (include_sealed False, limit 500, never a kind filter so an UNKNOWN or unparseable root still reaches one_program, which asks Room.policy fresh); only a quick program is excluded. A page whose store, index or Workflowy coverage cannot be read is one named error row and no silent empty list.,
+# ]
 async def discover(wf, failures):
-    """Find live unsealed full programs and retain transient read failures in the daily receipt."""
-    import oc_seal_status
-    listing = await oc_seal_status.unsealed(wf)
-    failures.extend({"program": row["root"], "title": row.get("title"), "outcome": "error",
-                     "error": f"root read failed: {row['detail']}"}
-                    for row in listing["programs"] if row.get("error") == "transient")
-    return [row["root"] for row in listing["programs"]
-            if row.get("kind") == "full" and not row.get("archived") and not row.get("error")]
+    """Find live unsealed programs through Room; an unreadable discovery is reported, never silently empty."""
+    items, cursor = [], None
+    with oc_meta.open_room() as room:
+        while True:
+            page = room.programs(include_sealed=False, limit=500, cursor=cursor)
+            coverage, error = page.get("coverage") or {}, page.get("error") or {}
+            if (page.get("ok") is not True or coverage.get("store") not in (None, "ok")
+                    or coverage.get("index") not in (None, "ok")
+                    or coverage.get("workflowy") in ("silent", "unknown")):
+                detail = error.get("message") or error.get("code") or "unreadable coverage"
+                failures.append({"program": None, "outcome": "error",
+                                 "error": f"program discovery cannot be read: {detail}"})
+                return []
+            items.extend(page.get("items") or [])
+            cursor = page.get("next_cursor") if page.get("has_more") else None
+            if not cursor:
+                break
+    return [item["program"] for item in items if item.get("kind") != "quick" and item.get("program")]
 
 
 # @beacon[
 #   id=oc-archive-daily@one_program,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=Plan and cut one full program before its sweep, so this run's new freezes never look like missing marks in the plan's earlier inventory. Sweep even after a held or failed plan; retain structured work days release and live-session facts for the notice. A full program Dan's pause holds (oc_seal_status.pause_hold: Program Core asked fresh only for a root holding a pause block, no answer counting as in force) carries paused {since, why} on its row, so the notice holds it on purpose and never offers a Seal; its cut still follows the release's and the work days' own rules. Cut only clean ripe material above the existing floor. Quick programs are never cut or swept; held and failed rows keep their size and exact reason.,
+#   comment=Plan and cut one full program before its sweep, so this run's new freezes never look like missing marks in the plan's earlier inventory. Room.policy(fresh) decides the program's kind and any typed root_policy_unparseable or stage_config_unparseable hold, Room.program carries Dan's pause, and Room's answer is what the notice reads; the typed recheck_kept_codes of a real cut are kept on the row. Sweep even after a held or failed plan; retain structured work days release and live-session facts. Cut only clean ripe material above the existing floor. Quick programs are never cut or swept; held and failed rows keep their size and exact reason.,
 # ]
 async def one_program(wf, program, args):
     """Plan and cut, then sweep even on a held or failed plan; keep the notice's structured facts (and Dan's pause)
-    and recheck holds."""
+    and the cut's typed recheck codes."""
     log, row = io.StringIO(), {"program": program}
     sweep_inventory = None
     try:
+        with oc_meta.open_room() as room:
+            policy = room.policy(program, fresh=True)
+            program_answer = room.program(program)
+        p_data, p_err = policy.get("data") or {}, policy.get("error") or {}
+        p_code = p_data.get("policy_coverage") or p_data.get("policy_error_code") or p_err.get("code")
         with redirect_stdout(log):
             root, parent, rows, interface = await cut.read_program(wf, program)
         row["title"] = cut.title(root)
-        misread = alerts.quick_records_error(interface, root.get("note"))
-        if misread:
+        if p_code in ("root_policy_unparseable", "stage_config_unparseable"):
+            detail = p_data.get("policy_last_error") or p_err.get("message") or "malformed policy"
+            misread = f"quick program records do not parse ({p_code}: {detail})"
             row.update(outcome="held", eligible=0, kept=0, holds=[misread],
-                       hold_records=[alerts.hold_record("parse_error", misread)], moves=0,
-                       owner=alerts.owner_probe(interface))
+                       hold_records=[alerts.hold_record("parse_error", misread)], moves=0)
             raise _Held
-        if quick_policy(html.unescape(root.get("note") or "")):
+        if p_data.get("kind") == "quick":
             row.update(outcome="quick", eligible=0, kept=0, holds=[], moves=0)  # sealed and archived whole, never cut
             raise _Held
-        found = re.search(r"\[ap:([A-Z0-9]{6})\]", f"{program} {root.get('name') or ''}")
-        paused = await oc_seal_status.pause_hold(found.group(1), root.get("note")) if found else None
-        if paused:    # Dan's pause (§5.4, A4): the notice's fact; the cut below follows its own rules unchanged
-            row["paused"] = paused
+        prog_data = program_answer.get("data") if isinstance(program_answer.get("data"), dict) else {}
+        if policy.get("ok") is not True and prog_data.get("kind") is None:
+            detail = p_err.get("message") or p_err.get("code") or "the program cannot be read"
+            message = f"live sessions unclear: {detail}"
+            row.update(outcome="held", eligible=0, kept=0, holds=[message],
+                       hold_records=[alerts.hold_record("live_sessions_unclear", message)], moves=0)
+            raise _Held
+        pause = prog_data.get("pause") or {}
+        if pause.get("in_force") is True or pause.get("unknown"):   # Dan's own mark (§5.4, A4)
+            row["paused"] = pause_fact(pause)
         sweep_inventory = (root, rows)
         facts = await cut.read_facts(wf, program, root, rows, interface)
         with redirect_stdout(log):
@@ -193,8 +228,12 @@ async def one_program(wf, program, args):
         elif not args.apply:
             row["outcome"] = "would_cut"
         else:
+            plan["recheck_kept_codes"] = []
             with redirect_stdout(log):
                 receipt = await cut.apply_cut(wf, root, parent, plan, print_next=False)
+            kept_codes = list(dict.fromkeys(plan.get("recheck_kept_codes") or ()))
+            if kept_codes:
+                row["recheck_kept_codes"] = kept_codes
             row.update(moved=receipt["moved"] if receipt else 0,
                        moved_bytes=receipt["bytes"] if receipt else 0, planned=row["moves"])
             if receipt:
@@ -203,12 +242,12 @@ async def one_program(wf, program, args):
                 msg = "all planned frozen roots were kept by their recheck"
                 row.update(outcome="held", holds=[msg],
                            hold_records=[alerts.hold_record("recheck_kept_all", msg)])
-        if row["outcome"] == "held":
-            row["owner"] = alerts.owner_probe(interface)
     except _Held:
         pass
     except (InventoryIncomplete, ValueError, RuntimeError, KeyError, OSError) as error:
         row.update(outcome="error", error=f"{type(error).__name__}: {str(error)[:300]}")
+    if row.get("outcome") == "held":
+        row["owner"] = alerts.owner_probe(program)
     if sweep_inventory is not None:
         row["sweep"] = await run_sweep(wf, program, *sweep_inventory, args, log)
     row["tree_bytes"] = await alerts.tree_bytes(wf, program)
@@ -374,7 +413,7 @@ async def export_pending(wf, apply, *, include_cuts=True, after_refresh=None):
             why = "the cache refresh joined an earlier download, so it is no witness after the export"
         else:
             try:
-                records = json.loads(local_of(p).read_bytes()).get("nodes") or []
+                records = nexus_adapter.read_archive_export(local_of(p)).nodes
                 await oc_freeze.check_frozen(wf, set(p["frozen_roots"]) | oc_freeze.marked_ids(records))
             except oc_freeze.ArchiveRefused as error:
                 why = str(error)
@@ -407,7 +446,7 @@ def mib(n):
 #   comment=One program's daily line (G7): what moved or would move (ripe frozen roots), a hold with the named fact it could not read, the frozen roots still waiting by reason, and the sweep's summary (what is quiet and not frozen); the owner when held; Dan's pause when it holds the program (⏸ paused since …, no seal offered).,
 # ]
 def line_for(row):
-    name = f"{short(row.get('title') or '')} {row['program']}".strip()
+    name = f"{short(row.get('title') or '')} {row.get('program') or 'program discovery'}".strip()
     out = row["outcome"]
     if out == "cut":
         text = f"cut {row['moved']} of {row['planned']} ripe frozen roots, {mib(row['moved_bytes'])} → {row['dock']}"
@@ -459,12 +498,13 @@ def export_line(row):
 #   id=oc-archive-daily@daily,
 #   slice_labels=opc-basic,opc-archive,opc-history,
 #   kind=ast,
-#   comment=The daily archive batch over one Workflowy HTTP client (the seal's, so large subtree reads stay complete): discover the unsealed full programs, run one_program for each (plan and cut, then the freeze sweep), then archive_batch (seal quiet done quick programs, stage sealed roots) with export_pending as its archive step; write daily-‹UTC›.json and print one summary line. Under --json the last line is a receipt carrying the report path.,
+#   comment=The daily archive batch over one Workflowy HTTP client (the seal's, so large subtree reads stay complete): discover the unsealed programs through Room, run one_program for each (Room policy and pause, plan and cut, then the freeze sweep), then archive_batch (seal quiet done quick programs, stage sealed roots) with export_pending as its archive step; write the archive-daily-receipt/1 report and print one summary line. Under --json the report path goes out as a Contract C receipt, in the caller's --receipt-file when one is named.,
 # ]
 async def daily(args):
     """Use the seal's stdlib transport for the whole batch, without the SDK's 16 MiB SSE event cap."""
     started = datetime.now(timezone.utc)
-    report = {"started": started.isoformat(), "apply": args.apply, "min_mib": args.min_mib, "programs": [], "archives": [],
+    report = {"schema": "archive-daily-receipt/1", "started": started.isoformat(), "apply": args.apply,
+              "min_mib": args.min_mib, "programs": [], "archives": [],
               "selected": bool(args.program or args.export_only or args.sealed_only)}  # not a whole run
     async with Workflowy() as wf:
         if not (args.export_only or args.sealed_only):
@@ -490,7 +530,8 @@ async def daily(args):
           f"{report['sealed_summary']}{held + ' · ' if held else ''}report {path}", flush=True)
     if getattr(args, "json", False):
         outcome = "ok" if (args.apply or getattr(args, "sweep_apply", False)) else "dry_run"
-        oc_receipt.emit_receipt(outcome, report={"path": str(path.resolve())})
+        oc_receipt.emit_receipt(outcome, report={"path": str(path.resolve())},
+                                receipt_file=getattr(args, "receipt_file", None))
     return 0
 
 
@@ -516,6 +557,7 @@ def main(argv=None):
     parser.add_argument("--min-mib", type=float, default=1.0, help="smallest cut worth a piece, in MiB (default 1)")
     parser.add_argument("--json", action="store_true",
                         help="emit one compact Contract C JSON receipt as the last line of stdout")
+    parser.add_argument("--receipt-file", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
@@ -530,13 +572,14 @@ def main(argv=None):
                 msg = "another archive run holds the lock; nothing done"
                 print(f"archive_daily: {msg}", file=sys.stderr, flush=True)
                 if args.json:
-                    oc_receipt.emit_receipt("not_run", error=oc_receipt.make_error("operation_failed", msg))
+                    oc_receipt.emit_receipt("not_run", error=oc_receipt.make_error("operation_failed", msg),
+                                            receipt_file=args.receipt_file)
                 return 2
             return asyncio.run(daily(args))
     except (ValueError, RuntimeError, KeyError, OSError) as error:
         print(f"archive_daily: {error}", file=sys.stderr, flush=True)
         if args.json:
-            oc_receipt.emit_receipt("failed", error=oc_receipt.make_error(error))
+            oc_receipt.emit_receipt("failed", error=oc_receipt.make_error(error), receipt_file=args.receipt_file)
         return 1
 
 

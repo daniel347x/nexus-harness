@@ -23,7 +23,7 @@ def write(path, value):
 def corpus(tmp_path, monkeypatch):
     import oc_archive_cut
     monkeypatch.setattr(oc_archive_cut, "ledger_read", lambda: [])
-    snapshot = write(tmp_path / "snapshot.json", {"nodes_export": {"nodes": [
+    snapshot = write(tmp_path / "snapshot.json", {"snapshot_schema_version": 1, "nodes_export": {"nodes": [
         node("root", "[ap:PROGRAM] A program #prog-root"),
         node("working", "📁 Working notes", "root"),
         node("socket", "[ap:SOCKET] ⚖️ RESULT · Leg 1 · done #prog-result", "root"),

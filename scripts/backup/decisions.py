@@ -19,14 +19,15 @@ import contextlib
 import errno
 import fcntl
 import fnmatch
+import functools
 import hashlib
 import json
 import os
 import posixpath
 import re
 import secrets
-import socket
 import stat
+import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -101,11 +102,31 @@ def _new_id(prefix: str, now: datetime | None = None) -> str:
 
 
 def _detect_session() -> str | None:
-    for key in ("OC_SESSION_ID", "AGY_SESSION_ID", "CLAUDE_SESSION_ID", "OPENCODE_SESSION_ID"):
-        val = os.environ.get(key)
-        if val and val.strip():
-            return val.strip()
-    return None
+    """The CLI's session, read lazily through the one Room API; None whenever the control plane is offline.
+
+    `engine.room` is imported by name at call time (never at module import), so this module keeps its
+    standard-library-only import surface for `delete_guard.py` and every offline backup operation.
+    """
+    import importlib
+
+    try:
+        Room = importlib.import_module("engine.room").Room
+    except Exception:
+        return None
+    room = None
+    try:
+        room = Room.open()
+        ans = room.me()
+        if isinstance(ans, dict) and ans.get("ok") and isinstance(ans.get("data"), dict):
+            sess = ans["data"].get("session")
+            return str(sess).strip() if isinstance(sess, str) and sess.strip() else None
+        return None
+    except Exception:
+        return None
+    finally:
+        if room is not None:
+            with contextlib.suppress(Exception):
+                room.store.close()
 
 
 def resolve_decisions_dir(decisions_dir: Path | str | None = None) -> Path:
@@ -303,6 +324,7 @@ class DecisionRecord:
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
+            "schema": "backup-decision/1",
             "schema_version": self.schema_version,
             "decision_id": self.decision_id,
             "action": self.action,
@@ -470,6 +492,7 @@ class DeleteReceipt:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "schema": "backup-delete-receipt/1",
             "schema_version": self.schema_version,
             "receipt_id": self.receipt_id,
             "decision_id": self.decision_id,
@@ -646,27 +669,69 @@ def _bidir_contains(path_a: Path, path_b: Path) -> bool:
     return path_a == path_b or path_a.is_relative_to(path_b) or path_b.is_relative_to(path_a)
 
 
+def _config_root() -> Path:
+    return Path(__file__).resolve().parents[2] / "config"
+
+
+@functools.lru_cache(maxsize=1)
+def _load_delete_guard_paths() -> dict[str, Any]:
+    """The ONE protected/dangerous/managed path declaration, read from `config/delete-guard.json`.
+
+    Fail-closed: a missing, unreadable, malformed or incomplete file raises `GuardError`; there is no second
+    hardcoded list and no fallback. Cached so a steady-state decision is one read, and `cache_clear()` re-reads.
+    """
+    path = _config_root() / "delete-guard.json"
+    try:
+        text = path.read_text(encoding="utf-8")
+        data = json.loads(text)
+    except (OSError, ValueError) as error:
+        raise GuardError(f"{path}: cannot read the shared delete-guard declarations: {error}") from error
+    if not isinstance(data, dict):
+        raise GuardError(f"{path}: the path declarations must be a JSON object")
+
+    def strings(name: str, *, required: bool) -> list[str]:
+        value = data.get(name)
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise GuardError(f"{path}: {name} must be a list of strings")
+        if required and not value:
+            raise GuardError(f"{path}: {name} must list at least one entry")
+        return list(value)
+
+    protected_abs = strings("protected_abs", required=True)
+    protected_home_rel = strings("protected_home_rel", required=True)
+    dangerous_abs = strings("dangerous_abs", required=True)
+    managed_home_rel = strings("managed_home_rel", required=True)
+    pattern = data.get("drive_root_pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise GuardError(f"{path}: drive_root_pattern must be a non-empty regular expression string")
+    try:
+        drive_root_re = re.compile(pattern)
+    except re.error as error:
+        raise GuardError(f"{path}: drive_root_pattern does not compile: {error}") from error
+    return {
+        "protected_abs": protected_abs,
+        "protected_home_rel": protected_home_rel,
+        "dangerous_abs": dangerous_abs,
+        "managed_home_rel": managed_home_rel,
+        "drive_root_re": drive_root_re,
+    }
+
+
 def _danger_hit(canonical_path: str, home_real: str) -> bool:
-    """Exact parity with delete_guard.danger_hit (§5.6 / §5.9)."""
+    """Exact parity with delete_guard.danger_hit (§5.6 / §5.9), from the one shared config declaration."""
+    cfg = _load_delete_guard_paths()
     p = canonical_path.rstrip("/") or "/"
-    protected = [
-        "/",
-        home_real,
-        f"{home_real}/.config",
-        f"{home_real}/.local",
-        f"{home_real}/.claude",
+    home_clean = home_real.rstrip("/") or "/"
+    protected = [x.rstrip("/") or "/" for x in cfg["protected_abs"]] + [
+        home_clean if rel == "" else f"{home_clean}/{rel.lstrip('/')}".rstrip("/")
+        for rel in cfg["protected_home_rel"]
     ]
-    dangerous = (
-        protected
-        + ["/home", "/mnt"]
-        + [f"/mnt/{c}" for c in "abcdefghijklmnopqrstuvwxyz"]
-        + ["/mnt/wsl", "/mnt/wslg"]
-    )
+    dangerous = protected + [x.rstrip("/") or "/" for x in cfg["dangerous_abs"]]
     if p in dangerous:
         return True
     if any(q.startswith(p + "/") for q in protected):
         return True
-    return bool(DRIVE_ROOT_RE.fullmatch(p))
+    return bool(cfg["drive_root_re"].fullmatch(p))
 
 
 def validate_target_safety(
@@ -685,10 +750,10 @@ def validate_target_safety(
     if _danger_hit(p_str, home_real):
         raise GuardError(f"refused protected danger_hit root: {canonical_path}")
 
-    # P4 rev 2.9 N1.5 MANAGED stores — exact bidirectional containment.
-    managed_roots = (
-        os.path.realpath(f"{home_real}/.gemini/antigravity-cli"),
-        os.path.realpath(f"{home_real}/.local/state/opencode-companion/claude-headless"),
+    # P4 rev 2.9 N1.5 MANAGED stores — exact bidirectional containment, from the same declaration.
+    managed_roots = tuple(
+        os.path.realpath(home_real if rel == "" else f"{home_real}/{rel.lstrip('/')}")
+        for rel in _load_delete_guard_paths()["managed_home_rel"]
     )
     for managed in managed_roots:
         m_path = Path(managed)
@@ -933,141 +998,16 @@ def capture_witness(canonical_path: str) -> Witness:
     )
 
 
-def _pid_is_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    # Exclude zombie processes (state == 'Z') which hold no live Chrome lock.
-    try:
-        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-        rparen = stat_text.rfind(")")
-        if rparen != -1:
-            fields = stat_text[rparen + 2:].split()
-            if fields and fields[0] == "Z":
-                return False
-    except OSError:
-        pass
-    return True
-
-
-def _scan_proc_fds(canonical_path: str) -> list[int]:
-    """Scan /proc/*/fd outside decisions.lock for processes holding canonical_path or descendants."""
-    targets = {canonical_path.rstrip("/") or "/"}
-    try:
-        if not os.path.islink(canonical_path):
-            targets.add(os.path.realpath(canonical_path).rstrip("/") or "/")
-    except OSError:
-        pass
-    prefixes = tuple(t + "/" for t in targets if t != "/")
-    my_pid = os.getpid()
-    pids: set[int] = set()
-    try:
-        proc_entries = list(os.scandir("/proc"))
-    except OSError:
-        return []
-    for proc_entry in proc_entries:
-        if not proc_entry.name.isdigit():
-            continue
-        pid = int(proc_entry.name)
-        if pid == my_pid:
-            continue
-        fd_dir = f"/proc/{pid}/fd"
-        try:
-            fd_entries = list(os.scandir(fd_dir))
-        except OSError:
-            continue
-        for fd_entry in fd_entries:
-            try:
-                link = os.readlink(fd_entry.path)
-            except OSError:
-                continue
-            if link.endswith(" (deleted)"):
-                link = link[: -len(" (deleted)")]
-            clean = link.rstrip("/") or "/"
-            if clean in targets or any(clean.startswith(pref) for pref in prefixes):
-                pids.add(pid)
-                break
-    return sorted(pids)
-
-
-def _parse_singleton_lock(lock_path: Path, rel_name: str) -> dict[str, Any] | None:
-    try:
-        target = os.readlink(lock_path)
-    except OSError:
-        return None
-    hostname = socket.gethostname()
-    host_part, sep, pid_str = target.rpartition("-")
-    pid: int | None = None
-    host_match = False
-    pid_alive = False
-    if sep and host_part and pid_str.isdigit():
-        pid = int(pid_str)
-        host_match = host_part == hostname
-        if host_match:
-            pid_alive = _pid_is_alive(pid)
-    socket_present = os.path.lexists(lock_path.parent / "SingletonSocket")
-    return {
-        "name": rel_name,
-        "target": target,
-        "host_match": host_match,
-        "pid": pid,
-        "pid_alive": pid_alive,
-        "socket_present": socket_present,
-    }
-
-
-def _find_singleton_locks(canonical_path: str) -> list[dict[str, Any]]:
-    results: list[dict[str, Any]] = []
-    try:
-        st = os.lstat(canonical_path)
-    except OSError:
-        return results
-    if stat.S_ISLNK(st.st_mode):
-        if os.path.basename(canonical_path) == "SingletonLock":
-            info = _parse_singleton_lock(Path(canonical_path), "SingletonLock")
-            if info is not None:
-                results.append(info)
-        return results
-    if not stat.S_ISDIR(st.st_mode):
-        return results
-    stack: list[tuple[str, str]] = [(canonical_path, "")]
-    while stack:
-        cur_dir, rel_prefix = stack.pop()
-        try:
-            entries = list(os.scandir(cur_dir))
-        except OSError:
-            continue
-        for entry in entries:
-            rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
-            try:
-                est = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if stat.S_ISLNK(est.st_mode) and entry.name == "SingletonLock":
-                info = _parse_singleton_lock(Path(entry.path), rel)
-                if info is not None:
-                    results.append(info)
-            elif stat.S_ISDIR(est.st_mode):
-                stack.append((entry.path, rel))
-    results.sort(key=lambda item: item["name"])
-    return results
-
-
 def check_live_holders(canonical_path: str) -> HolderEvidence:
-    """Check /proc/*/fd and Chromium SingletonLock PIDs outside decisions.lock."""
-    open_pids = _scan_proc_fds(canonical_path)
-    locks = _find_singleton_locks(canonical_path)
-    active = bool(open_pids) or any(bool(item.get("pid_alive")) for item in locks)
+    """Check open fds and Chromium SingletonLock PIDs outside decisions.lock via the shared OS probe adapter."""
+    from adapters import os_probes
+
+    scan = os_probes.scan_proc_fds([canonical_path], match_descendants=True)
+    locks = [item.to_dict() for item in os_probes.find_singleton_locks(canonical_path)]
+    active = bool(scan.pids) or any(bool(item.get("pid_alive")) for item in locks)
     return HolderEvidence(
         checked_at=utc_iso(),
-        open_fd_pids=tuple(open_pids),
+        open_fd_pids=scan.pids,
         lock_symlinks=tuple(locks),
         active_in_use=active,
     )
@@ -1183,11 +1123,47 @@ def load_active(decisions_dir: Path | str | None = None) -> ActiveDecisions:
     return ActiveDecisions(decisions=tuple(records), corrupt_files=tuple(corrupt))
 
 
+@functools.lru_cache(maxsize=1)
+def _load_actor_authorities() -> tuple[str, ...]:
+    """The actor authorities declared by `config/actors.toml`; fail closed when they disagree with this writer."""
+    path = _config_root() / "actors.toml"
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise GuardError(f"{path}: cannot read the actor authorities: {error}") from error
+    order = ((data.get("authorities") or {}).get("order")) if isinstance(data, dict) else None
+    if not isinstance(order, list) or not all(isinstance(item, str) for item in order):
+        raise GuardError(f"{path}: authorities.order must be a list of strings")
+    if not set(VALID_ROLES).issubset(set(order)):
+        raise GuardError(f"{path}: authorities.order must include {sorted(VALID_ROLES)}")
+    return tuple(order)
+
+
+def _validate_authority_ref(ref: str) -> str:
+    """One new authority reference must parse through an H19 codec: AP/UUID handle, DR/CLM/DK/CW id, or Manager-Session id."""
+    import anchor_ids
+    from memory import ids as memory_ids
+    from manager_session_ids import parse_manager_session
+
+    text = ref.strip()
+    if anchor_ids.try_parse_handle(text) is not None:
+        return text
+    if memory_ids.is_valid(text):
+        return text
+    try:
+        parse_manager_session(text)
+    except (TypeError, ValueError):
+        raise GuardError(
+            f"invalid authority_ref {text!r}: must be a valid AP/UUID handle, DR/CLM/DK/CW id, or Manager-Session id"
+        ) from None
+    return text
+
+
 # @beacon[
 #   id=backup.decisions@create_decision,
 #   slice_labels=opc-backup,opc-delete-guard,opc-stores,
 #   kind=ast,
-#   comment=Validates a delete/ignore/allowlist DecisionRequest against danger_hit, protected managed paths (MANAGED), and vault/state bidirectional containment, captures -shm-immune disk witnesses outside decisions.lock, defaults expires_at strictly to null, prunes consumed/receipts older than 90 days on write, and writes Decision-Record v1 atomically under <1 ms decisions.lock.,
+#   comment=Validates a delete/ignore/allowlist DecisionRequest against config/delete-guard.json danger_hit and MANAGED declarations, vault/state bidirectional containment, config/actors.toml authorities and H19 codecs for a new authority_ref, captures -shm-immune disk witnesses outside decisions.lock, defaults expires_at strictly to null, prunes consumed/receipts older than 90 days on write, and writes a backup-decision/1 Decision-Record v1 (schema_version 1, decision_sha256 unchanged) atomically under <1 ms decisions.lock.,
 # ]
 def create_decision(
     req: DecisionRequest,
@@ -1199,8 +1175,10 @@ def create_decision(
         raise GuardError(f"invalid decision action: {req.action!r}")
     if req.by_role not in VALID_ROLES:
         raise GuardError(f"invalid authorized_by role: {req.by_role!r} (expected dan | manager | desk)")
+    _load_actor_authorities()
     if not isinstance(req.by_ref, str) or not req.by_ref.strip():
         raise GuardError("authority_ref (--by-ref) is required and must be non-empty")
+    _validate_authority_ref(req.by_ref)
     if not isinstance(req.reason, str) or not req.reason.strip():
         raise GuardError("reason is required and must be non-empty")
     if not req.paths:
@@ -1347,7 +1325,7 @@ def cancel_decision(decision_id: str, decisions_dir: Path | str | None = None) -
 #   id=backup.decisions@verify_target,
 #   slice_labels=opc-backup,opc-delete-guard,
 #   kind=ast,
-#   comment=Verifies one delete target outside decisions.lock: safety guards, parent realpath stability, lstat inode/type identity, proc-fd and SingletonLock live-holder checks, and -shm-immune witness equality (or monotonic-shrink bounds when allow_partial_retry=True).,
+#   comment=Verifies one delete target outside decisions.lock: safety guards, parent realpath stability, lstat inode/type identity, os_probes fd-holder and SingletonLock live-holder checks, and -shm-immune witness equality (or monotonic-shrink bounds when allow_partial_retry=True).,
 # ]
 def verify_target(
     target: DecisionTarget,
@@ -1558,10 +1536,11 @@ def _load_shrink_credits_locked(store_dir: Path) -> dict[str, Any]:
     path = store_dir / "shrink-credits.json"
     data = _read_json(path)
     if not isinstance(data, dict) or data.get("schema_version") != 1:
-        return {"schema_version": 1, "credits": [], "high_water": {}}
+        return {"schema": "backup-shrink-credits/1", "schema_version": 1, "credits": [], "high_water": {}}
     credits = data.get("credits")
     high_water = data.get("high_water")
     return {
+        "schema": "backup-shrink-credits/1",
         "schema_version": 1,
         "credits": list(credits) if isinstance(credits, list) else [],
         "high_water": dict(high_water) if isinstance(high_water, dict) else {},

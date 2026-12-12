@@ -50,6 +50,9 @@ import sys
 import tempfile
 import time
 
+import anchor_ids
+import manager_session_ids
+import nexus_adapter
 import oc_archive_alerts as alerts
 import oc_archive_cut as cut
 import oc_archive_sealed as sealed
@@ -68,14 +71,12 @@ HINT = "This is a hint. It might not be correct."
 DRY_RUN_HOURS = 24
 WINDOW = timedelta(hours=1)                               # never start --apply this close to the daily's slot
 SLOT_UTC_HOUR = 19
-SESSION_DOCK = re.compile(r"Manager-Session-(\d+)(?:-([a-z]))?(?=$|\s+[—–·-]\s)")   # a sub-session may carry a topic
 CHECKPOINT = re.compile(r"🔖\s*curated\s*·\s*(\d{4}-\d{2}-\d{2})")
 RECORD_LINE = re.compile(r"^\s*(?:[-*+]\s+)?(?:\*\*)?\s*🧵")
 SEAL_ONLY = re.compile(r"^\W*(?:dan\s*[:—–-]\s*)?(?:please\s+)?(?:the\s+)?seal(?:\s+it)?"
                        r"(?:\s*[,—–-]?\s*(?:in|from)\s+the\s+(?:manager\s+)?app)?(?:\s*\([^()]*\))?\W*$", re.I)
 TETHER = re.compile(r"\btether\s+(\[ap:[A-Z0-9]{6}\]|`?[a-f0-9]{8}`?)", re.I)
 UUID_HEX = re.compile(r"(?<![\w-])[a-f0-9]{8}(?:-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?(?![\w-])")
-AP_TOKEN = re.compile(r"\[ap:([A-Z0-9]{6})\]")
 
 
 class Stop(RuntimeError):
@@ -101,10 +102,19 @@ def raw_bytes(row):
     return len((row.get("name") or "").encode("utf-8")) + len((row.get("note") or "").encode("utf-8"))
 
 
+def read_export(path):
+    """One export file's records document through nexus_adapter, which is the only decoder of the format."""
+    try:
+        export = nexus_adapter.read_archive_export(path)
+    except nexus_adapter.NexusAdapterError as error:
+        raise Stop(f"the archive export {path} cannot be read ({error})") from None
+    return {"archive": export.archive, "nodes": export.nodes}
+
+
 def session_of(title):
     """('274', None) / ('314', 'a') for a session Dock's title (tags and AP-ID already off), else None."""
-    match = SESSION_DOCK.match(title or "")
-    return (match[1], match[2]) if match else None
+    found = manager_session_ids.extract_from_dock_name(title or "")
+    return (str(found.ordinal), found.sub_ordinal or None) if found else None
 
 
 def session_label(title):
@@ -276,7 +286,7 @@ def find_roots(block, known):
             continue
         core = sealed.core_of(row)
         note = status.unescape(row.get("note"))
-        tagged = bool(sealed.ROOT_TAG.search(sealed.name_of(row)))
+        tagged = bool(sealed.root_tag_pattern().search(sealed.name_of(row)))
         interface = "program_interface" in note and status.parse_root(note)["program"]
         if tagged or interface or (core and core in known):
             roots[ident] = {"core": core, "tagged": tagged, "interface": bool(interface)}
@@ -287,7 +297,7 @@ def cited_lines(note):
     """[(line number, text, is a 🧵 session-record line, handles)] for every line citing a handle."""
     out = []
     for number, line in enumerate(status.unescape(note).splitlines(), 1):
-        handles = [f"[ap:{core}]" for core in AP_TOKEN.findall(line)] + UUID_HEX.findall(line)
+        handles = list(anchor_ids.find_ap_citations(line)) + UUID_HEX.findall(line)
         if handles:
             out.append((number, line.strip(), bool(RECORD_LINE.match(line)), list(dict.fromkeys(handles))))
     return out
@@ -628,20 +638,56 @@ async def export_records(wf, from_id, purpose):
         except sealed.Hold as error:
             raise Stop(f"the {purpose} export of the block was not verified ({error}); nothing written. Run again; if "
                        "it repeats, the daemon's export is at fault") from None
-        data = json.loads(local.read_bytes())
-        records = sealed.records_of(data, from_id)
+        records = sealed.records_of(read_export(local), from_id)
         if ack["node_count"] != len(records):
             raise Stop(f"the {purpose} export says {ack['node_count']} nodes but holds {len(records)}; nothing written")
         return records, ack
 
 
+# @beacon[
+#   id=oc-carry-forward@primary_dock,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=The current primary Manager Session from Room only: Room.holder("primary") names its number and session, Room.tenures("primary") paged to the last page names the tenure's record Dock and every open sub-session page across all Manager Session numbers; each open page is normalized with an `id` (NNN-ordinal) and `uuid` from its record Dock while its tenure fields are kept. A missing holder, tenure or record Dock is a plain stop; no registry or Dock read happens here.,
+# ]
 async def primary_dock():
-    """(number, Dock uuid, sub-session pages) of the current primary, as oc.sh managers reads it."""
-    import oc_managers
-    newest, pages = await oc_managers.read_pages()
-    if not newest:
-        raise Stop("the current primary Manager Session cannot be read (no Manager-Session-NNN Dock found)")
-    return f"{newest[0]:03d}", newest[1].get("uuid"), pages
+    """(number, Dock uuid, sub-session pages) of the current primary, from Room.holder and Room.tenures."""
+    import oc_meta
+    with oc_meta.open_room() as room:
+        answer = room.holder("primary")
+        data = answer.get("data") if isinstance(answer, dict) and answer.get("ok") else None
+        if not isinstance(data, dict) or not isinstance(data.get("number"), int):
+            raise Stop("the current primary Manager Session cannot be read from Room")
+        number, primary_sid = int(data["number"]), data.get("session")
+        rows, cursor = [], None
+        while True:
+            page = room.tenures("primary", limit=100, cursor=cursor)
+            if page.get("ok") is not True:
+                detail = (page.get("error") or {}).get("message") or "no answer"
+                raise Stop(f"the current primary's tenures cannot be read from Room ({detail})")
+            rows.extend(page.get("items") or ())
+            cursor = page.get("next_cursor") if page.get("has_more") else None
+            if not cursor:
+                break
+    primary = [t for t in rows if t.get("number") == number and t.get("sub_ordinal") is None]
+    primary.sort(key=lambda t: (t.get("session") != primary_sid, t.get("ended_at") is not None))
+    row = primary[0] if primary else {}
+    dock = row.get("record_dock_uuid") or row.get("dock_ap")
+    if not dock:
+        raise Stop(f"the current primary Manager Session {number:03d}'s record Dock cannot be read from Room")
+    pages = [
+        {
+            **t,
+            "id": f"{int(t['number']):03d}-{str(t['sub_ordinal']).strip().lower()}",
+            "uuid": t.get("record_dock_uuid"),
+        }
+        for t in rows
+        if (t.get("number") is not None
+            and t.get("sub_ordinal") not in (None, "")
+            and str(t.get("sub_ordinal")).strip() != ""
+            and t.get("ended_at") is None)
+    ]
+    return f"{number:03d}", dock, pages
 
 
 async def outside_checkpoint(wf, from_id):
@@ -658,14 +704,18 @@ async def outside_checkpoint(wf, from_id):
     return max(dates) if dates else None
 
 
+# @beacon[
+#   id=oc-carry-forward@live_blockers,
+#   slice_labels=opc-basic,opc-archive,opc-room-api,
+#   kind=ast,
+#   comment=The seal's own quiescence check read through Room's live sessions (oc_freeze.live_sessions): [] when every session of the program is quiet, one named line per live session otherwise, and the reader's own notes when it cannot read them (never quiet).,
+# ]
 async def live_blockers(wf, core, note):
-    """The seal's own quiescence check: [] when every session of the program is quiet; a reason otherwise."""
-    try:
-        rows = await seal.registry_history(wf, f"[ap:{core}]")
-        clear, _, blockers = await asyncio.to_thread(seal.quiescence, rows, f"[ap:{core}]")
-    except Exception as error:  # noqa: BLE001 — can't tell is never quiet
-        return [f"can't tell ({sealed.error_line(error)[:160]})"]
-    return [] if clear else (blockers or ["not quiet"])
+    """The seal's quiescence check: [] when every session of the program is quiet; a reason otherwise."""
+    live = oc_freeze.live_sessions(f"[ap:{core}]")
+    if not live.get("readable"):
+        return list(live.get("notes") or ["live sessions unreadable"])
+    return [f"{s['id']}: {s.get('why') or 'live'}" for s in (live.get("sessions") or ()) if s.get("live")]
 
 
 # ----------------------------------------------------------------------------- receipts
@@ -722,8 +772,7 @@ def choose_file(stem, from_id, now):
     base = folder / f"{stem}.json"
     if os.path.lexists(base):
         try:
-            data = json.loads(base.read_bytes())
-            sealed.records_of(data, from_id)
+            sealed.records_of(read_export(base), from_id)
             ours = True
         except Exception:  # noqa: BLE001 — anything else is somebody else's file
             ours = False
@@ -883,7 +932,7 @@ async def archive_block(wf, plan, report, *, from_id, protected, known, now):
                                                     archive_name=f"{span} · {plan['from']['title']}")
                 except sealed.Hold as error:
                     raise Stop(f"the export was not verified ({error}); nothing installed or deleted") from None
-                records = sealed.records_of(json.loads(temporary.read_bytes()), from_id)
+                records = sealed.records_of(read_export(temporary), from_id)
                 if ack["node_count"] != len(records):
                     raise Stop(f"the export says {ack['node_count']} nodes but the file holds {len(records)}: not "
                                "installed, nothing deleted")
@@ -1035,11 +1084,24 @@ def _room_marks():
         room.store.close()
 
 
+def _same_primary_dock(target, primary):
+    """True when live Workflowy target dict matches primary_dock()'s UUID or [ap:CORE] dock_ap fallback."""
+    if not primary or not isinstance(target, dict):
+        return False
+    if target.get("id") == primary:
+        return True
+    primary_core = anchor_ids.ap_core(primary)
+    if not primary_core:
+        return False
+    target_core = sealed.core_of(target) or anchor_ids.ap_core(target.get("ap_id"))
+    return target_core == primary_core
+
+
 # @beacon[
 #   id=oc-carry-forward@carry,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=One carry_forward run: preconditions (--to is the current primary's Dock, --from holds only older session Docks under Manager Sessions and no protected node; with --apply the daily's slot window, Seal all, the cut lock and a recent unchanged dry run), one witness export of the block, the plan (Planner) with its red flags (red_flags: large programs moving forward that the daily is not slimming, printed first), then with --apply the moves into one container and the verified archive; one receipt per run. The plan's active stars and Keeps come only from Room.marks and fail closed pre-migration.,
+#   comment=One carry_forward run: preconditions (--to is the current primary's Dock — Room.holder and Room.tenures —, --from holds only older session Docks under Manager Sessions and no protected node; with --apply the daily's slot window, Seal all, the cut lock and a recent unchanged dry run), one witness export of the block decoded by nexus_adapter, the plan (Planner) with its red flags (red_flags: large programs moving forward that the daily is not slimming, printed first), then with --apply the moves into one container and the verified archive; one receipt per run. The plan's active stars and Keeps, and each root's live blockers, come only from Room and fail closed pre-migration.,
 # ]
 async def carry(args, wf, started, report, out=print):
     """The whole run, filling `report` as it goes (so a stop keeps every confirmed move); raises Stop for a plain
@@ -1059,16 +1121,18 @@ async def carry(args, wf, started, report, out=print):
     from_id = source["id"]
     number, primary, pages = await primary_dock()
     target = await status.read_root(wf, args.to)
-    if target["error"] or target.get("archived") or target.get("id") != primary:
+    if target["error"] or target.get("archived") or not _same_primary_dock(target, primary):
+        label = primary if anchor_ids.ap_core(primary) else short(primary)
         raise Stop(f"--to {args.to} is not the current primary's Dock: that is Manager-Session-{number} "
-                   f"(`{short(primary)}`). Nothing written")
+                   f"(`{label}`). Nothing written")
+    primary_id = target["id"]
     preconditions.append(("✅", f"--to is the current primary's Dock (Manager-Session-{number})"))
     chain = await status.ancestors_of(wf, source.get("parent_id"), {}, limit=40)
     if MANAGER_SESSIONS_DOCK not in chain:
         raise Stop("--from is not inside 🛰️ MANAGER SESSIONS: carry_forward only archives old Manager Sessions")
     settings = cut.oc_history_settings.load()
     open_ids = {p["id"] for p in pages}
-    protected = {primary, MANAGER_SESSIONS_DOCK, ARCHIVES_DOCK, SUB_SESSIONS_CONTAINER, settings.seals_dock,
+    protected = {primary_id, MANAGER_SESSIONS_DOCK, ARCHIVES_DOCK, SUB_SESSIONS_CONTAINER, settings.seals_dock,
                  *(p["uuid"] for p in pages if p.get("uuid"))}
     if from_id in protected:
         raise Stop(f"--from `{short(from_id)}` is itself protected (the current primary, Manager Sessions, ARCHIVES, "
@@ -1114,7 +1178,7 @@ async def carry(args, wf, started, report, out=print):
     from program_cards import ProgramCards
     residue = (await wf.read_note(RESIDUE))[1]
     board = (await wf.read_note(settings.seal_board))[1]
-    planner = Planner(wf, block, primary=number, to_id=primary, forward=args.forward or (),
+    planner = Planner(wf, block, primary=number, to_id=primary_id, forward=args.forward or (),
                       checkpoint_outside=await outside_checkpoint(wf, from_id), residue=residue, board=board,
                       known=known, sealed_cores=set(ledger.read()), cards=ProgramCards().all(sorted(roots_cores)),
                       marks=_room_marks(), live_check=lambda core, note: live_blockers(wf, core, note))
@@ -1157,12 +1221,12 @@ async def carry(args, wf, started, report, out=print):
         out(line)
     # The primary may have changed while the plan was read: --to must still be it.
     number_now, primary_now, _ = await primary_dock()
-    if primary_now != primary:
+    if number_now != number or not _same_primary_dock(target, primary_now):
         raise Stop(f"the current primary changed during the run (now Manager-Session-{number_now}); nothing moved. "
                    "Tell the Conductor, then run the dry run again with the new --to")
     receipt = receipt_dir() / f"carry-{started:%Y%m%dT%H%M%SZ}.json"
     if plan["forward"]:
-        box, how = await container(wf, primary, from_id, span, started, receipt)
+        box, how = await container(wf, primary_id, from_id, span, started, receipt)
         report["container"] = {"id": box, "how": how}
         out(f"\nContainer: `{short(box)}` ({how}); moving:")
         await move_forward(wf, plan, box, from_id, report["moves"], out)

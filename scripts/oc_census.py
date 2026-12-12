@@ -130,9 +130,35 @@ def _is_slow_9p(path):
 
 
 def _nexus_repo_path(spec, home):
-    settings = _json(_path(spec["settings_path"], home)) if spec.get("settings_path") else None
-    raw = (settings or {}).get("repository") or spec.get("default_path")
-    return _path(raw, home) if raw else None
+    """The one strict export.json predicate: default_path only when the relocation file does not exist.
+
+    An existing export.json that is unreadable, malformed, non-object, or carries an empty, non-string or
+    relative repository fails closed with None instead of silently pinning the old repository.
+    """
+    settings_path = spec.get("settings_path")
+    if settings_path:
+        path = _path(settings_path, home)
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            default = spec.get("default_path")
+            return _path(default, home) if default else None
+        except OSError:
+            return None
+        try:
+            data = json.loads(raw_text)
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        repository = data.get("repository")
+        if not isinstance(repository, str) or not repository.strip():
+            return None
+        from nexus_adapter import windows_to_wsl
+        resolved = windows_to_wsl(Path(repository.strip()).expanduser())
+        return resolved if resolved.is_absolute() else None
+    default = spec.get("default_path")
+    return _path(default, home) if default else None
 
 
 def _saved_conversations(path):
@@ -321,42 +347,30 @@ def _tree_reading(trees, paths, excludes=(), *, walk_ceiling=WALK_ENTRY_CEILING,
     return out
 
 
-def _processes(proc):
-    rows = []
-    page_size = os.sysconf("SC_PAGE_SIZE")
-    for entry in proc.iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            exe = os.readlink(entry / "exe").removesuffix(" (deleted)")
-            argv = [x.decode("utf-8", "replace") for x in (entry / "cmdline").read_bytes().split(b"\0") if x]
-            rss = int((entry / "statm").read_text().split()[1]) * page_size
-            try:
-                comm = (entry / "comm").read_text().strip()
-            except FileNotFoundError:
-                comm = Path(exe).name
-            rows.append({"pid": int(entry.name), "exe": exe, "argv": argv, "rss": rss, "comm": comm})
-        except (OSError, ValueError, IndexError):
-            continue  # A process that exits during the read is not a zero-sized process.
-    return rows
+def _field(row, key):
+    """Read a process-sample field from a Mapping fixture or from a real `ProcessSample` attribute."""
+    if isinstance(row, Mapping):
+        return row.get(key)
+    return getattr(row, key, None)
 
 
 def _process_reading(source, rows, home):
     def matches(row):
-        if not any(fnmatch.fnmatchcase(row["exe"], str(_path(p, home)))
+        argv = _field(row, "argv") or ()
+        if not any(fnmatch.fnmatchcase(str(_field(row, "exe") or ""), str(_path(p, home)))
                    for p in source.get("executable_paths", [])):
             return False
-        if source.get("comm_patterns") and not any(fnmatch.fnmatchcase(row["comm"], p)
+        if source.get("comm_patterns") and not any(fnmatch.fnmatchcase(str(_field(row, "comm") or ""), p)
                                                    for p in source["comm_patterns"]):
             return False
         if source.get("script_paths") and not any(fnmatch.fnmatchcase(arg, str(_path(p, home)))
-                                                  for p in source["script_paths"] for arg in row["argv"][1:]):
+                                                  for p in source["script_paths"] for arg in argv[1:]):
             return False
-        return all(arg in row["argv"][1:] for arg in source.get("args", []))
+        return all(arg in argv[1:] for arg in source.get("args", []))
 
     selected = [r for r in rows if matches(r)]
-    return {"value": sum(r["rss"] for r in selected) if selected else None,
-            "pids": [r["pid"] for r in selected],
+    return {"value": sum(_field(r, "rss") or 0 for r in selected) if selected else None,
+            "pids": [_field(r, "pid") for r in selected],
             **({} if selected else {"missing": "no process matched the executable path"})}
 
 
@@ -369,9 +383,45 @@ def _vitals():
 
 
 def _host_health():
-    from claude_headless.client import Client, SOCKET_PATH
-    return Client(Path(os.environ.get("OC_CLAUDE_HOST_SOCKET", SOCKET_PATH))).request(
-        "health", deadline=time.monotonic() + 10, lifecycle_memory=True)
+    """The read-only host projection: `Room.health()["host"]` plus its close receipts; never a host RPC."""
+    import oc_meta
+    unavailable = {
+        "status": "missing",
+        "present": False,
+        "stale": True,
+        "polled_at": None,
+        "age_s": None,
+        "observer_active": False,
+        "lifecycle_active": False,
+        "forget_neon": False,
+        "antigravity_native": None,
+        "lifecycle": None,
+        "lifecycle_memory": None,
+        "lifecycle_memory_at": None,
+        "lifecycle_memory_stale": True,
+        "closes": [],
+    }
+    try:
+        with oc_meta.open_room() as room:
+            ans = room.health()
+            closes_ans = room.closes(limit=100)
+    except Exception:
+        return unavailable
+    if not isinstance(ans, dict) or ans.get("ok") is not True:
+        return unavailable
+    cov = ans.get("coverage") or {}
+    if not isinstance(cov, Mapping) or cov.get("store") != "ok":
+        return unavailable
+    data = ans.get("data") or {}
+    keeper = data.get("keeper") or {}
+    if isinstance(keeper, Mapping) and keeper.get("stale") is True:
+        return unavailable
+    host = data.get("host")
+    if not isinstance(host, dict) or host.get("present") is not True:
+        status = host.get("status", "missing") if isinstance(host, dict) else "missing"
+        return {**unavailable, "status": status}
+    closes_items = closes_ans.get("items") if isinstance(closes_ans, dict) and closes_ans.get("ok") else []
+    return {**host, "present": True, "closes": list(closes_items or ())}
 
 
 def _memory_reading(records, line):
@@ -451,46 +501,38 @@ def _unit_rows(now):
 
 
 def _backup_config():
-    try:
-        from oc_backup import load_config
-    except (ImportError, AttributeError):
-        # U1b's thin shim may not keep the loader: the published config is the same file it would read.
-        return _json(HERE.parent / "config/backup.json") or {}
-    return load_config()
+    """The published catalog itself; no shim loader, no ImportError fallback."""
+    from backup import catalog
+    return catalog.load_catalog()
 
 
 def _backup_success(config):
-    """Only the existing backup receipts; a newer successful run clears a failed unit result.
+    """Only the existing backup truth: strict `backup-health/2` receipts/health.json, no legacy fallback.
 
-    receipts/health.json is the one atomic truth when it is published (its tiers carry the run of each tier that
-    last ended ok or degraded); the older snapshot receipts and library-*.json files are read only while it is absent.
+    Its tiers carry the run of each tier that last ended ok or degraded; a newer successful run clears a failed
+    unit result. A missing, corrupt, wrong-schema or legacy-schema health file contributes nothing.
     """
-    receipts = Path(config["local_root"]) / "receipts"
-    health = _json(receipts / "health.json")
-    if isinstance(health, dict):
-        successes = {}
-        tiers = health.get("tiers")
-        for tier, info in (tiers.items() if isinstance(tiers, dict) else ()):
-            if isinstance(info, dict) and info.get("last_outcome") in ("ok", "degraded"):
-                at = epoch(info.get("last_good_at"))
-                if at is not None:
-                    successes[tier] = max(successes.get(tier, 0), at)
-        return successes
-    from oc_backup import list_snapshots
+    local_root = config["local_root"] if isinstance(config, Mapping) else getattr(config, "local_root", None)
+    if not local_root:
+        return {}
+    health = _json(Path(local_root) / "receipts" / "health.json")
+    if not isinstance(health, dict):
+        return {}
+    if "schema" in health:
+        if health["schema"] != "backup-health/2":
+            return {}
+        if "schema_version" in health and not (
+                type(health["schema_version"]) is int and health["schema_version"] == 2):
+            return {}
+    elif not (type(health.get("schema_version")) is int and health["schema_version"] == 2):
+        return {}
     successes = {}
-    for snapshot in list_snapshots(Path(config["local_root"])):
-        receipt = snapshot["receipt"] or {}
-        groups = receipt.get("groups") or {}
-        if groups and all(g.get("status") == "ok" for g in groups.values()):
-            at = epoch(receipt.get("started_at")) or snapshot["at"].timestamp()
-            tier = snapshot["tier"]
-            successes[tier] = max(successes.get(tier, 0), at)
-    for path in receipts.glob("library-*.json"):
-        receipt = _json(path) or {}
-        if receipt.get("outcome") == "ok":
-            at = epoch(receipt.get("started_at"))
+    tiers = health.get("tiers")
+    for tier, info in (tiers.items() if isinstance(tiers, dict) else ()):
+        if isinstance(info, dict) and info.get("last_outcome") in ("ok", "degraded"):
+            at = epoch(info.get("last_good_at"))
             if at is not None:
-                successes["library"] = max(successes.get("library", 0), at)
+                successes[tier] = max(successes.get(tier, 0), at)
     return successes
 
 
@@ -526,43 +568,123 @@ def _workflowy_inventory(status_path):
 
 
 def _workflowy_releases(folder):
-    """Release is the archive owner's existing freeze fact, not another release register."""
-    reports = sorted(folder.glob("daily-*.json"))
-    report = _json(reports[-1]) if reports else None
-    if report is None:
+    """Release is the archive owner's existing freeze fact, not another release register.
+
+    The newest `archive-daily-receipt/1` report decides; unclear holds stay unknown, and indexed Room program
+    facts join in only where the receipt neither resolved nor held a program.
+    """
+    reports = sorted(Path(folder).glob("daily-*.json"))
+    if not reports:
         return None
-    result = {}
+    try:
+        report = json.loads(reports[-1].read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(report, dict):
+        return None
+    if "schema" in report and report["schema"] != "archive-daily-receipt/1":
+        return None
+    result, unclear_handles = {}, set()
     unclear = {"freeze_unavailable", "freeze_facts_unread", "freeze_register_malformed"}
-    for row in report.get("programs", []):
-        facts = row.get("freeze_facts") or {}
-        kinds = {hold.get("kind") for hold in row.get("hold_records") or []}
-        if row.get("program") and "release" in facts and not (kinds & unclear):
-            result[row["program"]] = bool(facts["release"])
+    rows = report.get("programs")
+    for row in (rows if isinstance(rows, list) else ()):
+        if not isinstance(row, Mapping):
+            continue
+        handle = row.get("program")
+        if not isinstance(handle, str) or not handle:
+            continue
+        facts = row.get("freeze_facts")
+        facts = facts if isinstance(facts, Mapping) else {}
+        kinds = {hold.get("kind") for hold in (row.get("hold_records") or ()) if isinstance(hold, Mapping)}
+        if kinds & unclear:
+            unclear_handles.add(handle)
+        elif "release" in facts:
+            result[handle] = bool(facts["release"])
+    # Join indexed Room program facts; a receipt row or an unclear hold always stays authoritative.
+    import oc_meta
+    try:
+        with oc_meta.open_room() as room:
+            cursor = None
+            while True:
+                kwargs = {"include_sealed": True, "limit": 500}
+                if cursor is not None:
+                    kwargs["cursor"] = cursor
+                ans = room.programs(**kwargs)
+                if not isinstance(ans, dict) or ans.get("ok") is not True:
+                    break
+                for item in ans.get("items") or ():
+                    if not isinstance(item, Mapping):
+                        continue
+                    handle = item.get("program")
+                    if not isinstance(handle, str) or not handle or handle in result or handle in unclear_handles:
+                        continue
+                    lifecycle = item.get("lifecycle")
+                    lifecycle = lifecycle if isinstance(lifecycle, Mapping) else {}
+                    for fact in ("release", "released"):
+                        if fact in lifecycle:
+                            result[handle] = bool(lifecycle[fact])
+                            break
+                        if fact in item:
+                            result[handle] = bool(item[fact])
+                            break
+                if not ans.get("has_more") or not ans.get("next_cursor"):
+                    break
+                cursor = ans["next_cursor"]
+    except Exception:
+        pass  # A census read without an engine store keeps the receipt's own facts.
     return result
 
 
 def _workflowy_statuses(inventory):
-    """Reuse the seal reader over measured root facts and local JSON cards and seal lines; no SQLite or daemon call."""
-    import oc_seal_ledger
-    import oc_seal_status
-    from program_cards import ProgramCards
-    programs = inventory.get("programs") or []
-    cores = [match[1] for row in programs if (match := re.fullmatch(r"\[ap:([A-Z0-9]{6})\]", row["handle"]))]
-    cards, seals = ProgramCards().all(cores), oc_seal_ledger.latest()
+    """Room's indexed program facts over the nightly inventory's handles; fail closed to unknown."""
+    import anchor_ids
+    import oc_meta
+    programs = inventory.get("programs") or ()
+    by_core = {}
+    try:
+        with oc_meta.open_room() as room:
+            cursor = None
+            while True:
+                kwargs = {"include_sealed": True, "limit": 500}
+                if cursor is not None:
+                    kwargs["cursor"] = cursor
+                ans = room.programs(**kwargs)
+                if not isinstance(ans, dict) or ans.get("ok") is not True:
+                    return None
+                cov = ans.get("coverage") or {}
+                if (not isinstance(cov, Mapping)
+                        or cov.get("store") != "ok"
+                        or cov.get("index") not in (None, "ok")
+                        or cov.get("workflowy") not in (None, "ok")):
+                    return None
+                for item in ans.get("items") or ():
+                    if not isinstance(item, Mapping):
+                        continue
+                    core = anchor_ids.ap_core(item.get("program"))
+                    if not core:
+                        continue
+                    lifecycle = item.get("lifecycle") if isinstance(item.get("lifecycle"), dict) else {}
+                    pause = item.get("pause") if isinstance(item.get("pause"), dict) else {}
+                    status_val = item.get("status")
+                    status_norm = status_val.strip().lower() if isinstance(status_val, str) else None
+                    by_core[core] = {
+                        "kind": item.get("kind"),
+                        "finished": status_norm in ("done", "finished"),
+                        "sealed": bool(lifecycle.get("sealed")) or status_norm == "sealed",
+                        "unknown": bool(status_norm in (None, "", "unknown", "unreadable") or pause.get("unknown")),
+                    }
+                if not ans.get("has_more") or not ans.get("next_cursor"):
+                    break
+                cursor = ans["next_cursor"]
+    except Exception:
+        return None
     result = {}
-    for row in programs:
-        match = re.fullmatch(r"\[ap:([A-Z0-9]{6})\]", row["handle"])
-        if not match:
+    for row in (programs if isinstance(programs, (list, tuple)) else ()):
+        if not isinstance(row, Mapping):
             continue
-        core, facts = match[1], row.get("seal_facts")
-        if facts is None:
-            result[core] = {"unknown": "the nightly measure has no seal-reader root facts"}
-            continue
-        pause = {"unknown": "the measured root has a pause record; its current state was not read"} if facts.get("pause") else None
-        word = oc_seal_status.status_word(facts, cards.get(core), None, pause=pause)
-        result[core] = {"kind": facts.get("kind"), "finished": word == oc_seal_status.FINISHED,
-                        "sealed": core in seals or bool(facts.get("pointer")),
-                        "unknown": word in {oc_seal_status.UNKNOWN, oc_seal_status.UNREADABLE}}
+        core = anchor_ids.ap_core(row.get("handle"))
+        if core and core in by_core:
+            result[core] = by_core[core]
     return result
 
 
@@ -573,6 +695,7 @@ def _primary_manager_stamp() -> str | None:
 
 
 def _workflowy_primary():
+    """The primary Manager's Room stamp through the shared codec, never .oc_config.json."""
     return _primary_manager_stamp()
 
 
@@ -580,7 +703,7 @@ def _workflowy_primary():
 #   id=oc-census@measure,
 #   slice_labels=opc-stores,opc-backup,
 #   kind=ast,
-#   comment=Measure the limits table (config/census.json) at idle I/O priority: SQLite 100-byte headers (including store:neon-index with saved .db count and health.antigravity.native), hardlink-deduped folder walks bounded by default 200k or per-line ceiling (e.g. store:runtime-source at 2M, ~/oc-worktrees, store:claude-side, memory vectors/state), process RSS, journalctl disk usage, owners' status records, backup units and vitals, backup receipts/health.json unaccounted count (backup:unaccounted; missing/unreadable reads unknown), and store:backup-decisions. Slow 9P outside-root lines report cached weekly figures with dates instead of stalling the daily run.,
+#   comment=Measure the limits table (config/census.json) at idle I/O priority: SQLite 100-byte headers (including store:neon-index with saved .db count and Room.health()['host'].antigravity_native), hardlink-deduped folder walks bounded by default 200k or per-line ceiling (e.g. store:runtime-source at 2M, ~/oc-worktrees, store:claude-side, memory vectors/state), process RSS through adapters.os_probes.list_processes, journalctl disk usage, owners' status records, backup units and vitals, strict backup-health/2 receipts/health.json unaccounted count (backup:unaccounted; missing/unreadable reads unknown), and store:backup-decisions. Program statuses and the primary seat read through Room.programs and Room.holder; host health and lifecycle through Room.health()['host'] and Room.closes, whose read-time staleness keeps a quiet keeper unknown instead of green. Slow 9P outside-root lines report cached weekly figures with dates instead of stalling the daily run.,
 # ]
 def measure(config, *, home=None, proc=None, now=None, sources=None, previous=None, repo=None,
             walk_ceiling=WALK_ENTRY_CEILING):
@@ -645,13 +768,25 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
     if "N1" in activation_names or any(
             (line.get("source") or {}).get("type") in {"lifecycle", "vitals_loop", "neon_index"} for line in lines):
         health = source("health", _host_health, {})
-        antigravity = health.get("antigravity")
-        if isinstance(antigravity, dict) and isinstance(antigravity.get("observer"), dict):
-            activations.setdefault("H1", stamp(now))
-        if isinstance(health.get("lifecycle"), dict):
-            activations.setdefault("H2", stamp(now))
-        if "forget_neon" in (health.get("implemented") or []):
-            activations.setdefault("N1", stamp(now))
+        health = health if isinstance(health, Mapping) else {}
+        if "present" in health:
+            # The Room host projection: stale, error or missing host facts activate nothing at all.
+            if health.get("present") is True:
+                if health.get("observer_active") is True:
+                    activations.setdefault("H1", stamp(now))
+                if health.get("lifecycle_active") is True:
+                    activations.setdefault("H2", stamp(now))
+                if health.get("forget_neon") is True:
+                    activations.setdefault("N1", stamp(now))
+        else:
+            # Explicit caller-supplied fixtures keep the direct host payload shape (no "present" key).
+            antigravity = health.get("antigravity")
+            if isinstance(antigravity, dict) and isinstance(antigravity.get("observer"), dict):
+                activations.setdefault("H1", stamp(now))
+            if isinstance(health.get("lifecycle"), dict):
+                activations.setdefault("H2", stamp(now))
+            if "forget_neon" in (health.get("implemented") or []):
+                activations.setdefault("N1", stamp(now))
     if "S3" in activation_names:
         published = source("opencode_config", lambda: _json(HERE.parent / "config/opencode.json"), {})
         if isinstance(published, dict) and published.get("snapshots") is False:
@@ -772,9 +907,14 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                 if spec.get("conversations_path"):
                     reading["saved_conversations"] = _saved_conversations(_path(spec["conversations_path"], home))
                 health = source("health", _host_health, {})
-                antigravity = health.get("antigravity")
-                if isinstance(antigravity, dict) and isinstance(antigravity.get("native"), dict):
-                    reading["native"] = antigravity["native"]
+                health = health if isinstance(health, Mapping) else {}
+                if "present" in health:
+                    native = health.get("antigravity_native") if health.get("present") is True else None
+                else:
+                    antigravity = health.get("antigravity")
+                    native = antigravity.get("native") if isinstance(antigravity, dict) else None
+                if isinstance(native, dict):
+                    reading["native"] = native
                 reading.update(sqlite_header(paths[0]))
                 reading["paths"] = [str(p) for p in paths]
             elif kind == "journal_usage":
@@ -824,8 +964,9 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                     if statuses is None or releases is None:
                         reading["missing"] = "seal status or the archive's Release facts are unavailable"
                     else:
+                        import anchor_ids
                         for program in inventory["programs"]:
-                            core = program["handle"].removeprefix("[ap:").removesuffix("]")
+                            core = anchor_ids.ap_core(program["handle"])
                             status = statuses.get(core)
                             if status is None or status.get("unknown"):
                                 if program["bytes"] > line["line"]:
@@ -881,14 +1022,19 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                 reading.update(_memory_reading(samples, line) if kind == "vitals_memory" else _loop_reading(samples))
             elif kind == "lifecycle":
                 health = source("health", _host_health, {})
-                lifecycle, memory = health.get("lifecycle"), health.get("lifecycle_memory")
-                if isinstance(lifecycle, dict):
-                    activations.setdefault("H2", stamp(now))
-                reading.update(value=(memory or {}).get("past_grace", {}).get("rss_bytes")
-                               if isinstance((memory or {}).get("past_grace"), dict) else None,
-                               lifecycle=lifecycle, lifecycle_memory=memory)
-                if reading["value"] is None:
-                    reading["missing"] = "host has no lifecycle memory reading yet"
+                health = health if isinstance(health, Mapping) else {}
+                if "present" in health and health.get("present") is not True:
+                    reading.update(value=None, lifecycle=None, lifecycle_memory=None,
+                                   missing="host health or lifecycle_memory is stale/unavailable")
+                else:
+                    lifecycle, memory = health.get("lifecycle"), health.get("lifecycle_memory")
+                    if health.get("lifecycle_active") is True or isinstance(lifecycle, dict):
+                        activations.setdefault("H2", stamp(now))
+                    past_grace = memory.get("past_grace") if isinstance(memory, dict) else None
+                    reading.update(value=past_grace.get("rss_bytes") if isinstance(past_grace, dict) else None,
+                                   lifecycle=lifecycle, lifecycle_memory=memory)
+                    if reading["value"] is None:
+                        reading["missing"] = "host health or lifecycle_memory is stale/unavailable"
             elif kind == "backup_units":
                 units = source("units", lambda: _unit_rows(now), [])
                 successes = source("backup_success", lambda: _backup_success(_backup_config()), {})
@@ -939,7 +1085,8 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                 reading["paths"] = [str(p) for p in paths]
             elif line["kind"] == "process":
                 if "processes" not in cache:
-                    cache["processes"] = _processes(proc)
+                    from adapters import os_probes
+                    cache["processes"] = os_probes.list_processes(proc_root=proc)
                 reading.update(_process_reading(spec, cache["processes"], home))
             else:
                 reading.update(value=None, missing="source has not been built yet")

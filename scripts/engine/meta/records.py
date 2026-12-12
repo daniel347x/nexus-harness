@@ -15,8 +15,11 @@ import re
 import sqlite3
 import time
 
+import nexus_adapter
 import record_kinds
 from anchor_ids import canonical_ap, own_ap
+from nexus_adapter import (NexusAdapterError, parse_archive_export, parse_snapshot_v1, read_archive_export,
+                           read_manifest_snapshot, snapshot_identity)
 from ..store import RETENTION_DELETE_LIMIT, StoreError
 from . import index
 from .kinds import RULE_ORDER, classify, evidence, load_kinds, tags_of, title_of
@@ -492,60 +495,60 @@ def retype(store, ap, kind, by, why) -> dict:
     return answer
 
 
-def _read_export(path):
-    """Read the actual snapshot/export shapes; never call the daemon or write a source."""
-    with Path(path).open(encoding="utf-8-sig") as stream:
-        data = json.load(stream)
-    rows = data.get("nodes")
-    if rows is None:
-        rows = (data.get("nodes_export") or {}).get("nodes")
-    if not isinstance(rows, list):
-        raise ValueError(f"{path}: no nodes list")
-    return data.get("archive") or {}, rows
-
-
 # @beacon[
 #   id=engine-meta-records@read_snapshot,
 #   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
-#   comment=Read the explicit or daemon manifest-named nodes snapshot without a daemon call or a source write and return its path and nodes. Direct callers parse afresh; Meta shares one instance-local cache across births and hourly kinds cycles, reusing nodes only while the selected path and file identity remain unchanged.,
+#   comment=Read the explicit or daemon manifest-named nodes snapshot through nexus_adapter's one strict decoder, without a daemon call or a source write, and return its path and nodes. The default path reads the manifest-named v1 snapshot; Meta shares one instance-local cache across births and hourly kinds cycles, a cache hit costs one stat and zero JSON decodes, and a miss releases the old list before parsing, so only one copy is ever resident (the 275 MiB RSS bound).,
 # ]
 def read_snapshot(snapshot=None, *, _cache: dict | None = None) -> tuple[Path, list]:
-    """Return ``(path, nodes)`` using the existing runtime and manifest lookup.
+    """Return ``(path, nodes)`` through the one strict NEXUS decoder.
 
-    Default callers still read afresh. Meta alone supplies its private one-entry
-    cache: check the selected path, device, inode, size and nanosecond modification
-    and change times on every call. A miss releases the old nodes before parsing;
-    a file that changes during the read is returned but not cached, just as a
-    direct read may observe the file before a concurrent replacement.
+    ``snapshot is None`` reads the daemon's manifest-named v1 snapshot. Meta alone supplies its private one-entry
+    cache: a hit costs one stat and no decode; a miss releases the old nodes before parsing, and a file that changes
+    during the read is returned but not cached, just as a direct read may observe the file before a concurrent
+    replacement.
     """
+    cache = _cache if _cache is not None else {}
     if snapshot is None:
-        from oc_archive import runtime_path
-        from oc_backup import _nodes_snapshot
-        runtime = runtime_path()
-        snapshot, why = _nodes_snapshot(runtime) if runtime else (None, "no daemon runtime found")
-        if snapshot is None:
-            raise FileNotFoundError(str(why))
+        runtime = nexus_adapter.runtime_path()
+        if runtime is None:
+            raise FileNotFoundError("no daemon runtime found")
+        manifest, snap = read_manifest_snapshot(runtime, cache=cache)
+        return snap.source_path or manifest.snapshot_path, snap.nodes
     path = Path(snapshot)
-    if _cache is not None:
-        identity = _snapshot_identity(path)
-        if _cache.get("identity") == identity:
-            return path, _cache["nodes"]
-        _cache.clear()
-    _, nodes = _read_export(path)
+    try:
+        identity = snapshot_identity(path)
+    except FileNotFoundError as error:
+        raise NexusAdapterError("missing", f"no snapshot at {path}") from error
+    except OSError as error:
+        raise NexusAdapterError("unreadable", f"cannot stat {path}: {error}") from error
+    if _cache is not None and cache.get("identity") == identity and isinstance(cache.get("nodes"), list):
+        return path, cache["nodes"]
+    cache.clear()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError as error:
+        raise NexusAdapterError("missing", f"no snapshot at {path}") from error
+    except OSError as error:
+        raise NexusAdapterError("unreadable", f"cannot read {path}: {error}") from error
+    except UnicodeError as error:
+        raise NexusAdapterError("malformed", f"{path}: not UTF-8: {error}") from error
+    except ValueError as error:
+        raise NexusAdapterError("malformed", f"{path}: not JSON: {error}") from error
+    if isinstance(data, dict) and "archive" in data:
+        nodes = parse_archive_export(data, source_path=path).nodes
+    elif isinstance(data, dict) and "snapshot_schema_version" in data:
+        nodes = parse_snapshot_v1(data, source_path=path).nodes
+    else:
+        raise NexusAdapterError("invalid_snapshot_envelope", f"{path}: unrecognized snapshot/export envelope")
     if _cache is not None:
         try:
-            if _snapshot_identity(path) == identity:
-                _cache.update(identity=identity, nodes=nodes)
+            if snapshot_identity(path) == identity:
+                cache.update(identity=identity, nodes=nodes)
         except OSError:
-            pass  # The successful read remains usable; a later call checks the path again.
+            pass  # the successful read remains usable; a later call checks the path again.
     return path, nodes
-
-
-def _snapshot_identity(path):
-    """Cheap current-file witness; include ctime for same-size, restored-mtime rewrites."""
-    stat = path.stat()
-    return (path.absolute(), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
 def _ancestors(row, nodes):
@@ -660,7 +663,8 @@ def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dr
             report["errors"].append(f"archives directory not found: {archives}")
         for path in paths:
             try:
-                header, rows = _read_export(path)
+                exported = read_archive_export(path)
+                header, rows = exported.archive, exported.nodes
             except (OSError, ValueError) as error:
                 report["errors"].append(str(error))
                 continue

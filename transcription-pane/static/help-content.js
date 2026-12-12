@@ -6195,7 +6195,7 @@ window.opcHelpContent = {
               ]},
             ],
             fields: [
-              ['What this system saves anyway', 'Three ignored files, all in its own repository, every day, in group I: `scripts/.oc_config.json`, `packages/seatbases.json` and `packages/measure_cache.json`.'],
+              ['What this system saves anyway', 'Two ignored files, both in its own repository, every day, in group I: `packages/seatbases.json` and `packages/measure_cache.json`.'],
               ['Where it is written', '`docs/backup.md`, *Git data (K)*. `config/backup.json`: `groups.K.allow_ignored` and `groups.I.repo_local`.'],
             ],
           },

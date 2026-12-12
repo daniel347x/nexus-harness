@@ -29,7 +29,9 @@ import re
 import sys
 from zoneinfo import ZoneInfo
 
+import nexus_vocab
 import oc_history_settings
+import record_kinds
 from oc_archive_inventory import (CONDUCTOR_HISTORY, WORKING, decode_record, inventory_row,
                                   is_conductor_history, leading_ap, title, unix_time)
 from oc_common import cap_line, cap_list, prose_flag
@@ -42,7 +44,11 @@ ARCHIVE_KEY = "conductor_sessions_archive"
 UNKNOWN_VERB = "unknown_operation"  # NEXUS mcp_api_registry: a verb the running daemon does not know
 UNKNOWN_PARAMETER = "forbidden_parameter"  # NEXUS validate_params: a parameter the running daemon does not know
 FREEZE_TAG, PIN_TAG = "frozen", "pinned"  # the daemon's default freeze_tag and pin_tag (§4.1)
-PROGRAM_ROOT_TAG = "prog-root"
+
+
+def _program_root_tag():
+    """The configured program-root tag (H05+H16), never a local literal."""
+    return record_kinds.program_root_tag()
 # §5.2: a call of the freeze family is never work (the verbs as the journal names them).
 FREEZE_FAMILY = frozenset({"node.freeze", "node.unfreeze", "node.pin", "node.unpin", "node.freeze.reaffirm",
                            "node.freeze.release", "node.freeze.release_revoked"})
@@ -160,16 +166,12 @@ async def mark_quietly(wf, verb, handles, **params):
 # Deleting archived material (§4.8): the cut's archive step and the whole-program paths share these
 # ---------------------------------------------------------------------------------------------------------------
 
-TRAILING_TAGS = re.compile(r"(?:(?:^|\s+)#[\w-]+)+\s*$")
-
-
 def marked_ids(records, tag=FREEZE_TAG):
     """The ids of the records (raw export records or inventory rows) whose name carries `tag` as a trailing tag."""
     out = set()
     for record in records.values() if isinstance(records, dict) else records:
         name = str(record.get("name", record.get("nm")) or "")
-        trailing = TRAILING_TAGS.search(name)
-        if trailing and tag in _norm(trailing.group().split()):
+        if tag in _norm(nexus_vocab.trailing_tags(name)):
             out.add(str(record.get("id") or record.get("uuid")))
     return out
 
@@ -329,7 +331,7 @@ async def placement(wf, handle):
     if not rows or len(rows) < 2:
         return None  # an unresolved handle is the daemon's to refuse (not_found)
     parent = rows[-2]
-    if PROGRAM_ROOT_TAG not in _norm(parent.get("tags")):
+    if _program_root_tag() not in _norm(parent.get("tags")):
         return None
     node = inventory_row({**rows[-1], "note": None})
     if is_working_notes(node, parent.get("id")):
@@ -557,287 +559,211 @@ async def program_facts(wf, program, rows, root_id, *, journal="frozen"):
 # Live sessions (§8.3, rev 3)
 # ---------------------------------------------------------------------------------------------------------------
 
-# Background work the Claude host records for a session (claude_headless/settlement.settlement_blockers' holds).
-BACKGROUND_FIELDS = ("background_tasks", "background_unsettled", "native_wake_pending", "pending_recovery",
-                     "native_queued_turns", "pending_native_requests", "native_retry_active")
-UNCLEAR_STATES = ("ownership_unknown", "unknown", "infrastructure_error")
-# A host durability failure standing on the record (claude_headless NativeSession.failed_storage sets them with its
-# infrastructure_error escalation; only clear_infrastructure_error drops them; oc_claude.seat_phase reads the same
-# two): the host cannot vouch for the session, and its state may still say exited and its owner gone (CF-20).
-DURABILITY_FAILURE_FIELDS = ("infrastructure_error", "incident_unpersisted")
-# That escalation's category in the host's incident record. It can outlive the fields (a clear that leaves the
-# incident undecided; a resume, whose new generation carries pending_escalations but not the fields).
-DURABILITY_ESCALATION = "infrastructure_error"
-
-
-def claude_in_flight(record, incident=None):
-    """§8.3 from the Claude host record's own fields → 'turn running' | 'input unanswered' | 'background work
-    pending' | 'unclear', or None when its last turn landed with nothing pending (asleep or not). Never oc_engage's
-    word: an exited process keeps its unanswered input, and a due wake-up turn is background work. Unclear (A-3):
-    an unknown state or owner, a durability failure on the record, or a pending infrastructure_error escalation,
-    whatever its state and owner say; any reason before it still wins.
-
-    `incident(incident_id)` reads one of the record's `pending_escalations` from the host: its incident record, None
-    when the host has none by that id, raising when it cannot answer. It is called only for a record that would
-    otherwise read landed: a host that cannot answer reads unclear, an incident the host has none of changes
-    nothing. Without `incident`, no escalation is read."""
-    native = record.get("native_session_state")
-    if record.get("state") in ("launching", "initializing") or (
-            native in ("running", "requires_action") and record.get("primary_turn_open") is not False):
-        return "turn running"
-    if record.get("pending_message_uuids"):
-        return "input unanswered"
-    if any(record.get(key) for key in BACKGROUND_FIELDS):
-        return "background work pending"
-    if (record.get("state") in UNCLEAR_STATES or record.get("owner") == "unknown"
-            or any(record.get(key) for key in DURABILITY_FAILURE_FIELDS)):
-        return "unclear"
-    if incident is not None:
-        for incident_id in record.get("pending_escalations") or ():
-            try:
-                body = incident(incident_id)
-            except Exception:  # noqa: BLE001 - an escalation the host cannot answer for is unclear, never landed
-                return "unclear"
-            if body is not None and (not isinstance(body, dict) or body.get("category") == DURABILITY_ESCALATION):
-                return "unclear"
-    return None
-
-
-def _metadata(session):
-    meta = session.get("metadata")
-    if isinstance(meta, str):
-        try:
-            meta = json.loads(meta)
-        except ValueError:
-            meta = {}
-    return meta if isinstance(meta, dict) else {}
-
-
-def agy_in_flight(record):
-    """Read-only liveness of one Antigravity record for oc_freeze.live_sessions: None when safely idle/settled,
-    else the reason it counts as live/unclear (A-3)."""
-    import oc_agy
-    phase = str(record.get("phase") or "unknown")
-    occupied = record["occupied"] if isinstance(record.get("occupied"), bool) else oc_agy.socket_occupied(record)
-    if phase in ("starting", "running"):
-        return "turn running"
-    if phase == "waiting":
-        return "background work pending"
-    if phase == "unknown" or record.get("durability") != "verified" or record.get("owner") not in ("owned", "gone"):
-        return "unclear"
-    if occupied:
-        if record.get("own_turn") == "running":
-            return "turn running"
-        tasks = record.get("tasks") or {}
-        if (isinstance(tasks, dict) and tasks.get("items")) or record.get("wake_pending"):
-            return "background work pending"
-        return "unclear"
-    return None
+# The closed durability fault set (CF-20, rev 4 §8): every code a held socket's assessment may carry that must be
+# read as a hold BEFORE state/end_reason may call the session landed. `turn_interrupted_by_exit` is deliberately
+# absent: an ordinary crashed-neon-turn episode on a `durability == 'verified'` session is not a durability fault.
+SESSION_DURABILITY_CODES = frozenset({
+    "infrastructure_error",
+    "incident_unpersisted",
+    "escalations_pending",
+    "recovery_failed",
+    "input_undelivered",
+    "uncertain_input",
+    "delivery_incomplete",
+    "writer_stalled",
+    "writer_behind",
+})
 
 
 # @beacon[
 #   id=oc-freeze@live_sessions,
 #   slice_labels=opc-basic,opc-archive,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Acquire canonical program members and lifecycle through Room (paged room.program plus room.session for extra bound registry IDs), then join exact-SID native durability, incident and pending-work diagnostics (claude_in_flight, agy_in_flight, OpenCode running shells). Unknown Room state or silent coverage preserves the conservative cut-hold Boolean (live=True with unclear/unknown why and readable=False) so cuts never proceed blind.,
+#   comment=Room is the one reader: paged room.program(sessions=True, include_history=True), paged room.tenures() and room.session() for every bound extra id, joined with room.health()'s keeper and host-durability facts and the typed coverage bridge (listing=True, include_linked=True). A silent or not-offered backend is the typed host_unreachable hold; stale, unknown or not-indexed coverage, incomplete OpenCode backfill, a stopped keeper, unhealthy durability or an unread store/workflowy/index/linked source is the typed live_sessions_unclear hold. A session's assessment diagnostics are checked against the closed SESSION_DURABILITY_CODES set before ended/gone, with zero end_reason exemption (CF-20), and the full precedence ladder keeps running turns, unanswered inputs, recovery and background work live.,
 # ]
 def live_sessions(program, registry=()):
-    """{'readable', 'sessions': [{'id', 'backend', 'role', 'socket', 'live', 'why'}], 'notes'} for one program."""
-    import oc_meta
-    from engine.meta import rules
-    from engine.meta.views import format_coverage, is_silent
-    from oc_binding import row_binding
-    from oc_common import ap_core
+    """{'readable', 'sessions': [{'id', 'backend', 'role', 'socket', 'live', 'why'}], 'notes', 'hold_codes'}.
 
-    core = ap_core(program) or program
-    canonical_prog = f"[ap:{core.upper()}]" if ap_core(program) else program
+    Room is the one reader. `registry` rows contribute their bound session ids only; the session's own facts come
+    from Room. Nothing here calls a runtime privately: a backend whose coverage is not ok makes its sessions unclear
+    and the program held (A-3)."""
+    import oc_meta
+    from anchor_ids import ap_core
+    from engine.meta import rules
+    from engine.meta.views import coverage_state, format_coverage, is_incomplete
+    from oc_binding import row_binding
+
+    def backend_of(sid, data=None):
+        """The row's own backend, else the shared codec; a malformed id names no backend (it is not_found anyway)."""
+        backend = (data or {}).get("backend")
+        if backend:
+            return backend
+        try:
+            return rules.backend_of(sid)
+        except ValueError:
+            return None
+
+    core = ap_core(program)
+    canonical_prog = f"[ap:{core.upper()}]" if core else program
     notes, out, readable = [], [], True
+    hold_codes: set[str] = set()
+    silent_backends: set[str] = set()
+    degraded_backends: set[str] = set()
     bound = [row_binding(row) for row in registry or ()]
     known = [sid for backend, sid in (b for b in bound if b) if backend in ("claude", "opencode", "antigravity")]
-    known_set = set(known)
-
     room_items: dict[str, dict] = {}
+    not_found_sids: list[str] = []
     watch_wait_ids: set[str] = set()
-    typed_cov: dict[str, dict] = {}
     envelopes: list[dict] = []
     try:
         with oc_meta.open_room() as room:
+            health_ans = room.health()
+            envelopes.append(health_ans)
+            h_data = health_ans.get("data") or {}
+            keeper = h_data.get("keeper") or {}
+            host_dur = ((h_data.get("closes") or {}).get("host_durability") or {})
             prog_rows, prog_pages = oc_meta._room_pages(
-                lambda cursor: room.program(canonical_prog, sessions=True, include_history=True, cursor=cursor)
-            )
+                lambda cursor: room.program(canonical_prog, sessions=True, include_history=True, cursor=cursor))
             envelopes.extend(prog_pages)
             if not all((p.get("error") or {}).get("code") == "not_found" for p in prog_pages):
                 for row in prog_rows:
                     if row.get("id"):
                         room_items[row["id"]] = row
-            for sid in list(dict.fromkeys(known)):
+            tenure_rows, tenure_pages = oc_meta._room_pages(
+                lambda cursor: room.tenures(canonical_prog, cursor=cursor))
+            envelopes.extend(tenure_pages)
+            extra = [t.get("session") or t.get("session_id") for t in tenure_rows] + known
+            for sid in dict.fromkeys(s for s in extra if s):
                 if sid in room_items:
                     continue
                 ans = room.session(sid)
                 envelopes.append(ans)
                 err = ans.get("error") or {}
-                data = ans.get("data") or {}
+                data = ans.get("data")
                 if err.get("code") == "not_found":
-                    room_items[sid] = {"id": sid, "backend": rules.backend_of(sid), "state": "ended", "phase": "gone"}
+                    not_found_sids.append(sid)
                 elif data:
                     room_items[sid] = data
                 else:
-                    room_items[sid] = {"id": sid, "backend": rules.backend_of(sid), "state": "unknown", "phase": "unknown"}
+                    room_items[sid] = {"id": sid, "backend": backend_of(sid),
+                                       "state": "unknown", "phase": "unknown"}
             for sid, data in room_items.items():
                 if oc_meta._room_watch_wait(room, data):
                     watch_wait_ids.add(sid)
-            typed_cov = oc_meta._room_typed_coverage(room, envelopes, listing=True)
+            typed_cov = oc_meta._room_typed_coverage(room, envelopes, listing=True, include_linked=True)
     except Exception as error:  # noqa: BLE001 — unreadable Room holds cuts conservatively
-        readable = False
-        why = f"Room unreadable ({' '.join(str(error).split())[:160]}): sessions are unclear"
-        notes.append(why)
-        for sid in list(dict.fromkeys(known)):
-            out.append({"id": sid, "backend": rules.backend_of(sid), "role": None, "socket": None,
-                        "live": True, "why": "unclear: cannot verify (Room unreadable)"})
-        return {"readable": readable, "sessions": out, "notes": notes}
+        notes.append(f"Room unreadable ({' '.join(str(error).split())[:160]}): sessions are unclear")
+        hold_codes.add("live_sessions_unclear")
+        for sid in list(dict.fromkeys([*known, *room_items])):
+            out.append({"id": sid, "backend": backend_of(sid, room_items.get(sid)), "role": None, "socket": None,
+                        "live": True, "why": "unclear (Room unreadable)"})
+        return {"readable": False, "sessions": out, "notes": notes, "hold_codes": hold_codes}
 
-    silent_backends: set[str] = set()
     backend_labels = {
         "claude": "the Claude host does not answer",
         "antigravity": "the Antigravity host does not answer",
         "opencode": "OpenCode sessions unreadable",
     }
     for name, prefix in backend_labels.items():
-        if is_silent(typed_cov.get(name)):
+        state = coverage_state(typed_cov.get(name))
+        if state in ("silent", "not_offered"):
             silent_backends.add(name)
             readable = False
-            notes.append(f"{prefix} ({format_coverage(typed_cov[name])}): its sessions are unclear")
-    if is_silent(typed_cov.get("store")) or is_silent(typed_cov.get("workflowy")):
+            hold_codes.add("host_unreachable")
+            notes.append(f"{prefix} ({format_coverage(typed_cov.get(name))}): its sessions are unclear")
+        elif state in ("stale", "unknown", "not_indexed"):
+            degraded_backends.add(name)
+            readable = False
+            hold_codes.add("live_sessions_unclear")
+            notes.append(f"{prefix} ({format_coverage(typed_cov.get(name))}): its sessions are unclear")
+    if is_incomplete(typed_cov.get("opencode")):
+        degraded_backends.add("opencode")
         readable = False
-        src = "store" if is_silent(typed_cov.get("store")) else "workflowy"
-        notes.append(f"Room {src} coverage unreadable ({format_coverage(typed_cov[src])}): sessions are unclear")
-    elif any((p.get("error") or {}).get("code") == "unknown_coverage" for p in envelopes):
+        hold_codes.add("live_sessions_unclear")
+        notes.append("OpenCode backfill is incomplete "
+                     f"({format_coverage(typed_cov.get('opencode'))}): its sessions are unclear")
+    if coverage_state(typed_cov.get("store")) != "ok":
         readable = False
-        if not silent_backends:
-            notes.append("Room coverage unknown: sessions are unclear")
+        hold_codes.add("live_sessions_unclear")
+        notes.append(f"Room store coverage is not ok ({format_coverage(typed_cov.get('store'))}): sessions are unclear")
+    if coverage_state(typed_cov.get("workflowy")) in ("silent", "unknown"):
+        readable = False
+        hold_codes.add("live_sessions_unclear")
+        notes.append(f"Room Workflowy coverage is not readable "
+                     f"({format_coverage(typed_cov.get('workflowy'))}): sessions are unclear")
+    if coverage_state(typed_cov.get("index")) in ("absent", "not_indexed"):
+        readable = False
+        hold_codes.add("live_sessions_unclear")
+        notes.append(f"Room index coverage is not available "
+                     f"({format_coverage(typed_cov.get('index'))}): sessions are unclear")
+    if coverage_state(typed_cov.get("linked")) in ("silent", "stale"):
+        readable = False
+        hold_codes.add("live_sessions_unclear")
+        notes.append(f"Room linked coverage is not current ({format_coverage(typed_cov.get('linked'))}): "
+                     "sessions are unclear")
+    if keeper.get("present") is False or keeper.get("stale") is True:
+        readable = False
+        hold_codes.add("live_sessions_unclear")
+        notes.append(f"the keeper's duty watch is not current (present={keeper.get('present')}, "
+                     f"stale={keeper.get('stale')}): sessions are unclear")
+    if host_dur.get("status") == "unhealthy":
+        readable = False
+        hold_codes.add("live_sessions_unclear")
+        notes.append("the host durability is unhealthy: sessions are unclear")
 
-    cc_ids = sorted(sid for sid, d in room_items.items()
-                    if (d.get("backend") or rules.backend_of(sid)) == "claude"
-                    and d.get("kind") != "manager" and d.get("role") != "Manager")
-    agy_ids = sorted(sid for sid, d in room_items.items()
-                     if (d.get("backend") or rules.backend_of(sid)) == "antigravity"
-                     and d.get("kind") != "manager" and d.get("role") != "Manager")
-    oc_ids = sorted(sid for sid, d in room_items.items()
-                    if (d.get("backend") or rules.backend_of(sid)) == "opencode"
-                    and d.get("kind") != "manager" and d.get("role") != "Manager")
+    for sid in not_found_sids:
+        if readable:  # a clean, complete Room proves the session ended; a degraded one cannot say
+            room_items[sid] = {"id": sid, "backend": backend_of(sid), "state": "ended", "phase": "gone",
+                               "socket_occupied": False,
+                               "assessment": {"observation": {"status": "current"},
+                                              "diagnostics": {"codes": []},
+                                              "work": {"settlement_blockers": []}}}
+        else:
+            room_items[sid] = {"id": sid, "backend": backend_of(sid), "state": "unknown", "phase": "unknown"}
 
-    host, cc_records, cc_host_err = None, {}, None
-    if cc_ids:
-        try:
-            import oc_claude
-            from oc_claude_view import asked_rows, observer_call
-            host = oc_claude.connect(require_seats=False, wait=False)
-            call = observer_call(host)
-            for record in asked_rows(call, "ids", cc_ids):
-                if record.get("role") != "Manager":
-                    cc_records[record["execution_id"]] = record
-        except Exception as error:  # noqa: BLE001 — an unread host is unclear, never idle
-            cc_host_err = " ".join(str(error).split())[:160]
-            readable = False
-            if "claude" not in silent_backends:
-                notes.append(f"the Claude host does not answer ({cc_host_err}): its sessions are unclear")
-
-    agy_records, agy_host_err = {}, None
-    if agy_ids:
-        try:
-            import oc_agy
-            agy_host = host if (host is not None and oc_agy.supported(host)) else oc_agy.connect(wait=False)
-            for sid in agy_ids:
-                record = oc_agy.state(agy_host, sid)
-                if isinstance(record, dict):
-                    agy_records[sid] = record
-        except Exception as error:  # noqa: BLE001 — an unread Antigravity host is unclear, never idle
-            agy_host_err = " ".join(str(error).split())[:160]
-            readable = False
-            if "antigravity" not in silent_backends:
-                notes.append(f"the Antigravity host does not answer ({agy_host_err}): its sessions are unclear")
-
-    oc_shells, oc_shells_err = {}, None
-    if oc_ids:
-        try:
-            from oc_client import oc_running_shells
-            oc_shells = oc_running_shells() or {}
-        except Exception as error:  # noqa: BLE001 — unreadable OpenCode shell registry is unclear
-            oc_shells_err = " ".join(str(error).split())[:160]
-            readable = False
-            if "opencode" not in silent_backends:
-                notes.append(f"OpenCode shell registry unreadable ({oc_shells_err}): its sessions are unclear")
-
-    def _room_phase_why(sid: str, data: dict) -> tuple[bool, str | None]:
-        """Return (is_unknown, room_why). Unknown always holds the cut."""
-        backend = data.get("backend") or rules.backend_of(sid)
-        r_state = data.get("state") or "unknown"
-        r_phase = data.get("phase") or "unknown"
-        if backend in silent_backends or r_state == "unknown" or r_phase == "unknown":
-            return True, "unclear (Room state unknown — cannot verify)"
-        if r_state == "ended" or r_phase == "gone":
-            return False, None
-        if r_phase in ("starting", "running"):
-            return False, "turn running"
-        if r_phase == "waiting":
-            return False, "background work pending"
-        if r_phase == "recovering":
-            return False, "recovery pending"
-        if r_phase == "done" and sid in watch_wait_ids:
-            return False, "background work pending"
-        return False, None
-
-    for sid in cc_ids:
-        data = room_items[sid]
-        record = cc_records.get(sid)
-        is_unk, why = _room_phase_why(sid, data)
-        if not is_unk and data.get("state") != "ended":
-            if record is not None and host is not None:
-                native_why = claude_in_flight(
-                    record,
-                    incident=lambda incident_id, eid=sid: host.call(
-                        "incident", execution_id=eid, incident_id=incident_id, wait=False
-                    ),
-                )
-                why = why or native_why
-            elif cc_host_err and why is None:
-                why = "unclear (Claude host unavailable — cannot verify)"
-        role = (record or {}).get("role") or data.get("role") or data.get("kind")
-        socket = data.get("socket") or (record or {}).get("socket")
-        out.append({"id": sid, "backend": "claude", "role": role, "socket": socket,
-                    "live": why is not None, "why": why or "landed, nothing pending"})
-
-    for sid in agy_ids:
-        data = room_items[sid]
-        record = agy_records.get(sid)
-        is_unk, why = _room_phase_why(sid, data)
-        if not is_unk and data.get("state") != "ended":
-            if record is not None:
-                native_why = agy_in_flight(record)
-                why = why or native_why
-            elif agy_host_err and why is None:
-                why = "unclear (Antigravity host unavailable — cannot verify)"
-        labels = (record or {}).get("labels") or {}
-        role = ("conductor" if labels.get("standing_role") == "conductor"
-                else (record or {}).get("role") or data.get("role") or data.get("kind"))
-        socket = data.get("socket") or (record or {}).get("socket")
-        out.append({"id": sid, "backend": "antigravity", "role": role, "socket": socket,
-                    "live": why is not None, "why": why or "landed, nothing pending"})
-
-    for sid in oc_ids:
-        data = room_items[sid]
-        is_unk, why = _room_phase_why(sid, data)
-        if not is_unk and data.get("state") == "open" and data.get("phase") == "done":
-            if oc_shells_err and why is None:
-                why = "unclear (OpenCode shell registry unavailable — cannot verify)"
-            elif sid in oc_shells and why is None:
-                why = "background work pending"
-        role = data.get("kind") or data.get("role")
-        socket = data.get("socket")
-        out.append({"id": sid, "backend": "opencode", "role": role, "socket": socket,
-                    "live": why is not None, "why": why or "landed, nothing pending"})
-
-    return {"readable": readable, "sessions": out, "notes": notes}
+    for sid, data in room_items.items():
+        if data.get("kind") == "manager" or str(data.get("role") or "").lower() == "manager":
+            continue
+        backend = backend_of(sid, data)
+        assessment = data.get("assessment") or {}
+        obs = assessment.get("observation") or {}
+        work = assessment.get("work") or {}
+        diag = assessment.get("diagnostics") or {}
+        diag_codes = {c["code"] if isinstance(c, dict) else str(c) for c in (diag.get("codes") or ())
+                      if (isinstance(c, dict) and c.get("code")) or isinstance(c, str)}
+        blocker_codes = {b["code"] if isinstance(b, dict) else str(b)
+                         for b in (work.get("settlement_blockers") or ())
+                         if (isinstance(b, dict) and b.get("code")) or isinstance(b, str)}
+        if (backend in silent_backends or backend in degraded_backends or data.get("state") == "unknown"
+                or data.get("phase") == "unknown" or obs.get("status") != "current"):
+            live, why = True, "unclear (Room state unknown — cannot verify)"
+        else:
+            fault_hits = diag_codes & SESSION_DURABILITY_CODES
+            if fault_hits:  # CF-20: a durability fault always precedes ended/gone, whatever end_reason says
+                live, why = True, f"unclear (durability fault: {', '.join(sorted(fault_hits))})"
+            elif ((data.get("state") == "ended" or data.get("phase") == "gone")
+                  and data.get("socket_occupied") is not True):
+                live, why = False, "landed, nothing pending"
+            elif (data.get("phase") in ("starting", "running") or data.get("turn_live") is True
+                  or "turn_in_progress" in blocker_codes):
+                live, why = True, "turn running"
+            elif "pending_inputs" in blocker_codes:
+                live, why = True, "input unanswered"
+            elif data.get("phase") == "recovering" or "recovery" in blocker_codes:
+                live, why = True, "recovery pending"
+            elif (data.get("phase") == "waiting" or sid in watch_wait_ids
+                  or bool(blocker_codes & {"work_running", "wake_pending", "retry", "not_native_idle",
+                                           "episode_open", "watched"})):
+                live, why = True, "background work pending"
+            elif (data.get("socket_occupied") is True
+                  or bool(blocker_codes & {"turn_unknown", "episode_unknown", "work_unknown", "wake_unknown",
+                                           "observation_unknown"})):
+                live, why = True, "unclear (socket occupied or work coverage incomplete)"
+            else:
+                live, why = False, "landed, nothing pending"
+        out.append({"id": sid, "backend": backend, "role": data.get("role") or data.get("kind"),
+                    "socket": data.get("socket"), "live": live, "why": why})
+    return {"readable": readable, "sessions": out, "notes": notes, "hold_codes": hold_codes}
 
 
 def daemon_handle(token):

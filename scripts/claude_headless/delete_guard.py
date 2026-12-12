@@ -78,11 +78,79 @@ def default_env():
 
 # ---------------------------------------------------------------- the policy (P2v without the sibling rule)
 
+_PATH_DECLARATION_CACHE = {'key': None, 'value': None}
+
+
+def _load_path_declarations(config_path=None):
+    """The ONE declaration of protected, dangerous and managed path roots, read from `config/delete-guard.json`.
+
+    Cached on the file's full stat identity, so a steady-state call is one `stat()` and a rewritten (or
+    monkeypatched `CONFIG_PATH`) file is reloaded at once. Fail-closed by design: a missing, unreadable,
+    malformed or incomplete file raises `OSError`/`ValueError` loudly — there is no second hardcoded list.
+    """
+    path = Path(config_path or CONFIG_PATH)
+    info = path.stat()
+    key = (str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if _PATH_DECLARATION_CACHE['key'] == key:
+        return _PATH_DECLARATION_CACHE['value']
+    text = path.read_text(encoding='utf-8')
+    try:
+        data = json.loads(text)
+    except ValueError as error:
+        raise ValueError(f'{path}: not valid JSON ({error})') from error
+    if not isinstance(data, dict):
+        raise ValueError(f'{path}: the path declarations must be a JSON object')
+
+    def strings(name):
+        value = data.get(name)
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError(f'{path}: {name} must be a list of strings')
+        return list(value)
+
+    def absolute(name, *, required):
+        value = strings(name)
+        if required and not value:
+            raise ValueError(f'{path}: {name} must list at least one absolute path')
+        if any(not item.startswith('/') for item in value):
+            raise ValueError(f'{path}: every {name} entry must start with "/"')
+        return value
+
+    protected_abs = absolute('protected_abs', required=True)
+    protected_home_rel = strings('protected_home_rel')
+    if not protected_home_rel:
+        raise ValueError(f'{path}: protected_home_rel must list at least one home-relative folder')
+    dangerous_abs = absolute('dangerous_abs', required=False)
+    managed_home_rel = strings('managed_home_rel')
+    pattern = data.get('drive_root_pattern')
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError(f'{path}: drive_root_pattern must be a non-empty regular expression string')
+    try:
+        drive_root_re = re.compile(pattern)
+    except re.error as error:
+        raise ValueError(f'{path}: drive_root_pattern does not compile ({error})') from error
+    value = {
+        'protected_abs': protected_abs,
+        'protected_home_rel': protected_home_rel,
+        'dangerous_abs': dangerous_abs,
+        'drive_root_pattern': pattern,
+        'drive_root_re': drive_root_re,
+        'managed_home_rel': managed_home_rel,
+    }
+    _PATH_DECLARATION_CACHE.update(key=key, value=value)
+    return value
+
+
 def danger(env):
-    """P1's protected locations: deleting one of these (or a folder holding one) is refused whatever else allows it."""
-    protected = ['/', env.home, env.home + '/.config', env.home + '/.local', env.home + '/.claude']
-    return protected, protected + ['/home', '/mnt'] + ['/mnt/' + x for x in 'abcdefghijklmnopqrstuvwxyz'] + [
-        '/mnt/wsl', '/mnt/wslg']
+    """P1's protected locations, from `config/delete-guard.json`: deleting one of these (or a folder holding one)
+    is refused whatever else allows it."""
+    declarations = _load_path_declarations()
+    home = env.home.rstrip('/') or '/'
+    protected = [p.rstrip('/') or '/' for p in declarations['protected_abs']]
+    protected += [home if rel == '' else (home + '/' + rel.lstrip('/')) for rel in declarations['protected_home_rel']]
+    drive_rx = declarations['drive_root_re']
+    drive_roots = [f'/mnt/{letter}' for letter in 'abcdefghijklmnopqrstuvwxyz' if drive_rx.fullmatch(f'/mnt/{letter}')]
+    dangerous = list(protected) + [p.rstrip('/') or '/' for p in declarations['dangerous_abs']] + drive_roots
+    return protected, dangerous
 
 
 def glob_rx(text):
@@ -127,6 +195,7 @@ def danger_hit(path, env):
     """Does deleting this (possibly glob) path delete one of P1's protected locations?"""
     if path == '':
         return False
+    declarations = _load_path_declarations()
     protected, dangerous = danger(env)
     if is_glob(path):
         rx = glob_rx(path.rstrip('/') or '/')
@@ -134,7 +203,7 @@ def danger_hit(path, env):
     p = path.rstrip('/') or '/'
     if p in dangerous:
         return True
-    return any(q.startswith(p + '/') for q in protected) or bool(re.fullmatch(r'/mnt/[^/]+', p))
+    return any(q.startswith(p + '/') for q in protected) or bool(declarations['drive_root_re'].fullmatch(p))
 
 
 def literal_dir(path):
@@ -208,7 +277,7 @@ class Refusal:
 #   id=opc-delete-guard@evaluate,
 #   slice_labels=opc-delete-guard,
 #   kind=ast,
-#   comment=The policy for one recursive-delete finding, in a fixed precedence whose Refusal.code names the step: a target that cannot be resolved is refused (code=unresolved); danger_hit refuses anything that is or holds a protected location (code=danger); allowed admits only temp folders and oc-scratch project folders and repository build folders and a same-command mktemp folder and git worktree remove and the E: oc-worktrees folder and ~/.cache; step 4 (approved_decision) admits a literal target whose canonical path is in the caller's approved set, recording it for admission; everything else is refused by default (code=default). Step 0 (code=managed) belongs to P4 N1.5 and is reserved here so approved can never lift it. Pure: zero disk I/O, so only the caller's approved set decides step 4.,
+#   comment=The policy for one recursive-delete finding, in a fixed precedence whose Refusal.code names the step: a target that cannot be resolved is refused (code=unresolved); danger_hit refuses anything that is or holds a protected location (the protected and dangerous declarations are read from config/delete-guard.json) (code=danger); allowed admits only temp folders and oc-scratch project folders and repository build folders and a same-command mktemp folder and git worktree remove and the E: oc-worktrees folder and ~/.cache; step 4 (approved_decision) admits a literal target whose canonical path is in the caller's approved set, recording it for admission; everything else is refused by default (code=default). Step 0 (code=managed) belongs to P4 N1.5 and is reserved here so approved can never lift it. The path declarations are one stat-cached read of config/delete-guard.json; the caller's approved set alone decides step 4.,
 # ]
 def evaluate(finding, env, *, approved=None):
     """The first refused target of one finding, or None when every target is allowed.
