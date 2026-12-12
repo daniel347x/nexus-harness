@@ -278,10 +278,9 @@ _view_roots = ViewRoots()  # View's recent roots (the outer history), one list f
 
 
 def _require_mark_migration():
-    """Fail closed until the one-time mark import has run: strictly read-only over Store.reader()."""
-    import mark_document
-    with mark_document.open_marks(read_only=True) as store:
-        store.require_migrated()
+    """Distinguish an unavailable engine from a genuinely pending marks migration."""
+    if not get_hub().require_ready().marks_migrated:
+        raise MarkMigrationPendingError("mark migration pending; run oc.sh room mark import-legacy")
 
 
 def _view_root_metadata(factory):
@@ -390,7 +389,11 @@ class PaneActivity:
 
 
 _activity = PaneActivity()
+from app_room_hub import get_hub, HubUnavailableError, HubRefreshTimeout, thaw
+import logging
+_hub = get_hub()
 _boom = boom_bridge.BoomBridge(activity=_activity)  # 💥 Boom's one owner; a child it runs holds start.sh restart
+_boom.hub = _hub
 _tokens = pane_tokens.PaneTokens()  # 📊 Tokens' one owner: read-only ledger answers, kept until the next build
 _standing = standing_agents.StandingAgents()  # 🎛️ 📥 the Standing agents group's one owner: oc.sh status/log readings
 _backup = backup_status.BackupStatus()  # 💾 the backup warning box's one owner: oc.sh backup status readings
@@ -2833,70 +2836,6 @@ def send_prompt(d, request=opencode_json):
         return {"data": result, "thinking": note}
 
 
-def _default_reaping_queue():
-    """Read-only watch queue half of P3 §4.8's reaping line: {items_open, oldest_item_s}, or None."""
-    try:
-        import pane_room
-        from engine.store import Store
-        from engine.seats.watch import reaping as watch_reaping
-        with pane_room.SQLITE_READ_LOCK:
-            with Store.reader() as eng:
-                return watch_reaping(eng, at=time.time())
-    except Exception:  # noqa: BLE001 — unreadable engine store degrades to unavailable, never fails a page
-        return None
-
-
-class _RoomHealthReading:
-    """Room.health for the reaping line: the last reading, refreshed in the background after TTL_SECONDS.
-
-    ``/api/cards`` and the Claude list ask for it on every poll, and Room.health walks standing roles, close
-    receipts and the watch backlog. A request is answered from the published reading at once (the very first
-    call reads once for that request); a stale reading starts ONE background refresh (P0 #3, 2026-12-10)."""
-    TTL_SECONDS = 5.0
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.at, self.value, self.refreshing = -math.inf, {}, False
-
-    @staticmethod
-    def _read():
-        import pane_room
-        room = pane_room.open_room()
-        if room is None:
-            return {}
-        try:
-            return room.health()
-        except Exception:  # noqa: BLE001 — unreadable evidence stays visibly unavailable
-            return {}
-        finally:
-            pane_room.close_room(room)
-
-    def _fill(self):
-        try:
-            value = self._read()
-        except Exception:  # noqa: BLE001 — a refresh never takes the pane down
-            value = {}
-        with self.lock:
-            self.at, self.value, self.refreshing = time.time(), value if isinstance(value, dict) else {}, False
-
-    def get(self):
-        with self.lock:
-            first = self.at == -math.inf
-            start = not self.refreshing and (first or time.time() - self.at >= self.TTL_SECONDS)
-            if start:
-                self.refreshing = True
-        if start and first:
-            self._fill()
-        elif start:
-            try:
-                threading.Thread(target=self._fill, name="reaping-room-health", daemon=True).start()
-            except Exception:  # noqa: BLE001 — a thread that cannot start leaves the last reading standing
-                with self.lock:
-                    self.refreshing = False
-        with self.lock:
-            return self.value
-
-
 def _reaping_status(server_obj, facade):
     """Project Room's close lists to browser counts beside existing resident and watch facts.
 
@@ -2920,14 +2859,7 @@ def _reaping_status(server_obj, facade):
         if callable(room_reader):
             room_health = room_reader()
         elif _reaping_reader is not None:
-            reading = getattr(server_obj, "_room_health_reading", None)
-            if reading is None:
-                reading = _RoomHealthReading()
-                try:
-                    server_obj._room_health_reading = reading
-                except (AttributeError, TypeError):
-                    pass
-            room_health = reading.get()
+            room_health = thaw(get_hub().health_snapshot(max_age=5.0)["health"])
     except Exception:  # noqa: BLE001 — unreadable evidence stays visibly unavailable
         pass
     import oc_managers
@@ -3057,7 +2989,7 @@ def _neon_session_name(card, live_row, program_cards) -> tuple[str | None, str]:
             saved = None
             if program_cards is not None:
                 try:
-                    saved = program_cards.load(core)
+                    saved = get_hub().program_card(core)
                 except (OSError, ValueError):
                     saved = None
             title = saved.get("title") if isinstance(saved, dict) and isinstance(saved.get("title"), str) else None
@@ -3867,27 +3799,7 @@ class Handler(BaseHTTPRequestHandler):
                 if ledger is not None:
                     turn_facts = ledger.summary()
                 else:
-                    import pane_room
-                    from claude_reader import turn_facts_from_room_turns
-                    turn_facts = None
-                    room = pane_room.open_room()
-                    if room is not None:
-                        try:
-                            try:
-                                if fork_at is None:
-                                    s_ans = room.session(f"cc-{uid}", index_only=True)
-                                    if (isinstance(s_ans, dict) and s_ans.get("ok")
-                                            and isinstance(s_ans.get("data"), dict)):
-                                        fork_at = s_ans["data"].get("fork_at")
-                                items, ans = pane_room.drain_turns(room, f"cc-{uid}", page_size=100, body=False)
-                                if pane_room.drain_ok(ans):
-                                    turn_facts = turn_facts_from_room_turns(
-                                        items, complete=not bool(ans.get("has_more")), fork_at=fork_at,
-                                    )
-                            except pane_room.ROOM_READ_ERRORS:
-                                turn_facts = None
-                        finally:
-                            pane_room.close_room(room)
+                    turn_facts = get_hub().claude_turn_facts(uid, fork_at=fork_at)
                 return self._json(200, {"schemaVersion": 1, "backend": "claude", "uuid": uid,
                                        "turnFacts": turn_facts})
             schemas = {
@@ -4303,7 +4215,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'GET':
                 if query:
                     raise ReaderError(400, 'schema', 'pins takes no query')
-                return self._json(200, {'schemaVersion': 1, 'pins': store.all()})
+                return self._json(200, {'schemaVersion': 1, 'pins': get_hub().marks_document("stars")["entries"]})
             if self.command != 'POST':
                 raise ReaderError(405, 'method', 'pins is GET or POST only')
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
@@ -4321,7 +4233,9 @@ class Handler(BaseHTTPRequestHandler):
                     store.set(args['key'], args['pinned'])
             except ValueError as error:
                 raise ReaderError(400, 'schema', str(error)) from error
-            return self._json(200, {'schemaVersion': 1, 'pins': store.all()})
+            self._committed_event_id = store.last_event_id
+            get_hub().refresh_domain_sync(self._committed_event_id)
+            return self._json(200, {'schemaVersion': 1, 'pins': get_hub().marks_document("stars")["entries"]})
         except ReaderError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
         except MarkMigrationPendingError as error:
@@ -5376,6 +5290,8 @@ class Handler(BaseHTTPRequestHandler):
                                      'resume or dismiss')
             except (ValueError, TypeError, QueueError) as error:
                 raise ReaderError(400, 'schema', str(error)) from error
+            self._committed_event_id = queue.last_committed_event_id
+            get_hub().refresh_domain_sync(self._committed_event_id)
             return self._json(200, {'schemaVersion': 1, **result, **self._seal_block()})
         except ReaderError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
@@ -5472,11 +5388,13 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         raise ValueError('clear needs group forgettable or cores')
                     removed = pins.remove_many('program:' + core for core in cores)
+                    self._committed_event_id = pins.last_event_id
+                    get_hub().refresh_domain_sync(self._committed_event_id)
                     # A lost reply's evidence: requested cores this call did not remove because an earlier
                     # clear or unstar had already made them inactive; their whole retained entries still
                     # serve an exact Undo. Repeating the operationId reconciles against that same evidence.
-                    held = pins.retained(['program:' + core for core in cores
-                                          if 'program:' + core not in removed])
+                    held = get_hub().retained_program_stars(['program:' + core for core in cores
+                                                            if 'program:' + core not in removed])
                     result = {'operationId': operation,
                               'cleared': [{'core': key[len('program:'):], **entry} for key, entry in removed.items()],
                               'reconciled': [{'core': key[len('program:'):], **entry} for key, entry in held.items()]}
@@ -5492,8 +5410,11 @@ class Handler(BaseHTTPRequestHandler):
                     restored = pins.restore(entries)
                     result = {'operationId': operation,
                               'restored': [{'core': key[len('program:'):], **entry} for key, entry in restored.items()]}
+                self._committed_event_id = pins.last_event_id
+                get_hub().refresh_domain_sync(self._committed_event_id)
                 self.server.program_card_snapshot.refresh()
-                return self._json(200, {'schemaVersion': 1, **result, 'pins': pins.all()})
+                return self._json(200, {'schemaVersion': 1, **result,
+                                       'pins': get_hub().marks_document("stars")["entries"]})
             except (ValueError, TypeError) as error:
                 raise ReaderError(400, 'schema', str(error)) from error
         except ReaderError as error:
@@ -6246,11 +6167,12 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._route,
     #   slice_labels=opc-pane,opc-host-callers,
     #   kind=ast,
-    #   comment=Every request's one entry (do_GET … do_HEAD), with the per-route timing (P3 W2.0): wall and its thread's CPU (time.thread_time) around the Cloudflare gate and _dispatch, then after the reply PaneSampler.record gets route, method, status, reply bytes, X-Pane-Tab and the thread count. Counts mutation POSTs for the quiet restart.,
+    #   comment=Every request's entry records route timing and quiet-restart activity; Hub failures become honest no-store HTTP 503 replies, with committed event receipts when a write succeeded but its snapshot did not catch up.,
     # ]
     def _route(self):
         started, cpu = time.monotonic(), time.thread_time()
         self._reply_status = self._reply_bytes = None
+        self._committed_event_id = None
         path = urlsplit(self.path).path
         try:
             if self._cloudflare_bound():
@@ -6271,6 +6193,15 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 if counted:
                     _activity.end(path)
+        except HubUnavailableError as error:
+            event_id = error.committed_event_id or self._committed_event_id
+            payload = {"schemaVersion": 1, "ok": False, "status": "unavailable",
+                       "error": error.code, "detail": str(error)}
+            if event_id is not None:
+                payload.update(committed=True, snapshot_fresh=False, committed_event_id=event_id)
+                logging.getLogger(__name__).warning("committed App write has no fresh Hub snapshot",
+                    extra={"committed_event_id": event_id, "hub_error": error.code, "route": path})
+            return self._json(503, payload, headers={"Cache-Control": "no-store"})
         finally:
             sampler = getattr(getattr(self, "server", None), "pane_sampler", None)
             if sampler is not None:  # the reply is written: the witness costs the request nothing it waits for
@@ -7442,12 +7373,13 @@ def main(argv: list[str] | None = None) -> int:
     ).start()
     # The sidebar tree asks Meta (spec VXED27 §5 M13): one batch read of its index a read, wired here only, so a test
     # that imports this module never opens the live store.
-    import oc_meta
-    _opencode_programs.places = _claude_reader.places = oc_meta.places
+    _hub.cards = _program_cards
+    _hub.start()
+    httpd.room_hub = _hub
+    _opencode_programs.places = _claude_reader.places = _hub.places
     global _seal_queue, _seal_scan, _pause_reader, _reaping_reader
-    import program_cards
-    _pause_reader = program_cards.pauses  # U03: the cards answer's pauses, Program Core's index read-only
-    _reaping_reader = _default_reaping_queue  # P3 §4.8 / W2.5r: watch queue reaping summary, read-only
+    _pause_reader = lambda: thaw(_hub.require_ready().pauses_by_program)
+    _reaping_reader = lambda: thaw(_hub.health_snapshot(max_age=5.0)["reaping_queue"])
     _seal_queue = SealQueue().start()  # the one seal worker: a part-run queue is picked up again after a restart
     _seal_scan = SealScan().start()    # the status scan: a minute after start, then every universe_idle_scan_minutes
     httpd.program_card_snapshot = pane_program_cards.SnapshotBuilder(
@@ -7468,6 +7400,7 @@ def main(argv: list[str] | None = None) -> int:
         _claude_reader.claude_list.close()
         httpd.program_card_snapshot.close()
         _opencode_programs.close()
+        _hub.stop()
     return 0
 
 

@@ -1578,6 +1578,27 @@ class Room:
         return {sid: _session_data(views[sid]) for sid in rows}
 
     # @beacon[
+    #   id=engine-room@Room.session_evidence,
+    #   slice_labels=opc-room-api,opc-host-callers,opc-programs,
+    #   kind=ast,
+    #   comment=The App Hub's stored card evidence for exact session IDs on its existing Store: batched keeper-owned Meta rows plus the OpenCode feed writer age and index identity. No native observation, second reader, schema write or lifecycle re-projection; seat_turn consumes the published rows through its canonical card adapter.,
+    # ]
+    @_query
+    @_listing
+    def session_evidence(self, ids) -> dict:
+        """Stored inputs for seat_turn's existing card projection, on the caller's read snapshot."""
+        wanted = list(dict.fromkeys(ids or ()))
+        rows = {}
+        for at in range(0, len(wanted), 500):
+            rows.update((row["id"], row) for row in index.sessions(self.store, ids=wanted[at:at + 500]))
+        cursors = index.cursors(self.store, feeds=("opencode", index.IDENTITY))
+        at = (cursors.get("opencode") or {}).get("at")
+        age = max(0.0, (self.clock() - at) * 1000) if isinstance(at, (float, int)) else None
+        writer = {"tick_age_ms": age, "stalled": age is None or age > session_card.WRITER_STALL_MS["engine"]}
+        return self._answer(data={"rows": rows, "writer": writer,
+                                  "identity": (cursors.get(index.IDENTITY) or {}).get("cursor")})
+
+    # @beacon[
     #   id=engine-room@Room.active_conductor_blocker,
     #   slice_labels=opc-room-api,opc-engine,opc-seat-lifecycle,
     #   kind=ast,
@@ -1966,7 +1987,7 @@ class Room:
     #   id=engine-room@Room.keeper,
     #   slice_labels=opc-room-api,opc-engine,opc-programs,
     #   kind=ast,
-    #   comment=The keeper heartbeat's freshness from its one primary-key row (engine_heartbeat WHERE id=1, never a session or program scan): absent, last pass time, age and stale/silent state at the caller's clock, so an App follower reusing a cached listing never reports a dead keeper as current.,
+    #   comment=The keeper heartbeat's freshness and keeper-owned index identity from primary-key rows only, so AppRoomHub detects index rebuilds and store replacement without a second reader or PRAGMA side channel; absent, stale and silent remain explicit.,
     # ]
     @_query
     def keeper(self, *, now: float | None = None) -> dict:
@@ -1979,7 +2000,9 @@ class Room:
         state = "silent" if at is None else "stale" if age > STALE_AFTER else "ok"
         why = None if state == "ok" else (
             "the keeper has recorded no heartbeat yet" if at is None else f"the keeper heartbeat is {age:.0f} s old")
+        identity = index.cursor(self.store, index.IDENTITY) if index.present(self.store) else None
         return self._answer(data={"present": bool(rows), "last_at": at, "age_s": age, "state": state,
+                                  "store_identity": identity,
                                   "stale": state != "ok", "why": why}, coverage={"store": "ok"})
     # ------------------------------------------------------------------ mailbox (W2-A §6.7: read-only, narrow, paged)
 

@@ -1,7 +1,7 @@
 # The Manager App's Programs pane and its link to the Claude host
 
 **Beacon tag:** `opc-programs` (this page). `opc-pane` remains the whole Manager App's
-umbrella label; `opc-room-api` covers the App's read-only Room readers (`pane_room.py`).
+umbrella label; `opc-room-api` covers the App's single read boundary (`app_room_hub.py`).
 Related: `opc-host-callers` ([diagram](opc-host-callers.md): every
 caller of the host and its cadence), `opc-view` ([diagram](opc-view.md): the View
 page), `opc-marks` and `opc-rounds` (stars, read state, the rounds list), `opc-history`
@@ -34,7 +34,7 @@ flowchart LR
         CARDS["Handler._cards_route<br/>→ ClaudeList card map (<instance>.<rev>);<br/>foreign token at once, 503 on shutdown"]
         OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (Room membership/placement + running-program union +<br/>Conductor tenure + HTTP enrich + C6 observation, 8 s cache)<br/>/ .activity (1 s cache): native evidence + fresh Room projections + A7 unknown overlay"]
         PC["Handler._program_cards_route<br/>immutable snapshot by revision and page;<br/>unchanged envelope only when revision matches"]
-        Builder["one program-cards-builder thread (singleflight follower)<br/>Room.changes(PROGRAM_CARD_EVENT_KINDS) → Room.programs(handles=…);<br/>local card store, ★ SessionPins, canonical turn_live, quiet_since, pause and lifecycle;<br/>rebuild changed cores, publish cards and seals together"]
+         Builder["program-cards-builder: RAM projection only<br/>AppRoomHub programs, cards, stars, pauses and seals;<br/>rebuild changed cores, publish cards and seals together"]
         Truth["Room + session_card.assess<br/>phase, turn_live, settled and activity;<br/>process_kept is list availability only"]
         MF["Handler._marks_route → ItemFavoritesKind.read<br/>ItemStars.page: own index cache and revision,<br/>at most 200 entries and their retained notes"]
         PS["Handler._program_seal_route<br/>SealQueue over prog_records/prog_meta + SealScan state;<br/>HTTP 503 prog_migration_pending until cutover"]
@@ -77,19 +77,25 @@ Program cards use one immutable publication for every tab. A matching `rev` answ
 100 cores per page, including report, pause and seal metadata. The browser adopts the
 whole single-revision walk; a changed revision starts it again at the current first page.
 Only the builder joins local evidence, never a request thread. `SnapshotBuilder`
-is a singleflight background follower on canonical `Room.changes(kinds=PROGRAM_CARD_EVENT_KINDS)`;
-each event refreshes only the changed handles through `Room.programs(handles=…)`, and idle
-heartbeats cause no `Room.programs` call at all. `pauses()` answers from the builder's own
+consumes AppRoomHub publications without opening SQLite; the Hub's event loop refreshes only
+changed handles through `Room.programs(handles=…)`, and idle heartbeats cause no program drain.
+`pauses()` answers from the builder's own
 snapshot, so `_EnginePauseCache`, `_engine_pause_cache` and `_seals_ledger_stamp` are gone,
 along with every `PRAGMA data_version` read of `engine.sqlite3`. Room names and kinds fill only
 missing display fields, preserving local `ProgramCards` authored sections and the 5-field
 `PAUSE_FIELDS` shape with zero direct `meta_*` SQL. `universe.session_key` normalizes canonical three-runtime session
 keys across Claude, Neon and OpenCode. `/api/claude/glance` (`ClaudeGlance`) and
 `/api/claude/turns` keep their local JSONL/ledger fast paths and fall back to read-only
-`Room.turns` via `pane_room.py` on local miss.
+the Hub's named turn reads on local miss; an unreadable engine is unavailable, not a null success.
 Program cards implementation: `1d4dbaf5` (P3 W2.4; [ap:CNEDRD]).
 
-Since W4-B the card's local sections (`stop`, `waits`, `milestones`, `resumed_at`/`resumed_how`) live in `engine.sqlite3` `prog_records` behind `ProgramCards`/`ProgRecords`, and `program-cards/CORE.json` is a rebuildable Workflowy card cache only. The builder's `_cards_mark`, `_seals_ledger_stamp` and `_queue_mark` are O(1) SQLite witnesses (`ProgRecords.change_witness` over `PRAGMA data_version`), so a SQLite-only `resume`/`stop`/`typed_wait`/`milestone`, a seal-ledger append or a SealQueue submission invalidates `_cards_cache`/`_seal_cache` immediately without touching `CORE.json`; each witness propagates `ProgNotMigrated` rather than answering an empty mark, and `/api/program-cards` (including `/progress` and `?core=`) answers HTTP `503` `prog_migration_pending` with `Retry-After: 5` until the one-time `oc.sh room prog migrate --apply` sets `prog_meta['records_migrated_at']`. `change_witness` is interim for W4-B and retires onto `Room.changes(kinds=…)` in W4-E.
+The card's local sections (`stop`, `waits`, `milestones`, `resumed_at`/`resumed_how`) live in
+`prog_records`; `program-cards/CORE.json` is a rebuildable Workflowy card cache. The Hub
+passes its already-open Store to `ProgramCards.all(store=...)`, preserving authored JSON
+sections without a second reader. A filesystem witness detects card-cache replacement;
+program events refresh engine-local sections. `/progress` uses the published card map,
+not a raw-file shortcut or per-core `load()` calls. Pending program migration still
+answers HTTP 503 `prog_migration_pending`.
 
 Item favourites keep `{schemaVersion,kind,revision,unchanged:true}` on a matching
 revision. A first or changed read walks `after` and `nextAfter` pages of at most 200
@@ -270,11 +276,10 @@ empty queue or an "unsealed" answer, and `SealQueue.recover()` reschedules an in
 entry after a restart. `SealScan`'s inputs are unchanged: `oc_seal_ledger` reads the seal ledger
 from `prog_records(kind='seal')` behind its preserved public API.
 
-## The W4-E component after-diagram
+## The single-reader component topology
 
-`[ap:HO3JKL]` §6.6's component diagram after `W4-E`: `Meta.step` materializes the per-program summaries, `Room`
-serves them read-only under the constant-SQL guard, and the three App followers read `Room.changes(kinds=…)` with
-zero request-thread drains. `Room.programs` reads the optional handle-scoped seals on its own Store
+`Meta.step` materializes per-program summaries; `Room` serves them read-only under the
+constant-SQL guard, and only `AppRoomHub` reads them for the App. `Room.programs` reads the optional handle-scoped seals on its own Store
 inside that same WAL snapshot, through `Meta._seals` → `WorkflowyRecords.seals` →
 `oc_seal_ledger.latest` → `ProgRecords.seals_latest`. Coverage reads only the registered feed
 cursors, session cohorts read only their programs' Conductor tenures, and a read-only
@@ -283,33 +288,41 @@ an unavailable engine store instead of substituting an in-memory store.
 
 ```mermaid
 flowchart LR
-    subgraph WRITERS["Single-Writer SQLite Producers (Zero Cross-Module Violations)"]
-        MS["Meta.step (5 s, Store.write('meta'))<br/>dirty-set D + coverage_fingerprint change<br/>+ next_transition_at&lt;=now (pause.until, due_at, due_at+QUIET_GRACE)<br/>upserts changed meta_program_summaries · 0 churn on healthy heartbeats<br/>emits META_KINDS 'program.changed' on bundle change"]
-        PR["W4-B ProgRecords (Store.write('prog'))<br/>emits PROG_KINDS (incl. seal_request_changed)"]
-        ST["W4-A Seats Tenures (Store.write('seats'))<br/>emits SEATS_KINDS 'tenure.changed'"]
+    subgraph ENG["engine.sqlite3 (WAL · single mutators per module)"]
+        EV["engine_events<br/>SESSION + PROG + TENURE + MARK_EVENT_KINDS<br/>subject = domain_kind:entity_id · RECORD_ONLY"]
+        MT["meta_* · seats_tenures · prog_* · mark_*<br/>scoped feed cursors and Conductor tenures;<br/>Room.programs single-snapshot seals"]
     end
-    subgraph STORE["engine.sqlite3 (Indexed O(1) Query Surface)"]
-        SUM[("meta_program_summaries<br/>PK handle · idx(is_running DESC, handle)<br/>coverage_fingerprint (semantic only)<br/>partial idx(next_transition_at)<br/>summary_json (0 json_extract)")]
-        EV[("engine_events<br/>idx(kind, id) · RECORD_ONLY<br/>program.changed · prog.* · tenure.changed · seat.*")]
-        MS --> SUM & EV
-        PR & ST --> EV
+    subgraph HUB["Manager App · sole engine reader (app_room_hub.py)"]
+        ARH["AppRoomHub: 1 daemon · 1 non-reentrant _io_lock<br/>HubReentrancyError on same-thread reentry<br/>1 shared Store.reader → Room + MarkStore · table_census<br/>full paged cold reads; exception OR failed envelope → unavailable<br/>per-ID sessions/programs · per-entity mark patches · 0 idle FDs<br/>demand-driven 5 s health · closed named reads"]
+        SNAP["Frozen CoW HubSnapshot · MappingProxyType<br/>sessions · programs · cards · marks · seals_latest · seal_queue<br/>pauses · primary_holder · placements · names · migration flags"]
+        ARH --> SNAP
     end
-    subgraph ROOM["Room Facade (Store.reader · O(1) SQL Trace Guard · listing_revision DELETED)"]
-        RP["Room.programs(handles/keyset · 1 read_snapshot)<br/>check semantic coverage_fingerprint first (0 stale positive fields)<br/>1 SQL page &lt;2 ms + &lt;5 s read-only overlay for un-folded prog.*/tenure.*<br/>&amp; due boundaries (pause.until, due_at, due_at+QUIET_GRACE)"]
-        RC["Room.changes(since, limit, kinds)<br/>head cursor on 0 matches · reset on prune"]
-        RS["Room.program(sessions=True) batched<br/>Room._session_data['fork_at']<br/>Meta._seals _SEALS_FAILED (LG-106)"]
-        SUM --> RP
-        EV --> RP & RC
+    subgraph OBS["Non-SQLite observers"]
+        CHO["ClaudeHostObserver: host IPC and 10 s health<br/>seat_turn(room_evidence=SNAP) · launch rows<br/>owns 10-minute Claude since-delta log"]
+        ONO["OpenCodeNativeObserver: native HTTP over RAM state<br/>unavailable engine never becomes native-only authority"]
     end
-    subgraph APP["Manager App — Zero Request-Thread Drains · Zero meta.index · Zero PRAGMA data_version"]
-        SB["SnapshotBuilder (background follower)<br/>Room.changes(PROGRAM_CARD_KINDS) → Room.programs(handles)<br/>0 drains on idle heartbeats · _EnginePauseCache DELETED"]
-        OCP["OpenCodePrograms (background follower)<br/>Room.changes(SESSION_KINDS) · HTTP reads immutable snapshot"]
-        VW["view_writer.managers → Room.sessions(kind='manager')<br/>server.py:3757 → Room.session['fork_at']"]
-        RC --> SB & OCP
-        RP --> SB
-        RS --> VW
+    subgraph HTTP["Manager App routes"]
+        R1["/api/claude/sessions · /api/cards · /api/opencode/*"]
+        R2["marks · pins · cards/progress · launch defaults · SealQueue"]
+        R3["Named reads: bodies · versions · retained stars · lookup/glance<br/>shape · turn facts ≤ 2000 · View context ≤ 500 · Boom metadata<br/>body verification after releasing the Hub lock"]
     end
+    SEP["Separate stores · SerializedConnection retained<br/>usage.sqlite · history/archive.sqlite3 · opencode-managers.sqlite3"]
+    EV -->|"Room.changes, 7 columns"| ARH
+    MT --> ARH
+    SNAP --> CHO & ONO & R2
+    CHO & ONO --> R1
+    ARH -->|"unavailable → HTTP 503"| R3
+    POST["App edits: Store.open mutator → committed event ID"] -->|"refresh_domain_sync, 2 s<br/>timeout → HTTP 503 committed:true, snapshot_fresh:false"| ARH
 ```
+
+A tag event addresses one subject's tag cohort, not one assignment row: the Hub uses
+one indexed `list_marks("tag", subject=...)` read and replaces only that cohort.
+Other mark domains use one entity lookup. The four engine-reading follower loops,
+request-triggered private readers, temporary TTL caches, generic SQLite proxy and
+engine-down memory/native-HTTP substitutes are retired. `SerializedConnection` remains
+only for the three separate stores above. App mutations keep `Store.open()` and wait
+for their own committed cursor; a failed wait is a no-store HTTP 503 with the receipt,
+not a misleading stale 200.
 
 ## Where cost grows with programs and sessions
 

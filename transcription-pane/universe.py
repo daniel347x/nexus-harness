@@ -16,8 +16,8 @@ _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import hub_mark_projection
 import oc_history_settings
-import oc_seal_ledger
 from oc_pins import SessionPins
 from showcase import Showcase
 
@@ -132,15 +132,14 @@ class UniverseEvidence:
     """
     def __init__(self, *, settings=None, pins=None, ledger=None, showcase=None):
         self.settings = settings if settings is not None else oc_history_settings.load()
+        # `pins`/`showcase` stay as accepted compatibility attributes; membership itself is read from the one
+        # AppRoomHub snapshot, never from a SessionPins/Showcase read.
         self.pins = pins if pins is not None else SessionPins(self.settings.mark_path('stars'), self.settings.mark_lock('stars'))
         self.showcase = showcase if showcase is not None else Showcase(self.settings.mark_path('showcase'), self.settings.mark_lock('showcase'))
-        self.ledger = ledger if ledger is not None else oc_seal_ledger.read
+        self.ledger = ledger
         self.lock = threading.Lock()
         self._rows = {'claude': (), 'opencode': ()}
         self._idle = {'claude': (), 'opencode': ()}
-        self._membership_lock = threading.Lock()
-        self._membership_key = None
-        self._membership_cache = None
 
     def publish(self, backend, rows):
         snapshot = tuple(rows)
@@ -164,44 +163,35 @@ class UniverseEvidence:
         return (*cc, *idle_cc), (*oc, *idle_oc)
 
     def _default_membership_stores(self):
+        """Compatibility probe for the default pane ★/📌 stores; membership itself now comes from the Hub."""
         return (type(self.pins) is SessionPins and getattr(self.pins, '_store', None) is None
-                and type(self.pins).all is SessionPins.all
-                and type(self.showcase) is Showcase and type(self.showcase).all is Showcase.all)
+                and type(self.showcase) is Showcase)
 
     def membership(self):
-        """Keys that keep a whole display unit available; neither store is modified."""
-        if self._default_membership_stores():
-            import mark_document
-            import pane_room
-            from engine.mark.addresses import to_wire
-            store_id = pane_room.store_identity()
-            if store_id is not None:
-                with mark_document.open_marks(read_only=True) as marks:
-                    key = (store_id, marks.revision('stars'), marks.revision('showcase'))
-                    with self._membership_lock:
-                        if self._membership_key == key and self._membership_cache is not None:
-                            return dict(self._membership_cache)
-                    found = []
-                    for row in marks.list_marks('star'):
-                        if row.subject.startswith(('program:', 'session:')):
-                            found.append(to_wire(row.subject))
-                    for row in marks.list_marks('showcase'):
-                        found.append(to_wire(row.subject))
-                    result = dict.fromkeys(found)
-                with self._membership_lock:
-                    self._membership_key, self._membership_cache = key, result
-                return dict(result)
-        return dict.fromkeys((*self.pins.all(), *self.showcase.all()))
+        """Keys that keep a whole display unit available, from the Hub's frozen ★ and 📌 RAM snapshots."""
+        stars = hub_mark_projection.mark_kind('stars').entries
+        showcase = hub_mark_projection.mark_kind('showcase').entries
+        found = [key for key in stars if key.startswith(('program:', 'session:'))]
+        found.extend(showcase)
+        return dict.fromkeys(found)
+
+    def _sealed(self):
+        """Program cores sealed now: an injected ledger when a caller supplied one, else the Hub's seal snapshot."""
+        if self.ledger is not None:
+            return self.ledger()
+        snapshot = hub_mark_projection.ready_snapshot()
+        return {core for core, record in snapshot.seals_latest.items()
+                if not (isinstance(record, dict) and record.get('state') == 'reopened')}
 
     # @beacon[
     #   id=opc-pane@UniverseEvidence.project,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Project the existing whole-unit display rule with membership from independent ★ and visual 📌 stores (cached by mark revision on default read-only stores), computing unit_keys once per call so an old done pin remains available in Pinned outside the view's age window. Reads only; never changes favorites, cards, lifecycle or program records.,
+    #   comment=Project the existing whole-unit display rule with membership from the AppRoomHub's frozen ★ and 📌 RAM snapshots and sealed cores from its seal snapshot (or a caller-injected ledger), computing unit_keys once per call so an old done pin remains available in Pinned outside the view's age window. Reads only; never changes favorites, cards, lifecycle or program records.,
     # ]
     def project(self, view, now_ms, *, claude=None, opencode=None):
         """Display inclusion and attribution; separate visual pins do not become stars."""
         cc, oc = self.snapshot(claude=claude, opencode=opencode)
         units = unit_keys((*cc, *oc))
-        return (universe(view, now_ms, cc, oc, self.ledger(), self.membership(), settings=self.settings, _units=units),
+        return (universe(view, now_ms, cc, oc, self._sealed(), self.membership(), settings=self.settings, _units=units),
                 units)

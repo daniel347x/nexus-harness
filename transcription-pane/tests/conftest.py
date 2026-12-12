@@ -75,3 +75,24 @@ def owned_claude_list_followers(monkeypatch):
         thread = store.thread
         if thread is not None and thread.is_alive():
             thread.join(0.2)
+
+
+@pytest.fixture(autouse=True)
+def owned_app_room_hubs(monkeypatch):
+    """Each isolated engine directory owns its Hub and closes every reader thread it starts."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import app_room_hub
+    original = app_room_hub.AppRoomHub.__init__
+    previous = app_room_hub._default_hub
+    app_room_hub.set_hub(None)
+    owned = []
+
+    def create(hub, *args, **kwargs):
+        original(hub, *args, **kwargs)
+        owned.append(hub)
+
+    monkeypatch.setattr(app_room_hub.AppRoomHub, "__init__", create)
+    yield
+    for hub in owned:
+        hub.stop()
+    app_room_hub.set_hub(previous)

@@ -63,12 +63,16 @@ class BatchRecords(MemoryRecords):
         self.batch_error = None
         self.batch_calls = self.single_calls = 0
 
-    def seals(self):
+    def seals(self, handles=None, *, store=None):
         self.batch_calls += 1
         if self.batch_error is not None:
             raise self.batch_error
-        stored = self.prog_type.seals_latest(self.store) if self.prog_type is not None else {}
-        return deepcopy({**stored, **self.seal_entries})
+        stored = self.prog_type.seals_latest(store or self.store, handles=handles) if self.prog_type is not None else {}
+        result = {**stored, **self.seal_entries}
+        if handles is not None:
+            wanted = {handle[4:-1] if handle.startswith("[ap:") else handle for handle in handles}
+            result = {core: row for core, row in result.items() if core in wanted}
+        return deepcopy(result)
 
     def seal(self, handle):
         self.single_calls += 1

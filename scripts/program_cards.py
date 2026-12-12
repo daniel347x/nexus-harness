@@ -519,13 +519,17 @@ def _paused_reason(card, pause) -> str:
 #   id=program-cards@pauses,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Program Core's pause for each of these programs it reads paused (U03 2UPBBM §5.4, the card rule's one source of pause=): one read of its index (overview(): every program's status), then program(p).pause for the paused ones only, never a fresh read, never the root note. → {core: pause} (since, by, via, why, ref, underlying; epoch seconds); Program Core unreadable → {} (no pause shown, never a guess; a pause written since the keeper's last pass shows at its next).,
+#   comment=Program Core's pause for each of these programs it reads paused (U03 2UPBBM §5.4, the card rule's one source of pause=): the App passes the App Room Hub's published snapshot and the pauses come from its RAM pauses_by_program projection (the builder's published pauses map is read the same way) with zero oc_meta.open_meta() or engine reader opens; without a snapshot one read of Program Core's index (overview(): every program's status), then program(p).pause for the paused ones only, never a fresh read, never the root note. → {core: pause} (since, by, via, why, ref, underlying; epoch seconds); Program Core unreadable → {} (no pause shown, never a guess; a pause written since the keeper's last pass shows at its next).,
 # ]
-def pauses(cores, *, meta=None) -> dict:
-    """{core: Program Core's pause} for each of ``cores`` whose status Program Core's index reads ``paused`` (an
-    in-force pause, with its ``underlying`` status), from ``meta`` (default: ``oc_meta.open_meta()``, the live store
-    read-only); none asked, none read. Many programs at once, as [ap:2UPBBM] §5.4 says: ``overview()`` for their
-    statuses, then ``program(p)`` for the paused. Program Core unreadable → {}."""
+def pauses(cores, *, meta=None, snapshot=None) -> dict:
+    """{core: Program Core's pause} for each of ``cores`` whose pause is in force, never one guessed.
+
+    ``snapshot`` is the App Room Hub's published snapshot (or the cards builder's publication): the App reads its
+    frozen RAM ``pauses_by_program`` projection — the same canonical Room pause, built once per Hub lap — and never
+    opens ``oc_meta.open_meta()`` or a store reader. A CLI call without a snapshot reads Program Core's index through
+    ``meta`` (default: ``oc_meta.open_meta()``, the live store read-only) as before; none asked, none read. Many
+    programs at once, as [ap:2UPBBM] §5.4 says: ``overview()`` for their statuses, then ``program(p)`` for the
+    paused. Program Core unreadable → {}."""
     def core(handle):
         try:
             return core_of(handle)
@@ -534,6 +538,18 @@ def pauses(cores, *, meta=None) -> dict:
     wanted = {c for c in map(core, cores or ()) if c}
     if not wanted:
         return {}
+    if snapshot is not None:
+        source = getattr(snapshot, 'pauses_by_program', None)
+        if not hasattr(source, 'items'):
+            source = getattr(snapshot, 'pauses', None)
+        if not hasattr(source, 'items'):
+            return {}
+        found = {}
+        for handle, pause in source.items():
+            identity = core(handle)
+            if identity in wanted and hasattr(pause, 'items') and pause.get('in_force'):
+                found[identity] = {key: value for key, value in pause.items()}
+        return found
     try:
         if meta is None:
             import oc_meta
@@ -861,7 +877,7 @@ def _ending(value, what):
 #   id=program-cards@ProgramCards,
 #   slice_labels=opc-basic,opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=One per-program projection over the rebuildable Workflowy cache (program-cards/CORE.json) and the engine's prog_records: every local-only section (stop · waits · milestones · resumed_at/resumed_how) is read and written there through ProgRecords and merged on load/all, so deleting the cache loses none of them, and an unmigrated store fails closed ProgNotMigrated. write/sync hold the WSL lock only around Workflowy read/edit/sync and the stripped cache publish; the local writers take no program flock. A bound Conductor's Room hold is checked before local or Workflowy writes, including a new root's card; preserve strict previous-card reads, verified atomic publication and cache-only healing. Cheap display reads never persist a view; no polling or private liveness verdict.,
+#   comment=One per-program projection over the rebuildable Workflowy cache (program-cards/CORE.json) and the engine's prog_records: every local-only section (stop · waits · milestones · resumed_at/resumed_how) is read and written there through ProgRecords and merged on load/all, so deleting the cache loses none of them, and an unmigrated store fails closed ProgNotMigrated. write/sync hold the WSL lock only around Workflowy read/edit/sync and the stripped cache publish; the local writers take no program flock. load/all accept the App Room Hub lap's already-open read-only Store so the App shares that one connection and never opens a second reader. A bound Conductor's Room hold is checked before local or Workflowy writes, including a new root's card; preserve strict previous-card reads, verified atomic publication and cache-only healing. Cheap display reads never persist a view; no polling or private liveness verdict.,
 # ]
 class ProgramCards:
     """Shared store. wf has the existing async call/read_note client interface.
@@ -924,15 +940,17 @@ class ProgramCards:
         finally:
             os.close(fd)
 
-    def load(self, root, *, strict=False):
+    def load(self, root, *, strict=False, store=None):
         """Return display_card, or strict raw parts for preservation; I/O failures propagate strictly.
 
         The rebuildable Workflowy cache is merged with prog_records' local-only sections, so the answer is the whole
         card record: deleting program-cards/CORE.json loses none of them. An unmigrated store fails closed
-        (ProgNotMigrated) — never an empty section and never a JSON fallback.
+        (ProgNotMigrated) — never an empty section and never a JSON fallback. ``store`` is the caller's already-open
+        read-only engine Store (the App Room Hub's one lap connection): the local sections are read on it and no
+        second reader is opened; without it this call opens and closes its own ``Store.reader()``.
         """
         core = core_of(root)
-        local = self._local_sections(core)
+        local = self._local_sections(core, store=store)
         raw = self._read_raw(core, strict=strict)
         if raw is None:
             return None
@@ -946,9 +964,14 @@ class ProgramCards:
         from engine.store import Store
         return Store, ProgRecords
 
-    def _local_sections(self, core):
-        """The card record's local-only sections, read strictly from prog_records (fails closed before the cutover)."""
+    def _local_sections(self, core, *, store=None):
+        """The card record's local-only sections, read strictly from prog_records (fails closed before the cutover).
+
+        On the App Room Hub's lap the caller supplies that lap's one read-only Store, so the card read never opens a
+        reader of its own; a CLI call without a store reads through ``Store.reader()`` as before."""
         Store, ProgRecords = self._store()
+        if store is not None:
+            return ProgRecords.card_locals(store, f'[ap:{core_of(core)}]')
         with Store.reader() as reader:
             return ProgRecords.card_locals(reader, f'[ap:{core_of(core)}]')
 
@@ -988,18 +1011,23 @@ class ProgramCards:
             card = self._cache[path][1]
         return {key: deepcopy(value) for key, value in card.items() if key not in _LOCAL_KEYS}
 
-    def all(self, cores=None):
+    def all(self, cores=None, *, store=None):
         """Local only; callers normally select their program stars first.
 
         One read of prog_records for every asked program, then each rebuildable cache file; a program with no cache
-        file stays absent exactly as before, and an unmigrated store fails closed before any file is read.
+        file stays absent exactly as before, and an unmigrated store fails closed before any file is read. ``store``
+        is the App Room Hub's already-open read-only engine Store: the batch of local sections is read on that one
+        connection (never a second reader); without it this call opens and closes its own ``Store.reader()``.
         """
         if cores is None:
             cores = [p.stem for p in self.folder.glob('*.json') if re.fullmatch(r'[A-Z0-9]{6}\.json', p.name)]
         Store, ProgRecords = self._store()
         handles = [f'[ap:{core_of(core)}]' for core in cores]
-        with Store.reader() as reader:
-            batch = ProgRecords.card_locals_many(reader, handles)
+        if store is not None:
+            batch = ProgRecords.card_locals_many(store, handles)
+        else:
+            with Store.reader() as reader:
+                batch = ProgRecords.card_locals_many(reader, handles)
         found = {}
         for core, handle in zip(cores, handles):
             raw = self._read_raw(core)

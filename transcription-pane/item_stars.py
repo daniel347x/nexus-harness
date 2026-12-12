@@ -4,7 +4,8 @@ Every active star is `mark_marks(kind='star')` under the canonical `turn:<prefix
 subject, and the saved copy Dan reads back is `mark_notes(subject_kind='turn')`'s `captured` bytes with their
 `captured_sha256`; its note and parts are the same row and the same `mark_note_parts`. Unstar clears the star and
 retains the row, so the saved copy and the note survive; there is no `item-favorites/` folder, `bodies/` file or
-C8 recovery file.
+C8 recovery file. Lists and point entries answer from the process `AppRoomHub`'s RAM projection of the
+item-favorites document; a body is the Hub's one serialized note read.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import json
 import re
 import time
 
+import hub_mark_projection
 import item_keys
 import item_reader
 import mark_document
@@ -113,7 +115,7 @@ def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.t
 #   id=opc-pane@ItemStars,
 #   slice_labels=opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=The one ☆ store over the engine's mark tables: stars are mark_marks(kind='star') on canonical turn subjects and the saved copy is mark_notes('turn').captured with its sha256, so body() verifies the exact captured bytes and never reads a bodies/ file; only turn: subjects are indexed, so program and session stars never appear in the item list. Star is idempotent, unstar retains the row whole, and re-star either restores a retained row inside the batch (captured body and note untouched) or captures once; a note save is one C8 mark transaction. Active stars and noted retained entries page on the store's own revision.,
+#   comment=The one ☆ store over the engine's mark tables: stars are mark_marks(kind='star') on canonical turn subjects and the saved copy is mark_notes('turn').captured with its sha256, so body() answers the Hub's one serialized, hash-checked note read and never reads a bodies/ file. Lists and point entries answer from the AppRoomHub's frozen RAM projection; only turn: subjects are indexed, so program and session stars never appear in the item list. Star is idempotent, unstar retains the row whole, and re-star either restores a retained row inside the batch (captured body and note untouched) or captures once; a note save is one C8 mark transaction that wakes the Hub. Active stars and noted retained entries page on the projection's own revision.,
 # ]
 class ItemStars:
     """☆ stars over the one engine store: mark_marks('star') + mark_notes('turn', captured=…)."""
@@ -173,78 +175,70 @@ class ItemStars:
 
     # ---- reading
 
+    @staticmethod
+    def _hub_snapshot():
+        """The Hub projection's (revision, entries, data) for this kind, thawed for a route answer."""
+        return hub_mark_projection.mark_snapshot('item-favorites')
+
     def revision(self):
         """The list's change witness (stars and turn notes together); '0.0' before anything is written."""
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            return self._revision(marks)
+        return self._hub_snapshot()[0]
 
     def snapshot(self, *, uncached=False):
-        """(revision, active stars, retained notes, retained noted entries) from one fresh read."""
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            return self._snapshot(marks)
+        """(revision, active stars, retained notes, retained noted entries) from the Hub's frozen RAM snapshot."""
+        revision, _entries, data = self._hub_snapshot()
+        return revision, data['active'], data['notes'], data['noted']
 
     def page(self, *, rev=None, after=None, limit=200, uncached=False):
         """One revisioned slice: active stars first, then noted retained entries. None for the entry maps
         means unchanged; `next_after` names the last key while more remain."""
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            revision = self._revision(marks)
-            if not uncached and after is None and rev is not None and rev == revision:
-                return revision, None, None, None, None
-            active, retained = self._index(marks)
-            keys = list(active) + [key for key, entry in retained.items() if entry.get('note')]
-            start = keys.index(after) + 1 if (after is not None and after in keys) else 0
-            selected = keys[start:start + min(200, limit)]
-            stars = {key: active[key] for key in selected if key in active}
-            noted = {key: retained[key] for key in selected if key in retained and retained[key].get('note')}
-            next_after = selected[-1] if selected and start + len(selected) < len(keys) else None
+        revision, _entries, data = self._hub_snapshot()
+        if not uncached and after is None and rev is not None and rev == revision:
+            return revision, None, None, None, None
+        active, retained = data['active'], data['retained']
+        keys = list(active) + [key for key, entry in retained.items() if entry.get('note')]
+        start = keys.index(after) + 1 if (after is not None and after in keys) else 0
+        selected = keys[start:start + min(200, limit)]
+        stars = {key: active[key] for key in selected if key in active}
+        noted = {key: retained[key] for key in selected if key in retained and retained[key].get('note')}
+        next_after = selected[-1] if selected and start + len(selected) < len(keys) else None
         return revision, stars, {key: entry['note'] for key, entry in noted.items()}, noted, next_after
 
     def all(self):
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            return self._index(marks)[0]
+        return self._hub_snapshot()[2]['active']
 
     def retained_notes(self):
         """{key: note} for the unstarred entries that carry a note, so a note outlives its star in the page."""
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            return {key: entry['note'] for key, entry in self._index(marks)[1].items() if entry.get('note')}
+        return self._hub_snapshot()[2]['notes']
 
     def retained_noted(self):
         """{key: entry} for the unstarred entries that carry a note, whole entries as `all()` answers active ones."""
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            return {key: entry for key, entry in self._index(marks)[1].items() if entry.get('note')}
+        return self._hub_snapshot()[2]['noted']
 
     def get(self, key):
         """(entry, 'active' | 'retained') or (None, None)."""
-        subject = self._subject(key)
-        note_id = self._note_id(key)
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            row = marks.get_mark(subject, 'star') or marks.get_mark(subject, 'star', include_cleared=True)
-            note = marks.get_note('turn', note_id)
-        if row is None:
-            return None, None
-        return self._entry(row, note), ('active' if row.cleared_at is None else 'retained')
+        wire = _wire(self._subject(key))
+        _revision, _entries, data = self._hub_snapshot()
+        entry = data['active'].get(wire)
+        if entry is not None:
+            return dict(entry), 'active'
+        entry = data['retained'].get(wire)
+        return (dict(entry), 'retained') if entry is not None else (None, None)
 
     def body(self, key):
-        """The exact captured copy of an active or retained star, checked against its recorded hash.
+        """The exact captured copy of an active or retained star, verified by the Hub's one serialized note read.
 
         None only when the key was never saved; a missing, hash-mismatched or unreadable capture is a 502.
         """
-        subject = self._subject(key)
+        wire = _wire(self._subject(key))
         note_id = self._note_id(key)
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            row = marks.get_mark(subject, 'star', include_cleared=True)
-            note = marks.get_note('turn', note_id, include_deleted=True)
-        if row is None:
+        _revision, _entries, data = self._hub_snapshot()
+        if wire not in data['active'] and wire not in data['retained']:
             return None
-        if note is None or note.captured is None:
+        body = hub_mark_projection.hub().mark_item_body('turn', note_id)
+        if body is None:
             raise CaptureError(502, 'read-failure', 'saved copy unavailable: the saved copy was not captured')
-        if (note.captured_sha256 is None
-                or hashlib.sha256(note.captured.encode('utf-8')).hexdigest() != note.captured_sha256):
-            raise CaptureError(502, 'read-failure', 'saved copy unavailable: it does not match its recorded hash')
-        try:
-            return json.loads(note.captured)
-        except ValueError:
-            raise CaptureError(502, 'read-failure', 'saved copy unavailable: the saved copy is not readable') from None
+        return body
 
     # ---- writing
 
@@ -345,8 +339,7 @@ class ItemStars:
     def note_versions(self, key):
         """This item's exact C8 versions from mark_history; no recovery folder."""
         note_id = self._note_id(key)
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            return marks.note_versions('turn', note_id)
+        return hub_mark_projection.hub().view_note_versions(note_id, subject_kind='turn')
 
 
 def _wire(subject):

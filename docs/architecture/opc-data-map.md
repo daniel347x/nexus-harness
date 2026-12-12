@@ -55,6 +55,7 @@ flowchart LR
         HIST["oc_history.capture (15 min)"]
         UDB["oc_usage_db.build (15 min)<br/>usage_db_quota.sample (5 min)"]
         APP["Manager App :9911<br/>(marks, notes, stars; SealQueue over prog_records)"]
+        HUB["AppRoomHub · sole App engine reader<br/>one short shared Store → Room + MarkStore<br/>frozen RAM publications · zero idle engine FDs"]
         PROGREC["ProgRecords (scripts/engine/prog/)<br/>sole prog_* writer: card locals, seal ledger, SealQueue;<br/>atomic seal Store.write(('prog','seats','msg','dk'))"]
         WFD["NEXUS daemon<br/>(every Workflowy write)"]
         EXP["oc_export (1 min)"]
@@ -201,11 +202,12 @@ flowchart LR
     ROOT -.->|"registry rows"| MPROG
     HOSTDB -.->|"HostClaude / HostAntigravity feeds"| META
     NAT -.->|"ServerOpenCode feed"| META
-    META -.->|"read-only Room / Store.reader (pane_room.py, oc_meta.py)"| APP
-    MPROG -.->|"read-only Room / engine.meta.index (zero meta_* SQL)"| APP
+    META -.->|"Room sessions and exact-ID evidence"| HUB
+    MPROG -.->|"Room programs and single-snapshot seals"| HUB
     PROGDB -.->|"Room.prog_records / seal* (Store.reader)"| ROOM
-    PROGDB -.->|"ProgRecords.card_locals on load/all"| APP
-    SUMS -.->|"read-only Room.programs page and Room.changes feed"| APP
+    PROGDB -.->|"shared-Store card locals, seals and queue"| HUB
+    SUMS -.->|"Room.programs and Room.changes"| HUB
+    HUB -.->|"immutable RAM and closed named reads"| APP
     RUL -.-> IDX
     HISTDB -.-> IDX
     CLAIMS -.->|"changed_since"| IDX
@@ -221,6 +223,13 @@ name, note and saved/recent view lives in `engine.sqlite3` `mark_*` through ONE 
 not inbox news. `Store.last_tx_event_id` becomes visible only after the outer commit, including
 nested effects, and is `None` after rollback or an event-free write. `MarkStore.last_event_id`
 exposes it; `SessionPins.last_event_id` retains each calling thread's own commit.
+The App reads through `AppRoomHub`, sharing one short read-only Store between Room
+and MarkStore, never opening a separate SessionPins reader. It applies non-tag events
+with entity lookups; `tag:<subject>` invalidates one indexed subject-scoped tag cohort,
+not an ambiguous assignment PK. Frozen `MappingProxyType` snapshots contain the ten
+mark route kinds, names, sessions/programs/cards, seals, pauses, placements and queue.
+Post-commit App writes wait up to 2 s for their event cursor; failure is a no-store
+HTTP 503 with `committed: true` and `snapshot_fresh: false`.
 The Library `app-marks/` documents, `round-reads/`,
 `item-favorites/` and `app-marks/recovery/` are one-time import inputs only
 (`oc.sh room mark import-legacy` → `parity` → `--archive-legacy`); the four co-residents
@@ -238,7 +247,9 @@ flowchart LR
     subgraph APP["Manager App :9911 (Desktop & /m)"]
         JS["static/marks.js · view-history.js · item-tags.js · note-editor.js<br/>(opaque view_id · structured note_parts ·<br/>per-device localStorage view_trail wrapper)"]
         MK["marks.py Registry (10 *Kind adapters)<br/>ItemStars · RoundReads · SessionNames · ViewRoots<br/>Showcase · Bookmarks · SessionNotes · MarkDocument · note_saves"]
+        HUB["AppRoomHub · immutable RAM<br/>marks + sessions/programs/cards + seals/pauses/queue<br/>body/version reads are closed named methods"]
         JS -->|"/api/marks/* & /api/claude/rename"| MK
+        HUB -->|"RAM reads"| MK
     end
     subgraph ENG["engine.sqlite3 · scripts/engine/mark/ (Group N 15m+daily)"]
         MS["MarkStore (Store.write('mark') · CAS version · migrated_at gate)"]
@@ -256,6 +267,7 @@ flowchart LR
     MK --> MS
     PINS --> MS
     RM --> HT & MN & PINS
+    RM -->|"App's one reader boundary"| HUB
     MIG -. "single tx version=1" .-> MS
 ```
 
@@ -283,9 +295,9 @@ session kinds (`lifetime_class`, `accounting_owner`, `default_row`), `config/sta
 Conductor self-forks and codebook workers and keeping Neon's `role=worker` host wire stamp untouched; plus
 `rules.acting_conductor`, `rules.conductor_now`, `rules.current_conductor`, `oc_common.current_conductor`), and
 `Seats.resolve` (`engine/seats/address.py`) provide the shared three-runtime read layer across Claude, OpenCode, and
-Neon. Manager App readers (`ClaudeList`, `OpenCodePrograms` via `pane_room.py` incl. `drain_programs(running=True)`,
-`sessions.js`, and `running-strip.js` on desktop and `/m`) consume Room Conductor tenure and C6 `observation`
-envelopes directly. W1-F3 closes the policy and blocker gaps: `Room.policy(P)` (indexed cache, read-only fresh
+Neon. Manager App observers (`ClaudeHostObserver`, `OpenCodeNativeObserver`) consume Room
+Conductor tenure and C6 observation through AppRoomHub's immutable RAM; desktop and `/m`
+keep their existing browser projections. W1-F3 closes the policy and blocker gaps: `Room.policy(P)` (indexed cache, read-only fresh
 fallback, fail-closed `unknown`) is the one policy reader for Groups 1–7, `Room.active_conductor_blocker` is the one
 active-Conductor launch guard (7 rules over 36 cells, retired tenures drained), and `scripts/oc_policy.py` is the
 only Workflowy-writing policy orchestrator while `Meta.upsert_program_policy` owns the SQLite write.
@@ -342,7 +354,7 @@ flowchart TD
         ENG["oc_engage.conductor_card / build_card (Room, 3 runtimes)"]
         VIEW["oc_view_now.window_inventory / program_sessions ·<br/>oc_running.collect_running (Room + exact-ID native joins)"]
         PEEK["oc_peek / oc_search (Room membership + oc_claude_view.conversation)"]
-        PANE["Manager App via pane_room.py (Room / Store.reader + drain_programs):<br/>ClaudeList, OpenCodePrograms (Conductor slots + C6 observation),<br/>sessions.js + running-strip.js (desktop & /m), SnapshotBuilder,<br/>view_writer, ClaudeGlance & /api/claude/turns (zero meta_* SQL)"]
+        PANE["AppRoomHub: sole Manager App engine reader<br/>ClaudeHostObserver and OpenCodeNativeObserver over RAM<br/>cards, marks/pins, View, shape, turns, launch defaults, health and queue<br/>desktop and /m · zero idle engine FDs"]
         FRZ["oc_freeze.live_sessions · oc_seal.quiescence<br/>(Room + native durability/in-flight diagnostics)"]
         FORK["oc_seat.conductor_of / start_conductor_fork ·<br/>oc_manager_fork.start_conductor · seat_turn.read_state · oc_standing.read_session"]
         SNAP["oc_sessions.programs_from_meta · oc_telemetry · oc_doorbells · oc_optimizer"]
