@@ -87,7 +87,7 @@ def test_one_read_is_one_transaction_after_its_raw_bytes_are_fsynced(tmp_path, m
             frames = _stream_frames(12)
             await _read(process, b''.join(frames))
             commits = [i for i, sql in enumerate(trace) if sql == 'COMMIT']
-            record_writes = [sql for sql in trace if sql.startswith('INSERT OR REPLACE INTO sessions')]
+            record_writes = [sql for sql in trace if sql.startswith('INSERT INTO sessions')]
             assert len(commits) == 1 and len(record_writes) == 1  # twelve frames, one transaction, one record write
             assert order == [('raw fsynced', order[0][1])] and order[0][1] < commits[0]  # bytes before the index
             rows = host.store.db.execute("SELECT offset, length FROM events WHERE kind='native_frame' ORDER BY seq")
@@ -387,7 +387,7 @@ def test_every_startup_event_read_uses_one_sid_index_range_or_the_event_primary_
     store.put('sessions', sid, {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1})
     store.append_bytes(sid, 1, 'stdout', b'abc')
     store.event(sid, 1, 'fixture', stream='stdout', offset=0, length=3)
-    store.db.execute('DROP TABLE IF EXISTS stream_ends')  # first U4.1 start over an older store
+    # The startup transfer already settled this checkpoint; a settled start needs no event re-derivation.
     store.db.commit()
     store.db.close()
     connect = sqlite3.connect
@@ -403,15 +403,8 @@ def test_every_startup_event_read_uses_one_sid_index_range_or_the_event_primary_
         host.store.db.set_trace_callback(None)
         try:
             reads = [sql for sql in trace if sql.lstrip().upper().startswith('SELECT') and 'FROM events' in sql]
-            # No re-derivation or stream watermark scan remains on the settled second start.
-            assert bool(reads) == (start == 1)
-            for sql in reads:
-                plan = ' '.join(row[3] for row in host.store.db.execute('EXPLAIN QUERY PLAN ' + sql))
-                assert 'SCAN events' not in plan and 'GROUP BY' not in sql, (sql, plan)
-                if 'WHERE sid=' in sql:
-                    assert 'events_by_session' in plan or 'INTEGER PRIMARY KEY' in plan, (sql, plan)
-                else:
-                    assert 'MAX(seq)' in sql and 'SEARCH events' in plan, (sql, plan)  # rowid MAX is a PK seek
+            # Direct control facts replaced startup event scans: neither start reads event history at all.
+            assert reads == []
             stream_reads = [sql for sql in trace if sql.startswith('SELECT end FROM stream_ends')]
             # The first start walks the ownerless record; proved gone, it is finished and skipped from then on.
             assert len(stream_reads) == (3 if start == 1 else 0)
@@ -419,131 +412,6 @@ def test_every_startup_event_read_uses_one_sid_index_range_or_the_event_primary_
             for sql in stream_reads:
                 plan = ' '.join(row[3] for row in host.store.db.execute('EXPLAIN QUERY PLAN ' + sql))
                 assert 'sqlite_autoindex_stream_ends_1 (sid=? AND generation=? AND stream=?)' in plan, plan
-            aggregates = [sql for sql in reads if 'MAX(offset+length)' in sql]
-            assert len(aggregates) == (3 if start == 1 else 0)
         finally:
             host.store.db.close()
             os.close(host.host_lock)
-
-
-def test_task_input_indexes_share_the_native_read_commit(tmp_path, monkeypatch):
-    from claude_headless import observations
-    async def scenario():
-        host, session, process, task = await _fed_session(tmp_path)
-        monkeypatch.setattr(observations, 'task_processes', lambda *_: ([], None))
-        try:
-            # _fed_session bypasses Host.launch; model the launch's initial coverage here.
-            with host.store.batch():
-                host.store.mark_task_inputs_complete(session.sid, 1)
-            trace = []
-            host.store.db.set_trace_callback(trace.append)
-            frames = [
-                {'type': 'assistant', 'message': {'content': [
-                    {'type': 'tool_use', 'id': 'shared-input', 'name': 'Bash', 'input': {'command': 'sleep 60'}}]}},
-                {'type': 'assistant', 'parent_tool_use_id': 'agent', 'isSidechain': True, 'message': {'content': [
-                    {'type': 'tool_use', 'id': 'shared-input', 'name': 'Bash', 'input': {'command': 'sleep 60'}}]}},
-                {'type': 'system', 'subtype': 'task_started', 'task_id': 'task-one', 'run_id': 'run-one',
-                 'tool_use_id': 'shared-input', 'task_type': 'local_bash'},
-            ]
-            await _read(process, b''.join(_line(frame) for frame in frames))
-            assert not session.infrastructure_error
-            assert trace.count('COMMIT') == 1
-            writes = [n for n, sql in enumerate(trace) if sql.startswith('INSERT OR IGNORE INTO task_inputs')]
-            assert writes and max(writes) < trace.index('COMMIT')
-            native = host.store.db.execute("SELECT seq FROM events WHERE kind='native_frame' ORDER BY seq").fetchall()
-            rows = host.store.db.execute("SELECT seq FROM task_inputs WHERE kind='tool' AND lookup_key='shared-input' ORDER BY seq").fetchall()
-            assert [r[0] for r in rows] == [native[0][0], native[1][0]]  # Agent/sidechain evidence is not skipped
-            lifecycle = host.store.task_input_rows(session.sid, 1, 'task', ('task-one', 'run-one'))
-            assert [r['seq'] for r in lifecycle] == [native[2][0]]
-            assert host.store.task_inputs_complete(session.sid, 1)
-            assert not any(sql.startswith('SELECT ') and ' FROM events WHERE sid=' in sql and 'generation=' in sql
-                           for sql in trace)
-        finally:
-            process.stdout.feed_eof()
-            await task
-            host.store.db.close()
-    asyncio.run(scenario())
-
-
-def test_task_input_index_and_coverage_roll_back_with_frame_batch(tmp_path):
-    async def scenario():
-        host, session, process, task = await _fed_session(tmp_path)
-        try:
-            with host.store.batch():
-                host.store.mark_task_inputs_complete(session.sid, 1)
-            before = [tuple(r) for r in host.store.db.execute('SELECT * FROM task_inputs')]
-            frame = _line({'type': 'assistant', 'message': {'content': [
-                {'type': 'tool_use', 'id': 'rolled-back-input', 'name': 'Bash', 'input': {'command': 'sleep 60'}}]}})
-            offset = host.store.append_bytes(session.sid, 1, 'stdout', frame)
-            with pytest.raises(RuntimeError, match='fixture rollback'):
-                with host.store.batch():
-                    session.frame(frame, offset, len(frame))
-                    assert host.store.db.execute("SELECT 1 FROM task_inputs WHERE kind='tool'").fetchone()
-                    assert host.store.task_inputs_complete(session.sid, 1)
-                    raise RuntimeError('fixture rollback')
-            session.restore_committed()
-            assert [tuple(r) for r in host.store.db.execute('SELECT * FROM task_inputs')] == before
-            assert not host.store.db.execute("SELECT 1 FROM events WHERE kind='native_frame'").fetchone()
-        finally:
-            process.stdout.feed_eof()
-            await task
-            host.store.db.close()
-    asyncio.run(scenario())
-
-
-def test_launched_generations_start_with_complete_task_input_coverage(tmp_path):
-    from claude_headless.observations import full_task_input
-    async def scenario():
-        host, session, clock = await setup(tmp_path, role='worker')
-        try:
-            assert host.store.task_inputs_complete(session.sid, session.generation)
-            trace = []
-            host.store.db.set_trace_callback(trace.append)
-            assert full_task_input(host, session, {'tool_use_id': 'absent'}) == (
-                None, 'missing or ambiguous full scoped tool input')
-            assert full_task_input(host, session, {'task_id': 'absent', 'run_id': 'absent'}) == (
-                None, 'task has no unique exact task/run to tool-use identity')
-            assert not any(sql.startswith('SELECT ') and ' FROM events WHERE sid=' in sql and 'generation=' in sql
-                           for sql in trace)
-        finally:
-            await cleanup(host)
-    asyncio.run(scenario())
-
-
-def test_task_input_lookup_plan_uses_exact_key_and_event_rowid(tmp_path):
-    store = Store(tmp_path / 'state')
-    try:
-        for kind, key in [('tool', 'tool-one'), ('task', '["task-one", "run-one"]')]:
-            plan = [r[3] for r in store.db.execute('EXPLAIN QUERY PLAN '
-                'SELECT e.* FROM task_inputs AS i JOIN events AS e ON e.seq=i.seq '
-                'WHERE i.sid=? AND i.generation=? AND i.kind=? AND i.lookup_key=? ORDER BY i.seq',
-                ('sid', 1, kind, key))]
-            assert any('SEARCH i USING COVERING INDEX' in p and 'sid=? AND generation=? AND kind=? AND lookup_key=?' in p
-                       for p in plan), plan
-            assert any('SEARCH e USING INTEGER PRIMARY KEY (rowid=?)' in p for p in plan), plan
-            assert not any('SCAN ' in p for p in plan), plan
-    finally:
-        store.db.close()
-
-
-def test_task_input_index_does_not_reject_json_escaped_tool_ids(tmp_path):
-    import inspect
-    from types import SimpleNamespace
-    from claude_headless.observations import full_task_input
-    store = Store(tmp_path / 'state')
-    try:
-        sid, tool = str(uuid.uuid4()), 'tool-\ud800'
-        private_dir(store.root / sid / 'g000001')
-        event = {'type': 'assistant', 'message': {'content': [
-            {'type': 'tool_use', 'id': tool, 'name': 'Bash', 'input': {'command': 'sleep 60'}}]}}
-        raw = _line(event)  # JSON-valid escaped surrogate, not malformed UTF-8
-        offset = store.append_bytes(sid, 1, 'stdout', raw)
-        # The base accepts this frame; the index must not introduce a new failure at ingestion.
-        parsed = {'_task_frame': event} if '_task_frame' in inspect.signature(store.event).parameters else {}
-        cursor = store.event(sid, 1, 'native_frame', {'type': 'assistant'}, stream='stdout', offset=offset,
-                             length=len(raw), **parsed)
-        source, reason = full_task_input(SimpleNamespace(store=store), SimpleNamespace(sid=sid, generation=1),
-                                        {'tool_use_id': tool})
-        assert reason is None and source['tool_use_id'] == tool and source['cursor'] == cursor
-    finally:
-        store.db.close()

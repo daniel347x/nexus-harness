@@ -518,7 +518,7 @@ def test_root_search_witness_stays_quiet_when_the_hook_works(tmp_path):
     asyncio.run(scenario())
 
 
-def test_malformed_unknown_split_utf8_stderr_and_exact_tool_snapshot(tmp_path):
+def test_malformed_unknown_split_utf8_stderr_and_exact_raw(tmp_path):
     async def scenario():
         host, serving, client, row, session = await setup(tmp_path)
         try:
@@ -533,11 +533,6 @@ def test_malformed_unknown_split_utf8_stderr_and_exact_tool_snapshot(tmp_path):
             unknown = next(r for r in page['events'] if r['kind'] == 'unknown_frame')
             raw = await client.acall('raw', cursor=unknown['cursor'])
             assert base64.b64decode(raw['base64']) == '{"type":"future_kind","value":"雪"}\n'.encode()
-            snap = await client.acall('tool_snapshot', execution_id=row['execution_id'],
-                                      generation=1, tool_use_id='tool-snapshot')
-            assert json.loads(snap['input']['input_raw']) == {'x': 'snow雪\nline'}
-            assert snap['outputs'][0]['is_error']
-            assert json.loads(snap['outputs'][0]['block_raw'])['content'] == 'full\noutput'
             receipt = host.store.get('receipts', session.sid, mid)
             assert receipt['tool_errors'][0]['tool_use_id'] == 'tool-snapshot'
         finally:

@@ -139,9 +139,10 @@ def test_inert_default_and_channel_end_to_end_close(tmp_path):
             await until(lambda: session.record.get('owner') == 'gone')
             controls = [frame for frame in seen(session) if frame.get('request', {}).get('subtype') == 'end_session']
             assert len(controls) == 1
-            session.process.end_input()  # latch returns the same journaled ID, never a second control
-            assert len([row for row in host.store.records('controls', session.sid)
-                        if row.get('subtype') == 'end_session']) == 1
+            # The terminal control leaves the journal at generation exit; the written frame is its durable proof.
+            # The latch returns that same journaled ID, never a second control.
+            assert (session.process.end_input() is session.process.end_input()
+                    and session.process.end_request['request_id'] == controls[0]['request_id'])
             assert session.record['exit_code'] == 0 and not session.record.get('exit_code_unknown')
             host.stdio_proof = None
             pipe = await launch(host, tmp_path)
@@ -243,7 +244,7 @@ def test_failed_read_rolls_back_decisions_stops_and_replays_from_checkpoint(tmp_
             await emit(session, raw, reply=False)
             await until(lambda: bool(session.infrastructure_error) and not session.writer_busy)
             assert session.process.paused and channels.stream_end(host.store, session.sid, 1, 'stdout') == before
-            assert host.store.permission(session.sid, 1, 'permission-cut') is None
+            assert session._permission_decision('permission-cut') is None  # the rolled-back read left no decision
             assert session.lost_bytes == {'stdout': 0, 'stderr': 0} and not session.stdout_broken
             assert not [frame for frame in seen(session) if frame.get('type') == 'control_response']
             monkeypatch.setattr(session, 'frame', original)

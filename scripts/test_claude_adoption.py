@@ -361,16 +361,21 @@ def test_send_waits_behind_the_catch_up_gate_from_before_the_bind(tmp_path):
             host = Host(scratch.root, scratch.sock, builder, auth, stdio_proof={'ok': True})
             session = host.sessions[row['native_uuid']]
             task = asyncio.create_task(host.serve())
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
             try:
-                assert session.command_lock.locked()  # before any client can connect
+                for _ in range(64):  # serve's own awaits vary; the invariant is the order, never a tick count
+                    if session.command_lock.locked():
+                        break
+                    await asyncio.sleep(0)
+                # Held while the socket has not bound yet: the supervisor starts only after start_unix_server.
+                assert session.command_lock.locked() and host.supervisor_task is None
                 await until(lambda: host.supervisor_task is not None)
             finally:
-                host.supervisor_task.cancel()
+                if host.supervisor_task is not None:
+                    host.supervisor_task.cancel()
                 for work in (*session.tasks, *session.control_tasks):
                     work.cancel()
-                await asyncio.gather(host.supervisor_task, *session.tasks, *session.control_tasks, return_exceptions=True)
+                await asyncio.gather(*([host.supervisor_task] if host.supervisor_task is not None else []),
+                                     *session.tasks, *session.control_tasks, return_exceptions=True)
                 session.process.close_readers()
                 session.process.stdin.close()
                 task.cancel()
@@ -425,7 +430,10 @@ def test_input_closing_stays_only_if_journaled_and_the_close_is_never_reissued(t
         if journaled:
             from claude_headless.store import Store
             store = Store(scratch.root)
-            store.event(record['native_uuid'], 1, 'stdin_closed')
+            # The writer journals the close as its typed column in the same batch as the event.
+            store.db.execute('UPDATE sessions SET stdin_closed_generation=? WHERE sid=?',
+                             (record['generation'], record['native_uuid']))
+            store.db.commit()
             store.db.close()
         async def scenario():
             async with serving(scratch) as host:

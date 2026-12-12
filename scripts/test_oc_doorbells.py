@@ -80,8 +80,31 @@ class Host:
     socket_path = "/not-a-host/socket"
     health = {"seat_interface": 1, "antigravity_interface": 1, "antigravity_operations": ["select"]}
 
-    def __init__(self, rows=(), snapshot=None):
-        self.rows, self.snapshot, self.calls = list(rows), snapshot, []
+    def __init__(self, rows=(), full=None):
+        self.rows, self.calls = list(rows), []
+        self.full = dict(full or {})     # tool_use_id → the host's own background_task_input answer
+
+    def retained(self, params):
+        """The host's table answer: an explicit ``full`` row, else a row the double builds from the task's exposed
+        command (the real host reads only its own table; this fake keeps the command under ``tool_input``)."""
+        if params.get("tool_use_id") in self.full:
+            return self.full[params["tool_use_id"]]
+        for row in self.rows:
+            for tid, item in (row.get("background_tasks") or {}).items():
+                if params.get("tool_use_id"):
+                    if item.get("tool_use_id") != params["tool_use_id"]:
+                        continue
+                elif (params.get("task_id"), params.get("run_id")) != (tid, item.get("run_id")):
+                    continue
+                lean = item.get("tool_input") or {}
+                if not isinstance(lean.get("command"), str):
+                    return {"available": False, "input": None, "oversize": False}
+                return {"available": True, "oversize": False, "input": {
+                    "sid": row["native_uuid"], "generation": row.get("generation"),
+                    "tool_use_id": item.get("tool_use_id"), "task_id": tid, "run_id": item.get("run_id"),
+                    "tool_name": lean.get("name") or "Bash", "oversize": 0, "created_at": 0,
+                    "input_raw": json.dumps({"command": lean["command"]})}}
+        return {"available": False, "input": None, "oversize": False}
 
     def call(self, method, *, wait=None, **params):
         if method == "antigravity":
@@ -93,8 +116,8 @@ class Host:
             assert wait is False
             from claude_headless.client import HostError
             raise HostError("ValueError: unknown method", code="unknown_method")
-        assert method in ("list", "state", "tool_snapshot", "health")
-        if method in ("list", "tool_snapshot"):
+        assert method in ("list", "state", "background_task_input", "health")
+        if method in ("list", "background_task_input"):
             assert wait is False          # read-only inventory calls: one fast attempt, never a host restart's wait
         self.calls.append((method, params))
         if method == "list":
@@ -106,8 +129,8 @@ class Host:
             return list_view(self.rows, params)
         if method == "state":
             return next(r for r in self.rows if r["execution_id"] == params["execution_id"])
-        if method == "tool_snapshot":
-            return self.snapshot
+        if method == "background_task_input":
+            return self.retained(params)
         return {"protocol_version": 1}
 
 @pytest.fixture(autouse=True)
@@ -273,23 +296,33 @@ def test_only_selected_live_host_tasks_count_and_unknown_input_is_visible():
     assert not bells and "not counted live" in notes[0]
 
 
-def test_full_input_snapshot_recovers_truncated_command_without_writes():
+def test_the_hosts_retained_input_classifies_and_the_lean_projection_never_does():
     r = record()
     t = task("x" * 1024)
-    h = Host(snapshot={"input": {"name": "Bash", "input_raw": json.dumps({
-        "command": "bash oc.sh seat wait ses_quick --max 3000"})}})
+    h = Host([r], full={"tool1": {"available": True, "oversize": False, "input": {
+        "sid": M[3:], "generation": 1, "tool_use_id": "tool1", "task_id": "t1", "run_id": "r1",
+        "tool_name": "Bash", "oversize": 0, "created_at": 0,
+        "input_raw": json.dumps({"command": "bash oc.sh seat wait ses_quick --max 3000"})}}})
     source, command, note = db.task_input(h, r, t)
     assert not note and source["name"] == "Bash"
     assert db.command_calls(command)[0]["target"] == SEAT
-    assert h.calls[0][0] == "tool_snapshot"
+    assert h.calls[0][0] == "background_task_input" and h.calls[0][1]["tool_use_id"] == "tool1"
 
 
-def test_missing_snapshot_keeps_exposed_cropped_input_but_does_not_claim_coverage():
+def test_no_retained_input_claims_no_coverage_never_a_cropped_command():
     command = "bash oc.sh seat wait ses_quick " + " " * 1024
     r = record(background_tasks={"t1": task(command)})
-    bells, _ = db.live_tasks(Host(snapshot={"input": None}), [M], scopes(r), [r])
-    assert bells[0]["command"] == command
-    assert not bells[0]["targets"] and "not exposed" in bells[0]["note"]
+    bells, _ = db.live_tasks(Host([r], full={"tool1": {"available": False, "input": None, "oversize": False}}),
+                             [M], scopes(r), [r])
+    assert bells[0]["command"] is None and not bells[0]["targets"] and "not exposed" in bells[0]["note"]
+
+
+def test_an_oversize_input_is_explicitly_unavailable_never_a_cropped_command():
+    r = record(background_tasks={"t1": task("bash oc.sh seat wait ses_quick")})
+    oversize = {"available": False, "oversize": True,
+                "input": {"tool_name": "Bash", "input_raw": None, "oversize": 1}}
+    bells, _ = db.live_tasks(Host([r], full={"tool1": oversize}), [M], scopes(r), [r])
+    assert bells[0]["command"] is None and not bells[0]["targets"] and "oversize" in bells[0]["note"]
 
 
 def test_fork_call_joins_exact_tool_id_not_title_and_none_is_unwatched():
@@ -514,7 +547,7 @@ def test_main_only_uses_read_rpc_and_gets(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "1 doorbells live · 0 started sessions unwatched" in output and f"{SEAT} · quick seat · watched" in output
     # Only read methods, no health or retry, and never every record (Conductor ruling 54).
-    assert {method for method, _ in host.calls} <= {"list", "state"}
+    assert {method for method, _ in host.calls} <= {"list", "state", "background_task_input"}
     assert all(not params.get("all") or params.get("role") for method, params in host.calls if method == "list")
 
 

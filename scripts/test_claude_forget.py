@@ -18,7 +18,7 @@ from test_claude_headless_host import auth, builder, until
 
 
 TABLES = ('events', 'receipts', 'controls', 'escalations', 'workflowy_invocations', 'recoveries', 'results',
-          'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'stream_ends', 'task_inputs')
+          'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'stream_ends', 'background_task_inputs')
 ROW_TABLES = ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
 
 
@@ -60,7 +60,8 @@ def seed(store, sid, count=1):
                                  ('fixture-' + (sid or 'empty'), sid, 'fixture', 'open', '{}', 1, None))
                 continue
             if table == 'receipts':
-                store.db.execute('INSERT INTO receipts VALUES (?,?,?,?,?,?,?)',
+                store.db.execute('INSERT INTO receipts(sid,mid,body,body_sha256,queued,accepted_seq,created_at) '
+                                 'VALUES (?,?,?,?,?,?,?)',
                                  (sid, 'fixture-mid', '{}', hashlib.sha256(b'').hexdigest(), 0, None, 1.0))
                 continue
             if table == 'workflowy_invocations':
@@ -73,7 +74,8 @@ def seed(store, sid, count=1):
                         'message_uuid': 'fixture', 'completed': True, 'fixture': n}
                 values = {'sid': sid, 'body': json.dumps(body), 'detail': '{}', 'generation': 1,
                           'scope': 'main', 'n': n, 'seq': n, 'part': n, 'ordinal': n, 'time': 1,
-                          'changed': n, 'body_changed': n, 'background': 0}
+                          'changed': n, 'body_changed': n, 'background': 0,
+                          'oversize': 0, 'created_at': 1.0, 'tool_name': 'Bash', 'input_raw': '{}'}
                 store.db.execute(f'INSERT INTO {table} ({",".join(columns)}) VALUES '
                                  f'({",".join("?" for _ in columns)})',
                                  [values.get(column, 'fixture') for column in columns])
@@ -229,9 +231,10 @@ def test_forget_per_sid_tables_files_cache_and_every_list_mode(tmp_path, monkeyp
             assert threads and all(t != threading.get_ident() for t in threads)
             health = await call(host, 'health')
             assert 'forget' in health['implemented']
-            # Generation exit retires its active Workflowy invocations outside the forget counter; every other
-            # seeded row is counted by the deleter.
-            retired = before['workflowy_invocations'].get(sid, 0)
+            # Generation exit retires active invocation and background input rows outside the forget counter;
+            # every other seeded row is counted by the deleter.
+            retired = sum(before[table].get(sid, 0) for table in
+                          ('workflowy_invocations', 'background_task_inputs'))
             assert health['forget'] == {'status': 'complete', 'queued': 0, 'current': None,
                                         'rows_deleted': sum(before[t][sid] for t in TABLES) - retired,
                                         'done': 1, 'failed': []}
@@ -632,7 +635,7 @@ def test_exit_bookkeeping_failure_still_releases_owner_so_forget_answers_archive
     asyncio.run(scenario())
 
 
-def test_forget_removes_task_input_pointers_and_coverage_but_keeps_other_sessions(tmp_path):
+def test_forget_removes_background_inputs_but_keeps_other_sessions(tmp_path):
     async def scenario():
         with offline_host(tmp_path) as host:
             record, other = ended(host), ended(host)
@@ -640,12 +643,14 @@ def test_forget_removes_task_input_pointers_and_coverage_but_keeps_other_session
             seed(host.store, sid)
             seed(host.store, other_sid)
             with host.store.batch():
-                host.store.mark_task_inputs_complete(sid, 1)
-                host.store.mark_task_inputs_complete(other_sid, 1)
-            assert host.store.db.execute('SELECT count(*) FROM task_inputs WHERE sid=?', (sid,)).fetchone()[0] == 2
+                event = {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 'tool',
+                         'name': 'Bash', 'input': {'command': 'sleep 60'}}]}}
+                for owner in (sid, other_sid):
+                    host.store.capture_background_inputs(owner, 1, event, json.dumps(event), {})
+            assert host.store.get_background_task_input(sid, 1, 'tool') is not None
             await call(host, 'forget', execution_ids=[record['execution_id']])
             await host.forget_task
-            assert not host.store.db.execute('SELECT 1 FROM task_inputs WHERE sid=?', (sid,)).fetchone()
-            assert host.store.db.execute('SELECT count(*) FROM task_inputs WHERE sid=?', (other_sid,)).fetchone()[0] == 2
+            assert host.store.get_background_task_input(sid, 1, 'tool') is None
+            assert host.store.get_background_task_input(other_sid, 1, 'tool') is not None
             assert host.state(record['execution_id'])['archived']['key'] == 'claude:' + record['execution_id']
     asyncio.run(scenario())

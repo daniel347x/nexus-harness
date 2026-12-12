@@ -114,19 +114,18 @@ def test_child_permission_still_allowed_and_raw_retained(tmp_path):
     asyncio.run(scenario())
 
 
-def test_child_tool_id_never_contaminates_parent_snapshot(tmp_path):
+def test_child_tool_id_never_contaminates_parent_background_input(tmp_path):
     async def scenario():
         host, session, _ = await setup(tmp_path)
         try:
             for scope, value in [({},'parent'), ({'parent_tool_use_id':'agent-call'},'child')]:
                 frame(session, {'type':'assistant',**scope,'uuid':value, 'message':{
-                    'content':[{'type':'tool_use','id':'same-tool','name':'Read','input':{'file_path':value}}]}})
+                    'content':[{'type':'tool_use','id':'same-tool','name':'Bash','input':{'command':value}}]}})
                 frame(session, {'type':'user',**scope,'uuid':value+'-result', 'message':{
                     'content':[{'type':'tool_result','tool_use_id':'same-tool','content':value}]}})
-            snapshot=host.tool_snapshot(session.record['execution_id'],'same-tool',1)
-            assert json.loads(snapshot['input']['input_raw'])['file_path']=='parent'
-            assert len(snapshot['outputs'])==1
-            assert json.loads(snapshot['outputs'][0]['block_raw'])['content']=='parent'
+            retained = host.background_task_input(session.record['execution_id'], 1, 'same-tool')
+            assert retained['available'] is True
+            assert json.loads(retained['input']['input_raw'])['command'] == 'parent'
         finally:
             await cleanup(host)
     asyncio.run(scenario())
@@ -267,7 +266,8 @@ def test_observed_pinned_cli_agent_lifecycle_fixture(tmp_path):
             assert task['last_tool_name'] == 'mcp__research__ping'
             assert session.record.get('last_assistant_model') == previous_model
             assert not session.record.get('settings_mismatch')
-            assert not host.tool_snapshot(session.record['execution_id'],'toolu_inert_child_ping',1)['available']
+            assert not host.background_task_input(session.record['execution_id'], 1,
+                                                  'toolu_inert_child_ping')['available']
             for event in fixture['events'][5:]:
                 frame(session,event)
             assert not session.record['background_unsettled']

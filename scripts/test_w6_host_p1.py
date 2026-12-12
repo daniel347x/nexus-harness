@@ -78,7 +78,8 @@ def test_direct_v1_drop_and_open_escalation_transfer(tmp_path, v2):
         tables = {row[0] for row in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert not DEAD & tables
         assert {'events', 'agy_records', 'rows', 'row_parts', 'row_keys', 'row_diagnostics',
-                'row_incidents', 'task_inputs', 'working_store', 'escalations', 'workflowy_invocations'} <= tables
+                'row_incidents', 'background_task_inputs', 'working_store', 'escalations',
+                'workflowy_invocations'} <= tables
         assert store.db.execute("SELECT value FROM meta WHERE key='stream_ends_through'").fetchone() is None
         assert store.incident(sid, 'open-alert') == {**alert, 'disposition': None, 'resolved_at': None}
         assert store.incident(sid, 'junk') is None
