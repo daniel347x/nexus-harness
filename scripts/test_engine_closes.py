@@ -88,10 +88,21 @@ def admit(close, sid, *, mode="operator", generation=1, dispatch=False, now=T0):
                        dispatch=dispatch, now=now)
 
 
+def test_h19_close_runtime_refuses_malformed_prefixed_ids_and_bare_uuids():
+    """WO-2/F3: the close engine's runtime answer is the one session codec, with no prefix sniff."""
+    from engine.meta.closes import _runtime
+
+    for bad in ("cc-not-a-uuid", "agy-not-a-uuid", "264034ef-5869-4883-96a3-67129eb9dfbe"):
+        with pytest.raises(ValueError):
+            _runtime(bad)
+    assert _runtime("ses_a") == "opencode"
+    assert _runtime("agy-00000000-0000-4000-8000-000000000003") == "neon"
+
+
 def handover_card(**changes):
     """A current native Conductor card, with no borrowed host fixture or live actuator."""
     result = {
-        "format": "card/1", "id": "agy-handover-fixture", "runtime": "neon", "generation": 1,
+        "format": "card/1", "id": "agy-70707070-7070-4070-8070-707070707070", "runtime": "neon", "generation": 1,
         "class": "conductor", "forgotten": None, "writer": {"stalled": False, "behind": False},
         "process": {"state": "alive", "ready": True, "witness": {"pid": 123}},
         "close": {"state": "none"}, "turn": {"state": "idle"}, "episode": {"state": "closed"},
@@ -182,25 +193,26 @@ def test_database_mode_normalization_is_only_at_the_card_boundary(mode, expected
 
 def test_schema_identity_cas_and_automatic_cancelled_readmission():
     from engine.meta.closes import _cas
-    store, meta, close, door = closer([close_card("cc-one")])
-    original = admit(close, "cc-one")
-    assert original["close_id"] == "close:cc-one:1" and original["state"] == "admitted"
-    assert admit(close, "cc-one") == original
+    store, meta, close, door = closer([close_card("cc-11111111-1111-4111-8111-111111111111")])
+    original = admit(close, "cc-11111111-1111-4111-8111-111111111111")
+    assert original["close_id"] == "close:cc-11111111-1111-4111-8111-111111111111:1" and original["state"] == "admitted"
+    assert admit(close, "cc-11111111-1111-4111-8111-111111111111") == original
     assert health_summary(store)["closes_in_flight"] == {"claude": 0, "neon": 0, "opencode": 0}
     cancelled = _cas(store, original, state="cancelled")
     assert _cas(store, original, state="released") is None
-    retried = admit(close, "cc-one", mode="automatic")
+    retried = admit(close, "cc-11111111-1111-4111-8111-111111111111", mode="automatic")
     assert retried["state"] == "admitted" and retried["version"] > cancelled["version"]
-    assert admit(close, "cc-one", mode="handover")["version"] == retried["version"]
-    assert admit(close, "cc-one", generation=2)["close_id"] == "close:cc-one:2"
-    assert len(for_session(store, "cc-one")) == 2
+    assert admit(close, "cc-11111111-1111-4111-8111-111111111111", mode="handover")["version"] == retried["version"]
+    assert admit(close, "cc-11111111-1111-4111-8111-111111111111", generation=2)["close_id"] == "close:cc-11111111-1111-4111-8111-111111111111:2"
+    assert len(for_session(store, "cc-11111111-1111-4111-8111-111111111111")) == 2
     assert store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0] == 8
 
 
 @pytest.mark.parametrize("runtime", ["cc", "agy"])
 @pytest.mark.parametrize("mode", ["automatic", "handover", "operator", "force", "final", "setup_cleanup"])
 def test_every_mode_obeys_the_same_four_terminating_slot_cap(runtime, mode):
-    ids = [f"{runtime}-cap-{n}" for n in range(5)]
+    base = "cc-11111111-1111-4111-8111-" if runtime == "cc" else "agy-22222222-2222-4222-8222-"
+    ids = [f"{base}{n:012d}" for n in range(5)]
     store, meta, close, door = closer([close_card(sid) for sid in ids])
     rows = [admit(close, sid, mode=mode, dispatch=True) for sid in ids]
     assert [r["state"] for r in rows] == ["terminating"] * 4 + ["admitted"]
@@ -211,19 +223,19 @@ def test_every_mode_obeys_the_same_four_terminating_slot_cap(runtime, mode):
 
 
 def test_four_release_stuck_generations_take_zero_slots_and_both_runtimes_continue():
-    ids = [f"agy-stuck-{n}" for n in range(5)]
+    ids = [f"agy-80808080-8080-4080-8080-{n:012d}" for n in range(5)]
     cards = [close_card(sid, owner_gone=True) for sid in ids]
     for card in cards:
         card["release"] = {"generation": 1, "outstanding": ["watches", "readers"], "released_at": None}
         card["exited_at"] = T0 - 301
-    cards += [close_card("cc-next"), close_card("agy-next")]
+    cards += [close_card("cc-33333333-3333-4333-8333-333333333333"), close_card("agy-44444444-4444-4444-8444-444444444444")]
     store, meta, close, door = closer(cards)
     for sid in ids:
         admit(close, sid)
     step(close)
     assert all(for_session(store, sid)[0]["state"] == "release_stuck" for sid in ids)
     assert all(for_session(store, sid)[0]["release_outstanding"] == ["syncer_watch", "readers"] for sid in ids)
-    assert {sid for sid, params in door.calls} == {"cc-next", "agy-next"}
+    assert {sid for sid, params in door.calls} == {"cc-33333333-3333-4333-8333-333333333333", "agy-44444444-4444-4444-8444-444444444444"}
     summary = health_summary(store, host_health=HEALTH)
     assert summary["closes_in_flight"] == {"claude": 1, "neon": 1, "opencode": 0}
     assert len(summary["release_stuck"]) == 5
@@ -236,7 +248,7 @@ def test_four_release_stuck_generations_take_zero_slots_and_both_runtimes_contin
 
 def test_sixty_second_wedged_close_frees_its_slot_and_projects_a_watch_item():
     from engine.seats.watch import indexed
-    ids = [f"cc-wedged-{n}" for n in range(5)]
+    ids = [f"cc-90909090-9090-4090-8090-{n:012d}" for n in range(5)]
     store, meta, close, door = closer([close_card(sid) for sid in ids])
     for sid in ids:
         admit(close, sid, dispatch=True)
@@ -244,13 +256,13 @@ def test_sixty_second_wedged_close_frees_its_slot_and_projects_a_watch_item():
     assert all(for_session(store, sid)[0]["state"] == "close_stuck" for sid in ids[:4])
     assert for_session(store, ids[4])[0]["state"] == "terminating"
     assert health_summary(store)["closes_in_flight"]["claude"] == 1
-    assert any(row["item"]["reason"] == "close_stuck" for row in indexed(store))
+    assert any(row["item"]["reason"].get("code") == "close_stuck" for row in indexed(store))
     assert Room.over(store, meta=meta, clock=lambda: T0 + 60).health()["data"]["status"] == "degraded"
 
 
 @pytest.mark.parametrize("race", ["input", "hold"])
 def test_frozen_preempted_response_cancels_without_a_teardown_slot(race):
-    store, meta, close, door = closer([close_card("agy-race")])
+    store, meta, close, door = closer([close_card("agy-22222222-2222-4222-8222-222222222222")])
     signals = []
     def fresh_recheck(sid, params):
         fresh = close_card(sid)
@@ -265,23 +277,23 @@ def test_frozen_preempted_response_cancels_without_a_teardown_slot(race):
         signals.append(sid)
         return {"status": "admitted"}
     door.before_close = fresh_recheck
-    admit(close, "agy-race", mode="handover")
+    admit(close, "agy-22222222-2222-4222-8222-222222222222", mode="handover")
     step(close)
-    row = for_session(store, "agy-race")[0]
+    row = for_session(store, "agy-22222222-2222-4222-8222-222222222222")[0]
     assert row["state"] == "cancelled" and row["finished_by"] == "preempted"
     assert not signals and health_summary(store)["closes_in_flight"]["neon"] == 0
 
 
 def test_seed_readback_is_one_shot_per_work_revision_with_all_slots_full():
-    cards = [close_card(f"cc-full-{n}") for n in range(4)]
-    seed = close_card("cc-seed")
+    cards = [close_card(f"cc-a0a0a0a0-a0a0-40a0-80a0-{n:012d}") for n in range(4)]
+    seed = close_card("cc-55555555-5555-4555-8555-555555555555")
     seed["episode"]["state"] = "none"
     seed["work"]["advisories"] = ["background_level_unknown"]
     seed["work_revision"] = 1
     cards.append(seed)
     store, meta, close, door = closer(cards)
     for n in range(4):
-        admit(close, f"cc-full-{n}", dispatch=True)
+        admit(close, f"cc-a0a0a0a0-a0a0-40a0-80a0-{n:012d}", dispatch=True)
     step(close)
     step(close, T0 + 5)
     assert len(door.seeds) == 1 and health_summary(store)["closes_in_flight"]["claude"] == 4
@@ -294,12 +306,12 @@ def test_seed_readback_is_one_shot_per_work_revision_with_all_slots_full():
     step(restarted, T0 + 15)
     assert len(door.seeds) == 2
     from engine.seats.watch import indexed
-    assert all(not row["item"]["reason"].startswith("stalled:") for row in indexed(store))
+    assert all(row["item"]["reason"].get("code") != "stalled" for row in indexed(store))
 
 
 def test_generation_isolation_restart_and_previous_release_witness(tmp_path):
     path = tmp_path / FILE_NAME
-    card = close_card("cc-generations")
+    card = close_card("cc-66666666-6666-4666-8666-666666666666")
     store, meta, close, door = closer([card])
     first = admit(close, card["id"], dispatch=True)
     card["process"].update(state="absent", absence_proved=True)
@@ -326,10 +338,10 @@ def test_generation_isolation_restart_and_previous_release_witness(tmp_path):
 
 @pytest.mark.parametrize("fault", ["silent", "behind", "missing", "wrong_generation"])
 def test_missing_witness_is_nonterminal_honest_and_breaks_only_its_runtime(fault):
-    cards = [close_card("cc-unread"), close_card("cc-queued"), close_card("agy-independent")]
+    cards = [close_card("cc-77777777-7777-4777-8777-777777777777"), close_card("cc-88888888-8888-4888-8888-888888888888"), close_card("agy-99999999-9999-4999-8999-999999999999")]
     store, meta, close, door = closer(cards)
-    admit(close, "cc-unread")
-    admit(close, "cc-queued")
+    admit(close, "cc-77777777-7777-4777-8777-777777777777")
+    admit(close, "cc-88888888-8888-4888-8888-888888888888")
     if fault == "silent":
         with store.write("meta") as tx:
             index.set_silent(tx, "claude", "fixture host unreachable", now=T0)
@@ -348,32 +360,34 @@ def test_missing_witness_is_nonterminal_honest_and_breaks_only_its_runtime(fault
         if card:
             replace_card(store, card)
     step(close)
-    row = next(r for r in for_session(store, "cc-unread") if r["generation"] == 1)
+    row = next(r for r in for_session(store, "cc-77777777-7777-4777-8777-777777777777") if r["generation"] == 1)
     assert row["state"] == "admitted" and row["last_error"] in ("witness_missing", "host_unreachable")
-    assert {sid for sid, params in door.calls} == {"agy-independent"}
+    assert {sid for sid, params in door.calls} == {"agy-99999999-9999-4999-8999-999999999999"}
     assert health_summary(store)["host_durability"]["status"] == "unknown"
     assert Room.over(store, meta=meta, clock=lambda: T0).health()["data"]["status"] != "ok"
 
 
 def test_slow_and_unhealthy_syncer_witnesses_project_without_a_private_reaper():
     from engine.seats.watch import indexed
-    store, meta, close, door = closer([close_card("cc-health")])
+    store, meta, close, door = closer([close_card("cc-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")])
     for status, unhealthy in (("degraded", False), ("unhealthy", True)):
         health = {"syncer": {"mode": "group", "state": status, "syncer_lag": True,
                             "durability_degraded": True, "host_durability_unhealthy": unhealthy}}
         close.step(now=T0, host_health=health)
         answer = Room.over(store, meta=meta, clock=lambda: T0).health()["data"]
         assert answer["status"] == "degraded" and answer["closes"]["host_durability"]["status"] == status
-    assert any(r["item"]["reason"] == "host_durability_unhealthy" for r in indexed(store))
+    assert any(r["item"]["reason"].get("code") == "host_durability_unhealthy" for r in indexed(store))
     legacy = health_summary(store, host_health={"syncer": {"mode": "inline", "state": "fallen_back"}})
     assert legacy["host_durability"]["status"] == "unknown"
     assert legacy["host_durability"]["unhealthy"]
 
 
-@pytest.mark.parametrize("prefix", ["cc", "agy", "ses"])
-def test_handover_uses_the_real_answered_room_holds_envelope(prefix):
-    old_id = "ses_retired" if prefix == "ses" else f"{prefix}-retired"
-    new_id = "ses_current" if prefix == "ses" else f"{prefix}-current"
+@pytest.mark.parametrize("old_id,new_id,prefix", [
+    ("cc-11111111-1111-4111-8111-1111111111a0", "cc-11111111-1111-4111-8111-1111111111a1", "cc"),
+    ("agy-22222222-2222-4222-8222-2222222222a0", "agy-22222222-2222-4222-8222-2222222222a1", "agy"),
+    ("ses_retired", "ses_current", "ses"),
+])
+def test_handover_uses_the_real_answered_room_holds_envelope(old_id, new_id, prefix):
     old = close_card(old_id, lifetime_class="conductor", program=P, role="conductor",
                      process_state="none" if prefix == "ses" else "alive")
     old["work"].update(running=1, recovery=True, native_idle=False)
@@ -398,7 +412,7 @@ def test_handover_uses_the_real_answered_room_holds_envelope(prefix):
     (False, "not_live", None), (False, "handed_over", {"code": "unknown_coverage"}),
 ])
 def test_unanswered_or_nonretirement_hold_envelopes_do_not_admit(held, reason, error):
-    card = close_card("agy-not-retired", lifetime_class="conductor", program=P, role="conductor")
+    card = close_card("agy-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", lifetime_class="conductor", program=P, role="conductor")
     card["work"]["running"] = 1
     store, meta, close, door = closer([card])
     close.read_holds = lambda *a, **kw: {"ok": True, "error": error, "data": {"ok": held, "ended_reason": reason}}
@@ -459,7 +473,7 @@ def test_async_pending_admissions_are_transport_pacing_not_persisted_slots():
             self.futures.append((sid, params, future))
             return future
     door = Deferred()
-    ids = [f"cc-future-{n}" for n in range(6)]
+    ids = [f"cc-b0b0b0b0-b0b0-40b0-80b0-{n:012d}" for n in range(6)]
     store, meta, close, _ = closer([close_card(sid) for sid in ids], actuator=door)
     for sid in ids:
         admit(close, sid)
@@ -486,7 +500,7 @@ def test_prior_preemption_never_discards_a_readmitted_async_close_receipt(status
             future = Future()
             self.futures.append(future)
             return future
-    card = close_card("cc-readmitted-future")
+    card = close_card("cc-cccccccc-cccc-4ccc-8ccc-cccccccccccc")
     card["settled_since"] = None
     store, meta, close, door = closer([card], actuator=Deferred())
     row = admit(close, card["id"])
@@ -531,9 +545,9 @@ def test_stale_closing_card_cannot_promote_or_strand_a_readmitted_close(
         retry_mode, occupied, requested_at, readmitted_at):
     """Step A must not manufacture a slot; Step D may dispatch once capacity actually exists."""
     from engine.meta.closes import _cas
-    card = close_card("cc-closing-attempt-retry")
+    card = close_card("cc-dddddddd-dddd-4ddd-8ddd-dddddddddddd")
     card["settled_since"] = None
-    busy = [close_card(f"cc-closing-occupied-{n}") for n in range(occupied)]
+    busy = [close_card(f"cc-c0c0c0c0-c0c0-40c0-80c0-{n:012d}") for n in range(occupied)]
     for other in busy:
         other["settled_since"] = None
     store, meta, close, door = closer([card, *busy])
@@ -602,14 +616,14 @@ def test_close_queries_never_ensure_or_write_even_before_the_schema(tmp_path):
         reader.db.set_trace_callback(statements.append)
         room = Room.over(reader, clock=lambda: T0)
         assert room.closes()["items"] == []
-        assert closes.for_session(reader, "cc-missing") == []
+        assert closes.for_session(reader, "cc-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee") == []
         assert closes.health_summary(reader)["closes_in_flight"] == {"claude": 0, "neon": 0, "opencode": 0}
         assert not any(s.lstrip().upper().startswith(("BEGIN", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE"))
                        for s in statements)
 
 
 def test_absence_never_guesses_empty_release_or_release_timestamp():
-    card = close_card("agy-absence", owner_gone=True)
+    card = close_card("agy-ffffffff-ffff-4fff-8fff-ffffffffffff", owner_gone=True)
     store, meta, close, door = closer([card])
     admit(close, card["id"])
     step(close, T0 + 400)
@@ -628,29 +642,33 @@ def test_absence_never_guesses_empty_release_or_release_timestamp():
 
 def test_collection_blocked_has_its_bound_and_clears_without_a_work_stall():
     from engine.seats.watch import indexed
-    card = close_card("cc-blocked")
+    card = close_card("cc-60606060-6060-4060-8060-606060606060")
     card["work"]["advisories"] = ["background_level_unknown"]
     store, meta, close, door = closer([card])
     step(close)
-    assert not [r for r in indexed(store) if r["item"]["reason"].startswith("collection_blocked:")]
+    assert not [r for r in indexed(store) if r["item"]["reason"].get("code") == "collection_blocked"]
     step(close, T0 + sc.GRACE["job"])
-    blocked = [r for r in indexed(store) if r["item"]["reason"] == "collection_blocked:advisory"]
+    blocked = [r for r in indexed(store) if r["item"]["reason"].get("code") == "collection_blocked"
+               and r["item"]["reason"].get("subtype") == "advisory"]
     assert len(blocked) == 1 and blocked[0]["cleared_at"] is None
     assert blocked[0]["item"]["detail"]["advisory_detail"] == ["background_level_unknown"]
     card["work"]["advisories"] = []
     replace_card(store, card)
     step(close, T0 + sc.GRACE["job"] + 5)
-    blocked = [r for r in indexed(store) if r["item"]["reason"] == "collection_blocked:advisory"]
+    blocked = [r for r in indexed(store) if r["item"]["reason"].get("code") == "collection_blocked"
+               and r["item"]["reason"].get("subtype") == "advisory"]
     assert not blocked
     import json
     retained = [json.loads(r["body"]) for r in store.read("SELECT body FROM seats_items WHERE role='watch'")]
-    assert any(r["item"]["reason"] == "collection_blocked:advisory" and r["cleared_at"] is not None for r in retained)
-    assert all(not r["item"]["reason"].startswith("stalled:") for r in indexed(store))
+    assert any(r["item"]["reason"].get("code") == "collection_blocked"
+               and r["item"]["reason"].get("subtype") == "advisory"
+               and r["cleared_at"] is not None for r in retained)
+    assert all(r["item"]["reason"].get("code") != "stalled" for r in indexed(store))
 
 
 def test_close_page_cursors_do_not_hide_old_generations_or_starve_reconciliation():
     from engine.meta import closes
-    cards = [close_card(f"cc-page-{n:03d}", lifetime_class="standing") for n in range(70)]
+    cards = [close_card(f"cc-d0d0d0d0-d0d0-40d0-80d0-{n:012d}", lifetime_class="standing") for n in range(70)]
     store, meta, close, door = closer(cards)
     door.responses = {card["id"]: {"status": "host_unreachable"} for card in cards}
     for card in cards:
@@ -726,7 +744,7 @@ def mature(session):
 
 def release_fault_cards():
     """Injected old-generation resource faults, not actuator responses or substitute close policies."""
-    cards = [close_card(f"agy-joined-release-{n}", owner_gone=True) for n in range(5)]
+    cards = [close_card(f"agy-e0e0e0e0-e0e0-40e0-80e0-{n:012d}", owner_gone=True) for n in range(5)]
     for card in cards:
         card["release"] = {"generation": 1, "outstanding": ["syncer_watch"], "released_at": None}
         card["exited_at"] = T0 - 301
@@ -742,7 +760,7 @@ def test_joined_room_close_real_claude_socket_and_group_watch_release(tmp_path, 
             await send(session, "joined close")
             mature(session)
             faults = release_fault_cards() if fault == "release_stuck" else (
-                [close_card(f"cc-joined-wedged-{n}") for n in range(4)] if fault == "close_stuck" else [])
+                [close_card(f"cc-f0f0f0f0-f0f0-40f0-80f0-{n:012d}") for n in range(4)] if fault == "close_stuck" else [])
             retirements = []
             original = host.syncer.release_session_watches
             def observed(sid, generation, **kwargs):
@@ -1149,7 +1167,7 @@ def test_joined_live_neon_restart_after_close_rpc_finishes_escalation(tmp_path, 
 ])
 def test_reconcile_accepts_only_pre_effect_nonclosing_preemption(effect, host_state, cancelled):
     from engine.meta.closes import _cas
-    card = close_card("cc-preemption-evidence")
+    card = close_card("cc-20202020-2020-4020-8020-202020202020")
     store, meta, close, door = closer([card])
     row = _cas(store, admit(close, card["id"]), state="terminating", terminate_started_at=T0)
     card["close"] = {"state": host_state, "generation": 1, "close_id": row["close_id"],
@@ -1163,7 +1181,7 @@ def test_reconcile_accepts_only_pre_effect_nonclosing_preemption(effect, host_st
 @pytest.mark.parametrize("requested_at", [None, T0 - 1, T0, T0 + 1])
 def test_reconcile_preemption_witness_must_belong_to_the_current_admission(state, requested_at):
     from engine.meta.closes import _cas
-    card = close_card("cc-attempt-evidence")
+    card = close_card("cc-30303030-3030-4030-8030-303030303030")
     store, meta, close, door = closer([card])
     row = admit(close, card["id"])
     if state == "terminating":
@@ -1181,7 +1199,7 @@ def test_reconcile_preemption_witness_must_belong_to_the_current_admission(state
 @pytest.mark.parametrize("already_witnessed", [False, True])
 def test_reconcile_absence_takes_precedence_over_even_a_fresh_preemption(already_witnessed):
     from engine.meta.closes import _cas
-    card = close_card("cc-absence-before-preemption")
+    card = close_card("cc-40404040-4040-4040-8040-404040404040")
     store, meta, close, door = closer([card])
     row = admit(close, card["id"])
     if already_witnessed:
@@ -1244,7 +1262,9 @@ def test_joined_cancelled_generation_reenters_automatic_close_after_new_turn(
                 await joined_pass(host, close, now=T0 + 2)
                 if unknown_work:
                     await joined_pass(host, close, now=T0 + 2 + grace)
-                    assert any(row["item"]["reason"] == "collection_blocked:work_unknown" for row in indexed(store))
+                    assert any(row["item"]["reason"].get("code") == "collection_blocked"
+                               and row["item"]["reason"].get("subtype") == "work_unknown"
+                               for row in indexed(store))
                     assert for_session(store, session.record["execution_id"])[0]["state"] == "cancelled"
                     session.record["background_unsettled"] = False
                     replace_card(store, host_card(host, session))
@@ -1262,7 +1282,7 @@ def test_joined_cancelled_generation_reenters_automatic_close_after_new_turn(
 
 def test_cancelled_generation_keeps_its_zero_slot_seed_readback():
     from engine.meta.closes import _cas
-    card = close_card("cc-cancelled-seed")
+    card = close_card("cc-50505050-5050-4050-8050-505050505050")
     card["episode"]["state"] = "none"
     card["work"]["advisories"] = ["background_level_unknown"]
     card["work_revision"] = 7
@@ -1277,7 +1297,7 @@ def test_cancelled_generation_keeps_its_zero_slot_seed_readback():
 def test_close_admission_rpc_holds_no_store_transaction_or_global_write_lock(tmp_path):
     """A blocked native RPC must not lock an independent engine writer out for its patience budget."""
     path = tmp_path / FILE_NAME
-    memory, meta, close, door = closer([close_card("cc-blocked-rpc")])
+    memory, meta, close, door = closer([close_card("cc-10101010-1010-4010-8010-101010101010")])
     memory.backup(path)
     memory.close()
     entered, release = threading.Event(), threading.Event()
@@ -1292,7 +1312,7 @@ def test_close_admission_rpc_holds_no_store_transaction_or_global_write_lock(tmp
         door.before_close = blocked
         def command():
             try:
-                outcomes.append(admit(close, "cc-blocked-rpc", dispatch=True))
+                outcomes.append(admit(close, "cc-10101010-1010-4010-8010-101010101010", dispatch=True))
             except Exception as error:
                 failures.append(error)
                 entered.set()
@@ -1385,7 +1405,7 @@ def test_joined_batch_11_finished_daily_absent_writer_never_reopens(tmp_path, mo
                 session.process.terminate()
                 await until(lambda: session.record.get("release", {}).get("released_at") is not None)
                 assert session.sid not in host.sessions and session.record["owner"] == "gone"
-                legacy = sc.item(alive["id"], session.generation, "stalled:advisory",
+                legacy = sc.item(alive["id"], session.generation, "stalled", subtype="advisory",
                                  raised_at=time.time() - 3600, detail={"code": "background_level_unknown"})
                 # Persist the real parked-reply shape: a pre-activation native cause
                 # and its stayed watch row, not merely a new empty watch inventory.
@@ -1420,7 +1440,7 @@ def test_joined_batch_11_finished_daily_absent_writer_never_reopens(tmp_path, mo
                 assert not close._pending
                 assert not [r for r in indexed(store) if r["item"]["key"][0] == alive["id"]]
                 assert not [i for i in gone.get("items", ()) if i.get("disposed") is None
-                            and i["reason"].startswith("stalled:")]
+                            and i["reason"].get("code") == "stalled"]
     asyncio.run(scenario())
 
 
@@ -1445,9 +1465,10 @@ def test_joined_batch_11_unknown_fork_work_is_collection_blocked_not_settled(
                 assert assessment["work"]["settled"] is False
                 assert assessment["collection"]["close_eligibility"]["code"] == "work_unknown"
                 [blocked] = [r for r in indexed(store) if r["item"]["key"][0] == card["id"]]
-                assert blocked["item"]["reason"] == "collection_blocked:work_unknown"
+                assert blocked["item"]["reason"].get("code") == "collection_blocked"
+                assert blocked["item"]["reason"].get("subtype") == "work_unknown"
                 assert not for_session(store, card["id"]) and not close._pending
-                assert all(not r["item"]["reason"].startswith("stalled:") for r in indexed(store))
+                assert all(r["item"]["reason"].get("code") != "stalled" for r in indexed(store))
                 session.record["background_unsettled"] = False
                 replace_card(store, host_card(host, session))
                 await joined_pass(host, close, now=T0 + sc.GRACE["job"] + 5)
@@ -1551,7 +1572,7 @@ def test_joined_prior_preemption_cannot_cancel_readmission_queued_behind_four_sl
             session = await launch(host, tmp_path)
             await send(session, "queued retry after preemption")
             mature(session)
-            full = [close_card(f"cc-occupied-{n}") for n in range(4)]
+            full = [close_card(f"cc-12121212-1212-4212-8212-{n:012d}") for n in range(4)]
             for busy in full:
                 busy["settled_since"] = None
             card = host_card(host, session)
@@ -1627,7 +1648,7 @@ def test_joined_unpersisted_end_fence_rollback_cannot_promote_a_queued_retry(
             mature(session)
             card = host_card(host, session)
             card["settled_since"] = None  # The indexed card cannot mask cancellation with automatic readmission.
-            busy = [close_card(f"cc-unpersisted-occupied-{n}") for n in range(4)]
+            busy = [close_card(f"cc-23232323-2323-4232-8232-{n:012d}") for n in range(4)]
             for other in busy:
                 other["settled_since"] = None
             original_fence, original_save = host.syncer.durable, close_task._save
@@ -1784,7 +1805,7 @@ def test_joined_seed_readback_crosses_real_socket_with_four_terminating_rows(tmp
             session.record["background_level_known"] = False
             session.update()
             card = host_card(host, session)
-            full = [close_card(f"cc-terminating-{n}") for n in range(4)]
+            full = [close_card(f"cc-34343434-3434-4343-8343-{n:012d}") for n in range(4)]
             async with joined(host, monkeypatch, [*full, card]) as (store, meta, close, door, room):
                 for busy in full:
                     row = admit(close, busy["id"])
@@ -1797,7 +1818,7 @@ def test_joined_seed_readback_crosses_real_socket_with_four_terminating_rows(tmp
                 await joined_pass(host, close, now=T0 + 5)
                 assert room.health()["data"]["closes"]["closes_in_flight"]["claude"] == 4
                 assert not for_session(store, card["id"])
-                assert not [r for r in indexed(store) if r["item"]["reason"].startswith("stalled:")]
+                assert not [r for r in indexed(store) if r["item"]["reason"].get("code") == "stalled"]
     asyncio.run(scenario())
 
 

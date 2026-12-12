@@ -28,6 +28,16 @@ The W4-C Boom cutover ([ap:0OECIY]) makes `prog_boom_*` the one standing-account
 (`scripts/engine/prog/boom.py`), read through read-only `Room.boom*` and `BoomBridge` and written only by `Boom`,
 and retires the per-program `entry.json`, `run.json` and `program.json`.
 
+**Single-source identity codecs and structured codes (H19).** Five zero-dependency stdlib codecs are the only
+parsers and formatters for every identity stored here — `anchor_ids.py` (AP handles), `session_ids.py` (runtime
+session ids), `manager_session_ids.py` (Manager-Session ids), `memory/ids.py` (Desk/Memory ids) and
+`engine/seats/address.py` (the eight logical addresses) — and each exports a JSON-serializable
+`grammar_descriptor()` for `H20`'s `GET /api/app/metadata`; their grammar and `AddressKind` forms are drawn in
+[addressing](opc-addressing.md). Every machine reason, error and problem they feed is one closed, non-English code
+(`reason_obj`, `problem_obj`, `END_REASONS`, `PROBLEM_CODES`, `ROOM_ERROR_CODES`, `HOLD_REFUSAL_CODES`,
+`POLICY_ERROR_CODES`, `RESOLVE_REASON_CODES`), never an English substring or a colon-packed string, and the C23
+static guards in `scripts/test_engine_guards.py` keep every migrated file delegating to those codecs.
+
 ## 1. Stores grouped by entity, with their writers
 
 Solid arrows write; dotted arrows are the main readers. "truth" marks the one store whose loss loses the fact; every
@@ -561,6 +571,12 @@ row routes through it.
   `oc_ask.ask`, `Switchboard._wake`, `Watches.step`, `ProgramCards.scheduled_wait`, `oc_strands.sweep`,
   `Allocator.set_policy_and_notify`, `oc_optimizer.ring_conductor`, `oc_archive_schedule.deliver_notice` and
   `ConductorNotices`.
+- **H19 single-source codecs and structured codes:** `anchor_ids.parse_handle` and `ap_core`,
+  `session_ids.parse_session_id` and `prefix_claude_host_uuid`, `manager_session_ids.parse_manager_session`,
+  `memory/ids.parse_id`, `format_id` and `format_run_id`, `engine.seats.address.parse_address` and
+  `format_address` (`opc-addressing`); `session_card.reason_obj` and `phase_reason_codes`,
+  `meta.views.END_REASONS`, `PROBLEM_CODES` and `problem_obj`, `room.ROOM_ERROR_CODES`, `HOLD_REFUSAL_CODES` and
+  `POLICY_ERROR_CODES`, and `seats.address.RESOLVE_REASON_CODES` (`opc-engine`, `opc-session-lifecycle`).
 - **`opc-decisions` (W3-A Decisions):** `engine.dk.Docket` (`open`/`answer`/`applied`/`effective`/`instruction_valid`/
   `close`/`close_for_seal`/`step`/`backfill_cohort`), `Room.decisions`/`decision`/`cards`/`program`, `oc_room`
   (`decisions`/`decision`/`cards`/`decide`), `Desk.create_run`/`commit_ruling`/`record_fate`, `oc_inbox_agent.admit`/
@@ -607,3 +623,4 @@ flowchart LR
         RS --> VW
     end
 ```
+

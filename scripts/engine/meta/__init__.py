@@ -75,7 +75,7 @@ import time
 import tomllib
 from typing import Any, Mapping, Sequence
 
-from anchor_ids import own_ap
+from anchor_ids import ap_core, own_ap
 import oc_stamp
 import session_card
 import session_kinds
@@ -88,7 +88,8 @@ from . import closes as close_state
 from .holds import decider
 from .views import (INCOMPLETE, UNKNOWN, ChangeEvent, Changes, Overview, ProgramCard, ProgramView, Reading,
                     RunningLeg, SessionView, SocketSession, SocketView, any_silent, as_json, coverage_entry,
-                    coverage_state, format_coverage, is_incomplete, is_not_offered, is_silent, source_silent, unread)
+                    coverage_state, format_coverage, is_incomplete, is_not_offered, is_silent, problem_obj,
+                    source_silent, unread)
 
 __all__ = ["Meta", "NoSuchProgram", "NoSuchSession", "NoSuchSocket", "SessionView", "SocketView", "ProgramView",
            "Overview", "Changes", "Reading", "any_silent", "as_json", "coverage_entry", "coverage_state",
@@ -2698,7 +2699,10 @@ class Meta:
         if leg.get("program"):
             programs.add(leg["program"])
         if len(programs) > 1:
-            problems.append(f"sessions on {socket} name different programs: {', '.join(sorted(programs))}")
+            ordered = sorted(programs)
+            problems.append(problem_obj("conflicting_programs", {
+                "message": f"sessions on {socket} name different programs: {', '.join(ordered)}",
+                "programs": ordered}))
         sessions = tuple(SocketSession(r["id"], r.get("backend") or "?", r.get("kind"), _reading(r, coverage).value,
                                        r.get("created"), _lifecycle_read(r, coverage), _lifetime(r),
                                        _canonical_phase(r, coverage), r.get("state_at"), r.get("state_source"),
@@ -3449,8 +3453,10 @@ class Meta:
         # its registry as read now; with its records silent, the index's (as its tenures and legs fall back below)
         registry = row.get("registry") or (index.program(self.store, handle) or {}).get("registry") or []
         for sid in (rules.row_session_id(r) for r in registry):
+            if not sid:      # an unbound registry row names no session and therefore no backend
+                continue
             backend = rules.backend_of(sid)
-            if not sid or sid in selected or is_silent(read.get(backend)) or is_not_offered(read.get(backend)):
+            if sid in selected or is_silent(read.get(backend)) or is_not_offered(read.get(backend)):
                 continue
             known = index.session(self.store, sid)
             try:
@@ -4153,8 +4159,8 @@ def calling_session() -> str | None:
 
 
 def _core(value) -> str | None:
-    m = _re.search(r"\[?ap:([A-Za-z0-9]+)\]?", str(value or ""))
-    return m.group(1).upper() if m else None
+    """One AP handle's core, through the shared codec: no local AP regex lives here (H19 P5)."""
+    return ap_core(value)
 
 
 _POLICY_COLUMNS = ("stage_config_handle", "policy_source", "policy_json", "policy_revision",

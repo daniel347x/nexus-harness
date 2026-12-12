@@ -82,6 +82,11 @@ C23 (H05 + H16, [ap:WJ02H1] §7) adds three: one record-kind map and one TOML re
 (the S4 sweep's own vocabulary left alone), one NEXUS Dock-vocabulary owner across ``scripts/`` and
 ``transcription-pane/``, and the post-merge ``oc_export_layout`` link to ``record_kinds`` with its boundary
 isolation and Guard 7 preservation.
+
+H19 (H-IDs, [ap:WQO4VR] §6/§7, C23) adds five more, each planted and shown to bite: a duplicate AP, session,
+Manager-Session or Desk/Memory id regex in an H19-migrated file, a live ``normalize_legacy_*`` call, a
+``prefix_claude_host_uuid`` use outside ``claude_headless/``, a colon-packed item reason or colon-string equality,
+and the English ``"different programs"`` socket-conflict match.
 """
 from __future__ import annotations
 
@@ -4338,3 +4343,411 @@ def test_h05_h16_post_merge_export_layout_link_boundaries_and_guard7() -> None:
     # Guard 7 preservation: no finding beyond the recorded base-pin debt.
     _w2c_assert_no_new_findings(meta_tables_outside(REPO, ENGINE, besides=(Path(__file__).resolve(),)),
                                 W2C_BASE_PIN_KNOWN_RED["meta_tables"], "meta-table")
+
+
+# ------------------------------------------------------------------ H19 (H-IDs, [ap:WQO4VR] §6/§7, C23): single-source codecs & structured codes
+
+H19_AP_MIGRATED = (
+    "scripts/engine/seats/address.py", "scripts/engine/msg/vocab.py", "scripts/engine/meta/__init__.py",
+    "scripts/oc_stamp.py", "scripts/session_kinds.py", "scripts/usage_db_sources.py", "scripts/oc_managers.py",
+    "scripts/memory/edges.py",
+)
+H19_AP_REGEX = re.compile(r"ap:\(?\[(?:A-Za-z0-9|A-Z0-9|a-zA-Z0-9)")
+H19_SESSION_MIGRATED = (
+    "scripts/engine/seats/address.py", "scripts/engine/seats/tenures.py", "scripts/engine/msg/vocab.py",
+    "scripts/engine/mark/addresses.py", "scripts/engine/meta/closes.py", "scripts/engine/room.py",
+    "scripts/claude_headless/antigravity.py", "scripts/claude_headless/agy_reads.py", "scripts/oc_binding.py",
+    "scripts/oc_launch.py", "scripts/oc_doorbell.py",
+)
+H19_SESSION_TOKENS = ("cc-", "agy-", "ses_")
+H19_UUID_SHAPE = re.compile(r"\{8\}-.*\{4\}-.*\{12\}")
+H19_MANAGER_SESSION_MIGRATED = (
+    "scripts/oc_common.py", "scripts/oc_managers.py", "scripts/engine/seats/batch.py", "scripts/memory/edges.py",
+)
+H19_MEMORY_ID_MIGRATED = (
+    "scripts/oc_desk.py", "scripts/engine/desk/store.py", "scripts/memory/labels.py", "scripts/memory/claims.py",
+    "scripts/memory/edges.py", "scripts/memory/formats.py", "transcription-pane/desk_history.py",
+)
+H19_MEMORY_ID_TOKEN = re.compile(r"(?:DR|CLM|DK|CW)-")
+H19_MEMORY_FIXED3_SCOPE = (
+    "scripts/memory/formats.py", "scripts/memory/labels.py", "scripts/memory/edges.py", "scripts/memory/claims.py",
+    "scripts/oc_desk.py", "scripts/engine/desk/store.py", "transcription-pane/desk_history.py",
+)
+H19_MEMORY_FIXED3 = re.compile(r"(?:DR|CLM|DK|CW).*\\d\{3\}(?!,)")
+H19_RETIRED_REGEX_NAMES = ("AP_RE", "CLAIM_ID_RE", "RULING_ID_RE", "_SESSION_DOCK_RE", "_SESSION_ID_RE", "_REASON")
+
+
+# Pattern-named module constants are regexes in every way that matters to this guard even when they are never passed
+# to ``re`` directly (an interpolated f-string can carry the identity grammar through one). The retired names stay
+# covered too, so a re-introduced ``STAMP``/``_SESSION`` is seen whatever its width.
+_H19_PATTERN_CONSTANT_NAMES = frozenset({"STAMP", "MENTION", "UUID_RE", "SID_RE", "_SID", "_SESSION", "_TURN"})
+
+
+def _h19_pattern_constant(name: str) -> bool:
+    """Whether a module-level constant name declares a regex (``*_RE``, ``*_REGEX``, ``*_PATTERN`` or a known one)."""
+    return (name.endswith(("_RE", "_REGEX", "_PATTERN")) or name in _H19_PATTERN_CONSTANT_NAMES
+            or name in H19_RETIRED_REGEX_NAMES)
+
+
+def _h19_pattern_text(node, constants=None, seen=()):
+    """The literal text of a regex argument, resolving interpolated names from module-level pattern constants.
+
+    Covers a plain string, an f-string (``ast.JoinedStr``), a ``+`` concatenation and a named constant, so a grammar
+    split across ``UUID_RE`` -> ``SID_RE`` -> ``_SESSION`` is inspected as the one pattern it spells."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+            elif isinstance(value, ast.FormattedValue) and isinstance(value.value, ast.Name):
+                parts.append(_h19_pattern_text(value.value, constants, seen))
+            else:
+                parts.append("\x00")
+        return "".join(parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _h19_pattern_text(node.left, constants, seen) + _h19_pattern_text(node.right, constants, seen)
+    if isinstance(node, ast.Name) and constants:
+        if node.id in seen:
+            return ""
+        value = constants.get(node.id)
+        return "" if value is None else _h19_pattern_text(value, constants, (*seen, node.id))
+    return ""
+
+
+def _h19_pattern_constants(tree) -> dict:
+    """Module-level pattern constant name -> its value node (only pattern-named constants)."""
+    return {name: node.value for node, name in _h19_module_assignments(tree) if _h19_pattern_constant(name)}
+
+
+def _h19_regex_literals(tree, constants=None):
+    """(node, pattern text) for every regex passed to ``re``/``_re``'s compile, search, match, fullmatch or find*."""
+    constants = _h19_pattern_constants(tree) if constants is None else constants
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr not in ("compile", "search", "match", "fullmatch", "findall", "finditer"):
+            continue
+        receiver = node.func.value
+        if not (isinstance(receiver, ast.Name) and receiver.id in ("re", "_re")):
+            continue
+        arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "pattern"), None)
+        pattern = _h19_pattern_text(arg, constants)
+        if pattern:
+            yield arg, pattern
+
+
+def _h19_module_assignments(tree):
+    """(node, target name) for every module-level constant assignment."""
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    yield node, target.id
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            yield node, node.target.id
+
+
+def h19_migrated_id_regex_findings(repo: Path) -> list[str]:
+    """Every local AP, session, Manager-Session or Desk/Memory id regex (or retired regex constant) left in an
+    H19-migrated file: each family's one codec is the only parser (C23).
+
+    A pattern is inspected whether it is a plain literal, an interpolated f-string, a ``+`` concatenation, or a
+    module-level pattern constant another pattern interpolates (``UUID_RE`` -> ``SID_RE`` -> ``_SESSION``)."""
+    findings: list[str] = []
+    seen: set[str] = set()
+
+    def add(rel: str, line: int, why: str) -> None:
+        entry = f"{rel}:{line} {why}"
+        if entry not in seen:
+            seen.add(entry)
+            findings.append(entry)
+
+    def inspect(rel: str, line: int, pattern: str, owner: str | None = None) -> None:
+        if rel in H19_AP_MIGRATED and H19_AP_REGEX.search(pattern):
+            add(rel, line, "local AP id regex")
+        if rel == "scripts/oc_common.py" and "\\[ap:" in pattern:
+            add(rel, line, "local bracketed AP regex")
+        if rel in H19_SESSION_MIGRATED:
+            if any(token in pattern for token in H19_SESSION_TOKENS) or H19_UUID_SHAPE.search(pattern):
+                add(rel, line, "local session id regex")
+        if rel == "scripts/oc_agy.py" and owner in ("exact_id", "resolve_id"):
+            if "agy-" in pattern or H19_UUID_SHAPE.search(pattern):
+                add(rel, line, "local agy id regex")
+        if rel in H19_MANAGER_SESSION_MIGRATED and "Manager-Session" in pattern:
+            add(rel, line, "local Manager-Session id regex")
+        if rel in H19_MEMORY_ID_MIGRATED and H19_MEMORY_ID_TOKEN.search(pattern):
+            add(rel, line, "local Desk/Memory id regex")
+        if rel in H19_MEMORY_FIXED3_SCOPE and H19_MEMORY_FIXED3.search(pattern):
+            add(rel, line, "fixed-width Desk/Memory id regex")
+
+    files = sorted({*H19_AP_MIGRATED, *H19_SESSION_MIGRATED, *H19_MANAGER_SESSION_MIGRATED,
+                    *H19_MEMORY_ID_MIGRATED, *H19_MEMORY_FIXED3_SCOPE, "scripts/oc_agy.py", "scripts/oc_common.py"})
+    for rel in files:
+        path = repo / rel
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owners = _w2c_owners(tree)
+        constants = _h19_pattern_constants(tree)
+        retired = set()
+        if rel in H19_AP_MIGRATED or rel == "scripts/oc_common.py":
+            retired.add("AP_RE")
+        if rel in H19_MANAGER_SESSION_MIGRATED:
+            retired.update(("_SESSION_DOCK_RE", "_SESSION_ID_RE"))
+        if rel in ("scripts/memory/formats.py", "scripts/oc_desk.py"):
+            retired.update(("CLAIM_ID_RE", "RULING_ID_RE"))
+        for node, name in _h19_module_assignments(tree):
+            if name in retired and name in H19_RETIRED_REGEX_NAMES:
+                add(rel, node.lineno, f"retired regex constant {name}")
+            if _h19_pattern_constant(name):
+                pattern = _h19_pattern_text(node.value, constants, (name,))
+                if pattern:
+                    inspect(rel, node.lineno, pattern, owners.get(id(node)))
+        for argnode, pattern in _h19_regex_literals(tree, constants):
+            inspect(rel, argnode.lineno, pattern, owners.get(id(argnode)))
+    return sorted(findings)
+
+
+def test_h19_c23_no_local_id_regexes_in_migrated_files(tmp_path):
+    """H19 (a): one codec per id family; a local regex or retired constant in a migrated file fails, and the
+    repository as it is has none."""
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "engine" / "mark").mkdir(parents=True)
+    (scripts / "memory").mkdir(parents=True)
+    (scripts / "oc_stamp.py").write_text("import re\n_AP = re.compile(r'\\[ap:([A-Za-z0-9]{3,})\\]')\n")
+    (scripts / "oc_binding.py").write_text("import re\n_SID = re.compile(r'cc-[0-9a-f-]{36}')\n")
+    (scripts / "engine" / "seats" / "batch.py").write_text(
+        "import re\n_DOCK = re.compile(r'Manager-Session-(\\d{3})')\n")
+    (scripts / "oc_desk.py").write_text("import re\n_RULING = re.compile(r'\\bDR-\\d{8}')\n")
+    (scripts / "memory" / "edges.py").write_text("import re\n_STAMP = re.compile(r'DR-\\d{8}-\\d{3}')\n")
+    # The interpolated chain that shipped at the base: UUID_RE -> SID_RE -> _SESSION, never a plain literal.
+    (scripts / "engine" / "mark" / "addresses.py").write_text(
+        "import re\n"
+        "UUID_RE = r\"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\"\n"
+        "SID_RE = rf\"cc-{UUID_RE}\"\n"
+        "_SESSION = re.compile(rf\"^session:({SID_RE})$\")\n")
+    findings = h19_migrated_id_regex_findings(tmp_path)
+    for rel in ("oc_stamp.py", "oc_binding.py", "engine/seats/batch.py", "oc_desk.py", "memory/edges.py",
+                "engine/mark/addresses.py"):
+        assert any(rel in row for row in findings), (rel, findings)   # one violation planted per id family/form
+    assert h19_migrated_id_regex_findings(REPO) == []              # the repository as it is
+
+
+H19_PREFIX_NAME = "prefix_claude_host_uuid"
+
+
+def h19_prefix_claude_host_uuid_callers(repo: Path) -> list[str]:
+    """Every production ``scripts/`` or ``transcription-pane/`` use of the host-ingress-only Claude UUID prefixer
+    outside ``session_ids.py`` and the Claude host package (C23)."""
+    findings: list[str] = []
+    for top in ("scripts", "transcription-pane"):
+        root = repo / top
+        if not root.exists():
+            continue
+        for path in python_files(root):
+            rel = path.relative_to(repo).as_posix()
+            if _is_test(rel) or rel == "scripts/session_ids.py" or rel.startswith("scripts/claude_headless/"):
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            for node in ast.walk(tree):
+                hit = ((isinstance(node, ast.ImportFrom)
+                        and any(a.name == H19_PREFIX_NAME for a in node.names))
+                       or (isinstance(node, ast.Name) and node.id == H19_PREFIX_NAME)
+                       or (isinstance(node, ast.Attribute) and node.attr == H19_PREFIX_NAME))
+                if hit:
+                    findings.append(f"{rel}:{node.lineno} {H19_PREFIX_NAME}")
+    return sorted(findings)
+
+
+def test_h19_c23_prefix_claude_host_uuid_restricted_to_claude_headless(tmp_path):
+    """H19 (b): the bare Claude host UUID is prefixed only at the host ingress; a use anywhere else fails."""
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "claude_headless").mkdir(parents=True)
+    (scripts / "oc_planted.py").write_text("from session_ids import prefix_claude_host_uuid\n")
+    (scripts / "engine" / "seats" / "planted.py").write_text(
+        "def f(session_ids, u):\n    return session_ids.prefix_claude_host_uuid(u)\n")
+    (scripts / "claude_headless" / "planted_ingress.py").write_text(
+        "from session_ids import prefix_claude_host_uuid\n")
+    found = h19_prefix_claude_host_uuid_callers(tmp_path)
+    assert len(found) == 2 and not any("claude_headless" in row for row in found), found
+    assert h19_prefix_claude_host_uuid_callers(REPO) == []         # the repository as it is
+
+
+H19_LIVE_LEGACY_NAMES = frozenset({"normalize_legacy_reason", "normalize_legacy_item"})
+# The two historical normalizers are the only functions allowed to name their own grammar. Every other function in
+# session_card.py, _item_row and card included, is a live path: the old fixed name list let a live helper through.
+H19_ARCHIVE_NORMALIZER_DEFS = frozenset({"normalize_legacy_reason", "normalize_legacy_item"})
+H19_LIVE_LEGACY_FILES = (
+    "engine/meta/items.py", "engine/meta/closes.py", "engine/seats/watch.py", "engine/meta/__init__.py",
+    "engine/room.py", "seat_turn.py", "claude_headless/host.py", "claude_headless/antigravity.py",
+)
+
+
+def _h19_names_legacy(node) -> bool:
+    """Whether one AST node imports, names or calls a legacy reason normalizer."""
+    if isinstance(node, ast.ImportFrom) and any(a.name in H19_LIVE_LEGACY_NAMES for a in node.names):
+        return True
+    if isinstance(node, ast.Name) and node.id in H19_LIVE_LEGACY_NAMES:
+        return True
+    if isinstance(node, ast.Attribute) and node.attr in H19_LIVE_LEGACY_NAMES:
+        return True
+    if isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in H19_LIVE_LEGACY_NAMES:
+            return True
+        if isinstance(func, ast.Attribute) and func.attr in H19_LIVE_LEGACY_NAMES:
+            return True
+    return False
+
+
+def h19_live_legacy_reason_normalizer_calls(scripts_dir: Path) -> list[str]:
+    """Every live ``normalize_legacy_reason``/``normalize_legacy_item`` reference: forbidden in any session_card.py
+    function except the two historical normalizers themselves, module level included, and anywhere in the eight live
+    meta/host files (C23)."""
+    findings: list[str] = []
+    card = scripts_dir / "session_card.py"
+    if card.exists():
+        tree = ast.parse(card.read_text(encoding="utf-8"))
+        owners = _w2c_owners(tree)
+        for node in ast.walk(tree):
+            owner = owners.get(id(node))
+            if owner in H19_ARCHIVE_NORMALIZER_DEFS:
+                continue
+            if _h19_names_legacy(node):
+                findings.append(f"session_card.py:{node.lineno} legacy normalizer in {owner or '<module>'}")
+    for rel in H19_LIVE_LEGACY_FILES:
+        path = scripts_dir / rel
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if _h19_names_legacy(node):
+                findings.append(f"{rel}:{node.lineno} names a legacy normalizer")
+    return sorted(set(findings))
+
+
+def test_h19_c23_no_legacy_reason_normalizers_on_live_paths(tmp_path):
+    """H19 (c): the legacy colon normalizers stay historical-archive only; a live call in any named path fails."""
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "meta").mkdir(parents=True)
+    (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "session_card.py").write_text(
+        "def assess(card):\n    return normalize_legacy_reason('a:b')\n"
+        "def _item_row(row):\n    return normalize_legacy_item(row)\n"
+        "def card(items):\n    return [_item_row(row) for row in items]\n")
+    (scripts / "engine" / "meta" / "items.py").write_text("from session_card import normalize_legacy_item\n")
+    (scripts / "engine" / "meta" / "closes.py").write_text("def f(row):\n    return normalize_legacy_reason(row)\n")
+    (scripts / "engine" / "seats" / "watch.py").write_text(
+        "def f(entry):\n    return entry.normalize_legacy_item()\n")
+    findings = h19_live_legacy_reason_normalizer_calls(scripts)
+    assert len(findings) == 5, findings             # assess, _item_row and the three live meta/watch paths
+    assert any("_item_row" in row for row in findings), findings
+    assert h19_live_legacy_reason_normalizer_calls(SCRIPTS) == []       # the repository as it is
+
+
+def _h19_colon_string(node) -> bool:
+    """Whether an argument packs a colon string: a literal, a joined string's literal part, or a concatenation."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return ":" in node.value
+    if isinstance(node, ast.JoinedStr):
+        return any(isinstance(part, ast.Constant) and isinstance(part.value, str) and ":" in part.value
+                   for part in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _h19_colon_string(node.left) or _h19_colon_string(node.right)
+    return False
+
+
+H19_COLON_LITERAL_FILES = ("engine/meta/closes.py", "engine/meta/items.py", "engine/seats/watch.py",
+                           "claude_headless/host.py", "claude_headless/antigravity.py")
+H19_COLON_LITERALS = ("advisory:background_level_unknown", "collection_blocked:", "stalled:")
+H19_COLON_SPLIT_FILES = ("engine/meta/items.py", "engine/seats/watch.py")
+
+
+def h19_colon_packed_reason_findings(scripts_dir: Path) -> list[str]:
+    """Every live colon-packed reason: an ``item(..., 'a:b')`` third argument, a retired ``_REASON`` regex, a
+    colon-string reason literal or equality, or a reason/key ``.partition(':')``/``.split(':')`` (C23)."""
+    findings: list[str] = []
+    for path in _w2c_production_python(scripts_dir):
+        rel = path.relative_to(scripts_dir).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        prose = _w2c_docstrings(tree)
+        if rel == "session_card.py":
+            for node, name in _h19_module_assignments(tree):
+                if name == "_REASON":
+                    findings.append(f"{rel}:{node.lineno} retired _REASON regex")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                called = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+                if called == "item":
+                    packed = node.args[2] if len(node.args) >= 3 else None
+                    if packed is None:
+                        packed = next((k.value for k in node.keywords if k.arg == "reason"), None)
+                    if packed is not None and _h19_colon_string(packed):
+                        findings.append(f"{rel}:{node.lineno} colon-packed item reason")
+                if (isinstance(func, ast.Attribute) and func.attr in ("partition", "split")
+                        and len(node.args) == 1 and not node.keywords
+                        and isinstance(node.args[0], ast.Constant) and node.args[0].value == ":"):
+                    receiver = ast.unparse(func.value).lower()
+                    if rel in H19_COLON_SPLIT_FILES and ("reason" in receiver or "key" in receiver):
+                        findings.append(f"{rel}:{node.lineno} colon split of a reason or key")
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose:
+                if rel in H19_COLON_LITERAL_FILES and any(token in node.value for token in H19_COLON_LITERALS):
+                    findings.append(f"{rel}:{node.lineno} colon-packed reason literal")
+            if (isinstance(node, ast.Compare) and rel == "engine/meta/closes.py"
+                    and any(isinstance(part, ast.Constant) and part.value == "advisory:background_level_unknown"
+                            for part in [*node.comparators, node.left])):
+                findings.append(f"{rel}:{node.lineno} colon-string equality")
+    return sorted(set(findings))
+
+
+def test_h19_c23_no_colon_packed_item_reasons_or_closes_string_equality(tmp_path):
+    """H19 (d): a reason is a closed object, never a colon string; every planted packing fails, as does the runtime
+    ``item()``, and the repository as it is has none."""
+    import session_card
+
+    with pytest.raises(ValueError):
+        session_card.item("cc-00000000-0000-4000-8000-000000000001", 1, "collection_blocked:own_turn", raised_at=1.0)
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "meta").mkdir(parents=True)
+    (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "oc_planted.py").write_text(
+        "def f(sid, session_card):\n"
+        "    return session_card.item(sid, 1, 'collection_blocked:own_turn', raised_at=1.0)\n")
+    (scripts / "engine" / "meta" / "closes.py").write_text(
+        "def f(blockers):\n    if blockers != ['advisory:background_level_unknown']:\n        pass\n")
+    (scripts / "engine" / "seats" / "watch.py").write_text(
+        "def f(entry):\n    code = entry['item']['reason'].partition(':')[0]\n    return code\n")
+    (scripts / "session_card.py").write_text("import re\n_REASON = re.compile(r'a:b')\n")
+    assert len(h19_colon_packed_reason_findings(scripts)) == 4      # the four planted live paths
+    assert h19_colon_packed_reason_findings(SCRIPTS) == []          # the repository as it is
+
+
+def h19_english_conflict_match_findings(engine_dir: Path) -> list[str]:
+    """Every non-docstring English ``"different programs"`` match in the socket resolver: the conflict is the
+    structured ``problem['code'] == 'conflicting_programs'``, never prose (C23)."""
+    path = engine_dir / "seats" / "address.py"
+    if not path.exists():
+        return []
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    prose = _w2c_docstrings(tree)
+    findings = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose
+                and "different programs" in node.value.lower()):
+            findings.append(f"engine/seats/address.py:{node.lineno} English conflict match")
+    return sorted(findings)
+
+
+def test_h19_c23_no_english_conflict_substring_in_address(tmp_path):
+    """H19 (e): the socket conflict is decided by its structured code; an English substring match fails."""
+    seats = tmp_path / "engine" / "seats"
+    seats.mkdir(parents=True)
+    (seats / "address.py").write_text(
+        "def f(p):\n    if \"different programs\" in str(p):\n        return 'conflict'\n")
+    assert len(h19_english_conflict_match_findings(tmp_path / "engine")) == 1
+    assert h19_english_conflict_match_findings(ENGINE) == []        # the repository as it is

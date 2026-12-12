@@ -25,6 +25,17 @@ def room_over(store, *, meta=None):
     return Room.over(store, meta=meta or Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
 
 
+def test_h19_room_sid_refuses_malformed_prefixed_ids_and_bare_uuids():
+    """WO-2/F3: Room's one session-id gate delegates strictly to the session codec (no prefix fallback)."""
+    from engine.room import _sid
+
+    for bad in ("cc-not-a-uuid", "agy-not-a-uuid", "264034ef-5869-4883-96a3-67129eb9dfbe"):
+        with pytest.raises(ValueError):
+            _sid(bad)
+    assert _sid("session:" + C) == C
+    assert _sid("ses_a") == "ses_a"
+
+
 def _f2_member(sid="ses_impl", *, row="IMPL.primary", kind="seat", at=T0 - 30,
                socket=S, accepted=True, phase="done", **changes):
     """Local F2 fixture: producer factories remain unchanged."""
@@ -699,7 +710,7 @@ def test_wo2_concrete_state_pages_exclude_unknown_and_fill_exactly(state, fault)
     rows, good, unread = [], [], []
     for n in range(65):
         bad = n >= 25
-        sid = (f"agy-unknown-{n:03d}" if bad else f"ses_known{n:03d}")
+        sid = (f"agy-6f6f6f6f-6f6f-4f6f-8f6f-{n:012d}" if bad else f"ses_known{n:03d}")
         card = make_card1(sid, program=P, phase="unknown" if bad and fault == "unknown_card" else phase,
                           owner_gone=state == "closed", close_state="closed" if state == "closed" else None)
         if bad and fault == "invalid_card":
@@ -857,7 +868,7 @@ def test_w1_f1_room_running_includes_starting_and_owned_watches_on_both_paths(mo
 
 @pytest.mark.parametrize("owner,where", [("standing:inbox", "metadata"), ("desk", "labels"), ("program:birth", "card")])
 def test_w1_f1_room_session_assessment_reads_birth_attribution(owner, where):
-    card = make_card1("cc-attributed")
+    card = make_card1("cc-5e5e5e5e-5e5e-4e5e-8e5e-00000000000a")
     facts = {"card1": card}
     if where == "card":
         card["labels"]["accounting_owner"] = owner
@@ -1299,7 +1310,7 @@ def test_c1_f3_closed_and_ended_lists_match_live_a1_projection_before_and_after_
     cards = [
         make_card1(C, phase="attention", owner_gone=True, generation=0,
                    faults=[{"code": "launch_failed"}]),
-        make_card1("agy-4540416c", owner_gone=True, native_id=None),
+        make_card1("agy-4540416c-0b0b-4b0b-8b0b-000000000002", owner_gone=True, native_id=None),
         make_card1(N, owner_gone=True, native_id="native-ok"),
     ]
     store = make_meta_store(sessions=cards)
@@ -1312,7 +1323,7 @@ def test_c1_f3_closed_and_ended_lists_match_live_a1_projection_before_and_after_
         closed = room.sessions(state="closed")["items"]
         ended = room.sessions(state="ended")["items"]
         assert [r["id"] for r in closed] == [N]
-        assert {r["id"] for r in ended} == {C, "agy-4540416c"}
+        assert {r["id"] for r in ended} == {C, "agy-4540416c-0b0b-4b0b-8b0b-000000000002"}
         for state, items in (("closed", closed), ("ended", ended)):
             assert all(r["state"] == state and r == room.session(r["id"], index_only=True)["data"] for r in items)
         if not restarted:
@@ -1337,7 +1348,7 @@ def test_c1_f3_cardless_fresh_socket_gone_and_archived_rows_are_ended_not_unknow
 def test_c1_f3_projection_filtered_keyset_pages_are_exact(state, monkeypatch):
     rows = []
     for n in range(75):
-        sid = f"agy-projection-{n:03d}"
+        sid = f"agy-70707070-7070-4070-8070-{n:012d}"
         card = make_card1(sid, owner_gone=True, native_id=None if n % 3 else "native-ok")
         rows.append({"id": sid, "recency": T0 + n // 4, "facts": {"card1": card}})
     store = make_meta_store(sessions=rows)

@@ -15,6 +15,7 @@ import oc_stamp
 from oc_claude_usage import read_host
 from engine.meta.rules import is_manager_agent, session_of
 from oc_running import program_handle
+import anchor_ids  # the one AP codec
 # Canonical declared role-label lookup (rules.label_role, no title parsing); the ledger's reading this file writes
 # (role) is the word Meta's derived role reading starts from (rules.role_reading, ruling [ap:72T3YU] item 3).
 from engine.meta.rules import label_role as role_of_label
@@ -154,7 +155,6 @@ def model_parts(model):
 
 
 # Birth-stamped non-program accounting owners and registry-backed display helpers.
-_AP_OWNER = re.compile(r"^\[?ap:([A-Za-z0-9]+)\]?$", re.I)
 _GENERIC_OWNERS = frozenset({"program", "manager", "standing"})
 _COMPAT_LANE_TITLES = {
     "managers": "Manager conversations",
@@ -165,11 +165,11 @@ _COMPAT_LANE_TITLES = {
 
 
 def _program_owner_handle(value) -> str | None:
-    """Return canonical '[ap:CORE]' if value is an AP program owner handle, else None."""
+    """Return canonical '[ap:CORE]' if value is an AP program owner handle, else None (a UUID or a lane name is not)."""
     if not isinstance(value, str):
         return None
-    match = _AP_OWNER.fullmatch(value.strip())
-    return f"[ap:{match[1].upper()}]" if match else None
+    handle = anchor_ids.try_parse_handle(value.strip())
+    return handle.canonical if handle is not None and handle.kind == "ap" else None
 
 
 def birth_lane_owner(value) -> str | None:
@@ -177,7 +177,7 @@ def birth_lane_owner(value) -> str | None:
     if not isinstance(value, str):
         return None
     owner = value.strip()
-    if not owner or owner in _GENERIC_OWNERS or _AP_OWNER.fullmatch(owner):
+    if not owner or owner in _GENERIC_OWNERS or _program_owner_handle(owner):
         return None
     if owner.startswith("standing:"):
         role_name = owner.split(":", 1)[1].strip()

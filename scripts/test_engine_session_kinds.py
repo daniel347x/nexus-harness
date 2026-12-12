@@ -625,3 +625,13 @@ def test_rules_worked_at_pays_zero_stats_when_empty_and_one_for_any_member_count
     counts = _path_call_counts(monkeypatch)
     assert rules.worked_at([], rows, "[ap:PROG01]") is None
     assert counts == {"resolve": 0, "stat": stats}
+
+
+def test_numeric_program_ap_core_is_a_valid_accounting_owner():
+    """WO-4/F4: the bare-core gate uses `text == text.upper()`, so a digit-only six-character core stays an AP."""
+    from session_kinds import _program_ap
+
+    assert _program_ap("123456") == "[ap:123456]"
+    assert _program_ap("[ap:123456]") == "[ap:123456]"
+    assert _program_ap("12345a") is None
+    assert _program_ap("allocator") is None
