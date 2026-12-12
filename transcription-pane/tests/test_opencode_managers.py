@@ -829,6 +829,8 @@ class LaunchExecutionTests(ManagerTest):
         self.assertEqual(self.proto.creates[0]["model"]["variant"], "max")
 
     def test_one_create_is_posted_and_the_exact_session_is_verified(self):
+        from engine.meta import vocab
+
         self.manager.prepare(self.launch_args(operation="op-launch-one", name="Manager-Session-202",
                                               agent="manager-gpt",
                                               model={"providerID": "openai", "id": "gpt-6.1-sol",
@@ -838,7 +840,8 @@ class LaunchExecutionTests(ManagerTest):
         self.assertEqual(self.proto.creates[0],
                          {"title": "Manager-Session-202", "agent": "manager-gpt",
                           "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"},
-                          "directory": WORKSPACE, "id": reply["nativeId"]})
+                           "directory": WORKSPACE, "id": reply["nativeId"],
+                           "metadata": vocab.opencode(vocab.Start("manager"))})
         self.assertEqual((reply["state"], reply["acknowledged"]), ("created", True))
         self.assertEqual(reply["target"], target_of(self.proto.sessions[reply["nativeId"]]))
         self.assertFalse(reply["sent"])
@@ -848,11 +851,13 @@ class LaunchExecutionTests(ManagerTest):
 
     def test_launch_stamps_typed_manager_session_metadata(self):
         import oc_doorbells
+        from engine.meta import vocab
         self.manager.prepare(self.launch_args(operation="op-launch-ms", name="Scratch chat",
                                               agent="manager", managerSession="0364-A"))
         reply = self.manager.execute("op-launch-ms", "launch")
         self.assertEqual((reply["state"], reply["acknowledged"]), ("created", True))
-        self.assertEqual(self.proto.creates[-1]["metadata"], {"manager_session": "364-a"})
+        self.assertEqual(self.proto.creates[-1]["metadata"],
+                         vocab.opencode(vocab.Start("manager", manager_session="364-a")))
         created = {**self.proto.sessions[reply["nativeId"]], "metadata": self.proto.creates[-1]["metadata"]}
         self.assertEqual(oc_doorbells.opencode_managers([created])[reply["nativeId"]]["numbers"], {"364-a"})
         for label, bad in (("invalid text", "not-a-number"), ("wrong type", 364), ("too long", "1" * 33)):

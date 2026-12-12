@@ -1,9 +1,11 @@
 """🎛️ 📥 Standing agents (standing_agents.py) and their routes (GET /api/standing-agents, /api/standing-agents/inbox-log).
 
-No real oc.sh, CLI, host, OpenCode or Workflowy read ever runs: a runner stands in for each child, except the cleanup
-case, which runs a tiny bash script under the real run_child to prove a silent child is stopped with its whole group.
+No live Room, oc.sh, host, OpenCode or Workflowy read runs: status uses an injected Room reader and
+logs use a child runner. The cleanup case runs a tiny bash script under the real run_child to prove
+a silent child is stopped with its whole group.
 """
 import scratch_settings  # noqa: F401  (a scratch Library before any pane import)
+import copy
 import http.client
 import json
 import os
@@ -33,7 +35,7 @@ EVENTS = [{"at": 1795590000.5, "event": "in", "n": 1, "sender": "Conductor -001 
 
 
 class Runner:
-    """Stands in for run_child: answers by the script and verb, records every argv, cwd and timeout."""
+    """Stands in for the inbox-log child and records every argv, cwd and timeout."""
 
     def __init__(self, answers=None, gate=None):
         self.answers = answers or {}
@@ -44,86 +46,129 @@ class Runner:
             self.calls.append((list(argv), str(cwd), timeout))
         if self.gate is not None:
             self.gate.wait(5)
-        key = 'status' if argv[2] == 'standing' else 'log'
-        answer = self.answers.get(key)
+        assert argv[2:4] == ['inbox_agent', 'log'], 'status must read Room, never a standing-health child'
+        answer = self.answers.get('log')
         if callable(answer):
             return answer(argv)
         if answer is not None:
             return answer
-        if key == 'status':
-            return 0, json.dumps({'allocator': ALLOCATOR, 'inbox': INBOX}), ''
         return 0, json.dumps(EVENTS), ''
+
+
+class RoomReadings:
+    """The injected Room status reader, with no CLI or backing database."""
+
+    def __init__(self, data=None, error=None):
+        self.data = {'allocator': ALLOCATOR, 'inbox': INBOX} if data is None else data
+        self.error, self.calls = error, []
+
+    def __call__(self, roles):
+        self.calls.append(tuple(roles))
+        if self.error is not None:
+            raise self.error
+        return copy.deepcopy(self.data)
 
 
 def owner(runner=None, now=None, **kw):
     clock = (lambda: now[0]) if now is not None else (lambda: 1800000000.0)
+    kw.setdefault('roles', ('allocator', 'inbox'))
+    kw.setdefault('room', RoomReadings())
     return standing_agents.StandingAgents(runner=runner or Runner(), clock=clock, **kw)
 
 
-def test_fixed_argv_and_cwd_for_the_one_status_read_and_each_log_window():
+def test_status_reads_room_and_only_logs_use_the_fixed_child_argv_and_cwd():
     runner = Runner()
     sa = owner(runner)
     code, payload = sa.status()
     assert code == 200
-    assert [c[0] for c in runner.calls] == [['bash', OC_SH, 'standing', 'health', '--json']]   # both roles, one child
-    assert {c[1] for c in runner.calls} == {str(REPO)} and {c[2] for c in runner.calls} == {standing_agents.CHILD_SECONDS}
+    assert runner.calls == [] and sa.room.calls == [('allocator', 'inbox')]
     for window, flag in (('24h', '24h'), ('7d', '7d'), ('all', '0')):
         sa.inbox_log(window)
         assert runner.calls[-1][0] == ['bash', OC_SH, 'inbox_agent', 'log', '--json', '--since', flag]
+    assert {c[1] for c in runner.calls} == {str(REPO)} and {c[2] for c in runner.calls} == {standing_agents.CHILD_SECONDS}
 
 
-def test_status_answers_each_agents_own_json_unchanged_with_the_one_exit_and_read_time():
+def test_status_answers_each_room_reading_unchanged_with_the_read_time():
     code, payload = owner().status()
     assert code == 200 and payload['schemaVersion'] == 1 and list(payload['agents']) == ['allocator', 'inbox']
-    assert payload['agents']['allocator'] == {'ok': True, 'readAt': 1800000000000, 'exit': 0, 'status': ALLOCATOR}
-    assert payload['agents']['inbox'] == {'ok': True, 'readAt': 1800000000000, 'exit': 0, 'status': INBOX}
+    assert payload['agents']['allocator'] == {'ok': True, 'readAt': 1800000000000, 'status': ALLOCATOR}
+    assert payload['agents']['inbox'] == {'ok': True, 'readAt': 1800000000000, 'status': INBOX}
     assert payload['servedAt'] == 1800000000000 and payload['cacheHit'] is False
 
 
-@pytest.mark.parametrize('answer,needle', [
-    ((2, '', 'oc.sh standing health --json: boom'), 'exit 2): oc.sh standing health --json: boom'),
-    ((0, 'not json', ''), "output that is not its health JSON (exit 0)"),
-    ((0, json.dumps({**ALLOCATOR, 'status': 'asleep'}), ''), 'no allocator reading in its health JSON (exit 0)'),
-    ((1, json.dumps({'allocator': ALLOCATOR, 'inbox': INBOX}), ''), 'no allocator reading in its health JSON (exit 1)'),
-    ((None, '', ' (no answer within 60 s: stopped)'), 'no output (no exit: stopped): (no answer within 60 s: stopped)'),
+@pytest.mark.parametrize('error', [
+    RuntimeError('Room store unavailable'),
+    OSError('Room could not read the engine store'),
 ])
-def test_anything_but_a_role_object_with_a_status_word_is_that_roles_own_plain_error(answer, needle):
-    code, payload = owner(Runner({'status': answer})).status()
-    assert code == 200
-    bad = payload['agents']['allocator']
-    assert bad['ok'] is False and 'status' not in bad and needle in bad['error'], bad
-    assert bad['error'].startswith('oc.sh standing health --json gave ')
+def test_unavailable_room_is_502_without_a_cli_fallback_or_cached_success(error):
+    reader, runner = RoomReadings(error=error), Runner()
+    sa = owner(runner, room=reader)
+    code, payload = sa.status()
+    assert code == 502 and payload['ok'] is False and 'agents' not in payload
+    assert payload['error'] == f'Room could not answer the standing roles: {error}'
+    assert sa.kept == {} and runner.calls == []
+    assert sa.status()[0] == 502 and len(reader.calls) == 2
 
 
-def test_a_role_missing_from_the_one_reading_is_that_roles_own_plain_error():
-    code, payload = owner(Runner({'status': (0, json.dumps({'allocator': ALLOCATOR}), '')})).status()
-    assert code == 200 and payload['agents']['allocator']['ok'] is True     # the role it names still reads
-    bad = payload['agents']['inbox']
-    assert bad['ok'] is False and bad['error'].startswith(
-        'oc.sh standing health --json gave no inbox reading in its health JSON (exit 0)')
+def test_status_only_exposes_the_roles_the_room_reader_returned():
+    code, payload = owner(room=RoomReadings({'allocator': ALLOCATOR})).status()
+    assert code == 200 and list(payload['agents']) == ['allocator']
+    assert payload['agents']['allocator']['status'] == ALLOCATOR
 
 
 def test_every_status_word_including_unknown_is_a_reading():
     assert 'unknown' in standing_agents.WORDS
     for word in standing_agents.WORDS:
         data = {'allocator': {**ALLOCATOR, 'status': word}, 'inbox': {**INBOX, 'status': word}}
-        reading = owner(Runner({'status': (0, json.dumps(data), '')})).status()[1]['agents']['inbox']
-        assert reading['ok'] is True and reading['exit'] == 0 and reading['status']['status'] == word
+        reading = owner(room=RoomReadings(data)).status()[1]['agents']['inbox']
+        assert reading['ok'] is True and 'exit' not in reading and reading['status']['status'] == word
+
+
+@pytest.mark.parametrize('word', (*standing_agents.WORDS, 'asleep'))
+def test_room_status_projects_health_and_holder_and_closes_the_room(monkeypatch, word):
+    import pane_room
+
+    calls, closed = [], []
+
+    class Room:
+        def health(self):
+            calls.append('health')
+            return {'data': {'roles': {'allocator': {
+                'state': word, 'reason': 'The current health reading',
+                'facts': {'last_done_at': 1700000000, 'next_due_at': 1700000060, 'open': 2},
+                'holder_exists': True, 'resumable_holder': True,
+            }}}}
+
+        def holder(self, role):
+            calls.append(role)
+            return {'data': {'number': 4, 'session': ALLOCATOR['session'], 'page': ALLOCATOR['page'],
+                             'backend': 'claude', 'phase': 'running'}}
+
+    room = Room()
+    monkeypatch.setattr(pane_room, 'open_room', lambda: room)
+    monkeypatch.setattr(pane_room, 'close_room', closed.append)
+    reading = standing_agents.room_status(('allocator',))['allocator']
+    assert calls == ['health', 'role:allocator'] and closed == [room]
+    assert reading['status'] == (word if word in standing_agents.WORDS else 'unknown')
+    assert reading['session'] == ALLOCATOR['session'] and reading['title'] == 'Allocator-004'
+    assert reading['last_wake_at'] == '2023-11-14 22:13 UTC'
+    assert reading['next_wake_at'] == '2023-11-14 22:14 UTC'
+    assert reading['holder_exists'] is True and reading['open'] == 2
 
 
 def test_a_status_reading_answers_again_for_15_s_and_refresh_reads_again():
     now, runner = [1800000000.0], Runner()
     sa = owner(runner, now)
     first = sa.status()[1]
-    assert len(runner.calls) == 1 and first['cacheHit'] is False
+    assert len(sa.room.calls) == 1 and first['cacheHit'] is False and runner.calls == []
     now[0] += 14.9
     again = sa.status()[1]
-    assert len(runner.calls) == 1 and again['cacheHit'] is True and again['agents'] == first['agents']
+    assert len(sa.room.calls) == 1 and again['cacheHit'] is True and again['agents'] == first['agents']
     assert again['servedAt'] == int(now[0] * 1000)
-    assert sa.status(refresh=True)[1]['cacheHit'] is False and len(runner.calls) == 2
+    assert sa.status(refresh=True)[1]['cacheHit'] is False and len(sa.room.calls) == 2
     now[0] += 15.0
     sa.status()
-    assert len(runner.calls) == 3
+    assert len(sa.room.calls) == 3 and runner.calls == []
 
 
 def test_a_log_window_answers_again_for_10_s_each_window_on_its_own_and_an_unusable_log_is_a_502_never_kept():
@@ -253,7 +298,7 @@ def test_status_route_answers_both_readings_unchanged(pane):
     assert payload['agents']['allocator']['status'] == ALLOCATOR and payload['agents']['inbox']['status'] == INBOX
     assert payload['cacheHit'] is False and request(pane)[2]['cacheHit'] is True
     assert request(pane, '/api/standing-agents?refresh=1')[2]['cacheHit'] is False
-    assert len(pane.standing_agents.runner.calls) == 2      # one `standing health --json` per uncached read
+    assert len(pane.standing_agents.room.calls) == 2 and pane.standing_agents.runner.calls == []
 
 
 def test_log_route_answers_the_events_unchanged_for_each_window(pane):
@@ -302,3 +347,4 @@ def test_the_production_owner_reaches_the_dispatch_with_the_real_child_runner():
     assert isinstance(server._standing, standing_agents.StandingAgents)
     assert server._standing.runner is standing_agents.run_child and server._standing.oc_sh == standing_agents.OC_SH
     assert server._standing.cwd == REPO and (REPO / 'scripts' / 'oc.sh').is_file()
+    assert server._standing.room is standing_agents.room_status
