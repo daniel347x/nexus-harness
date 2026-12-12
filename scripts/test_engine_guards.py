@@ -4193,7 +4193,7 @@ def test_w4d_handoff_facts_pointer_only_and_no_duplicate_baton_columns(tmp_path)
 
 
 def primary_subsession_contract_violations(repo: Path) -> list[str]:
-    """C23: enforce the final schema, root query isolation, composite cursor and static active-reference SQL."""
+    """C23: enforce the schema, root isolation, cursor and static SQL in both active-reference owners."""
     import sqlite3
 
     found = []
@@ -4246,14 +4246,23 @@ def primary_subsession_contract_violations(repo: Path) -> list[str]:
     if ('(int(r.get("number") or 0), str(r.get("sub_ordinal") or "")) < floor' not in text
             or '[items[-1]["number"], items[-1]["sub_ordinal"]]' not in text):
         found.append("Room.tenures: composite cursor missing")
-    active = methods.get("active_session_references")
-    if active is None:
-        found.append("Room.active_session_references: query missing")
+    active_queries = [("Room.active_session_references", methods.get("active_session_references"))]
+    references = base / "meta" / "references.py"
+    if not references.is_file():
+        found.append("meta/references.py: active-reference file missing")
     else:
+        reference_tree = ast.parse(references.read_text(encoding="utf-8"))
+        active_queries.append(("read_active_session_references", next(
+            (n for n in reference_tree.body if isinstance(n, ast.FunctionDef)
+             and n.name == "read_active_session_references"), None)))
+    for name, active in active_queries:
+        if active is None:
+            found.append(f"{name}: query missing")
+            continue
         for node in ast.walk(active):
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.search(
                     r"PRAGMA\s+(?:table_info|table_xinfo)", node.value, re.I):
-                found.append("Room.active_session_references: runtime schema probing")
+                found.append(f"{name}: runtime schema probing")
     return found
 
 
@@ -4264,7 +4273,7 @@ def test_primary_subsession_tenures_and_cursor(tmp_path):
     assert primary_subsession_contract_violations(REPO) == []
     sample = tmp_path / "sample"
     files = ("scripts/engine/seats/tenures.py", "scripts/engine/seats/handover.py",
-             "scripts/engine/seats/address.py", "scripts/engine/room.py")
+             "scripts/engine/seats/address.py", "scripts/engine/room.py", "scripts/engine/meta/references.py")
     for relative in files:
         target = sample / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -4283,10 +4292,20 @@ def test_primary_subsession_tenures_and_cursor(tmp_path):
         (files[3], "root_only=(role == \"primary\")", "ignored=(role == \"primary\")", "root-only"),
         (files[3], 'and (r.get("role") != "primary" or (r.get("sub_ordinal") or "") == "")',
          'and r.get("role") != "primary"', "Room.me"),
-        (files[3], 'for row in snap.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = \'open\'")',
-         'for row in snap.read("PRAGMA table_info(meta_legs)")', "runtime schema probing"),
-        (files[3], 'for row in snap.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = \'open\'")',
-         'for row in snap.read("PRAGMA table_xinfo(meta_legs)")', "runtime schema probing"),
+        (files[4], 'for row in snapshot.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = \'open\'")',
+         'for row in snapshot.read("PRAGMA table_info(meta_legs)")', "read_active_session_references: runtime schema probing"),
+        (files[4], 'for row in snapshot.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = \'open\'")',
+         'for row in snapshot.read("PRAGMA table_xinfo(meta_legs)")', "read_active_session_references: runtime schema probing"),
+        (files[4], 'for row in snapshot.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = \'open\'")',
+         'for row in snapshot.read("pragma TABLE_XINFO(meta_legs)")', "read_active_session_references: runtime schema probing"),
+        (files[4], "def read_active_session_references(", "def missing_active_session_references(",
+         "read_active_session_references: query missing"),
+        (files[3], "def active_session_references(self) -> dict:",
+         'def active_session_references(self) -> dict:\n        self.store.read("pragma TABLE_INFO(meta_legs)")',
+         "Room.active_session_references: runtime schema probing"),
+        (files[3], "def active_session_references(self) -> dict:",
+         'def active_session_references(self) -> dict:\n        self.store.read("pragma TABLE_XINFO(meta_legs)")',
+         "Room.active_session_references: runtime schema probing"),
     )
     for relative, old, new, expected in mutations:
         path = sample / relative
@@ -4296,3 +4315,7 @@ def test_primary_subsession_tenures_and_cursor(tmp_path):
         hits = primary_subsession_contract_violations(sample)
         assert any(expected in hit for hit in hits), (expected, hits)
         path.write_text(original, encoding="utf-8")
+    references = sample / files[4]
+    references.unlink()
+    hits = primary_subsession_contract_violations(sample)
+    assert "meta/references.py: active-reference file missing" in hits, hits

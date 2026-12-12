@@ -1500,6 +1500,64 @@ def test_stage_a_recent_managers_room_only_filtering(tmp_path: Path, monkeypatch
         thread.join(timeout=2)
 
 
+@pytest.mark.parametrize("shared_session_number", [398, 400])
+def test_recent_managers_only_root_primary_with_open_subsessions(tmp_path: Path, monkeypatch, shared_session_number):
+    """Only the root is primary; newer and conversation-less sub-sessions cannot displace its tenure."""
+    from engine.meta import index as meta_index
+    from engine.seats import roles as seat_roles, tenures as seat_tenures
+    from engine.store import Store, default_path
+    from marks_bridge import read_recent_managers
+
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
+    engine_db = default_path()
+    root_sid = "cc-11111111-1111-1111-1111-111111111111"
+    sub_sid = "cc-22222222-2222-2222-2222-222222222222"
+    now_s = time.time()
+    with Store.open(engine_db) as store:
+        meta_index.ensure(store)
+        rset = seat_roles.load()
+        root = seat_tenures.bind(store, rset, scope="", role="primary", to=root_sid, number=399,
+                                title="Manager-Session-399", now=now_s - 100)
+        sub = seat_tenures.bind(store, rset, scope="", role="primary", to=sub_sid, number=399,
+                               sub_ordinal="a", title="Manager-Session-399-a",
+                               source="workflowy_adopted", now=now_s - 5)
+        unattached = seat_tenures.bind(store, rset, scope="", role="primary", to=None, number=399,
+                                      sub_ordinal="b", title="Manager-Session-399-b",
+                                      source="workflowy_adopted", now=now_s - 3)
+        # Exercise merging a shared session both before and after the root in Room's composite order.
+        shared = seat_tenures.bind(store, rset, scope="", role="primary", to=root_sid,
+                                  number=shared_session_number, sub_ordinal="c",
+                                  title=f"Manager-Session-{shared_session_number}-c",
+                                  source="workflowy_adopted", now=now_s - 2)
+        assert root.sub_ordinal == "" and unattached.session is None
+        assert all(tenure.open for tenure in (root, sub, unattached, shared))
+        with store.write("meta") as tx:
+            meta_index.set_cursor(tx, "claude", "1", now=now_s)
+            meta_index.put_sessions(tx, [
+                {"id": sid, "backend": "claude", "kind": "manager", "role": "Manager",
+                 "title": title, "state": "open", "phase": "done", "created": now_s - age,
+                 "recency": now_s - age, "updated_at": now_s,
+                 "facts": {"card1": {"format": "card/1", "runtime": "claude",
+                                     "process": {"state": "alive"}, "turn": {"state": "idle"}}}}
+                for sid, title, age in ((root_sid, "Raw root Manager", 80), (sub_sid, "Raw sub-session", 1))
+            ])
+
+    answer = read_recent_managers(engine_db, session_names={})
+    assert answer["available"] is True
+    managers = answer["managers"]
+    assert [row["id"] for row in managers] == [root_sid, sub_sid]
+    assert [row["id"] for row in managers if row["is_primary"]] == [root_sid]
+    root_entry, sub_entry = managers
+    assert root_entry["is_primary"] is True
+    assert sub_entry["is_primary"] is False
+    assert sub_entry["recency"] > root_entry["recency"]
+    fields = ("tenure_state", "tenure_number", "tenure_title", "started_at", "ended_at")
+    assert tuple(root_entry[key] for key in fields) == ("open", root.number, root.title, root.started_at, None)
+    assert tuple(sub_entry[key] for key in fields) == ("open", sub.number, sub.title, sub.started_at, None)
+    assert root_entry["display_name"] == root.title
+    assert sub_entry["display_name"] == sub.title
+
+
 def test_stage_a_unified_rounds_notes_tags_decisions_and_ui_wiring(tmp_path: Path, monkeypatch):
     """Part A2: Unified V2 Rounds + Starred (/api/v2/rounds?scope=conversation|all,
     POST /api/v2/marks kind=note via MarkStore, GET /api/v2/decisions via Room.cards + Room.decisions),

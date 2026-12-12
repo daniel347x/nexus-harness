@@ -610,7 +610,7 @@ def read_session_room_info(
 #   id=opc-v2@read_recent_managers,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Reads the most recent Manager sessions with legitimate canonical Room states (starting, open, closed; ended and unknown excluded) strictly through Room.tenures("primary"), Room.sessions(kind="manager"), and Room.marks(kind="name") via engine.store.default_path(), closing Room in finally for 0 idle FDs.,
+#   comment=Reads legitimate recent Managers strictly through Room tenures, sessions and name marks; only the open root tenure is primary, session-backed sub-sessions retain their own tenure fields without replacing root fields, and conversation-less sub-sessions are skipped. Closes owned Room in finally for 0 idle FDs.,
 # ]
 def read_recent_managers(
     engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB,
@@ -619,7 +619,7 @@ def read_recent_managers(
     session_names: dict[str, dict[str, Any]] | None = None,
     limit: int = 12,
 ) -> dict[str, Any]:
-    """Read bounded recent Managers strictly through Room, keeping only legitimate available states."""
+    """Read legitimate recent Managers through Room, prioritizing only the open root primary tenure."""
     cap = max(1, min(int(limit), 30))
     own_room = room is None
     if own_room:
@@ -684,7 +684,7 @@ def read_recent_managers(
             continue
         started = float(trow["started_at"]) if isinstance(trow.get("started_at"), (int, float)) else 0.0
         ended = float(trow["ended_at"]) if isinstance(trow.get("ended_at"), (int, float)) else None
-        is_primary = str(trow.get("tenure_state") or "") == "open"
+        is_primary = str(trow.get("tenure_state") or "") == "open" and (trow.get("sub_ordinal") or "") == ""
         entry = by_sid.get(sid)
         if entry is None:
             entry = {
