@@ -31,6 +31,7 @@ from .policy import _extract_block_status, resolve_policy_docs
 import oc_common
 import oc_seal
 import published_source
+import workflowy_read
 
 
 SAMPLE_SWARM_HANDLE = "[ap:SWSMP1]"          # the mandatory company_restricted seed: never skipped, never defaulted
@@ -486,14 +487,20 @@ def _baseline(source) -> dict[str, list[Any]]:
 
 
 def _active(store, row: Mapping[str, Any]) -> bool:
-    """Whether a program is active: Sample Swarm always, a non-inactive status, or a leg/tenure still open."""
+    """Whether a program is active: Sample Swarm always; never one archived out of Workflowy; else a non-inactive
+    status, or a leg or Conductor tenure still open (an ended tenure does not count)."""
     handle = row["handle"]
     if handle == SAMPLE_SWARM_HANDLE:
         return True
+    # Stopgap (Dan, 12-12): the archive banner stored as the program's name is the only archived-out-of-Workflowy
+    # signal meta_programs carries today. Prose must not define state: a typed archived fact replaces this test.
+    if workflowy_read.is_archive_banner(str(row.get("name") or "")):
+        return False
     if str(row.get("status") or "") not in INACTIVE_STATUSES:
         return True
     open_legs = [leg for leg in index.legs(store, handle) if leg.get("status") in OPEN_LEG_STATUSES]
-    return bool(open_legs or index.tenures_for(store, handle))
+    open_tenures = [t for t in index.tenures_for(store, handle) if t.get("tenure_state") == "open"]
+    return bool(open_legs or open_tenures)
 
 
 def _closed_legs(store, handle: str, *, meta, now: float) -> list[dict[str, Any]]:
