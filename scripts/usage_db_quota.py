@@ -109,6 +109,7 @@ from typing import Any
 
 from allocator_providers import load_provider_data, normalize_window_identity
 from usage_db_prices import PEAK_CLOCKS, peak_clock
+from usage_db_store import classify_quota_window
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 OC_SH = SCRIPT_DIR / "oc.sh"
@@ -152,7 +153,13 @@ CREATE TABLE IF NOT EXISTS quota_readings (
     age_seconds REAL,
     status TEXT,
     source TEXT,
-    raw TEXT
+    raw TEXT,
+    meter_kind TEXT CHECK(meter_kind IS NULL OR meter_kind IN ('window','balance')),
+    window_kind TEXT,
+    parent_window TEXT,
+    rollup_kind TEXT CHECK(rollup_kind IS NULL OR rollup_kind IN ('general','model_scoped','product_alias','balance')),
+    window_scope_model TEXT,
+    budget_period_kind TEXT CHECK(budget_period_kind IS NULL OR budget_period_kind IN ('5h','daily','weekly','monthly','lifetime','unknown'))
 );
 CREATE INDEX IF NOT EXISTS quota_window_time
     ON quota_readings (provider, account, window, observed_at);
@@ -395,12 +402,12 @@ def _connect(db: Any) -> tuple[sqlite3.Connection, bool]:
         return db, False
     if isinstance(db, str) and db == ":memory:":
         conn = sqlite3.connect(":memory:")
-        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA busy_timeout=60000")
         return conn, True
     path = Path(db).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))
-    conn.execute("PRAGMA busy_timeout=10000")
+    conn.execute("PRAGMA busy_timeout=60000")
     try:
         conn.execute("PRAGMA journal_mode=WAL")
     except sqlite3.DatabaseError:
@@ -481,6 +488,8 @@ def _row(*, provider: str, account: str, window: str, unit: str, used: float | N
         "source": source,
         "sampled_at": sampled_at,
         "raw": raw,
+        # The v6 typed reading: the same classifier the migration backfill uses, never a caller's own slicing.
+        **classify_quota_window(provider, window, raw),
     }
 
 
@@ -488,7 +497,7 @@ def _row(*, provider: str, account: str, window: str, unit: str, used: float | N
 #   id=usage-db-quota@rows_from_reading,
 #   slice_labels=opc-basic,opc-neon-usage,opc-usage-store,
 #   kind=ast,
-#   comment=Serialize normalized readings with original clocks and typed Neon provenance; skip signed-out Neon projections (never a reading) and exclude local-only validation_url from persisted quota_readings rows.,
+#   comment=Serialize normalized readings with original clocks and typed Neon provenance, every row carrying its v6 typed window reading (meter kind, window kind, parent window, rollup kind, scoped model, budget period) from the store's one classifier; skip signed-out Neon projections (never a reading) and exclude local-only validation_url from persisted quota_readings rows.,
 # ]
 def _rows_from_reading(reading: dict, source: str, sampled_at: float | None = None, *,
                        account_override: str | None = None, binding: str | None = None,
@@ -916,6 +925,16 @@ def _persist(conn: sqlite3.Connection, rows: list[dict], default_sampled_at: flo
     sources: dict[str, int] = {}
     accounts: set[str] = set()
     now = time.time()
+    # A pre-v6 store (never migrated) keeps the original 16 columns; a v6 store also takes the typed reading.
+    have = {r[1] for r in conn.execute("PRAGMA table_info(quota_readings)")}
+    typed = tuple(name for name in ("meter_kind", "window_kind", "parent_window", "rollup_kind",
+                                    "window_scope_model", "budget_period_kind") if name in have)
+    base_columns = ("id", "sampled_at", "observed_at", "provider", "account", "window", "unit", "used",
+                    "limit_value", "remaining", "used_percent", "resets_at", "age_seconds", "status",
+                    "source", "raw")
+    columns = base_columns + typed
+    insert_sql = (f"INSERT OR IGNORE INTO quota_readings ({', '.join(columns)}) "
+                  f"VALUES ({', '.join('?' for _ in columns)})")
     for row in rows:
         provider = str(row.get("provider") or "unknown")
         account = str(row.get("account") or "unknown")
@@ -942,15 +961,10 @@ def _persist(conn: sqlite3.Connection, rows: list[dict], default_sampled_at: flo
         if provider == "claude" and (raw.get("account") or {}).get("binding") == "annual OAuth (exact generation revision)":
             content["credential_binding"] = raw.get("credential_binding")
         reading_id = _reading_id(provider, account, window, observed_at, content)
-        cursor = conn.execute(
-            "INSERT OR IGNORE INTO quota_readings "
-            "(id, sampled_at, observed_at, provider, account, window, unit, used, limit_value, "
-            " remaining, used_percent, resets_at, age_seconds, status, source, raw) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (reading_id, sampled_at, observed_at, provider, account, window, unit, used,
-             limit_value, remaining, used_percent, resets_at, _num(row.get("age_seconds")),
-             status, source, _dump(row.get("raw") or {})),
-        )
+        values = (reading_id, sampled_at, observed_at, provider, account, window, unit, used,
+                  limit_value, remaining, used_percent, resets_at, _num(row.get("age_seconds")),
+                  status, source, _dump(row.get("raw") or {}))
+        cursor = conn.execute(insert_sql, values + tuple(row.get(name) for name in typed))
         if cursor.rowcount:
             inserted += 1
         else:
@@ -1511,6 +1525,20 @@ def _balance_rates(segment: list[tuple[float, float]], now: float) -> dict:
     return {"burn_per_day": rates, "estimated": False}
 
 
+def _stored_typing(conn: sqlite3.Connection, provider: str, account: str, window: str,
+                   since: float, cut: str, cut_args: tuple) -> dict:
+    """A row group's typed reading from its newest stored raw envelope through the store's one classifier (the
+    fallback for a row written before the typed columns, or by a fixture that bypasses _persist)."""
+    row = conn.execute(
+        "SELECT raw FROM quota_readings WHERE provider=? AND account=? AND window=? AND observed_at>=?" + cut + " "
+        "ORDER BY observed_at DESC LIMIT 1", (provider, account, window, since) + cut_args).fetchone()
+    try:
+        raw = json.loads(row[0] or "{}") if row is not None else {}
+    except ValueError:
+        raw = {}
+    return classify_quota_window(provider, window, raw if isinstance(raw, dict) else {})
+
+
 def _balance_last_segment(conn: sqlite3.Connection, provider: str, account: str, balance_id: str,
                           since: float, until: float | None = None, *, memo: bool = True,
                           ) -> list[tuple[float, float]]:
@@ -1684,7 +1712,7 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
 #   id=usage-db@pace_report,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Reads the 40-day windows and balances series through the process-local connection memo (a caller-supplied, never-written connection only) — exact remembered rows re-filtered for sliding now and a historical until — with exact stale token estimates through the totals seam and typed Neon provenance. A replay keeps its moment cut and never promotes an estimate to an independent meter.,
+#   comment=Reads the 40-day windows and balances series through the process-local connection memo (a caller-supplied, never-written connection only) — exact remembered rows re-filtered for sliding now and a historical until — with exact stale token estimates through the totals seam and typed Neon provenance. A balance is read from the typed meter_kind (or a pre-v6 row's raw envelope), never the window's string prefix; a replay keeps its moment cut and never promotes an estimate to an independent meter.,
 # ]
 def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None,
                 until: float | None = None, *, read_only: bool = False) -> list[dict]:
@@ -1707,20 +1735,35 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
     conn, owns = _connect(db)
     try:
         if not read_only:
+            # A query_only connection may be a chmod 0444 file: it can never take a CREATE, so skip schema setup.
+            read_only = read_only or conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        if not read_only:
             _ensure_schema(conn)
         use_memo = not owns          # a connection opened and closed here can never be reused
         since = now - PACE_SERIES_DAYS * 86400
         cut, cut_args = _until_clause("observed_at", until)
+        has_v6 = "meter_kind" in {r[1] for r in conn.execute("PRAGMA table_info(quota_readings)")}
+        columns = ("provider, account, window, max(meter_kind) AS meter_kind, max(window_kind) AS window_kind"
+                   if has_v6 else "provider, account, window")
         groups = conn.execute(
-            "SELECT provider, account, window FROM quota_readings WHERE observed_at>=?" + cut + " "
+            f"SELECT {columns} FROM quota_readings WHERE observed_at>=?" + cut + " "
             "GROUP BY provider, account, window ORDER BY provider, account, window",
             (since,) + cut_args).fetchall()
         rows = []
-        for provider, account, window in groups:
-            provider, account, window = str(provider), str(account), str(window)
+        for group in groups:
+            provider, account, window = str(group[0]), str(group[1]), str(group[2])
+            meter_kind = group[3] if has_v6 else None
+            window_kind = group[4] if has_v6 else None
             peak = peak_clock(provider, now) if provider in PEAK_CLOCKS else None
-            if window.startswith("balance:"):
-                segment = _balance_last_segment(conn, provider, account, window[len("balance:"):],
+            if meter_kind in ("balance", "window"):
+                balance, balance_id = meter_kind == "balance", (window_kind or "")
+            else:
+                # Untyped rows (written before the typed columns, or by a fixture): the store's one classifier.
+                typed = _stored_typing(conn, provider, account, window, since, cut, cut_args)
+                balance, balance_id = typed["meter_kind"] == "balance", typed["window_kind"]
+            if balance:
+                balance_id = balance_id or window.partition(":")[2] or "balance"
+                segment = _balance_last_segment(conn, provider, account, balance_id,
                                                 since, until, memo=use_memo)
                 if not segment:
                     continue

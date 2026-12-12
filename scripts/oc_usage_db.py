@@ -36,7 +36,8 @@ import sqlite3
 import sys
 import time
 
-from usage_db_store import DEFAULT_DB, connect, fold_skip_counts, state_get, state_put, update_session_bounds
+from usage_db_store import (DEFAULT_DB, connect, fold_skip_counts, migrate_v6, state_get, state_put,
+                            update_session_bounds)
 from usage_db_login import BUILD_KEY
 from usage_db_sources import (OC_DB, HOST_DB, TAP, BILLING, NOT_PERSISTED, open_source, classify_sessions,
                               ingest_opencode, ingest_tap, ingest_billing, retire_tap_files, retire_legacy_tap)
@@ -61,7 +62,7 @@ def stamp(value, now):
 #   id=usage-db@build,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=The ledger's one build loads a gap-complete interval under its CLI lock, preserves folded prefixes and records skips. Committed offsets authorize seven-day tap deletion; the final daily horizon step folds sessions atomically and waits for the App's reader commit only on its first live pass.,
+#   comment=The ledger's one build applies the atomic v6 migration first, then loads a gap-complete interval under its CLI lock, preserves folded prefixes and records skips. Single-account pools are labelled from the one provider table, committed offsets authorize seven-day tap deletion, and the final daily horizon step folds sessions atomically and waits for the App's reader commit only on its first live pass.,
 # ]
 def build(db, args, since, until):
     """Build telemetry and its writer skip receipt, then publish the existing evidence cutoff in one commit."""
@@ -72,6 +73,7 @@ def build(db, args, since, until):
     from usage_db_phases import stamp_phases
     from usage_db_quota import import_history, sample
     from usage_db_turns import ingest_turns, reclass
+    migrate_v6(db)          # the additive v6 schema and its one-time backfill, atomic, before any row lands
     started = time.time()
     skipped_before = fold_skip_counts(db)
     requested_since = since
@@ -108,8 +110,14 @@ def build(db, args, since, until):
     receipt["billing"] = ingest_billing(db, args.billing, since, until)
     receipt["refusals"] = ingest_refusals(db, args.proxy_log, args.guard_journal, args.opencode_db, since, until)
     receipt["phases"] = stamp_phases(db, since, until, args.opencode_db, args.host_db)
-    # Single subscription routes identify their pool.
-    db.execute("UPDATE calls SET billing_account='main',billing_evidence='Single Coding Plan provider route' WHERE provider IN ('zai-coding-plan','kimi-code-plan-global') AND billing_account IS NULL")
+    # Single subscription routes identify their pool, from the one provider table (never a provider list here).
+    from allocator_providers import normalize_billing_account, single_account_map
+    for plan_provider, default_account in single_account_map().items():
+        plan_billing_provider, plan_label, plan_kind = normalize_billing_account(plan_provider, default_account)
+        db.execute(
+            "UPDATE calls SET billing_account=?,billing_provider=?,billing_account_label=?,billing_account_kind=?,"
+            "billing_evidence='Single Coding Plan provider route' WHERE provider=? AND billing_account IS NULL",
+            (plan_label, plan_billing_provider, plan_label, plan_kind, plan_provider))
     db.execute("UPDATE calls SET billing_evidence=? WHERE source='opencode' AND billing_account IS NULL AND billing_evidence IS NULL",
                (NOT_PERSISTED,))
     update_session_bounds(db)
@@ -310,7 +318,7 @@ EXIT_LOCKED = 75
 #   id=usage-db@main,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=The usage CLI shares one per-ledger lock between builds and applied horizon passes; horizon defaults to a read-only mode=ro plan while report/rates/speed/pace/query open via connect(), and retire_tap is an explicit activation act. Committed builds keep the nonfatal meter coverage alert and SQLite lock errors keep exit 75.,
+#   comment=The usage CLI shares one per-ledger lock between builds and applied horizon passes; horizon defaults to a read-only plan and report/rates/speed/pace (with lines --dry-run) open through the read-only seam that runs no DDL and no migration, while query and the other write commands open writable and retire_tap is an explicit activation act. Committed builds keep the nonfatal meter coverage alert and SQLite lock errors keep exit 75.,
 # ]
 def main(argv=None):
     """Dispatch ledger commands, including explicit tap retirement, and check coverage after committed builds."""
@@ -397,11 +405,14 @@ def main(argv=None):
     try:
         if args.command == "horizon" and not args.apply:
             from usage_db_horizon import fold
-            with sqlite3.connect(args.db.expanduser().resolve().as_uri() + "?mode=ro", uri=True, timeout=60) as db:
-                db.row_factory = sqlite3.Row
+            with connect(args.db, readonly=True) as db:
                 print(json.dumps(fold(db), indent=2))
             return 0
-        with connect(args.db) as db:
+        # A read-only command opens the ledger through the read-only seam: no DDL, no migration, safe on a 0444 file.
+        read_only = ((args.command in ("report", "rates", "speed", "pace")
+                      or (args.command == "lines" and args.dry_run))
+                     and args.db.expanduser().exists())   # a missing ledger is still created, as before
+        with (connect(args.db, readonly=True) if read_only else connect(args.db)) as db:
             if args.command == "horizon":
                 from usage_db_horizon import build_lock, fold
                 with build_lock(args.db):
