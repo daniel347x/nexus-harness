@@ -1,8 +1,15 @@
-"""Check the shared quick doctrine and its generated Manager agent stay aligned."""
+"""Check the shared quick doctrine and its catalog-rendered Manager agent stay aligned."""
 
 from pathlib import Path
 
-import build_manager_quick_agent as generator
+import agent_catalog
+
+SOURCE = Path(agent_catalog.EXTERNAL_QUICK_WORKER_DOCTRINE)
+PREAMBLE = agent_catalog.REPO_ROOT / "agents" / "prompts" / "overlays" / "opencode_manager_quick_preamble.md"
+
+
+def preamble_text() -> str:
+    return PREAMBLE.read_text(encoding="utf-8")
 
 
 def section_three(text: str) -> str:
@@ -12,7 +19,7 @@ def section_three(text: str) -> str:
 
 
 def test_quick_workers_and_helpers_share_all_four_level_definitions():
-    text = generator.SOURCE.read_text(encoding="utf-8")
+    text = SOURCE.read_text(encoding="utf-8")
     section = section_three(text)
     for definition in (
         "**1** = render the map",
@@ -27,7 +34,7 @@ def test_quick_workers_and_helpers_share_all_four_level_definitions():
 
 
 def test_explicit_levels_replace_discovery_defaults_without_waiving_safety():
-    section = section_three(generator.SOURCE.read_text(encoding="utf-8"))
+    section = section_three(SOURCE.read_text(encoding="utf-8"))
     for rule in (
         "Level 1 is always read",
         "Listed levels are assigned; unlisted levels are available when needed",
@@ -43,7 +50,7 @@ def test_explicit_levels_replace_discovery_defaults_without_waiving_safety():
 
 
 def test_first_message_maps_and_configured_location_fallback_share_the_render_instruction():
-    section = section_three(generator.SOURCE.read_text(encoding="utf-8"))
+    section = section_three(SOURCE.read_text(encoding="utf-8"))
     for rule in (
         "If your first message or prompt hands you a **Project Map**",
         "render it in full before you act",
@@ -56,22 +63,17 @@ def test_first_message_maps_and_configured_location_fallback_share_the_render_in
         assert rule in section
 
 
-def test_committed_manager_agent_contains_the_exact_shared_doctrine():
-    source = generator.SOURCE.read_text(encoding="utf-8")
-    assert generator.TARGET.read_text(encoding="utf-8") == (
-        generator.HEADER + generator.PREAMBLE + source
-    )
+def test_catalog_manager_body_contains_the_exact_shared_doctrine():
+    body, _, source = agent_catalog.agent_body_text("manager-quick")
+    assert body == preamble_text() + SOURCE.read_text(encoding="utf-8")
+    assert source == SOURCE
 
 
-def test_generation_is_verbatim_and_idempotent(tmp_path: Path, monkeypatch):
-    source_text = generator.SOURCE.read_text(encoding="utf-8")
-    source = tmp_path / "AGENTS.md"
-    target = tmp_path / "manager-quick.md"
-    source.write_text(source_text, encoding="utf-8")
-    monkeypatch.setattr(generator, "SOURCE", source)
-    monkeypatch.setattr(generator, "TARGET", target)
-    assert generator.build() is True
-    assert target.read_text(encoding="utf-8") == (
-        generator.HEADER + generator.PREAMBLE + source_text
-    )
-    assert generator.build() is False
+def test_catalog_rendering_is_verbatim_and_idempotent(tmp_path: Path):
+    source_text = SOURCE.read_text(encoding="utf-8")
+    fixture = tmp_path / "AGENTS.md"
+    fixture.write_text(source_text, encoding="utf-8")
+    assert agent_catalog.agent_body_text("manager-quick", source_override=fixture)[0] == (
+        preamble_text() + source_text)
+    first = agent_catalog.render_opencode_agent_md("manager-quick", source_override=fixture)
+    assert agent_catalog.render_opencode_agent_md("manager-quick", source_override=fixture) == first

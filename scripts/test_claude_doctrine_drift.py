@@ -1,8 +1,8 @@
 """Doctrine drift fails HERE, at edit time, never at launch (Dan, Manager-Session-185).
 
 The Claude composers adapt four doctrine files by exact-anchor overrides: quick-worker/AGENTS.md (quick workers and
-helpers), agents/AGENTS.md (dispatched seats and the Conductor), agents/agent/conductor.md and
-agents/agent/manager.md. A launch never refuses when an edit rewords an anchor: the composer skips that one override
+helpers), agents/AGENTS.md (dispatched seats and the Conductor), agents/prompts/conductor.md and
+agents/prompts/manager.md. A launch never refuses when an edit rewords an anchor: the composer skips that one override
 with a loud DOCTRINE DRIFT warning and the prompt carries the passage in its OpenCode wording. This test is where the
 person editing a doctrine sees it: it composes every real prompt and fails, naming each drifted override, until the
 anchor in scripts/claude_headless/seat_prompt.py (or manager.py) follows the new wording.
@@ -57,9 +57,9 @@ def drift_of(composed: dict) -> list[str]:
 
 @pytest.mark.parametrize("compose", [
     pytest.param(lambda: sp.compose_cast_worker_prompt("opus55"), id="dispatched seat: agents/AGENTS.md"),
-    pytest.param(sp.compose_conductor_prompt, id="conductor: agents/agent/conductor.md + agents/AGENTS.md"),
-    pytest.param(sp.compose_agy_conductor_prompt, id="antigravity conductor: agents/agent/conductor.md + agents/AGENTS.md"),
-    pytest.param(manager.compose_manager_prompt, id="manager: agents/agent/manager.md"),
+    pytest.param(sp.compose_conductor_prompt, id="conductor: agents/prompts/conductor.md + agents/AGENTS.md"),
+    pytest.param(sp.compose_agy_conductor_prompt, id="antigravity conductor: agents/prompts/conductor.md + agents/AGENTS.md"),
+    pytest.param(manager.compose_manager_prompt, id="manager: agents/prompts/manager.md"),
 ])
 def test_no_doctrine_drift_in_this_repository(compose):
     drift = drift_of(compose())

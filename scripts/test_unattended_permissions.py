@@ -4,9 +4,13 @@ No live server, credentials, model calls or SSH execution. Last matching rule wi
 (core/src/permission.ts); document permissions precede agent rules, then session rules.
 """
 import json
+import sys
 from pathlib import Path
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_catalog  # noqa: E402
 
 from test_agent_files import frontmatter
 
@@ -22,6 +26,12 @@ def effect(action, *rulesets):
                  if r["resource"] == "*" and r["action"] in ("*", action)), "ask")
 
 
+def rendered_rules(name):
+    """The permission rules OpenCode receives for one catalog-rendered OpenCode agent."""
+    text = agent_catalog.render_opencode_agent_md(name).decode("utf-8")
+    return yaml.safe_load(frontmatter(text)).get("permissions") or []
+
+
 def test_host_baseline_is_explicit_and_questions_cannot_wait():
     assert CONFIG["permissions"] == [
         {"action": "*", "resource": "*", "effect": "allow"},
@@ -33,24 +43,23 @@ def test_host_baseline_is_explicit_and_questions_cannot_wait():
     assert effect("question", CONFIG["permissions"]) == "deny"
 
 
-def test_every_role_restriction_survives_global_allow():
+def test_every_opencode_role_restriction_survives_global_allow():
     workers = 0
-    for path in sorted((REPO / "agents/agent").glob("*.md")):
-        agent = yaml.safe_load(frontmatter(path.read_text()))
-        rules = agent.get("permissions", [])
+    for spec in agent_catalog.opencode_agents():
+        rules = rendered_rules(spec.name)
         for r in rules:
             if r["effect"] == "deny" and r["resource"] == "*":
-                assert effect(r["action"], CONFIG["permissions"], rules) == "deny", path.name
-        assert effect("question", CONFIG["permissions"], rules) == "deny", path.name
-        assert effect("shell", CONFIG["permissions"], rules) == "allow", path.name
-        assert effect("ssh-gpu1_run-command", CONFIG["permissions"], rules) == "allow", path.name
+                assert effect(r["action"], CONFIG["permissions"], rules) == "deny", spec.name
+        assert effect("question", CONFIG["permissions"], rules) == "deny", spec.name
+        assert effect("shell", CONFIG["permissions"], rules) == "allow", spec.name
+        assert effect("ssh-gpu1_run-command", CONFIG["permissions"], rules) == "allow", spec.name
         for action in ("edit", "write", "patch", "webfetch", "websearch"):
-            assert effect(action, CONFIG["permissions"], rules) == "allow", (path.name, action)
-        if agent["mode"] == "subagent":
+            assert effect(action, CONFIG["permissions"], rules) == "allow", (spec.name, action)
+        if spec.mode == "subagent":
             workers += 1
             for action in ("subagent", "execute", "question", "skill"):
-                assert effect(action, CONFIG["permissions"], rules) == "deny", path.name
-        if path.stem == "conductor":   # never a subagent inside a program: workers start by oc_seat.sh
+                assert effect(action, CONFIG["permissions"], rules) == "deny", spec.name
+        if spec.name == "conductor":   # never a subagent inside a program: workers start by oc_seat.sh
             assert effect("subagent", CONFIG["permissions"], rules) == "deny"
     assert workers
 

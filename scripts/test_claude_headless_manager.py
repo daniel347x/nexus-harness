@@ -35,10 +35,6 @@ def private_latest_prompt(tmp_path, monkeypatch):
     monkeypatch.setattr(manager, 'latest_prompt_path', lambda: tmp_path / 'latest.md')
 
 
-def strip_frontmatter(text: str) -> str:
-    return re.sub(r"\A---\r?\n.*?\r?\n---\r?\n", "", text, count=1, flags=re.S)
-
-
 def composed() -> dict:
     return manager.compose_manager_prompt()
 
@@ -274,7 +270,7 @@ def test_fresh_launch_publishes_exact_prompt_before_host_write(tmp_path, fake_ho
 
 
 def test_composition_is_the_source_body_with_only_the_declared_overrides():
-    body = strip_frontmatter(SOURCE.read_text(encoding="utf-8"))
+    body = SOURCE.read_text(encoding="utf-8")
     expected = body
     for name, anchor, replacement in manager.BODY_OVERRIDES:
         assert expected.count(anchor) == 1, name
@@ -380,11 +376,11 @@ def test_source_drift_composes_anyway_with_a_loud_warning(tmp_path, monkeypatch)
         manager.compose_manager_prompt(strict=True)
 
 
-def test_source_without_frontmatter_is_refused(tmp_path, monkeypatch):
+def test_an_empty_or_whitespace_source_is_refused(tmp_path, monkeypatch):
     fake = tmp_path / "manager.md"
-    fake.write_text("# BODY\n", encoding="utf-8")
+    fake.write_text("  \n\t\n", encoding="utf-8")
     monkeypatch.setattr(manager, "MANAGER_PATH", fake)
-    with pytest.raises(ValueError, match="frontmatter"):
+    with pytest.raises(ValueError, match="empty"):
         manager.compose_manager_prompt()
 
 

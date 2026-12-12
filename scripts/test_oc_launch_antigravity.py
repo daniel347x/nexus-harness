@@ -410,7 +410,7 @@ def test_b1_agy_conductor_prompt_composes_strictly_with_doctrine_and_persona_ove
     assert composed == via_agy
     assert composed["kind"] == "agy-conductor"
     assert composed["agent"] == "conductor"
-    assert composed["doctrine_source"].endswith("agents/agent/conductor.md")
+    assert composed["doctrine_source"].endswith("agents/prompts/conductor.md")
     assert Path(composed["doctrine_source"]).is_file()
     assert not composed["warnings"]
     assert not composed["drifted"]

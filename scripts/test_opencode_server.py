@@ -23,8 +23,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import opencode_server as s  # noqa: E402
-import build_manager_gpt_agent  # noqa: E402
-import build_manager_quick_agent  # noqa: E402
+import agent_catalog  # noqa: E402
 import memory_cap_host  # noqa: E402
 import oc_restart  # noqa: E402
 import service_env as service_env_module  # noqa: E402
@@ -34,6 +33,12 @@ EMPTY_BUILD = service_env_module.Built(env={}, record={
     'fallback': False, 'path_skipped': []})
 BUILT_RECORD = {'service': 'opencode', 'inventory': '3f9a1c0b7e21', 'manager': ['HOME', 'PATH'],
                 'starter': ['TERM'], 'built': ['PATH'], 'set': [], 'fallback': False, 'path_skipped': []}
+
+
+def fixture_agent(name, body='fixture body'):
+    """One catalog-rendered agent's bytes, in the managed header shape OpenCode installs."""
+    return (agent_catalog.MANAGED_AGENT_HEADER
+            + f"description: '{name} fixture'\nmode: subagent\n---\n{body}\n").encode('utf-8')
 
 
 def test_stopped_store_maintenance_removes_snapshots_and_compacts_without_changing_session_rows(tmp_path, monkeypatch):
@@ -174,7 +179,6 @@ class InstallTests(unittest.TestCase):
             with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', installed), \
                  patch.object(s.tempfile, 'mkdtemp', return_value=str(staged)), \
                  patch.object(s, 'rendered_agent_bytes', return_value={}), \
-                 patch.object(s, 'opencode_agent_files', return_value=[]), patch.object(s, 'claude_only_agent_files', return_value=[]), \
                  patch.object(s.subprocess, 'run', side_effect=inspect), patch.object(s.subprocess, 'Popen') as popen:
                 self.assertIn('port', s.probe_candidate_config())
                 popen.assert_not_called()
@@ -183,11 +187,10 @@ class InstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             repo, home, user = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user')
             user.mkdir()
-            for d in ('config', 'agents/agent', 'plugins'):
+            for d in ('config', 'agents', 'plugins'):
                 (repo / d).mkdir(parents=True)
             (repo / 'config/opencode.json').write_text('{"new": true}')
             (repo / 'agents/AGENTS.md').write_text('prompt')
-            (repo / 'agents/agent/a1.md').write_text('---\nmodel: p/m#high\n---\n')
             (repo / 'plugins/index.ts').write_text('export default {}')
             (home / 'plugins').mkdir(parents=True)
             (home / 'opencode.json').write_text('{"old": true}')
@@ -195,10 +198,11 @@ class InstallTests(unittest.TestCase):
             (home / 'plugins/openai-usage-tap.ts').write_text('legacy companion copy')
             (home / 'AGENTS.md').write_text('old global prompt')
             with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user), \
-                 patch.object(build_manager_quick_agent, 'render', return_value='---\nmodel: p/q\n---\nquick'), \
-                 patch.object(build_manager_gpt_agent, 'render', return_value='---\nmodel: p/g\n---\ngpt'):
-                self.assertTrue(s.install_files())
-                self.assertFalse(s.install_files())                  # a second run changes nothing
+                 patch.object(s, 'rendered_agent_bytes', return_value={'a1.md': fixture_agent('a1')}):
+                self.assertTrue(s.install_files())          # the opencode.json changed
+                self.assertFalse(s.install_files())         # a second run changes nothing
+                (home / 'agents/a1.md').unlink()
+                self.assertFalse(s.install_files())         # agents are written, but the return is config_changed only
             installed_cfg = json.loads((home / 'opencode.json').read_text(encoding='utf-8'))
             self.assertTrue(installed_cfg['new'])
             self.assertEqual(installed_cfg['plugins'], [str((repo / 'plugins').resolve())])
@@ -211,29 +215,46 @@ class InstallTests(unittest.TestCase):
             self.assertFalse((home / 'plugins/openai-usage-tap.ts').exists())               # legacy companion removed
             self.assertFalse((home / 'plugins/index.ts').exists())                          # never copied
             self.assertFalse((home / 'companion-install.json').exists())                    # zero sidecar manifest
+            self.assertEqual([p.name for p in (home / 'agents').iterdir() if p.name.startswith('.')], [],
+                             'atomic writes must leave no temporary file behind')
 
-    def test_claude_code_only_agent_files_are_never_installed_and_an_installed_copy_is_removed(self):
-        """D6: an agent file marked `backend: claude-code` exists only in Claude Code, so OpenCode can never bill the
-        Anthropic API for it; the config check does not expect it either."""
+    def test_d6_excluded_agents_are_never_installed_and_a_stale_copy_is_removed(self):
+        """D6: an agent registered for Claude Code or Antigravity exists only in its native runtime, so OpenCode can
+        never bill the Anthropic API or launch a foreign host for it. The projections are catalog names, and an
+        installed copy is removed by name even without the managed header."""
+        claude_name = agent_catalog.claude_only_agents()[0].name
+        agy_name = agent_catalog.antigravity_agents()[0].name
         with tempfile.TemporaryDirectory() as temp:
             repo, home, user = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user')
             user.mkdir()
-            for d in ('config', 'agents/agent', 'plugins'):
+            for d in ('config', 'plugins'):
                 (repo / d).mkdir(parents=True)
             (repo / 'config/opencode.json').write_text('{}')
-            (repo / 'agents/agent/a1.md').write_text('---\nmodel: p/m#high\n---\n')
-            (repo / 'agents/agent/c1.md').write_text('---\nmodel: anthropic/m#high\nbackend: claude-code\n---\nbody\n')
-            (repo / 'agents/agent/c2.md').write_text("---\nmodel: anthropic/m#max\nbackend: 'claude-code'\n---\n")
-            (repo / 'agents/agent/n1.md').write_text('---\nmodel: anthropic/m#high\n---\nbackend: claude-code\n')
             (home / 'agents').mkdir(parents=True)
-            (home / 'agents/c2.md').write_text('installed before it was marked')
+            (home / 'agents' / f'{claude_name}.md').write_text('installed before it was marked')
+            (home / 'agents' / f'{agy_name}.md').write_text('stale native agent')
+            removed_managed = home / 'agents/removed-companion-agent.md'
+            removed_managed.write_text(
+                agent_catalog.MANAGED_AGENT_HEADER + "description: 'removed'\nmode: subagent\n---\nbody\n",
+                encoding='utf-8')
+            foreign_bytes = b"---\ndescription: 'User custom agent'\nmode: subagent\n---\nDo not delete me.\n"
+            (home / 'agents/my-personal-agent.md').write_bytes(foreign_bytes)
             with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user), \
-                 patch.object(build_manager_quick_agent, 'render', return_value='---\nmodel: p/q\n---\nquick'), \
-                 patch.object(build_manager_gpt_agent, 'render', return_value='---\nmodel: p/g\n---\ngpt'):
-                self.assertEqual(s.repo_agents(), ['a1', 'n1'])          # a body line is not front matter
-                self.assertEqual([p.name for p in s.claude_only_agent_files()], ['c1.md', 'c2.md'])
-                s.install_files()
-            self.assertEqual(sorted(p.name for p in (home / 'agents').iterdir()), ['a1.md', 'n1.md'])
+                 patch.object(s, 'rendered_agent_bytes', return_value={'a1.md': fixture_agent('a1')}):
+                self.assertTrue(s.install_files())
+                self.assertFalse(s.install_files())
+            self.assertTrue((home / 'agents/a1.md').is_file())
+            self.assertFalse((home / 'agents' / f'{claude_name}.md').exists())
+            self.assertFalse((home / 'agents' / f'{agy_name}.md').exists())
+            self.assertFalse(removed_managed.exists())
+            self.assertEqual((home / 'agents/my-personal-agent.md').read_bytes(), foreign_bytes)
+            self.assertFalse((home / 'companion-install.json').exists())
+            self.assertEqual(s.repo_agents(), [spec.name for spec in agent_catalog.opencode_agents()])
+            self.assertEqual(s.opencode_agent_files(),
+                             [Path(f'{spec.name}.md') for spec in agent_catalog.opencode_agents()])
+            self.assertEqual(s.claude_only_agent_files(),
+                             [Path(f'{spec.name}.md') for spec in agent_catalog.claude_only_agents()])
+            self.assertTrue(all(not p.is_absolute() and p.parent == Path('.') for p in s.claude_only_agent_files()))
 
 
 class ProbeLogTests(unittest.TestCase):
@@ -311,8 +332,6 @@ class ForeignPluginTests(unittest.TestCase):
     def _call_check(self, probe):
         self.stack.enter_context(patch.object(s, 'probe_candidate_config', side_effect=probe))
         self.stack.enter_context(patch.object(s.fcntl, 'flock'))
-        for builder in (build_manager_gpt_agent, build_manager_quick_agent):
-            self.stack.enter_context(patch.object(builder, 'build', side_effect=AssertionError('never mutate tracked files')))
         with patch.object(sys, 'argv', ['opencode_server.py', '--check']):
             return s.main()
 
@@ -479,7 +498,7 @@ class LifecycleTests(unittest.TestCase):
         self.stack.enter_context(patch.object(service_env_module, '_is_wsl', lambda: False))
         temp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.repo, self.config, self.home = temp / 'repo', temp / 'config', temp / 'home'
-        for directory in ('config', 'plugins', 'agents/agent'):
+        for directory in ('config', 'plugins', 'agents'):
             (self.repo / directory).mkdir(parents=True)
         self.config.mkdir()
         self.home.mkdir()
@@ -490,16 +509,13 @@ class LifecycleTests(unittest.TestCase):
         (self.config / 'opencode.json').write_bytes(self.old_config)
         (self.repo / 'config/opencode.json').write_text('{"model":"p/old"}')
         (self.repo / 'plugins/index.ts').write_text('export default {}')
-        (self.repo / 'agents/agent/test.md').write_text('---\nmodel: p/m\n---\nnew agent')
         (self.repo / 'agents/AGENTS.md').write_text('new instructions')
         binary = temp / 'opencode'
         binary.touch()
         for name, value in [('REPO', self.repo), ('CONFIG_HOME', self.config), ('HOME', self.home), ('BINARY', binary)]:
             self.stack.enter_context(patch.object(s, name, value))
-        for builder in (build_manager_gpt_agent, build_manager_quick_agent):
-            self.stack.enter_context(patch.object(builder, 'build', side_effect=AssertionError('never mutate tracked files')))
-        self.stack.enter_context(patch.object(build_manager_quick_agent, 'render', return_value='---\nmodel: p/q\n---\nquick'))
-        self.stack.enter_context(patch.object(build_manager_gpt_agent, 'render', return_value='---\nmodel: p/g\n---\ngpt'))
+        self.stack.enter_context(patch.object(s, 'rendered_agent_bytes',
+                                              return_value={'test.md': fixture_agent('test', 'new agent')}))
         self.stack.enter_context(patch.object(s.fcntl, 'flock'))  # unit logic never takes the real lifecycle lock
         self.probe = self.stack.enter_context(patch.object(s, 'probe_candidate_config', return_value=None))
         self.reload = self.stack.enter_context(patch.object(s, 'oc_call', return_value=None, create=True))

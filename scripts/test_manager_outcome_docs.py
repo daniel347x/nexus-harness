@@ -2,8 +2,12 @@
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_catalog  # noqa: E402
 
 from claude_headless import manager
 
@@ -11,9 +15,14 @@ from claude_headless import manager
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _rendered_body(name):
+    """The body OpenCode receives for one catalog-rendered agent, without its managed frontmatter."""
+    text = agent_catalog.render_opencode_agent_md(name).decode("utf-8")
+    return text.split("\n---\n", 1)[1]
+
+
 def test_both_manager_agents_and_native_prompt_teach_outcomes_not_failure_notices():
-    texts = [(ROOT / "agents/agent" / name).read_text(encoding="utf-8")
-             for name in ("manager.md", "manager-gpt.md")]
+    texts = [_rendered_body(name) for name in ("manager", "manager-gpt")]
     texts.append(manager.compose_manager_prompt()["text"])
     for text in texts:
         assert "Normal background outcomes" in text

@@ -25,8 +25,7 @@ REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import build_manager_gpt_agent  # noqa: E402
-import build_manager_quick_agent  # noqa: E402
+import agent_catalog  # noqa: E402
 import opencode_server as s  # noqa: E402
 import published_source  # noqa: E402
 from test_published_source_fixture import (  # noqa: E402
@@ -197,14 +196,13 @@ def test_install_deletes_owned_legacy_plugins_keeps_foreign_no_sidecar(tmp_path:
     repo = tmp_path / "repo"
     cfg_home = tmp_path / "cfg"
     user_home = tmp_path / "user"
-    for d in ("config", "agents/agent", "plugins"):
+    for d in ("config", "agents", "plugins"):
         (repo / d).mkdir(parents=True)
     (cfg_home / "plugins").mkdir(parents=True)
     user_home.mkdir()
 
     (repo / "config/opencode.json").write_text(json.dumps({"model": "p/m", "plugins": ["/var/lib/opencode-companion/runtime/opencode-companion/" + ("a" * 40) + "/plugins", "/foreign/pkg"]}), encoding="utf-8")
     (repo / "agents/AGENTS.md").write_text("global instructions\n", encoding="utf-8")
-    (repo / "agents/agent/sample.md").write_text("---\nmodel: p/m\n---\nbody\n", encoding="utf-8")
     (repo / "plugins/index.ts").write_text("export default {}\n", encoding="utf-8")
 
     # Populate all 11 legacy companion files + 1 foreign plugin.
@@ -213,8 +211,9 @@ def test_install_deletes_owned_legacy_plugins_keeps_foreign_no_sidecar(tmp_path:
     (cfg_home / "plugins" / "foreign-custom.ts").write_text("keep-me", encoding="utf-8")
 
     with patch.object(s, "REPO", repo), patch.object(s, "CONFIG_HOME", cfg_home), patch.object(s, "HOME", user_home), \
-         patch.object(build_manager_quick_agent, "render", return_value="---\nmodel: p/q\n---\n"), \
-         patch.object(build_manager_gpt_agent, "render", return_value="---\nmodel: p/g\n---\n"):
+         patch.object(s, "rendered_agent_bytes",
+                      return_value={"sample.md": agent_catalog.MANAGED_AGENT_HEADER.encode("utf-8")
+                                    + b"description: 'fixture'\nmode: subagent\n---\nbody\n"}):
         assert s.install_files() is True
 
     remaining = sorted(p.name for p in (cfg_home / "plugins").iterdir())
@@ -224,31 +223,35 @@ def test_install_deletes_owned_legacy_plugins_keeps_foreign_no_sidecar(tmp_path:
     assert not (cfg_home / "companion-install.json").exists()
 
 
-def test_check_mutates_zero_tracked_files(tmp_path: Path) -> None:
-    """opencode_server --check never invokes .build() or mutates tracked files."""
+def test_check_renders_in_memory_and_mutates_zero_tracked_files(tmp_path: Path) -> None:
+    """opencode_server --check never writes a tracked checkout file, and agent rendering is pure."""
     repo = tmp_path / "repo"
     cfg_home = tmp_path / "cfg"
     user_home = tmp_path / "user"
-    for d in ("config", "agents/agent", "plugins"):
+    for d in ("config", "agents/prompts", "plugins"):
         (repo / d).mkdir(parents=True)
     cfg_home.mkdir()
     user_home.mkdir()
     (repo / "config/opencode.json").write_text("{}", encoding="utf-8")
-    mq = repo / "agents/agent/manager-quick.md"
-    mg = repo / "agents/agent/manager-gpt.md"
-    mq.write_text("tracked-quick\n", encoding="utf-8")
-    mg.write_text("tracked-gpt\n", encoding="utf-8")
+    tracked = {"agents/prompts/manager.md": "tracked-manager\n",
+               "agents/prompts/manager_gpt/opening.md": "tracked-opening\n"}
+    for rel, body in tracked.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(body, encoding="utf-8")
+    before = {rel: (repo / rel).read_bytes() for rel in tracked}
+
+    rendered = s.rendered_agent_bytes()
+    assert rendered and all(name.endswith(".md") and isinstance(raw, bytes) for name, raw in rendered.items())
+    assert len(rendered) == len(agent_catalog.opencode_agents())
 
     with patch.object(s, "REPO", repo), patch.object(s, "CONFIG_HOME", cfg_home), patch.object(s, "HOME", user_home), \
          patch.object(s.fcntl, "flock"), \
          patch.object(s, "probe_candidate_config", return_value=None), \
-         patch.object(build_manager_quick_agent, "build", side_effect=AssertionError("must not call build()")), \
-         patch.object(build_manager_gpt_agent, "build", side_effect=AssertionError("must not call build()")), \
          patch.object(sys, "argv", ["opencode_server.py", "--check"]):
         assert s.main() == 0
 
-    assert mq.read_text(encoding="utf-8") == "tracked-quick\n"
-    assert mg.read_text(encoding="utf-8") == "tracked-gpt\n"
+    assert {rel: (repo / rel).read_bytes() for rel in tracked} == before
+    assert not (repo / "agents" / "agent").exists()
     assert list(cfg_home.iterdir()) == []
 
 

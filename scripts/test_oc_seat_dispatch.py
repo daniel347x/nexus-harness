@@ -16,6 +16,7 @@ import oc_backend
 import oc_claude
 import oc_seat
 import opencode_server
+import agent_catalog
 from claude_headless import seat_prompt
 from oc_backend import SeatError
 from engine.meta.rules import session_socket
@@ -109,7 +110,7 @@ def test_the_first_message_is_the_one_worker_line_after_who_it_is():
 
 @pytest.mark.parametrize("agent,why", [("quick-sol61-high", "quick agent"), ("quick-opus55-high", "quick agent"),
                                        ("manager-quick", "not a cast worker"), ("manager", "not a cast worker"),
-                                       ("conductor", "not a cast worker"), ("no-such-agent", "no agent file"),
+                                       ("conductor", "not a cast worker"), ("no-such-agent", "unregistered cast agent"),
                                        ("../opus55", "not an agent name")])
 def test_only_cast_agents_are_dispatched(agent, why, host, opencode):
     with pytest.raises(SystemExit, match=why):
@@ -480,12 +481,11 @@ def test_every_claude_routed_cast_file_is_claude_code_only_and_the_or_twins_are_
 
 
 def test_an_anthropic_agent_file_always_names_its_backend():
-    """A new anthropic/* agent file without `backend:` would be installed into OpenCode and bill the Anthropic API when
-    dispatched there: every one names `backend: claude-code` (or, deliberately, `backend: opencode`)."""
-    for path in sorted(oc_backend.AGENT_DIR.glob("*.md")):
-        fields = oc_backend.agent_front_matter(path.stem)
-        if (fields["model"] or "").startswith("anthropic/"):
-            assert fields["backend"] in ("claude-code", "opencode"), path.name
+    """A new anthropic/* agent without a backend pin would be installed into OpenCode and bill the Anthropic API when
+    dispatched there: every catalog entry names `backend: claude-code` (or, deliberately, `backend: opencode`)."""
+    for name, spec in agent_catalog.load_catalog().items():
+        if (spec.model or "").startswith("anthropic/"):
+            assert spec.backend in ("claude-code", "opencode"), name
 
 
 def test_the_claude_cast_prompt_names_the_fresh_seat_mechanics():

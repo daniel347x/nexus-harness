@@ -14,6 +14,7 @@ import pytest
 from claude_headless import seat_prompt as sp
 from claude_headless.context import RUNTIME
 
+PROMPTS = sp.REPO / "agents" / "prompts"
 CLAUDE_QUICK = ("quick-opus55-medium", "quick-opus55-high", "quick-opus55-xhigh", "quick-opus55-max",
                 "quick-fable51-medium", "quick-fable51-high", "quick-fable51-xhigh", "quick-fable51-max",
                 "quick-fable52-medium", "quick-fable52-high", "quick-fable52-xhigh", "quick-fable52-max")
@@ -52,7 +53,7 @@ def test_quick_doctrine_is_the_source_with_only_the_declared_overrides():
 def test_cast_doctrine_is_the_source_with_only_the_declared_overrides():
     r = sp.compose_cast_worker_prompt("opus55")
     text = r["text"]
-    assert "mode: subagent" not in text and "permissions:" not in text            # frontmatter stripped
+    assert "mode: subagent" not in text and "permissions:" not in text            # catalog body, no frontmatter
     assert text.startswith(sp.CAST_PREAMBLE.strip() + sp.SEPARATOR + sp.agent_body("opus55")[0])
     start = text.index("<!-- worker-only:start")                                   # the doctrine opens with its top notice
     end = text.index(sp.SEPARATOR + sp.NATIVE_CAST_RUNTIME.strip())
@@ -82,7 +83,7 @@ def test_no_seat_identity_in_the_system_prompt_and_composition_is_deterministic(
     assert a == b
     assert "cc-0" not in a["text"] and "session cc-" not in a["text"]
     assert sp.compose_quick_worker_prompt("quick-opus55-max")["text"] == a["text"]   # same body for every level
-    assert [s["path"] for s in a["sources"]] == [str(sp.AGENT_DIR / "quick-opus55-high.md"), str(sp.QUICK_SOURCE)]
+    assert [s["path"] for s in a["sources"]] == [str(PROMPTS / "quick_worker.md"), str(sp.QUICK_SOURCE)]
     assert a["sources"][1]["sha256"] == hashlib.sha256(sp.QUICK_SOURCE.read_bytes()).hexdigest()
 
 
@@ -121,7 +122,7 @@ def test_empty_doctrine_unknown_agent_and_bad_names_refuse(tmp_path):
     empty.write_text("  \n", encoding="utf-8")
     with pytest.raises(ValueError, match="empty"):
         sp.compose_quick_worker_prompt("quick-opus55-high", source=empty)
-    with pytest.raises(ValueError, match="no agent file"):
+    with pytest.raises(ValueError, match="unregistered agent"):
         sp.compose_quick_worker_prompt("quick-opus99")
     with pytest.raises(ValueError, match="not an agent name"):
         sp.compose_quick_worker_prompt("../manager")
@@ -142,7 +143,7 @@ def test_conductor_prompt_is_preamble_body_doctrine_runtime_and_stands_alone():
     assert r["overrides"] == (["conductor:" + n for n, _, _ in sp.CONDUCTOR_OVERRIDES]
                               + span_names(sp.CAST_SOURCE.read_text(encoding="utf-8"))   # the cut, then the one
                               + [n for n, _, _ in sp.CONDUCTOR_CAST_OVERRIDES])         # override that survives it
-    assert [s["path"] for s in r["sources"]] == [str(sp.AGENT_DIR / "conductor.md"), str(sp.CAST_SOURCE)]
+    assert [s["path"] for s in r["sources"]] == [str(PROMPTS / "conductor.md"), str(sp.CAST_SOURCE)]
     import json
     roles = json.loads((sp.REPO / "config" / "claude-headless-roles.json").read_text(encoding="utf-8"))
     assert roles["conductor"]["system_prompt_mode"] == "replace" and "Agent" not in roles["conductor"]["tools"]
@@ -163,8 +164,7 @@ def test_conductor_gpt_choices_use_6_1_without_a_subscription_multiplier():
 
 def test_conductor_doctrine_is_the_sources_with_only_the_declared_overrides():
     text = sp.compose_conductor_prompt()["text"]
-    body = sp.without_frontmatter(sp.AGENT_DIR.joinpath("conductor.md").read_text(encoding="utf-8"),
-                                  sp.AGENT_DIR / "conductor.md").strip()
+    body = (PROMPTS / "conductor.md").read_text(encoding="utf-8").strip()
     start = text.index("You are the CONDUCTOR of a program")
     end = text.index(sp.SEPARATOR + "# Global Agent Instructions")
     assert undo(text[start:end], sp.CONDUCTOR_OVERRIDES) == body
@@ -201,7 +201,7 @@ def test_conductor_runtime_carries_the_script_dispatch_and_background_wait_rules
 @pytest.mark.parametrize("mutation", ["missing", "repeated"])
 def test_conductor_drift_composes_anyway_with_a_loud_warning(tmp_path, where, mutation):
     if where == "conductor":
-        source = (sp.AGENT_DIR / "conductor.md").read_text(encoding="utf-8")
+        source = (PROMPTS / "conductor.md").read_text(encoding="utf-8")
         name, anchor, _ = sp.CONDUCTOR_OVERRIDES[0]
         skipped = "conductor:" + name
     else:
@@ -384,7 +384,7 @@ def test_c2b_conductor_doctrine_is_the_one_source_minus_its_marked_spans(backend
     assert "worker-only" not in r["text"]
     assert r["overrides"] == (["conductor:" + n for n, _, _ in sp.CONDUCTOR_OVERRIDES] + span_names(source)
                               + [n for n, _, _ in cast_overrides])
-    assert [s["path"] for s in r["sources"]] == [str(sp.AGENT_DIR / "conductor.md"), str(sp.CAST_SOURCE)]
+    assert [s["path"] for s in r["sources"]] == [str(PROMPTS / "conductor.md"), str(sp.CAST_SOURCE)]
     assert r["sources"][1]["sha256"] == hashlib.sha256(sp.CAST_SOURCE.read_bytes()).hexdigest()
     assert not (sp.REPO / "agents" / "AGENTS_CONDUCTOR.md").exists()
 
