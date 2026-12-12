@@ -1125,27 +1125,37 @@ def _unused() -> None:  # keep static checkers quiet about the re-exported names
 
 # ----------------------------------------------------------------------------- context profiles
 
-CONTEXT_PROFILE_FILE = Path(__file__).resolve().parent.parent / "plugins" / "context-status.ts"
+CONTEXT_PROFILE_FILE = Path(__file__).resolve().parent.parent / "config" / "context_profiles.json"
 
 
 # @beacon[
 #   id=oc-common@context_profiles,
 #   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Regex-scrapes the JSON CONTEXT_PROFILE_DATA block between context-profiles markers in plugins/context-status.ts for Python callers.,
+#   comment=Reads the per-model context profiles from config/context_profiles.json on every call, validating schema context-profiles/1 fail-closed so a corrupt or missing table never reads as an empty one.,
 # ]
 def context_profiles() -> list[dict]:
-    """The per-model context profiles, read from the ONE table: the JSON block between the
-    `// <context-profiles>` markers in plugins/context-status.ts (the context_status tool's own source)."""
-    txt = CONTEXT_PROFILE_FILE.read_text(encoding="utf-8")
-    m = re.search(r"//\s*<context-profiles>\s*const CONTEXT_PROFILE_DATA\s*=\s*(\[.*?\])\s*//\s*</context-profiles>", txt, re.S)
-    if not m:
-        raise RuntimeError(f"no <context-profiles> block in {CONTEXT_PROFILE_FILE}")
-    return json.loads(m.group(1))
+    """The per-model context profiles from config/context_profiles.json (the context_status tool's own table).
+
+    Read on every call, never cached, so an edited file is followed immediately; a missing, corrupt or
+    wrong-schema file raises instead of yielding an empty table.
+    """
+    try:
+        data = json.loads(CONTEXT_PROFILE_FILE.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise RuntimeError(f"cannot read {CONTEXT_PROFILE_FILE}: {exc}") from exc
+    except ValueError as exc:
+        raise RuntimeError(f"{CONTEXT_PROFILE_FILE} is not JSON: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schema") != "context-profiles/1":
+        raise RuntimeError(f"{CONTEXT_PROFILE_FILE}: schema must be 'context-profiles/1'")
+    profiles = data.get("profiles")
+    if not isinstance(profiles, list) or not profiles:
+        raise RuntimeError(f"{CONTEXT_PROFILE_FILE}: profiles must be a non-empty list")
+    return profiles
 
 
 def match_context_profile(rows: list[dict], model_id: str, provider: str | None = None) -> dict | None:
-    """Match a model against CONTEXT_PROFILE_DATA: exact `ids` first, then case-insensitive `match` fallback."""
+    """Match a model against the profiles table: exact `ids` first, then case-insensitive `match` fallback."""
     model = (model_id or "").strip()
     full = f"{provider}/{model}" if provider and model else model
     candidates = {c.lower() for c in (full, model) if c}

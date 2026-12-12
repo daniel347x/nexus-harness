@@ -10,9 +10,9 @@
  *                                 → the model's `land_by` fraction (normally LAND verdict)
  * Target precedence: the `threshold` argument (an override, normally never passed) › the session's
  * metadata.context_target (stamped at launch: `oc_seat fork --target`, `oc_launch --target`) › the profile.
- * The per-model profiles live in the JSON block below, the ONE machine-readable home of them
- * (Dan's rulings, [ap:8U53VS] · [ap:0AXZZ8]); `oc_seat resume` and the Claude host read the
- * same block from this file. The cast page [ap:DDXU5A] mirrors it; edit here first.
+ * The per-model profiles live in config/context_profiles.json, the ONE machine-readable home of
+ * them (Dan's rulings, [ap:8U53VS] · [ap:0AXZZ8]); `oc_seat resume`, `oc_provider_check` and the
+ * Claude host read that same file. The cast page [ap:DDXU5A] mirrors it; edit there first.
  *
  * Data sources (server-side, on demand, no cache impact):
  *   - ctx.session.context → the messages since the last compaction; the newest finished assistant
@@ -26,7 +26,14 @@
  *     so the catalog lookup returns it: it is a setting, never hard-coded here.
  */
 
+import { loadContextProfiles } from "./companion-schema.ts"
+
 const REGIME_DEFAULT_WINDOW = 1_000_000 // fallback only, used when the catalog lookup fails
+
+// Gemini 4 Neon / Antigravity sessions do not use this OpenCode plugin table: they never run through OpenCode or
+// load this plugin. Their planning reference is authoritative elsewhere: 498,303 (the highest occupancy whose recall
+// was verified intact) and the 90% advisory target (448,472) live in config/native-quick-workers.json and are read by
+// scripts/claude_headless/agy_context.py; Antigravity compacts natively near 512K whatever window it reports.
 
 /**
  * Per-model context profiles: fractions of the TRUE window. One row per model family in the cast.
@@ -44,33 +51,9 @@ const REGIME_DEFAULT_WINDOW = 1_000_000 // fallback only, used when the catalog 
  * Grok 4.x at 500K where it is still reliable, so Grok runs close to its window.
  * Exact `ids` lookup runs first (full `provider/model` or bare model id), then `match` regex fallback
  * (case-insensitive); the last row is the fallback for a model with no row of its own.
- * The block between the markers must stay plain JSON: oc_seat.py parses it.
  */
-// Gemini 4 Neon / Antigravity sessions do not use this OpenCode plugin table: they never run through OpenCode or
-// load this plugin. Their planning reference is authoritative elsewhere: 498,303 (the highest occupancy whose recall
-// was verified intact) and the 90% advisory target (448,472) live in config/native-quick-workers.json and are read by
-// scripts/claude_headless/agy_context.py; Antigravity compacts natively near 512K whatever window it reports.
-// </context-profiles> is the parser's bound (oc_common.py): keep comments outside the markers, and add no Neon row.
-// <context-profiles>
-const CONTEXT_PROFILE_DATA = [
-  { "name": "GPT-6.2 Sol and Astra", "ids": ["gpt-6.2-sol", "gpt-6.2-sol-fast", "gpt-6.2-astra", "openai/gpt-6.2-sol", "openai/gpt-6.2-sol-fast", "openai/gpt-6.2-astra"], "match": "gpt-6\\.2-(sol|astra)", "window": 872000, "conductor": 0.70, "handoff": 0.65, "land_by": 0.70, "note": "The harness retains its 872K operating cap; upstream API limits and subscription defaults are separate, not a measured ceiling proof." },
-  { "name": "GPT-6 / GPT-6.1 (Astra, Sol, Luna)", "ids": ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-sol-fast", "openai/gpt-6-astra", "openai/gpt-6-sol", "openai/gpt-6-luna", "openai/gpt-6.1-sol", "openai/gpt-6.1-sol-fast"], "match": "gpt-(6|5\\.6)", "conductor": 0.70, "handoff": 0.65, "land_by": 0.70 },
-  { "name": "grok-4.x (window already cut at the reliable point)", "ids": ["grok-4.6", "grok-4.7", "x-ai/grok-4.6", "x-ai/grok-4.7"], "match": "grok-4", "window": 500000, "conductor": 0.9, "handoff": 0.9, "land_by": 0.9 },
-  { "name": "Claude Opus 5.5", "ids": ["claude-opus-5-5", "claude-opus-5.5", "anthropic/claude-opus-5-5", "anthropic/claude-opus-5.5"], "match": "claude-opus-5[-.]5", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Claude Opus 5", "ids": ["claude-opus-5", "anthropic/claude-opus-5"], "match": "claude-opus-5(?![-.]5)", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Claude Fable 5.1", "ids": ["claude-fable-5-1", "claude-fable-5.1", "anthropic/claude-fable-5-1", "anthropic/claude-fable-5.1"], "match": "claude-fable-5[-.]1", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Claude Fable 5.2", "ids": ["claude-fable-5-2", "claude-fable-5.2", "anthropic/claude-fable-5-2", "anthropic/claude-fable-5.2"], "match": "claude-fable-5[-.]2", "window": 1000000, "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Claude Haiku 5.5", "ids": ["claude-haiku-5-5", "claude-haiku-5.5", "anthropic/claude-haiku-5-5", "anthropic/claude-haiku-5.5"], "match": "claude-haiku-5[-.]5", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "DeepSeek V4.1", "ids": ["deepseek-v4.1", "deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-1017"], "match": "deepseek-v4\\.1", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Gemini 3.8", "ids": ["gemini-3.8", "gemini-3.8-flash", "google/gemini-3.8-flash"], "match": "gemini-3\\.8", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "GLM-5.4", "ids": ["glm-5.4", "zai-coding-plan/glm-5.4"], "match": "glm-5\\.4$", "window": 1000000, "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "GLM-5.3", "ids": ["glm-5.3", "glm-5.3-flash", "z-ai/glm-5.3-flashx", "z-ai/glm-5.3-prime"], "match": "glm-5\\.3", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Kimi K3", "ids": ["kimi-k3", "moonshotai/kimi-k3"], "match": "kimi-k3", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Kimi K3.1 Pro (Kimi Code plan)", "ids": ["k3.1-pro", "kimi-code-plan-global/k3.1-pro"], "match": "k3\\.1-pro", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "Qwen 3.8 Max", "ids": ["qwen3.8", "qwen/qwen3.8-max-0902"], "match": "qwen3\\.8", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65 },
-  { "name": "fallback (a model with no row of its own)", "match": ".*", "conductor": 0.70, "handoff": 0.60, "land_by": 0.65, "fallback": true }
-]
-// </context-profiles>
+
+
 
 interface ContextProfile {
   name: string
@@ -97,7 +80,7 @@ function targetFractions(p: ContextProfile, window: number): { conductor: number
   }
 }
 
-const CONTEXT_PROFILES = (CONTEXT_PROFILE_DATA as ContextProfile[]).map((p) => ({
+const CONTEXT_PROFILES = (loadContextProfiles().profiles as ContextProfile[]).map((p) => ({
   ...p,
   idSet: new Set((p.ids ?? []).map((id) => id.toLowerCase())),
   re: new RegExp(p.match, "i"),
@@ -157,7 +140,7 @@ function clockReading() {
 //   role=ContextStatusPlugin,
 //   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
-//   comment=Reports measured occupancy with distinct Conductor primary and worker targets from the shared table beside current UTC and New York clocks; explicit launch and argument overrides remain authoritative.,
+//   comment=Reports measured occupancy with distinct Conductor primary and worker targets read from config/context_profiles.json beside current UTC and New York clocks; explicit launch and argument overrides remain authoritative.,
 // ]
 const ContextStatusPlugin = {
   id: "opencode-companion.context-status",

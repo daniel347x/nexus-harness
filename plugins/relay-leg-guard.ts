@@ -3,14 +3,28 @@ import { lstatSync, readlinkSync } from "node:fs"
 import { readdir, readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join, posix } from "node:path"
+import { CompanionSchemaError, loadLifecycleCommands, loadStampRows } from "./companion-schema.ts"
 
 type RecordValue = Record<string, any>
 export type RelayScope =
   | { status: "inside"; sessionID: string; legID: string; lineage: string[]; leg: RecordValue; session: RecordValue }
   | { status: "outside" | "unknown" }
 
-const LEG_ROWS = new Set(["IMPL.primary", "IMPL.step_up"])
-const AUDIT_ROWS = new Set(["AUDIT_IMPL.findings", "AUDIT_IMPL.adjudicator"])
+const STAMP_ROWS = loadStampRows<{ rows?: Record<string, { relay_group?: string }> }>()
+const legRowSet = new Set<string>()
+const auditRowSet = new Set<string>()
+for (const [code, row] of Object.entries(STAMP_ROWS.rows ?? {})) {
+  if (row?.relay_group === "leg") legRowSet.add(code)
+  else if (row?.relay_group === "audit") auditRowSet.add(code)
+}
+if (!legRowSet.size || !auditRowSet.size) {
+  throw new CompanionSchemaError("stamp_rows.json: missing relay_group leg/audit rows")
+}
+const LIFECYCLE = loadLifecycleCommands()
+const SERVICE_VERBS = new Set(LIFECYCLE.service_verbs)
+const SHELL_INTERPRETERS = new Set(LIFECYCLE.shell_interpreters)
+const RESTART_SCRIPT_NAMES = new Set(LIFECYCLE.restart_script_names)
+const RESTART_SCRIPT_RE = new RegExp(LIFECYCLE.restart_script_pattern)
 const record = (value: any): value is RecordValue => value !== null && typeof value === "object" && !Array.isArray(value)
 const unwrap = (value: any) => record(value) && "data" in value ? value.data : value
 
@@ -150,21 +164,21 @@ function segments(command: string, cwd: string | null = null): Segment[] {
 function serviceRule(words: Word[]): string | null {
   if (words[0].dynamic) return null
   const name = words[0].value.split("/").at(-1), args = words.slice(1)
-  if (name === "opencode" && args[0]?.value === "service" && !args[0].dynamic
-    && args[1] && !args[1].dynamic && ["restart", "stop", "start"].includes(args[1].value)) return "service lifecycle"
-  if (name === "systemctl") {
+  if (name === "opencode" && args[0]?.value === LIFECYCLE.opencode_service_subcommand && !args[0].dynamic
+    && args[1] && !args[1].dynamic && SERVICE_VERBS.has(args[1].value)) return "service lifecycle"
+  if (name === LIFECYCLE.systemctl_command) {
     const verb = args.find((word) => !word.value.startsWith("-"))
-    if (verb && !verb.dynamic && ["restart", "stop", "start"].includes(verb.value)) return "service lifecycle"
+    if (verb && !verb.dynamic && SERVICE_VERBS.has(verb.value)) return "service lifecycle"
   }
   const scripts = [name]
-  if (["bash", "sh", "python", "python3"].includes(name ?? "") && args[0] && !args[0].dynamic && !args[0].value.startsWith("-")) {
+  if (SHELL_INTERPRETERS.has(name ?? "") && args[0] && !args[0].dynamic && !args[0].value.startsWith("-")) {
     const script = args[0].value.split("/").at(-1)
     scripts.push(script)
-    if (script === "oc.sh" && args[1] && !args[1].dynamic) scripts.push(args[1].value)
+    if (script === LIFECYCLE.launcher_script && args[1] && !args[1].dynamic) scripts.push(args[1].value)
   }
   return scripts.some((script) => script !== undefined && (
-    ["claude_restart", "oc_claude_restart"].includes(script.replace(/\.py$/, "").replace(/\.sh$/, ""))
-    || /^restart_.*\.(?:sh|py|ps1)$/.test(script))) ? "restart script" : null
+    RESTART_SCRIPT_NAMES.has(script.replace(/\.py$/, "").replace(/\.sh$/, ""))
+    || RESTART_SCRIPT_RE.test(script))) ? "restart script" : null
 }
 
 export function serviceRefusal(command: unknown): string | null {
@@ -373,8 +387,8 @@ export async function relayScope(ctx: any, sessionID: unknown): Promise<RelaySco
       if (!own) own = session
       if (session.metadata !== undefined && !record(session.metadata)) return { status: "unknown" }
       const metadata = session.metadata ?? {}
-      if (metadata.launcher === "oc_relay" && AUDIT_ROWS.has(metadata.row)) return { status: "outside" }
-      if (metadata.launcher === "oc_relay" && LEG_ROWS.has(metadata.row)) {
+      if (metadata.launcher === "oc_relay" && auditRowSet.has(metadata.row)) return { status: "outside" }
+      if (metadata.launcher === "oc_relay" && legRowSet.has(metadata.row)) {
         return { status: "inside", sessionID, legID: current, lineage, leg: session, session: own }
       }
       if (typeof metadata.parent_seat !== "string" || !metadata.parent_seat) return { status: "outside" }
@@ -391,7 +405,7 @@ export async function relayScope(ctx: any, sessionID: unknown): Promise<RelaySco
 //   id=relay-leg-guard@setupRelayLegGuard,
 //   slice_labels=opc-relay-series,opc-proxy-plugins,
 //   kind=ast,
-//   comment=Refuses the named C2 commands only in metadata-identified relay legs and helpers using read-only root facts and positive native shell ownership; auditors missing data and read-only commands are untouched.,
+//   comment=Refuses the named C2 commands only in metadata-identified relay legs and helpers, reading each relay row group from config/stamp_rows.json and every service or restart command predicate from config/lifecycle_commands.json with read-only root facts and positive native shell ownership; auditors missing data and read-only commands are untouched.,
 // ]
 export async function setupRelayLegGuard(ctx: any, options: any = {}): Promise<() => void> {
   const refused = new Map<string, string>()

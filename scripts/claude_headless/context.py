@@ -124,7 +124,7 @@ def previous_call_report(record, usage, measured_at, window=None, source='native
         'generation': record.get('generation'), 'role': record.get('role'), 'model': model,
         'clock': clock_reading(now),
         'profile_role': role, 'profile': profile,
-        'profile_authority': 'plugins/context-status.ts via oc_common.context_profile/profile_target',
+        'profile_authority': 'config/context_profiles.json via oc_common.context_profile/profile_target',
         'profile_fallback': bool(profile.get('fallback')), 'occupancy_tokens': used,
         'window_tokens': window, 'fraction_used': used/window if window else None,
         'remaining_tokens': max(0, window-used) if window else None, 'output_reserve_tokens': 0,
