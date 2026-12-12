@@ -160,6 +160,7 @@ def retire_legacy_tap(db, path=TAP):
         return {"retired": False, "path": str(file), "reason": "The single tap file is not fully ingested", "ingest": receipt}
     file.unlink()
     _tap_cursor_delete(db, file)
+    db.commit()             # the activation act leaves no transaction open for its caller
     return {"retired": True, "path": str(file), "ingest": receipt}
 
 
