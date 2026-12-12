@@ -235,7 +235,9 @@ def test_a_rolled_back_batch_leaves_the_cards_as_they_were(tmp_path):
                 raise RuntimeError('rolled back')
         assert ask(host, 'list', {'all': True}) == before == ask(host, 'list', {'all': True}, old=True)
         host.store.put('sessions', records[0]['native_uuid'], dict(records[0], state='ready', owner='host'))
-        assert json.dumps(ask(host, 'list', {'all': True})) == json.dumps(ask(host, 'list', {'all': True}, old=True))
+        from test_claude_catalog_old_host import differences
+        current, comparison = ask(host, 'list', {'all': True}), ask(host, 'list', {'all': True}, old=True)
+        assert json.dumps(current) == json.dumps(comparison), differences(current, comparison)
     finally:
         host.store.db.close()
         os.close(host.host_lock)

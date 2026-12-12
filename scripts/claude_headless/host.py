@@ -2830,14 +2830,17 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Open the control-only Store and immutable published identity, preserve isolated-test and annual-auth rules and attach Reader, sync, Catalog and separate Neon ownership without a Claude Projector or rows file. Retain each undecodable session unchanged and publish its own session-scoped reconstruction escalation.,
+    #   comment=Open the control-only Store and published identity, attach existing runtime owners and retain malformed rows with per-session alerts. CASE-guard indexed release discovery before JSON extraction or iteration so malformed bytes cannot abort startup and every valid pending obligation stays selected.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
                  grace_override=None, host_lock_fd=None,
                  operation_id=None, start_token=None, ready_probe=None, fork_probe=None, stdio_proof=None, stdio_probe=None,
                  login_observer=None, agy_launch_builder=None, test_config_dir=None):
-        """Reconstruct independent session owners, retaining malformed rows and distinct per-session alerts."""
+        """Reconstruct independent owners with retained malformed bytes and distinct per-session alerts.
+
+        Indexed release discovery isolates invalid JSON before extraction, without changing valid obligations.
+        """
         from .accounts import observe_login
         from .host_start import _identity_from_file
         self.source = _identity_from_file(__file__)
@@ -2988,9 +2991,10 @@ class Host:
         wanted = self.walk_at_start(unsettled)  # by index: the sids the start owes (line E); None: every record
         if wanted is not None:
             pending_releases = self.store.db.execute(
-                "SELECT sid FROM sessions WHERE json_array_length(json_extract(record,'$.release.outstanding')) > 0 "
+                "SELECT sid FROM sessions WHERE CASE WHEN json_valid(record) THEN "
+                "(json_array_length(json_extract(record,'$.release.outstanding')) > 0 "
                 "OR EXISTS (SELECT 1 FROM json_each(record,'$.release.previous') "
-                "WHERE json_array_length(json_extract(value,'$.outstanding')) > 0)").fetchall()
+                "WHERE json_array_length(json_extract(value,'$.outstanding')) > 0)) ELSE 0 END").fetchall()
             wanted = sorted(set(wanted) | {row[0] for row in pending_releases})
         self.startup['walk'] = 'whole' if wanted is None else 'index'
         self.store.unreadable_sessions = {}
