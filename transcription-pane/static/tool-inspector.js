@@ -262,6 +262,7 @@
     if (cursor === key) return;
     cursor = key;
     if (!mail.selection) {
+      if (selected?.v2) return;
       if (selected?.epoch === mail.epoch) unhold();
       else if (selected) {
         generation++; recordController?.abort(); disconnected = true;
@@ -290,6 +291,7 @@
   // ]
   async function clearInspection() {
     if (!selected) return;
+    if (selected.v2) { unhold(); return; }
     const { epoch, revision } = selected;
     unhold();
     try {
@@ -305,7 +307,7 @@
   //   comment=Refresh one held live nonterminal tool snapshot after 2 s on the 700 ms inspection tick with exponential failure waits from 3 to 15 s; terminal history disconnected or hidden views stop. Preserve cached UTF-8 views normalized diffs and observation clocks; unsettled data is not proof of live process execution.,
   // ]
   async function readInspection() {
-    if (!selected || disconnected || terminal || Date.now() < nextRead || recordController) return;
+    if (!selected || selected.v2 || disconnected || terminal || Date.now() < nextRead || recordController) return;
     const held = selected, version = generation;
     const controller = new AbortController(); recordController = controller;
     const timeout = setTimeout(() => controller.abort(), 12000);
@@ -395,7 +397,79 @@
     try { await navigator.clipboard.writeText(artifactSnapshot.text); }
     catch { if (version === generation) note('Saved-artifact clipboard unavailable; select the separate saved text manually.', true); }
   };
-  $('inspector-retry').onclick = () => { terminal = false; nextRead = 0; failures = 0; void pollInspection(); };
+  // @beacon[
+  //   id=opc-v2@showV2Tool,
+  //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,
+  //   kind=ast,
+  //   comment=Direct-mount V2 tool inspection entry point on desktop Tool Inspector: fetches full input/output on demand via GET /api/v2/sessions/<id>/tools/<call_id>, paints through the existing Pretty/Readable/Wrap/Copy/Clear views, and displays calm 503/unavailable notices without touching V1 selection relay state.,
+  // ]
+  function showV2Tool({ sessionId, sessionTitle, runtime, turn, tool, fetchDetail } = {}) {
+    if (!panel || !sessionId || !tool?.id || typeof fetchDetail !== 'function') return false;
+    blank(tool.name || 'Tool inspector');
+    const version = generation;
+    const who = runtime === 'antigravity' ? 'Neon' : runtime === 'opencode' ? 'OpenCode' : 'Claude';
+    const held = { v2: true, backend: runtime || 'claude', sessionId, callId: tool.id, reload: null };
+    selected = held;
+    panel.classList.toggle('held', true);
+    $('inspector-outer-divider').hidden = false;
+    $('inspector-clear').disabled = false;
+    paintStar();
+    $('inspector-origin').textContent = `${who} · ${sessionTitle || sessionId} · ${sessionId}\ncall ${tool.id} · on-demand V2 native read`;
+    const load = async () => {
+      if (version !== generation || selected !== held) return;
+      note('Fetching full tool call from V2…');
+      try {
+        const data = await fetchDetail();
+        if (version !== generation || selected !== held) return;
+        const t = (data && data.tool) || {};
+        if (!t.available) {
+          terminal = true;
+          note(t.reason || 'Native tool body unavailable.', true);
+          return;
+        }
+        const inText = typeof t.input === 'string' ? t.input : '';
+        const outText = typeof t.output === 'string' ? t.output : '';
+        const inBytes = Number.isFinite(t.input_bytes) ? t.input_bytes : bytes(inText);
+        const outBytes = Number.isFinite(t.output_bytes) ? t.output_bytes : bytes(outText);
+        snapshot = {
+          backend: 'v2',
+          status: t.status || tool.status || 'ok',
+          artifactRef: null,
+          live: false,
+          terminal: true,
+          time: typeof turn?.ts === 'number' ? turn.ts : null,
+          endTime: null,
+          input: inText,
+          inputAvailable: true,
+          inputBytes: inBytes,
+          inputLabel: `Input (${size(inBytes)}${t.input_truncated ? ' · truncated at 2 MB' : ''})`,
+          output: outText,
+          outputAvailable: true,
+          outputBytes: outBytes,
+          outputLabel: `Output (${size(outBytes)}${t.output_truncated ? ' · truncated at 2 MB' : ''})`,
+          diff: null,
+          observedAt: Date.now(),
+          views: snapshotViews(inText, outText),
+        };
+        terminal = true;
+        render();
+        note(`${snapshot.status} · loaded on demand from V2`);
+      } catch (err) {
+        if (version !== generation || selected !== held) return;
+        terminal = true;
+        const msg = err?.unavailable ? 'Manager App V2 unavailable (restarting?) — click refresh to retry.' : (err?.message || 'Tool fetch failed');
+        note(msg, true);
+      }
+    };
+    held.reload = load;
+    void load();
+    return true;
+  }
+
+  $('inspector-retry').onclick = () => {
+    if (selected?.v2 && typeof selected.reload === 'function') { void selected.reload(); return; }
+    terminal = false; nextRead = 0; failures = 0; void pollInspection();
+  };
   $('inspector-clear').onclick = () => { void clearInspection(); };
   // One tap stars or unstars the held call, with no confirmation; the frame's client is optimistic and rolls back itself.
   if ($('inspector-star')) $('inspector-star').onclick = () => {
@@ -432,8 +506,9 @@
   // The held call's callRef, read-only: a handle clicked in the inspector roots View at that call's turn (app.js).
   // held(): which call the pane holds, read by the sessions frame to clear a call that belongs to another conversation.
   globalThis.opcToolInspector = Object.freeze({ heldCallRef: () => selected?.callRef || null,
-    held: () => selected && Object.freeze({ epoch: selected.epoch, revision: selected.revision, backend: selected.backend || 'opencode',
-      sessionId: selected.sessionId || null, sessionUuid: selected.identity?.sessionUuid || null }) });
+    showV2Tool,
+    held: () => selected && Object.freeze({ epoch: selected.epoch ?? null, revision: selected.revision ?? null, backend: selected.backend || 'opencode',
+      sessionId: selected.sessionId || null, sessionUuid: selected.identity?.sessionUuid || null, v2: !!selected.v2 }) });
   document.addEventListener('selectionchange', render);
   document.addEventListener('visibilitychange', () => { void pollInspection(); });
   setInterval(() => { void pollInspection(); }, 700);

@@ -715,7 +715,7 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 .pane-switch button { padding:1px 10px; font-size:var(--ribbon-fs); line-height:1.35; border:0; border-radius:4px; background:transparent; color:var(--text-2); }
 .pane-switch button:hover { background:var(--surface-3); }
 .pane-switch button[aria-pressed=true] { background:var(--surface-hi); color:var(--text); font-weight:650; }
-/* Tiny V1/V2 pane version switches sitting at the top-right of Programs and Conversation without altering .pane-title. */
+/* Tiny V1/V2 pane version switch sitting at the top-right of Programs (until Stage B retires V1 Programs). */
 .v2-pane-toggle { position:absolute; top:1px; right:4px; z-index:5; display:inline-flex; align-items:center; gap:1px; padding:1px; border:1px solid var(--line); border-radius:4px; background:var(--surface); }
 .v2-pane-toggle button { padding:0 5px; height:16px; font-size:10px; line-height:14px; font-weight:700; letter-spacing:.03em; border:0; border-radius:3px; background:transparent; color:var(--text-dim); }
 .v2-pane-toggle button:hover { color:var(--text); background:var(--surface-3); }
@@ -724,288 +724,28 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 .v2-pane-frame[hidden] { display:none !important; }
 body.side-dragging .v2-pane-frame { pointer-events:none; }
 aside.v2-active > :not(.pane-title):not(#v2-programs-toggle):not(#v2-programs-frame) { display:none !important; }
-#history.v2-active > :not(.pane-title):not(#v2-conversation-toggle):not(#v2-conversation-frame) { display:none !important; }
-#rounds-pane.v2-active > :not(.pane-title):not(#v2-rounds-toggle):not(#v2-rounds-frame) { display:none !important; }
-/* When V2 Conversation opens V1's existing New Manager / Sub-session box, overlay only #history-new-slot above the iframe. */
-#history.v2-active > #history-topbar:has(#history-new-slot :is(#claude-new-manager-form:not([hidden]),#claude-new-sub-form:not([hidden]),#claude-new-status:not(:empty))) { display:block !important; position:absolute; top:var(--pane-title-room); left:0; right:0; height:0; overflow:visible; z-index:20; }
-#history.v2-active > #history-topbar > :not(#history-new) { display:none !important; }
-#history.v2-active > #history-topbar > #history-new { display:block !important; }
-#history.v2-active > #history-topbar > #history-new > button { display:none !important; }
+/* Direct-mount V2 hosts inside desktop Conversation (#history) and Rounds (#rounds-pane) columns. */
+.v2-host { flex:1 1 auto; display:flex; flex-direction:column; min-width:0; min-height:0; overflow:hidden; }
+.v2-boot-unavail { margin:10px; padding:8px 11px; border:1px solid #6b5328; border-radius:5px; background:#2b2316; color:#f3d59c; font-size:12.5px; }
+/* Overlay V1's existing New Manager / Sub-session dialog cleanly above direct-mounted V2 Conversation when opened. */
+#history > #history-topbar { display:none; }
+#history > #history-topbar:has(#history-new-slot :is(#claude-new-manager-form:not([hidden]),#claude-new-sub-form:not([hidden]),#claude-new-status:not(:empty))) { display:block; position:absolute; top:var(--pane-title-room); left:0; right:0; height:0; overflow:visible; z-index:20; }
+#history > #history-topbar > #history-new { display:block !important; }
+#history > #history-topbar > #history-new > button { display:none !important; }
+#rounds-pane { position:relative; flex-direction:column; min-height:0; overflow:hidden; border:1px solid var(--line); border-radius:6px; background:var(--bg); }
 body.embedded #history-switch { display:none; }
 /* 📄 View's column (sessions.html #desktop-view, shown by html.view-on above): glimpse.html fills it under its title. */
 .desktop-view { flex-direction:column; min-width:0; min-height:0; border:1px solid var(--line); border-radius:6px; background:var(--bg); overflow:hidden; }
 #desktop-view-frame { flex:1; display:block; width:100%; height:100%; min-height:0; border:0; background:var(--bg); }
 body.side-dragging #desktop-view-frame { pointer-events:none; }
-/* The status topbar is one row: the context pie, the conversation's name immediately beside it, then the
-   activity banner (whose own state dot stays inside it). The name alone may shrink; the pie never does. */
-#history-topbar { flex:none; position:sticky; top:0; z-index:1; display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
-#history-session-name { order:1; flex:0 1 auto; min-width:0; max-width:min(35%,28ch); color:var(--link); font-size:var(--fs-base); font-weight:650; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-#history-session-name:empty { display:none; }
-#history-session-name[role=button] { cursor:pointer; }
-#history-session-name[role=button]:focus-visible { outline:1px solid var(--link); outline-offset:2px; }
-/* Outside the name (its text remains only the name), in the top layer: no flex space or pane resize. */
-#history-manager-family { position:fixed; inset:auto; margin:0; padding:4px; max-width:calc(100vw - 8px); overflow:auto; border:1px solid var(--line); border-radius:6px; background:var(--surface); color:var(--text); box-shadow:0 6px 20px #0006; }
-#history-manager-family > button { display:block; width:100%; padding:5px 9px; border:0; border-radius:3px; background:transparent; color:var(--link); font:inherit; text-align:left; white-space:nowrap; }
-#history-manager-family > button.manager-family-start { margin-top:4px; padding-top:9px; border-top:1px solid var(--line); border-top-left-radius:0; border-top-right-radius:0; }
-#history-manager-family > button[aria-checked=true] { font-weight:650; background:var(--surface-hi); }
-#history-manager-family > button:hover,#history-manager-family > button:focus-visible { background:var(--surface-3); outline:1px solid var(--link); outline-offset:-1px; }
-#history-manager-family .manager-family-hint { opacity:.7; font-size:.85em; }
-.context-gauge { order:0; flex:none; position:relative; z-index:auto; left:auto; top:auto; width:var(--gauge-size); height:var(--gauge-size); border-radius:50%; cursor:help;
-  box-shadow:0 0 0 1px var(--gauge-ring);
-  --gauge-color:color-mix(in oklch, var(--gauge-red) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-orange-at)) / (var(--gauge-red-at) - var(--gauge-orange-at)), 1) * 100%),
-    color-mix(in oklch, var(--gauge-orange) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-green-until)) / (var(--gauge-orange-at) - var(--gauge-green-until)), 1) * 100%), var(--gauge-green)));
-  background:conic-gradient(var(--gauge-color) calc(var(--gauge-fill, 0) * 1%), var(--gauge-rest) 0); }
-.context-gauge[data-known=false] { background:var(--gauge-unknown); opacity:.55; }
-.context-gauge[data-known=tokens] { background:repeating-conic-gradient(var(--gauge-unknown) 0 10deg, var(--gauge-rest) 10deg 20deg); }
-#history-activity { position:relative; padding:6px 10px 6px 26px; border:1px solid var(--activity-border); border-radius:5px; background:var(--activity-bg); font-size:var(--activity-fs); font-weight:600; overflow-wrap:anywhere; }
-/* In the status row the banner takes the remaining width after the pie and the name. */
-#history-topbar > #history-activity { order:2; flex:1 1 240px; min-width:0; }
-/* Activity text never changes the ribbon's height; its hover text carries the full line.
-   The no-session button and the separate quota halt banner keep their layouts. */
-#history-topbar > #history-activity:not([data-offer=true]) {
-  block-size:calc(1lh + 14px); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
-}
-html.hide-sidebar:not(.rounds-on,.view-on) #history-topbar > #history-activity:not([data-offer=true]) {
-  flex-basis:0;
-}
-#history-activity::before { content:""; position:absolute; left:10px; top:calc(50% - 4px); width:8px; height:8px; border-radius:50%; background:var(--activity-dot-unknown); }
-#history-activity[data-state=idle]::before { background:var(--activity-dot-idle); }
-#history-activity[data-state=thinking]::before { background:var(--activity-dot-thinking); box-shadow:0 0 6px var(--activity-dot-thinking); }
-#history-activity[data-state=writing]::before { background:var(--activity-dot-writing); box-shadow:0 0 6px var(--activity-dot-writing); }
-#history-activity[data-state=tool]::before { background:var(--activity-dot-tool); box-shadow:0 0 6px var(--activity-dot-tool); }
-#history-activity[data-state=retrying]::before { background:var(--activity-dot-retrying); }
-#history-activity[data-state=permission]::before { background:var(--activity-dot-permission); }
-#history-activity[data-state=busy]::before { background:var(--activity-dot-tool); box-shadow:0 0 6px var(--activity-dot-tool); }
-/* No conversation selected: an invitation, not a live-status claim. The native button owns the whole bar. */
-#history-activity[data-offer=true] { padding:0; border-style:dashed; border-color:var(--link); background:var(--surface); }
-#history-activity[data-offer=true]::before { display:none; }
-#history-manager-offer { display:block; width:100%; padding:6px 10px; border:0; border-radius:inherit; background:transparent; color:var(--link); font:inherit; text-align:left; overflow-wrap:anywhere; cursor:pointer; }
-#history-manager-offer:hover { background:var(--surface-hi); }
-#history-manager-offer:focus-visible { outline:2px solid var(--focus); outline-offset:-3px; }
-#history-halt { flex:none; margin:4px 0 0; padding:5px 10px; border:1px solid var(--halt-border); border-radius:5px; background:var(--halt-bg); color:var(--halt-text); font-size:var(--activity-fs); font-weight:600; overflow-wrap:anywhere; white-space:pre-line; }
-/* While the halt line still sits inside the status topbar, it takes a whole second row of it. */
-#history-topbar > #history-halt { order:3; flex:0 0 100%; }
-#history-halt[hidden] { display:none; }
-/* ＋ New Manager and ↳ New sub-session at the very right of the row: glyphs only, the words in their tooltips. */
-#history-new { order:2; flex:none; display:flex; gap:3px; margin-left:auto; }
-#history-new[hidden] { display:none; }
-#history-new > button { width:24px; height:24px; padding:0; line-height:1; background:transparent; border-color:var(--line); color:var(--text-2); }
-#history-new > button:hover:not(:disabled) { background:var(--surface-3); color:var(--text); }
-/* The one New Manager box, moved here when opened from this row (app.js placeNewBox). It lies over the conversation, so
-   opening it changes no height: Following and the reading place never notice. It hangs from the row whatever the row wraps
-   to, and fits the frame under the pane's title: on this absolute box 100% is the row's own height. It shows only while it holds something. */
+/* New Manager / Sub-session overlay slot opened from V2 Conversation (app.js placeNewBox). */
 #history-new-slot { display:none; position:absolute; top:calc(100% + 3px); right:0; width:min(460px,100%); max-height:calc(100vh - 15px - var(--pane-title-room) - 100%); overflow:auto; border:1px solid var(--line-strong); border-radius:6px; background:var(--surface); box-shadow:0 8px 28px #0008; }
 #history-new-slot:has(#claude-new-manager-form:not([hidden]),#claude-new-sub-form:not([hidden]),#claude-new-status:not(:empty)) { display:block; }
 #history-new-slot :is(#claude-new-manager-form,#claude-new-sub-form) { margin-top:0; border:0; }
-/* Box closed, launch under way: this line alone stays, and ✕ (a click on it) dismisses it. */
 #history-new-slot #claude-new-status { margin:0; padding:3px 7px; cursor:pointer; }
 #history-new-slot #claude-new-status::after { content:" ✕"; }
-/* the OpenCode conversation header: where Dan is (title, ses_ id with copy, Open in CodeNomad) */
-.oc-header { flex:none; margin:3px 0 2px; padding:3px 8px; border:1px solid var(--glance-border); border-left:2px solid var(--backend-opencode); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-small); }
-.oc-header-line { display:flex; flex-wrap:wrap; align-items:baseline; gap:3px 8px; min-width:0; }
-.oc-header-role { color:var(--text-dim); font-weight:650; }
-.oc-header-title { min-width:0; font-weight:650; color:var(--text); overflow-wrap:anywhere; }
-.oc-header-id { font-family:var(--mono); font-size:var(--fs-micro); color:var(--side-meta); user-select:all; overflow-wrap:anywhere; }
-.oc-header-copy { cursor:pointer; user-select:none; padding:0 3px; border-radius:3px; color:var(--side-meta); }
-.oc-header-copy:hover { color:var(--text); background:var(--surface-3); } .oc-header-copy.copied { color:var(--side-live); }
-.oc-header .glance-focus { margin:0; font-size:var(--fs-micro); }
-.oc-header-missing { font-size:var(--fs-micro); color:var(--error-text); }
-.oc-header-facts { font-size:var(--fs-micro); color:var(--side-meta); overflow-wrap:anywhere; }
-
-/* tiny expander: everything that used to fill the top of the pane */
-#history-more-info { flex:none; font-size:var(--more-fs); color:var(--more-color); margin:1px 0 3px; }
-#history-more-info > summary { cursor:pointer; width:max-content; padding:0 4px; line-height:15px; }
-#history-more-info > summary:hover { color:var(--text-2); }
-#history-more-info .more-alert { display:none; margin-left:5px; color:var(--more-alert); }
-#history-more-info:has([data-error=true]) .more-alert { display:inline; }
-#history-more-info[open] { max-height:45vh; overflow:auto; border-bottom:1px solid var(--line); padding-bottom:6px; }
-.more-body { font-size:12.5px; color:var(--text-2); padding:4px 6px 0; }
-.more-body p { margin:4px 0; }
-#history-source,#history-window,#history-capabilities { color:var(--text-2); overflow-wrap:anywhere; }
-#history-evidence { margin:6px 0; color:var(--text-2); }
-#history-live { white-space:pre-wrap; overflow-wrap:anywhere; max-height:180px; overflow:auto; font:12px/1.4 var(--mono); }
-
-/* control ribbon */
-#history-ribbon { flex:none; display:flex; align-items:center; gap:10px; min-height:var(--ribbon-h); padding:2px 6px; margin-bottom:4px; background:var(--ribbon-bg); border:1px solid var(--ribbon-border); border-radius:5px; font-size:var(--ribbon-fs); color:var(--text-2); overflow:hidden; }
-#history-ribbon button { font-size:var(--ribbon-fs); line-height:1.3; padding:1px 8px; border-radius:11px; background:transparent; border:1px solid var(--line); }
-#history-ribbon button:hover { background:var(--surface-3); }
-#history-follow { display:inline-flex; align-items:center; gap:6px; font-weight:600; }
-#history-follow[aria-pressed=true] { background:var(--follow-on-bg); border-color:var(--follow-on-border); color:var(--follow-on-text); }
-#history-follow[aria-pressed=false] { background:var(--follow-off-bg); border-color:var(--follow-off-border); color:var(--follow-off-text); }
-.follow-dot { width:7px; height:7px; border-radius:50%; background:var(--follow-off-dot); }
-#history-follow[aria-pressed=true] .follow-dot { background:var(--follow-on-dot); animation:follow-pulse 2s ease-in-out infinite; }
-@keyframes follow-pulse { 50% { opacity:.35; } }
-.ribbon-group { display:inline-flex; align-items:center; gap:2px; }
-.ribbon-caption { font-size:var(--fs-tiny); margin-right:2px; }
-.ribbon-caption.you { color:var(--you-label); } .ribbon-caption.final { color:var(--final-label); }
-#history-ribbon button.nav { padding:0 6px; border-radius:3px; border-color:transparent; }
-#history-ribbon button.chip[aria-pressed=true] { background:var(--surface-hi); border-color:var(--line-strong); color:var(--text); }
-#history-ribbon #history-successor { border-color:var(--follow-on-border); color:var(--follow-on-text); }
-#history-ribbon #ribbon-reconnect { flex:none; }
-#history-ribbon #ribbon-reconnect[data-attention=true] { background:var(--reconnect-attention-bg); border-color:var(--reconnect-attention-border); color:var(--edge-stale-text); font-weight:650; }
-#history-follow[data-state=stale] { background:var(--edge-stale-bg); border-color:var(--edge-stale-border); color:var(--edge-stale-text); }
-.ribbon-session { margin-left:auto; color:var(--text-faint); font-size:var(--fs-tiny); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
-
-#history-viewport { flex:1; min-height:200px; overflow:auto; overflow-anchor:none; border:1px solid var(--line); border-radius:5px; background:var(--bg); }
-/* Keep native text selection and pinch zoom, including in nested code and table scrollers. */
-#history-viewport, .history-event :is(pre,table) { touch-action:manipulation; }
-#history-events { padding:2px 0 10px; }
-#running-tools { flex:none; max-height:25vh; overflow:auto; margin-bottom:4px; padding:5px 9px; background:var(--running-bg); border-left:3px solid var(--running-border); font-size:var(--fs-small); }
-.running-tools[hidden] { display:none; }
-.running-tools-title { font-weight:600; color:var(--running-text); }
-.running-tool { display:grid; grid-template-columns:auto 1fr; gap:2px 10px; padding-top:4px; }
-.running-tool-name,.running-tool-time { color:var(--running-text); }
-.running-tool-time { text-align:right; font-variant-numeric:tabular-nums; }
-#running-tools .running-tool-preview { grid-column:1/-1; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--text-2); max-height:3.9em; overflow:auto; }
-/* The floating Rounds pill, always on screen (sessions.js latestBadge), and the yellow notes badge left of it while the
-   conversation has noted entries: a strip stuck to the viewport's bottom that also ends the conversation in room for
-   them, so at the newest turn they cover nothing (no layout shift). The pill is grey "Rounds" while nothing is new; red or
-   the accent amber while something has not been seen (seen-latest.js), pulsing about 5 s as new material arrives. The
-   notes badge wears the notes' own yellow (outlined, never filled, so it never reads as the amber of new rows). */
-#history-latest-dock { position:sticky; bottom:0; height:50px; pointer-events:none; }
-#history-pills { position:absolute; right:14px; bottom:10px; display:flex; align-items:center; gap:8px; pointer-events:none; }
-:is(#history-latest-badge,#history-notes-badge) { pointer-events:auto; padding:6px 15px; font-size:15.5px; font-weight:600; border-radius:999px;
-  box-shadow:0 2px 10px rgba(0,0,0,.45); cursor:pointer; white-space:nowrap; }
-#history-latest-badge { background:#2a313d; border:1px solid #6b778b; color:#d3dae5; }
-#history-notes-badge { background:#3a3218; border:1px solid #ffd75e; color:#ffe3a3; }
-:is(#history-latest-badge,#history-notes-badge)[hidden] { display:none; }
-#history-latest-badge[data-unseen=true] { background:#8a5200; border-color:#ffc04d; color:#fff; }
-/* A final reply is among the unseen rows: the final-answer bubble's red (--final-accent), not the working orange. */
-#history-latest-badge[data-unseen=final] { background:#9a2a22; border-color:var(--final-accent); color:#fff; }
-#history-latest-badge[data-pulse=on] { animation:latest-new-pulse 1.25s ease-out 4; }
-#history-latest-badge[data-unseen=final][data-pulse=on] { animation:latest-final-pulse 1.25s ease-out 4; }
-@keyframes latest-new-pulse { 0% { box-shadow:0 2px 10px rgba(0,0,0,.45),0 0 0 0 rgba(255,192,77,.9); } 100% { box-shadow:0 2px 10px rgba(0,0,0,.45),0 0 0 14px rgba(255,192,77,0); } }
-@keyframes latest-final-pulse { 0% { box-shadow:0 2px 10px rgba(0,0,0,.45),0 0 0 0 rgba(255,107,97,.9); } 100% { box-shadow:0 2px 10px rgba(0,0,0,.45),0 0 0 14px rgba(255,107,97,0); } }
-@media (prefers-reduced-motion:reduce) { #history-latest-badge[data-pulse=on] { animation:none; box-shadow:0 2px 10px rgba(0,0,0,.45),0 0 0 3px #ffc04d; }
-  #history-latest-badge[data-unseen=final][data-pulse=on] { animation:none; box-shadow:0 2px 10px rgba(0,0,0,.45),0 0 0 3px var(--final-accent); } }
-.seen-end { display:block; height:0; margin:0; padding:0; }
-/* The Rounds pill's click: the rounds list (sessions.js roundsPanel, seen-latest.js paintRounds), a panel filling the
-   conversation pane at full size down to just above the pill, however many rows it has; a press in the margin left round it
-   closes it. A reply row's left bar: red unread, dim read, amber under way; each of your messages is its own row above, on
-   your messages' green. An unread round is marked below as one unit. */
-#history-rounds { position:absolute; z-index:6; inset:var(--pane-title-room) 14px max(60px, var(--rounds-pill-room, 0px)); container-type:inline-size;
-  display:flex; flex-direction:column; gap:8px; padding:10px 12px 12px; border:1px solid var(--line-strong); border-radius:10px;
-  background:var(--surface); box-shadow:0 8px 28px rgba(0,0,0,.55); }
-#history-rounds[hidden] { display:none; }
-/* Docked: the very same element and controls under the pane title, not a dialog or an overlay. Only the header toggle
-   hides it; the pop-up's heading and close button give way to the pane's title and toggle. */
-#rounds-pane { position:relative; flex-direction:column; min-height:0; overflow:hidden; border:1px solid var(--line); border-radius:6px; background:var(--bg); }
-#rounds-pane > #history-rounds { position:static; inset:auto; z-index:auto; flex:1; min-height:0; border:0; border-radius:0; box-shadow:none; padding:5px 10px 10px; }
-#rounds-pane :is(#history-rounds-title,#history-rounds-close) { display:none; }
-#history-rounds .rounds-head { flex:none; display:flex; align-items:baseline; gap:10px; }
-#history-rounds-summary { flex:1; min-width:0; font-size:var(--fs-small); color:var(--text-dim); }
-/* Red while any round is unread, and then a click target: it brings the first unread round into the list's view. */
-#history-rounds-summary[data-unseen=true] { color:#ff9a92; font-weight:650; cursor:pointer; text-decoration:underline dotted; text-underline-offset:3px; }
-#history-rounds-close { flex:none; padding:1px 8px; }
-/* A narrow column: the counts take a line of their own under the title and buttons, or they stand one letter wide. */
-@container (max-width:260px) { #history-rounds .rounds-head { flex-wrap:wrap; gap:2px 10px; } #history-rounds-title { flex:1; } #history-rounds-summary { flex-basis:100%; order:1; } }
-/* A narrow column: Play unread is its speaker alone, on the counts' own line, so the head keeps its two lines. */
-@container (max-width:260px) { #history-rounds-summary:has(+ #history-rounds-play:not([hidden])) { flex:1 1 calc(100% - 40px); } #history-rounds #history-rounds-play { order:1; padding:0 4px; font-size:var(--fs-small); line-height:1; } #history-rounds #history-rounds-play .rounds-play-label { display:none; } }
-#history-rounds-list { flex:1 1 auto; min-height:0; margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:5px; overflow-y:auto; overscroll-behavior:contain; }
-#history-rounds-list:empty { flex:none; } /* the "No finished round" line under the head, the foot still at the bottom */
-/* A row: [read dot] [the jump] [☆], and under the jump its item's note (and under the ☆ its 📝), placed in a grid so the
-   note and the 📝 coming and going never move the dot, the jump or the ☆ sideways. */
-#history-rounds-list > li { flex:none; display:grid; grid-template-columns:auto minmax(0,1fr) auto; }
-#history-rounds-list > li > .round-read { grid-column:1; grid-row:1 / span 2; margin-right:4px; }
-#history-rounds-list > li > .round-jump { grid-column:2; grid-row:1; }
-#history-rounds-list > li > .round-star { grid-column:3; grid-row:1; margin-left:4px; }
-#history-rounds-list > li > .round-note-fold { grid-column:2 / span 2; grid-row:2; margin:2px 0 1px 8px; }
-#history-rounds-list > li > .round-note-add { grid-column:3; grid-row:2; margin:2px 0 0 4px; padding:2px 0; opacity:.8; }
-/* A press-and-hold on a row (seen-latest.js wireHold) turns off text selection on it for that press only. */
-#history-rounds-list .round-jump[data-round-press] { -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
-#history-rounds-list > li[data-wake=you] + li { margin-top:-3px; } /* your message's row close above its round's reply */
-#history-rounds-list .round-jump { display:block; flex:1 1 0; min-width:0; width:100%; padding:5px 10px 6px; text-align:left; border:0; border-left:4px solid var(--line); border-radius:0 8px 8px 0; background:var(--surface-2); cursor:pointer; }
-#history-rounds-list .round-jump:hover { filter:brightness(1.2); }
-#history-rounds-list .round-head { display:flex; align-items:baseline; gap:8px; min-width:0; padding-right:16px; }
-/* The row's ⋯ (item-stars.js itemMenu: the ★ list's own entry menu for its item), over the jump's top right: a sibling,
-   never inside it (a press on it is never the row's hold or jump), in the room its head keeps (padding-right), so the
-   preview, the dot and the ☆ never move. */
-#history-rounds-list > li > .round-more { grid-column:2; grid-row:1; justify-self:end; align-self:start; z-index:1; width:26px; height:24px; margin:0; padding:0;
-  border:0; border-radius:0 8px 0 6px; background:transparent; color:var(--text-dim); font-size:15px; line-height:1; cursor:pointer; user-select:none; }
-#history-rounds-list > li > .round-more:is(:hover,:focus-visible,[aria-expanded=true]) { background:var(--surface-3); color:var(--text); }
-/* The row's 🔊 (seen-latest.js paintRounds' aloud callback): over the jump's top right like the ⋯, a sibling never inside
-   it, left of the ⋯ when there is one; its head keeps room for both so the preview, the dot and the ☆ never move. */
-#history-rounds-list > li > .round-aloud { grid-column:2; grid-row:1; justify-self:end; align-self:start; z-index:1; width:26px; height:24px; margin:0; padding:0; border:0; border-radius:6px; background:transparent; color:var(--text-dim); font-size:14px; line-height:1; cursor:pointer; user-select:none; }
-#history-rounds-list > li > .round-aloud:has(+ .round-more) { margin-right:26px; }
-#history-rounds-list > li > .round-aloud:is(:hover,:focus-visible) { background:var(--surface-3); color:var(--text); }
-#history-rounds-list > li:has(> .round-aloud + .round-more) .round-head { padding-right:42px; }
-#history-rounds-list .round-wake { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-#history-rounds-list .round-meta { flex:none; font-size:var(--fs-small); color:var(--text-dim); font-variant-numeric:tabular-nums; }
-/* A row's preview (seen-latest.js fill): a short message whole (six lines at most), else its first three lines, a very
-   small ⋯ row and its last three (the end box bottom-aligned, so what does not fit is cut at its top). */
-#history-rounds-list .round-text { display:block; margin-top:2px; line-height:1.35; color:var(--text-2); overflow-wrap:anywhere; white-space:pre-line; }
-#history-rounds-list .round-line { display:block; max-height:calc(6 * 1.35em); overflow:hidden; }
-#history-rounds-list .round-text:is([data-clip=split],[data-clip=open]) .round-line { max-height:calc(3 * 1.35em); }
-#history-rounds-list .round-gap { display:none; height:9px; font-size:12px; line-height:7px; color:var(--text-dim); }
-#history-rounds-list .round-text:is([data-clip=split],[data-clip=open]) .round-gap { display:block; }
-#history-rounds-list .round-end { display:none; max-height:calc(3 * 1.35em); overflow:hidden; flex-direction:column; justify-content:flex-end; }
-#history-rounds-list .round-text[data-clip=split] .round-end { display:flex; }
-/* An UNREAD round (seen-latest.js paintRounds; Dan's own marks), never mistaken for an answer's faint red: its reply row
-   a full red ring and a deep red ground (the first unread: a thicker, brighter ring); each of your messages in it keeps
-   its green but wears the same ring, so the round reads as one. Its ● is the read dot in the gutter. */
-#history-rounds-list :is([data-state=unread],[data-state=first]) .round-jump { border-left-color:var(--final-accent); background:rgba(255,107,97,.24); box-shadow:inset 0 0 0 2px var(--final-accent); }
-#history-rounds-list :is([data-state=unread],[data-state=first]) .round-text { color:var(--text); }
-#history-rounds-list [data-state=first] .round-jump { box-shadow:inset 0 0 0 3px #ff8f87; background:rgba(255,107,97,.3); }
-#history-rounds-list [data-state=live] .round-jump { border-left-color:var(--running-border); background:var(--running-bg); }
-#history-rounds-list [data-wake=you] .round-jump { border-left-color:var(--you-accent); background:var(--you-bg); box-shadow:inset 0 0 0 1px var(--you-border); }
-#history-rounds-list [data-wake=you][data-unread] .round-jump { box-shadow:inset 0 0 0 2px var(--final-accent); }
-#history-rounds-list [data-wake=you][data-unread=first] .round-jump { box-shadow:inset 0 0 0 3px #ff8f87; }
-/* Read is still an active red, not a disabled row. Favorites mix red with indigo; unread favorites keep more red.
-   Unstarred unread rows above, including the first-unread ring, are unchanged. User rows keep their green. */
-#history-rounds-list [data-message-read=true] .round-jump { background:#362127; border-left-color:#d6534b; }
-#history-rounds-list [data-message-starred] .round-jump { background:linear-gradient(105deg,#432532,#36263f 56%,#2c2747); border-left-color:#c494f5; }
-#history-rounds-list [data-message-starred][data-message-read=false] .round-jump { background:linear-gradient(105deg,#62303b,#4d2b42 56%,#392b52); border-left-color:#ff718d; }
-#history-rounds-list [data-message-starred][data-state=first] .round-jump { background:linear-gradient(105deg,#6b343d,#532d45 56%,#392b52); }
-/* The read dot (seen-latest.js toggleRead) in a left gutter before the row, never inside it: ● red while unread, ○ dim
-   while read; rows without one keep the gutter empty, so every row stays aligned. */
-#history-rounds-list .round-read { flex:none; width:24px; padding:5px 0 0; font-size:15px; line-height:1.2; text-align:center; border:0; border-radius:6px; background:none; color:var(--text-faint); }
-#history-rounds-list button.round-read { cursor:pointer; }
-#history-rounds-list button.round-read:hover { background:var(--surface-3); color:var(--text); }
-#history-rounds-list button.round-read[aria-pressed=false] { color:var(--final-accent); }
-/* The round last jumped to (page memory): a thin accent edge, ↩ before its time. */
-#history-rounds-list [data-opened=true] .round-jump { outline:1px solid #91baff; outline-offset:-1px; }
-#history-rounds-list [data-wake=you] .round-wake { color:var(--you-label); }
-#history-rounds-empty { margin:2px; color:var(--text-dim); }
-/* A row's ☆ (seen-latest.js toggleStar, opcItemStars): its own item's, beside its button; gold once starred. */
-#history-rounds-list .round-star { flex:none; width:30px; padding:0; font-size:16px; border:0; border-radius:6px; background:var(--surface-2); color:var(--text-dim); cursor:pointer; }
-#history-rounds-list .round-star[aria-pressed=true],#history-rounds-starred[aria-pressed=true] { color:#ffd75e; }
-#history-rounds-starred,#history-rounds-play { flex:none; padding:1px 8px; }
-#history-rounds-desk,#history-rounds-noted { flex:none; padding:1px 8px; }
-#history-rounds-desk[aria-pressed=true] { color:var(--desk-accent); border-color:var(--desk-border); }
-#history-rounds-noted[aria-pressed=true] { color:#ffd75e; }
-#history-rounds-list > li > .round-desk-links { grid-column:2; grid-row:1; justify-self:end; align-self:end; z-index:1; display:flex; flex-wrap:wrap; gap:4px 10px; padding:2px 8px 5px; color:#b8d7ff; font-size:var(--fs-small); }
-#history-rounds-list > li[data-desk=true] > .round-jump { padding-bottom:28px; }
 .opc-stars-desk-links { display:flex; flex-wrap:wrap; gap:6px 12px; padding:4px 0; color:#b8d7ff; }
 .opc-stars-desk-filter[aria-pressed=true] { color:var(--desk-accent); border-color:var(--desk-border); }
-@container (max-width:180px) {
-  #history-rounds .rounds-head { gap:2px; }
-  #history-rounds-title { font-size:11px; }
-  #history-rounds :is(#history-rounds-desk,#history-rounds-noted,#history-rounds-starred,#history-rounds-close) { padding:1px 2px; min-width:18px; font-size:12px; }
-}
-#history-rounds .round-note-actions button { padding:3px 6px; font-size:var(--fs-small); }
-@container (max-width:180px) {
-  #history-rounds .round-note-actions { column-gap:4px; }
-  #history-rounds .round-note-actions button { padding:3px 2px; font-size:11px; }
-  /* Mark all read is visible once the marks client is loaded. At a 190 px column the two foot
-     buttons must stay one line, or the list gives up the share the pane check requires. */
-  #history-rounds .rounds-foot { gap:4px; }
-  #history-rounds .rounds-foot button { min-width:0; padding:4px 2px; font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-}
-#history-rounds .rounds-foot { flex:none; display:flex; gap:8px; margin-top:auto; }
-#history-rounds .rounds-foot button { flex:1 1 0; padding:6px 10px; font-weight:650; border-radius:6px; }
-#history-rounds .rounds-foot button[hidden] { display:none; }
-/* Mark all read's Undo (seen-latest.js armUndoRow): an inline control beside the button in the panel's own foot, about 10 s. */
-#history-rounds .rounds-foot .rounds-undo-row { flex:none; display:inline-flex; align-items:center; gap:10px; padding:3px 6px 3px 12px; border:1px solid var(--line-strong); border-radius:6px; background:var(--surface-hi); color:var(--text); font-size:var(--fs-small); }
-.rounds-undo-act { padding:3px 12px; font-weight:650; border-color:#91baff; background:#283d5b; }
-#history-rounds-latest { border-color:#91baff; background:#283d5b; }
-/* under the newest message whenever it is not the live head: never a silent end */
-#history-edge { margin:0 8px 10px; padding:5px 10px; border:1px dashed var(--line-strong); border-radius:4px; font-size:var(--fs-small); color:var(--edge-behind-text); display:flex; flex-wrap:wrap; gap:4px 12px; align-items:baseline; }
-#history-edge[hidden] { display:none; }
-#history-edge[data-kind=stale] { background:var(--edge-stale-bg); border:1px solid var(--edge-stale-border); color:var(--edge-stale-text); font-weight:600; }
-#history-edge[data-kind=loading] { color:var(--text-dim); border-style:dotted; }
-#history-edge[data-kind=notice] { border:0; padding:0 10px; color:var(--text-dim); }
-#history-edge .edge-damaged { flex-basis:100%; color:var(--text-dim); font-weight:400; }
-#history-edge .edge-action { font-size:var(--fs-small); }
 
 /* ------------------------------------------------------------------ turns */
 .history-event { margin:var(--turn-gap) 8px; padding:6px 10px; background:var(--turn-bg); border-left:3px solid var(--line); border-radius:0 4px 4px 0; overflow-wrap:anywhere; font-size:var(--fs-prose); }

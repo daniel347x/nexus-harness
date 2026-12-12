@@ -265,31 +265,75 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         sessions_html = (PANE_DIR / "static" / "sessions.html").read_text(encoding="utf-8")
         self.assertIn('<div class="pane-title">Programs</div>', sessions_html)
         self.assertIn('<div class="pane-title">Conversation</div>', sessions_html)
+        self.assertIn('<div class="pane-title">Rounds</div>', sessions_html)
+        # Programs keeps its temporary V1/V2 toggle + iframe until Stage B.
         self.assertIn('id="v2-programs-toggle"', sessions_html)
-        self.assertIn('id="v2-conversation-toggle"', sessions_html)
         self.assertIn('id="v2-programs-frame"', sessions_html)
-        self.assertIn('id="v2-conversation-frame"', sessions_html)
+        # Desktop Conversation & Rounds direct-mount V2 shared core with zero iframes.
+        self.assertIn('href="/v2/v2-widgets.css"', sessions_html)
+        for src in ('/v2/markdown.js', '/v2/v2-marks-client.js', '/v2/v2-conversation-core.js', '/v2/v2-rounds-pane.js'):
+            self.assertIn(f'src="{src}"', sessions_html)
+        self.assertIn('id="v2-conv-host"', sessions_html)
+        self.assertIn('id="v2-rounds-host"', sessions_html)
+        for removed in (
+            'id="v2-conversation-toggle"',
+            'id="v2-conversation-frame"',
+            'id="v2-rounds-toggle"',
+            'id="v2-rounds-frame"',
+            'id="history-events"',
+            'id="history-ribbon"',
+            'id="history-more-info"',
+            'id="history-rounds"',
+        ):
+            self.assertNotIn(removed, sessions_html)
 
         m_programs_html = (PANE_DIR / "static" / "m-programs.html").read_text(encoding="utf-8")
         self.assertNotIn("v2-programs-toggle", m_programs_html)
-        self.assertNotIn("v2-conversation-toggle", m_programs_html)
+        self.assertNotIn("v2-conv-host", m_programs_html)
 
-    def test_v1_toggle_resume_and_new_session_bridge_wiring(self):
+    def test_desktop_direct_mount_callbacks_503_loader_and_v1_conv_removal(self):
         sessions_js = (PANE_DIR / "static" / "sessions.js").read_text(encoding="utf-8")
         sessions_css = (PANE_DIR / "static" / "sessions.css").read_text(encoding="utf-8")
 
-        # Switching back to V1 must resume polling (bypassing stale card gating), reload empty views, and forward new-session clicks.
-        self.assertIn("function resumeV1Conversation()", sessions_js)
-        self.assertIn("state.cardEventsDue=true;", sessions_js)
-        self.assertIn("state.v2ResumePending=true;", sessions_js)
-        self.assertIn("event.data.type==='v2-new-session'", sessions_js)
+        # Direct-mount wiring + desktop callbacks + :9912-down HTTP 503 retry loader.
+        self.assertIn("function wireV2Direct()", sessions_js)
+        self.assertIn("mountV2Conversation", sessions_js)
+        self.assertIn("mountV2Rounds", sessions_js)
+        self.assertIn("desktopV2EditNote", sessions_js)
+        self.assertIn("desktopV2Reply", sessions_js)
+        self.assertIn("desktopV2ReadAloud", sessions_js)
+        self.assertIn("desktopV2InspectTool", sessions_js)
+        self.assertIn("v2-boot-unavail", sessions_js)
+        self.assertIn("/api/v2/health", sessions_js)
         self.assertIn("'history-new-sub':'history-new-manager'", sessions_js)
-        # Overlay CSS lets V1's existing New Manager / Sub-session dialog render cleanly above V2 Conversation without moving DOM nodes.
-        self.assertIn("#history.v2-active > #history-topbar:has(#history-new-slot", sessions_css)
 
-    def test_stage_a_rounds_toggle_and_desktop_starred_deprecation_keeps_phone_intact(self):
-        """Stage A: V1 Rounds pane exposes V1/V2 toggle defaulting to V2, desktop ★ Starred panel/toggle is removed,
-        and phone /m Starred markup & forwarder remain intact."""
+        # Superseded desktop iframe / V1 conversation resume plumbing deleted cleanly.
+        self.assertNotIn("function resumeV1Conversation()", sessions_js)
+        self.assertNotIn("v2-conversation-frame", sessions_js)
+        self.assertNotIn("v2-rounds-frame", sessions_js)
+        self.assertNotIn("event.data.type==='v2-jump-turn'", sessions_js)
+        self.assertNotIn("event.data.type==='v2-jump-latest'", sessions_js)
+
+        # Overlay CSS lets V1's existing New Manager / Sub-session dialog render cleanly above direct-mounted V2 Conversation.
+        self.assertIn("#history > #history-topbar:has(#history-new-slot", sessions_css)
+        self.assertIn(".v2-host", sessions_css)
+        self.assertNotIn("#v2-conversation-frame", sessions_css)
+        self.assertNotIn("#v2-rounds-frame", sessions_css)
+        self.assertNotIn("#history-ribbon", sessions_css)
+
+        # Desktop Tool Inspector exposes minimal showV2Tool on-demand V2 reader with calm 503 handling and zero /m touch.
+        tool_insp_js = (PANE_DIR / "static" / "tool-inspector.js").read_text(encoding="utf-8")
+        self.assertIn("function showV2Tool(", tool_insp_js)
+        self.assertIn("showV2Tool,", tool_insp_js)
+        self.assertIn("if (selected?.v2) return;", tool_insp_js)
+        self.assertIn("if (selected.v2) { unhold(); return; }", tool_insp_js)
+        self.assertIn("Manager App V2 unavailable (restarting?)", tool_insp_js)
+        m_html = (PANE_DIR / "static" / "m.html").read_text(encoding="utf-8")
+        self.assertNotIn("tool-inspector.js", m_html)
+
+    def test_stage_a_direct_mount_rounds_and_phone_preservation(self):
+        """Leg 9 Stage A alignment: desktop mounts unified V2 Rounds directly (zero iframe, desktop ★ Starred removed),
+        while phone /m (m.html, m.js, m-programs.html, glare.css) and shared V1 browser files stay 100% intact for Track 2."""
         index_html = (PANE_DIR / "static" / "index.html").read_text(encoding="utf-8")
         app_js = (PANE_DIR / "static" / "app.js").read_text(encoding="utf-8")
         style_css = (PANE_DIR / "static" / "style.css").read_text(encoding="utf-8")
@@ -299,16 +343,7 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         m_html = (PANE_DIR / "static" / "m.html").read_text(encoding="utf-8")
         m_programs_html = (PANE_DIR / "static" / "m-programs.html").read_text(encoding="utf-8")
 
-        # Desktop V2 Rounds toggle & iframe present.
-        self.assertIn('id="v2-rounds-toggle"', sessions_html)
-        self.assertIn('id="v2-rounds-frame"', sessions_html)
-        self.assertIn("#rounds-pane.v2-active > :not(.pane-title):not(#v2-rounds-toggle):not(#v2-rounds-frame)", sessions_css)
-        self.assertIn("['rounds',roundsToggle,'opc_v2_rounds','v2']", sessions_js)
-        self.assertIn("event.data.type==='v2-jump-turn'", sessions_js)
-        self.assertIn("event.data.type==='v2-marks-changed'", sessions_js)
-        self.assertIn("if(state.v2RoundsOn)", sessions_js)
-
-        # Superseded desktop ★ Starred panel & toggle removed cleanly.
+        # Superseded desktop ★ Starred panel & toggle stay removed.
         self.assertNotIn('data-pane-toggle="stars"', index_html)
         self.assertNotIn("'stars'", app_js)
         self.assertNotIn("stars-on", app_js)
@@ -320,11 +355,13 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         self.assertNotIn("#stars-pane", sessions_css)
         self.assertNotIn("#ribbon-stars", sessions_css)
 
-        # Shared large overlay (#item-stars) and phone /m Starred view stay intact.
+        # Shared large overlay (#item-stars), phone /m, and shared V1 browser files needed by /m stay intact!
         self.assertIn('id="item-stars"', sessions_html)
         self.assertIn("if(sidebarOnly){try{view.parent?.opcStarredList?.('all');}", sessions_js)
         self.assertIn('id="m-starred"', m_html)
         self.assertIn("item-stars.js", m_programs_html)
+        for shared_for_phone in ("m.js", "glare.css", "conversation.js", "conversation-rounds.js", "item-stars.js", "item-tags.js", "seen-latest.js"):
+            self.assertTrue((PANE_DIR / "static" / shared_for_phone).is_file(), f"Phone-required file missing: {shared_for_phone}")
 
     def test_compute_server_python_closure_singleflight_and_warm_precompute(self):
         """Concurrent post-push requests must compute _compute_server_python_closure once (zero ast.parse stampede)."""

@@ -880,6 +880,37 @@ class V2Reader:
             return fresh
         return snap
 
+    def overlay_session_turn_notes(
+        self,
+        sid: str,
+        session_marks: dict[str, Any],
+        *,
+        on_demand_turn_items: Callable[[], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Merge RAM-cached Room turn notes for one session into a read_session_marks payload (zero extra DB scan)."""
+        if not isinstance(session_marks, dict) or not session_marks.get("ok"):
+            return session_marks
+        clean_sid = v2db.extract_session_id(sid) or sid
+        if not clean_sid:
+            return session_marks
+        snap = self._ensure_turn_items_loaded(on_demand_turn_items)
+        ti_items = snap.get("items") if isinstance(snap, dict) else None
+        if not isinstance(ti_items, dict) or not ti_items:
+            return session_marks
+        prefix = f"turn:{clean_sid}@"
+        turns = session_marks.setdefault("turns", {})
+        for subj, ti in ti_items.items():
+            if not isinstance(subj, str) or not subj.startswith(prefix):
+                continue
+            note_text = str(ti.get("note") or "")
+            if not note_text.strip():
+                continue
+            entry = turns.setdefault(subj, {"read": None, "starred": False, "tags": []})
+            entry["note"] = note_text
+            entry["noted_at"] = ti.get("noted_at")
+            entry["note_version"] = ti.get("note_version")
+        return session_marks
+
     def get_rounds(
         self,
         *,
@@ -931,15 +962,19 @@ class V2Reader:
                 role = str(meta.get("role") or "assistant")
                 seq = meta.get("seq")
                 raw_time = meta.get("time")
-                # Opportunistically fill excerpt/role/seq from already-loaded RAM LRU with zero DB I/O.
-                if (not excerpt or seq is None) and sid:
+                desk_source: str | None = None
+                # Opportunistically fill excerpt/role/seq (and full Desk source when stamped) from already-loaded RAM LRU with zero DB I/O.
+                if sid:
                     with self._cache_lock:
                         lru_entry = self._lru.get(sid)
                     if lru_entry is not None:
                         for t in lru_entry.get("turns") or []:
                             if t.get("subject") == subj:
+                                full_t = str(t.get("text") or "")
                                 if not excerpt:
-                                    excerpt = str(t.get("text") or "")[:300]
+                                    excerpt = full_t[:300]
+                                if "[desk:DR-" in full_t or "From Desk-" in full_t:
+                                    desk_source = full_t[:8000]
                                 if seq is None:
                                     seq = t.get("seq")
                                 if not meta.get("role"):
@@ -956,10 +991,12 @@ class V2Reader:
                     float(raw_time) if isinstance(raw_time, (int, float)) else 0.0,
                 )
                 head, tail = self._turn_preview(excerpt)
-                rows.append({
+                ms_num = sm.get("manager_session") or rs.get("manager_session")
+                row_out: dict[str, Any] = {
                     "subject": subj,
                     "session_id": sid,
                     "session_name": sess_name,
+                    "manager_session": ms_num,
                     "program": prog,
                     "runtime": rt,
                     "role": role,
@@ -975,7 +1012,10 @@ class V2Reader:
                     "tags": list(ti.get("tags") or []),
                     "set_at": set_at,
                     "_sort_ts": sort_ts,
-                })
+                }
+                if desk_source is not None:
+                    row_out["desk_source"] = desk_source
+                rows.append(row_out)
             rows.sort(key=lambda r: (-r["_sort_ts"], r["subject"]))
             for r in rows:
                 r.pop("_sort_ts", None)
@@ -1065,7 +1105,7 @@ class V2Reader:
                 if not read_val:
                     unread_count += 1
             head, tail = self._turn_preview(text)
-            items_out.append({
+            item_out: dict[str, Any] = {
                 "subject": subj,
                 "session_id": sid,
                 "session_name": sess_name,
@@ -1083,7 +1123,10 @@ class V2Reader:
                 "note_version": ti.get("note_version") if ti else None,
                 "tags": tags,
                 "set_at": ti.get("set_at") if ti else None,
-            })
+            }
+            if "[desk:DR-" in text or "From Desk-" in text:
+                item_out["desk_source"] = text[:8000]
+            items_out.append(item_out)
 
         return {
             "ok": True,
