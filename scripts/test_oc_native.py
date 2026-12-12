@@ -602,3 +602,12 @@ def test_an_inconclusive_opencode_verdict_is_the_one_check_item_with_the_verdict
     binary_sha12 = hashlib.sha256(binary.read_bytes()).hexdigest()[:12]
     assert binary_sha12 != item['sha12']
     assert value['runtimes']['opencode']['verdict'] == 'inconclusive'
+
+
+def test_ascii_context_escapes_nul_and_control_bytes_so_packets_stay_plain_text(tmp_path):
+    blob = tmp_path / 'fake.bin'
+    blob.write_bytes(b'\x00\x01before\n\tMY_NATIVE_KEY\x00\x1f\x7f\xffafter')
+    rendered = oc_native._ascii_context(blob, 'MY_NATIVE_KEY')
+    assert 'MY_NATIVE_KEY' in rendered
+    assert '\\x00' in rendered and '\\n' in rendered and '\\t' in rendered and '\\xff' in rendered
+    assert all(32 <= ord(ch) <= 126 for ch in rendered)

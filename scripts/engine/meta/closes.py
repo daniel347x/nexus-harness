@@ -213,7 +213,6 @@ def for_sessions(store, sids):
     """Every close generation of every named session in one read: ``{sid: [rows]}`` for a page."""
     found = by_session(store, sids)
     return {sid: found.get(sid, []) for sid in dict.fromkeys(sids or ()) if sid}
-    return out
 
 
 def release_stuck_sessions(store):

@@ -238,7 +238,8 @@ def test_k1_session_state_latch_is_after_unknown_and_before_other_endings():
     assert rules.session_state(card1, archived=True) == ("ended", "force_closed")
     assert rules.session_state(card1, fresh_socket_gone=True) == ("ended", "fresh_socket_gone")
     unknown = {**make_card1("agy-one", phase="unknown"), "operator_force_closed": latch}
-    assert rules.session_state(unknown) == (None, None)
+    assert rules.session_state(unknown) == ("ended", "force_closed")
+    assert rules.session_state({**card1, "writer": {"stalled": True}}) == (None, None)
     assert rules.session_state({**card1, "format": "card/old"}) == (None, None)
 
 
@@ -315,6 +316,16 @@ def build(*, registry=None, note=QUICK_NOTE, children=None, **meta_kw):
          "registry": registry if registry is not None else
          [{"number": 1, "execution": {"backend": "claude", "id": C1}}],
          "children": children or []})
+    # W4-A: ``seats_tenures`` is the one tenure authority and the index reads it (``tenures_for`` and
+    # ``tenures_by_program``), never the root's human mirror: a case's records registry rows are seeded there, as a
+    # pre-cutover root's rows were backfilled.
+    reg = feeds["records"].roots[P]["registry"]
+    if reg:
+        from engine.seats import tenures as seated
+        from fixtures.w1_fixtures import put_tenures
+        seated.ensure(store)
+        with store.write("seats") as tx:
+            put_tenures(tx, P, reg, now=T0)
     clock = {"now": T0}
     meta = Meta(store, None, feeds=feeds, clock=lambda: clock["now"], **meta_kw)
     return meta, feeds, clock
@@ -330,13 +341,14 @@ def _registry_rows_are_the_authority(monkeypatch):
 
     def read(self, *, scope=None, session=None, role=None):
         rows = real(self, scope=scope, session=session, role=role)
-        if rows:
-            return rows
-        out = []
         records = (getattr(self, "feeds", None) or {}).get("records")
         if getattr(records, "registry_silent", False):
-            return []
+            return rows
+        stored = {row["scope"] for row in real(self)}     # per scope: the store's own rows win
+        out = []
         for handle, root in (getattr(records, "roots", {}) or {}).items():
+            if f"program:{handle}" in stored:
+                continue
             if not isinstance(root, dict):
                 continue
             for row in root.get("registry") or []:
@@ -359,7 +371,7 @@ def _registry_rows_are_the_authority(monkeypatch):
                             "authority": row.get("authority"), "entry_action": row.get("entry_action"),
                             "human_present": row.get("human_present"), "model": execution.get("model"),
                             "variant": execution.get("variant")})
-        return [row for row in out if role is None or row["role"] == role]
+        return rows + [row for row in out if role is None or row["role"] == role]
 
     monkeypatch.setattr(Meta, "_read_seats_tenures", read)
 
@@ -390,6 +402,36 @@ def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0, history=
         with store.write("seats") as tx:
             for handle, rows in tenures.items():
                 put_tenures(tx, handle, rows, now=now)
+    elif "records" not in silent:
+        # W4-A: a case that describes a program by its records feed (no ``tenures=``) has those registry rows in the
+        # authority too, since the index reads ``seats_tenures`` and never the mirror. Each row keeps its own state
+        # (``running``/``open`` is open, ``stopped``/``ended`` is ended), which is what the authority reads.
+        from engine.seats import tenures as seated
+        from fixtures.w1_fixtures import put_tenures
+        seeded = {rules.program_handle(h) or h: r["registry"] for h, r in (roots or {}).items()
+                  if isinstance(r, dict) and r.get("registry")}
+        if seeded:
+            seated.ensure(store)
+            for handle, rows in seeded.items():
+                with store.write("seats") as tx:
+                    put_tenures(tx, handle, rows, now=now)
+                    # ``put_tenures`` opens only the newest bound row overall; the schema allows one open Conductor
+                    # per program, and a case's registry rows carry their own state: the newest row that is not
+                    # stopped/ended is open, every other bound row ended.
+                    bound = []
+                    for row in rows:
+                        execution = row.get("execution") if isinstance(row.get("execution"), dict) else {}
+                        sid = row.get("session") or execution.get("id") or row.get("opencode_session_id")
+                        if str(sid or "").strip() in ("", "null", "~"):
+                            continue
+                        live = str(row.get("state") or "").strip().lower() not in ("stopped", "ended")
+                        bound.append((int(row.get("number") or 0), sid, live))
+                    newest_live = max((number for number, _, live in bound if live), default=None)
+                    for number, sid, live in bound:
+                        opened = live and number == newest_live
+                        tx.execute("UPDATE seats_tenures SET state=?, ending=? WHERE scope=? AND session=?",
+                                   ("open" if opened else "ended", None if opened else "unknown_backfill",
+                                    f"program:{handle}", sid))
 
     def down(*_, **__):
         raise ConnectionError("this source is down")
@@ -1027,6 +1069,10 @@ def test_a_journal_line_re_reads_the_registry_and_the_socket_once():
     start = meta.changes().cursor
     f["records"].sockets["[ap:SOCK01]"] = {"name": socket_name("SOCK01", "build", 1), "note": "task\n## Result\nok"}
     f["records"].roots[P]["registry"].append({"number": 2, "execution": {"backend": "claude", "id": C2}})
+    from fixtures.w1_fixtures import put_tenures
+    with meta.store.write("seats") as tx:                 # the authority follows the registry the root now carries
+        tx.execute("DELETE FROM seats_tenures WHERE scope=?", (f"program:{P}",))
+        put_tenures(tx, P, f["records"].roots[P]["registry"], now=T0 + 5)
     f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "sock-uuid", "parent": None})
     f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "sock-uuid", "parent": None})
     f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "root-uuid", "parent": None})
@@ -1040,6 +1086,31 @@ def test_a_journal_line_re_reads_the_registry_and_the_socket_once():
 
 
 QUICK_RESULT = ("```yaml\npolicy:\n  profile: quick\nquick_state:\n  state: running\n  result: '[ap:SOCK01]'\n```\n")
+
+
+def test_program_view_checks_conductor_membership_against_seats_tenures_not_the_two_row_mirror():
+    """A1: a program's Conductor membership is the ``seats_tenures`` authority, never the root's two-row human
+    mirror. A historical Conductor bound there but absent from the mirror is not reported as a warning, and its own
+    member session is not spilled into ``support``; an id nothing binds still warns."""
+    unknown = "cc-99999999-0000-0000-0000-000000000099"
+    mirror = _claude_rows((2, C2, "running"), (3, C3, "running"))
+    meta, f, _ = build(registry=mirror)
+    from fixtures.w1_fixtures import put_tenures
+    with meta.store.write("seats") as tx:            # the authority keeps every Conductor; the mirror keeps two rows
+        put_tenures(tx, P, [{"number": 1, "session": C1, "state": "ended",
+                             "started_at": T0 - 1000, "ended_at": T0 - 500}], now=T0)
+    f["claude"].put(card(C1, title=f"{P}-001 · Demo", role="conductor", labels={"kind": "conductor"}))
+    f["opencode"].write({"id": "ses_member_c1", "title": "a member naming -001",
+                         "time": {"created": T0 * 1000, "updated": T0 * 1000},
+                         "metadata": {"program": P, "kind": "seat", "conductor_sid": C1, "conductor_n": 1}})
+    f["opencode"].write({"id": "ses_member_zz", "title": "a member naming nobody",
+                         "time": {"created": T0 * 1000, "updated": T0 * 1000},
+                         "metadata": {"program": P, "kind": "seat", "conductor_sid": unknown, "conductor_n": 9}})
+    assert meta.step(T0)["errors"] == []
+    view = meta.program(P)
+    assert not any(f"names a Conductor {C1}" in problem for problem in view.problems)
+    assert C1 not in view.support
+    assert any(f"names a Conductor {unknown} the registry lacks" in problem for problem in view.problems)
 
 
 def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_step_re_reads():
@@ -1285,7 +1356,7 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
     # Docket; the coarse lifecycle facts (U05, [ap:E7O4O0] §3.3) are the state machine's records: the inbox's log shows
     # none of them (oc_inbox_agent.RECORD_ONLY: render_journal answers None), so nothing new reaches the Manager; nor
     # the hold step's acts and orphan (P3 [ap:Y1I5DT] E1.5: hold.admitted, released, refused, orphaned)
-    records = {"pause.changed", "session.closed", "session.captured", "session.forgotten",
+    records = {"pause.changed", "session.closed", "session.captured", "session.forgotten", "session.context",
                "hold.admitted", "hold.released", "hold.refused", "hold.orphaned",
                # W4-E's change signals (program.changed, tenure.changed, session.changed) are RECORD_ONLY: meta changes
                # and the App followers read them, the Manager's inbox log shows none.
@@ -1295,7 +1366,12 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
     # records of their own tables, never inbox-log lines (render_journal answers None for each).
     not_lines = {"alloc.policy_changed", "alloc.look_recorded", "mail.sent", "mail.delivered", "mail.withdrawn",
                  "mail.returned", "mail.held", "mail.resolved", "mail.answered", "mail.handover_opened",
-                 "mail.handover_resolved", "review_presentation_retry", "strand.recorded"}
+                 "mail.handover_resolved", "review_presentation_retry", "strand.recorded",
+                 # the Docket's and the program record's own records: their tables and the Desk's card carry them,
+                 # never the Manager's inbox log (render_journal answers None for each, as for the mail kinds above).
+                 "decision.opened", "decision.answered", "decision.applied", "decision.closed",
+                 "decision.resume_paid", "prog.sealed", "prog.reopened", "prog.record_changed",
+                 "prog.seal_request_changed", "prog.wait_changed"}
     assert all(lines.values()) and set(lines) == set(rules_kinds()) - {"steer.arrived", "socket.landed", "seat.halted",
                                                                        "seat.gone", "seat.failed", "seat.rested",
                                                                        "seat.stalled", "seat.waiting",

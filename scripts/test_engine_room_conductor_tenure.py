@@ -41,7 +41,8 @@ def expected_identity(program, number, *, current=True, conductor=True, bound=Tr
     return {
         "tenure": {
             "role": "conductor", "scope": f"program:{program}", "number": number,
-            "sub_ordinal": 0, "current": current,
+            # W4-A: the authority's ``seats_tenures.sub_ordinal`` is TEXT and is read verbatim; no seed gives one here.
+            "sub_ordinal": "", "current": current,
         } if bound and conductor else None,
         "conductor_n": number, "is_conductor": conductor,
         "kind": "conductor" if conductor else kind,
@@ -61,8 +62,8 @@ def identity_errors(actual, expected, label):
         if key == "tenure" and isinstance(wanted, dict) and isinstance(actual.get(key), dict):
             if actual[key].get("current") is not wanted["current"]:
                 errors.append(f"{label}: tenure.current is not the expected boolean")
-            if type(actual[key].get("number")) is not int or type(actual[key].get("sub_ordinal")) is not int:
-                errors.append(f"{label}: tenure number and sub_ordinal must be integers")
+            if type(actual[key].get("number")) is not int or type(actual[key].get("sub_ordinal")) is not str:
+                errors.append(f"{label}: tenure number must be an int and sub_ordinal the authority's text")
     if "bound" in actual or isinstance(actual.get("tenure"), dict) and "bound" in actual["tenure"]:
         errors.append(f"{label}: fabricated bound key")
     return errors
@@ -108,9 +109,10 @@ def test_room_session_projects_conductor_tenure_across_three_backends():
         presync: expected_identity(presync_program, 69, bound=False),
     }
     with closing(make_meta_store(sessions=rows, programs=programs, tenures=tenures)) as store:
-        columns = list(store.read("SELECT * FROM meta_tenures LIMIT 1")[0].keys())
-        assert columns == ["program", "number", "session", "state", "since", "until"]
-        assert all(set(row) == set(columns) for row in index.tenures(store, PROGRAM))
+        columns = set(store.read("SELECT * FROM seats_tenures LIMIT 1")[0].keys())
+        rows = index.tenures_for(store, PROGRAM)
+        assert columns and all(columns <= set(row) for row in rows)
+        assert {(row["number"], row["session"]) for row in rows} == {(70, claude), (71, opencode), (72, neon)}
         room = room_over(store)
         statements = []
         store.db.set_trace_callback(statements.append)
@@ -175,7 +177,7 @@ def test_batch_sessions_reads_program_tenures_once_no_n_plus_one(monkeypatch):
     with closing(make_meta_store(
         sessions=rows, programs=[{"handle": p, "kind": "full"} for p in programs], tenures=tenures,
     )) as store:
-        real_tenures, real_grouped, calls, grouped = index.tenures, index.tenures_by_program, [], []
+        real_tenures, real_grouped, calls, grouped = index.tenures_for, index.tenures_by_program, [], []
 
         def counted(given_store, program):
             calls.append(program)
@@ -185,7 +187,7 @@ def test_batch_sessions_reads_program_tenures_once_no_n_plus_one(monkeypatch):
             grouped.append(None)
             return real_grouped(given_store)
 
-        monkeypatch.setattr(index, "tenures", counted)
+        monkeypatch.setattr(index, "tenures_for", counted)
         monkeypatch.setattr(index, "tenures_by_program", counted_grouped)
         room = room_over(store)
         errors = []

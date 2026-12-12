@@ -126,6 +126,50 @@ def read_look(store, program):
     return found.get("*"), found.get(scopes[1]) if len(scopes) > 1 else None
 
 
+def preview_policy(store, program, *, state=UNSET, closed_families=UNSET, add_closed=(), remove_closed=(),
+                   role_seats=UNSET, set_seats=None, extra_seats=UNSET, add_extra=(), lines_cap=UNSET,
+                   line_summary=UNSET, source, updated_by, expect_version=None, now=None):
+    """Validate one policy change and compute the row a write would store, with ZERO writes (the ``--dry-run`` path).
+
+    The ONE merge rule, shared with the writer: the exact validation, the ``expect_version`` ``ConflictError`` and the
+    merged next row (``version + 1``) over the admitted store. It opens no transaction and runs no schema ``ensure``, so
+    a read-only ``Store.reader()`` answers a preview. → (the stored row before, ``None`` for a program with no policy;
+    the row a write would store).
+    """
+    program = canonical_program(program)
+    if source not in SOURCES:
+        raise ValueError(f"unknown policy source: {source}")
+    if not isinstance(updated_by, str) or not updated_by.strip():
+        raise ValueError("updated_by must name the writer")
+    at = _number(time.time() if now is None else now, "now")
+    added = _strings(add_closed, "add_closed", allowed=FAMILIES)
+    removed = _strings(remove_closed, "remove_closed", allowed=FAMILIES)
+    old = read_policy(store, program)
+    version = old["version"] if old else 0
+    if expect_version is not None and expect_version != version:
+        raise ConflictError(f"{program}: expected version {expect_version}, found {version}")
+    row = dict(old or {"program": program, "state": "active", "closed_families": [], "role_seats": {},
+                       "extra_seats": [], "lines_cap": None, "line_summary": None})
+    for key, value in (("state", state), ("closed_families", closed_families), ("role_seats", role_seats),
+                       ("extra_seats", extra_seats), ("lines_cap", lines_cap), ("line_summary", line_summary)):
+        if value is not UNSET:
+            row[key] = value
+    if row["state"] not in STATES:
+        raise ValueError(f"unknown policy state: {row['state']}")
+    row["closed_families"] = sorted((set(_strings(row["closed_families"], "closed_families",
+                                                 allowed=FAMILIES)) | set(added)) - set(removed))
+    row["role_seats"] = _seats({**_seats(row["role_seats"]), **_seats(set_seats or {})})
+    row["extra_seats"] = sorted(set(_strings(row["extra_seats"], "extra_seats"))
+                                | set(_strings(add_extra, "add_extra")))
+    cap = row["lines_cap"]
+    if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool) or cap < 0):
+        raise ValueError("lines_cap must be a nonnegative integer or null")
+    if row["line_summary"] is not None and not isinstance(row["line_summary"], str):
+        raise ValueError("line_summary must be text or null")
+    row.update(source=source, updated_by=updated_by, updated_at=at, version=version + 1)
+    return old, row
+
+
 # @beacon[
 #   id=engine-alloc@Allocator,
 #   slice_labels=opc-allocator,opc-mail,opc-engine,
@@ -169,44 +213,19 @@ class Allocator:
                             add_extra=(), lines_cap=UNSET, line_summary=UNSET, source, updated_by,
                             expect_version=None, now=None):
         """Apply one validated policy change on the caller's open transaction and journal its event."""
-        program = canonical_program(program)
-        if source not in SOURCES:
-            raise ValueError(f"unknown policy source: {source}")
-        if not isinstance(updated_by, str) or not updated_by.strip():
-            raise ValueError("updated_by must name the writer")
-        at = _number(time.time() if now is None else now, "now")
-        added = _strings(add_closed, "add_closed", allowed=FAMILIES)
-        removed = _strings(remove_closed, "remove_closed", allowed=FAMILIES)
-        old = read_policy(self.store, program)
-        version = old["version"] if old else 0
-        if expect_version is not None and expect_version != version:
-            raise ConflictError(f"{program}: expected version {expect_version}, found {version}")
-        row = dict(old or {"program": program, "state": "active", "closed_families": [], "role_seats": {},
-                           "extra_seats": [], "lines_cap": None, "line_summary": None})
-        for key, value in (("state", state), ("closed_families", closed_families), ("role_seats", role_seats),
-                           ("extra_seats", extra_seats), ("lines_cap", lines_cap), ("line_summary", line_summary)):
-            if value is not UNSET:
-                row[key] = value
-        if row["state"] not in STATES:
-            raise ValueError(f"unknown policy state: {row['state']}")
-        row["closed_families"] = sorted((set(_strings(row["closed_families"], "closed_families",
-                                                     allowed=FAMILIES)) | set(added)) - set(removed))
-        row["role_seats"] = _seats({**_seats(row["role_seats"]), **_seats(set_seats or {})})
-        row["extra_seats"] = sorted(set(_strings(row["extra_seats"], "extra_seats"))
-                                    | set(_strings(add_extra, "add_extra")))
-        cap = row["lines_cap"]
-        if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool) or cap < 0):
-            raise ValueError("lines_cap must be a nonnegative integer or null")
-        if row["line_summary"] is not None and not isinstance(row["line_summary"], str):
-            raise ValueError("line_summary must be text or null")
-        row.update(source=source, updated_by=updated_by, updated_at=at, version=version + 1)
+        old, row = preview_policy(
+            self.store, program, state=state, closed_families=closed_families, add_closed=add_closed,
+            remove_closed=remove_closed, role_seats=role_seats, set_seats=set_seats, extra_seats=extra_seats,
+            add_extra=add_extra, lines_cap=lines_cap, line_summary=line_summary, source=source,
+            updated_by=updated_by, expect_version=expect_version, now=now)
+        program, at = row["program"], row["updated_at"]
         keys = tuple(row)
         values = tuple(_dump(row[k]) if k in JSON_FIELDS else row[k] for k in keys)
         if old:
             changed = tx.execute("UPDATE alloc_program_policy SET "
                 + ",".join(f"{k}=?" for k in keys if k != "program")
                 + " WHERE program=? AND version=?",
-                tuple(v for k, v in zip(keys, values) if k != "program") + (program, version)).rowcount
+                tuple(v for k, v in zip(keys, values) if k != "program") + (program, old["version"])).rowcount
             if changed != 1:
                 raise ConflictError(f"{program}: policy changed before update")
         else:

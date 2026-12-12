@@ -83,18 +83,6 @@ def _session_event_kinds() -> tuple[str, ...]:
     return tuple(kind for kind in SESSION_EVENT_KINDS if kind in _ENGINE_EVENT_KINDS)
 
 
-def _valid_conductor_n(room_item) -> int | None:
-    """One Room item's Conductor number when it is a real registry number (never a bool or a stamp)."""
-    if not isinstance(room_item, dict):
-        return None
-    tenure = room_item.get('tenure')
-    for value in (room_item.get('conductor_n'),
-                  tenure.get('number') if isinstance(tenure, dict) else None):
-        if type(value) is int and 1 <= value <= 999:
-            return value
-    return None
-
-
 def _replay_complete(page, domain):
     """Frozen schema-1 replay-coverage predicate (used before Host exports rows.replay_complete)."""
     if not isinstance(page, dict):
