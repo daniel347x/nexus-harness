@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import subprocess
 import sys
 import tempfile
 import threading
@@ -427,6 +428,194 @@ class V2ProxyAndToggleTests(unittest.TestCase):
             res = server._server_compat(srv2, c0, c1)
             self.assertTrue(res.compatible)
             self.assertEqual(warm_calls, 1, "post-push _server_compat should reuse startup-warmed closure")
+
+    def test_leg11_desktop_v1_script_removal_sessions_boot_and_c8_jump_seams(self):
+        """Leg 11 remediation: sessions.html loads ZERO desktop V1 conversation*.js/css tags while shared files stay
+        on disk for /m & m-programs.html; sessions.js boots cleanly with zero conversation*.js globals, passes
+        object {sessionId, subject, seq} to jumpToTurn, omits expected_version on C8 base saves, uses afterSave
+        for merged/displaced without hallucinated versions hooks, and restores opc-v2-toggle beacons."""
+        sessions_html = (PANE_DIR / "static" / "sessions.html").read_text(encoding="utf-8")
+        sessions_js = (PANE_DIR / "static" / "sessions.js").read_text(encoding="utf-8")
+        m_programs_html = (PANE_DIR / "static" / "m-programs.html").read_text(encoding="utf-8")
+
+        for removed_asset in (
+            "conversation-presenter.css",
+            "conversation-row.js",
+            "conversation-reader.js",
+            "conversation.js",
+            "conversation-selection.js",
+            "conversation-rounds.js",
+            "conversation-presenter.js",
+        ):
+            self.assertNotIn(removed_asset, sessions_html, f"Dead desktop V1 tag still in sessions.html: {removed_asset}")
+            # Shared files remain on disk untouched until Track 2 & Stage B retire remaining callers.
+            self.assertTrue((PANE_DIR / "static" / removed_asset).is_file(), f"Shared V1 file deleted prematurely: {removed_asset}")
+
+        # m-programs.html remains intact.
+        self.assertIn("conversation.js", m_programs_html)
+
+        # Dead desktop V1 conversation functions excised cleanly; opc-v2-toggle beacons restored.
+        for dead_fn in (
+            "function desktopPresenter(",
+            "function makeRow(",
+            "function updateRow(",
+            "function paintRoundsPanel(",
+            "function latestBadge(",
+            "function reconnect(",
+        ):
+            self.assertNotIn(dead_fn, sessions_js)
+        self.assertIn("id=opc-pane@roundsHost,\n    //   slice_labels=opc-rounds,opc-pane,opc-v2,opc-v2-toggle,", sessions_js)
+        self.assertIn("id=opc-v2@wireV2Direct,\n    //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,opc-v2-conversation,opc-v2-rounds,", sessions_js)
+
+        # Execute real sessions.js inside Node VM against sessions.html (ZERO conversation*.js globals) and m-programs.html.
+        static_dir = str(PANE_DIR / "static")
+        node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const staticDir = process.argv[1];
+const sessionsHtml = fs.readFileSync(path.join(staticDir, 'sessions.html'), 'utf8');
+const mProgramsHtml = fs.readFileSync(path.join(staticDir, 'm-programs.html'), 'utf8');
+const sessionsJs = fs.readFileSync(path.join(staticDir, 'sessions.js'), 'utf8');
+
+function makeEl(id, tag='div') {
+  const classes = new Set();
+  const flatten = ns => ns.flatMap(n => (n && n._isFrag) ? n.children : [n]);
+  return {
+    id, tagName: tag.toUpperCase(), dataset: {}, style: {}, hidden: false, textContent: '', innerHTML: '', value: '',
+    checked: false, disabled: false, children: [],
+    classList: {
+      add: (...cs) => cs.forEach(c => classes.add(c)),
+      remove: (...cs) => cs.forEach(c => classes.delete(c)),
+      toggle: (c, v) => v === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (v ? classes.add(c) : classes.delete(c)),
+      contains: c => classes.has(c),
+    },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    addEventListener() {},
+    removeEventListener() {},
+    append(...ns) { this.children.push(...flatten(ns)); },
+    replaceChildren(...ns) { this.children = flatten(ns); },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    closest: () => null,
+    getBoundingClientRect: () => ({ top: 0, bottom: 100, left: 0, right: 100, width: 100, height: 100 }),
+    focus() {},
+  };
+}
+
+function boot(pageHtml, pageUrl, withV2) {
+  const byId = new Map();
+  for (const m of pageHtml.matchAll(/\bid="([^"]+)"/g)) byId.set(m[1], makeEl(m[1]));
+  const st = { noteOpts: null, jumpArgs: [], posted: [], convOpts: null, roundsOpts: null, nextRes: null };
+  const doc = {
+    readyState: 'complete',
+    documentElement: makeEl('html', 'html'),
+    body: makeEl('body', 'body'),
+    getElementById: id => byId.get(id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: tag => makeEl('', tag),
+    createDocumentFragment: () => ({ _isFrag: true, children: [], append(...ns) { this.children.push(...ns); } }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  if (pageHtml.includes('data-sidebar-only="1"')) doc.body.dataset.sidebarOnly = '1';
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {}, URL, URLSearchParams,
+    AbortController, TextDecoder, TextEncoder, Map, Set, Promise, Date, Math, JSON, Error, RegExp, Object, Array, Number, String, Boolean,
+    fetch: async () => ({
+      ok: true, status: 200,
+      text: async () => JSON.stringify({ ok: true, schemaVersion: 1, backend: 'claude', rows: [], sessions: [], groups: [], revision: 1 }),
+      json: async () => ({ ok: true }),
+    }),
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: { search: '', pathname: pageUrl, origin: 'http://127.0.0.1:9911', href: 'http://127.0.0.1:9911' + pageUrl },
+    document: doc,
+    window: null,
+    opcNoteEditor: { open(opts) { st.noteOpts = opts; return true; } },
+  };
+  if (withV2) {
+    sandbox.opcV2Marks = {
+      createMarksClient() {
+        return {
+          fetchJson: async () => ({ ok: true, note: 'old', note_version: 4 }),
+          postMark: async (payload) => { st.posted.push(payload); return st.nextRes || { ok: true, outcome: 'saved', note_version: 5 }; },
+          subscribe: () => () => {},
+          destroy() {},
+        };
+      },
+    };
+    sandbox.opcV2Conversation = {
+      mountV2Conversation(_h, opts) {
+        st.convOpts = opts;
+        return { setSession() {}, setStatus() {}, jumpToTurn(arg) { st.jumpArgs.push(arg); }, jumpLatest() {}, destroy() {} };
+      },
+    };
+    sandbox.opcV2Rounds = {
+      mountV2Rounds(_h, opts) {
+        st.roundsOpts = opts;
+        return { setSession() {}, setVisible() {}, destroy() {} };
+      },
+    };
+  }
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  doc.defaultView = sandbox;
+  vm.runInNewContext(sessionsJs, sandbox, { filename: 'sessions.js' });
+  return { sandbox, byId, st };
+}
+
+(async () => {
+  // Desktop sessions.html boots with ZERO opcConversation* globals.
+  const desk = boot(sessionsHtml, '/sessions.html', true);
+  if (!desk.st.convOpts || !desk.st.roundsOpts) throw new Error('V2 direct modules did not mount');
+
+  // 1. showTurn passes object { sessionId, subject, seq }.
+  await desk.sandbox.opcShowTurn({ session: { descriptor: { backend: 'claude', uuid: 'abc' } }, key: 'turn:cc-abc@m1', seq: 7 });
+  if (desk.st.jumpArgs[0]?.sessionId !== 'cc-abc' || desk.st.jumpArgs[0]?.subject !== 'turn:cc-abc@m1' || desk.st.jumpArgs[0]?.seq !== 7) {
+    throw new Error('showTurn bad jump arg: ' + JSON.stringify(desk.st.jumpArgs[0]));
+  }
+
+  // 2. Rounds onJumpTurn passes object { sessionId, subject, seq }.
+  desk.st.roundsOpts.callbacks.onJumpTurn({ sessionId: 'cc-abc', subject: 'turn:cc-abc@m2', seq: 9 });
+  if (desk.st.jumpArgs[1]?.sessionId !== 'cc-abc' || desk.st.jumpArgs[1]?.subject !== 'turn:cc-abc@m2' || desk.st.jumpArgs[1]?.seq !== 9) {
+    throw new Error('onJumpTurn bad jump arg: ' + JSON.stringify(desk.st.jumpArgs[1]));
+  }
+
+  // 3. desktopV2EditNote omits expected_version when base is supplied, has no hallucinated versions option,
+  // sends action:'set' on empty clear with base, and surfaces 'displaced' / 'merged' via afterSave.
+  desk.st.nextRes = { ok: true, outcome: 'displaced', kept_version_id: 'kv-1', note_version: 5 };
+  desk.st.convOpts.callbacks.onEditNote({ subject: 'turn:cc-abc@m1', note: 'base text', note_version: 4, session_id: 'cc-abc' });
+  if (!desk.st.noteOpts) throw new Error('opcNoteEditor.open not called');
+  if ('versions' in desk.st.noteOpts) throw new Error('hallucinated versions option present');
+  const res1 = await desk.st.noteOpts.save('new text', { text: 'new text', base: 'base text', operationId: 'op-1', retry: false });
+  if ('expected_version' in desk.st.posted[0]) throw new Error('expected_version must be omitted when base supplied');
+  if (desk.st.posted[0].base !== 'base text' || desk.st.posted[0].operation_id !== 'op-1') throw new Error('missing C8 base/op');
+  desk.st.noteOpts.afterSave(res1);
+  if (!desk.byId.get('sessions-notice').textContent.includes('version')) throw new Error('displaced notice missing');
+
+  // Empty clear with base sends action:'set' (not 'clear') so MarkStore.put_note enforces base.
+  desk.st.nextRes = { ok: true, outcome: 'merged', note_version: 6 };
+  const res2 = await desk.st.noteOpts.save('', { text: '', base: 'new text', operationId: 'op-2', retry: true });
+  if (desk.st.posted[1].action !== 'set' || desk.st.posted[1].value !== '' || desk.st.posted[1].base !== 'new text' || desk.st.posted[1].retry !== true) {
+    throw new Error('empty clear with base failed: ' + JSON.stringify(desk.st.posted[1]));
+  }
+  if ('expected_version' in desk.st.posted[1]) throw new Error('expected_version leaked on repeat save');
+  desk.st.noteOpts.afterSave(res2);
+  if (!desk.byId.get('sessions-notice').textContent.includes('merged')) throw new Error('merged notice missing');
+
+  // 4. Phone m-programs.html (sidebarOnly) boots cleanly without V2 direct mount.
+  const phone = boot(mProgramsHtml, '/m-programs.html', false);
+  if (phone.st.convOpts || phone.st.roundsOpts) throw new Error('m-programs.html mounted V2 direct');
+
+  process.stdout.write('OK\n');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(["node", "-e", node_script, static_dir], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, f"Node VM check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+        self.assertIn("OK", proc.stdout)
 
 
 if __name__ == "__main__":

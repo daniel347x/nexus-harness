@@ -48,7 +48,109 @@ _GLOBAL_REV_KINDS = (
     "round-reads-since",
 )
 _LEGITIMATE_MANAGER_STATES = frozenset(("starting", "open", "closed"))
+_NON_MANAGER_ROLES = frozenset((
+    "worker",
+    "subagent",
+    "conductor",
+    "helper",
+    "quick",
+    "tower",
+    "seat",
+    "planner",
+    "auditor",
+    "scout",
+    "desk",
+    "optimizer",
+))
+_ARCHIVE_BANNER_RE = re.compile(r"⚠️⚠️⚠️ ARCHIVED NODE(?::.*| · .*)?")
 _TAG_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+
+def epoch_ms(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if num <= 0:
+        return None
+    return int(num * 1000) if num < 1e11 else int(num)
+
+
+def runtime_from_sid(sid: str) -> str:
+    if sid.startswith("ses_"):
+        return "opencode"
+    if sid.startswith("agy-"):
+        return "antigravity"
+    return "claude"
+
+
+def is_program_archived_or_sealed(prog: dict[str, Any]) -> bool:
+    """Return True iff Room's own program record marks it sealed or archived (single shared helper)."""
+    if not isinstance(prog, dict):
+        return False
+    if str(prog.get("status") or "").lower() == "sealed":
+        return True
+    if prog.get("archived") is True:
+        return True
+    lc = prog.get("lifecycle")
+    if isinstance(lc, dict) and (lc.get("sealed") or lc.get("sealed_at")):
+        return True
+    name = prog.get("name")
+    if isinstance(name, str) and name:
+        try:
+            import workflowy_read  # type: ignore[import-not-found]
+            is_arch, _, _ = workflowy_read.split_node_read(name)
+            if is_arch:
+                return True
+        except Exception:  # noqa: BLE001
+            first_line = name.partition("\n")[0]
+            if _ARCHIVE_BANNER_RE.fullmatch(first_line):
+                return True
+    return False
+
+
+def compact_room_session(sdata: dict[str, Any]) -> dict[str, Any]:
+    """Single shared Room.session -> V2 RAM projection (including manager_session and verbatim context)."""
+    sid = str(sdata.get("id") or "")
+    ctx = sdata.get("context")
+    return {
+        "id": sid,
+        "runtime": sdata.get("backend") or runtime_from_sid(sid),
+        "program": sdata.get("program"),
+        "socket": sdata.get("socket"),
+        "parent": sdata.get("parent"),
+        "kind": sdata.get("kind"),
+        "role": sdata.get("role"),
+        "state": sdata.get("state") or "unknown",
+        "phase": sdata.get("phase"),
+        "title": sdata.get("title"),
+        "manager_session": sdata.get("manager_session"),
+        "created": sdata.get("created"),
+        "recency": sdata.get("recency"),
+        "updated_at": epoch_ms(sdata.get("recency") or sdata.get("state_at") or sdata.get("created")) or 0,
+        "turn_live": bool(sdata.get("turn_live")),
+        "context": dict(ctx) if isinstance(ctx, dict) else None,
+    }
+
+
+def is_manager_session(meta: dict[str, Any] | None, *, session_marks: dict[str, Any] | None = None) -> bool:
+    """Canonical D1 Manager predicate: Room kind=='manager', role=='manager', or recorded manager_session.
+
+    A recorded worker, Conductor, helper, subagent, Tower, or unknown role is NEVER a Manager
+    (no read dots, no unread counts, no Mark all read).
+    """
+    m = meta if isinstance(meta, dict) else {}
+    sm = session_marks if isinstance(session_marks, dict) else (m.get("marks") if isinstance(m.get("marks"), dict) else {})
+    role_l = str(m.get("role") or "").strip().lower()
+    kind_l = str(m.get("kind") or "").strip().lower()
+    if role_l in _NON_MANAGER_ROLES or kind_l in _NON_MANAGER_ROLES:
+        return False
+    if kind_l == "manager" or role_l == "manager":
+        return True
+    ms = m.get("manager_session") or sm.get("manager_session")
+    return isinstance(ms, str) and bool(ms.strip())
 
 
 def default_engine_db_path() -> Path:
@@ -463,7 +565,6 @@ def read_session_marks(engine_db_path: Path | str | None | Any, sid: str) -> dic
         }
     try:
         turn_rows, tag_defs = _drain_room_marks(room, subject_prefix=f"turn:{clean_sid}@", include_tag_defs=True)
-        name_rows, _ = _drain_room_marks(room, kind="name", subject=sess_subj)
         sess_rows, _ = _drain_room_marks(room, subject=sess_subj)
         since = _read_round_reads_since(room)
     except MarkMigrationPendingError:
@@ -497,7 +598,7 @@ def read_session_marks(engine_db_path: Path | str | None | Any, sid: str) -> dic
             if tid and (not valid_tag_ids or tid in valid_tag_ids) and tid not in entry["tags"]:
                 entry["tags"].append(tid)
 
-    sess_map = _fold_session_rows([r for r in sess_rows if r.get("kind") != "name"] + name_rows)
+    sess_map = _fold_session_rows(sess_rows)
     sess_entry = sess_map.get(clean_sid) or _empty_session_marks()
     if valid_tag_ids:
         sess_entry["tags"] = [t for t in sess_entry["tags"] if t in valid_tag_ids]
@@ -517,7 +618,7 @@ def read_session_marks(engine_db_path: Path | str | None | Any, sid: str) -> dic
 #   id=opc-v2@read_session_room_info,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=On-demand single-session Room lookup for direct /api/v2/sessions/<id> or cold/older opens: calls Room.session(sid, index_only=True) for canonical context (occupancy_tokens, window_tokens, measured_at, model, planning_reference) and Room.marks(kind="name", subject="session:<sid>") (plus other session marks) strictly through Room and closes Room immediately in finally for 0 idle engine store FDs.,
+#   comment=On-demand single-session Room lookup for direct /api/v2/sessions/<id> or cold/older opens: calls Room.session(sid, index_only=True) for canonical context (occupancy_tokens, window_tokens, measured_at, model, planning_reference) and a single Room.marks(subject="session:<sid>") call strictly through Room and closes Room immediately in finally for 0 idle engine store FDs.,
 # ]
 def read_session_room_info(
     engine_db_path: Path | str | None | Any,
@@ -526,7 +627,7 @@ def read_session_room_info(
     include_session: bool = True,
     include_marks: bool = True,
 ) -> dict[str, Any]:
-    """Read one session's Room.session(sid, index_only=True) data/context and Room.marks(kind='name', subject='session:<sid>')."""
+    """Read one session's Room.session(sid, index_only=True) data/context and Room.marks(subject='session:<sid>')."""
     try:
         sess_subj = session_subject(sid)
     except MarkBridgeError:
@@ -551,9 +652,8 @@ def read_session_room_info(
                 session_data = None
         if include_marks:
             try:
-                name_rows, _ = _drain_room_marks(room, kind="name", subject=sess_subj)
                 sess_rows, _ = _drain_room_marks(room, subject=sess_subj)
-                sess_map = _fold_session_rows([r for r in sess_rows if r.get("kind") != "name"] + name_rows)
+                sess_map = _fold_session_rows(sess_rows)
                 sess_marks = sess_map.get(clean_sid) or _empty_session_marks()
             except (MarkMigrationPendingError, MarkBridgeError):
                 sess_marks = None
@@ -564,6 +664,143 @@ def read_session_room_info(
             pass
 
     return {"available": True, "session": session_data, "marks": sess_marks}
+
+
+# @beacon[
+#   id=opc-v2@read_room_turns,
+#   slice_labels=opc-v2,opc-v2-reader,opc-marks,
+#   kind=ast,
+#   comment=Fallback turn reader strictly through Room.turns (and Room.session for metadata) via engine.store.default_path(), closing Room in finally for 0 idle FDs — replaces any direct archive.sqlite3 SQL.,
+# ]
+def read_room_turns(
+    engine_db_path: Path | str | None | Any,
+    sid: str,
+    *,
+    page_size: int = 500,
+    max_pages: int = 10,
+) -> dict[str, Any] | None:
+    """Read archived/unindexed session turns strictly through Room.turns (closing Room in finally)."""
+    if not sid or sid.startswith("agy-native:"):
+        return None
+    room = _open_room_for_path(engine_db_path)
+    if room is None:
+        return None
+    try:
+        pages: list[list[dict[str, Any]]] = []
+        cursor: str | None = None
+        turns_data: dict[str, Any] = {}
+        for _ in range(max(1, int(max_pages))):
+            kwargs: dict[str, Any] = {"body": True, "last": page_size, "limit": page_size}
+            if cursor is not None:
+                kwargs["cursor"] = cursor
+            ans = room.turns(sid, **kwargs)
+            if not isinstance(ans, dict) or not ans.get("ok"):
+                if not pages:
+                    return None
+                break
+            if not pages and isinstance(ans.get("data"), dict):
+                turns_data = dict(ans["data"])
+            batch = [it for it in (ans.get("items") or []) if isinstance(it, dict)]
+            pages.append(batch)
+            if not ans.get("has_more") or not ans.get("next_cursor"):
+                break
+            cursor = str(ans["next_cursor"])
+
+        sess_data: dict[str, Any] = {}
+        try:
+            sans = room.session(sid, index_only=True)
+            if isinstance(sans, dict) and isinstance(sans.get("data"), dict) and sans["data"].get("id") == sid:
+                sess_data = dict(sans["data"])
+        except Exception:  # noqa: BLE001
+            sess_data = {}
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        try:
+            room.store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Room.turns pages newest-last backward by cursor; reverse pages to restore chronological order.
+    ordered_items: list[dict[str, Any]] = []
+    for batch in reversed(pages):
+        ordered_items.extend(batch)
+
+    compact = compact_room_session(sess_data) if sess_data else {}
+    turns_out: list[dict[str, Any]] = []
+    for idx, item in enumerate(ordered_items):
+        raw_role = str(item.get("role") or "assistant").lower()
+        role = raw_role if raw_role in ("user", "assistant", "system") else "assistant"
+        mid = str(item.get("message_id") or f"room-{idx}")
+        addr = item.get("address")
+        subj: str | None = None
+        if isinstance(addr, str) and addr.startswith("turn:"):
+            try:
+                subj = addresses.validate_subject(addr)
+            except MarkAddressError:
+                subj = None
+        raw_tools = item.get("tools") if isinstance(item.get("tools"), list) else []
+        pub_tools: list[dict[str, Any]] = []
+        for ti, tool in enumerate(raw_tools):
+            if not isinstance(tool, dict):
+                continue
+            inp = tool.get("input") or tool.get("preview") or ""
+            in_str = inp if isinstance(inp, str) else json.dumps(inp, ensure_ascii=False, separators=(",", ":"))
+            out = tool.get("output") or ""
+            out_str = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+            pub_tools.append({
+                "id": str(tool.get("id") or tool.get("call_id") or f"room-{idx}-{ti}"),
+                "name": str(tool.get("name") or tool.get("tool") or "tool"),
+                "status": str(tool.get("status") or "ok"),
+                "in_preview": in_str[:120],
+                "in_bytes": len(in_str.encode("utf-8")),
+                "out_preview": out_str[:120],
+                "out_bytes": len(out_str.encode("utf-8")),
+                "has_ref": False,
+            })
+        usage = item.get("usage") if isinstance(item.get("usage"), dict) else {}
+        in_tok = usage.get("input_tokens") if isinstance(usage.get("input_tokens"), int) else usage.get("input")
+        out_tok = usage.get("output_tokens") if isinstance(usage.get("output_tokens"), int) else usage.get("output")
+        cache_tok = usage.get("cache_read_input_tokens") if isinstance(usage.get("cache_read_input_tokens"), int) else usage.get("cache_read_tokens")
+        turns_out.append({
+            "seq": idx,
+            "native_turn_id": mid,
+            "subject": subj,
+            "role": role,
+            "ts": epoch_ms(item.get("ts")) or 0,
+            "text": str(item.get("text") or ""),
+            "thinking": None,
+            "tools": pub_tools,
+            "_raw_tools": [],
+            "model": item.get("model"),
+            "input_tokens": in_tok if isinstance(in_tok, int) else None,
+            "output_tokens": out_tok if isinstance(out_tok, int) else None,
+            "cache_read_tokens": cache_tok if isinstance(cache_tok, int) else None,
+        })
+
+    first_ts = turns_out[0]["ts"] if turns_out else 0
+    last_ts = turns_out[-1]["ts"] if turns_out else 0
+    meta = {
+        "id": sid,
+        "runtime": compact.get("runtime") or runtime_from_sid(sid),
+        "native_id": sid[3:] if sid.startswith("cc-") else sid,
+        "source_path": None,
+        "program": compact.get("program"),
+        "role": compact.get("role"),
+        "kind": compact.get("kind") or "room_turns",
+        "socket": compact.get("socket"),
+        "parent_id": compact.get("parent"),
+        "title": compact.get("title") or turns_data.get("label") or sid,
+        "state": compact.get("state") or ("archived" if turns_data.get("copy") == "archive" else "closed"),
+        "manager_session": compact.get("manager_session"),
+        "model": None,
+        "created_at": epoch_ms(compact.get("created")) or first_ts,
+        "updated_at": compact.get("updated_at") or last_ts,
+        "turn_count": len(turns_out),
+        "rev": 1,
+        "from_room_turns": True,
+    }
+    return {"meta": meta, "rev": 1, "turns": turns_out, "dirty": False, "dirty_from_seq": None, "source": "room_turns"}
 
 
 # @beacon[

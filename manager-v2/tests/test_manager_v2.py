@@ -100,7 +100,7 @@ def test_claude_delta_merge_tool_result_and_ondemand_fetch(tmp_path):
     ]
     jsonl.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
 
-    rdr = v2reader.V2Reader(db_path, history_db_path=None)
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
     upd = v2updater.V2Updater(
         db_path, reader=rdr, claude_roots=(tmp_path / "claude",),
         opencode_db_path=tmp_path / "none.db", agy_brain_root=tmp_path / "no-brain",
@@ -166,7 +166,7 @@ def test_opencode_delta_settlement_and_tool_fetch(tmp_path):
     oc.execute("INSERT INTO session_part VALUES(?,?,?,?,?,?,?,?)", ("m2", sid, 1, "tool", "call_oc_1", now + 11, now + 11, json.dumps({"type": "tool", "id": "call_oc_1", "name": "shell", "state": {"status": "running", "input": {"command": "pytest"}}})))
     oc.commit()
 
-    rdr = v2reader.V2Reader(db_path, history_db_path=None)
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
     upd = v2updater.V2Updater(
         db_path, reader=rdr, claude_roots=(), opencode_db_path=oc_path,
         agy_brain_root=tmp_path / "no-brain", agy_runs_root=tmp_path / "no-runs", engine_db_path=None,
@@ -236,7 +236,7 @@ def test_antigravity_acp_mapping_btrd_compaction_and_tool_fetch(tmp_path):
     ]
     tpath.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
 
-    rdr = v2reader.V2Reader(db_path, history_db_path=None)
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
     upd = v2updater.V2Updater(
         db_path, reader=rdr, claude_roots=(), opencode_db_path=tmp_path / "none.db",
         agy_brain_root=tmp_path / "brain", agy_runs_root=tmp_path / "runs", engine_db_path=None,
@@ -307,7 +307,7 @@ def test_http_server_serialized_reader_lru_and_ram_programs(tmp_path):
     conn.commit()
     conn.close()
 
-    httpd = v2server.build_server(host="127.0.0.1", port=0, db_path=db_path, start_updater=False, history_db_path=None, quiet_logs=True)
+    httpd = v2server.build_server(host="127.0.0.1", port=0, db_path=db_path, start_updater=False, quiet_logs=True)
     port = httpd.server_address[1]
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -373,7 +373,7 @@ def test_http_server_survives_broken_stderr_pipe_without_dropping_responses(tmp_
         f"sys.path.insert(0, {str(V2_DIR)!r})\n"
         "import server\n"
         f"httpd = server.build_server(host='127.0.0.1', port=0, db_path={str(db_path)!r}, "
-        "start_updater=False, history_db_path=None, quiet_logs=False)\n"
+        "start_updater=False, quiet_logs=False)\n"
         "sys.stdout.write(f'PORT={httpd.server_address[1]}\\n')\n"
         "sys.stdout.flush()\n"
         "httpd.serve_forever(poll_interval=0.05)\n"
@@ -432,7 +432,6 @@ def test_http_server_logs_loudly_on_handler_accept_and_malformed_faults(tmp_path
         port=0,
         db_path=db_path,
         start_updater=False,
-        history_db_path=None,
         quiet_logs=True,  # Errors must STILL log loudly even when routine access logs are quiet!
         log_file=log_path,
     )
@@ -696,9 +695,9 @@ def test_claude_symlink_roots_deduplicated_by_realpath(tmp_path: Path):
     ingest_calls: list[str] = []
     orig_ingest = upd._ingest_claude_file
 
-    def _spy(path: Path, changed_seqs: dict[str, int]) -> bool:
+    def _spy(path: Path, changed_seqs: dict[str, int], **kwargs) -> bool:
         ingest_calls.append(str(path))
-        return orig_ingest(path, changed_seqs)
+        return orig_ingest(path, changed_seqs, **kwargs)
 
     upd._ingest_claude_file = _spy  # type: ignore[method-assign]
     try:
@@ -737,7 +736,7 @@ def test_programs_filter_archived_and_sealed_and_use_canonical_room_state(tmp_pa
     conn.commit()
     conn.close()
 
-    rdr = v2reader.V2Reader(db_path, history_db_path=None)
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
     try:
         rdr.notify(
             set(),
@@ -816,7 +815,7 @@ def test_room_context_returned_on_session_and_turns_polls(tmp_path: Path):
     ctx1 = {"state": "measured", "occupancy_tokens": 526277, "window_tokens": 1000000, "model": "claude-opus-5-5", "source": "claude_host"}
     ctx2 = {"state": "measured", "occupancy_tokens": 600000, "window_tokens": 1000000, "model": "claude-opus-5-5", "source": "claude_host"}
 
-    rdr = v2reader.V2Reader(db_path, history_db_path=None)
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
     try:
         rdr.notify(set(), room_sessions={sid: {"id": sid, "runtime": "claude", "state": "open", "context": ctx1}})
         s_res = rdr.get_session(sid)
@@ -957,7 +956,7 @@ def test_marks_bridge_v1_parity_neon_uuidv5_and_zero_idle_engine_fds(tmp_path: P
     assert marks_bridge.turn_subject(f"agy-native:{agy_brain}", "antigravity", agy_brain, "step-4") is None
     assert marks_bridge.turn_subject(cc_sid, "claude", cc_uid, "hist-0") is None
 
-    rdr = v2reader.V2Reader(v2_path, history_db_path=None)
+    rdr = v2reader.V2Reader(v2_path, engine_db_path=None)
     try:
         # Reader stamps exact canonical subjects onto all turns.
         assert rdr.get_turns(cc_sid)["turns"][0]["subject"] == cc_subj
@@ -1081,7 +1080,6 @@ def test_marks_http_endpoints_program_sessions_and_no_card_sentence_fetch(tmp_pa
         db_path=db_path,
         start_updater=False,
         updater_kwargs={"engine_db_path": engine_db},
-        history_db_path=None,
         quiet_logs=True,
     )
     port = httpd.server_address[1]
@@ -1367,7 +1365,6 @@ def test_direct_session_open_reads_room_name_and_context_on_demand(tmp_path: Pat
         port=0,
         db_path=db_path,
         start_updater=False,
-        history_db_path=None,
         quiet_logs=True,
     )
     port = httpd.server_address[1]
@@ -1394,7 +1391,8 @@ def test_direct_session_open_reads_room_name_and_context_on_demand(tmp_path: Pat
         assert ctx["window_tokens"] == 1000000
         assert ctx["measured_at"] == pytest.approx(1797047464.21)
         assert ctx["model"] == "claude-opus-5-5"
-        assert any(kind == "marks" and kw.get("kind") == "name" and kw.get("subject") == f"session:{cc_sid}" for kind, _, kw in room_calls)
+        # Leg 11 Item 7: one single Room.marks(subject="session:<sid>") drain supplies the name marks.
+        assert sum(1 for kind, _, kw in room_calls if kind == "marks" and kw.get("subject") == f"session:{cc_sid}") == 1
         assert any(kind == "session" and args == (cc_sid,) for kind, args, _ in room_calls)
 
         # 2. Direct /turns on a Neon session outside the initial 500 snapshot enriches Room.session context incl. planning_reference!
@@ -1485,7 +1483,7 @@ def test_stage_a_recent_managers_room_only_filtering(tmp_path: Path, monkeypatch
     conn = v2db.open_rw(db_path)
     conn.close()
 
-    httpd = v2server.build_server(host="127.0.0.1", port=0, db_path=db_path, start_updater=False, history_db_path=None, quiet_logs=True)
+    httpd = v2server.build_server(host="127.0.0.1", port=0, db_path=db_path, start_updater=False, quiet_logs=True)
     port = httpd.server_address[1]
     thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
@@ -1614,7 +1612,7 @@ def test_stage_a_unified_rounds_notes_tags_decisions_and_ui_wiring(tmp_path: Pat
     monkeypatch.setattr(Room, "decision", lambda self, *a, **kw: (room_spy.append("decision"), orig_decision(self, *a, **kw))[1])
     monkeypatch.setattr(Room, "note", lambda self, *a, **kw: (room_spy.append("note"), orig_note(self, *a, **kw))[1])
 
-    httpd = v2server.build_server(host="127.0.0.1", port=0, db_path=db_path, start_updater=False, history_db_path=None, quiet_logs=True)
+    httpd = v2server.build_server(host="127.0.0.1", port=0, db_path=db_path, start_updater=False, quiet_logs=True)
     port = httpd.server_address[1]
     thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
@@ -1965,3 +1963,1603 @@ console.log('JS_OK');
     assert res.returncode == 0, f"Node JS test failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
     assert "JS_OK" in res.stdout
 
+
+
+# ---------------------------------------------------------------------------
+# Leg 11 regression suite.
+#
+# Items 1-7 and 9 of the Leg 11 change set: jumpToTurn E2E Node integration, C8
+# note editor Python + Node contracts, _sync_claude idle/pre-cutoff watchlist,
+# operational seams (Room sync health, witness-only mark refresh, paged
+# Room.sessions, lost-invalidation race, prune atomicity, delta window / reset
+# convergence), D1 Manager-only read dots + stale RAM resurrection, Room.turns
+# fallback, single _drain_room_marks, and Track 2 /m scroll + poll stability.
+# Node tests share one fake DOM harness below.
+# ---------------------------------------------------------------------------
+
+_JS_HARNESS = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const STATIC_DIR = process.argv[1];
+const REPO_ROOT = process.argv[2];
+
+function ok(cond, msg) { if (!cond) throw new Error('ASSERT: ' + msg); }
+function eq(actual, expected, msg) {
+  if (actual !== expected) throw new Error('ASSERT ' + (msg || 'eq') + ': expected ' + JSON.stringify(expected) + ' got ' + JSON.stringify(actual));
+}
+
+class FakeClassList {
+  constructor() { this._set = new Set(); }
+  add(...xs) { xs.forEach(x => x && this._set.add(x)); }
+  remove(...xs) { xs.forEach(x => this._set.delete(x)); }
+  contains(x) { return this._set.has(x); }
+  toggle(x, force) {
+    if (force === undefined) { if (this._set.has(x)) { this._set.delete(x); return false; } this._set.add(x); return true; }
+    if (force) { this._set.add(x); return true; }
+    this._set.delete(x); return false;
+  }
+}
+
+class FakeNode {
+  constructor(tag, doc) {
+    this.tagName = String(tag).toUpperCase();
+    this.ownerDocument = doc;
+    this.children = [];
+    this.parentNode = null;
+    this.dataset = {};
+    this.style = {};
+    this._attrs = {};
+    this._listeners = new Map();
+    this.classList = new FakeClassList();
+    this.hidden = false;
+    this.open = false;
+    this.value = '';
+    this.checked = false;
+    this.selected = false;
+    this.disabled = false;
+    this.title = '';
+    this.type = '';
+    this.id = '';
+    this.textContent = '';
+    this.placeholder = '';
+    this.maxLength = 0;
+    this.spellcheck = true;
+    this.autocomplete = '';
+    this.tabIndex = 0;
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.scrollIntoViewCalls = 0;
+    this.lastScrollIntoView = null;
+    this.offsetWidth = 240;
+    this.offsetHeight = 120;
+    this._html = '';
+    this._rect = { left: 10, top: 40, bottom: 60, right: 40, width: 30, height: 20 };
+  }
+  get className() { return [...this.classList._set].join(' '); }
+  set className(v) { this.classList._set = new Set(String(v || '').split(/\s+/).filter(Boolean)); }
+  get textContent() { return this._text || ''; }
+  set textContent(v) { this._text = String(v ?? ''); this.children = []; }
+  get innerHTML() { return this._html; }
+  set innerHTML(v) { this._html = String(v ?? ''); }
+  get firstChild() { return this.children[0] || null; }
+  get clientHeight() { return 300; }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.children.indexOf(this);
+    return i >= 0 ? (this.parentNode.children[i + 1] || null) : null;
+  }
+  get isConnected() {
+    let n = this;
+    while (n) { if (n === this.ownerDocument.body) return true; n = n.parentNode; }
+    return false;
+  }
+  setAttribute(k, v) { this._attrs[k] = String(v); if (k === 'class') this.className = v; if (k === 'id') this.id = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }
+  removeAttribute(k) { delete this._attrs[k]; }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === 'string') { this._text = (this._text || '') + n; continue; }
+      if (!n) continue;
+      if (n.tagName === '#FRAGMENT') { this.append(...n.children); continue; }
+      if (n.parentNode) n.remove();
+      n.parentNode = this;
+      this.children.push(n);
+    }
+  }
+  insertBefore(n, ref) {
+    if (n.parentNode) n.remove();
+    n.parentNode = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx < 0) this.children.push(n);
+    else this.children.splice(idx, 0, n);
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+    this._text = '';
+    this.append(...nodes);
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const i = this.parentNode.children.indexOf(this);
+    if (i >= 0) this.parentNode.children.splice(i, 1);
+    this.parentNode = null;
+  }
+  removeChild(n) { n.remove(); return n; }
+  contains(other) { let cur = other; while (cur) { if (cur === this) return true; cur = cur.parentNode; } return false; }
+  closest(sel) {
+    const cls = sel.startsWith('.') ? sel.slice(1) : null;
+    let cur = this;
+    while (cur) { if (cls && cur.classList && cur.classList.contains(cls)) return cur; cur = cur.parentNode; }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const wanted = String(sel).split(',').map(s => s.trim()).filter(Boolean);
+    const out = [];
+    const matches = node => wanted.some(w => {
+      if (!w.startsWith('.')) return false;
+      return node.classList && node.classList.contains(w.slice(1));
+    });
+    const walk = n => { for (const c of n.children || []) { if (matches(c)) out.push(c); walk(c); } };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    this._listeners.get(type).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const arr = this._listeners.get(type) || [];
+    this._listeners.set(type, arr.filter(x => x !== fn));
+  }
+  dispatch(type, ev) { for (const fn of [...(this._listeners.get(type) || [])]) fn(ev || { type }); }
+  getBoundingClientRect() { return this._rect; }
+  focus() { this.ownerDocument.activeElement = this; }
+  select() {}
+  setSelectionRange() {}
+  scrollIntoView(opts) { this.scrollIntoViewCalls += 1; this.lastScrollIntoView = opts || null; }
+}
+
+const timers = { nextId: 1, timeouts: [], intervals: [] };
+function runTimeouts(ms) {
+  const run = timers.timeouts.filter(t => t.ms === ms);
+  timers.timeouts = timers.timeouts.filter(t => t.ms !== ms);
+  for (const t of run) t.fn();
+}
+function pendingTimeout(ms) { return timers.timeouts.some(t => t.ms === ms); }
+
+const selection = { isCollapsed: true, anchorNode: null, focusNode: null };
+const docListeners = new Map();
+const doc = {
+  hidden: false,
+  activeElement: null,
+  createElement(tag) { return new FakeNode(tag, doc); },
+  createDocumentFragment() { return new FakeNode('#fragment', doc); },
+  getSelection() { return selection; },
+  addEventListener(type, fn) {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  },
+  removeEventListener(type, fn) {
+    docListeners.set(type, (docListeners.get(type) || []).filter(x => x !== fn));
+  },
+  dispatch(type) { for (const fn of [...(docListeners.get(type) || [])]) fn({ type }); },
+  defaultView: null,
+};
+const win = {
+  innerWidth: 1200,
+  innerHeight: 900,
+  addEventListener() {},
+  removeEventListener() {},
+  setTimeout(fn, ms) { const id = timers.nextId++; timers.timeouts.push({ id, fn, ms }); return id; },
+  clearTimeout(id) { timers.timeouts = timers.timeouts.filter(t => t.id !== id); },
+  setInterval(fn, ms) { const id = timers.nextId++; timers.intervals.push({ id, fn, ms }); return id; },
+  clearInterval(id) { timers.intervals = timers.intervals.filter(t => t.id !== id); },
+  localStorage: {
+    _m: new Map(),
+    getItem(k) { return this._m.has(k) ? this._m.get(k) : null; },
+    setItem(k, v) { this._m.set(k, String(v)); },
+    removeItem(k) { this._m.delete(k); },
+  },
+  confirm() { return true; },
+};
+doc.defaultView = win;
+doc.body = new FakeNode('body', doc);
+
+const sandbox = {
+  console,
+  globalThis: null,
+  document: doc,
+  window: win,
+  setTimeout: win.setTimeout,
+  clearTimeout: win.clearTimeout,
+  setInterval: win.setInterval,
+  clearInterval: win.clearInterval,
+  URLSearchParams,
+  crypto: (() => { let n = 0; return { randomUUID: () => 'uuid-' + (++n) }; })(),
+  TextEncoder,
+  TextDecoder,
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+for (const f of ['markdown.js', 'v2-marks-client.js', 'v2-conversation-core.js', 'v2-rounds-pane.js']) {
+  vm.runInContext(fs.readFileSync(path.join(STATIC_DIR, f), 'utf8'), sandbox, { filename: f });
+}
+
+const M = sandbox.opcV2Marks;
+const C = sandbox.opcV2Conversation;
+const R = sandbox.opcV2Rounds;
+
+const flush = async (n) => { for (let i = 0; i < (n || 12); i++) await new Promise(r => setImmediate(r)); };
+const jsonResp = (status, body) => ({ status, ok: status >= 200 && status < 300, json: async () => body });
+function findAll(root, cls) {
+  const out = [];
+  const walk = n => { for (const c of n.children || []) { if (c.classList && c.classList.contains(cls)) out.push(c); walk(c); } };
+  walk(root);
+  return out;
+}
+function findOne(root, cls) { return findAll(root, cls)[0] || null; }
+function buttonByText(root, text) {
+  const out = [];
+  const walk = n => { for (const c of n.children || []) { if (c.tagName === 'BUTTON' && c.textContent === text) out.push(c); walk(c); } };
+  walk(root);
+  return out[0] || null;
+}
+function newHost() { const h = doc.createElement('div'); doc.body.append(h); return h; }
+function sessionMarksResp(sid, turns, extra) {
+  return jsonResp(200, Object.assign({
+    ok: true, available: true, session_id: sid, round_reads_since: null, tag_defs: [],
+    session: { starred: false, pinned: false, name: null, manager_session: null, tags: [] },
+    turns: turns || {},
+  }, extra || {}));
+}
+function turnsResp(sid, turns, extra) {
+  const sess = Object.assign({
+    id: sid, runtime: 'claude', role: 'Manager', kind: 'manager', title: 'Session ' + sid,
+    state: 'open', is_manager: true, context: null, marks: { starred: false, pinned: false, name: null, manager_session: null, tags: [] },
+  }, (extra && extra.session) || {});
+  return jsonResp(200, Object.assign({
+    ok: true, changed: true, reset: false, reset_epoch: 0, session_id: sid, session: sess,
+    context: null, rev: 1, turn_count: turns.length, turns, has_more: false,
+  }, extra || {}));
+}
+function roundsResp(sid, items, extra) {
+  return jsonResp(200, Object.assign({
+    ok: true, available: true, scope: 'conversation', session_id: sid, session_name: 'Session ' + sid,
+    program: null, is_manager: true, rev: '1:1', round_reads_since: null, tag_defs: [],
+    unread_count: 0, items,
+  }, extra || {}));
+}
+function mkTurn(seq, subject, role, text) {
+  return { seq, subject, role, ts: 1000 + seq * 1000, text, thinking: null, tools: [] };
+}
+function mkRoundsItem(subject, sid, seq, extra) {
+  return Object.assign({
+    subject, session_id: sid, session_name: 'Session ' + sid, program: null, runtime: 'claude',
+    role: 'assistant', seq, ts: 1000 + seq * 1000, excerpt: 'Round ' + seq, excerpt_tail: '',
+    read: null, starred: false, note: '', noted_at: null, note_version: null, tags: [], set_at: null,
+  }, extra || {});
+}
+function routeFetch(handler) {
+  const calls = [];
+  const impl = async (url, options) => {
+    const u = String(url);
+    const call = { url: u, options: options || {} };
+    calls.push(call);
+    return handler(u, options || {}, calls);
+  };
+  impl.calls = calls;
+  return impl;
+}
+function postBodies(fetchImpl, needle) {
+  return fetchImpl.calls.filter(c => c.options && c.options.method === 'POST' && c.url.includes(needle || '/api/v2/marks'))
+    .map(c => JSON.parse(c.options.body));
+}
+"""
+
+
+def _run_node_js(body: str, *, timeout: int = 25) -> str:
+    """Run one Node assertion body against the shared fake-DOM harness (single shared marks client)."""
+    script = (
+        _JS_HARNESS
+        + "\n(async () => {\n"
+        + body
+        + "\nconsole.log('JS_OK');\n"
+        + "})().catch(err => { console.error((err && err.stack) || String(err)); process.exit(1); });\n"
+    )
+    res = subprocess.run(
+        ["node", "-e", script, str(V2_DIR / "static"), str(V2_DIR.parent)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+    assert res.returncode == 0, f"Node JS test failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+    assert "JS_OK" in res.stdout, res.stdout
+    return res.stdout
+
+
+def test_leg11_item1_jump_to_turn_e2e_same_and_cross_session():
+    """Item 1: rounds card click -> onJumpTurn -> convCtrl.jumpToTurn for same-session and cross-session (pendingJump)."""
+    body = r"""
+    const SID_A = 'cc-11111111-1111-1111-1111-111111111111';
+    const SID_B = 'cc-22222222-2222-2222-2222-222222222222';
+    const turnA1 = mkTurn(1, 'turn:' + SID_A + '@m1', 'user', 'Hello from A');
+    const turnA2 = mkTurn(2, 'turn:' + SID_A + '@m2', 'assistant', 'Assistant round two');
+    const turnB1 = mkTurn(1, 'turn:' + SID_B + '@m9', 'assistant', 'B only round');
+
+    const client = M.createMarksClient({
+      doc,
+      fetchImpl: routeFetch((u, o) => {
+        if (u.includes('/api/v2/managers')) return jsonResp(200, { ok: true, available: true, managers: [] });
+        if (u.includes('/api/v2/marks?session=' + SID_A)) return sessionMarksResp(SID_A, {});
+        if (u.includes('/api/v2/marks?session=' + SID_B)) return sessionMarksResp(SID_B, {});
+        if (u.includes('/api/v2/rounds?scope=all')) return roundsResp(null, [mkRoundsItem('turn:' + SID_B + '@m9', SID_B, 1)], { scope: 'all', session_id: null });
+        if (u.includes('/api/v2/rounds')) return roundsResp(SID_A, [mkRoundsItem('turn:' + SID_A + '@m2', SID_A, 2)]);
+        if (u.includes('/api/v2/sessions/' + SID_A + '/turns')) return turnsResp(SID_A, [turnA1, turnA2]);
+        if (u.includes('/api/v2/sessions/' + SID_B + '/turns')) return turnsResp(SID_B, [turnB1]);
+        if (u.includes('/api/v2/marks')) return jsonResp(200, { ok: true });
+        return jsonResp(404, { ok: false, error: 'unrouted ' + u });
+      }),
+    });
+
+    const convHost = newHost();
+    const conv = C.mountV2Conversation(convHost, { marksClient: client, sessionId: SID_A, pollIntervalMs: 999999, callbacks: {} });
+    await flush(24);
+    eq(conv.getState().selectedId, SID_A, 'conversation selected A');
+    eq(conv.getState().turnCount, 2, 'A turns rendered');
+
+    const roundsHost = newHost();
+    const jumps = [];
+    const rounds = R.mountV2Rounds(roundsHost, {
+      marksClient: client,
+      sessionId: SID_A,
+      pollIntervalMs: 999999,
+      callbacks: { onJumpTurn: (payload) => { jumps.push(payload); conv.jumpToTurn(payload); } },
+    });
+    await flush(24);
+
+    const bodyA = findOne(rounds.listEl, 'v2-round-body');
+    ok(bodyA, 'round body button for A rendered');
+    bodyA.onclick();
+    await flush(8);
+    eq(jumps.length, 1, 'one onJumpTurn for A');
+    eq(jumps[0].sessionId, SID_A, 'jump payload session A');
+    const nodeA = findAll(conv.turnsList, 'v2-turn').find(n => n.dataset.subject === 'turn:' + SID_A + '@m2');
+    ok(nodeA, 'A assistant turn node exists');
+    eq(nodeA.scrollIntoViewCalls, 1, 'scrollIntoView called for same-session jump');
+    eq(conv.getState().follow, false, 'follow paused after jump');
+    ok(nodeA.classList.contains('v2-turn-jump-flash'), 'v2-turn-jump-flash applied for same-session jump');
+
+    // Cross-session: switch Rounds to All, click the B card, conversation must pendingJump into B.
+    rounds.setScope('all');
+    await flush(24);
+    const bodyB = findAll(rounds.listEl, 'v2-round-body').find(b => (b.textContent || '').includes('Round 1'));
+    ok(bodyB, 'round body button for B rendered in All scope');
+    bodyB.onclick();
+    await flush(32);
+    eq(jumps.length, 2, 'second onJumpTurn for B');
+    eq(jumps[1].sessionId, SID_B, 'jump payload session B');
+    eq(conv.getState().selectedId, SID_B, 'conversation switched to B via pendingJump');
+    const nodeB = findAll(conv.turnsList, 'v2-turn').find(n => n.dataset.subject === 'turn:' + SID_B + '@m9');
+    ok(nodeB, 'B turn node exists after cross-session jump');
+    eq(nodeB.scrollIntoViewCalls, 1, 'scrollIntoView called for cross-session jump');
+    eq(conv.getState().follow, false, 'follow paused after cross-session jump');
+    ok(nodeB.classList.contains('v2-turn-jump-flash'), 'v2-turn-jump-flash applied for cross-session jump');
+    conv.destroy();
+    rounds.destroy();
+    client.closeTagPopover && client.closeTagPopover();
+    """
+    _run_node_js(body)
+
+
+def test_leg11_item2_c8_note_http_merge_displaced_retry_and_base_clear(tmp_path: Path):
+    """Item 2 Python: C8 3-way merge, displaced keep-both, repeat saves never 409, empty clear with base preserves history."""
+    scripts_dir = str(V2_DIR.parent / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from engine.mark.store import MarkStore, note_version_id  # type: ignore[import-not-found]
+
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+
+    db_path = tmp_path / "v2.sqlite3"
+    now = v2db.now_ms()
+    sid = "cc-7a7a7a7a-1111-2222-3333-444444444401"
+    conn = v2db.open_rw(db_path)
+    try:
+        v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=sid[3:], title="C8 Leg 11", state="open", created_at=now, updated_at=now)
+        v2db.upsert_turn(conn, session_id=sid, role="assistant", ts=now, text="C8 canonical reply", native_turn_id="m1")
+        conn.commit()
+    finally:
+        conn.close()
+
+    httpd = v2server.build_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        start_updater=False,
+        updater_kwargs={"engine_db_path": engine_db},
+        quiet_logs=True,
+    )
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        def post_note(payload: dict) -> tuple[int, dict]:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                raw = json.dumps(payload).encode("utf-8")
+                c.request("POST", "/api/v2/marks", body=raw, headers={"Content-Type": "application/json"})
+                r = c.getresponse()
+                return r.status, json.loads(r.read().decode("utf-8"))
+            finally:
+                c.close()
+
+        subject = f"turn:{sid}@m1"
+        base_line = "Line A\nLine B\nLine C"
+
+        st, first = post_note({"action": "set", "subject": subject, "kind": "note", "value": base_line, "base": "", "operation_id": "op-c8-1"})
+        assert st == 200 and first["outcome"] == "saved" and first["version"] == 1
+
+        # Editor 1 saves against the fresh base: plain save.
+        st, e1 = post_note({"action": "set", "subject": subject, "kind": "note", "value": "Edit one\nLine B\nLine C", "base": base_line, "operation_id": "op-c8-2"})
+        assert st == 200 and e1["outcome"] == "saved" and e1["version"] == 2
+
+        # Editor 2 started from the SAME base but edited a different line: C8 must merge.
+        st, merged = post_note({"action": "set", "subject": subject, "kind": "note", "value": "Line A\nLine B\nEdit two", "base": base_line, "operation_id": "op-c8-3"})
+        assert st == 200
+        assert merged["outcome"] == "merged", merged
+        assert merged["text"] == "Edit one\nLine B\nEdit two", merged
+        assert merged["kept_version_id"], merged
+
+        # Same line changed by both sides: C8 keeps both versions ('displaced').
+        st, displaced = post_note({"action": "set", "subject": subject, "kind": "note", "value": "DIFFERENT EDIT\nLine B\nEdit two", "base": "Line A\nLine B\nEdit two", "operation_id": "op-c8-4"})
+        assert st == 200
+        assert displaced["outcome"] == "displaced", displaced
+        assert displaced["kept_version_id"], displaced
+        assert displaced["text"] == "DIFFERENT EDIT\nLine B\nEdit two"
+
+        # Repeat saves WITHOUT expected_version never raise HTTP 409 (no blind CAS).
+        repeat_payload = {"action": "set", "subject": subject, "kind": "note", "value": "Repeat save text", "operation_id": "op-c8-5"}
+        st1, r1 = post_note(repeat_payload)
+        st2, r2 = post_note(repeat_payload)
+        assert st1 == 200 and st2 == 200, (st1, r1, st2, r2)
+        assert "expected_version" not in repeat_payload
+        assert r2["outcome"] in ("saved", "unchanged"), r2
+
+        # Empty clear with base goes through put_note (honors base, keeps history) — never delete_note.
+        st, cleared = post_note({"action": "set", "subject": subject, "kind": "note", "value": "", "base": "Repeat save text", "operation_id": "op-c8-6"})
+        assert st == 200
+        assert cleared["text"] == "" and cleared["active"] is False
+        assert "outcome" in cleared and cleared["outcome"] == "saved", cleared
+        assert cleared["version"] >= 3, cleared
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        httpd.v2_reader.close()
+        thread.join(timeout=2)
+
+    # The cleared note is a live empty note; the previous text survives as a Room version.
+    ms = MarkStore.open(engine_db)
+    try:
+        versions = ms.note_versions("turn", f"{sid}@m1")
+        texts = {v["text"] for v in versions["versions"]}
+        assert "Repeat save text" in texts, versions
+        row = ms.get_note("turn", f"{sid}@m1", include_deleted=True)
+        assert row is not None and row.text == "" and row.state == "live"
+        assert note_version_id("Repeat save text") in {v["id"] for v in versions["versions"]}
+    finally:
+        ms.close()
+
+
+def test_leg11_item2_c8_note_editor_node_error_classification_and_payloads():
+    """Item 2 Node: received/status classification vs real replyReceived, and shared inline editor payload contract."""
+    body = r"""
+    // --- err.received / err.status classification from v2-marks-client.js ---
+    const conflictClient = M.createMarksClient({ doc, fetchImpl: async () => jsonResp(409, { ok: false, error: 'stale version' }) });
+    let conflictErr = null;
+    try {
+      await conflictClient.postMark({ subject: 'turn:cc-1@m1', kind: 'note', action: 'set', value: 'x' });
+      throw new Error('expected 409 to throw');
+    } catch (err) { conflictErr = err; }
+    eq(conflictErr.received, true, 'HTTP 409 marks received=true');
+    eq(conflictErr.status, 409, 'HTTP 409 keeps status');
+
+    const networkClient = M.createMarksClient({ doc, fetchImpl: async () => { throw new TypeError('Failed to fetch'); } });
+    let networkErr = null;
+    try {
+      await networkClient.postMark({ subject: 'turn:cc-1@m1', kind: 'note', action: 'set', value: 'x' });
+      throw new Error('expected network error to throw');
+    } catch (err) { networkErr = err; }
+    eq(networkErr.received, false, 'fetch TypeError marks received=false');
+    eq(networkErr.status, 0, 'fetch TypeError status 0');
+
+    // --- Cross-check against the REAL replyReceived() logic from transcription-pane/static/note-editor.js ---
+    const editorSrc = fs.readFileSync(path.join(REPO_ROOT, 'transcription-pane/static/note-editor.js'), 'utf8');
+    const recvMatch = editorSrc.match(/function replyReceived\(error\) \{[\s\S]*?\n  \}/);
+    ok(recvMatch, 'replyReceived() found in note-editor.js');
+    const replyReceived = vm.runInContext('(' + recvMatch[0] + ')', sandbox);
+    eq(replyReceived(conflictErr), true, 'real replyReceived() agrees a 409 reply was received');
+    eq(replyReceived(networkErr), false, 'real replyReceived() agrees a network TypeError was not received');
+    eq(replyReceived(null), true, 'no error counts as received');
+    eq(replyReceived({ status: 409 }), true, 'status-only 409 counts as received');
+    eq(replyReceived(new TypeError('Failed to fetch')), false, 'bare TypeError counts as not received');
+
+    // --- Shared openInlineNoteEditor payload contract ---
+    const container = doc.createElement('div');
+    const wrapper = newHost();
+    wrapper.append(container);
+    const posts = [];
+    let mode = 'network';
+    const fakeClient = {
+      postMark: async (payload) => {
+        posts.push(JSON.parse(JSON.stringify(payload)));
+        if (mode === 'network') {
+          mode = 'ok';
+          const err = new Error('Manager App V2 unavailable');
+          err.received = false; err.status = 0; err.unavailable = true;
+          throw err;
+        }
+        return { ok: true, outcome: 'saved', version: 2 };
+      },
+    };
+    const errors = [];
+    const editor = M.openInlineNoteEditor({
+      doc, containerEl: container, marksClient: fakeClient, subject: 'turn:cc-1@m2',
+      existingNote: 'old note text',
+      onError: (err, label) => errors.push([label, err.received, err.status]),
+    });
+    ok(editor, 'editor mounted');
+    const ta = editor.children.find(c => c.tagName === 'TEXTAREA');
+    ok(ta, 'textarea present');
+    eq(ta.value, 'old note text', 'textarea starts from existing note');
+    ta.value = '';
+
+    const saveBtn = buttonByText(editor, 'Save note');
+    ok(saveBtn, 'Save note button present');
+    saveBtn.onclick({ stopPropagation() {} });
+    await flush(8);
+    eq(posts.length, 1, 'first save posted');
+    eq(posts[0].action, 'set', 'first save uses action set');
+    eq(posts[0].value, '', 'first save sends the cleared empty value');
+    eq(posts[0].base, 'old note text', 'first save carries base');
+    ok(typeof posts[0].operation_id === 'string' && posts[0].operation_id.length > 0, 'operation_id present');
+    ok(!('expected_version' in posts[0]), 'never sends expected_version');
+    eq(posts[0].retry, undefined, 'first attempt has no retry flag');
+    eq(errors.length, 1, 'network error surfaced to onError');
+    eq(errors[0][1], false, 'onError sees received=false');
+
+    saveBtn.onclick({ stopPropagation() {} });
+    await flush(8);
+    eq(posts.length, 2, 'second save posted after not-received error');
+    eq(posts[1].retry, true, 'retry=true after a received=false network error');
+    eq(posts[1].operation_id, posts[0].operation_id, 'operation_id is reused for the retry');
+    ok(!('expected_version' in posts[1]), 'retry never sends expected_version');
+    eq(posts[1].action, 'set', 'retry still uses action set');
+
+    saveBtn.onclick({ stopPropagation() {} });
+    await flush(8);
+    eq(posts.length, 3, 'third save posted');
+    for (const p of posts) {
+      ok(p.action !== 'clear', 'editor never sends action clear');
+      ok(!('expected_version' in p), 'editor never sends expected_version');
+      ok(p.kind === 'note', 'editor always writes kind note');
+    }
+    eq(container.children.length, 0, 'editor closed after successful save');
+    """
+    _run_node_js(body)
+
+
+def _claude_jsonl_line(kind: str, uid: str, ts: str, text: str) -> str:
+    if kind == "user":
+        obj = {"type": "user", "uuid": uid, "timestamp": ts, "message": {"role": "user", "content": text}}
+    else:
+        obj = {
+            "type": "assistant",
+            "uuid": uid,
+            "timestamp": ts,
+            "message": {"id": f"msg_{uid}", "role": "assistant", "model": "claude-opus-5-5", "content": [{"type": "text", "text": text}]},
+        }
+    return json.dumps(obj) + "\n"
+
+
+def test_leg11_item3_sync_claude_idle_watchlist_room_and_lru_pinned(tmp_path: Path):
+    """Item 3: >30 min idle and pre-cutoff-at-boot Claude files stay on the direct-stat watchlist via Room non-ended state
+    and V2Reader._lru, so a new turn lands on the next tick even when the parent dir mtime never changes."""
+    db_path = tmp_path / "v2.sqlite3"
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-leg11"
+    proj.mkdir(parents=True)
+    uid_room = "aaaa1111-2222-3333-4444-555555555501"
+    uid_lru = "aaaa1111-2222-3333-4444-555555555502"
+    f_room = proj / f"{uid_room}.jsonl"
+    f_lru = proj / f"{uid_lru}.jsonl"
+    f_room.write_text(_claude_jsonl_line("user", "u1", "2026-12-11T10:00:00Z", "room pinned hello"), encoding="utf-8")
+    f_lru.write_text(_claude_jsonl_line("user", "u1", "2026-12-11T10:00:00Z", "lru pinned hello"), encoding="utf-8")
+    old_room = time.time() - 2 * 3600  # > 30 min idle, inside the 6 h bootstrap window
+    old_lru = time.time() - 48 * 3600  # pre-cutoff at boot
+    os.utime(f_room, (old_room, old_room))
+    os.utime(f_lru, (old_lru, old_lru))
+    path_room = str(Path(os.path.realpath(str(f_room))))
+    path_lru = str(Path(os.path.realpath(str(f_lru))))
+    sid_room = f"cc-{uid_room}"
+    sid_lru = f"cc-{uid_lru}"
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
+    # V2Reader._lru pin for the pre-cutoff file (the LRU is the reader's own watchlist contract).
+    rdr._lru[sid_lru] = {
+        "meta": {"id": sid_lru},
+        "rev": 1,
+        "turns": [],
+        "dirty": False,
+        "dirty_from_seq": None,
+        "meta_dirty": False,
+        "source": "v2",
+    }
+    upd = v2updater.V2Updater(
+        db_path,
+        reader=rdr,
+        claude_roots=(claude_root,),
+        opencode_db_path=tmp_path / "missing.db",
+        agy_brain_root=tmp_path / "no-brain",
+        agy_runs_root=tmp_path / "no-runs",
+        engine_db_path=None,
+        bootstrap_hours=6.0,
+    )
+    # Room non-ended state pins the idle file even though its mtime is > 30 min old.
+    upd._room_sessions[sid_room] = {"id": sid_room, "runtime": "claude", "state": "open"}
+    upd._sync_room = lambda changed, meta_sids=None: False  # type: ignore[method-assign]
+    try:
+        upd.tick()
+        assert path_room in upd._claude_open_paths, upd._claude_open_paths
+        assert path_lru in upd._claude_open_paths, upd._claude_open_paths
+        assert rdr.get_turns(sid_room)["turn_count"] == 1
+        # Pre-cutoff file was not ingested at boot (the LRU stub itself is empty, so check the DB).
+        assert upd._conn.execute("SELECT 1 FROM sessions WHERE id = ?", (sid_lru,)).fetchone() is None
+
+        dir_mtime_ns = proj.stat().st_mtime_ns
+        with f_room.open("a", encoding="utf-8") as fh:
+            fh.write(_claude_jsonl_line("assistant", "a1", "2026-12-11T10:05:00Z", "room pinned appended"))
+        with f_lru.open("a", encoding="utf-8") as fh:
+            fh.write(_claude_jsonl_line("assistant", "a1", "2026-12-11T10:05:00Z", "lru pinned appended"))
+        # Appending does not change the parent dir mtime (and restoring the file mtime keeps both files idle).
+        os.utime(f_room, (old_room, old_room))
+        os.utime(f_lru, (old_lru, old_lru))
+        assert proj.stat().st_mtime_ns == dir_mtime_ns, "append must not move the parent dir mtime"
+
+        upd.tick()
+        res_room = rdr.get_turns(sid_room)
+        assert res_room is not None and res_room["turn_count"] == 2, res_room
+        assert res_room["turns"][1]["text"] == "room pinned appended"
+        res_lru = rdr.get_turns(sid_lru)
+        assert res_lru is not None and res_lru["turn_count"] == 2, res_lru
+        assert res_lru["turns"][1]["text"] == "lru pinned appended"
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_leg11_item4a_room_sync_failure_surfaces_and_clears(tmp_path: Path, monkeypatch):
+    """Item 4a: a Room sync failure reaches log_error and updater.metrics()['last_error'], then clears on a clean sync."""
+    scripts_dir = str(V2_DIR.parent / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from engine.room import Room  # type: ignore[import-not-found]
+
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+    db_path = tmp_path / "v2.sqlite3"
+    logged: list[tuple[str, dict]] = []
+
+    def log_error(msg, *args, **kwargs):
+        logged.append((str(msg), dict(kwargs)))
+
+    upd = v2updater.V2Updater(
+        db_path,
+        claude_roots=(),
+        opencode_db_path=tmp_path / "missing.db",
+        agy_brain_root=tmp_path / "no-brain",
+        agy_runs_root=tmp_path / "no-runs",
+        engine_db_path=engine_db,
+        log_error=log_error,
+    )
+    orig_open = Room.open
+
+    def boom_open(self, *args, **kwargs):
+        raise RuntimeError("boom-room")
+
+    try:
+        monkeypatch.setattr(Room, "open", boom_open)
+        upd.tick()
+        metrics = upd.metrics()
+        assert metrics["last_error"] is not None
+        assert "room_sync" in metrics["last_error"] and "boom-room" in metrics["last_error"], metrics
+        room_logs = [entry for entry in logged if "room_sync failed" in entry[0]]
+        assert room_logs, logged
+        assert room_logs[0][1].get("exc_info") is True
+
+        monkeypatch.setattr(Room, "open", orig_open)
+        upd.tick()
+        assert upd._room_initialized is True  # the clean sync really ran the full Room init path
+        assert upd._room_error is None
+        assert upd.metrics()["last_error"] is None, upd.metrics()
+    finally:
+        upd.stop()
+
+
+def test_leg11_item4b_witness_only_marks_refresh(tmp_path: Path, monkeypatch):
+    """Item 4b: _load_room_marks is NOT called on periodic/program events with an unchanged witness, and IS called on
+    a witness change or reset=True."""
+    import marks_bridge
+
+    from engine.room import Room  # type: ignore[import-not-found]
+
+    db_path = tmp_path / "v2.sqlite3"
+    engine_db = tmp_path / "engine.sqlite3"
+    engine_db.write_bytes(b"")  # Room.open is faked below; the file only satisfies the presence check.
+    upd = v2updater.V2Updater(
+        db_path,
+        claude_roots=(),
+        opencode_db_path=tmp_path / "missing.db",
+        agy_brain_root=tmp_path / "no-brain",
+        agy_runs_root=tmp_path / "no-runs",
+        engine_db_path=engine_db,
+    )
+
+    class FakeStore:
+        def close(self):
+            return None
+
+    class FakeRoom:
+        def __init__(self, script):
+            self.script = list(script)
+            self.changes_calls: list[dict] = []
+            self.programs_calls = 0
+            self.sessions_calls = 0
+            self.store = FakeStore()
+
+        def changes(self, *, since=0, limit=100, kinds=None):
+            self.changes_calls.append({"since": since, "limit": limit})
+            return self.script.pop(0) if self.script else {"data": {"head": 1}, "items": [], "has_more": False}
+
+        def programs(self, **kwargs):
+            self.programs_calls += 1
+            return {"items": [], "has_more": False}
+
+        def sessions(self, **kwargs):
+            self.sessions_calls += 1
+            return {"items": [], "has_more": False}
+
+    fake = FakeRoom([
+        {"data": {"head": 0}, "items": [], "has_more": False},  # init head
+        {"data": {"head": 5}, "items": [{"program": "[ap:LIVE01]", "kind": "program"}], "next_cursor": "5"},  # program event
+        {"data": {"head": 9, "reset": True}, "items": [], "next_cursor": "9"},  # reset
+        {"data": {"head": 10}, "items": [], "next_cursor": "10"},  # witness change
+        {"data": {"head": 11}, "items": [], "next_cursor": "11"},  # periodic, witness unchanged
+    ])
+    marks_calls: list[float] = []
+    witness = {"value": ("w1",)}
+
+    def spy_load_marks(room):
+        marks_calls.append(time.monotonic())
+        upd._room_marks_witness = witness["value"]
+
+    monkeypatch.setattr(Room, "open", lambda *a, **k: fake)
+    monkeypatch.setattr(marks_bridge, "read_marks_witness", lambda room: witness["value"])
+    monkeypatch.setattr(upd, "_load_room_marks", spy_load_marks)
+    monkeypatch.setattr(upd, "_load_room_managers", lambda room: None)
+    try:
+        assert upd._sync_room({}) is True  # init
+        assert len(marks_calls) == 1
+
+        # 2. Program event with unchanged witness: full refresh but NO marks reload.
+        assert upd._sync_room({}) is True
+        assert len(marks_calls) == 1, "program event must not reload marks when witness is unchanged"
+
+        # 3. reset=True always reloads marks (even with an unchanged witness).
+        assert upd._sync_room({}) is True
+        assert len(marks_calls) == 2, "reset=True must reload marks"
+
+        # 4. Witness change reloads marks.
+        witness["value"] = ("w2",)
+        upd._sync_room({})
+        assert len(marks_calls) == 3, "witness change must reload marks"
+
+        # 5. Periodic full refresh with unchanged witness must NOT reload marks.
+        upd._room_last_full_refresh = time.monotonic() - 61.0
+        assert upd._sync_room({}) is True
+        assert len(marks_calls) == 3, "periodic refresh must not reload marks when witness is unchanged"
+        assert fake.programs_calls >= 4
+    finally:
+        upd.stop()
+
+
+def test_leg11_item4c_paged_room_sessions_drain_and_drop_stale(tmp_path: Path, monkeypatch):
+    """Item 4c: >500 Room sessions drain across pages via next_cursor and a full load drops stale _room_sessions keys."""
+    db_path = tmp_path / "v2.sqlite3"
+    upd = v2updater.V2Updater(
+        db_path,
+        claude_roots=(),
+        opencode_db_path=tmp_path / "missing.db",
+        agy_brain_root=tmp_path / "no-brain",
+        agy_runs_root=tmp_path / "no-runs",
+        engine_db_path=None,
+    )
+    upd._room_sessions = {"stale-sid": {"id": "stale-sid", "state": "open"}}
+    monkeypatch.setattr(upd, "_load_room_managers", lambda room: None)
+
+    def make_sess(i: int) -> dict:
+        return {"id": f"ses_{i:04d}paged", "backend": "opencode", "state": "open", "title": f"T{i}", "recency": 100.0 + i}
+
+    pages = [
+        {"items": [make_sess(i) for i in range(500)], "has_more": True, "next_cursor": "page-2"},
+        {"items": [make_sess(i) for i in range(500, 503)], "has_more": False},
+    ]
+
+    class FakeRoom:
+        def __init__(self):
+            self.session_cursors: list[str | None] = []
+            self.store = type("S", (), {"close": lambda self: None})()
+
+        def programs(self, **kwargs):
+            return {"items": [], "has_more": False}
+
+        def sessions(self, *, limit=20, cursor=None):
+            self.session_cursors.append(cursor)
+            return pages.pop(0) if pages else {"items": [], "has_more": False}
+
+    fake = FakeRoom()
+    upd._load_room_full(fake)
+    assert fake.session_cursors == [None, "page-2"], fake.session_cursors
+    assert len(upd._room_sessions) == 503, len(upd._room_sessions)
+    assert "stale-sid" not in upd._room_sessions
+    assert upd._room_sessions["ses_0499paged"]["title"] == "T499"
+    assert upd._room_sessions["ses_0502paged"]["state"] == "open"
+
+
+def test_leg11_item4d_lost_invalidation_race_keeps_dirty_and_loads_new_turn(tmp_path: Path):
+    """Item 4d: notify() landing mid-SQLite-read is never lost — dirty stays True with dirty_from_seq and the next
+    get_turns() loads the new turn."""
+    db_path = tmp_path / "v2.sqlite3"
+    sid = "cc-4d4d4d4d-1111-2222-3333-444444444401"
+    conn = v2db.open_rw(db_path)
+    v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=sid[3:], title="Race", state="open")
+    v2db.upsert_turn(conn, session_id=sid, role="user", ts=1000, text="first", native_turn_id="m1")
+    v2db.upsert_turn(conn, session_id=sid, role="assistant", ts=2000, text="second", native_turn_id="m2")
+    conn.commit()
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
+    fired = {"n": 0}
+
+    class HookedConn:
+        def __init__(self, inner, hook):
+            object.__setattr__(self, "_inner", inner)
+            object.__setattr__(self, "_hook", hook)
+
+        def execute(self, sql, params=()):
+            cursor = self._inner.execute(sql, params)
+            if "FROM turns" in sql:
+                self._hook()
+            return cursor
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def hook():
+        if fired["n"]:
+            return
+        fired["n"] += 1
+        rdr.notify({sid: 2})  # invalidation lands while the read is in flight
+
+    rdr._conn = HookedConn(v2db.open_ro(db_path), hook)
+    try:
+        first = rdr.get_turns(sid)
+        assert first is not None and first["turn_count"] == 2
+        assert fired["n"] == 1
+        cached = rdr._lru[sid]
+        assert cached["dirty"] is True, cached
+        assert cached["dirty_from_seq"] == 2, cached
+
+        # New turn arrives after the racy read; only the preserved invalidation can pull it in.
+        v2db.upsert_turn(conn, session_id=sid, role="assistant", ts=3000, text="third", native_turn_id="m3")
+        conn.commit()
+        second = rdr.get_turns(sid, after_seq=1, rev=first["rev"])
+        assert second is not None and second["changed"] is True
+        assert [t["seq"] for t in second["turns"]] == [2], second["turns"]
+        assert second["turns"][0]["text"] == "third"
+    finally:
+        rdr.close()
+        conn.close()
+
+
+def test_leg11_item4e_prune_atomicity_cursors_caches_lru_and_reingest(tmp_path: Path):
+    """Item 4e: prune deletes sessions (cascading turns), deletes the claude:<path> cursor, clears updater file caches,
+    evicts the reader LRU, and request_ingest() re-ingests from byte 0."""
+    db_path = tmp_path / "v2.sqlite3"
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-prune"
+    proj.mkdir(parents=True)
+    uid = "beefbeef-1111-2222-3333-444444444401"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(
+        _claude_jsonl_line("user", "u1", "2026-10-01T10:00:00Z", "old question")
+        + _claude_jsonl_line("assistant", "a1", "2026-10-01T10:01:00Z", "old answer"),
+        encoding="utf-8",
+    )
+    path_str = str(Path(os.path.realpath(str(f))))
+    sid = f"cc-{uid}"
+    old_ts = v2db.now_ms() - 40 * 86_400_000
+
+    conn = v2db.open_rw(db_path)
+    v2db.upsert_session(
+        conn, sid=sid, runtime="claude", native_id=uid, source_path=path_str,
+        title="Old prunable", state="ended", created_at=old_ts, updated_at=old_ts,
+    )
+    v2db.upsert_turn(conn, session_id=sid, role="user", ts=old_ts, text="old question", native_turn_id="m1")
+    v2db.upsert_turn(conn, session_id=sid, role="assistant", ts=old_ts + 1000, text="old answer", native_turn_id="m2")
+    v2db.set_cursor(conn, f"claude:{path_str}", {"byte_offset": f.stat().st_size, "inode": f.stat().st_ino})
+    conn.commit()
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
+    rdr._lru[sid] = {"meta": {}, "rev": 1, "turns": [], "dirty": False, "dirty_from_seq": None, "meta_dirty": False, "source": "v2"}
+    upd = v2updater.V2Updater(
+        db_path,
+        reader=rdr,
+        claude_roots=(claude_root,),
+        opencode_db_path=tmp_path / "missing.db",
+        agy_brain_root=tmp_path / "no-brain",
+        agy_runs_root=tmp_path / "no-runs",
+        engine_db_path=None,
+        archive_dir=tmp_path / "archive",
+    )
+    upd._claude_file_stats[path_str] = (int(f.stat().st_ino), int(f.stat().st_size), int(f.stat().st_mtime_ns))
+    upd._claude_open_paths.add(path_str)
+    upd._claude_sid_to_path[sid] = path_str
+    try:
+        upd.tick()
+        assert sid not in {r[0] for r in conn.execute("SELECT id FROM sessions").fetchall()}
+        assert conn.execute("SELECT COUNT(*) FROM turns WHERE session_id = ?", (sid,)).fetchone()[0] == 0
+        assert v2db.get_cursor(conn, f"claude:{path_str}") is None
+        assert path_str not in upd._claude_file_stats
+        assert path_str not in upd._claude_open_paths
+        assert sid not in rdr._lru
+        assert upd.metrics()["last_prune"] is not None and upd.metrics()["last_prune"]["pruned"] == 1
+
+        # On-demand ingest after the prune re-reads the whole file from byte 0.
+        assert upd.request_ingest(sid) is True
+        assert conn.execute("SELECT COUNT(*) FROM turns WHERE session_id = ?", (sid,)).fetchone()[0] == 2
+        assert v2db.get_cursor(conn, f"claude:{path_str}") is not None
+        res = rdr.get_turns(sid)
+        assert res is not None and res["turn_count"] == 2
+        assert [t["text"] for t in res["turns"]] == ["old question", "old answer"]
+    finally:
+        upd.stop()
+        rdr.close()
+        conn.close()
+
+
+def test_leg11_item4f_delta_window_reaches_back_past_six_turns(tmp_path: Path):
+    """Item 4f: an exact min_dirty_seq >6 turns back still resends seq 0 when the client polls after_seq=19."""
+    db_path = tmp_path / "v2.sqlite3"
+    sid = "cc-4f4f4f4f-1111-2222-3333-444444444401"
+    conn = v2db.open_rw(db_path)
+    v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=sid[3:], title="Delta window", state="open")
+    tools = [{"id": "call-leg11", "name": "shell", "status": "running", "in_preview": "cmd", "in_bytes": 3, "out_preview": "", "out_bytes": 0}]
+    for i in range(20):
+        v2db.upsert_turn(
+            conn,
+            session_id=sid,
+            role="assistant",
+            ts=1000 + i,
+            text=f"turn {i}",
+            native_turn_id=f"m{i}",
+            tools=tools if i == 0 else None,
+        )
+    conn.commit()
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
+    try:
+        first = rdr.get_turns(sid)
+        assert first is not None and first["turn_count"] == 20
+        old_rev = first["rev"]
+
+        patched = v2db.patch_tool_result(
+            conn, sid, "call-leg11", status="ok", out_preview="finished", out_bytes=8, result_offset=10
+        )
+        assert patched == 0
+        conn.commit()
+        rdr.notify({sid: 0})  # updater reports the exact min dirty seq (0, more than 6 turns back)
+
+        res = rdr.get_turns(sid, after_seq=19, rev=old_rev)
+        assert res is not None and res["changed"] is True
+        assert res["turn_count"] == 20
+        seq0 = res["turns"][0]
+        assert seq0["seq"] == 0, res["turns"]
+        assert seq0["tools"][0]["status"] == "ok"
+    finally:
+        rdr.close()
+        conn.close()
+
+
+def test_leg11_item4g_reset_epoch_on_truncation(tmp_path: Path):
+    """Item 4g Python: truncation increments reset_epoch and get_turns(..., reset_epoch=old) answers reset=True."""
+    db_path = tmp_path / "v2.sqlite3"
+    claude_root = tmp_path / "claude"
+    proj = claude_root / "proj-reset"
+    proj.mkdir(parents=True)
+    uid = "c0c0c0c0-1111-2222-3333-444444444401"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(_claude_jsonl_line("user", "u1", "2026-12-12T10:00:00Z", "before reset long original content here"), encoding="utf-8")
+    sid = f"cc-{uid}"
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
+    upd = v2updater.V2Updater(
+        db_path,
+        reader=rdr,
+        claude_roots=(claude_root,),
+        opencode_db_path=tmp_path / "missing.db",
+        agy_brain_root=tmp_path / "no-brain",
+        agy_runs_root=tmp_path / "no-runs",
+        engine_db_path=None,
+    )
+    try:
+        upd.tick()
+        first = rdr.get_turns(sid)
+        assert first is not None and first["reset_epoch"] == 0
+        assert first["turns"][0]["text"] == "before reset long original content here"
+
+        f.write_text(_claude_jsonl_line("user", "u2", "2026-12-12T11:00:00Z", "x"), encoding="utf-8")
+        upd.tick()
+
+        res = rdr.get_turns(sid, reset_epoch=0)
+        assert res is not None
+        assert res["reset"] is True, res
+        assert res["reset_epoch"] == 1, res
+        assert res["turn_count"] == 1
+        assert [t["text"] for t in res["turns"]] == ["x"]
+        assert rdr.get_turns(sid)["reset_epoch"] == 1
+    finally:
+        upd.stop()
+        rdr.close()
+
+
+def test_leg11_item5_d1_manager_only_read_state_everywhere(tmp_path: Path):
+    """Item 5 Python: worker/conductor/unknown sessions carry is_manager=False, read=None, unread_count=0;
+    a Manager session carries is_manager=True, a boolean read, and a real unread_count."""
+    db_path = tmp_path / "v2.sqlite3"
+    conn = v2db.open_rw(db_path)
+    now = v2db.now_ms()
+    manager_sid = "cc-5a5a5a5a-1111-2222-3333-444444444401"
+    worker_sid = "cc-5a5a5a5a-1111-2222-3333-444444444402"
+    conductor_sid = "cc-5a5a5a5a-1111-2222-3333-444444444403"
+    unknown_sid = "cc-5a5a5a5a-1111-2222-3333-444444444404"
+    for sid, role, kind in (
+        (manager_sid, "Manager", "manager"),
+        (worker_sid, "worker", "worker"),
+        (conductor_sid, "Conductor", None),
+        (unknown_sid, None, None),
+    ):
+        v2db.upsert_session(
+            conn, sid=sid, runtime="claude", native_id=sid[3:], role=role, kind=kind,
+            title=f"T {sid[-3:]}", state="open", created_at=now, updated_at=now,
+        )
+        v2db.upsert_turn(conn, session_id=sid, role="assistant", ts=now, text="Reply text", native_turn_id="m1")
+    conn.commit()
+    conn.close()
+
+    def marks_for(sid: str) -> dict:
+        subj = f"turn:{sid}@m1"
+        return {
+            "ok": True,
+            "available": True,
+            "session_id": sid,
+            "round_reads_since": None,
+            "tag_defs": [],
+            "session": {"starred": False, "pinned": False, "name": None, "manager_session": None, "tags": []},
+            "turns": {subj: {"read": False, "starred": False, "tags": []}},
+        }
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
+    try:
+        for sid in (worker_sid, conductor_sid, unknown_sid):
+            res = rdr.get_rounds(scope="conversation", session_id=sid, on_demand_session_marks=marks_for)
+            assert res["is_manager"] is False, (sid, res["is_manager"])
+            item = next(i for i in res["items"] if i["seq"] == 0)
+            assert item["read"] is None, item
+            assert res["unread_count"] == 0, res["unread_count"]
+
+        mgr = rdr.get_rounds(scope="conversation", session_id=manager_sid, on_demand_session_marks=marks_for)
+        assert mgr["is_manager"] is True
+        mgr_item = next(i for i in mgr["items"] if i["seq"] == 0)
+        assert mgr_item["read"] is False and isinstance(mgr_item["read"], bool)
+        assert mgr["unread_count"] == 1
+    finally:
+        rdr.close()
+
+
+def test_leg11_item5_fresh_session_marks_never_resurrect_stale_ram_ti_items(tmp_path: Path):
+    """Item 5 Python: a stale RAM turn-items snapshot (starred=True, tags=['...']) must not resurrect a star/tag that
+    fresh Room.marks for the session says is cleared."""
+    db_path = tmp_path / "v2.sqlite3"
+    conn = v2db.open_rw(db_path)
+    now = v2db.now_ms()
+    sid = "cc-5b5b5b5b-1111-2222-3333-444444444401"
+    v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=sid[3:], role="Manager", kind="manager", title="Stale TI", state="open", created_at=now, updated_at=now)
+    v2db.upsert_turn(conn, session_id=sid, role="assistant", ts=now, text="Noted reply", native_turn_id="m1")
+    conn.commit()
+    conn.close()
+    subject = f"turn:{sid}@m1"
+
+    def fresh_marks(sid_arg: str) -> dict:
+        return {
+            "ok": True,
+            "available": True,
+            "session_id": sid_arg,
+            "round_reads_since": None,
+            "tag_defs": [],
+            "session": {"starred": False, "pinned": False, "name": None, "manager_session": None, "tags": []},
+            "turns": {subject: {"read": True, "starred": False, "tags": []}},
+        }
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
+    rdr._turn_items_snapshot = {
+        "available": True,
+        "tag_defs": [{"tag_id": "t1stale", "name": "Stale", "color": "gray", "created_at": 1.0}],
+        "round_reads_since": None,
+        "session_names": {},
+        "items": {
+            subject: {
+                "subject": subject,
+                "session_id": sid,
+                "starred": True,
+                "set_at": 1.0,
+                "meta": {},
+                "note": "",
+                "noted_at": None,
+                "note_version": None,
+                "tags": ["t1stale"],
+            }
+        },
+    }
+    try:
+        res = rdr.get_rounds(scope="conversation", session_id=sid, on_demand_session_marks=fresh_marks)
+        item = next(i for i in res["items"] if i["subject"] == subject)
+        assert item["starred"] is False, item
+        assert item["tags"] == [], item
+        assert res["unread_count"] == 0
+    finally:
+        rdr.close()
+
+
+def test_leg11_item6_room_turns_fallback_serves_archived_turns(tmp_path: Path, monkeypatch):
+    """Item 6: V2Reader.get_turns serves an unindexed/archived session via Room.turns (source='room_turns') with zero
+    direct archive.sqlite3 SQL."""
+    scripts_dir = str(V2_DIR.parent / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from engine.room import Room  # type: ignore[import-not-found]
+
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+    db_path = tmp_path / "v2.sqlite3"
+    v2db.open_rw(db_path).close()
+    sid = "cc-6b6b6b6b-1111-2222-3333-444444444401"
+    calls: list[tuple[str, dict]] = []
+
+    def fake_turns(self, raw_sid, **kwargs):
+        calls.append((raw_sid, dict(kwargs)))
+        return {
+            "ok": True,
+            "data": {"copy": "archive", "label": "Archived conversation"},
+            "items": [
+                {"message_id": "m1", "role": "user", "text": "archived question", "ts": 1700000000, "address": f"turn:{sid}@m1"},
+                {"message_id": "m2", "role": "assistant", "text": "archived answer", "ts": 1700000060, "address": f"turn:{sid}@m2"},
+            ],
+            "has_more": False,
+        }
+
+    def fake_session(self, raw_sid, **kwargs):
+        return {"ok": True, "data": {"id": raw_sid, "backend": "claude", "title": "Archived conversation", "state": "closed"}, "coverage": {"store": "ok"}}
+
+    monkeypatch.setattr(Room, "turns", fake_turns)
+    monkeypatch.setattr(Room, "session", fake_session)
+
+    opened: list[str] = []
+    real_connect = sqlite3.connect
+
+    def spy_connect(*args, **kwargs):
+        opened.append(str(args[0]) if args else str(kwargs.get("database") or ""))
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", spy_connect)
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=engine_db)
+    try:
+        res = rdr.get_turns(sid)
+        assert res is not None
+        assert res["source"] == "room_turns", res
+        assert res["turn_count"] == 2
+        assert [t["text"] for t in res["turns"]] == ["archived question", "archived answer"]
+        assert res["turns"][0]["subject"] == f"turn:{sid}@m1"
+        assert calls and calls[0][0] == sid
+        assert calls[0][1].get("body") is True
+        assert calls[0][1].get("last") == 500 and calls[0][1].get("limit") == 500
+        assert not any("archive.sqlite3" in p for p in opened), opened
+    finally:
+        rdr.close()
+
+
+def test_leg11_item7_single_room_marks_drain_for_session_subject(tmp_path: Path, monkeypatch):
+    """Item 7: read_session_marks and read_session_room_info issue exactly ONE Room.marks(subject='session:<sid>') drain."""
+    scripts_dir = str(V2_DIR.parent / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from engine.room import Room  # type: ignore[import-not-found]
+
+    import marks_bridge
+
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+    sid = "cc-7b7b7b7b-1111-2222-3333-444444444401"
+    counts = {"session_subject": 0}
+    orig_marks = Room.marks
+
+    def spy_marks(self, **kwargs):
+        if str(kwargs.get("subject") or "").startswith("session:"):
+            counts["session_subject"] += 1
+        return orig_marks(self, **kwargs)
+
+    monkeypatch.setattr(Room, "marks", spy_marks)
+
+    session_marks = marks_bridge.read_session_marks(engine_db, sid)
+    assert session_marks["available"] is True
+    assert counts["session_subject"] == 1, counts
+
+    counts["session_subject"] = 0
+    room_info = marks_bridge.read_session_room_info(engine_db, sid)
+    assert room_info["available"] is True
+    assert counts["session_subject"] == 1, counts
+
+
+def test_leg11_item5_node_d1_read_controls_worker_unknown_vs_manager():
+    """Item 5 Node: ZERO .v2-read-btn/unreadPill/markAllBtn for worker/unknown sessions; all three plus a 10 s inline
+    Undo for Manager sessions."""
+    body = r"""
+    const SID_W = 'cc-5c5c5c5c-1111-2222-3333-444444444401';
+    const SID_U = 'cc-5c5c5c5c-1111-2222-3333-444444444402';
+    const SID_M = 'cc-5c5c5c5c-1111-2222-3333-444444444403';
+
+    function clientFor(sid) {
+      const fetchImpl = routeFetch((u) => {
+        if (u.includes('/api/v2/managers')) return jsonResp(200, { ok: true, available: true, managers: [] });
+        if (u.includes('/api/v2/marks?session=')) return sessionMarksResp(sid, {}, { round_reads_since: 0 });
+        if (u.includes('/turns?')) {
+          return turnsResp(sid, [
+            mkTurn(1, 'turn:' + sid + '@m1', 'assistant', 'First reply'),
+            mkTurn(2, 'turn:' + sid + '@m2', 'assistant', 'Second reply'),
+          ], { session: JSON.parse(JSON.stringify(workerOrManagerSession(sid))) });
+        }
+        if (u.includes('/api/v2/marks')) return jsonResp(200, { ok: true });
+        return jsonResp(404, { ok: false });
+      });
+      return { client: M.createMarksClient({ doc, fetchImpl }), fetchImpl };
+    }
+    function workerOrManagerSession(sid) {
+      if (sid === SID_M) return { id: sid, runtime: 'claude', role: 'Manager', kind: 'manager', title: 'M', state: 'open', is_manager: true };
+      if (sid === SID_W) return { id: sid, runtime: 'claude', role: 'worker', kind: 'worker', title: 'W', state: 'open', is_manager: false };
+      return { id: sid, runtime: 'claude', role: '', kind: '', title: 'U', state: 'open', is_manager: false };
+    }
+
+    for (const sid of [SID_W, SID_U]) {
+      const { client } = clientFor(sid);
+      const conv = C.mountV2Conversation(newHost(), { marksClient: client, sessionId: sid, pollIntervalMs: 999999, callbacks: {} });
+      await flush(24);
+      eq(conv.getState().turnCount, 2, 'turn nodes rendered for ' + sid);
+      eq(findAll(conv.root, 'v2-read-btn').length, 0, 'no read buttons for non-Manager ' + sid);
+      const pill = findOne(conv.root, 'v2-unread-pill');
+      const markAll = findOne(conv.root, 'v2-mark-all-btn');
+      ok(pill && pill.hidden === true, 'unread pill hidden for non-Manager ' + sid);
+      ok(markAll && markAll.hidden === true, 'Mark all read hidden for non-Manager ' + sid);
+      conv.destroy();
+    }
+
+    const { client: mClient, fetchImpl: mFetch } = clientFor(SID_M);
+    const mConv = C.mountV2Conversation(newHost(), { marksClient: mClient, sessionId: SID_M, pollIntervalMs: 999999, callbacks: {} });
+    await flush(24);
+    eq(findAll(mConv.root, 'v2-read-btn').length, 2, 'one read button per Manager prose round');
+    const mPill = findOne(mConv.root, 'v2-unread-pill');
+    const mMarkAll = findOne(mConv.root, 'v2-mark-all-btn');
+    ok(mPill && mPill.hidden === false && (mPill.textContent || '').includes('2 unread'), 'unread pill shows 2 unread');
+    ok(mMarkAll && mMarkAll.hidden === false, 'Mark all read visible for Manager');
+
+    mMarkAll.onclick();
+    await flush(16);
+    const posts = postBodies(mFetch);
+    eq(posts.length, 1, 'one batch_read write');
+    eq(posts[0].action, 'batch_read', 'Mark all uses batch_read');
+    eq(Object.keys(posts[0].items).length, 2, 'both unread rounds batched');
+    const undo = findOne(mConv.root, 'v2-undo-inline');
+    ok(undo && undo.hidden === false, 'inline Undo offer shown');
+    const undoText = (undo.children.find(c => c.tagName === 'SPAN') || {}).textContent || '';
+    ok(undoText.includes('Marked 2 read'), 'Undo offer names the count: ' + undoText);
+    ok(buttonByText(undo, 'Undo'), 'inline Undo button present');
+    ok(pendingTimeout(10000), 'Undo expires on a 10 s timer');
+    mConv.destroy();
+    """
+    _run_node_js(body)
+
+
+def test_leg11_item5_node_rounds_tag_popover_uses_live_item_tags():
+    """Item 5 Node: v2-rounds-pane's tag popover reads live tags from state.data.items and updates after poll(true)."""
+    body = r"""
+    const SID = 'cc-5d5d5d5d-1111-2222-3333-444444444401';
+    const SUBJ = 'turn:' + SID + '@m1';
+    const tagDefs = [
+      { tag_id: 't1aaaaaa', name: 'One', color: 'gray', created_at: 1 },
+      { tag_id: 't2bbbbbb', name: 'Two', color: 'blue', created_at: 2 },
+    ];
+    let itemTags = ['t1aaaaaa'];
+    const client = M.createMarksClient({
+      doc,
+      fetchImpl: routeFetch((u) => {
+        if (u.includes('/api/v2/managers')) return jsonResp(200, { ok: true, available: true, managers: [] });
+        if (u.includes('/api/v2/marks?session=')) {
+          return sessionMarksResp(SID, { [SUBJ]: { read: null, starred: false, tags: ['t9zzzzzz'] } }, { tag_defs: tagDefs });
+        }
+        if (u.includes('/api/v2/rounds')) {
+          return roundsResp(SID, [mkRoundsItem(SUBJ, SID, 1, { tags: [...itemTags] })], { tag_defs: tagDefs });
+        }
+        return jsonResp(200, { ok: true });
+      }),
+    });
+
+    // Session-level turn marks say t9zzzzzz; the live item tags must win.
+    await client.fetchSessionMarks(SID);
+    const rounds = R.mountV2Rounds(newHost(), { marksClient: client, sessionId: SID, pollIntervalMs: 999999, callbacks: {} });
+    await flush(24);
+
+    let captured = null;
+    const origOpen = client.openTagPopover;
+    client.openTagPopover = (anchorEl, subject, label, opts) => {
+      captured = { anchorEl, subject, label, opts };
+      return origOpen(anchorEl, subject, label, opts);
+    };
+    const card = rounds.listEl.children[0];
+    const tagBtn = buttonByText(card, '🏷');
+    ok(tagBtn, 'turn tag button rendered');
+    tagBtn.onclick({ stopPropagation() {} });
+    ok(captured, 'openTagPopover called');
+    eq(captured.subject, SUBJ, 'popover subject');
+    eq(JSON.stringify(captured.opts.getTags()), JSON.stringify(['t1aaaaaa']), 'live item tags win over session marks');
+
+    itemTags = ['t2bbbbbb'];
+    await rounds.refresh(true);
+    await flush(12);
+    eq(JSON.stringify(captured.opts.getTags()), JSON.stringify(['t2bbbbbb']), 'getTags follows the refreshed item');
+    rounds.destroy();
+    """
+    _run_node_js(body)
+
+
+def test_leg11_item9_node_track2_scroll_afterpatch_setsession_and_pollseq():
+    """Item 9a Node: programmatic scroll guards follow, afterPatch carries follow/followed after the bottom snap,
+    double setSession fires one fetch, and monotonic pollSeq drops out-of-order responses."""
+    body = r"""
+    const SID_A = 'cc-9a9a9a9a-1111-2222-3333-444444444401';
+    const SID_B = 'cc-9a9a9a9a-1111-2222-3333-444444444402';
+    let extraTurn = false;
+    const afterPatches = [];
+    const client = M.createMarksClient({
+      doc,
+      fetchImpl: routeFetch((u) => {
+        if (u.includes('/api/v2/managers')) return jsonResp(200, { ok: true, available: true, managers: [] });
+        if (u.includes('/api/v2/marks?session=')) return sessionMarksResp(SID_A, {});
+        if (u.includes('/turns?')) {
+          const turns = [mkTurn(1, 'turn:' + SID_A + '@m1', 'assistant', 'One')];
+          if (extraTurn) turns.push(mkTurn(2, 'turn:' + SID_A + '@m2', 'assistant', 'Two'));
+          return turnsResp(SID_A, turns);
+        }
+        return jsonResp(200, { ok: true });
+      }),
+    });
+    const conv = C.mountV2Conversation(newHost(), {
+      marksClient: client,
+      sessionId: SID_A,
+      pollIntervalMs: 999999,
+      callbacks: { afterPatch: (rec) => afterPatches.push(rec) },
+    });
+    await flush(24);
+    const viewport = conv.viewport;
+    viewport.scrollHeight = 1000;
+
+    // 1. Programmatic scroll must not unpin Follow.
+    conv.setFollow(true);
+    await flush(2);
+    eq(viewport.scrollTop, 1000, 'follow snaps to the bottom');
+    viewport.scrollTop = 0;
+    viewport.dispatch('scroll');
+    eq(conv.getState().follow, true, 'scroll event inside programmatic scroll keeps follow=true');
+    runTimeouts(80);
+    viewport.scrollTop = 0;
+    viewport.dispatch('scroll');
+    eq(conv.getState().follow, false, 'a real scroll away from the bottom pauses follow');
+
+    // 2. afterPatch receives follow/followed after the bottom snap.
+    viewport.scrollHeight = 1000;
+    conv.setFollow(true);
+    runTimeouts(80);
+    extraTurn = true;
+    await conv.refresh(true);
+    await flush(12);
+    const rec = afterPatches[afterPatches.length - 1];
+    ok(rec, 'afterPatch invoked');
+    eq(rec.follow, true, 'afterPatch follow=true while following');
+    eq(rec.followed, true, 'afterPatch followed=true after the snap');
+    eq(rec.viewport.scrollTop, 1000, 'afterPatch runs after the bottom snap');
+
+    // 3. Double setSession(sid) must fire exactly ONE turns fetch.
+    let turnsFetches = 0;
+    const client2 = M.createMarksClient({
+      doc,
+      fetchImpl: routeFetch((u) => {
+        if (u.includes('/api/v2/managers')) return jsonResp(200, { ok: true, available: true, managers: [] });
+        if (u.includes('/api/v2/marks?session=')) return sessionMarksResp(SID_A, {});
+        if (u.includes('/turns?')) { turnsFetches += 1; return turnsResp(SID_A, [mkTurn(1, 'turn:' + SID_A + '@m1', 'assistant', 'One')]); }
+        return jsonResp(200, { ok: true });
+      }),
+    });
+    const conv2 = C.mountV2Conversation(newHost(), { marksClient: client2, pollIntervalMs: 999999, callbacks: {} });
+    conv2.setSession(SID_A);
+    conv2.setSession(SID_A);
+    await flush(24);
+    eq(turnsFetches, 1, 'double setSession fired one turns fetch');
+    conv2.destroy();
+
+    // 4. Monotonic pollSeq drops a stale out-of-order response.
+    const deferred = [];
+    const client3 = M.createMarksClient({
+      doc,
+      fetchImpl: (u) => {
+        const url = String(u);
+        if (url.includes('/api/v2/managers')) return Promise.resolve(jsonResp(200, { ok: true, available: true, managers: [] }));
+        if (url.includes('/api/v2/marks?session=')) return Promise.resolve(sessionMarksResp(SID_A, {}));
+        if (url.includes('/turns?')) {
+          return new Promise((resolve) => deferred.push({ url, resolve }));
+        }
+        return Promise.resolve(jsonResp(200, { ok: true }));
+      },
+    });
+    const conv3 = C.mountV2Conversation(newHost(), { marksClient: client3, pollIntervalMs: 999999, callbacks: {} });
+    conv3.setSession(SID_A);
+    conv3.setSession(SID_B);
+    await flush(4);
+    eq(deferred.length, 2, 'two turns polls in flight');
+    deferred[1].resolve(turnsResp(SID_B, [mkTurn(1, 'turn:' + SID_B + '@m1', 'assistant', 'B TURN')]));
+    await flush(16);
+    deferred[0].resolve(turnsResp(SID_A, [mkTurn(1, 'turn:' + SID_A + '@m1', 'assistant', 'A TURN')]));
+    await flush(16);
+    eq(conv3.getState().selectedId, SID_B, 'second session stays selected');
+    eq(conv3.turnsList.children.length, 1, 'stale response added no nodes');
+    eq(conv3.turnsList.children[0]._v2TurnData.text, 'B TURN', 'stale out-of-order A response dropped');
+    conv3.destroy();
+    conv.destroy();
+    """
+    _run_node_js(body)
+
+
+def test_leg11_item9_node_rounds_read_bit_sig_and_deferred_replacechildren():
+    """Item 9b Node: a read-bit flip with an unchanged unread_count changes sig and repaints; an open note editor or
+    active selection inside listEl defers replaceChildren during poll and flushes when closed."""
+    body = r"""
+    const SID = 'cc-9b9b9b9b-1111-2222-3333-444444444401';
+    const SUBJ = 'turn:' + SID + '@m1';
+    let readBit = false;
+    let excerpt = 'Round one';
+    let unreadCount = 1;
+    const client = M.createMarksClient({
+      doc,
+      fetchImpl: routeFetch((u) => {
+        if (u.includes('/api/v2/managers')) return jsonResp(200, { ok: true, available: true, managers: [] });
+        if (u.includes('/api/v2/rounds')) {
+          return roundsResp(SID, [mkRoundsItem(SUBJ, SID, 1, { read: readBit, excerpt })], { unread_count: unreadCount, rev: '1:1' });
+        }
+        if (u.includes('/api/v2/marks')) return jsonResp(200, { ok: true });
+        return jsonResp(200, { ok: true });
+      }),
+    });
+    const rounds = R.mountV2Rounds(newHost(), { marksClient: client, sessionId: SID, pollIntervalMs: 999999, callbacks: {} });
+    await flush(24);
+    const card1 = rounds.listEl.children[0];
+    ok(card1, 'first card rendered');
+    ok((findOne(card1, 'v2-read-btn') || {}).dataset.read === 'false', 'initial read bit false');
+
+    // Identical response: sig unchanged, no repaint (same card identity).
+    await rounds.refresh(false);
+    await flush(6);
+    eq(rounds.listEl.children[0], card1, 'identical poll did not repaint');
+
+    // Read-bit flip with the SAME unread_count: sig changes, repaint happens.
+    readBit = true;
+    await rounds.refresh(false);
+    await flush(6);
+    const card2 = rounds.listEl.children[0];
+    ok(card2 !== card1, 'read-bit flip repainted the list');
+    eq((findOne(card2, 'v2-read-btn') || {}).dataset.read, 'true', 'repainted read bit true');
+
+    // Open inline note editor defers replaceChildren during a background poll.
+    const editor = doc.createElement('div');
+    editor.className = 'v2-round-note-editor';
+    card2.append(editor);
+    excerpt = 'Round two (changed while editing)';
+    unreadCount = 2;
+    await rounds.refresh(false);
+    await flush(6);
+    eq(rounds.listEl.children[0], card2, 'open note editor deferred replaceChildren');
+    editor.remove();
+    doc.dispatch('selectionchange');
+    await flush(6);
+    ok(rounds.listEl.children[0] !== card2, 'closing the editor flushed the deferred render');
+    ok((rounds.listEl.children[0].textContent || '').length >= 0, 'flushed card exists');
+
+    // Active selection inside listEl defers too, and clears on the next selectionchange.
+    const card3 = rounds.listEl.children[0];
+    selection.isCollapsed = false;
+    selection.anchorNode = card3;
+    selection.focusNode = card3;
+    excerpt = 'Round three (changed during selection)';
+    unreadCount = 3;
+    await rounds.refresh(false);
+    await flush(6);
+    eq(rounds.listEl.children[0], card3, 'active selection deferred replaceChildren');
+    selection.isCollapsed = true;
+    selection.anchorNode = null;
+    selection.focusNode = null;
+    doc.dispatch('selectionchange');
+    await flush(6);
+    ok(rounds.listEl.children[0] !== card3, 'collapsing the selection flushed the deferred render');
+    rounds.destroy();
+    """
+    _run_node_js(body)
+
+
+def test_leg11_item4g_node_reset_epoch_clears_stale_dom():
+    """Item 4g Node: a reset_epoch bump / reset=True clears stale pre-reset DOM nodes and renders the post-reset turns."""
+    body = r"""
+    const SID = 'cc-4a4a4a4a-1111-2222-3333-444444444401';
+    let resetNow = false;
+    const client = M.createMarksClient({
+      doc,
+      fetchImpl: routeFetch((u) => {
+        if (u.includes('/api/v2/managers')) return jsonResp(200, { ok: true, available: true, managers: [] });
+        if (u.includes('/api/v2/marks?session=')) return sessionMarksResp(SID, {});
+        if (u.includes('/turns?')) {
+          if (!resetNow) {
+            return turnsResp(SID, [
+              mkTurn(1, 'turn:' + SID + '@m1', 'user', 'BEFORE RESET ONE'),
+              mkTurn(2, 'turn:' + SID + '@m2', 'assistant', 'BEFORE RESET TWO'),
+            ]);
+          }
+          return turnsResp(SID, [mkTurn(1, 'turn:' + SID + '@m1', 'user', 'AFTER RESET ONLY')], { reset: true, reset_epoch: 1 });
+        }
+        return jsonResp(200, { ok: true });
+      }),
+    });
+    const conv = C.mountV2Conversation(newHost(), { marksClient: client, sessionId: SID, pollIntervalMs: 999999, callbacks: {} });
+    await flush(24);
+    eq(conv.turnsList.children.length, 2, 'pre-reset turns rendered');
+    const stale = conv.turnsList.children.slice();
+
+    resetNow = true;
+    await conv.refresh(true);
+    await flush(12);
+    eq(conv.turnsList.children.length, 1, 'reset cleared the stale DOM nodes');
+    for (const node of stale) {
+      ok(!conv.turnsList.children.includes(node), 'stale pre-reset node removed from the DOM');
+    }
+    eq(conv.turnsList.children[0]._v2TurnData.text, 'AFTER RESET ONLY', 'post-reset turn rendered');
+    conv.destroy();
+    """
+    _run_node_js(body)
