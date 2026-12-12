@@ -60,8 +60,14 @@ retry once and fall back to the last good copy (`parse_check_fallback`, `degrade
 **Git data (K) and `nexus-data` Library capsule.** `groups.K.roots` lists parent directories
 whose immediate children are ordinary clones (a real `.git` directory). One archive per clone holds
 its common Git store (refs, reflogs, objects, stashes, staging indexes, linked worktree metadata)
-plus Git-reported working overlays and removal lists. Git is read without optional locks, clean
-filters, or fetching, staged on Linux disk, and connectivity-checked before publishing. A single
+plus Git-reported working overlays and removal lists. Ref names and object IDs are read through
+Git and frozen with the durable indexes and reflog prefixes on Linux disk. Git's `pack-objects`
+then materializes the objects those captured refs, reflogs and indexes need, reading the source
+object store through a temporary private alternate. The alternate is removed before connectivity
+checking, so the archive is self-contained; live object files are never copied one by one.
+Transient `FETCH_HEAD`, `COMMIT_EDITMSG`, `MERGE_MSG` and `ORIG_HEAD` files (including linked
+worktree copies) are omitted. Git is read without optional locks, clean filters, or fetching;
+each repository gets one capture attempt, not a retry loop. A single
 day's missed repo emits `git_repo_missed_once` (`degraded`, Last-Good Pin holds its last good
 snapshot); two consecutive daily misses of the same repo turn `state` `red`. `groups.K.second_root`
 defaults to `null` (copies stay on E: unless Dan opts into D:). Separately, `library_repository`

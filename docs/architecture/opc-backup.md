@@ -131,6 +131,15 @@ flowchart TD
   coherence manifest read-only with one manifest retry, decodes the strict NEXUS v1 envelope
   through `nexus_adapter.read_manifest_snapshot` (`nodes_export.nodes`, zero fallback),
   gzips into `G.json.gz`, and enforces a `floor_only` shrink floor (`min_nodes: 1000`).
+- **Git recovery (`backup.engine._pack_git_repository`, Group `K` and Library nexus-data):**
+  freezes Git-enumerated refs and durable recovery metadata, then runs Git `pack-objects`
+  against those captured refs, reflogs and indexes using a temporary source-object alternate
+  in the private Linux staging store. It removes that alternate before connectivity checking
+  and archiving, so source commits or fetches cannot leave a copied ref ahead of its objects.
+  It never walks or copies the live object directory. Transient `FETCH_HEAD`, `COMMIT_EDITMSG`,
+  `MERGE_MSG` and `ORIG_HEAD` files, including worktree copies, are omitted. Captures are
+  single-attempt; the existing two-consecutive-miss alarm and Last-Good Pin remain. The archive
+  layout and `restore_git_group` checksum, repository and member verification are unchanged.
 - **Unconditional per-domain retention, Last-Good Pin, and scoped `alarms.json`:** Each asset
   maps to an explicit `retention_domain` (`ladder`, `engine`, `usage`, `host`, `nodes`,
   `claude`, `git`, `memory`, `state`, and Library domains). A declared per-asset `retention`

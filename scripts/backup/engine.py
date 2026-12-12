@@ -126,7 +126,6 @@ from .vault import (
     Zone,
     _copy_file,
     _drop_staged,
-    _git_external_object_pointer,
     _gzip_bytes,
     _load_manifest,
     _publish_snapshot,
@@ -159,7 +158,6 @@ from .vault import (
 HERE = Path(__file__).resolve().parents[1]
 UNIT_SOURCE_DIR = HERE / "systemd"
 UNIT_DIR = Path("/etc/systemd/system")
-GIT_RETRY_DELAYS = (0, 2, 5)
 VERIFY_JSON_MAX = 256 << 20
 
 SECRET_KEY_RE = re.compile(
@@ -1232,34 +1230,28 @@ def _git_admin_path(rel: str) -> list[str]:
     return parts[2:] if parts[:1] == ["worktrees"] else parts
 
 
-def _git_reference_path(rel: str) -> bool:
-    parts = _git_admin_path(rel)
-    return not parts or parts[0] in ("HEAD", "packed-refs", "refs", "reftable", "gitdir", "commondir", "config", "config.worktree", "shallow")
-
-
-def _git_admin_members(repo: Path, *, objects: bool = False, refs_only: bool = False) -> list[dict[str, Any]]:
+def _git_admin_members(repo: Path) -> list[dict[str, Any]]:
+    """Inventory durable recovery metadata, never the live object store or ref files."""
     def skip(rel: str) -> bool:
         name = Path(rel).name
+        parts = _git_admin_path(rel)
         return (
-            (not objects and rel == ".git/objects")
+            (bool(parts) and parts[0] in ("objects", "refs", "packed-refs", "reftable"))
             or name.endswith(".lock")
-            or name in ("gc.pid", "OC-SENTINEL-DO-NOT-DELETE", "+OC-SENTINEL-DO-NOT-DELETE")
-            or (rel.startswith(".git/objects/") and name.startswith("tmp_"))
-            or (refs_only and not _git_reference_path(rel))
+            or (len(parts) == 1 and name in ("FETCH_HEAD", "COMMIT_EDITMSG", "MERGE_MSG", "ORIG_HEAD"))
+            or name in (
+                "gc.pid", "OC-SENTINEL-DO-NOT-DELETE", "+OC-SENTINEL-DO-NOT-DELETE",
+            )
         )
 
-    tree = walk_tree(repo, [".git/objects" if objects else ".git"], skip, stable=True)
+    tree = walk_tree(repo, [".git"], skip, stable=True)
     has_head = ".git/HEAD" in tree["files"] or any(m["rel"] == ".git/HEAD" for m in tree["links"])
-    if tree["unreadable"] or tree["absent"] or not tree["dirs"] or (not objects and not has_head):
+    if tree["unreadable"] or tree["absent"] or not tree["dirs"] or not has_head:
         raise SnapshotError("the common Git directory moved or could not be fully read")
     return sorted(
         (dict(m, rel="git" + m["rel"][4:]) for m in tree["dirs"] + tree["links"] + list(tree["files"].values())),
         key=lambda m: m["rel"],
     )
-
-
-def _git_reference_witness(members: list[dict[str, Any]]) -> dict[str, Any]:
-    return {m["rel"]: m.get("stamp") or m.get("link") for m in members if m["t"] != "dir" and _git_reference_path(m["rel"])}
 
 
 @contextlib.contextmanager
@@ -1273,10 +1265,11 @@ def _git_workspace(cat: Catalog, stage: Zone) -> Any:
 
 
 def _stage_git_members(members: list[dict[str, Any]], workspace: Path) -> list[dict[str, Any]]:
+    """Freeze opened Git metadata files; require stable bytes for working overlays."""
     out: list[dict[str, Any]] = []
     for m in members:
         rel, kind = m["rel"], m["t"]
-        dest = workspace / ("object-pointers" if _git_external_object_pointer(rel) else "") / rel
+        dest = workspace / rel
         if kind == "dir":
             dest.mkdir(parents=True, exist_ok=True)
         elif kind == "link":
@@ -1290,18 +1283,20 @@ def _stage_git_members(members: list[dict[str, Any]], workspace: Path) -> list[d
             fd = os.open(m["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
             with os.fdopen(fd, "rb") as source, dest.open("xb") as target:
                 opening = os.fstat(source.fileno())
-                if _file_stamp(opening) != m["stamp"]:
-                    if (
-                        stat.S_ISREG(opening.st_mode)
-                        and rel.startswith("git/")
-                        and _git_admin_path(rel)[:1] in (["index"], ["logs"])
-                    ):
-                        m = _file_member(rel, m["path"], opening, stable=True)
-                    else:
+                if rel.startswith("git/"):
+                    # Git replaces indexes and config atomically. An open descriptor
+                    # keeps that version; reflogs may append, so read only its prefix.
+                    m = _file_member(rel, m["path"], opening, stable=True)
+                    data = source.read(opening.st_size)
+                    if _git_admin_path(rel)[:1] == ["logs"]:
+                        data = data[:data.rfind(b"\n") + 1]
+                    target.write(data)
+                else:
+                    if _file_stamp(opening) != m["stamp"]:
                         raise SnapshotError(f"{rel}: changed before it could be staged")
-                shutil.copyfileobj(source, target, length=1 << 20)
-                if target.tell() != m["size"] or _file_stamp(os.fstat(source.fileno())) != m["stamp"]:
-                    raise SnapshotError(f"{rel}: changed while being staged")
+                    shutil.copyfileobj(source, target, length=1 << 20)
+                    if target.tell() != m["size"] or _file_stamp(os.fstat(source.fileno())) != m["stamp"]:
+                        raise SnapshotError(f"{rel}: changed while being staged")
             m = dict(m, path=str(dest), staged=True)
         out.append(m)
     return out
@@ -1409,14 +1404,8 @@ def _git_checkout_members(
             registrations.append((original.parent.resolve(), admin))
 
     def capture(slot: int, path: Path, admin: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        for attempt in range(2):
-            try:
-                record, members = _git_worktree_changes(cat, gcfg, repo, path, admin, workspace, roots, excluded_roots, allow_ignored, slot)
-                return record, _stage_git_members(members, workspace / f"work-{attempt}")
-            except (OSError, SnapshotError):
-                if attempt:
-                    raise
-        raise SnapshotError("unreachable")
+        record, members = _git_worktree_changes(cat, gcfg, repo, path, admin, workspace, roots, excluded_roots, allow_ignored, slot)
+        return record, _stage_git_members(members, workspace / "work")
 
     jobs = [pool.submit(capture, slot, path, admin) for slot, (path, admin) in enumerate(registrations)]
     records: list[dict[str, Any]] = []
@@ -1451,14 +1440,21 @@ def _check_git_archive(cat: Catalog, gcfg: dict[str, Any], path: Path, stage: Zo
         return manifest
 
 
-def _git_source_witness(repo: Path) -> dict[str, Any]:
+def _git_source_witness(cat: Catalog, gcfg: dict[str, Any], repo: Path) -> dict[str, Any]:
     tree = walk_tree(repo, ["."], lambda rel: ".git" in Path(rel).parts, stable=True)
     rows: list[Any] = [(m["rel"], m.get("stamp") or m.get("link")) for m in list(tree["files"].values()) + tree["links"] + _git_admin_members(repo)]
+    rows.append(("refs", os.fsdecode(_git_read(cat, gcfg, repo, "for-each-ref", "--format=%(objectname) %(refname) %(symref)"))))
     rows += [("unreadable", row) for row in tree["unreadable"]]
     encoded = json.dumps(sorted(rows, key=lambda r: r[0]), sort_keys=True).encode()
     return {"sha256": hashlib.sha256(encoded).hexdigest(), "working_files": len(tree["files"]), "unreadable": len(tree["unreadable"])}
 
 
+# @beacon[
+#   id=backup@_pack_git_repository,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Freezes durable metadata and Git-enumerated refs then uses Git pack-objects over those refs, reflogs and indexes to materialize a self-contained private store; removes its source alternate before connectivity checking and captures working overlays without copying live object files.,
+# ]
 def _pack_git_repository(
     cat: Catalog,
     gcfg: dict[str, Any],
@@ -1470,19 +1466,65 @@ def _pack_git_repository(
     allow_ignored: dict[Path, list[str]],
     pool: ThreadPoolExecutor,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    before = _git_source_witness(repo) if gcfg.get("capture_witness") else None
+    """Pack one pinned recovery view through Git, retaining the existing archive layout."""
+    before = _git_source_witness(cat, gcfg, repo) if gcfg.get("capture_witness") else None
     started = iso(utc_now())
     with _git_workspace(cat, stage) as workspace:
-        objects = _stage_git_members(_git_admin_members(repo, objects=True), workspace)
-        admin = _git_admin_members(repo)
-        metadata = _stage_git_members(admin, workspace)
-        if _git_reference_witness(admin) != _git_reference_witness(_git_admin_members(repo, refs_only=True)):
-            raise SnapshotError("Git refs or worktree registrations changed during staging")
+        metadata = _stage_git_members(_git_admin_members(repo), workspace)
+        gitdir = workspace / "git"
+        (gitdir / "refs").mkdir(exist_ok=True)
+        registry = gitdir / "worktrees"
+        admins = [Path(".")]
+        if registry.is_dir():
+            admins.extend(Path("worktrees") / p.name for p in sorted(registry.iterdir()) if p.is_dir())
+        for admin in admins:
+            private_refs = ("refs/bisect/", "refs/worktree/", "refs/rewritten/") if admin != Path(".") else ()
+            refs = _git_read(
+                cat, gcfg, repo, "for-each-ref", "--format=%(objectname) %(refname) %(symref)", *private_refs,
+                options=(f"--git-dir={repo / '.git' / admin}",),
+            )
+            for line in refs.splitlines():
+                oid, ref, symref = line.split(b" ", 2)
+                dest = gitdir / admin / os.fsdecode(ref)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes((b"ref: " + symref if symref else oid) + b"\n")
+
+        # Include captured pseudorefs such as MERGE_HEAD, even when they name
+        # objects outside every branch, reflog and index. These roots are private.
+        pins = gitdir / "refs" / f"backup-capture-{secrets.token_hex(8)}"
+        pin_count = 0
+        for member in metadata:
+            parts = _git_admin_path(member["rel"])
+            if member["t"] == "file" and len(parts) == 1 and parts[0].isupper():
+                for oid in Path(member["path"]).read_bytes().splitlines():
+                    if re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid):
+                        pins.mkdir(parents=True, exist_ok=True)
+                        (pins / str(pin_count)).write_bytes(oid + b"\n")
+                        pin_count += 1
+
+        # The alternate is only a read source for Git's object traversal. Git
+        # writes the closure of the frozen refs, reflogs and indexes locally.
+        # A source commit or fetch can no longer introduce a ref after its
+        # objects have already been copied.
+        (gitdir / "objects" / "pack").mkdir(parents=True)
+        (gitdir / "objects" / "info").mkdir()
+        alternate = gitdir / "objects" / "info" / "alternates"
+        alternate.write_bytes(os.fsencode(repo / ".git" / "objects") + b"\n")
+        _git_read(
+            cat, gcfg, workspace, "pack-objects", "--all", "--reflog", "--indexed-objects",
+            str(gitdir / "objects" / "pack" / "pack"),
+            options=(f"--git-dir={gitdir}", f"--work-tree={workspace}"),
+        )
+        alternate.unlink()
+        if pins.is_dir():
+            for pin in pins.iterdir():
+                pin.unlink()
+            pins.rmdir()
         _git_fsck(cat, gcfg, workspace, full=False)
         records, work = _git_checkout_members(cat, gcfg, repo, workspace, roots, excluded_roots, allow_ignored, pool)
         capture: dict[str, Any] = {}
         if before is not None:
-            after = _git_source_witness(repo)
+            after = _git_source_witness(cat, gcfg, repo)
             capture = {
                 "started_at": started,
                 "finished_at": iso(utc_now()),
@@ -1494,14 +1536,16 @@ def _pack_git_repository(
         manifest: dict[str, Any] = {"repository": str(repo), "worktrees": records}
         if capture:
             manifest["capture"] = capture
-        if gcfg.get("compact"):
-            _git_read(cat, gcfg, workspace, "repack", "-a", "-d", "--keep-unreachable", options=(f"--git-dir={workspace / 'git'}", f"--work-tree={workspace}"))
-            tree = walk_tree(workspace, ["git/objects"], [], stable=True)
-            pointers = [m for m in objects if _git_external_object_pointer(m["rel"])]
-            objects = tree["dirs"] + tree["links"] + list(tree["files"].values()) + pointers
-            _git_fsck(cat, gcfg, workspace, full=False)
+        tree = walk_tree(workspace, ["git"], [], stable=True)
+        copied = {m["rel"] for m in metadata}
+        # Keep original modes, owners and times for frozen metadata; generated
+        # refs and Git's new pack files get their private-store attributes.
+        store = metadata + [
+            m for m in tree["dirs"] + tree["links"] + list(tree["files"].values())
+            if m["rel"] not in copied
+        ]
         index = _bytes_member("index.json", json.dumps(manifest, indent=1).encode())
-        pack = _pack_members((str(target), int(gcfg.get("level", 1)), [*objects, *metadata, *work, index]))
+        pack = _pack_members((str(target), int(gcfg.get("level", 1)), [*store, *work, index]))
         if pack["errors"] or pack["short"]:
             raise SnapshotError(f"a staged member could not be read: {(pack['errors'] or pack['short'])[0]}")
     return (
@@ -1520,7 +1564,7 @@ def _pack_git_repository(
 #   id=backup@pack_git_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Captures local Git repositories (Group K or Library nexus-data) read-only via private staged workspaces with connectivity checks and retries; single-day misses emit git_repo_missed_once notices with Last-Good Pin while consecutive >=2 misses escalate to red.,
+#   comment=Captures each local Git repository once through a self-contained Git-native private snapshot with connectivity checks; single-day misses emit git_repo_missed_once notices with Last-Good Pin while consecutive >=2 misses escalate to red.,
 # ]
 def pack_git_group(
     cat: Catalog,
@@ -1571,36 +1615,26 @@ def pack_git_group(
     }
     if asset is not None:
         result["catalog_fingerprint"] = catalog_fingerprint(asset)
-    retry_zone = Zone("git-attempt", zones_["tmp"].root, LOCAL_ID, tmpdir, GIT_PACK_RE, "file")
-    pending = list(enumerate(sorted(repos)))
+    archive_zone = Zone("git-attempt", zones_["tmp"].root, LOCAL_ID, tmpdir, GIT_PACK_RE, "file")
     errors: dict[str, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=int(gcfg.get("scan_workers", 8))) as pool:
-        for attempt, delay in enumerate(GIT_RETRY_DELAYS, 1):
-            if not pending:
-                break
-            if delay:
-                time.sleep(delay)
-            retry = []
-            for slot, repo in pending:
-                target = tmpdir / f"{name}-{slot}.tar.gz"
-                source = str(repo)
-                try:
-                    packed, archived = _pack_git_repository(cat, gcfg, repo, target, zones_["git-check"], roots, excluded_roots, allow_ignored, pool)
-                    errors.pop(source, None)
-                    result["repositories"][source] = dict(archived, attempts=attempt)
-                    result["packed"].append(packed)
-                    result["files"] += packed["files"]
-                    result["bytes"] += packed["raw_bytes"]
-                except (OSError, EOFError, ValueError, SnapshotError, tarfile.TarError, zlib.error) as error:
-                    with contextlib.suppress(GuardError, OSError):
-                        guarded_delete(target, retry_zone, cat)
-                    retry.append((slot, repo))
-                    errors[source] = {
-                        "error": str(error)[:300],
-                        "attempts": attempt,
-                        "consecutive": int(previous_misses.get(source, {}).get("consecutive", 0)) + 1,
-                    }
-            pending = retry
+        for slot, repo in enumerate(sorted(repos)):
+            target = tmpdir / f"{name}-{slot}.tar.gz"
+            source = str(repo)
+            try:
+                packed, archived = _pack_git_repository(cat, gcfg, repo, target, zones_["git-check"], roots, excluded_roots, allow_ignored, pool)
+                result["repositories"][source] = dict(archived, attempts=1)
+                result["packed"].append(packed)
+                result["files"] += packed["files"]
+                result["bytes"] += packed["raw_bytes"]
+            except (OSError, EOFError, ValueError, SnapshotError, tarfile.TarError, zlib.error) as error:
+                with contextlib.suppress(GuardError, OSError):
+                    guarded_delete(target, archive_zone, cat)
+                errors[source] = {
+                    "error": str(error)[:300],
+                    "attempts": 1,
+                    "consecutive": int(previous_misses.get(source, {}).get("consecutive", 0)) + 1,
+                }
     if errors:
         result.update(mode="partial", missed_repositories=errors)
         for src, miss in sorted(errors.items()):
@@ -3819,7 +3853,6 @@ def _library_repository(cat: Catalog, tmpdir: Path, zl: dict[str, Zone]) -> dict
         "level": settings.get("level", 6),
         "include_ignored": True,
         "capture_witness": True,
-        "compact": True,
     }
     item = pack_git_group(cat, "K", gcfg, tmpdir, zl, {})
     if item.get("missing_required") or item.get("missed_repositories") or str(source) not in item["repositories"]:
