@@ -337,7 +337,9 @@ def test_room_reader_never_writes_migrates_or_takes_a_writer_lock(tmp_path, monk
                 with room.store.write("meta"):
                     pass
             room.store.close()
-    assert not any(s.lstrip().upper().startswith(("BEGIN", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE"))
+    # W4-E listings use a deferred read snapshot; only a writer transaction or a mutation violates this boundary.
+    assert not any(s.lstrip().upper().startswith(("BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "CREATE", "ALTER",
+                                                 "INSERT", "UPDATE", "DELETE", "REPLACE"))
                    for s in statements)
     # Even a store predating both module schemas remains unmodified; read coverage is unknown.
     old = tmp_path / "old_room.db"
@@ -353,7 +355,8 @@ def test_room_reader_never_writes_migrates_or_takes_a_writer_lock(tmp_path, monk
     assert old_room.holds("manager", session=N, index_only=True)["data"]["ok"] is None
     assert old_room.health()["data"]["status"] == "unknown"
     old_room.store.close()
-    assert not any(s.lstrip().upper().startswith(("BEGIN", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE"))
+    assert not any(s.lstrip().upper().startswith(("BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "CREATE", "ALTER",
+                                                 "INSERT", "UPDATE", "DELETE", "REPLACE"))
                    for s in statements)
 
 
@@ -879,7 +882,7 @@ def test_w1_f1_room_programs_filters_execution_bundle_and_keyset_pages():
     assert rows == sorted(rows, key=lambda r: (r["status"] != "running", r["program"]))
     for row in rows:
         assert set(row) == {"program", "name", "kind", "status", "paused", "holder", "turn_live", "quiet_since",
-                            "active_sessions", "open_legs", "counts", "lifecycle", "pause", "version", "problems"}
+                            "active_sessions", "open_legs", "counts", "lifecycle", "pause", "version"}
         assert row["counts"]["active_sessions"] == len(row["active_sessions"])
         assert "turn_live" in row["holder"]
     assert all(r["status"] == "running" for r in room.programs(running=True)["items"])
@@ -925,7 +928,8 @@ def test_w1_f3_holds_derives_lifecycle_for_a_directly_indexed_row():
     with store.write("meta") as tx:
         index.put_sessions(tx, [{"id": N, "backend": "antigravity", "program": P, "tracked": 1,
                                  "facts": {"card1": card}}])
-        index.put_tenures(tx, P, [{"number": 1, "session": N}])
+    with store.write("seats") as tx:
+        put_tenures(tx, P, [{"number": 1, "session": N}])
     room = room_over(store)
     held = room.holds(f"program:{P}", session=N, index_only=True)
     assert (held["data"]["ok"], held["data"]["holder_session"], held["error"]) == (True, N, None)

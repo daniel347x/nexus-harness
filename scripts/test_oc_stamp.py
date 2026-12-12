@@ -289,8 +289,8 @@ def test_audit_family_from_containers(containers, family):
     ("CONSOLIDATION AUDITOR", None, "AUDIT_CONSOL.single"),
     ("READINESS_READER", "AUDIT_IMPL", "AUDIT_SPEC.readiness"),
     ("PIECE_CHECKER", "AUDIT_SPEC", "AUDIT_IMPL.piece_check"),
-    ("GENERAL AUDITOR", "AUDIT_IMPL", None),                     # unknown role words stay None (no substring guess)
-    ("GENERAL AUDITOR", "AUDIT_REMED", None),
+    ("GENERAL AUDITOR", "AUDIT_IMPL", "AUDIT_IMPL.single"),      # H04 explicitly declares the generic audit position.
+    ("GENERAL AUDITOR", "AUDIT_REMED", "AUDIT_REMED"),
     ("GENERAL AUDITOR", None, None),
     ("AUDIT_IMPL.single", None, "AUDIT_IMPL.single"),            # direct codebook row code accepted directly
     ("IMPLEMENTER", "AUDIT_IMPL", "IMPL.primary"),               # a container never changes a non-auditor's row
@@ -437,20 +437,20 @@ def test_relay_stamp_entries_are_additive_and_keep_the_family_order():
     assert all(S.ROWS.get(k) == v for k, v in additions.items())
     assert all(S.ROLE_ROWS.get(k) == v for k, v in roles.items())
     assert "oc_relay" in S.LAUNCHERS
-    # Frozen at fd254255, including dictionary order and every existing description. Later additive rows (the
+    # H04's JSON registry baseline preserves family order and the published labels. Later additive rows (the
     # allocator agent's MGR_TOOL.allocator, after MGR_TOOL.watch; the return door's launcher; the wall-clock
     # optimizer's ANALYST.wallclock and its role word) are left out of the frozen hash the same way.
     later = {"MGR_TOOL.allocator", "MGR_TOOL.inbox", "CONDUCTOR.fork", "ANALYST.wallclock"}
     old = {
         "ROWS": ({k: v for k, v in S.ROWS.items() if k not in additions and k not in later},
-                 "69b204f0ebc8b8a0b12a42bfb953d6e3ba10c5465932552473c34ae119b594ea"),
+                 "1a5256318562432a0edccd401ba1dd98379559ad61eaeec44e562451edd5f49e"),
         "ROLE_ROWS": ({k: v for k, v in S.ROLE_ROWS.items() if k not in roles
                        and k not in ("wall-clock optimizer", "wall clock optimizer", "wallclock optimizer")},
                       "ee09b8d8b32d1f3b8a5fa81b19992ed8f906445e4e0e0457d497b0667cc587b4"),
         "LAUNCHERS": (tuple(x for x in S.LAUNCHERS if x not in
                             ("oc_relay", "oc_seat.fork_self_conductor", "oc_seat.fork_return_conductor")),
                       "58ccd1abee9ebc3a069a9edbcc4c287cb08f6a2c9c414f54505929937f7e1460"),
-        "T3_ROW_NAMES": (S.T3_ROW_NAMES, "99a486a3c7fa8587a8dd06a55cbd70f8d64e2b573e3a55d029000c4e0b385a0d"),
+        "T3_ROW_NAMES": (dict(S.T3_ROW_NAMES), "99a486a3c7fa8587a8dd06a55cbd70f8d64e2b573e3a55d029000c4e0b385a0d"),
     }
     for name, (value, expected) in old.items():
         assert hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest() == expected, name
