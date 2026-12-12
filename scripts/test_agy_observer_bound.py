@@ -65,9 +65,9 @@ class PagedTranscript(LifecycleTranscript):
 
 def patch_source(*functions):
     """The ``sitecustomize`` of a patched worker process: the source of these functions (each is self-contained over
-    ``json``, ``agy_context`` and ``agy_shadow``, the modules it patches) and a call of each. The worker imports only
+    ``json``, ``agy_context``, ``agy_shadow`` and ``host_enums``) and a call of each. The worker imports only
     those modules, never this file: importing it there would load the worker's own main module twice."""
-    return 'import json\nfrom claude_headless import agy_context, agy_shadow\n\n' + ''.join(
+    return 'import json\nfrom claude_headless import agy_context, agy_shadow, host_enums\n\n' + ''.join(
         f'{inspect.getsource(function)}\n{function.__name__}()\n' for function in functions)
 
 
@@ -90,8 +90,8 @@ def without_record_keys():
             first = frames[0]
             first['keys'] = []
             stored = store.stored_text('execution', view.sid)
-            first['puts'] = [put for put in first['puts'] if put[0] != 'execution'] + (
-                [('execution', view.sid, '', stored, None)] if stored else [])
+            first['puts'] = [put for put in first['puts'] if put.kind != 'execution'] + (
+                [host_enums.AgyEncodedPut('execution', view.sid, '', stored, None)] if stored else [])
         return frames
     agy_shadow.plan = plan
 
@@ -357,7 +357,9 @@ def form_effect(tmp_path, n, scale):
 def form_big_row(tmp_path, n, scale):
     fx = Fixture(tmp_path, scale=scale)
     rows = base_rows(n)
-    tail = line(row(n + 2, content='b' * (2 * 1024 * 1024)))
+    # Schema v2 renders GENERIC/MODEL as an empty-text tool carrier. Use a prose row so the
+    # independent whole-row reader assertion below still measures the full 2 MiB body.
+    tail = line(row(n + 2, kind='PLANNER_RESPONSE', content='b' * (2 * 1024 * 1024)))
     fx.write(rows, tail[:-1])
     fx.boundary()
     fx.write(rows, tail)
@@ -528,7 +530,7 @@ class LoopSpies:
 
         def decode(header, payload):
             frame = original_decode(header, payload)
-            self.puts_seen.extend(text for *_, text, _ in frame['puts'])
+            self.puts_seen.extend(put.text for put in frame['puts'])
             return frame
         antigravity.decode_frame = decode
         original_loads = json.loads
@@ -1787,7 +1789,7 @@ class HostHooks:
         written = self.apply(header, payload)
         if written:
             frame = decode_frame(header, payload)
-            sources = [json.loads(text).get('reconciled') for kind, _, _, text, _ in frame['puts'] if kind == 'source']
+            sources = [json.loads(put.text).get('reconciled') for put in frame['puts'] if put.kind == 'source']
             self.frames.append({'index': header.get('index'), 'units': list(header['units']),
                                 'reconciled': sources[0] if sources else None,
                                 'files': [path for path, _ in frame['files']]})
