@@ -287,6 +287,45 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         # Overlay CSS lets V1's existing New Manager / Sub-session dialog render cleanly above V2 Conversation without moving DOM nodes.
         self.assertIn("#history.v2-active > #history-topbar:has(#history-new-slot", sessions_css)
 
+    def test_stage_a_rounds_toggle_and_desktop_starred_deprecation_keeps_phone_intact(self):
+        """Stage A: V1 Rounds pane exposes V1/V2 toggle defaulting to V2, desktop ★ Starred panel/toggle is removed,
+        and phone /m Starred markup & forwarder remain intact."""
+        index_html = (PANE_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        app_js = (PANE_DIR / "static" / "app.js").read_text(encoding="utf-8")
+        style_css = (PANE_DIR / "static" / "style.css").read_text(encoding="utf-8")
+        sessions_html = (PANE_DIR / "static" / "sessions.html").read_text(encoding="utf-8")
+        sessions_js = (PANE_DIR / "static" / "sessions.js").read_text(encoding="utf-8")
+        sessions_css = (PANE_DIR / "static" / "sessions.css").read_text(encoding="utf-8")
+        m_html = (PANE_DIR / "static" / "m.html").read_text(encoding="utf-8")
+        m_programs_html = (PANE_DIR / "static" / "m-programs.html").read_text(encoding="utf-8")
+
+        # Desktop V2 Rounds toggle & iframe present.
+        self.assertIn('id="v2-rounds-toggle"', sessions_html)
+        self.assertIn('id="v2-rounds-frame"', sessions_html)
+        self.assertIn("#rounds-pane.v2-active > :not(.pane-title):not(#v2-rounds-toggle):not(#v2-rounds-frame)", sessions_css)
+        self.assertIn("['rounds',roundsToggle,'opc_v2_rounds','v2']", sessions_js)
+        self.assertIn("event.data.type==='v2-jump-turn'", sessions_js)
+        self.assertIn("event.data.type==='v2-marks-changed'", sessions_js)
+        self.assertIn("if(state.v2RoundsOn)", sessions_js)
+
+        # Superseded desktop ★ Starred panel & toggle removed cleanly.
+        self.assertNotIn('data-pane-toggle="stars"', index_html)
+        self.assertNotIn("'stars'", app_js)
+        self.assertNotIn("stars-on", app_js)
+        self.assertNotIn("hide-stars", style_css)
+        for dead in ('id="stars-pane"', 'id="stars-divider"', 'id="pane-stars"', 'id="ribbon-stars"'):
+            self.assertNotIn(dead, sessions_html)
+        self.assertNotIn("function starsChanged(", sessions_js)
+        self.assertNotIn("function showStar(", sessions_js)
+        self.assertNotIn("#stars-pane", sessions_css)
+        self.assertNotIn("#ribbon-stars", sessions_css)
+
+        # Shared large overlay (#item-stars) and phone /m Starred view stay intact.
+        self.assertIn('id="item-stars"', sessions_html)
+        self.assertIn("if(sidebarOnly){try{view.parent?.opcStarredList?.('all');}", sessions_js)
+        self.assertIn('id="m-starred"', m_html)
+        self.assertIn("item-stars.js", m_programs_html)
+
     def test_compute_server_python_closure_singleflight_and_warm_precompute(self):
         """Concurrent post-push requests must compute _compute_server_python_closure once (zero ast.parse stampede)."""
         root0 = Path(self.temp.name) / "c0"

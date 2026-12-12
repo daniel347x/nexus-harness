@@ -1399,3 +1399,267 @@ def test_direct_session_open_reads_room_name_and_context_on_demand(tmp_path: Pat
         httpd.server_close()
         httpd.v2_reader.close()
         thread.join(timeout=2)
+
+
+def test_stage_a_recent_managers_room_only_filtering(tmp_path: Path, monkeypatch):
+    """Part A1: GET /api/v2/managers reads 100% from Room (tenures + sessions + name marks),
+    keeps only legitimate states (starting/open/closed), excludes ended/unknown, and keeps 0 idle FDs."""
+    scripts_dir = str(V2_DIR.parent / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from engine.mark import MarkStore  # type: ignore[import-not-found]
+    from engine.meta import index as meta_index  # type: ignore[import-not-found]
+    from engine.room import Room  # type: ignore[import-not-found]
+    from engine.seats import roles as seat_roles, tenures as seat_tenures  # type: ignore[import-not-found]
+    from engine.store import Store, default_path  # type: ignore[import-not-found]
+
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
+    engine_db = default_path()
+    mgr_open = "cc-11111111-1111-1111-1111-111111111111"
+    mgr_closed = "cc-22222222-2222-2222-2222-222222222222"
+    mgr_starting = "cc-33333333-3333-3333-3333-333333333333"
+    mgr_ended = "cc-44444444-4444-4444-4444-444444444444"
+    mgr_unknown = "cc-55555555-5555-5555-5555-555555555555"
+    now_s = time.time()
+
+    with Store.open(engine_db) as store:
+        meta_index.ensure(store)
+        seat_tenures.ensure(store)
+        rset = seat_roles.load()
+        seat_tenures.bind(store, rset, scope="", role="primary", to=mgr_ended, number=396, title="Manager-Session-396", now=now_s - 4000)
+        seat_tenures.bind(store, rset, scope="", role="primary", to=mgr_closed, number=398, title="Manager-Session-398", now=now_s - 2000)
+        seat_tenures.bind(store, rset, scope="", role="primary", to=mgr_open, number=399, title="Manager-Session-399", now=now_s - 60)
+        with store.write("meta") as tx:
+            meta_index.set_cursor(tx, "claude", "1", now=now_s)
+            meta_index.put_sessions(
+                tx,
+                [
+                    {"id": mgr_open, "backend": "claude", "kind": "manager", "role": "Manager", "title": "Raw 399", "state": "open", "phase": "done", "created": now_s - 60, "recency": now_s - 2, "updated_at": now_s, "facts": {"card1": {"format": "card/1", "runtime": "claude", "process": {"state": "alive"}, "turn": {"state": "idle"}}}},
+                    {"id": mgr_closed, "backend": "claude", "kind": "manager", "role": "Manager", "title": "Raw 398", "state": "closed", "phase": "done", "created": now_s - 2000, "recency": now_s - 100, "updated_at": now_s, "facts": {"card1": {"format": "card/1", "runtime": "claude", "process": {"state": "absent"}, "turn": {"state": "idle"}}}},
+                    {"id": mgr_starting, "backend": "claude", "kind": "manager", "role": "Manager", "title": "Non-primary starting", "state": "starting", "phase": "starting", "created": now_s - 30, "recency": now_s - 5, "updated_at": now_s, "facts": {"card1": {"format": "card/1", "runtime": "claude", "process": {"state": "starting"}, "turn": {"state": "starting"}}}},
+                    {"id": mgr_ended, "backend": "claude", "kind": "manager", "role": "Manager", "title": "Ended 396", "state": "ended", "phase": "done", "created": now_s - 4000, "recency": now_s - 3000, "updated_at": now_s, "facts": {"card1": {"format": "card/1", "runtime": "claude", "operator_force_closed": True, "process": {"state": "absent"}}}},
+                    {"id": mgr_unknown, "backend": "claude", "kind": "manager", "role": "Manager", "title": "Unknown Mgr", "state": "unknown", "phase": "unknown", "created": now_s - 10, "recency": now_s - 1, "updated_at": now_s, "facts": {"card1": {"format": "card/1", "runtime": "claude", "process": {"state": "unknown"}}}},
+                ],
+            )
+
+    ms = MarkStore.open(engine_db)
+    try:
+        ms.mark_migrated_for_test()
+        ms.set_mark(f"session:{mgr_open}", "name", value="Manager-Session-399", meta={"manager_session": "399"})
+        ms.set_mark(f"session:{mgr_closed}", "name", value="Manager-Session-398", meta={"manager_session": "398"})
+        ms.set_mark(f"session:{mgr_starting}", "name", value="Manager-Session-399-b", meta={"manager_session": "399-b"})
+    finally:
+        ms.close()
+
+    spy_log: list[str] = []
+    orig_tenures = Room.tenures
+    orig_sessions = Room.sessions
+    orig_marks = Room.marks
+    monkeypatch.setattr(Room, "tenures", lambda self, *a, **kw: (spy_log.append("tenures"), orig_tenures(self, *a, **kw))[1])
+    monkeypatch.setattr(Room, "sessions", lambda self, *a, **kw: (spy_log.append("sessions"), orig_sessions(self, *a, **kw))[1])
+    monkeypatch.setattr(Room, "marks", lambda self, *a, **kw: (spy_log.append("marks"), orig_marks(self, *a, **kw))[1])
+
+    db_path = tmp_path / "v2.sqlite3"
+    conn = v2db.open_rw(db_path)
+    conn.close()
+
+    httpd = v2server.build_server(host="127.0.0.1", port=0, db_path=db_path, start_updater=False, history_db_path=None, quiet_logs=True)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        def get_json(path: str):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                c.request("GET", path)
+                r = c.getresponse()
+                return r.status, json.loads(r.read().decode("utf-8"))
+            finally:
+                c.close()
+
+        st, body = get_json("/api/v2/managers")
+        assert st == 200 and body["ok"] is True and body["available"] is True
+        ids = [m["id"] for m in body["managers"]]
+        assert ids == [mgr_open, mgr_starting, mgr_closed]
+        assert mgr_ended not in ids and mgr_unknown not in ids
+        assert body["managers"][0]["is_primary"] is True
+        assert body["managers"][0]["tenure_state"] == "open"
+        assert body["managers"][0]["display_name"] == "Manager-Session-399"
+        assert body["managers"][1]["is_primary"] is False
+        assert body["managers"][1]["state"] == "starting"
+        assert body["managers"][2]["tenure_state"] == "ended"
+        assert body["managers"][2]["state"] == "closed"
+        assert "tenures" in spy_log and "sessions" in spy_log and "marks" in spy_log
+
+        st, health = get_json("/api/v2/health")
+        assert st == 200 and health["engine_fds"] == 0
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        httpd.v2_reader.close()
+        thread.join(timeout=2)
+
+
+def test_stage_a_unified_rounds_notes_tags_decisions_and_ui_wiring(tmp_path: Path, monkeypatch):
+    """Part A2: Unified V2 Rounds + Starred (/api/v2/rounds?scope=conversation|all,
+    POST /api/v2/marks kind=note via MarkStore, GET /api/v2/decisions via Room.cards + Room.decisions),
+    zero idle FDs, and static UI + engine-guard checks."""
+    scripts_dir = str(V2_DIR.parent / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from engine.desk import schema as desk_schema  # type: ignore[import-not-found]
+    from engine.dk.store import Docket  # type: ignore[import-not-found]
+    from engine.mark import MarkStore  # type: ignore[import-not-found]
+    from engine.meta import index as meta_index  # type: ignore[import-not-found]
+    from engine.msg.store import Mail  # type: ignore[import-not-found]
+    from engine.room import Room  # type: ignore[import-not-found]
+    from engine.store import Store, default_path  # type: ignore[import-not-found]
+
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
+    engine_db = default_path()
+    sid = "cc-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    other_sid = "cc-ffffffff-1111-2222-3333-444444444444"
+    now_ms = v2db.now_ms()
+
+    with Store.open(engine_db) as store:
+        meta_index.ensure(store)
+        Mail.ensure(store)
+        Docket.ensure(store)
+        desk_schema.ensure(store)
+        docket = Docket(store)
+        docket.open(asker="program:[ap:KHCNY3]", decider="dan", program="[ap:KHCNY3]", refs=[{"kind": "page", "ref": "[ap:OEGSMU]"}])
+
+    ms = MarkStore.open(engine_db)
+    try:
+        ms.mark_migrated_for_test()
+        ms.set_meta("round_reads_since", str(int(now_ms / 1000) - 60))
+        ms.put_tag_def("tbug1", name="Bug", color="red")
+        ms.put_tag_def("tarch1", name="Arch", color="blue")
+        ms.set_mark(f"session:{sid}", "name", value="Manager-Session-399", meta={"manager_session": "399"})
+        ms.set_mark(f"session:{other_sid}", "name", value="Other-Session", meta={})
+        ms.set_mark(f"turn:{sid}@m2", "star", value="1", meta={"excerpt": "Assistant answer text", "speaker": "Assistant"})
+        ms.set_mark(f"turn:{sid}@m2", "tag", value="tbug1")
+        ms.put_note("turn", f"{sid}@m2", text="Existing note body")
+        ms.set_mark(f"turn:{other_sid}@m9", "star", value="1", meta={"excerpt": "Cross-conv starred item", "speaker": "Assistant"})
+        ms.set_mark(f"turn:{other_sid}@m9", "tag", value="tarch1")
+    finally:
+        ms.close()
+
+    db_path = tmp_path / "v2.sqlite3"
+    conn = v2db.open_rw(db_path)
+    try:
+        v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=sid[3:], title="Manager 399", state="open", created_at=now_ms - 5000, updated_at=now_ms)
+        v2db.upsert_turn(conn, session_id=sid, role="user", ts=now_ms - 3000, text="Please check architecture", native_turn_id="m1")
+        v2db.upsert_turn(conn, session_id=sid, role="assistant", ts=now_ms - 1000, text="Assistant answer text", native_turn_id="m2")
+        conn.commit()
+    finally:
+        conn.close()
+
+    dec_spy: list[str] = []
+    orig_cards = Room.cards
+    orig_decs = Room.decisions
+    monkeypatch.setattr(Room, "cards", lambda self, *a, **kw: (dec_spy.append("cards"), orig_cards(self, *a, **kw))[1])
+    monkeypatch.setattr(Room, "decisions", lambda self, *a, **kw: (dec_spy.append("decisions"), orig_decs(self, *a, **kw))[1])
+
+    httpd = v2server.build_server(host="127.0.0.1", port=0, db_path=db_path, start_updater=False, history_db_path=None, quiet_logs=True)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        def req_json(method: str, path: str, payload: dict | None = None):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                body = json.dumps(payload).encode("utf-8") if payload is not None else None
+                hdrs = {"Content-Type": "application/json"} if payload is not None else {}
+                c.request(method, path, body=body, headers=hdrs)
+                r = c.getresponse()
+                return r.status, json.loads(r.read().decode("utf-8"))
+            finally:
+                c.close()
+
+        # 1. Conversation scope returns turns joined with Room stars, notes, tags, and read state.
+        st, conv_r = req_json("GET", f"/api/v2/rounds?scope=conversation&session={sid}")
+        assert st == 200 and conv_r["ok"] is True and conv_r["scope"] == "conversation"
+        assert len(conv_r["items"]) == 2
+        asst = next(it for it in conv_r["items"] if it["subject"] == f"turn:{sid}@m2")
+        assert asst["starred"] is True
+        assert asst["note"] == "Existing note body"
+        assert asst["tags"] == ["tbug1"]
+        assert isinstance(asst["read"], bool) and asst["read"] is False
+        assert conv_r["unread_count"] == 1
+        tag_ids = {td["tag_id"] for td in conv_r["tag_defs"]}
+        assert "tbug1" in tag_ids and "tarch1" in tag_ids
+
+        # 2. All scope returns Room-backed starred/noted/tagged items across conversations with no per-turn read scan.
+        st, all_r = req_json("GET", "/api/v2/rounds?scope=all")
+        assert st == 200 and all_r["ok"] is True and all_r["scope"] == "all"
+        all_subs = {it["subject"]: it for it in all_r["items"]}
+        assert f"turn:{sid}@m2" in all_subs and f"turn:{other_sid}@m9" in all_subs
+        assert all_subs[f"turn:{other_sid}@m9"]["session_name"] == "Other-Session"
+        assert all_subs[f"turn:{other_sid}@m9"]["tags"] == ["tarch1"]
+        assert all_subs[f"turn:{other_sid}@m9"]["read"] is None
+
+        # 3. Write & delete turn note via POST /api/v2/marks kind="note" -> MarkStore + instant RAM refresh!
+        st, w_note = req_json("POST", "/api/v2/marks", {
+            "action": "set",
+            "subject": f"turn:{sid}@m1",
+            "kind": "note",
+            "value": "User turn annotation",
+            "meta": {"excerpt": "Please check architecture", "speaker": "You"},
+        })
+        assert st == 200 and w_note["ok"] is True and w_note["text"] == "User turn annotation"
+
+        st, conv_r2 = req_json("GET", f"/api/v2/rounds?scope=conversation&session={sid}")
+        u_item = next(it for it in conv_r2["items"] if it["subject"] == f"turn:{sid}@m1")
+        assert u_item["note"] == "User turn annotation"
+
+        st, d_note = req_json("POST", "/api/v2/marks", {
+            "action": "clear",
+            "subject": f"turn:{sid}@m1",
+            "kind": "note",
+        })
+        assert st == 200 and d_note["ok"] is True and d_note["text"] == "" and d_note["active"] is False
+
+        st, conv_r3 = req_json("GET", f"/api/v2/rounds?scope=conversation&session={sid}")
+        u_item3 = next(it for it in conv_r3["items"] if it["subject"] == f"turn:{sid}@m1")
+        assert not u_item3["note"]
+
+        # 4. Mark turn read via POST /api/v2/marks kind="read" updates unread_count cleanly.
+        st, w_read = req_json("POST", "/api/v2/marks", {
+            "action": "set",
+            "subject": f"turn:{sid}@m2",
+            "kind": "read",
+            "value": True,
+        })
+        assert st == 200 and w_read["ok"] is True
+        st, conv_r4 = req_json("GET", f"/api/v2/rounds?scope=conversation&session={sid}")
+        assert conv_r4["unread_count"] == 0
+
+        # 5. Desk decisions endpoint reads strictly from Room.cards() + Room.decisions(open_only=True).
+        st, dec_r = req_json("GET", "/api/v2/decisions?program=[ap:KHCNY3]")
+        assert st == 200 and dec_r["ok"] is True and dec_r["available"] is True
+        assert "cards" in dec_spy and "decisions" in dec_spy
+        assert len(dec_r["decisions"]) == 1 and dec_r["decisions"][0]["program"] == "[ap:KHCNY3]"
+
+        # 6. Zero idle engine FDs after all reads and writes!
+        st, health = req_json("GET", "/api/v2/health")
+        assert st == 200 and health["engine_fds"] == 0
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        httpd.v2_reader.close()
+        thread.join(timeout=2)
+
+    # 7. Static checks on V2 UI wiring + zero hardcoded engine DB filename in production manager-v2/*.py.
+    v2_html = (V2_DIR / "static" / "index.html").read_text(encoding="utf-8")
+    v2_js = (V2_DIR / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'id="v2-recent-managers"' in v2_html
+    assert 'id="v2-rounds-pane"' in v2_html
+    assert 'id="v2-rounds-collapse-notes"' in v2_html
+    assert "roundsTagSel" in v2_js and "dataset.excluded" in v2_js
+    assert "contextmenu" in v2_js and "pointerdown" in v2_js
+    assert "embedMode === 'rounds'" in v2_js
+    assert "v2-jump-turn" in v2_js and "v2-marks-changed" in v2_js
+    forbidden = "engine" + ".sqlite3"
+    for py_file in V2_DIR.glob("*.py"):
+        assert forbidden not in py_file.read_text(encoding="utf-8"), f"hardcoded engine DB name in {py_file.name}"

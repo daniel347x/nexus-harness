@@ -53,8 +53,7 @@ const K = {
   dictationDetailsOpen: 'pane_dictation_details_open_v1', // 'true' opens the details over the box (closed by default)
   hiddenPanes: 'pane_hidden_panes_v1', // the header's pane toggles: JSON list of the hidden original panes
   viewPane: 'pane_view_pane_v1', // 📄 View's own toggle: 'shown', else hidden (a layout saved before it has none)
-  starsPane: 'pane_stars_pane_v1', // ★ Starred's own toggle: the same rule as 📄 View's
-  roundsPane: 'pane_rounds_pane_v1', // Rounds' own toggle: hidden unless shown, like View and Starred
+  roundsPane: 'pane_rounds_pane_v1', // Rounds' own toggle: hidden unless shown, like View
   usageOpen: 'pane_usage_open_v1', // the header's Usage: 'true' shows the account widgets
   tokensPane: 'pane_tokens_pane_v1', // 📊 Tokens' own toggle: 'shown' docks the band, else hidden (View's rule)
   tokensSplit: 'pane_tokens_split_v1', // the docked Tokens band's height, percent of the window
@@ -1008,14 +1007,14 @@ function renderClaudeLayout(native) {
   if (placeToolInspector(native)) readers.forEach((r, i) => { if (r) { r.scrollTop = kept[i][0] || 0; r.scrollLeft = kept[i][1] || 0; } });
   paneToggles();
 }
-const PANES = ['dictation', 'tool', 'sidebar', 'conversation', 'rounds', 'stars', 'view'];
+const PANES = ['dictation', 'tool', 'sidebar', 'conversation', 'rounds', 'view'];
 // The panes added later keep their own key, hidden unless it says shown, so a layout saved before them is unchanged.
-const OWN_KEY_PANES = {view: 'viewPane', stars: 'starsPane', rounds: 'roundsPane'};
+const OWN_KEY_PANES = {view: 'viewPane', rounds: 'roundsPane'};
 // @beacon[
 //   id=opc-pane@paneToggles,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The header's seven remembered pane toggles mark visibility without remounting; the browser keeps hidden panes' mounted scrollers without capture or replay. Programs tells opcSidebar.shown its on-screen state; opcDesktopView.changed resumes View and Starred and re-hosts the one Rounds list. View Starred and Rounds have hidden-unless-shown keys; Rounds owns its opening placement. In OpenCode mode only View opens its sheet.,
+//   comment=The header's six remembered pane toggles mark visibility without remounting; the browser keeps hidden panes' mounted scrollers without capture or replay. Programs tells opcSidebar.shown its on-screen state; opcDesktopView.changed resumes View and updates the unified Rounds pane (V2 by default, absorbing the deprecated desktop Starred panel). View and Rounds have hidden-unless-shown keys. In OpenCode mode only View opens its sheet.,
 // ]
 function paneToggles(flip = null, show = null) {
   let stored = null; try { stored = JSON.parse(ls.get(K.hiddenPanes, '[]')); } catch (_) { /* unreadable: every pane shown */ }
@@ -1029,9 +1028,8 @@ function paneToggles(flip = null, show = null) {
   }
   for (const pane of PANES) document.body?.classList?.toggle('hide-' + pane, hidden.includes(pane));
   for (const pane of ['sidebar', 'conversation']) inner?.documentElement?.classList?.toggle('hide-' + pane, hidden.includes(pane));
-  // View and ★ Starred are marked where they are shown (a sessions page on its own, with no editor to mark it, keeps them hidden).
+  // View and Rounds are marked where they are shown (a sessions page on its own keeps them hidden).
   inner?.documentElement?.classList?.toggle('view-on', native && !hidden.includes('view'));
-  inner?.documentElement?.classList?.toggle('stars-on', native && !hidden.includes('stars'));
   inner?.documentElement?.classList?.toggle('rounds-on', native && !hidden.includes('rounds'));
   for (const button of document.querySelectorAll?.('[data-pane-toggle]') || []) {
     const pane = button.dataset.paneToggle, sheet = pane === 'view' && !native; // OpenCode mode: 📄 View opens View's sheet
@@ -1041,7 +1039,7 @@ function paneToggles(flip = null, show = null) {
   }
   try { const frame=$('claude-sessions-frame')?.contentWindow;frame?.opcSidebar?.shown?.(native && !hidden.includes('sidebar'));frame?.opcDesktopView?.changed?.(); } catch (_) { /* not loaded yet: its load redraws */ }
 }
-// The sessions frame shows a pane the toggles hid ('view' for a handle opened in View, 'stars' for a way into ★ Starred,
+// The sessions frame shows a pane the toggles hid ('view' for a handle opened in View, 'rounds' for Rounds,
 // 'conversation' for a Show in conversation from either), so the toggle and the saved layout follow.
 globalThis.opcRevealPane = pane => paneToggles(pane, true);
 // @beacon[

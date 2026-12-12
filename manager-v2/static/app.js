@@ -1,15 +1,30 @@
-/* Manager App v2 frontend — standalone or embedded (?embed=programs | ?embed=conversation). */
+/* Manager App v2 frontend — standalone or embedded (?embed=programs | ?embed=conversation | ?embed=rounds). */
 (() => {
   'use strict';
 
   const params = new URLSearchParams(location.search);
-  const embedMode = params.get('embed') || ''; // '', 'programs', 'conversation'
+  const embedMode = params.get('embed') || ''; // '', 'programs', 'conversation', 'rounds'
   if (embedMode === 'programs') document.body.classList.add('embed-programs');
   if (embedMode === 'conversation') document.body.classList.add('embed-conversation');
+  if (embedMode === 'rounds') document.body.classList.add('embed-rounds');
 
   const $ = id => document.getElementById(id);
   const SAME_ORIGIN = location.origin;
   const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  const UNTAGGED_KEY = '__untagged__';
+  const NOTE_PARTS_HDR_RE = /^<!--\s*app-note-parts:v1\b[^>]*-->\r?\n?/;
+
+  function loadStoredJson(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+  function saveStoredJson(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {}
+  }
 
   const state = {
     selectedId: null,
@@ -36,8 +51,28 @@
     marksTick: 0,
     progTimer: null,
     convTimer: null,
+    roundsTimer: null,
     convBusy: false,
     progBusy: false,
+    roundsBusy: false,
+    recentManagers: [],
+    managersFetchedAt: 0,
+    pendingJump: null, // { sessionId, subject, seq }
+    roundsOpen: embedMode === 'rounds',
+    roundsScope: (() => {
+      try { return localStorage.getItem('v2_rounds_scope') === 'all' ? 'all' : 'conversation'; }
+      catch (_) { return 'conversation'; }
+    })(),
+    roundsFilterStar: false,
+    roundsFilterNote: false,
+    roundsFilterDesk: false,
+    roundsSearch: '',
+    roundsTagSel: new Set(Array.isArray(loadStoredJson('v2_rounds_tags', [])) ? loadStoredJson('v2_rounds_tags', []) : []),
+    roundsNotesCollapsedAll: false,
+    roundsNoteFoldOverrides: new Map(), // subject -> boolean (true = collapsed)
+    roundsData: null,
+    roundsRev: null,
+    deskData: null,
   };
 
   function extractId(raw) {
@@ -173,8 +208,13 @@
         state.sessionMarks = data.marks.sessions[state.selectedId] || { starred: false, pinned: false, name: null, manager_session: null, tags: [] };
         paintSessionMarksHeader();
       }
-      if (embedMode !== 'conversation') void pollPrograms(true);
+      if (embedMode !== 'conversation' && embedMode !== 'rounds') void pollPrograms(true);
+      if (payload && payload.kind === 'name' && embedMode !== 'programs' && embedMode !== 'rounds') {
+        void loadRecentManagers(true);
+      }
     }
+    if (state.roundsOpen) void pollRounds(true);
+    if (embedMode) postToParent({ type: 'v2-marks-changed', sessionId: state.selectedId || null });
     return data;
   }
 
@@ -197,7 +237,7 @@
   }
 
   async function fetchSessionMarks(sid) {
-    if (!sid || embedMode === 'programs') return;
+    if (!sid || embedMode === 'programs' || embedMode === 'rounds') return;
     try {
       const resp = await fetch(`/api/v2/marks?session=${encodeURIComponent(sid)}`, { cache: 'no-store' });
       if (!resp.ok) return;
@@ -209,7 +249,14 @@
   function currentTagsForSubject(subject) {
     if (!subject) return [];
     if (subject.startsWith('turn:')) {
-      return (state.turnMarks[subject] && state.turnMarks[subject].tags) || [];
+      if (state.turnMarks[subject] && Array.isArray(state.turnMarks[subject].tags)) {
+        return state.turnMarks[subject].tags;
+      }
+      if (state.roundsData && Array.isArray(state.roundsData.items)) {
+        const hit = state.roundsData.items.find(it => it.subject === subject);
+        if (hit && Array.isArray(hit.tags)) return hit.tags;
+      }
+      return [];
     }
     if (subject.startsWith('program:') && state.programsData) {
       const handle = subject.slice('program:'.length);
@@ -741,7 +788,7 @@
   }
 
   async function pollPrograms(force = false) {
-    if (embedMode === 'conversation') return;
+    if (embedMode === 'conversation' || embedMode === 'rounds') return;
     if (!force && (document.hidden || !state.visible || state.progBusy)) return;
     state.progBusy = true;
     try {
@@ -757,6 +804,724 @@
       if (st) st.textContent = 'V2 unavailable: ' + err.message;
     } finally {
       state.progBusy = false;
+    }
+  }
+
+  // ---------------------------------------------------------------- Recent Managers dropdown (100% Room)
+  function paintRecentManagersDropdown() {
+    const bar = $('v2-mgr-bar');
+    const sel = $('v2-recent-managers');
+    if (!bar || !sel) return;
+    const list = state.recentManagers || [];
+    if (!list.length) {
+      bar.hidden = true;
+      sel.replaceChildren();
+      return;
+    }
+    bar.hidden = false;
+    const frag = document.createDocumentFragment();
+    const hasSelected = list.some(m => m.id === state.selectedId);
+    if (!hasSelected) {
+      const ph = document.createElement('option');
+      ph.value = '';
+      ph.textContent = `Recent Managers (${list.length})…`;
+      ph.selected = true;
+      frag.append(ph);
+    }
+    for (const m of list) {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      const parts = [
+        m.is_primary ? '★ ' + (m.display_name || m.id) : (m.display_name || m.id),
+        m.is_primary ? 'primary' : null,
+        m.turn_live ? '● live' : m.state,
+        m.runtime && m.runtime !== 'claude' ? m.runtime : null,
+      ].filter(Boolean);
+      opt.textContent = parts.join(' · ');
+      if (m.id === state.selectedId) opt.selected = true;
+      frag.append(opt);
+    }
+    sel.replaceChildren(frag);
+  }
+
+  // @beacon[
+  //   id=opc-v2@loadRecentManagers,
+  //   slice_labels=opc-v2,opc-v2-conversation,
+  //   kind=ast,
+  //   comment=Loads the bounded list of recent Managers with legitimate canonical Room states from GET /api/v2/managers and populates the conversation header dropdown (hiding it when none are available); zero extra polling timers.,
+  // ]
+  async function loadRecentManagers(force = false) {
+    if (embedMode === 'programs' || embedMode === 'rounds') return;
+    if (!force && (Date.now() - state.managersFetchedAt) < 5000) return;
+    state.managersFetchedAt = Date.now();
+    try {
+      const resp = await fetch('/api/v2/managers', { cache: 'no-store' });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data && data.ok && Array.isArray(data.managers)) {
+        state.recentManagers = data.managers;
+        paintRecentManagersDropdown();
+      }
+    } catch (_) {}
+  }
+
+  // ---------------------------------------------------------------- Unified Rounds & Starred pane (100% Room + MarkStore)
+  function stripNoteHeader(raw) {
+    return typeof raw === 'string' ? raw.replace(NOTE_PARTS_HDR_RE, '') : '';
+  }
+
+  function noteFirstLine(raw) {
+    const clean = stripNoteHeader(raw).trim();
+    if (!clean) return '';
+    const line = clean.split(/\r?\n/).find(l => l.trim()) || clean;
+    return line.replace(/^#+\s*/, '').replace(/\*\*/g, '').trim();
+  }
+
+  function isNoteCollapsed(subject) {
+    if (subject && state.roundsNoteFoldOverrides.has(subject)) {
+      return !!state.roundsNoteFoldOverrides.get(subject);
+    }
+    return !!state.roundsNotesCollapsedAll;
+  }
+
+  function saveRoundsTagSel() {
+    saveStoredJson('v2_rounds_tags', [...state.roundsTagSel]);
+  }
+
+  function pruneDeletedRoundsTagSel() {
+    let changed = false;
+    for (const tok of [...state.roundsTagSel]) {
+      if (tok === UNTAGGED_KEY) continue;
+      const raw = tok.startsWith('!') ? tok.slice(1) : tok;
+      if (!state.tagDefsById.has(raw)) {
+        state.roundsTagSel.delete(tok);
+        changed = true;
+      }
+    }
+    if (changed) saveRoundsTagSel();
+  }
+
+  function matchesRoundsTagFilter(tags) {
+    const sel = state.roundsTagSel;
+    if (!sel.size) return true;
+    const set = new Set(Array.isArray(tags) ? tags : []);
+    // NOT always wins over positive selections (exact V1 item-tags.js semantics).
+    const pos = [];
+    let wantUntagged = false;
+    for (const tok of sel) {
+      if (tok.startsWith('!')) {
+        if (set.has(tok.slice(1))) return false;
+      } else if (tok === UNTAGGED_KEY) {
+        wantUntagged = true;
+      } else {
+        pos.push(tok);
+      }
+    }
+    if (!pos.length && !wantUntagged) return true;
+    if (wantUntagged && set.size === 0) return true;
+    for (const id of pos) {
+      if (set.has(id)) return true;
+    }
+    return false;
+  }
+
+  function wireRoundsTagChip(btn, id) {
+    let hold = null;
+    let swallow = false;
+    const cancel = () => {
+      if (hold) clearTimeout(hold.timer);
+      hold = null;
+    };
+    const toggleNot = () => {
+      if (!id || id === UNTAGGED_KEY) return;
+      const notTok = '!' + id;
+      state.roundsTagSel.delete(id);
+      if (!state.roundsTagSel.delete(notTok)) state.roundsTagSel.add(notTok);
+      saveRoundsTagSel();
+      renderRoundsPane();
+    };
+    btn.addEventListener('click', e => {
+      if (swallow) {
+        swallow = false;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (id === '') {
+        state.roundsTagSel.clear();
+      } else {
+        state.roundsTagSel.delete('!' + id);
+        if (!state.roundsTagSel.delete(id)) state.roundsTagSel.add(id);
+      }
+      saveRoundsTagSel();
+      renderRoundsPane();
+    });
+    if (!id || id === UNTAGGED_KEY) return;
+    btn.addEventListener('contextmenu', e => {
+      e.preventDefault();
+      cancel();
+      toggleNot();
+    });
+    btn.addEventListener('pointerdown', e => {
+      swallow = false;
+      if (e.button === 2) return;
+      cancel();
+      hold = { x: e.clientX, y: e.clientY, ready: false };
+      hold.timer = setTimeout(() => { if (hold) hold.ready = true; }, 450);
+    });
+    btn.addEventListener('pointermove', e => {
+      if (hold && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > 10) cancel();
+    });
+    btn.addEventListener('pointercancel', cancel);
+    btn.addEventListener('pointerup', e => {
+      const ready = hold && hold.ready;
+      cancel();
+      if (ready) {
+        swallow = true;
+        e.preventDefault();
+        toggleNot();
+      }
+    });
+  }
+
+  function renderRoundsTagBar(poolItems) {
+    const bar = $('v2-rounds-tags-bar');
+    if (!bar) return;
+    pruneDeletedRoundsTagSel();
+    if (!state.tagDefs.length) {
+      bar.hidden = true;
+      bar.replaceChildren();
+      return;
+    }
+    bar.hidden = false;
+    const counts = new Map();
+    let untagged = 0;
+    for (const it of poolItems) {
+      let any = false;
+      for (const tid of (it.tags || [])) {
+        if (state.tagDefsById.has(tid)) {
+          any = true;
+          counts.set(tid, (counts.get(tid) || 0) + 1);
+        }
+      }
+      if (!any) untagged += 1;
+    }
+
+    const frag = document.createDocumentFragment();
+    const mkChip = (id, label, color, count, baseTitle) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const excluded = !!id && state.roundsTagSel.has('!' + id);
+      const active = id === '' ? state.roundsTagSel.size === 0 : state.roundsTagSel.has(id);
+      btn.className = `v2-tag-chip${color ? ' v2-tag-' + color : ''}`;
+      btn.dataset.tag = id;
+      btn.dataset.excluded = String(excluded);
+      btn.setAttribute('aria-pressed', excluded ? 'mixed' : String(active));
+      btn.textContent = (excluded ? '− ' : '') + label + (count !== '' ? ` · ${count}` : '');
+      btn.title = excluded
+        ? `NOT "${label}": hiding all items with this tag. Click to include; right-click or hold to clear.`
+        : baseTitle + (id && id !== UNTAGGED_KEY ? ' · Right-click or press & hold for NOT.' : '');
+      wireRoundsTagChip(btn, id);
+      frag.append(btn);
+    };
+    mkChip('', 'All', '', '', 'Show items with any tags');
+    mkChip(UNTAGGED_KEY, 'Untagged', 'gray', untagged, 'Show only untagged items');
+    for (const def of state.tagDefs) {
+      mkChip(def.tag_id, def.name, def.color || 'gray', counts.get(def.tag_id) || 0, `Include "${def.name}" (multi-select OR)`);
+    }
+    bar.replaceChildren(frag);
+  }
+
+  function renderDeskDecisionsSection() {
+    const box = $('v2-rounds-desk-list');
+    if (!box) return;
+    if (!state.roundsFilterDesk) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    box.hidden = false;
+    const data = state.deskData;
+    const frag = document.createDocumentFragment();
+    const head = document.createElement('div');
+    head.className = 'v2-section-head';
+    head.textContent = '⚖️ Desk decisions & open cards (Room)';
+    frag.append(head);
+
+    if (!data) {
+      const msg = document.createElement('div');
+      msg.className = 'v2-dim';
+      msg.textContent = 'Loading Desk decisions from Room…';
+      frag.append(msg);
+      box.replaceChildren(frag);
+      return;
+    }
+    if (!data.available) {
+      const msg = document.createElement('div');
+      msg.className = 'v2-dim';
+      msg.textContent = 'Desk decisions unavailable from Room.';
+      frag.append(msg);
+      box.replaceChildren(frag);
+      return;
+    }
+    const q = (state.roundsSearch || '').trim().toLowerCase();
+    const cards = (data.cards || []).filter(c => !q || `${c.id || ''} ${c.decision_id || ''} ${c.program || ''} ${c.title || ''} ${c.question || ''} ${c.recommend || ''}`.toLowerCase().includes(q));
+    const decs = (data.decisions || []).filter(d => !d.has_open_card && (!q || `${d.id || ''} ${d.program || ''} ${d.decider || ''} ${d.asker || ''}`.toLowerCase().includes(q)));
+
+    for (const c of cards) {
+      const card = document.createElement('article');
+      card.className = 'v2-desk-card';
+      const top = document.createElement('div');
+      top.className = 'v2-desk-card-head';
+      const idSpan = document.createElement('span');
+      idSpan.className = 'v2-desk-id';
+      idSpan.textContent = [c.id, c.decision_id].filter(Boolean).join(' · ');
+      top.append(idSpan);
+      if (c.outcome) {
+        const out = document.createElement('span');
+        out.className = 'v2-meta-chip';
+        out.textContent = c.outcome;
+        top.append(out);
+      }
+      if (c.program) {
+        const pr = document.createElement('span');
+        pr.className = 'v2-meta-chip';
+        pr.textContent = c.program;
+        top.append(pr);
+      }
+      const title = document.createElement('div');
+      title.className = 'v2-desk-title';
+      title.textContent = c.title || c.question || c.id;
+      card.append(top, title);
+      if (c.recommend) {
+        const rec = document.createElement('div');
+        rec.className = 'v2-desk-rec';
+        rec.textContent = 'Recommend: ' + c.recommend;
+        card.append(rec);
+      }
+      frag.append(card);
+    }
+
+    for (const d of decs) {
+      const card = document.createElement('article');
+      card.className = 'v2-desk-card';
+      const top = document.createElement('div');
+      top.className = 'v2-desk-card-head';
+      const idSpan = document.createElement('span');
+      idSpan.className = 'v2-desk-id';
+      idSpan.textContent = d.id || 'D-?';
+      top.append(idSpan);
+      if (d.decider) {
+        const dec = document.createElement('span');
+        dec.className = 'v2-meta-chip';
+        dec.textContent = 'decider: ' + d.decider;
+        top.append(dec);
+      }
+      if (d.program) {
+        const pr = document.createElement('span');
+        pr.className = 'v2-meta-chip';
+        pr.textContent = d.program;
+        top.append(pr);
+      }
+      if (d.resume_owed) {
+        const rw = document.createElement('span');
+        rw.className = 'v2-meta-chip';
+        rw.textContent = 'resume owed';
+        top.append(rw);
+      }
+      const sub = document.createElement('div');
+      sub.className = 'v2-desk-rec';
+      const refStr = (d.refs || []).map(r => r && r.ref).filter(Boolean).join(', ');
+      sub.textContent = [d.asker ? `from ${d.asker}` : null, d.state, refStr || null].filter(Boolean).join(' · ');
+      card.append(top, sub);
+      frag.append(card);
+    }
+
+    if (!cards.length && !decs.length) {
+      const empty = document.createElement('div');
+      empty.className = 'v2-dim';
+      empty.textContent = data.program ? `No open Desk decisions for ${data.program}.` : 'No open Desk decisions.';
+      frag.append(empty);
+    }
+    box.replaceChildren(frag);
+  }
+
+  function openInlineNoteEditor(card, item) {
+    const existing = card.querySelector('.v2-round-note-editor');
+    if (existing) {
+      existing.remove();
+      return;
+    }
+    const ed = document.createElement('div');
+    ed.className = 'v2-round-note-editor';
+    const ta = document.createElement('textarea');
+    ta.value = item.note || '';
+    ta.placeholder = 'Add a Markdown note on this turn…';
+    const actions = document.createElement('div');
+    actions.className = 'v2-round-note-editor-actions';
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'v2-mini v2-mark-all-btn';
+    saveBtn.textContent = 'Save note';
+    saveBtn.onclick = async e => {
+      e.stopPropagation();
+      saveBtn.disabled = true;
+      try {
+        await postMark({
+          subject: item.subject,
+          kind: 'note',
+          action: ta.value.trim() ? 'set' : 'clear',
+          value: ta.value,
+          base: item.note || null,
+        });
+        ed.remove();
+      } catch (err) {
+        saveBtn.disabled = false;
+        const sm = $('v2-rounds-summary');
+        if (sm) sm.textContent = 'Note save failed: ' + err.message;
+      }
+    };
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'v2-mini';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.onclick = e => { e.stopPropagation(); ed.remove(); };
+
+    actions.append(saveBtn);
+    if (item.note && item.note.trim()) {
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'v2-mini';
+      delBtn.textContent = 'Delete note';
+      delBtn.onclick = async e => {
+        e.stopPropagation();
+        delBtn.disabled = true;
+        try {
+          await postMark({ subject: item.subject, kind: 'note', action: 'clear' });
+          ed.remove();
+        } catch (err) {
+          delBtn.disabled = false;
+          const sm = $('v2-rounds-summary');
+          if (sm) sm.textContent = 'Note delete failed: ' + err.message;
+        }
+      };
+      actions.append(delBtn);
+    }
+    actions.append(cancelBtn);
+    ed.append(ta, actions);
+    ed.onclick = e => e.stopPropagation();
+    card.append(ed);
+    ta.focus();
+  }
+
+  function jumpToTurn(sessionId, subject, seq) {
+    if (!sessionId) return;
+    if (embedMode === 'rounds') {
+      postToParent({ type: 'v2-jump-turn', sessionId, subject: subject || null, seq: typeof seq === 'number' ? seq : null });
+      return;
+    }
+    performLocalTurnJump(sessionId, subject, seq);
+  }
+
+  function performLocalTurnJump(sessionId, subject, seq) {
+    const canonical = extractId(sessionId);
+    if (!canonical) return;
+    if (canonical !== state.selectedId || state.nodesBySeq.size === 0) {
+      state.pendingJump = { sessionId: canonical, subject: subject || null, seq: typeof seq === 'number' ? seq : null };
+      chooseSession(canonical, true);
+      return;
+    }
+    let targetNode = null;
+    if (subject) {
+      for (const [tseq, turn] of state.turnDataBySeq.entries()) {
+        if (turn.subject === subject) {
+          targetNode = state.nodesBySeq.get(tseq) || null;
+          break;
+        }
+      }
+    }
+    if (!targetNode && typeof seq === 'number') {
+      targetNode = state.nodesBySeq.get(seq) || null;
+    }
+    if (targetNode) {
+      state.pendingJump = null;
+      setFollow(false);
+      targetNode.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      targetNode.classList.remove('v2-turn-jump-flash');
+      void targetNode.offsetWidth;
+      targetNode.classList.add('v2-turn-jump-flash');
+      setTimeout(() => targetNode.classList.remove('v2-turn-jump-flash'), 1400);
+    }
+  }
+
+  // @beacon[
+  //   id=opc-v2@renderRoundsPane,
+  //   slice_labels=opc-v2,opc-v2-rounds,
+  //   kind=ast,
+  //   comment=Renders V2's unified Rounds and Starred pane (This conv vs All scopes, multi-select OR + right-click/hold NOT tag filter bar, star/note/read/tag controls, collapse-all notes toggle, jump-to-turn, and Room-backed Desk decisions section).,
+  // ]
+  function renderRoundsPane() {
+    const list = $('v2-rounds-list');
+    const summary = $('v2-rounds-summary');
+    const markAll = $('v2-rounds-mark-all');
+    const collapseBtn = $('v2-rounds-collapse-notes');
+    if (!list) return;
+
+    for (const b of document.querySelectorAll('#v2-rounds-scopes .v2-scope-btn')) {
+      const on = b.dataset.roundsScope === state.roundsScope;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-checked', String(on));
+    }
+    const fStar = $('v2-rounds-filter-star');
+    const fNote = $('v2-rounds-filter-note');
+    const fDesk = $('v2-rounds-filter-desk');
+    if (fStar) fStar.setAttribute('aria-pressed', String(state.roundsFilterStar));
+    if (fNote) fNote.setAttribute('aria-pressed', String(state.roundsFilterNote));
+    if (fDesk) fDesk.setAttribute('aria-pressed', String(state.roundsFilterDesk));
+    if (collapseBtn) {
+      collapseBtn.setAttribute('aria-pressed', String(state.roundsNotesCollapsedAll));
+      collapseBtn.textContent = state.roundsNotesCollapsedAll ? 'Expand notes' : 'Collapse notes';
+    }
+
+    renderDeskDecisionsSection();
+
+    const data = state.roundsData;
+    const rawItems = (data && Array.isArray(data.items)) ? data.items : [];
+    const filterKinds = state.roundsFilterStar || state.roundsFilterNote;
+    const q = (state.roundsSearch || '').trim().toLowerCase();
+
+    // First filter by star/note/search to build the tag-bar counts pool.
+    const pool = rawItems.filter(it => {
+      if (filterKinds) {
+        const hitStar = state.roundsFilterStar && !!it.starred;
+        const hitNote = state.roundsFilterNote && !!(it.note && it.note.trim());
+        const keepUnread = state.roundsScope === 'conversation' && it.read === false;
+        if (!hitStar && !hitNote && !keepUnread) return false;
+      }
+      if (q) {
+        const hay = `${it.session_name || ''} ${it.excerpt || ''} ${it.excerpt_tail || ''} ${it.note || ''} ${it.program || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    renderRoundsTagBar(pool);
+    const items = pool.filter(it => matchesRoundsTagFilter(it.tags));
+
+    // When Desk-only is toggled on without star/note/tag filters, keep the Desk section prominent.
+    const deskOnlyMode = state.roundsFilterDesk && !state.roundsFilterStar && !state.roundsFilterNote && !state.roundsTagSel.size;
+    list.hidden = deskOnlyMode;
+
+    const unreadCount = state.roundsScope === 'conversation' ? Number((data && data.unread_count) || 0) : 0;
+    if (markAll) markAll.hidden = !(state.roundsScope === 'conversation' && unreadCount > 0 && !deskOnlyMode);
+    if (summary) {
+      if (deskOnlyMode) {
+        const cc = (state.deskData && state.deskData.cards) ? state.deskData.cards.length : 0;
+        const dc = (state.deskData && state.deskData.decisions) ? state.deskData.decisions.length : 0;
+        summary.textContent = `${cc} open cards · ${dc} open decisions`;
+      } else {
+        const parts = [`${items.length}${items.length !== rawItems.length ? '/' + rawItems.length : ''} items`];
+        if (state.roundsScope === 'conversation' && unreadCount > 0) parts.push(`${unreadCount} unread`);
+        summary.textContent = parts.join(' · ');
+      }
+    }
+    if (deskOnlyMode) {
+      list.replaceChildren();
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const it of items) {
+      const card = document.createElement('article');
+      card.className = `v2-round-card v2-round-card-${it.role === 'user' ? 'user' : 'assistant'}`;
+      if (it.subject) card.dataset.subject = it.subject;
+      if (it.read === false) card.dataset.unread = 'true';
+
+      const head = document.createElement('div');
+      head.className = 'v2-round-card-head';
+
+      if (typeof it.read === 'boolean' && it.subject) {
+        const rbtn = document.createElement('button');
+        rbtn.type = 'button';
+        rbtn.className = 'v2-read-btn';
+        rbtn.dataset.read = String(it.read);
+        rbtn.textContent = it.read ? '○' : '●';
+        rbtn.title = it.read ? 'Read — click to mark unread' : 'Unread — click to mark read';
+        rbtn.onclick = async e => {
+          e.stopPropagation();
+          try { await postMark({ subject: it.subject, kind: 'read', action: 'set', value: !it.read }); } catch (_) {}
+        };
+        head.append(rbtn);
+      }
+
+      const roleSpan = document.createElement('span');
+      roleSpan.className = 'v2-role';
+      roleSpan.textContent = it.role === 'user' ? 'You' : 'Assistant';
+      head.append(roleSpan);
+
+      if (state.roundsScope === 'all') {
+        head.append(runtimeBadge(it.runtime));
+        const sname = document.createElement('span');
+        sname.className = 'v2-round-sess';
+        sname.textContent = it.session_name || it.session_id;
+        sname.title = `${it.session_name || it.session_id}\n${it.session_id}`;
+        head.append(sname);
+      }
+      if (it.ts) {
+        const clk = document.createElement('span');
+        clk.textContent = state.roundsScope === 'all' ? fmtRelTime(it.ts) : fmtClock(it.ts);
+        clk.title = new Date(it.ts).toLocaleString();
+        head.append(clk);
+      }
+
+      if (it.subject) {
+        const acts = document.createElement('span');
+        acts.className = 'v2-round-actions';
+
+        const sbtn = document.createElement('button');
+        sbtn.type = 'button';
+        sbtn.className = 'v2-mark-btn' + (it.starred ? ' active v2-star-on' : '');
+        sbtn.textContent = it.starred ? '★' : '☆';
+        sbtn.title = it.starred ? 'Unstar turn' : 'Star turn';
+        sbtn.onclick = async e => {
+          e.stopPropagation();
+          try { await postMark({ subject: it.subject, kind: 'star', action: 'toggle' }); } catch (_) {}
+        };
+
+        const nbtn = document.createElement('button');
+        nbtn.type = 'button';
+        nbtn.className = 'v2-mark-btn' + (it.note && it.note.trim() ? ' active' : '');
+        nbtn.textContent = '📝';
+        nbtn.title = it.note && it.note.trim() ? 'Edit or delete note' : 'Add note';
+        nbtn.onclick = e => {
+          e.stopPropagation();
+          openInlineNoteEditor(card, it);
+        };
+
+        const tbtn = document.createElement('button');
+        tbtn.type = 'button';
+        tbtn.className = 'v2-mark-btn' + ((it.tags && it.tags.length) ? ' active' : '');
+        tbtn.textContent = '🏷';
+        tbtn.title = 'Tag turn';
+        tbtn.onclick = e => {
+          e.stopPropagation();
+          openTagPopover(tbtn, it.subject, 'Turn tags');
+        };
+
+        acts.append(sbtn, nbtn, tbtn);
+        head.append(acts);
+      }
+
+      card.append(head);
+
+      const bodyBtn = document.createElement('button');
+      bodyBtn.type = 'button';
+      bodyBtn.className = 'v2-round-body';
+      bodyBtn.title = state.roundsScope === 'all' ? `Jump to ${it.session_name || it.session_id}` : 'Jump to this turn';
+      bodyBtn.textContent = it.excerpt || (it.note ? '(noted turn)' : '(empty turn)');
+      if (it.excerpt_tail) {
+        const tail = document.createElement('span');
+        tail.className = 'v2-round-tail';
+        tail.textContent = '… ' + it.excerpt_tail;
+        bodyBtn.append(tail);
+      }
+      bodyBtn.onclick = () => jumpToTurn(it.session_id, it.subject, it.seq);
+      card.append(bodyBtn);
+
+      if (it.tags && it.tags.length) {
+        const pills = document.createElement('div');
+        pills.className = 'v2-tags-inline';
+        renderTagPills(pills, it.tags);
+        card.append(pills);
+      }
+
+      if (it.note && it.note.trim()) {
+        const collapsed = isNoteCollapsed(it.subject);
+        const nbox = document.createElement('div');
+        nbox.className = 'v2-round-note';
+        const nhead = document.createElement('button');
+        nhead.type = 'button';
+        nhead.className = 'v2-round-note-head';
+        nhead.setAttribute('aria-expanded', String(!collapsed));
+        const arrow = document.createElement('span');
+        arrow.textContent = collapsed ? '▸ 📝' : '▾ 📝';
+        const prev = document.createElement('span');
+        prev.className = 'v2-round-note-preview';
+        prev.textContent = collapsed ? noteFirstLine(it.note) : 'Note';
+        nhead.append(arrow, prev);
+        const nbody = document.createElement('div');
+        nbody.className = 'v2-round-note-body v2-prose';
+        nbody.hidden = collapsed;
+        nbody.innerHTML = globalThis.v2RenderMarkdown(stripNoteHeader(it.note));
+        nhead.onclick = e => {
+          e.stopPropagation();
+          const nextCollapsed = !isNoteCollapsed(it.subject);
+          state.roundsNoteFoldOverrides.set(it.subject, nextCollapsed);
+          nhead.setAttribute('aria-expanded', String(!nextCollapsed));
+          arrow.textContent = nextCollapsed ? '▸ 📝' : '▾ 📝';
+          prev.textContent = nextCollapsed ? noteFirstLine(it.note) : 'Note';
+          nbody.hidden = nextCollapsed;
+        };
+        nbox.append(nhead, nbody);
+        card.append(nbox);
+      }
+
+      frag.append(card);
+    }
+
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'v2-dim';
+      empty.style.padding = '8px 4px';
+      empty.textContent = state.roundsScope === 'conversation'
+        ? (state.selectedId ? 'No matching rounds in this conversation.' : 'Select a conversation to see its rounds, or switch to All.')
+        : 'No matching starred, noted, or tagged turns.';
+      frag.append(empty);
+    }
+    list.replaceChildren(frag);
+  }
+
+  async function fetchDeskDecisions() {
+    const prog = (state.roundsScope === 'conversation' && state.roundsData && state.roundsData.program) || (state.selectedSession && state.selectedSession.program) || null;
+    const qs = prog ? `?program=${encodeURIComponent(prog)}` : '';
+    try {
+      const resp = await fetch(`/api/v2/decisions${qs}`, { cache: 'no-store' });
+      if (!resp.ok) return;
+      state.deskData = await resp.json();
+      renderRoundsPane();
+    } catch (_) {}
+  }
+
+  async function pollRounds(force = false) {
+    if (!state.roundsOpen) return;
+    if (!force && (document.hidden || !state.visible || state.roundsBusy)) return;
+    state.roundsBusy = true;
+    try {
+      const qs = new URLSearchParams({ scope: state.roundsScope });
+      if (state.roundsScope === 'conversation' && state.selectedId) {
+        qs.set('session', state.selectedId);
+      }
+      const resp = await fetch(`/api/v2/rounds?${qs}`, { cache: 'no-store' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      if (Array.isArray(data.tag_defs)) setTagDefs(data.tag_defs);
+      if (typeof data.round_reads_since === 'number') state.roundReadsSince = data.round_reads_since;
+      const sig = `${data.scope}:${data.session_id || ''}:${data.rev}:${data.unread_count}:${(data.items || []).length}`;
+      if (force || sig !== state.roundsRev) {
+        state.roundsRev = sig;
+        state.roundsData = data;
+        renderRoundsPane();
+      }
+      if (state.roundsFilterDesk && (force || !state.deskData)) {
+        await fetchDeskDecisions();
+      }
+    } catch (err) {
+      const sm = $('v2-rounds-summary');
+      if (sm) sm.textContent = 'Rounds error: ' + err.message;
+    } finally {
+      state.roundsBusy = false;
     }
   }
 
@@ -1166,7 +1931,7 @@
   //   comment=Incrementally polls /api/v2/sessions/<id>/turns with after_seq and rev, applying only changed/appended turns into the DOM, syncing session/turn marks via Room.marks (conversation name strictly from kind=name), refreshing Room.session context used/left (with measured_at and model tooltip) on every poll, and keeping scroll pinned when Following.,
   // ]
   async function pollConversation(force = false) {
-    if (embedMode === 'programs' || !state.selectedId) return;
+    if (embedMode === 'programs' || embedMode === 'rounds' || !state.selectedId) return;
     if (!force && (document.hidden || !state.visible || state.convBusy)) return;
     const sid = state.selectedId;
     state.convBusy = true;
@@ -1219,7 +1984,12 @@
           if (turn.seq > state.lastSeq) state.lastSeq = turn.seq;
         }
         updateUnreadSummary();
-        if (state.follow && vp) vp.scrollTop = vp.scrollHeight;
+        if (state.pendingJump && state.pendingJump.sessionId === sid) {
+          const pj = state.pendingJump;
+          performLocalTurnJump(pj.sessionId, pj.subject, pj.seq);
+        } else if (state.follow && vp) {
+          vp.scrollTop = vp.scrollHeight;
+        }
         if (data.has_more) {
           state.convBusy = false;
           void pollConversation(true);
@@ -1247,9 +2017,14 @@
       setConvStatus('Could not find a session ID (cc-…, ses_…, agy-…, or UUID).');
       return;
     }
-    if (canonical === state.selectedId && state.turnsBySeq.size > 0) {
+    if (canonical === state.selectedId && (state.turnsBySeq.size > 0 || embedMode === 'rounds')) {
       highlightSelectedInSidebar();
-      void pollConversation(true);
+      paintRecentManagersDropdown();
+      if (embedMode === 'rounds') {
+        if (state.roundsScope === 'conversation') void pollRounds(false);
+      } else if (embedMode !== 'programs') {
+        void pollConversation(true);
+      }
       return;
     }
     state.selectedId = canonical;
@@ -1271,10 +2046,14 @@
     updateUnreadSummary();
     setFollow(true);
     highlightSelectedInSidebar();
+    paintRecentManagersDropdown();
+    if (state.roundsOpen && state.roundsScope === 'conversation') {
+      void pollRounds(true);
+    }
     if (!embedMode) {
       try { history.replaceState(null, '', '#' + canonical); } catch (_) {}
     }
-    if (embedMode !== 'programs') {
+    if (embedMode !== 'programs' && embedMode !== 'rounds') {
       setConvStatus(`Loading ${canonical}…`);
       void pollConversation(true);
     }
@@ -1490,6 +2269,84 @@
       for (const det of document.querySelectorAll('.v2-thinking')) det.open = state.thinkingAllOpen;
     };
 
+    // Recent Managers dropdown (Part A1)
+    const mgrSel = $('v2-recent-managers');
+    if (mgrSel) {
+      mgrSel.addEventListener('focus', () => void loadRecentManagers(false));
+      mgrSel.addEventListener('pointerdown', () => void loadRecentManagers(false));
+      mgrSel.addEventListener('change', () => {
+        if (mgrSel.value) chooseSession(mgrSel.value, true);
+      });
+    }
+
+    // Standalone Rounds pane toggle & Unified Rounds controls (Part A2)
+    const roundsPane = $('v2-rounds-pane');
+    const roundsToggleBtn = $('v2-rounds-toggle-btn');
+    const setStandaloneRoundsOpen = on => {
+      state.roundsOpen = !!on;
+      if (roundsPane) roundsPane.hidden = !state.roundsOpen;
+      document.body.classList.toggle('rounds-open', state.roundsOpen);
+      if (roundsToggleBtn) roundsToggleBtn.setAttribute('aria-pressed', String(state.roundsOpen));
+      if (state.roundsOpen) void pollRounds(true);
+    };
+    if (embedMode === 'rounds' && roundsPane) {
+      roundsPane.hidden = false;
+    } else if (roundsToggleBtn) {
+      roundsToggleBtn.onclick = () => setStandaloneRoundsOpen(!state.roundsOpen);
+    }
+    for (const btn of document.querySelectorAll('#v2-rounds-scopes .v2-scope-btn')) {
+      btn.onclick = () => {
+        const next = btn.dataset.roundsScope === 'all' ? 'all' : 'conversation';
+        if (state.roundsScope === next) return;
+        state.roundsScope = next;
+        try { localStorage.setItem('v2_rounds_scope', next); } catch (_) {}
+        state.roundsRev = null;
+        state.deskData = null;
+        void pollRounds(true);
+      };
+    }
+    const rStar = $('v2-rounds-filter-star');
+    if (rStar) rStar.onclick = () => { state.roundsFilterStar = !state.roundsFilterStar; renderRoundsPane(); };
+    const rNote = $('v2-rounds-filter-note');
+    if (rNote) rNote.onclick = () => { state.roundsFilterNote = !state.roundsFilterNote; renderRoundsPane(); };
+    const rDesk = $('v2-rounds-filter-desk');
+    if (rDesk) rDesk.onclick = () => {
+      state.roundsFilterDesk = !state.roundsFilterDesk;
+      if (state.roundsFilterDesk) void fetchDeskDecisions();
+      renderRoundsPane();
+    };
+    const rCollapse = $('v2-rounds-collapse-notes');
+    if (rCollapse) rCollapse.onclick = () => {
+      state.roundsNotesCollapsedAll = !state.roundsNotesCollapsedAll;
+      state.roundsNoteFoldOverrides.clear();
+      renderRoundsPane();
+    };
+    const rRefresh = $('v2-rounds-refresh');
+    if (rRefresh) rRefresh.onclick = () => {
+      state.deskData = null;
+      void pollRounds(true);
+    };
+    const rSearch = $('v2-rounds-search');
+    if (rSearch) rSearch.addEventListener('input', () => { state.roundsSearch = rSearch.value; renderRoundsPane(); });
+    const rMarkAll = $('v2-rounds-mark-all');
+    if (rMarkAll) rMarkAll.onclick = async () => {
+      if (!state.selectedId || !state.roundsData) return;
+      const items = {};
+      for (const it of (state.roundsData.items || [])) {
+        if (it.read === false && it.subject) items[it.subject] = true;
+      }
+      if (!Object.keys(items).length) return;
+      try { await postMark({ action: 'batch_read', session: state.selectedId, items }); } catch (_) {}
+    };
+    const rLatest = $('v2-rounds-latest');
+    if (rLatest) rLatest.onclick = () => {
+      if (embedMode === 'rounds') {
+        postToParent({ type: 'v2-jump-latest', sessionId: state.selectedId || null });
+      } else {
+        setFollow(true);
+      }
+    };
+
     const requestNewSession = kind => {
       if (embedMode && window.parent && window.parent !== window) {
         postToParent({ type: 'v2-new-session', kind });
@@ -1518,11 +2375,23 @@
       const m = event.data;
       if (m.type === 'v2-active-session') {
         if (m.sessionId) loadConversation(m.sessionId);
+      } else if (m.type === 'v2-jump-turn' && m.sessionId) {
+        performLocalTurnJump(m.sessionId, m.subject || null, typeof m.seq === 'number' ? m.seq : null);
+      } else if (m.type === 'v2-jump-latest') {
+        setFollow(true);
+      } else if (m.type === 'v2-marks-changed') {
+        if (embedMode !== 'programs' && embedMode !== 'rounds' && state.selectedId) void fetchSessionMarks(state.selectedId);
+        if (state.roundsOpen) void pollRounds(true);
+        if (embedMode !== 'conversation' && embedMode !== 'rounds') void pollPrograms(true);
       } else if (m.type === 'v2-visibility') {
         state.visible = !!m.visible;
         if (state.visible) {
-          if (embedMode !== 'conversation') void pollPrograms(true);
-          if (embedMode !== 'programs' && state.selectedId) void pollConversation(true);
+          if (embedMode !== 'conversation' && embedMode !== 'rounds') void pollPrograms(true);
+          if (embedMode !== 'programs' && embedMode !== 'rounds') {
+            void loadRecentManagers(false);
+            if (state.selectedId) void pollConversation(true);
+          }
+          if (state.roundsOpen) void pollRounds(true);
         }
       } else if (m.type === 'v2-new-session-error' && m.message) {
         setConvStatus(String(m.message));
@@ -1531,8 +2400,9 @@
 
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && state.visible) {
-        if (embedMode !== 'conversation') void pollPrograms(false);
-        if (embedMode !== 'programs' && state.selectedId) void pollConversation(false);
+        if (embedMode !== 'conversation' && embedMode !== 'rounds') void pollPrograms(false);
+        if (embedMode !== 'programs' && embedMode !== 'rounds' && state.selectedId) void pollConversation(false);
+        if (state.roundsOpen) void pollRounds(false);
       }
     });
 
@@ -1546,12 +2416,19 @@
       });
     }
 
-    if (embedMode !== 'conversation') {
+    if (embedMode !== 'conversation' && embedMode !== 'rounds') {
       void pollPrograms(true);
       state.progTimer = setInterval(() => void pollPrograms(false), 3000);
     }
-    if (embedMode !== 'programs') {
+    if (embedMode !== 'programs' && embedMode !== 'rounds') {
+      void loadRecentManagers(true);
       state.convTimer = setInterval(() => void pollConversation(false), 2500);
+    }
+    if (embedMode === 'rounds') {
+      void pollRounds(true);
+      state.roundsTimer = setInterval(() => void pollRounds(false), 3000);
+    } else if (!embedMode) {
+      state.roundsTimer = setInterval(() => { if (state.roundsOpen) void pollRounds(false); }, 3000);
     }
     if (embedMode) postToParent({ type: 'v2-ready', embed: embedMode });
   }

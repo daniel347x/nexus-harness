@@ -116,7 +116,7 @@ def _compact_room_session(sdata: dict[str, Any]) -> dict[str, Any]:
 #   id=opc-v2@V2Reader,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU, and in-memory Room programs/context/marks snapshot (archived/sealed excluded; canonical Room status, turn_live, Room.session context, and Room.marks kind=name/program/session marks + tag_defs passed through without V2 derivation, with on-demand Room.session + Room.marks(kind="name") enrichment for direct or older session opens; turns stamped with canonical V1 subjects including deterministic Neon UUIDv5) refreshed via updater notify() or immediate mark writeback with zero reader polling threads.,
+#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU, and in-memory Room programs/managers/context/marks/turn-items snapshot (archived/sealed excluded; canonical Room status, turn_live, Room.session context, bounded recent Managers from Room.tenures+Room.sessions, and Room.marks/Room.notes snapshots passed through without V2 derivation, with on-demand Room.session + Room.marks(kind="name") enrichment for direct or older session opens; turns stamped with canonical V1 subjects including deterministic Neon UUIDv5) refreshed via updater notify() or immediate mark writeback with zero reader polling threads.,
 # ]
 class V2Reader:
     def __init__(
@@ -137,10 +137,12 @@ class V2Reader:
         self._cond = threading.Condition(self._cache_lock)
         self._lru: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
-        # In-memory Room programs & global marks snapshot (Room owns program/mark state; never stored in v2.sqlite3).
+        # In-memory Room programs, recent Managers & global marks/turn-items snapshots (Room owns all; never stored in v2.sqlite3).
         self._programs_list: list[dict[str, Any]] = []
         self._room_sessions: dict[str, dict[str, Any]] = {}
         self._room_probed: set[str] = set()
+        self._recent_managers: list[dict[str, Any]] = []
+        self._managers_loaded: bool = False
         self._marks_snapshot: dict[str, Any] = {
             "available": False,
             "tag_defs": [],
@@ -148,7 +150,14 @@ class V2Reader:
             "programs": {},
             "sessions": {},
         }
+        self._turn_items_snapshot: dict[str, Any] = {
+            "available": False,
+            "tag_defs": [],
+            "round_reads_since": None,
+            "items": {},
+        }
         self._programs_rev: int = 0
+        self._rounds_rev: int = 0
         self._programs_payload_cache: dict[str, Any] | None = None
 
     def close(self) -> None:
@@ -172,6 +181,8 @@ class V2Reader:
         programs_snapshot: list[dict[str, Any]] | None = None,
         room_sessions: dict[str, dict[str, Any]] | None = None,
         marks_snapshot: dict[str, Any] | None = None,
+        recent_managers: list[dict[str, Any]] | None = None,
+        turn_items_snapshot: dict[str, Any] | None = None,
     ) -> None:
         """Called by V2Updater after a commit to mark cached conversations dirty and refresh RAM programs/marks."""
         seq_map = changed_seqs if isinstance(changed_seqs, dict) else {sid: 0 for sid in changed_seqs}
@@ -189,11 +200,25 @@ class V2Reader:
                 kept = {k: v for k, v in self._room_sessions.items() if k in self._lru and k not in room_sessions}
                 self._room_sessions = {**kept, **room_sessions}
                 self._room_probed.clear()
+            if recent_managers is not None:
+                self._recent_managers = list(recent_managers)
+                self._managers_loaded = True
             if marks_snapshot is not None:
                 self._marks_snapshot = marks_snapshot
-            if programs_snapshot is not None or room_sessions is not None or marks_snapshot is not None or seq_map:
+            if turn_items_snapshot is not None:
+                self._turn_items_snapshot = turn_items_snapshot
+                self._rounds_rev += 1
+            if (
+                programs_snapshot is not None
+                or room_sessions is not None
+                or marks_snapshot is not None
+                or recent_managers is not None
+                or seq_map
+            ):
                 self._programs_rev += 1
                 self._programs_payload_cache = None
+                if seq_map or marks_snapshot is not None:
+                    self._rounds_rev += 1
             self._cond.notify_all()
 
     def set_marks_snapshot(self, marks_snapshot: dict[str, Any]) -> None:
@@ -201,7 +226,15 @@ class V2Reader:
         with self._cond:
             self._marks_snapshot = marks_snapshot
             self._programs_rev += 1
+            self._rounds_rev += 1
             self._programs_payload_cache = None
+            self._cond.notify_all()
+
+    def set_turn_items_snapshot(self, turn_items_snapshot: dict[str, Any]) -> None:
+        """Immediately update in-memory Room turn stars/notes/tags snapshot after a V2 MarkStore write."""
+        with self._cond:
+            self._turn_items_snapshot = turn_items_snapshot
+            self._rounds_rev += 1
             self._cond.notify_all()
 
     def cache_stats(self) -> dict[str, Any]:
@@ -791,3 +824,277 @@ class V2Reader:
             if turn.get("subject") == subject:
                 return meta, _public_turn(turn)
         return None
+
+    def get_managers(
+        self,
+        *,
+        on_demand_managers: Callable[[], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Return bounded recent Managers strictly from Room (overlaying freshest Room kind='name' marks)."""
+        with self._cache_lock:
+            loaded = self._managers_loaded
+            managers_copy = [dict(m) for m in self._recent_managers]
+            sess_marks = dict(self._marks_snapshot.get("sessions") or {})
+            rev = self._programs_rev
+
+        available = loaded
+        if not loaded and on_demand_managers is not None:
+            ans = on_demand_managers()
+            if isinstance(ans, dict) and ans.get("available"):
+                available = True
+                managers_copy = [dict(m) for m in (ans.get("managers") or [])]
+                with self._cache_lock:
+                    self._recent_managers = [dict(m) for m in managers_copy]
+                    self._managers_loaded = True
+                    sess_marks = dict(self._marks_snapshot.get("sessions") or {})
+                    rev = self._programs_rev
+
+        for m in managers_copy:
+            sid = m.get("id")
+            sm = sess_marks.get(sid) if isinstance(sid, str) else None
+            if isinstance(sm, dict) and isinstance(sm.get("name"), str) and sm["name"].strip():
+                m["display_name"] = sm["name"].strip()
+            if isinstance(sm, dict) and sm.get("manager_session"):
+                m["manager_session"] = sm["manager_session"]
+        return {"ok": True, "available": available, "rev": rev, "managers": managers_copy}
+
+    @staticmethod
+    def _turn_preview(text: str) -> tuple[str, str]:
+        """Return (head, tail) compact preview for a round row."""
+        clean = str(text or "").strip()
+        if len(clean) <= 360:
+            return clean, ""
+        return clean[:220].rstrip(), clean[-120:].lstrip()
+
+    def _ensure_turn_items_loaded(self, on_demand_turn_items: Callable[[], dict[str, Any]] | None) -> dict[str, Any]:
+        with self._cache_lock:
+            snap = self._turn_items_snapshot
+            loaded = bool(snap.get("available"))
+        if loaded or on_demand_turn_items is None:
+            return snap
+        fresh = on_demand_turn_items()
+        if isinstance(fresh, dict) and fresh.get("available"):
+            with self._cache_lock:
+                self._turn_items_snapshot = fresh
+                self._rounds_rev += 1
+            return fresh
+        return snap
+
+    def get_rounds(
+        self,
+        *,
+        scope: str = "conversation",
+        session_id: str | None = None,
+        on_demand_ingest: Callable[[str], bool] | None = None,
+        on_demand_room: Callable[..., dict[str, Any]] | None = None,
+        on_demand_session_marks: Callable[[str], dict[str, Any]] | None = None,
+        on_demand_turn_items: Callable[[], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Unified V2 Rounds + Starred view: scope='conversation' (all prose rounds + marks/notes) or scope='all' (Room starred/noted/tagged items)."""
+        turn_items_snap = self._ensure_turn_items_loaded(on_demand_turn_items)
+        with self._cache_lock:
+            ti_items: dict[str, dict[str, Any]] = dict(turn_items_snap.get("items") or {})
+            sess_marks_map: dict[str, dict[str, Any]] = dict(turn_items_snap.get("session_names") or {})
+            sess_marks_map.update(self._marks_snapshot.get("sessions") or {})
+            room_sess_map: dict[str, dict[str, Any]] = dict(self._room_sessions)
+            tag_defs = list(turn_items_snap.get("tag_defs") or self._marks_snapshot.get("tag_defs") or [])
+            since = turn_items_snap.get("round_reads_since")
+            if since is None:
+                since = self._marks_snapshot.get("round_reads_since")
+            rounds_rev = self._rounds_rev
+
+        if scope == "all":
+            rows: list[dict[str, Any]] = []
+            for subj, ti in ti_items.items():
+                if not (ti.get("starred") or (ti.get("note") or "").strip() or ti.get("tags")):
+                    continue
+                sid = str(ti.get("session_id") or "")
+                meta = ti.get("meta") if isinstance(ti.get("meta"), dict) else {}
+                label = meta.get("label") if isinstance(meta.get("label"), dict) else {}
+                sm = sess_marks_map.get(sid) if isinstance(sess_marks_map.get(sid), dict) else {}
+                rs = room_sess_map.get(sid) if isinstance(room_sess_map.get(sid), dict) else {}
+                sess_name = (
+                    (sm.get("name") if isinstance(sm.get("name"), str) and sm["name"].strip() else None)
+                    or (label.get("title") if isinstance(label.get("title"), str) and label["title"].strip() else None)
+                    or (rs.get("title") if isinstance(rs.get("title"), str) and rs["title"].strip() else None)
+                    or sid
+                )
+                prog = rs.get("program")
+                if not prog and isinstance(label.get("program"), str) and len(label["program"]) == 6:
+                    prog = f"[ap:{label['program']}]"
+                rt = (
+                    rs.get("runtime")
+                    or meta.get("backend")
+                    or ("opencode" if sid.startswith("ses_") else ("antigravity" if sid.startswith("agy-") else "claude"))
+                )
+                excerpt = str(meta.get("excerpt") or "")
+                role = str(meta.get("role") or "assistant")
+                seq = meta.get("seq")
+                raw_time = meta.get("time")
+                # Opportunistically fill excerpt/role/seq from already-loaded RAM LRU with zero DB I/O.
+                if (not excerpt or seq is None) and sid:
+                    with self._cache_lock:
+                        lru_entry = self._lru.get(sid)
+                    if lru_entry is not None:
+                        for t in lru_entry.get("turns") or []:
+                            if t.get("subject") == subj:
+                                if not excerpt:
+                                    excerpt = str(t.get("text") or "")[:300]
+                                if seq is None:
+                                    seq = t.get("seq")
+                                if not meta.get("role"):
+                                    role = str(t.get("role") or role)
+                                if raw_time is None and t.get("ts"):
+                                    raw_time = float(t["ts"]) / 1000.0
+                                break
+                ts_ms = int(float(raw_time) * 1000) if isinstance(raw_time, (int, float)) and raw_time > 0 else 0
+                set_at = ti.get("set_at")
+                noted_at = ti.get("noted_at")
+                sort_ts = max(
+                    float(noted_at) if isinstance(noted_at, (int, float)) else 0.0,
+                    float(set_at) if isinstance(set_at, (int, float)) else 0.0,
+                    float(raw_time) if isinstance(raw_time, (int, float)) else 0.0,
+                )
+                head, tail = self._turn_preview(excerpt)
+                rows.append({
+                    "subject": subj,
+                    "session_id": sid,
+                    "session_name": sess_name,
+                    "program": prog,
+                    "runtime": rt,
+                    "role": role,
+                    "seq": seq,
+                    "ts": ts_ms,
+                    "excerpt": head,
+                    "excerpt_tail": tail,
+                    "read": None,
+                    "starred": bool(ti.get("starred")),
+                    "note": str(ti.get("note") or ""),
+                    "noted_at": noted_at,
+                    "note_version": ti.get("note_version"),
+                    "tags": list(ti.get("tags") or []),
+                    "set_at": set_at,
+                    "_sort_ts": sort_ts,
+                })
+            rows.sort(key=lambda r: (-r["_sort_ts"], r["subject"]))
+            for r in rows:
+                r.pop("_sort_ts", None)
+            return {
+                "ok": True,
+                "available": bool(turn_items_snap.get("available")),
+                "scope": "all",
+                "rev": rounds_rev,
+                "round_reads_since": since,
+                "tag_defs": tag_defs,
+                "unread_count": 0,
+                "items": rows,
+            }
+
+        # scope == "conversation"
+        sid = v2db.extract_session_id(session_id or "") if session_id else None
+        if not sid:
+            return {
+                "ok": True,
+                "available": True,
+                "scope": "conversation",
+                "session_id": None,
+                "session_name": None,
+                "program": None,
+                "rev": rounds_rev,
+                "round_reads_since": since,
+                "tag_defs": tag_defs,
+                "unread_count": 0,
+                "items": [],
+            }
+
+        self._ensure_room_enrichment(sid, on_demand_room, always_refresh=False)
+        entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
+        smarks = on_demand_session_marks(sid) if on_demand_session_marks is not None else None
+        if isinstance(smarks, dict) and smarks.get("ok"):
+            if smarks.get("tag_defs"):
+                tag_defs = list(smarks["tag_defs"])
+            if "round_reads_since" in smarks and smarks["round_reads_since"] is not None:
+                since = smarks["round_reads_since"]
+        turn_marks = (smarks.get("turns") or {}) if isinstance(smarks, dict) else {}
+        sess_mark_obj = (smarks.get("session") or {}) if isinstance(smarks, dict) else {}
+
+        if entry is None:
+            return {
+                "ok": True,
+                "available": True,
+                "scope": "conversation",
+                "session_id": sid,
+                "session_name": sess_mark_obj.get("name") or sid,
+                "program": (room_sess_map.get(sid) or {}).get("program"),
+                "rev": rounds_rev,
+                "round_reads_since": since,
+                "tag_defs": tag_defs,
+                "unread_count": 0,
+                "items": [],
+            }
+
+        meta = self._overlay_live_meta(sid, entry["meta"])
+        sess_name = sess_mark_obj.get("name") or meta.get("display_name") or meta.get("title") or sid
+        prog = meta.get("program")
+        rt = meta.get("runtime") or "claude"
+        items_out: list[dict[str, Any]] = []
+        unread_count = 0
+
+        for turn in entry["turns"]:
+            subj = turn.get("subject")
+            role = str(turn.get("role") or "assistant")
+            text = str(turn.get("text") or "")
+            has_prose = bool(text.strip()) and role in ("user", "assistant")
+            tm = turn_marks.get(subj) if subj else None
+            ti = ti_items.get(subj) if subj else None
+            starred = bool((tm and tm.get("starred")) or (ti and ti.get("starred")))
+            note_text = str(ti.get("note") or "") if ti else ""
+            tags = list(tm.get("tags") or []) if (tm and tm.get("tags")) else (list(ti.get("tags") or []) if ti else [])
+            if not has_prose and not starred and not note_text.strip() and not tags:
+                continue
+            ts_ms = int(turn.get("ts") or 0)
+            is_prose_round = bool(role == "assistant" and text.strip() and subj)
+            read_val: bool | None = None
+            if is_prose_round:
+                explicit_read = tm.get("read") if isinstance(tm, dict) else None
+                if isinstance(explicit_read, bool):
+                    read_val = explicit_read
+                else:
+                    time_s = float(ts_ms) / 1000.0
+                    read_val = not (isinstance(since, (int, float)) and time_s >= float(since))
+                if not read_val:
+                    unread_count += 1
+            head, tail = self._turn_preview(text)
+            items_out.append({
+                "subject": subj,
+                "session_id": sid,
+                "session_name": sess_name,
+                "program": prog,
+                "runtime": rt,
+                "role": role,
+                "seq": int(turn["seq"]),
+                "ts": ts_ms,
+                "excerpt": head,
+                "excerpt_tail": tail,
+                "read": read_val,
+                "starred": starred,
+                "note": note_text,
+                "noted_at": ti.get("noted_at") if ti else None,
+                "note_version": ti.get("note_version") if ti else None,
+                "tags": tags,
+                "set_at": ti.get("set_at") if ti else None,
+            })
+
+        return {
+            "ok": True,
+            "available": True,
+            "scope": "conversation",
+            "session_id": sid,
+            "session_name": sess_name,
+            "program": prog,
+            "rev": f"{entry['rev']}:{rounds_rev}",
+            "round_reads_since": since,
+            "tag_defs": tag_defs,
+            "unread_count": unread_count,
+            "items": items_out,
+        }
