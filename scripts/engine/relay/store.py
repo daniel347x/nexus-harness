@@ -2,7 +2,7 @@
 
 What a caller learns:
 
-- ``RelayStore(store, *, clock=time.time)``: the sole owner of ``relay_meta`` and the ten physical ``relay_*``
+- ``RelayStore(store, *, clock=time.time)``: the sole owner of ``relay_meta`` and the sixteen physical ``relay_*``
   tables. Every mutation runs inside ONE ``store.write("relay")`` transaction, emits its ``RELAY_KINDS`` fact in that
   same transaction and returns the written row as a plain ``dict``; a compare-and-set ``expected_version`` that does
   not match raises ``RelayConflict`` and the enclosing transaction rolls back wholly.
@@ -51,6 +51,7 @@ from .schema import (
     TEST_SCOPES,
     WORK_ORDER_STATUSES,
     canon_ap,
+    canon_handle as _handle,
     ensure,
     normalize_confidence,
     normalize_role,
@@ -59,6 +60,7 @@ from .schema import (
 )
 
 MIGRATED_KEY = "migrated_at"
+_UNSET = object()
 
 
 class RelayError(StoreError):
@@ -98,7 +100,10 @@ class RelayOwnerAlive(RelayError):
 
 
 def _dump(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError) as error:
+        raise RelayInvalidRecord(f"value is not finite JSON: {error}") from None
 
 
 def _text(value: Any, what: str, *, optional: bool = False) -> str | None:
@@ -148,14 +153,175 @@ def _session_set(session_id: Any, own_sessions: Any) -> list[str]:
     return ordered
 
 
+def _integer(value: Any, what: str, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise RelayInvalidRecord(f"{what} is a whole number >= {minimum}, not {value!r}")
+    return value
+
+
+def _done_when(value: Any) -> list:
+    """Validate both legacy string items and the live typed acceptance item grammar."""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise RelayInvalidRecord("done_when must be a list")
+    result = []
+    for item in value:
+        if isinstance(item, str):
+            result.append(item)
+            continue
+        if not isinstance(item, Mapping):
+            raise RelayInvalidRecord("done_when items must be strings or typed objects")
+        kind = _enum(item.get("kind"), "done_when kind", ("test", "check", "review"))
+        _text(item.get("id"), "done_when id")
+        allowed = {"id", "kind", "text"} if kind == "review" else {"id", "kind", "run", "expect"}
+        if set(item) - allowed:
+            raise RelayInvalidRecord("done_when contains unknown keys")
+        if kind == "review":
+            _text(item.get("text"), "done_when text")
+        else:
+            _text(item.get("run"), "done_when run")
+            expect = item.get("expect")
+            if not isinstance(expect, Mapping) or not expect or set(expect) - {
+                "exit", "stdout_contains", "stdout_equals"
+            }:
+                raise RelayInvalidRecord("done_when expect has invalid keys or type")
+            for key, val in expect.items():
+                if key == "exit":
+                    if isinstance(val, bool) or not isinstance(val, int):
+                        raise RelayInvalidRecord("done_when expect exit must be an integer")
+                elif not isinstance(val, str):
+                    raise RelayInvalidRecord(f"done_when expect {key} must be a string")
+        result.append(dict(item))
+    _dump(result)
+    return result
+
+
+def _decoded(row: Mapping[str, Any]) -> dict:
+    """Keep stored columns backward compatible while exposing whole-value typed JSON fields."""
+    result = dict(row)
+    for key, value in row.items():
+        if key.endswith("_json"):
+            result[key[:-5]] = json.loads(value) if value is not None else None
+    return result
+
+
+# Only private SQL construction helpers use table/column identifiers. Public methods below accept typed values,
+# never SQL, table names, a caller-supplied transaction, or arbitrary column names.
+def _insert(tx, table: str, row: Mapping[str, Any], *, keys: Sequence[str] = ()) -> None:
+    columns = tuple(row)
+    sql = f"INSERT INTO {table}({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})"
+    if keys:
+        updates = [f"{column}=excluded.{column}" for column in columns if column not in keys]
+        sql += f" ON CONFLICT({', '.join(keys)}) DO UPDATE SET " + ", ".join(updates)
+    tx.execute(sql, tuple(row.values()))
+
+
+def _update(tx, table: str, keys: Mapping[str, Any], values: Mapping[str, Any], *, version: bool = False) -> None:
+    sets = [f"{key} = ?" for key in values]
+    if version:
+        sets.append("version = version + 1")
+    if sets:
+        tx.execute(f"UPDATE {table} SET {', '.join(sets)} WHERE "
+                   + " AND ".join(f"{key} = ?" for key in keys), (*values.values(), *keys.values()))
+
+
+_HANDLE_COLUMNS = frozenset({
+    "socket_ap", "evidence_home_ap", "prescreen_ap", "prescreen_open_handle", "report_ap", "report_detail_ap",
+    "interim_report_ap", "audit_finder_socket_ap", "audit_adjudicator_socket_ap", "audit_verdict_socket_ap",
+    "audit_deferred_report_ap", "audit_superseded_by_ap", "audit_covered_by_report_ap", "reopened_check_ap",
+    "application_ap", "check_ap",
+})
+_BOOL_COLUMNS = frozenset({
+    "cancel_requested", "clean", "overlap_enabled", "round_mode", "piece_check_armed", "audit_deferred_flag",
+    "audit_finder_slot_done", "audit_adjudicator_slot_done", "audit_slots_filled", "audit_complete", "interim_consumed",
+    "first_input_retained", "credited", "has_series_result", "result_complete", "summary_written", "abandoned",
+    "active", "transitioned", "restarted", "followup_sent", "observation_published", "slot_filled", "step_up_pending",
+})
+_COUNTS = frozenset({"agent_index", "facts_calls", "evidence_bytes", "audit_work_order_count", "spills",
+                     "reopen_count", "size_calls", "size_land_by"})
+_ENUM_COLUMNS = {
+    ("relay_series", "state"): SERIES_STATES,
+    ("relay_series", "plan_push"): ("required", "none"),
+    ("relay_series", "lump_mode"): ("first", "second"),
+    ("relay_series", "audit_status"): ("none", "running", "deferred", "GO", "AMEND", "NO-GO"),
+    ("relay_series", "audit_confidence"): CONFIDENCES,
+    ("relay_series", "audit_partial_role"): AUDIT_ROLES,
+    ("relay_series", "closing_code"): OUTCOME_CODES,
+    ("relay_legs", "phase"): LEG_PHASES,
+    ("relay_legs", "status"): LEG_STATUSES,
+    ("relay_legs", "back_phase"): ("prepared", "waiting", "refused", "landed"),
+    ("relay_piece_checks", "phase"): CHECK_PHASES,
+    ("relay_piece_checks", "kind"): ("build", "repair"),
+    ("relay_piece_checks", "verdict"): CHECK_VERDICTS,
+    ("relay_piece_checks", "action"): ("release", "reopen", "escalate", "not_applied"),
+    ("relay_audits", "slot_phase"): ("prepared", "starting", "refused", "running", "done"),
+    ("relay_evaluations", "status"): ("pending", "completed", "abandoned"),
+    ("relay_evaluations", "result_action"): ("continue", "step_up", "back", "stop"),
+}
+
+
+def _fields(table: str, fields: Mapping[str, Any]) -> dict:
+    """Prepare the explicit fields of a domain method; omitted and explicit NULL remain distinct."""
+    values = {}
+    for key, value in fields.items():
+        if value is _UNSET:
+            continue
+        if value is not None:
+            if key in _HANDLE_COLUMNS:
+                value = _handle(value)
+            elif key.endswith("_ap"):
+                value = canon_ap(value)
+            elif key == "role":
+                value = normalize_role(value)
+            elif (table, key) in _ENUM_COLUMNS:
+                allowed = _ENUM_COLUMNS[(table, key)]
+                if isinstance(value, bool) or value not in allowed:
+                    raise RelayInvalidRecord(f"{key} has invalid value {value!r}")
+            elif key in _BOOL_COLUMNS:
+                if not isinstance(value, (bool, int)) or value not in (True, False, 0, 1):
+                    raise RelayInvalidRecord(f"{key} must be a boolean")
+                value = int(value)
+            elif key in _COUNTS:
+                value = _integer(value, key)
+            elif key in ("series_num", "leg_cap", "check_num", "evaluation_num", "leg_num", "owner_pid"):
+                value = _integer(value, key, 1)
+            elif key in ("last_wait_code", "exit_code", "code"):
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise RelayInvalidRecord(f"{key} must be an integer")
+            elif key.endswith("_json"):
+                value = _dump(value)
+            elif (key.endswith("_at") and key != "facts_refreshed_at") or key == "unknown_since":
+                value = _epoch(value, key)
+            elif key in ("stall_minutes", "unknown_minutes"):
+                value = _epoch(value, key)
+                if value <= 0:
+                    raise RelayInvalidRecord(f"{key} must be positive")
+            elif key in ("landing_stop", "stop_landing_stop"):
+                value = _enum(value, key, OUTCOME_LANDING_STOPS)
+            elif key in ("ledger_status", "git_status", "receipts_status", "stall_status",
+                         "initial_git_status", "acceptance_baseline_status"):
+                value = _enum(value, key, ("available", "unknown", "n/a"))
+            elif key in ("branch", "base_sha", "head_sha"):
+                value = _text(value, key)
+            elif key in ("owner_start", "facts_refreshed_at") and not isinstance(value, str):
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                    raise RelayInvalidRecord(f"{key} must be text or a finite number")
+                value = str(value)
+            elif not isinstance(value, str):
+                raise RelayInvalidRecord(f"{key} must be text")
+        values[key] = value
+    return values
+
+
 # @beacon[
 #   id=engine-relay@RelayStore,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Sole CAS SQLite writer for all 10 relay_* tables under Store.MODULES "relay", with proc_witness owner_boot_id liveness, finish/resume/interim_return transitions, and one-way renderers.,
+#   comment=Sole typed CAS writer for 16 relay tables with owner and recovery transitions, atomic landing and UPSERT-only resume with retired pieces, and O(1) 1-CTE snapshots; whole-value evidence fields never become opaque state.,
 # ]
 class RelayStore:
-    """Sole CAS writer for the ten physical ``relay_*`` tables under ``Store.MODULES``'s ``"relay"`` module."""
+    """Sole typed CAS writer and batched snapshot reader for all sixteen physical relay domain tables."""
 
     MIGRATED_KEY = MIGRATED_KEY
 
@@ -228,6 +394,145 @@ class RelayStore:
             "SELECT * FROM relay_audits WHERE series_ap = ? ORDER BY started_at, audit_id", (canon_ap(series_ap),))]
 
     @staticmethod
+    def _list_rows(store, table, series_ap, *, order, filters=None, limit=None) -> list[dict]:
+        keys = {"series_ap": canon_ap(series_ap)}
+        keys.update({key: value for key, value in (filters or {}).items() if value is not None})
+        sql = f"SELECT * FROM {table} WHERE " + " AND ".join(f"{key} = ?" for key in keys)
+        sql += f" ORDER BY {order}"
+        args = list(keys.values())
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(_integer(limit, "limit", 1))
+        return [_decoded(dict(row)) for row in store.read(sql, args)]
+
+    @staticmethod
+    def list_standing_lines(store, series_ap) -> list[dict]:
+        return RelayStore._list_rows(store, "relay_standing_lines", series_ap, order="ordinal, line_id")
+
+    @staticmethod
+    def list_pieces(store, series_ap) -> list[dict]:
+        """All plan rows, including retired historical pieces; scheduling owns its active-plan filter."""
+        return RelayStore._list_rows(store, "relay_pieces", series_ap, order="ordinal, piece_id")
+
+    @staticmethod
+    def list_leg_attempts(store, series_ap, *, leg_num=None) -> list[dict]:
+        return RelayStore._list_rows(store, "relay_leg_attempts", series_ap, order="leg_num, attempt_num",
+                                     filters={"leg_num": leg_num})
+
+    @staticmethod
+    def list_unstarted_legs(store, series_ap) -> list[dict]:
+        return RelayStore._list_rows(store, "relay_unstarted_legs", series_ap, order="seq")
+
+    @staticmethod
+    def list_handups(store, series_ap, *, leg_num=None) -> list[dict]:
+        items = RelayStore._list_rows(store, "relay_leg_handups", series_ap, order="leg_num, attempt",
+                                      filters={"leg_num": leg_num})
+        refs = RelayStore._list_rows(store, "relay_leg_refs", series_ap, order="leg_num, attempt, seq",
+                                     filters={"leg_num": leg_num})
+        by_handup = {}
+        for ref in refs:
+            by_handup.setdefault((ref["leg_num"], ref["attempt"]), []).append(ref)
+        for item in items:
+            item["refs"] = by_handup.get((item["leg_num"], item["attempt"]), [])
+        return items
+
+    @staticmethod
+    def list_evaluations(store, series_ap, *, leg_num=None) -> list[dict]:
+        return RelayStore._list_rows(store, "relay_evaluations", series_ap, order="leg_num, evaluation_num",
+                                     filters={"leg_num": leg_num})
+
+    @staticmethod
+    def get_piece_check_phase(store, series_ap) -> dict | None:
+        rows = RelayStore._list_rows(store, "relay_piece_check_phases", series_ap, order="series_ap")
+        return rows[0] if rows else None
+
+    @staticmethod
+    def list_piece_checks(store, series_ap, *, piece_id=None, leg_num=None) -> list[dict]:
+        return RelayStore._list_rows(store, "relay_piece_checks", series_ap, order="opened_at, check_id",
+                                     filters={"piece_id": piece_id, "leg_num": leg_num})
+
+    @staticmethod
+    def list_work_order_items(store, series_ap, *, audit_id=None) -> list[dict]:
+        return RelayStore._list_rows(store, "relay_work_order_items", series_ap, order="audit_id, item_id",
+                                     filters={"audit_id": audit_id})
+
+    @staticmethod
+    def list_test_runs(store, series_ap, *, leg_num=None, scope_kind=None, limit=20) -> list[dict]:
+        if scope_kind is not None:
+            _enum(scope_kind, "scope_kind", TEST_SCOPES)
+        return RelayStore._list_rows(store, "relay_test_runs", series_ap, order="recorded_at DESC, run_id",
+                                     filters={"leg_num": leg_num, "scope_kind": scope_kind}, limit=limit)
+
+    @staticmethod
+    def list_acceptance_recordings(store, series_ap) -> list[dict]:
+        rows = RelayStore._list_rows(store, "relay_acceptance_recordings", series_ap, order="seq")
+        for row in rows:
+            def digest(value):
+                return value.get("sha256") if isinstance(value, dict) else value
+            row["path_changes"] = [{"path": path, "old_sha256": digest(row["before"].get(path)),
+                                    "new_sha256": digest(row["after"].get(path))} for path in row["paths"]]
+        return rows
+
+    @staticmethod
+    def list_series_orders(store, series_ap, *, order_kind=None, leg_num=None) -> list[dict]:
+        return RelayStore._list_rows(store, "relay_series_orders", series_ap, order="seq",
+                                     filters={"order_kind": order_kind, "leg_num": leg_num})
+
+    # @beacon[
+    #   id=engine-relay@RelayStore.load_series_snapshot,
+    #   slice_labels=opc-relay-series,opc-engine,
+    #   kind=ast,
+    #   comment=Read all 16 typed relay tables in one consistent snapshot with one depth-bounded recursive lump walk and one batched SELECT per table; statement count never scales with rows or chain length.,
+    # ]
+    @staticmethod
+    def load_series_snapshot(store, series_ap, *, include_lumped=False) -> dict:
+        """One consistent graph, one recursive lump walk and one batched SELECT per physical domain table."""
+        series = canon_ap(series_ap)
+        tables = {
+            "series_rows": ("relay_series", "series_ap"),
+            "standing_lines": ("relay_standing_lines", "ordinal, line_id"),
+            "pieces": ("relay_pieces", "ordinal, piece_id"),
+            "legs": ("relay_legs", "leg_num"),
+            "leg_attempts": ("relay_leg_attempts", "leg_num, attempt_num"),
+            "unstarted_legs": ("relay_unstarted_legs", "seq"),
+            "handups": ("relay_leg_handups", "leg_num, attempt"),
+            "leg_refs": ("relay_leg_refs", "leg_num, attempt, seq"),
+            "evaluations": ("relay_evaluations", "leg_num, evaluation_num"),
+            "piece_check_phases": ("relay_piece_check_phases", "series_ap"),
+            "piece_checks": ("relay_piece_checks", "opened_at, check_id"),
+            "audits": ("relay_audits", "started_at, audit_id"),
+            "work_order_items": ("relay_work_order_items", "audit_id, item_id"),
+            "test_runs": ("relay_test_runs", "recorded_at, run_id"),
+            "acceptance_recordings": ("relay_acceptance_recordings", "seq"),
+            "series_orders": ("relay_series_orders", "seq"),
+        }
+        with store.read_snapshot() as snapshot:
+            ancestors = snapshot.read(
+                "WITH RECURSIVE chain(series_ap, lump_with_ap, depth) AS ("
+                "SELECT series_ap, lump_with_ap, 0 FROM relay_series WHERE series_ap = ? UNION ALL "
+                "SELECT s.series_ap, s.lump_with_ap, chain.depth + 1 FROM relay_series s JOIN chain "
+                "ON s.series_ap = chain.lump_with_ap WHERE ? AND chain.depth < 32) "
+                "SELECT series_ap FROM chain ORDER BY depth DESC", (series, int(bool(include_lumped))))
+            aps = list(dict.fromkeys(row["series_ap"] for row in ancestors))
+            # Keep the same fixed query count even for an absent series.
+            placeholders = ", ".join("?" for _ in aps) or "NULL"
+            result = {"series_aps": aps}
+            for key, (table, order) in tables.items():
+                result[key] = [_decoded(dict(row)) for row in snapshot.read(
+                    f"SELECT * FROM {table} WHERE series_ap IN ({placeholders}) ORDER BY series_ap, {order}", aps)]
+        roots = {row["series_ap"]: row for row in result["series_rows"]}
+        result["series_rows"] = [roots[ap] for ap in aps]
+        result["series"] = roots.get(series)
+        grouped = {}
+        for ref in result["leg_refs"]:
+            grouped.setdefault((ref["series_ap"], ref["leg_num"], ref["attempt"]), []).append(ref)
+        for handup in result["handups"]:
+            handup["refs"] = grouped.get((handup["series_ap"], handup["leg_num"], handup["attempt"]), [])
+        result["piece_check_phase"] = next((row for row in result["piece_check_phases"]
+                                            if row["series_ap"] == series), None)
+        return result
+
+    @staticmethod
     def owner_is_alive(row: Mapping[str, Any] | None, *, current_boot_id: str | None = None) -> bool:
         """Whether a series row's recorded owner is that same live process now (a migrated row with no boot id: no)."""
         if row is None:
@@ -257,30 +562,37 @@ class RelayStore:
 
     def create_series(self, series_ap: str, *, program_ap: str, standing_prompt_ap: str,
                       standing_prompt_sha256: str, worktree_path: str, scratch_path: str | None = None,
-                      branch: str, base_sha: str, head_sha: str, unit_ap: str | None = None,
+                      branch: str | None = None, base_sha: str | None = None, head_sha: str | None = None,
+                      unit_ap: str | None = None,
                       lump_with_ap: str | None = None, record_format: int = 3, state: str = "running",
                       owner_pid: int | None = None, owner_start: str | None = None,
                       owner_boot_id: str | None = None, evidence_home_ap: str | None = None,
                       config: Mapping[str, Any] | None = None, standing_lines: Sequence[Mapping[str, Any]] = (),
-                      pieces: Sequence[Mapping[str, Any]] = (), started_at: float | None = None) -> dict:
-        """One series root with its standing lines and its piece plan, in ONE transaction."""
+                      pieces: Sequence[Mapping[str, Any]] = (), started_at: float | None = None,
+                      series_num: int = 1, clause_ap: str | None = None, first_header=None,
+                      credited_head_sha: str | None = None, plan_series=None, options=None, cast=None,
+                      audit_sockets=None, piece_check=None, initial_git=None, acceptance_baseline=None,
+                      acceptance_recordings=(), initial_leg=None) -> dict:
+        """Commit a root, its typed configuration, plan, acceptance recordings and initial leg in one transaction."""
         self.require_migrated(self.store)
         series = canon_ap(series_ap)
         program = canon_ap(program_ap)
         prompt_ap = canon_ap(standing_prompt_ap)
-        unit = canon_ap(unit_ap) if unit_ap is not None else None
+        unit = _text(unit_ap, "unit_ap").strip() if unit_ap is not None else None
         lump = canon_ap(lump_with_ap) if lump_with_ap is not None else None
-        home = canon_ap(evidence_home_ap) if evidence_home_ap is not None else None
+        home = _handle(evidence_home_ap) if evidence_home_ap is not None else None
         if isinstance(record_format, bool) or record_format not in RECORD_FORMATS:
             raise RelayInvalidRecord(f"record_format is one of {', '.join(map(str, RECORD_FORMATS))}, "
                                      f"not {record_format!r}")
         state = _enum(state, "state", SERIES_STATES)
         digest = _text(standing_prompt_sha256, "standing_prompt_sha256")
         worktree = _text(worktree_path, "worktree_path")
-        scratch = _text(scratch_path, "scratch_path") if scratch_path is not None else None
-        branch = _text(branch, "branch")
-        base = _text(base_sha, "base_sha")
-        head = _text(head_sha, "head_sha")
+        if scratch_path is not None and not isinstance(scratch_path, str):
+            raise RelayInvalidRecord("scratch_path must be a string or null")
+        scratch = scratch_path
+        branch = _text(branch, "branch", optional=True)
+        base = _text(base_sha, "base_sha", optional=True)
+        head = _text(head_sha, "head_sha", optional=True)
         if owner_start is not None:
             owner_start = str(owner_start)
         owner_pid = None if owner_pid is None else int(owner_pid)
@@ -291,29 +603,37 @@ class RelayStore:
             raise RelayInvalidRecord(f"config is JSON-serializable ({error})") from None
         lines = [self._standing_line_row(index, line) for index, line in enumerate(standing_lines, 1)]
         plan = [self._piece_row(index, piece) for index, piece in enumerate(pieces, 1)]
+        extra = self._creation_fields(series_num=series_num, clause_ap=clause_ap, first_header=first_header,
+                                      credited_head_sha=credited_head_sha, plan_series=plan_series, options=options,
+                                      cast=cast, audit_sockets=audit_sockets, piece_check=piece_check,
+                                      initial_git=initial_git, acceptance_baseline=acceptance_baseline)
+        if scratch_path is not None:
+            extra["scratch_path"] = scratch
+        recordings = [self._acceptance_row(item, start) for item in acceptance_recordings]
+        leg = self._initial_leg_row(initial_leg, start) if initial_leg is not None else None
         with self.store.write("relay") as tx:
             if self.store.read("SELECT 1 FROM relay_series WHERE series_ap = ?", (series,)):
                 raise RelayConflict(f"series {series} already exists")
-            tx.execute(
-                "INSERT INTO relay_series(series_ap, program_ap, unit_ap, standing_prompt_ap, standing_prompt_sha256, "
-                "worktree_path, scratch_path, branch, base_sha, head_sha, lump_with_ap, record_format, state, "
-                "owner_pid, owner_start, owner_boot_id, evidence_home_ap, config_json, started_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (series, program, unit, prompt_ap, digest, worktree, scratch, branch, base, head, lump,
-                 int(record_format), state, owner_pid, owner_start, owner_boot_id, home, config_json, start, start))
+            if lump is not None and not self.get_series(self.store, lump):
+                raise RelayInvalidRecord(f"lumped prior series {lump} does not exist")
+            _insert(tx, "relay_series", {
+                "series_ap": series, "program_ap": program, "unit_ap": unit, "standing_prompt_ap": prompt_ap,
+                "standing_prompt_sha256": digest, "worktree_path": worktree, "scratch_path": scratch,
+                "branch": branch, "base_sha": base, "head_sha": head, "lump_with_ap": lump,
+                "record_format": record_format, "state": state, "owner_pid": owner_pid, "owner_start": owner_start,
+                "owner_boot_id": owner_boot_id, "evidence_home_ap": home, "config_json": config_json,
+                "started_at": start, "updated_at": start, **extra})
             for line in lines:
                 tx.execute(
                     "INSERT INTO relay_standing_lines(series_ap, line_id, ordinal, binding, text, active) "
                     "VALUES (?,?,?,?,?,?)",
                     (series, line["line_id"], line["ordinal"], line["binding"], line["text"], line["active"]))
             for piece in plan:
-                tx.execute(
-                    "INSERT INTO relay_pieces(series_ap, piece_id, ordinal, risk, route, check_policy, "
-                    "depends_on_json, done_when_json, state, spills, step_up_pending, step_up_reason, reopen_count) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (series, piece["piece_id"], piece["ordinal"], piece["risk"], piece["route"],
-                     piece["check_policy"], _dump(piece["depends_on"]), _dump(piece["done_when"]), piece["state"],
-                     0, 0, None, 0))
+                _insert(tx, "relay_pieces", {"series_ap": series, **self._piece_columns(piece)})
+            for seq, recording in enumerate(recordings, 1):
+                _insert(tx, "relay_acceptance_recordings", {"series_ap": series, "seq": seq, **recording})
+            if leg is not None:
+                _insert(tx, "relay_legs", {"series_ap": series, **leg})
             tx.event("relay.series_changed", at=start, program=program, subject=series, state=state)
             return self._series_row(series)
 
@@ -332,7 +652,7 @@ class RelayStore:
         detail = None if outcome_detail is None else str(outcome_detail)
         landing = None if outcome_landing_stop is None else _enum(
             outcome_landing_stop, "outcome_landing_stop", OUTCOME_LANDING_STOPS)
-        report = canon_ap(report_ap) if report_ap is not None else None
+        report = _handle(report_ap) if report_ap is not None else None
         now = _epoch(finished_at, "finished_at") if finished_at is not None else self.clock()
         with self.store.write("relay") as tx:
             row = self._series_row(series)
@@ -351,7 +671,7 @@ class RelayStore:
     def resume_series(self, series_ap: str, *, state: str = "running", owner_pid: int | None = None,
                       owner_start: str | None = None, owner_boot_id: str | None = None,
                       head_sha: str | None = None, now: float | None = None,
-                      expected_version: int | None = None) -> dict:
+                      expected_version: int | None = None, ruling_ap=_UNSET) -> dict:
         """Clear the terminal fields, keep ``finished_at`` as the prior stop, and install the new owner."""
         self.require_migrated(self.store)
         series = canon_ap(series_ap)
@@ -367,9 +687,13 @@ class RelayStore:
             tx.execute(
                 "UPDATE relay_series SET state = ?, outcome_code = NULL, outcome_reason = NULL, "
                 "outcome_detail = NULL, outcome_landing_stop = NULL, report_ap = NULL, report_error = NULL, "
+                "step_up_unavailable_detail = NULL, step_up_unavailable_agents_json = NULL, cancel_requested = 0, "
                 "stop_reason = NULL, owner_pid = ?, owner_start = ?, owner_boot_id = ?, "
                 "head_sha = COALESCE(?, head_sha), updated_at = ?, version = version + 1 WHERE series_ap = ?",
                 (state, pid, owner_start, owner_boot_id, head, stamp, series))
+            if ruling_ap is not _UNSET:
+                _update(tx, "relay_series", {"series_ap": series},
+                        {"ruling_ap": canon_ap(ruling_ap) if ruling_ap is not None else None})
             tx.event("relay.series_changed", at=stamp, program=row["program_ap"], subject=series, state=state,
                      resumed=True)
             return self._series_row(series)
@@ -381,7 +705,7 @@ class RelayStore:
         self.require_migrated(self.store)
         series = canon_ap(series_ap)
         why = _text(reason, "reason")
-        report = canon_ap(report_ap) if report_ap is not None else None
+        report = _handle(report_ap) if report_ap is not None else None
         stamp = self.clock() if now is None else _epoch(now, "now")
         with self.store.write("relay") as tx:
             row = self._series_row(series)
@@ -409,6 +733,127 @@ class RelayStore:
             tx.event("relay.series_changed", at=stamp, program=row["program_ap"], subject=series,
                      interim_consumed=True)
             return self._series_row(series)
+
+    # ------------------------------------------------------------------ typed series ownership and recovery
+
+    def claim_owner(self, series_ap, *, owner_pid, owner_start, owner_boot_id, expected_version=None) -> dict:
+        self.require_migrated(self.store)
+        series = canon_ap(series_ap)
+        values = _fields("relay_series", {"owner_pid": owner_pid, "owner_start": str(owner_start),
+                                          "owner_boot_id": _text(owner_boot_id, "owner_boot_id")})
+        with self.store.write("relay") as tx:
+            row = self._series_row(series)
+            self._check_version(row, expected_version, "series")
+            same = all(str(row[key]) == str(values[key]) for key in values)
+            if not same and self.owner_is_alive(row):
+                raise RelayOwnerAlive(f"series {series} is owned by another live process")
+            stamp = self.clock()
+            self._change(tx, "relay_series", series, {}, {**values, "updated_at": stamp}, stamp)
+            return self._series_row(series)
+
+    def release_owner(self, series_ap, *, expected_version=None) -> dict:
+        return self._mutate("relay_series", series_ap, {
+            "owner_pid": None, "owner_start": None, "owner_boot_id": None}, expected_version=expected_version)
+
+    def request_cancel(self, series_ap, *, now=None, expected_version=None) -> dict:
+        return self._mutate("relay_series", series_ap, {"cancel_requested": True},
+                            expected_version=expected_version, now=now)
+
+    def update_cast(self, series_ap, *, step_down=_UNSET, step_up=_UNSET, piece_check=_UNSET,
+                    implementer=_UNSET, finder=_UNSET, adjudicator=_UNSET, now=None, expected_version=None) -> dict:
+        cast = {name: value for name, value in (
+            ("step_down", step_down), ("step_up", step_up), ("piece_check", piece_check), ("implementer", implementer),
+            ("finder", finder), ("adjudicator", adjudicator)) if value is not _UNSET}
+        # _cast_fields has already encoded its whole-value JSON columns.
+        return self._series_prepared(series_ap, self._cast_fields(cast), now=now, expected_version=expected_version)
+
+    def update_series(self, series_ap, *, state=_UNSET, stop_reason=_UNSET, head_sha=_UNSET,
+                      credited_head_sha=_UNSET, ruling_ap=_UNSET, clean=_UNSET, series_result=_UNSET,
+                      evidence_home_ap=_UNSET, report_ap=_UNSET, report_error=_UNSET, report_key=_UNSET,
+                      report_artifact_path=_UNSET, report_artifact_sha256=_UNSET, report_detail_ap=_UNSET,
+                      series_git_diff_stat=_UNSET, series_git_files=_UNSET, now=None, expected_version=None) -> dict:
+        values = self._arguments(locals(), json_fields=("series_git_files",))
+        return self._mutate("relay_series", series_ap, values, now=now, expected_version=expected_version)
+
+    def begin_close(self, series_ap, *, code, reason, detail="", now=None, expected_version=None) -> dict:
+        if isinstance(code, bool) or code not in OUTCOME_CODES:
+            raise RelayInvalidRecord("closing code must be 0, 1 or 3")
+        return self._mutate("relay_series", series_ap, {
+            "closing_code": code, "closing_reason": _text(reason, "reason"), "closing_detail": detail},
+            now=now, expected_version=expected_version)
+
+    def set_prescreen_pending(self, series_ap, *, run_id, at=None, expected_version=None) -> dict:
+        stamp = self.clock() if at is None else _epoch(at, "at")
+        return self._mutate("relay_series", series_ap, {
+            "prescreen_pending_run_id": _text(run_id, "run_id"), "prescreen_pending_at": stamp},
+            now=stamp, expected_version=expected_version)
+
+    def record_prescreen(self, series_ap, *, prescreen_ap, open_handle=_UNSET, base_sha=None, head_sha=None,
+                         artifact_path=None, artifact_sha256=None, summary=None, clean=None,
+                         now=None, expected_version=None) -> dict:
+        return self._mutate("relay_series", series_ap, {
+            "prescreen_ap": prescreen_ap, "prescreen_open_handle": open_handle, "prescreen_base_sha": base_sha,
+            "prescreen_head_sha": head_sha, "prescreen_artifact_path": artifact_path,
+            "prescreen_artifact_sha256": artifact_sha256, "prescreen_summary_json": summary,
+            "prescreen_pending_run_id": None, "prescreen_pending_at": None,
+            "clean": clean if clean is not None else _UNSET}, now=now, expected_version=expected_version)
+
+    def update_series_audit(self, series_ap, *, audit_status=_UNSET, audit_confidence=_UNSET,
+                            audit_verdict_socket_ap=_UNSET, audit_work_order_count=_UNSET,
+                            audit_finder_slot_after=_UNSET, audit_finder_slot_done=_UNSET,
+                            audit_adjudicator_slot_after=_UNSET, audit_adjudicator_slot_done=_UNSET,
+                            audit_slots_filled=_UNSET, audit_partial_role=_UNSET, audit_complete=_UNSET,
+                            audit_deferred_flag=_UNSET, audit_deferred_report_ap=_UNSET,
+                            audit_superseded_by_ap=_UNSET, audit_covered_by_series_ap=_UNSET,
+                            audit_covered_by_report_ap=_UNSET, now=None, expected_version=None) -> dict:
+        return self._mutate("relay_series", series_ap, self._arguments(locals()),
+                            now=now, expected_version=expected_version)
+
+    def record_acceptance(self, series_ap, *, kind, paths, before=None, after=None, head_sha=None,
+                          ruling_ap=None, after_leg_num=None, after_evaluation_num=None,
+                          baseline_status="available", baseline_detail="", recorded_at=None,
+                          expected_version=None) -> dict:
+        self.require_migrated(self.store)
+        series = canon_ap(series_ap)
+        stamp = self.clock() if recorded_at is None else _epoch(recorded_at, "recorded_at")
+        recording = self._acceptance_row({
+            "kind": kind, "paths": paths, "before": before, "after": after, "head_sha": head_sha,
+            "ruling_ap": ruling_ap, "after_leg_num": after_leg_num, "after_evaluation_num": after_evaluation_num}, stamp)
+        baseline = _fields("relay_series", {"acceptance_baseline_status": baseline_status,
+                                            "acceptance_baseline_detail": baseline_detail,
+                                            "acceptance_baseline_json": json.loads(recording["after_json"])})
+        with self.store.write("relay") as tx:
+            self._check_version(self._series_row(series), expected_version, "series")
+            seq = self._append_recording(tx, series, recording)
+            self._change(tx, "relay_series", series, {}, {**baseline, "updated_at": stamp}, stamp)
+            return self._domain_row("relay_acceptance_recordings", series, {"seq": seq})
+
+    def append_series_order(self, series_ap, *, order_kind, piece_id=None, leg_num=None, ruling_ap=None,
+                            check_ap=None, code=None, reason=None, status=None, flag_id=None,
+                            landing_stop=None, data=None, step_up=None, detail="", recorded_at=None) -> dict:
+        self.require_migrated(self.store)
+        series = canon_ap(series_ap)
+        stamp = self.clock() if recorded_at is None else _epoch(recorded_at, "recorded_at")
+        order = self._order_row({
+            "order_kind": order_kind, "piece_id": piece_id, "leg_num": leg_num, "ruling_ap": ruling_ap,
+            "check_ap": check_ap, "code": code, "reason": reason, "status": status, "flag_id": flag_id,
+            "landing_stop": landing_stop, "data": data, "step_up": step_up, "detail": detail}, stamp)
+        with self.store.write("relay") as tx:
+            self._series_row(series)
+            seq = self._append_order(tx, series, order)
+            self._change(tx, "relay_series", series, {}, {"updated_at": stamp}, stamp)
+            return self._domain_row("relay_series_orders", series, {"seq": seq})
+
+    def replace_leg_flags(self, series_ap, leg_num, flags, *, now=None) -> list[dict]:
+        self.require_migrated(self.store)
+        series = canon_ap(series_ap)
+        stamp = self.clock() if now is None else _epoch(now, "now")
+        orders = [self._order_row({**flag, "order_kind": "flag", "leg_num": leg_num}, stamp) for flag in flags]
+        with self.store.write("relay") as tx:
+            self._leg_row(series, leg_num)
+            self._replace_flags(tx, series, leg_num, orders)
+            self._change(tx, "relay_series", series, {}, {"updated_at": stamp}, stamp)
+            return self.list_series_orders(self.store, series, order_kind="flag", leg_num=leg_num)
 
     # ------------------------------------------------------------------ pieces
 
@@ -450,9 +895,10 @@ class RelayStore:
     # ------------------------------------------------------------------ legs and hand-ups
 
     def open_leg(self, series_ap: str, *, leg_num: int, phase: str = "build", role: str, socket_ap: str,
-                 session_id: str | None = None, own_sessions: Sequence[str] = (), agent: str,
-                 assigned_pieces: Sequence[str] = (), status: str = "running", base_sha: str,
-                 head_sha: str | None = None, started_at: float | None = None) -> dict:
+                 session_id: str | None = None, own_sessions: Sequence[str] = (), agent: str = "",
+                 assigned_pieces: Sequence[str] = (), status: str = "running", base_sha: str = "",
+                 head_sha: str | None = None, started_at: float | None = None,
+                 header=None, agent_list: Sequence[str] = ()) -> dict:
         """One leg, with every session it opened or adopted recorded in its own value-set column."""
         self.require_migrated(self.store)
         series = canon_ap(series_ap)
@@ -460,14 +906,14 @@ class RelayStore:
             raise RelayInvalidRecord(f"leg_num is a whole number >= 1, not {leg_num!r}")
         phase = _enum(phase, "phase", LEG_PHASES)
         normalized_role = normalize_role(role)
-        socket = canon_ap(socket_ap)
+        socket = _handle(socket_ap)
         if session_id is not None:
             session_id = _text(session_id, "session_id")
         sessions = _session_set(session_id, own_sessions)
-        who = _text(agent, "agent")
+        who = "" if agent == "" and status == "prepared" else _text(agent, "agent")
         pieces = _strings(assigned_pieces, "assigned_pieces")
         status = _enum(status, "status", LEG_STATUSES)
-        base = _text(base_sha, "base_sha")
+        base = base_sha if base_sha == "" else _text(base_sha, "base_sha")
         head = None if head_sha is None else _text(head_sha, "head_sha")
         start = self.clock() if started_at is None else _epoch(started_at, "started_at")
         with self.store.write("relay") as tx:
@@ -476,10 +922,11 @@ class RelayStore:
                 raise RelayConflict(f"leg {leg_num} of series {series} already exists")
             tx.execute(
                 "INSERT INTO relay_legs(series_ap, leg_num, phase, role, socket_ap, session_id, own_sessions_json, "
-                "agent, assigned_pieces_json, status, base_sha, head_sha, started_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "agent, assigned_pieces_json, status, base_sha, head_sha, started_at, header_json, agent_list_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (series, leg_num, phase, normalized_role, socket, session_id, _dump(sessions), who,
-                 _dump(pieces), status, base, head, start))
+                 _dump(pieces), status, base, head, start, _dump(header) if header is not None else None,
+                 _dump(_strings(agent_list, "agent_list"))))
             tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (start, series))
             tx.event("relay.leg_changed", at=start, program=row["program_ap"], subject=series, leg_num=leg_num,
                      status=status)
@@ -487,37 +934,47 @@ class RelayStore:
 
     def update_leg(self, series_ap: str, leg_num: int, *, status: str | None = None, session_id: str | None = None,
                    own_sessions: Sequence[str] | None = None, head_sha: str | None = None,
-                   ended_at: float | None = None, expected_version: int | None = None) -> dict:
-        """One leg's status, its newly seen sessions and its head, compare-and-set on the leg's version."""
+                   ended_at: float | None = None, expected_version: int | None = None,
+                   phase=_UNSET, role=_UNSET, agent=_UNSET, assigned_pieces=_UNSET, header=_UNSET,
+                   agent_list=_UNSET, agent_index=_UNSET, start_error=_UNSET, unknown_since=_UNSET,
+                   last_wait_code=_UNSET, last_wait_text=_UNSET, stall_status=_UNSET, stall_detail=_UNSET,
+                   stall_value=_UNSET, first_input_session=_UNSET, first_input_answer=_UNSET,
+                   first_input_witness=_UNSET, first_input_retained=_UNSET, first_input_at=_UNSET,
+                   back_check=_UNSET, back_reason=_UNSET, back_message=_UNSET, back_phase=_UNSET, back_scope=_UNSET,
+                   back_counts=_UNSET, credited=_UNSET, landing_override=_UNSET, landing_stop=_UNSET,
+                   has_series_result=_UNSET, series_result=_UNSET, destructive_ruling=_UNSET,
+                   resumed_after=_UNSET, raw_addendum=_UNSET, checks=_UNSET, observation_flags=_UNSET,
+                   switches=_UNSET, git_diff_stat=_UNSET, git_files=_UNSET, git_acceptance=_UNSET,
+                   facts_refreshed_at=_UNSET, facts_sessions=_UNSET, facts_calls=_UNSET, facts_tokens=_UNSET,
+                   facts_tests=_UNSET, facts_last_errors=_UNSET, started_at=_UNSET, now=None) -> dict:
+        """CAS runtime and recovery fields; legacy None arguments stay no-ops and new fields support explicit NULL."""
+        values = self._arguments(locals(), json_fields=(
+            "assigned_pieces", "header", "agent_list", "stall_value", "first_input_witness", "back_scope",
+            "back_counts", "resumed_after", "checks", "observation_flags", "switches", "git_files", "git_acceptance",
+            "facts_sessions", "facts_tokens", "facts_tests", "facts_last_errors"),
+            exclude=("own_sessions", "destructive_ruling"))
+        for key in ("status", "session_id", "head_sha", "ended_at"):
+            if values.get(key) is None:
+                values.pop(key, None)
+        values.update(self._destructive_fields(destructive_ruling))
+        values = _fields("relay_legs", values)
         self.require_migrated(self.store)
         series = canon_ap(series_ap)
-        new_status = None if status is None else _enum(status, "status", LEG_STATUSES)
-        if session_id is not None:
-            session_id = _text(session_id, "session_id")
-        head = None if head_sha is None else _text(head_sha, "head_sha")
-        end = None if ended_at is None else _epoch(ended_at, "ended_at")
+        stamp = self.clock() if now is None else _epoch(now, "now")
         with self.store.write("relay") as tx:
-            program = self._series_row(series)["program_ap"]
             row = self._leg_row(series, leg_num)
-            self._check_version(row, expected_version, f"leg {leg_num} of series {series}")
-            sessions = _session_set(row.get("session_id"),
-                                    json.loads(row.get("own_sessions_json") or "[]"))
-            for candidate in ([session_id] if session_id else []) + _strings(own_sessions or (), "own_sessions"):
-                if candidate and candidate not in sessions:
-                    sessions.append(candidate)
-            tx.execute(
-                "UPDATE relay_legs SET status = COALESCE(?, status), session_id = COALESCE(?, session_id), "
-                "own_sessions_json = ?, head_sha = COALESCE(?, head_sha), ended_at = COALESCE(?, ended_at), "
-                "version = version + 1 WHERE series_ap = ? AND leg_num = ?",
-                (new_status, session_id, _dump(sessions), head, end, series, leg_num))
-            stamp = self.clock()
-            tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (stamp, series))
-            tx.event("relay.leg_changed", at=stamp, program=program, subject=series,
-                     leg_num=leg_num, status=new_status)
+            self._check_version(row, expected_version, "leg")
+            sessions = json.loads(row["own_sessions_json"])
+            sessions = _session_set(None, sessions + (
+                [] if own_sessions is _UNSET or own_sessions is None else _strings(own_sessions, "own_sessions")))
+            if session_id is not _UNSET and session_id is not None:
+                sessions = _session_set(_text(session_id, "session_id"), sessions)
+            values["own_sessions_json"] = _dump(sessions)
+            self._change(tx, "relay_legs", series, {"leg_num": leg_num}, values, stamp)
             return self._leg_row(series, leg_num)
 
     def record_handup(self, series_ap: str, leg_num: int, *, attempt: int | None = None, landing: str,
-                      confidence: str, flag: str = "none", head_sha: str, base_sha: str,
+                      confidence: str, flag: str = "none", head_sha: str | None = None, base_sha: str | None = None,
                       leg_status: str = "credited", pieces_done: Sequence[str] = (), piece_open: str | None = None,
                       next_step: str | None = None, evidence_path: str | None = None,
                       evidence_sha256: str | None = None, refs: Sequence[Mapping[str, Any]] = (),
@@ -529,8 +986,8 @@ class RelayStore:
         confidence = normalize_confidence(confidence)
         flag = _enum(flag, "flag", FLAGS)
         status = _enum(leg_status, "leg_status", HANDUP_LEG_STATUSES)
-        head = _text(head_sha, "head_sha")
-        base = _text(base_sha, "base_sha")
+        head = _text(head_sha, "head_sha", optional=True)
+        base = _text(base_sha, "base_sha", optional=True)
         done = _strings(pieces_done, "pieces_done")
         if attempt is not None and (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1):
             raise RelayInvalidRecord(f"attempt is a whole number >= 1, not {attempt!r}")
@@ -555,10 +1012,12 @@ class RelayStore:
                     "VALUES (?,?,?,?,?,?,?,?)",
                     (series, leg_num, attempt, ref["seq"], ref["ref_kind"], ref["line_id"], ref["piece_id"],
                      ref["detail"]))
-            if status == "credited":
-                tx.execute("UPDATE relay_series SET head_sha = ?, updated_at = ? WHERE series_ap = ?",
-                           (head, stamp, series))
-            tx.execute("UPDATE relay_legs SET head_sha = COALESCE(?, head_sha) WHERE series_ap = ? AND leg_num = ?",
+            if head is not None:
+                _update(tx, "relay_series", {"series_ap": series},
+                        {"head_sha": head, "updated_at": stamp,
+                         **({"credited_head_sha": head} if status == "credited" else {})}, version=True)
+            tx.execute("UPDATE relay_legs SET head_sha = COALESCE(?, head_sha), version = version + 1 "
+                       "WHERE series_ap = ? AND leg_num = ?",
                        (head, series, leg_num))
             tx.event("relay.leg_changed", at=stamp, program=program, subject=series,
                      leg_num=leg_num, landing=landing, leg_status=status)
@@ -566,11 +1025,105 @@ class RelayStore:
                 "SELECT * FROM relay_leg_handups WHERE series_ap = ? AND leg_num = ? AND attempt = ?",
                 (series, leg_num, attempt))[0])
 
+    def record_leg_attempt(self, series_ap, leg_num, *, attempt_num=None, agent, session_id=None, status,
+                           exit_code=None, detail=None, started_at=None, ended_at=None) -> dict:
+        """Record a live start attempt and merge its session atomically; imported attempts are importer-only."""
+        self.require_migrated(self.store)
+        series = canon_ap(series_ap)
+        fields = {
+            "agent": _text(agent, "agent"), "session_id": _text(session_id, "session_id", optional=True),
+            "status": _enum(status, "attempt status",
+                            ("starting", "running", "start_refused", "provider_error", "failed", "landed")),
+            "exit_code": exit_code, "detail": detail, "started_at": _epoch(started_at, "started_at"),
+            "ended_at": _epoch(ended_at, "ended_at", optional=True)}
+        if exit_code is not None and (isinstance(exit_code, bool) or not isinstance(exit_code, int)):
+            raise RelayInvalidRecord("attempt exit_code must be an integer or null")
+        if attempt_num is not None:
+            _integer(attempt_num, "attempt_num", 1)
+        with self.store.write("relay") as tx:
+            leg = self._leg_row(series, leg_num)
+            if attempt_num is None:
+                attempt_num = self._next_seq("relay_leg_attempts", series, "attempt_num", {"leg_num": leg_num})
+            _insert(tx, "relay_leg_attempts", {"series_ap": series, "leg_num": leg_num,
+                                              "attempt_num": attempt_num, **fields},
+                    keys=("series_ap", "leg_num", "attempt_num"))
+            sessions = _session_set(session_id, json.loads(leg["own_sessions_json"]))
+            self._change(tx, "relay_legs", series, {"leg_num": leg_num}, {"own_sessions_json": _dump(sessions)},
+                         self.clock())
+            return self._domain_row("relay_leg_attempts", series, {"leg_num": leg_num, "attempt_num": attempt_num})
+
+    def upsert_evaluation(self, series_ap, leg_num, evaluation_num, *, status=_UNSET, running_command=_UNSET,
+                          checks=_UNSET, ledger_status=_UNSET, ledger_detail=_UNSET, ledger_path=_UNSET,
+                          ledger_sha256=_UNSET, git_status=_UNSET, git_detail=_UNSET, git_base_sha=_UNSET,
+                          git_head_sha=_UNSET, git_summary=_UNSET, git_integrity=_UNSET, receipts_status=_UNSET,
+                          receipts_detail=_UNSET, facts_refreshed_at=_UNSET, facts_sessions=_UNSET,
+                          facts_calls=_UNSET, facts_tokens=_UNSET, facts_tests=_UNSET, facts_last_errors=_UNSET,
+                          facts_claims=_UNSET, facts_done_when_items=_UNSET, result_action=_UNSET,
+                          result_reason=_UNSET, result_detail=_UNSET, result_complete=_UNSET,
+                          result_causes=_UNSET, result_flags=_UNSET, addendum=_UNSET, raw_addendum=_UNSET,
+                          pub_key=_UNSET, evidence_handle=_UNSET, evidence_file=_UNSET, evidence_json_path=_UNSET,
+                          evidence_bytes=_UNSET, evidence_sha256=_UNSET, summary_written=_UNSET, credited=_UNSET,
+                          abandoned=_UNSET, now=None) -> dict:
+        values = _fields("relay_evaluations", self._arguments(locals(), json_fields=(
+            "checks", "git_summary", "git_integrity", "facts_sessions", "facts_tokens", "facts_tests",
+            "facts_last_errors", "facts_claims", "facts_done_when_items", "result_causes", "result_flags",
+            "addendum", "evidence_json_path")))
+        self.require_migrated(self.store)
+        series = canon_ap(series_ap)
+        _integer(evaluation_num, "evaluation_num", 1)
+        stamp = self.clock() if now is None else _epoch(now, "now")
+        with self.store.write("relay") as tx:
+            self._leg_row(series, leg_num)
+            exists = self.store.read("SELECT created_at FROM relay_evaluations WHERE series_ap = ? AND leg_num = ? "
+                                     "AND evaluation_num = ?", (series, leg_num, evaluation_num))
+            _insert(tx, "relay_evaluations", {
+                "series_ap": series, "leg_num": leg_num, "evaluation_num": evaluation_num,
+                "created_at": exists[0]["created_at"] if exists else stamp, "updated_at": stamp, **values},
+                keys=("series_ap", "leg_num", "evaluation_num"))
+            self._change(tx, "relay_legs", series, {"leg_num": leg_num}, {}, stamp, version=False)
+            return self._domain_row("relay_evaluations", series, {"leg_num": leg_num, "evaluation_num": evaluation_num})
+
     # ------------------------------------------------------------------ delegated piece checks
+
+    def set_piece_check_phase(self, series_ap, *, active=True, leg_num=None, evaluation_num=None, queue=(),
+                              reasons=None, current_check_id=None, resolved=(), cause_detail=None,
+                              stop_reason=None, stop_detail=None, stop_landing_stop=None, stop_note=None,
+                              transitioned=False, note=None, now=None, expected_version=None) -> dict:
+        values = _fields("relay_piece_check_phases", {
+            "active": active, "leg_num": leg_num, "evaluation_num": evaluation_num, "queue_json": list(queue),
+            "reasons_json": reasons or {}, "current_check_id": current_check_id, "resolved_json": list(resolved),
+            "cause_detail": cause_detail, "stop_reason": stop_reason, "stop_detail": stop_detail,
+            "stop_landing_stop": stop_landing_stop, "stop_note": stop_note, "transitioned": transitioned, "note": note})
+        self.require_migrated(self.store)
+        series = canon_ap(series_ap)
+        stamp = self.clock() if now is None else _epoch(now, "now")
+        with self.store.write("relay") as tx:
+            self._series_row(series)
+            current = self.get_piece_check_phase(self.store, series)
+            self._check_version(current or {"version": 0}, expected_version, "piece check phase")
+            if current is None:
+                _insert(tx, "relay_piece_check_phases", {"series_ap": series, "updated_at": stamp, **values})
+            else:
+                _update(tx, "relay_piece_check_phases", {"series_ap": series},
+                        {"updated_at": stamp, **values}, version=True)
+            self._change(tx, "relay_piece_check_phases", series, {}, {}, stamp, version=False)
+            return self._domain_row("relay_piece_check_phases", series)
+
+    def update_piece_check_phase(self, series_ap, *, active=_UNSET, leg_num=_UNSET, evaluation_num=_UNSET,
+                                 queue=_UNSET, reasons=_UNSET, current_check_id=_UNSET, resolved=_UNSET,
+                                 cause_detail=_UNSET, stop_reason=_UNSET, stop_detail=_UNSET,
+                                 stop_landing_stop=_UNSET, stop_note=_UNSET, transitioned=_UNSET, note=_UNSET,
+                                 now=None, expected_version=None) -> dict:
+        values = self._arguments(locals(), json_fields=("queue", "reasons", "resolved"))
+        values.update(leg_num=leg_num, evaluation_num=evaluation_num,
+                      updated_at=self.clock() if now is None else _epoch(now, "now"))
+        return self._mutate("relay_piece_check_phases", series_ap, values, now=now,
+                            expected_version=expected_version)
 
     def open_piece_check(self, series_ap: str, *, check_id: str, piece_id: str, leg_num: int, phase: str = "open",
                          socket_ap: str | None = None, session_id: str | None = None, agent: str | None = None,
-                         note: str | None = None, opened_at: float | None = None) -> dict:
+                         note: str | None = None, opened_at: float | None = None, check_num: int = 1,
+                         evaluation_num=None, kind="build", reason=None, pins=None) -> dict:
         """One delegated piece check, opened by its implementation leg."""
         self.require_migrated(self.store)
         series = canon_ap(series_ap)
@@ -579,17 +1132,25 @@ class RelayStore:
         if isinstance(leg_num, bool) or not isinstance(leg_num, int) or leg_num < 1:
             raise RelayInvalidRecord(f"leg_num is a whole number >= 1, not {leg_num!r}")
         phase = _enum(phase, "phase", CHECK_PHASES)
-        socket = canon_ap(socket_ap) if socket_ap is not None else None
+        socket = _handle(socket_ap) if socket_ap is not None else None
         start = self.clock() if opened_at is None else _epoch(opened_at, "opened_at")
+        extra = _fields("relay_piece_checks", {"check_num": check_num, "evaluation_num": evaluation_num,
+                                               "kind": kind, "reason": reason})
+        if pins is not None:
+            if not isinstance(pins, Mapping):
+                raise RelayInvalidRecord("piece check pins must be an object")
+            extra.update(pin_from_sha=pins.get("from_sha", pins.get("from")),
+                         pin_to_sha=pins.get("to_sha", pins.get("to")),
+                         pin_prompt_sha256=pins.get("prompt_sha256", pins.get("prompt")))
         with self.store.write("relay") as tx:
             row = self._series_row(series)
             if self.store.read("SELECT 1 FROM relay_piece_checks WHERE series_ap = ? AND check_id = ?",
                                (series, check)):
                 raise RelayConflict(f"piece check {check} of series {series} already exists")
-            tx.execute(
-                "INSERT INTO relay_piece_checks(series_ap, check_id, piece_id, leg_num, phase, socket_ap, session_id, "
-                "agent, note, opened_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (series, check, piece, leg_num, phase, socket, session_id, agent, note, start))
+            _insert(tx, "relay_piece_checks", {"series_ap": series, "check_id": check, "piece_id": piece,
+                                              "leg_num": leg_num, "phase": phase, "socket_ap": socket,
+                                              "session_id": session_id, "agent": agent, "note": note,
+                                              "opened_at": start, **extra})
             tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (start, series))
             tx.event("relay.piece_check_changed", at=start, program=row["program_ap"], subject=series,
                      check_id=check, phase=phase)
@@ -597,11 +1158,16 @@ class RelayStore:
 
     def submit_piece_check(self, series_ap: str, check_id: str, *, verdict: str, phase: str = "applied",
                            note: str | None = None, applied_at: float | None = None,
-                           expected_version: int | None = None) -> dict:
+                           expected_version: int | None = None, verdict_reason=_UNSET, verdict_line=_UNSET,
+                           findings_text=_UNSET, socket_ap=_UNSET, session_id=_UNSET, agent=_UNSET) -> dict:
         """One check's typed verdict and its applied phase, compare-and-set on the check's version."""
         self.require_migrated(self.store)
         series = canon_ap(series_ap)
         check = _text(check_id, "check_id")
+        if isinstance(verdict, Mapping):
+            if verdict_reason is _UNSET:
+                verdict_reason = verdict.get("reason")
+            verdict = verdict.get("verdict")
         verdict = _enum(verdict, "verdict", CHECK_VERDICTS)
         phase = _enum(phase, "phase", CHECK_PHASES)
         stamp = self.clock() if applied_at is None else _epoch(applied_at, "applied_at")
@@ -613,10 +1179,30 @@ class RelayStore:
                 "UPDATE relay_piece_checks SET verdict = ?, phase = ?, note = COALESCE(?, note), applied_at = ?, "
                 "version = version + 1 WHERE series_ap = ? AND check_id = ?",
                 (verdict, phase, note, stamp, series, check))
+            _update(tx, "relay_piece_checks", {"series_ap": series, "check_id": check}, _fields(
+                "relay_piece_checks", {"verdict_reason": verdict_reason, "verdict_line": verdict_line,
+                                       "findings_text": findings_text, "socket_ap": socket_ap,
+                                       "session_id": session_id, "agent": agent}))
             tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (stamp, series))
             tx.event("relay.piece_check_changed", at=stamp, program=program, subject=series,
                      check_id=check, verdict=verdict)
             return self._piece_check_row(series, check)
+
+    def update_piece_check(self, series_ap, check_id, *, phase=_UNSET, socket_ap=_UNSET, session_id=_UNSET,
+                           agent=_UNSET, agent_index=_UNSET, restarted=_UNSET, followup_sent=_UNSET,
+                           unknown_since=_UNSET, last_wait_code=_UNSET, last_wait_text=_UNSET,
+                           landed_session_id=_UNSET, landed_at=_UNSET, verdict=_UNSET, verdict_reason=_UNSET,
+                           verdict_line=_UNSET, findings_text=_UNSET, application_ap=_UNSET, action=_UNSET,
+                           problem=_UNSET, not_applied_reason=_UNSET, observed_at=_UNSET,
+                           observation_value=_UNSET, observation_published=_UNSET, observation_error=_UNSET,
+                           attempts=_UNSET, note=_UNSET, applied_at=_UNSET, now=None, expected_version=None) -> dict:
+        values = self._arguments(locals(), json_fields=("observation_value", "attempts"))
+        if isinstance(verdict, Mapping):
+            values["verdict"] = verdict.get("verdict")
+            if verdict_reason is _UNSET:
+                values["verdict_reason"] = verdict.get("reason")
+        return self._mutate("relay_piece_checks", series_ap, values, keys={"check_id": _text(check_id, "check_id")},
+                            now=now, expected_version=expected_version)
 
     # ------------------------------------------------------------------ audits
 
@@ -628,7 +1214,7 @@ class RelayStore:
         series = canon_ap(series_ap)
         audit = _text(audit_id, "audit_id")
         role = _enum(role, "role", AUDIT_ROLES)
-        socket = canon_ap(socket_ap)
+        socket = _handle(socket_ap)
         state = None if finder_state is None else _enum(finder_state, "finder_state", FINDER_STATES)
         start = self.clock() if started_at is None else _epoch(started_at, "started_at")
         with self.store.write("relay") as tx:
@@ -643,6 +1229,15 @@ class RelayStore:
             tx.event("relay.audit_changed", at=start, program=row["program_ap"], subject=series, audit_id=audit,
                      role=role)
             return self._audit_row(series, audit)
+
+    def update_audit_slot(self, series_ap, audit_id, *, slot_phase=_UNSET, slot_filled=_UNSET,
+                          session_id=_UNSET, agent=_UNSET, unknown_since=_UNSET, last_wait_code=_UNSET,
+                          last_wait_text=_UNSET, first_input_session=_UNSET, first_input_answer=_UNSET,
+                          first_input_witness=_UNSET, first_input_retained=_UNSET, first_input_at=_UNSET,
+                          detail=_UNSET, finished_at=_UNSET, expected_version=None) -> dict:
+        return self._mutate("relay_audits", series_ap, self._arguments(
+            locals(), json_fields=("first_input_witness",)), keys={"audit_id": _text(audit_id, "audit_id")},
+            expected_version=expected_version)
 
     def complete_finder(self, series_ap: str, audit_id: str, *, finder_state: str = "complete",
                         finished_at: float | None = None, expected_version: int | None = None) -> dict:
@@ -695,6 +1290,194 @@ class RelayStore:
             tx.event("relay.audit_changed", at=stamp, program=program, subject=series,
                      audit_id=audit, verdict=verdict)
             return self._audit_row(series, audit)
+
+    # ------------------------------------------------------------------ atomic cross-table transitions
+
+    # @beacon[
+    #   id=engine-relay@RelayStore.credit_landing,
+    #   slice_labels=opc-relay-series,opc-engine,
+    #   kind=ast,
+    #   comment=Atomically credit an evaluation and leg, update piece state and leg flags, append acceptance hashes and advance evaluated versus credited heads under series CAS.,
+    # ]
+    def credit_landing(self, series_ap, leg_num, evaluation_num, *, head_sha=None, credited_head_sha=None,
+                       leg_status=None, raw_addendum=_UNSET, checks=_UNSET, has_series_result=_UNSET,
+                       series_result=_UNSET, pieces_done=(), piece_updates=(), leg_flags=(),
+                       acceptance_recording=None, now=None, expected_version=None) -> dict:
+        """Credit an evaluation, its leg, piece changes, flags and optional acceptance hashes in one CAS transaction."""
+        self.require_migrated(self.store)
+        series = canon_ap(series_ap)
+        stamp = self.clock() if now is None else _epoch(now, "now")
+        root_values = _fields("relay_series", {
+            "head_sha": head_sha if head_sha is not None else _UNSET,
+            "credited_head_sha": credited_head_sha if credited_head_sha is not None else (
+                head_sha if head_sha is not None else _UNSET)})
+        leg_values = _fields("relay_legs", {
+            "status": leg_status if leg_status is not None else "processed", "credited": True,
+            "head_sha": head_sha if head_sha is not None else _UNSET,
+            "raw_addendum": raw_addendum, "checks_json": checks, "has_series_result": has_series_result,
+            "series_result": series_result})
+        changes = [(piece, {"state": "done", "step_up_pending": 0, "step_up_reason": None})
+                   for piece in _strings(pieces_done, "pieces_done")]
+        if isinstance(piece_updates, Mapping):
+            piece_updates = [{"piece_id": key, **value} for key, value in piece_updates.items()]
+        for item in piece_updates:
+            if not isinstance(item, Mapping):
+                raise RelayInvalidRecord("piece updates must be objects")
+            piece = _text(item.get("piece_id", item.get("piece")), "piece_id")
+            allowed = {"state", "spills", "step_up_pending", "step_up_reason", "reopen_count",
+                       "reopened_ruling_ap", "reopened_check_ap"}
+            if set(item) - allowed - {"piece", "piece_id"}:
+                raise RelayInvalidRecord("piece update contains unknown fields")
+            values = {key: value for key, value in item.items() if key in allowed}
+            if "state" in values:
+                values["state"] = _enum(values["state"], "piece state", PIECE_STATES)
+            changes.append((piece, _fields("relay_pieces", values)))
+        orders = [self._order_row({**flag, "order_kind": "flag", "leg_num": leg_num}, stamp) for flag in leg_flags]
+        acceptance = self._acceptance_row(acceptance_recording, stamp) if acceptance_recording is not None else None
+        with self.store.write("relay") as tx:
+            root = self._series_row(series)
+            self._check_version(root, expected_version, "series")
+            self._leg_row(series, leg_num)
+            self._domain_row("relay_evaluations", series, {"leg_num": leg_num, "evaluation_num": evaluation_num})
+            for piece, values in changes:
+                self._domain_row("relay_pieces", series, {"piece_id": piece})
+                _update(tx, "relay_pieces", {"series_ap": series, "piece_id": piece}, values, version=True)
+            _update(tx, "relay_evaluations", {"series_ap": series, "leg_num": leg_num,
+                                             "evaluation_num": evaluation_num},
+                    {"credited": 1, "status": "completed", "updated_at": stamp})
+            _update(tx, "relay_legs", {"series_ap": series, "leg_num": leg_num}, leg_values, version=True)
+            self._replace_flags(tx, series, leg_num, orders)
+            if acceptance is not None:
+                self._append_recording(tx, series, acceptance)
+            self._change(tx, "relay_series", series, {}, {**root_values, "updated_at": stamp}, stamp)
+            tx.event("relay.leg_changed", at=stamp, program=root["program_ap"], subject=series, leg_num=leg_num)
+            return self._series_row(series)
+
+    # @beacon[
+    #   id=engine-relay@RelayStore.apply_resume,
+    #   slice_labels=opc-relay-series,opc-engine,
+    #   kind=ast,
+    #   comment=Resume under one CAS with typed plan and cast refresh, UPSERT-only pieces and retired exits, preserved done and reopened history, ruled orders, unstarted-leg archival and delegated phase completion.,
+    # ]
+    def apply_resume(self, series_ap, *, expected_version, require_owner_pid=None, state="running",
+                     standing_prompt_sha256=_UNSET, ruling_ap=_UNSET, head_sha=_UNSET, cast_updates=None,
+                     plan_series=None, standing_lines=None, pieces=None, reopen_orders=(), hand_up_orders=(),
+                     acceptance_recording=None, archive_unstarted_leg_num=None, clear_audit_partial=False,
+                     reopen_audit_partial_role=None, audit_deferred=False, deferred_report_ap=None,
+                     finish_piece_check_phase=False, phase_outcome=None, owner_pid=_UNSET,
+                     owner_start=_UNSET, owner_boot_id=_UNSET, now=None) -> dict:
+        """Resume with an UPSERT-only plan refresh; checked history survives retirement and reactivation."""
+        self.require_migrated(self.store)
+        series = canon_ap(series_ap)
+        _integer(expected_version, "expected_version", 1)
+        if require_owner_pid is not None:
+            _integer(require_owner_pid, "require_owner_pid", 1)
+        stamp = self.clock() if now is None else _epoch(now, "now")
+        values = _fields("relay_series", {
+            "state": state, "standing_prompt_sha256": standing_prompt_sha256, "ruling_ap": ruling_ap,
+            "head_sha": head_sha, "owner_pid": owner_pid, "owner_start": owner_start, "owner_boot_id": owner_boot_id,
+            "outcome_code": None, "outcome_reason": None, "outcome_detail": None, "outcome_landing_stop": None,
+            "report_ap": None, "report_error": None, "stop_reason": None, "cancel_requested": 0,
+            "step_up_unavailable_detail": None, "step_up_unavailable_agents_json": None,
+            "closing_code": None, "closing_reason": None, "closing_detail": None, "updated_at": stamp})
+        values.update(self._cast_fields(cast_updates))
+        values.update(self._plan_fields(plan_series))
+        lines = None if standing_lines is None else [
+            self._standing_line_row(index, line) for index, line in enumerate(standing_lines, 1)]
+        plan = None if pieces is None else [self._piece_row(index, piece) for index, piece in enumerate(pieces, 1)]
+        reopen = [self._order_row({**item, "order_kind": "reopen"}, stamp) for item in reopen_orders]
+        hand_up = [self._order_row({**item, "order_kind": "hand_up"}, stamp) for item in hand_up_orders]
+        acceptance = self._acceptance_row(acceptance_recording, stamp) if acceptance_recording is not None else None
+        if clear_audit_partial:
+            values.update(audit_partial_role=None)
+        if reopen_audit_partial_role is not None:
+            values.update(audit_partial_role=_enum(reopen_audit_partial_role, "audit partial role", AUDIT_ROLES),
+                          audit_complete=0)
+        if audit_deferred:
+            values.update(audit_status="deferred", audit_deferred_flag=1,
+                          audit_deferred_report_ap=_handle(deferred_report_ap) if deferred_report_ap is not None else None)
+        with self.store.write("relay") as tx:
+            current = self._series_row(series)
+            self._check_version(current, expected_version, "series")
+            if require_owner_pid is not None and (
+                current["owner_pid"] != require_owner_pid or not self.owner_is_alive(current)
+            ):
+                raise RelayConflict("the required relay owner changed before resume")
+            # Preflight the preservation rule before any domain write in this transaction.
+            if plan is not None:
+                ids = {piece["piece_id"] for piece in plan}
+                old = self.list_pieces(self.store, series)
+                missing = [piece["piece_id"] for piece in old
+                           if piece["state"] in ("done", "reopened") and piece["piece_id"] not in ids]
+                if missing:
+                    raise RelayInvalidRecord("revised plan omits done or reopened pieces: " + ", ".join(missing))
+                for piece in plan:
+                    columns = {"series_ap": series, **self._piece_columns(piece)}
+                    names = tuple(columns)
+                    refresh = [name for name in names if name not in ("series_ap", "piece_id", "state")]
+                    tx.execute(
+                        f"INSERT INTO relay_pieces({', '.join(names)}) VALUES ({', '.join('?' for _ in names)}) "
+                        "ON CONFLICT(series_ap, piece_id) DO UPDATE SET "
+                        + ", ".join(f"{name}=excluded.{name}" for name in refresh)
+                        + ", state=CASE WHEN relay_pieces.state='retired' THEN 'open' ELSE relay_pieces.state END"
+                        ", version=relay_pieces.version + 1", tuple(columns.values()))
+                for piece in old:
+                    if piece["piece_id"] not in ids and piece["state"] in ("open", "handed_up", "blocked"):
+                        _update(tx, "relay_pieces", {"series_ap": series, "piece_id": piece["piece_id"]},
+                                {"state": "retired", "step_up_pending": 0, "step_up_reason": None, "spills": 0},
+                                version=True)
+            if lines is not None:
+                tx.execute("DELETE FROM relay_standing_lines WHERE series_ap = ?", (series,))
+                for line in lines:
+                    _insert(tx, "relay_standing_lines", {"series_ap": series, **line})
+            for order in reopen:
+                piece = self._domain_row("relay_pieces", series, {"piece_id": order["piece_id"]})
+                _update(tx, "relay_pieces", {"series_ap": series, "piece_id": order["piece_id"]},
+                        {"state": "reopened", "reopen_count": piece["reopen_count"] + 1, "spills": 0,
+                         "step_up_pending": 0, "step_up_reason": None, "reopened_ruling_ap": order.get("ruling_ap"),
+                         "reopened_check_ap": order.get("check_ap")}, version=True)
+                self._append_order(tx, series, order)
+            for order in hand_up:
+                self._domain_row("relay_pieces", series, {"piece_id": order["piece_id"]})
+                _update(tx, "relay_pieces", {"series_ap": series, "piece_id": order["piece_id"]},
+                        {"state": "handed_up", "step_up_pending": 1, "step_up_reason": order.get("reason"),
+                         "spills": 0}, version=True)
+                self._append_order(tx, series, order)
+            if acceptance is not None:
+                self._append_recording(tx, series, acceptance)
+            if archive_unstarted_leg_num is not None:
+                self._archive_leg(tx, series, archive_unstarted_leg_num, "unstarted", stamp)
+            if finish_piece_check_phase:
+                self._domain_row("relay_piece_check_phases", series)
+                phase = {"active": 0, "transitioned": 1, "updated_at": stamp}
+                if phase_outcome is not None:
+                    if not isinstance(phase_outcome, Mapping):
+                        raise RelayInvalidRecord("phase_outcome must be an object")
+                    phase.update(_fields("relay_piece_check_phases", {
+                        "stop_reason": phase_outcome.get("reason"), "stop_detail": phase_outcome.get("detail"),
+                        "stop_landing_stop": phase_outcome.get("landing_stop"), "stop_note": phase_outcome.get("note")}))
+                _update(tx, "relay_piece_check_phases", {"series_ap": series}, phase, version=True)
+                tx.event("relay.piece_check_changed", at=stamp, program=current["program_ap"], subject=series)
+            self._change(tx, "relay_series", series, {}, values, stamp)
+            return self._series_row(series)
+
+    def defer_or_archive_leg(self, series_ap, leg_num, *, disposition="step_up_deferred",
+                             step_up_unavailable=None, now=None, expected_version=None) -> dict:
+        self.require_migrated(self.store)
+        series = canon_ap(series_ap)
+        stamp = self.clock() if now is None else _epoch(now, "now")
+        values = {}
+        if step_up_unavailable is not None:
+            if not isinstance(step_up_unavailable, Mapping):
+                raise RelayInvalidRecord("step_up_unavailable must contain detail and agents")
+            values = _fields("relay_series", {
+                "step_up_unavailable_detail": step_up_unavailable.get("detail"),
+                "step_up_unavailable_agents_json": _strings(step_up_unavailable.get("agents"), "unavailable agents")})
+        with self.store.write("relay") as tx:
+            self._check_version(self._series_row(series), expected_version, "series")
+            archive = self._archive_leg(tx, series, leg_num, disposition, stamp)
+            self._change(tx, "relay_series", series, {}, {**values, "updated_at": stamp}, stamp)
+            return archive
 
     # ------------------------------------------------------------------ test runs
 
@@ -791,6 +1574,253 @@ class RelayStore:
 
     # ------------------------------------------------------------------ internals
 
+    def _series_prepared(self, series_ap, values, *, now=None, expected_version=None) -> dict:
+        """Commit already encoded plan/cast fields without serializing their JSON a second time."""
+        self.require_migrated(self.store)
+        series = canon_ap(series_ap)
+        stamp = self.clock() if now is None else _epoch(now, "now")
+        with self.store.write("relay") as tx:
+            self._check_version(self._series_row(series), expected_version, "series")
+            self._change(tx, "relay_series", series, {}, {**values, "updated_at": stamp}, stamp)
+            return self._series_row(series)
+
+    def _next_seq(self, table, series, column="seq", keys=None) -> int:
+        where = {"series_ap": series, **(keys or {})}
+        return int(self.store.read(f"SELECT COALESCE(MAX({column}), 0) + 1 FROM {table} WHERE "
+                                    + " AND ".join(f"{key} = ?" for key in where), tuple(where.values()))[0][0])
+
+    def _append_recording(self, tx, series, recording) -> int:
+        seq = self._next_seq("relay_acceptance_recordings", series)
+        _insert(tx, "relay_acceptance_recordings", {"series_ap": series, "seq": seq, **recording})
+        _update(tx, "relay_series", {"series_ap": series},
+                {"acceptance_baseline_json": recording["after_json"]})
+        return seq
+
+    @staticmethod
+    def _order_row(item, stamp) -> dict:
+        if not isinstance(item, Mapping):
+            raise RelayInvalidRecord("series orders and flags must be objects")
+        kind = _enum(item.get("order_kind"), "order_kind", ("reopen", "hand_up", "stop", "flag"))
+        return _fields("relay_series_orders", {
+            "order_kind": kind, "piece_id": item.get("piece_id", item.get("piece")),
+            "leg_num": item.get("leg_num", item.get("leg")), "ruling_ap": item.get("ruling_ap", item.get("ruling")),
+            "check_ap": item.get("check_ap", item.get("check")), "code": item.get("code"),
+            "reason": item.get("reason"), "status": item.get("status"), "flag_id": item.get("flag_id", item.get("id")),
+            "landing_stop": item.get("landing_stop"), "data_json": item.get("data"),
+            "step_up_json": item.get("step_up"), "detail": item.get("detail") or "",
+            "recorded_at": item.get("recorded_at", stamp)})
+
+    def _append_order(self, tx, series, order) -> int:
+        seq = self._next_seq("relay_series_orders", series)
+        _insert(tx, "relay_series_orders", {"series_ap": series, "seq": seq, **order})
+        return seq
+
+    def _replace_flags(self, tx, series, leg_num, orders) -> None:
+        tx.execute("DELETE FROM relay_series_orders WHERE series_ap = ? AND leg_num = ? AND order_kind = 'flag'",
+                   (series, leg_num))
+        for order in orders:
+            self._append_order(tx, series, order)
+
+    def _archive_leg(self, tx, series, leg_num, disposition, stamp) -> dict:
+        disposition = _enum(disposition, "disposition", ("unstarted", "step_up_deferred"))
+        leg = self._leg_row(series, leg_num)
+        attempts = self.list_leg_attempts(self.store, series, leg_num=leg_num)
+        seq = self._next_seq("relay_unstarted_legs", series)
+        archived = {
+            "series_ap": series, "seq": seq, "leg_num": leg_num, "disposition": disposition,
+            "role": leg["role"], "socket_ap": leg["socket_ap"], "header_json": leg["header_json"],
+            "agent_list_json": leg["agent_list_json"], "attempts_json": _dump(attempts),
+            "start_error": leg["start_error"], "recorded_at": stamp}
+        _insert(tx, "relay_unstarted_legs", archived)
+        tx.execute("DELETE FROM relay_legs WHERE series_ap = ? AND leg_num = ?", (series, leg_num))
+        return archived
+
+    @staticmethod
+    def _arguments(arguments: Mapping[str, Any], *, json_fields=(), exclude=()) -> dict:
+        ignored = {"self", "series_ap", "leg_num", "check_id", "audit_id", "evaluation_num", "expected_version",
+                   "now", *exclude}
+        return {(key + "_json" if key in json_fields else key): value
+                for key, value in arguments.items() if key not in ignored}
+
+    def _change(self, tx, table: str, series: str, keys: dict, values: dict, stamp: float,
+                *, version: bool = True) -> None:
+        """Change one already CAS-checked domain row and publish its fact in the caller's transaction."""
+        root = self._series_row(series)
+        _update(tx, table, {"series_ap": series, **keys}, values, version=version)
+        if table != "relay_series":
+            _update(tx, "relay_series", {"series_ap": series}, {"updated_at": stamp})
+        event = ("relay.leg_changed" if table in ("relay_legs", "relay_evaluations", "relay_leg_attempts")
+                 else "relay.piece_check_changed" if table in ("relay_piece_checks", "relay_piece_check_phases")
+                 else "relay.audit_changed" if table == "relay_audits" else "relay.series_changed")
+        tx.event(event, at=stamp, program=root["program_ap"], subject=series, **keys)
+
+    def _mutate(self, table: str, series_ap: str, values: dict, *, keys=None, expected_version=None,
+                now=None) -> dict:
+        """Private implementation for the named single-row CAS operations; never exposed to a consumer."""
+        self.require_migrated(self.store)
+        series = canon_ap(series_ap)
+        keys = keys or {}
+        values = _fields(table, values)
+        stamp = self.clock() if now is None else _epoch(now, "now")
+        if table == "relay_series":
+            values["updated_at"] = stamp
+        try:
+            with self.store.write("relay") as tx:
+                current = self._domain_row(table, series, keys)
+                self._check_version(current, expected_version, table)
+                self._change(tx, table, series, keys, values, stamp)
+                return self._domain_row(table, series, keys)
+        except sqlite3.IntegrityError as error:
+            raise RelayInvalidRecord(f"invalid relay transition: {error}") from None
+
+    def _domain_row(self, table: str, series: str, keys=None) -> dict:
+        arguments = {"series_ap": series, **(keys or {})}
+        rows = self.store.read(f"SELECT * FROM {table} WHERE "
+                               + " AND ".join(f"{key} = ?" for key in arguments), tuple(arguments.values()))
+        if not rows:
+            raise RelayNotFound(f"{table} row of {series} does not exist")
+        return dict(rows[0])
+
+    @staticmethod
+    def _plan_fields(plan_series) -> dict:
+        if plan_series is None:
+            return {}
+        if not isinstance(plan_series, Mapping):
+            raise RelayInvalidRecord("plan_series must be an object")
+        tests = plan_series.get("tests")
+        if tests is None:
+            tests = {}
+        if not isinstance(tests, Mapping) or not isinstance(tests.get("run", ""), str):
+            raise RelayInvalidRecord("plan tests must contain paths and a run string")
+        return _fields("relay_series", {
+            "plan_push": plan_series.get("push", "none"), "plan_test_run": tests.get("run", ""),
+            "plan_allowed_paths_json": _strings(plan_series.get("allowed_paths"), "allowed_paths"),
+            "plan_acceptance_files_json": _strings(plan_series.get("acceptance_files"), "acceptance_files"),
+            "plan_test_paths_json": _strings(tests.get("paths"), "test paths")})
+
+    @staticmethod
+    def _cast_fields(cast) -> dict:
+        if cast is None:
+            return {}
+        if not isinstance(cast, Mapping):
+            raise RelayInvalidRecord("cast must be an object")
+        values = {}
+        for name in ("step_down", "step_up", "piece_check"):
+            if name in cast:
+                values[f"cast_{name}_json"] = _strings(cast[name], f"cast {name}")
+        for name in ("implementer", "finder", "adjudicator"):
+            if name in cast:
+                values[f"cast_{name}"] = _text(cast[name], f"cast {name}", optional=True)
+        return _fields("relay_series", values)
+
+    @classmethod
+    def _creation_fields(cls, *, series_num, clause_ap, first_header, credited_head_sha, plan_series,
+                         options, cast, audit_sockets, piece_check, initial_git, acceptance_baseline) -> dict:
+        values = _fields("relay_series", {"series_num": series_num, "clause_ap": clause_ap,
+                                         "first_header_json": first_header, "credited_head_sha": credited_head_sha})
+        values.update(cls._plan_fields(plan_series))
+        values.update(cls._cast_fields(cast))
+        if options is not None:
+            if not isinstance(options, Mapping):
+                raise RelayInvalidRecord("options must be an object")
+            columns = {"legs": "leg_cap", "stall_minutes": "stall_minutes", "unknown_minutes": "unknown_minutes",
+                       "lump": "lump_mode", "overlap": "overlap_enabled", "round": "round_mode",
+                       "then": "then_instruction", "scratch": "scratch_path", "audit": "audit_dock_ap",
+                       "audit_deferred": "audit_deferred_flag"}
+            values.update(_fields("relay_series", {target: options[key] for key, target in columns.items()
+                                                   if key in options}))
+        if audit_sockets is not None:
+            if not isinstance(audit_sockets, Mapping):
+                raise RelayInvalidRecord("audit_sockets must be an object")
+            values.update(_fields("relay_series", {
+                f"audit_{role}_socket_ap": socket for role, socket in audit_sockets.items()
+                if role in ("finder", "adjudicator")}))
+        if piece_check is not None:
+            if not isinstance(piece_check, Mapping):
+                raise RelayInvalidRecord("piece_check must be an object")
+            values.update(_fields("relay_series", {
+                "piece_check_armed": piece_check.get("armed", True),
+                "piece_check_ruling_ap": piece_check.get("ruling"),
+                "piece_check_config_json": {key: value for key, value in piece_check.items()
+                                            if key not in ("armed", "ruling")}}))
+        for prefix, summary in (("initial_git", initial_git), ("acceptance_baseline", acceptance_baseline)):
+            if summary is not None:
+                if not isinstance(summary, Mapping):
+                    raise RelayInvalidRecord(f"{prefix} must be an object")
+                values.update(_fields("relay_series", {
+                    f"{prefix}_status": summary.get("status"), f"{prefix}_detail": summary.get("detail")}))
+                if prefix == "acceptance_baseline":
+                    values["acceptance_baseline_json"] = _dump(summary.get("value", summary))
+        return values
+
+    @staticmethod
+    def _destructive_fields(value) -> dict:
+        if value is _UNSET:
+            return {}
+        if value is None:
+            return {"destructive_ruling_ap": None, "destructive_ruling_findings_json": None}
+        if not isinstance(value, Mapping) or set(value) != {"ruling", "findings"}:
+            raise RelayInvalidRecord("destructive_ruling must contain ruling and findings together")
+        return {"destructive_ruling_ap": canon_ap(value["ruling"]),
+                "destructive_ruling_findings_json": _strings(value["findings"], "destructive findings")}
+
+    @classmethod
+    def _initial_leg_row(cls, leg, stamp) -> dict:
+        if not isinstance(leg, Mapping):
+            raise RelayInvalidRecord("initial_leg must be an object")
+        return {
+            "leg_num": _integer(leg.get("leg_num", 1), "leg_num", 1),
+            "phase": _enum(leg.get("phase", "build"), "phase", LEG_PHASES),
+            "role": normalize_role(leg.get("role", "implementer")),
+            "socket_ap": _handle(leg.get("socket_ap", leg.get("socket"))),
+            "session_id": _text(leg.get("session_id"), "session_id", optional=True),
+            "own_sessions_json": _dump(_session_set(leg.get("session_id"), leg.get("own_sessions", ()))),
+            "agent": leg.get("agent", ""), "status": _enum(leg.get("status", "prepared"), "status", LEG_STATUSES),
+            "base_sha": leg.get("base_sha", ""), "head_sha": _text(leg.get("head_sha"), "head_sha", optional=True),
+            "assigned_pieces_json": _dump(_strings(leg.get("assigned_pieces"), "assigned_pieces")),
+            "header_json": _dump(leg["header"]) if leg.get("header") is not None else None,
+            "agent_list_json": _dump(_strings(leg.get("agent_list"), "agent_list")),
+            "started_at": _epoch(leg.get("started_at", stamp), "started_at")}
+
+    @staticmethod
+    def _acceptance_row(item: Mapping, stamp: float) -> dict:
+        if not isinstance(item, Mapping):
+            raise RelayInvalidRecord("acceptance recording must be an object")
+        paths = item.get("paths", [])
+        if not isinstance(paths, (list, tuple)):
+            raise RelayInvalidRecord("acceptance paths must be a list")
+        before, after = item.get("before") or {}, item.get("after") or {}
+        if not isinstance(before, Mapping) or not isinstance(after, Mapping):
+            raise RelayInvalidRecord("acceptance before and after must be objects")
+        before, after = dict(before), dict(after)
+        if paths and isinstance(paths[0], Mapping):
+            names = []
+            for path in paths:
+                if not isinstance(path, Mapping):
+                    raise RelayInvalidRecord("acceptance paths cannot mix strings and objects")
+                name = _text(path.get("path"), "acceptance path")
+                names.append(name)
+                before[name], after[name] = path.get("old_sha256"), path.get("new_sha256")
+        else:
+            names = _strings(paths, "acceptance paths")
+        return {
+            "kind": _enum(item.get("kind"), "acceptance kind", ("arming", "P0", "rerecorded")),
+            "head_sha": _text(item.get("head_sha"), "head_sha", optional=True),
+            "ruling_ap": canon_ap(item["ruling_ap"]) if item.get("ruling_ap") is not None else None,
+            "after_leg_num": _integer(item["after_leg_num"], "after_leg_num", 1)
+            if item.get("after_leg_num") is not None else None,
+            "after_evaluation_num": _integer(item["after_evaluation_num"], "after_evaluation_num", 1)
+            if item.get("after_evaluation_num") is not None else None,
+            "paths_json": _dump(names), "before_json": _dump(before), "after_json": _dump(after),
+            "recorded_at": _epoch(item.get("recorded_at") if item.get("recorded_at") is not None else stamp,
+                                  "recorded_at")}
+
+    @staticmethod
+    def _piece_columns(piece: Mapping) -> dict:
+        return {(key + "_json" if key in ("depends_on", "touches", "tests", "done_when") else key):
+                (_dump(value) if key in ("depends_on", "touches", "tests", "done_when") else value)
+                for key, value in piece.items()}
+
     def _check_version(self, row: Mapping[str, Any], expected_version: int | None, what: str) -> None:
         if expected_version is None:
             return
@@ -844,13 +1874,25 @@ class RelayStore:
         if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 1:
             raise RelayInvalidRecord(f"a piece's ordinal is a whole number >= 1, not {ordinal!r}")
         risk, route = validate_piece_risk_route(piece.get("risk"), piece.get("route"))
-        policy = piece.get("check_policy")
+        size = piece.get("size")
+        if size is None:
+            size = {}
+        if not isinstance(size, Mapping):
+            raise RelayInvalidRecord("piece size must be an object")
+        for key in ("depends_on", "after", "touches", "tests"):
+            value = piece.get(key)
+            if value is not None and not isinstance(value, (list, tuple)):
+                raise RelayInvalidRecord(f"piece {key} must be a list")
+        policy = piece.get("check_policy", piece.get("check"))
         if policy is not None:
             policy = _enum(policy, "check_policy", CHECK_POLICIES)
         state = piece.get("state") or "open"
         return {"piece_id": piece_id, "ordinal": ordinal, "risk": risk, "route": route, "check_policy": policy,
-                "depends_on": _strings(piece.get("depends_on"), "depends_on"),
-                "done_when": _strings(piece.get("done_when"), "done_when"),
+                "depends_on": _strings(piece.get("depends_on", piece.get("after")), "depends_on"),
+                "touches": _strings(piece.get("touches"), "touches"), "tests": _strings(piece.get("tests"), "tests"),
+                "done_when": _done_when(piece.get("done_when")),
+                "size_calls": _integer(size.get("calls", 0), "size calls"),
+                "size_land_by": _integer(size.get("land_by", 0), "size land_by"),
                 "state": _enum(state, "state", PIECE_STATES)}
 
     @staticmethod
