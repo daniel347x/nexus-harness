@@ -1,0 +1,1704 @@
+schema_version = 1
+
+[permission_profiles.manager]
+rules = [
+  { action = "execute", resource = "*", effect = "deny" },
+  { action = "skill", resource = "*", effect = "deny" },
+]
+
+[permission_profiles.worker]
+rules = [
+  { action = "subagent", resource = "*", effect = "deny" },
+  { action = "execute", resource = "*", effect = "deny" },
+  { action = "question", resource = "*", effect = "deny" },
+  { action = "skill", resource = "*", effect = "deny" },
+]
+
+[body_templates.cast_worker]
+path = "agents/prompts/cast_worker.md"
+
+[body_templates.quick_worker]
+path = "agents/prompts/quick_worker.md"
+
+[body_templates.conductor]
+path = "agents/prompts/conductor.md"
+
+[body_templates.manager]
+path = "agents/prompts/manager.md"
+
+[body_templates.manager_gpt]
+base = "agents/prompts/manager.md"
+overlay_dir = "agents/prompts/manager_gpt"
+bridge_anchor = "### Filesystem, Shell and Search"
+
+[body_templates.manager_quick]
+preamble = "agents/prompts/overlays/opencode_manager_quick_preamble.md"
+external_doctrine_path = "/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker/AGENTS.md"
+
+[agents.astra]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6-astra"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] GPT-6 Astra via OpenAI DIRECT — 1,050,000-token window. Mandatory-reasoning; strong all-rounder for implementation and review."
+
+[agents.astra-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6-astra"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH] Exactly the same as astra (the house default, high), with the level spelled out in the name so every OpenAI-direct Astra level has an explicit agent: astra-medium · astra-high · astra-xhigh · astra-max (added Manager-Session-135). GPT-6 Astra via OpenAI DIRECT — 1,050,000-token window. Mandatory-reasoning; strong all-rounder for implementation and review."
+
+[agents.astra-low]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6-astra"
+effort = "low"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL LOW] Same identity as astra (thinking level high) but every turn runs at variant low; for the lightest jobs. GPT-6 Astra via OpenAI DIRECT — 1,050,000-token window. Mandatory-reasoning; strong all-rounder for implementation and review."
+
+[agents.astra-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6-astra"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] Same identity as astra (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max (added Manager-Session-089-a). GPT-6 Astra via OpenAI DIRECT — 1,050,000-token window. Mandatory-reasoning; strong all-rounder for implementation and review."
+
+[agents.astra-max-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/openai/gpt-6-astra"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] Same identity as astra-or (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max (added Manager-Session-089-a). GPT-6 Astra via OpenRouter — 1,050,000-token window. Same model as astra, routed; use when the direct route is degraded or for provider diversity."
+
+[agents.astra-medium]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6-astra"
+effort = "medium"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MEDIUM] Same identity as astra (thinking level high) but every turn runs at variant medium; for lighter jobs and quick tests (added Manager-Session-135, first use: the ChatGPT-subscription smoke test). GPT-6 Astra via OpenAI DIRECT — 1,050,000-token window. Mandatory-reasoning; strong all-rounder for implementation and review."
+
+[agents.astra-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/openai/gpt-6-astra"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] GPT-6 Astra via OpenRouter — 1,050,000-token window. Same model as astra, routed; use when the direct route is degraded or for provider diversity."
+
+[agents.astra-xhigh]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6-astra"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL XHIGH] Same identity as astra (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh (added Manager-Session-135). GPT-6 Astra via OpenAI DIRECT — 1,050,000-token window. Mandatory-reasoning; strong all-rounder for implementation and review."
+
+[agents.astra62]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-astra"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "astra"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] GPT-6.2 Astra via OpenAI DIRECT. Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use astra instead."
+
+[agents.astra62-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-astra"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "astra-high"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL HIGH] Exactly the same as astra62 (the house default, high), with the level spelled out in the name so every Astra level used in the cast has an explicit agent: astra62-medium · astra62-high · astra62-xhigh · astra62-max. GPT-6.2 Astra via OpenAI DIRECT. Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use astra-high instead."
+
+[agents.astra62-low]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-astra"
+effort = "low"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "astra-low"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL LOW] Same identity as astra62 (thinking level high) but every turn runs at variant low; for the lightest jobs. GPT-6.2 Astra via OpenAI DIRECT. Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use astra-low instead."
+
+[agents.astra62-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-astra"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "astra-max"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL MAX] Same identity as astra62 (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max. GPT-6.2 Astra via OpenAI DIRECT. Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use astra-max instead."
+
+[agents.astra62-max-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/openai/gpt-6.2-astra"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "astra-max-or"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL MAX] Same identity as astra62-or (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max. GPT-6.2 Astra via OpenRouter, routed; same model as astra62, for when the direct route is degraded or for provider diversity. OpenAI-published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use astra-max-or instead."
+
+[agents.astra62-medium]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-astra"
+effort = "medium"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "astra-medium"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL MEDIUM] Same identity as astra62 (thinking level high) but every turn runs at variant medium; for lighter jobs and quick tests. GPT-6.2 Astra via OpenAI DIRECT. Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use astra-medium instead."
+
+[agents.astra62-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/openai/gpt-6.2-astra"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "astra-or"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] GPT-6.2 Astra via OpenRouter, routed; same model as astra62, for when the direct route is degraded or for provider diversity. OpenAI-published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use astra-or instead."
+
+[agents.astra62-xhigh]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-astra"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "astra-xhigh"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL XHIGH] Same identity as astra62 (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh. GPT-6.2 Astra via OpenAI DIRECT. Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use astra-xhigh instead."
+
+[agents.conductor]
+mode = "primary"
+backend = "opencode"
+install_in_opencode = true
+permission_profile = "worker"
+body_template = "conductor"
+status = "active"
+description = "The CONDUCTOR: the agent every conductor session runs as (oc_launch.py and self-resume set it; pick it in the TUI before pasting a hand-started ignition). A primary agent, so it is selectable in the TUI and never offered to a conductor as a subagent. No model line: oc_launch passes the model and thinking level on every launch, and a hand-started session uses the config default until switched. Its body replaces OpenCode's built-in coding prompt; ~/AGENTS.md still follows it. Denies subagent: inside a program every worker is a top-level session started by oc_seat.sh (dispatch, fork, quick), never a subagent, and a Claude agent through subagent would bill the Anthropic API (Dan's rule; removable: delete the subagent line below). Also denies execute, question and skill. File editing and web search/fetch are available, without changing Conductor doctrine."
+
+[agents.ds41-flash]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/deepseek/deepseek-v4.1-flash-1017"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "DeepSeek V4.1 Flash (the 1017 build, DeepSeek-V4.1-Flash-1017) via OpenRouter — 1,048,576-token window, reasoning effort max (catalog variants low|high|max; the provider default is high; max by Dan's ruling, Manager-Session-104 — cheap and fast enough that max is the default). Fast, cheap reconnaissance/implementation worker added Session-020 as a speed alternative to qwen3-max / kimi-k3. Upstream routing pinned in opencode.json (providers.openrouter.models[\"deepseek/deepseek-v4.1-flash-1017\"].body.provider — order together, modal, novita, deepseek; fallbacks allowed; Fireworks ignored)."
+
+[agents.ds41cmdcode-flash]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash on Dan's Command Code GOAT (provider commandcode, proxy route cmdcode) — 1,000,000-token window, reasoning effort max. $10 a month buys $100 on Flash; first-use 5-hour $20 and weekly $50 windows. List price $0.15 input / $0.003 cache read / $0.60 output per M off-peak, double weekdays 01:00-04:00 and 06:00-10:00 UTC. Zero-data-retention header on this base model only. oc.sh usage estimates from the ledger. Capacity retries for up to 150 seconds; account limits pass at once. Live helper pool, chosen with Go, Ollama and Open Design by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool."
+
+[agents.ds41go-flash]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "opencode-go/deepseek-v4.1-flash"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "DeepSeek V4.1 Flash on Dan's OpenCode Go plan (provider opencode-go, Go Plus; one monthly pool with 5-hour 20% and weekly 50% windows) — 1,000,000-token window, reasoning effort max. List price $0.15 input / $0.003 cache read / $0.60 output per M off-peak, double weekdays 01:00-04:00 and 06:00-10:00 UTC. Helpers choose this pool, ds41ollama-flash, ds41cmdcode-flash or ds41opendesign-flash by room left at start; ladder order breaks ties. Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. ds41-flash on OpenRouter and later CAST steps remain outage and refusal fallbacks [ap:DDXU5A]. Never in a company-facing program (no Chinese model)."
+
+[agents.ds41ollama-flash]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "ollama-cloud/deepseek-v4.1-flash"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash on Dan's Ollama Cloud Max (provider ollama-cloud, proxy route ollama) — 1,048,576-token window, reasoning effort max. $100 a month buys $300 of usage, one monthly window, 10 concurrent requests. List price $0.15 input / $0.003 cache read / $0.60 output per M off-peak, double weekdays 12:00-18:00 UTC. Ollama's own balance meter feeds oc.sh usage. Capacity retries for up to 150 seconds; account limits pass at once. Live helper pool, chosen with Go, Command Code and Open Design by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool."
+
+[agents.ds41opendesign-flash]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "opendesign/deepseek-v4.1-flash"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash on Dan's Open Design Go Max (provider opendesign, Chat Completions through proxy route opendesign) — 1,048,000-token context, 65,536-token output limit, reasoning effort max. $200 monthly list; the live funding meter reads a 750,000-credit weekly Coding Plan and separate subscription wallet. Published $0.30 input / $0.006 cache read / $1.20 output per M drains Coding Plan credits at 0.5 times those rates. oc.sh usage reads funding windows; the monthly $600 ledger allowance remains an estimate. Capacity retries for up to 150 seconds; account limits pass at once. Live tool-using helper pool, chosen with Go, Ollama and Command Code by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool."
+
+[agents.fable51]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-1"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] Claude Fable 5.1 on CLAUDE CODE on Dan's Max subscription (a top-level session started by oc_seat dispatch, id cc-…; never installed into OpenCode, so never dispatched by subagent; per-token Claude through OpenCode is the -or twin, fable51-or) — 1M window. Strong author/reviewer; mandatory-reasoning model (adaptive thinking, effort settable)."
+
+[agents.fable51-max]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-1"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] Same identity as fable51 (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max. Claude Fable 5.1 on CLAUDE CODE on Dan's Max subscription (a top-level session started by oc_seat dispatch, id cc-…; never installed into OpenCode, so never dispatched by subagent; per-token Claude through OpenCode is the -or twin, fable51-or) — 1M window. Strong author/reviewer; mandatory-reasoning model (adaptive thinking, effort settable)."
+
+[agents.fable51-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/anthropic/claude-fable-5.1"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Claude Fable 5.1 via OpenRouter — 1M window. Same model as fable51, routed; use when the direct route is degraded or for provider diversity."
+
+[agents.fable51-xhigh]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-1"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL XHIGH] Same identity as fable51 (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh. Claude Fable 5.1 on CLAUDE CODE on Dan's Max subscription (a top-level session started by oc_seat dispatch, id cc-…; never installed into OpenCode, so never dispatched by subagent; per-token Claude through OpenCode is the -or twin, fable51-or) — 1M window. Strong author/reviewer; mandatory-reasoning model (adaptive thinking, effort settable)."
+
+[agents.fable52]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-2"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] Claude Fable 5.2 on CLAUDE CODE on Dan's Max subscription (a top-level session started by oc_seat dispatch, id cc-…; never installed into OpenCode, so never dispatched by subagent; Claude Code on Max only, no -or twin) — 1M window, 128K output, released 2026-11-09. Strong author/reviewer; mandatory-reasoning model (adaptive thinking, effort settable)."
+
+[agents.fable52-max]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-2"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] Same identity as fable52 (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max. Claude Fable 5.2 on CLAUDE CODE on Dan's Max subscription (a top-level session started by oc_seat dispatch, id cc-…; never installed into OpenCode, so never dispatched by subagent; Claude Code on Max only, no -or twin) — 1M window, 128K output, released 2026-11-09. Strong author/reviewer; mandatory-reasoning model (adaptive thinking, effort settable)."
+
+[agents.fable52-xhigh]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-2"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL XHIGH] Same identity as fable52 (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh. Claude Fable 5.2 on CLAUDE CODE on Dan's Max subscription (a top-level session started by oc_seat dispatch, id cc-…; never installed into OpenCode, so never dispatched by subagent; Claude Code on Max only, no -or twin) — 1M window, 128K output, released 2026-11-09. Strong author/reviewer; mandatory-reasoning model (adaptive thinking, effort settable)."
+
+[agents.gemini-flash]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "google/gemini-3.8-flash"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Gemini 3.8 Flash via Google DIRECT — ~1M window. Fast and cheap. REQUIRES `opencode auth login -p google` before first use (no Google credential as of Sept 13 2026) — until then use gemini-flash-or."
+
+[agents.gemini-flash-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/google/gemini-3.8-flash"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Gemini 3.8 Flash via OpenRouter — 1,048,576-token window. Fast and cheap; works today (no Google credential needed). Note: as a pinned subagent this model never mid-session-switches, so the cross-model 400 class does not apply here."
+
+[agents.glm53-flashx]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/z-ai/glm-5.3-flashx"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "retired"
+status_reason = "retired: use glm53-openrouter-flashx"
+twin_agent = "glm53-openrouter-flashx"
+description = "retired: use glm53-openrouter-flashx. Kept so existing prompts that name this file still launch. Metered OpenRouter dollars, not the Coding Plan: the plan refuses FlashX at high and at max (HTTP 429 code 1311). New work uses glm53-openrouter-flashx, or the plan Flash agents when Flash is enough. Never in a company-facing program (no Chinese model)."
+
+[agents.glm53-openrouter-flashx]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/z-ai/glm-5.3-flashx"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Metered OpenRouter dollars, not the Coding Plan. GLM-5.3-FlashX via OpenRouter (Z.AI serving, snapshot z-ai/glm-5.3-flashx-20260918, $0.37 in / $1.25 out per M). The plan cannot serve it: z.ai's own page says \"GLM-5.3-FlashX is not yet available on the plan\", and a call at high and at max on /api/coding/paas/v4 returns HTTP 429 code 1311, \"Your current subscription plan does not yet include access to GLM-5.3-FlashX\" (the Anthropic plan endpoint refuses the same way). Reasoning effort pinned to MAX in opencode.json, because a variant line here would be ignored. Fallback: sol61. Never in a company-facing program (no Chinese model)."
+
+[agents.glm53-openrouter-prime]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/z-ai/glm-5.3-prime"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Metered OpenRouter dollars, not the Coding Plan. GLM-5.3 Prime via OpenRouter (Alibaba serving, snapshot z-ai/glm-5.3-prime-20260921, $2.80 in / $8.80 out per M): the speed lane of plain GLM-5.3, not a new model. z.ai has no Prime id the plan serves. glm-5.3-prime returns HTTP 400 code 1211, \"Unknown Model, please check the model code.\", at high and at max, on the plan chat endpoint and the Anthropic endpoint. glm-5.3-highspeed is recognized and refused HTTP 429 code 1311, \"Your current subscription plan does not yet include access to GLM-5.3-Highspeed\", so it is not a plan substitute. Reasoning effort pinned to MAX in opencode.json. Fallback: sol61. Never in a company-facing program (no Chinese model)."
+
+[agents.glm53sub-flash-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "zai-coding-plan/glm-5.3-flash"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH] Same identity as glm53sub-flash-max at variant high. GLM-5.3-Flash via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan, the plan's own endpoint /api/coding/paas/v4: flat rate, $0 per token; Flash costs about a third of plain GLM-5.3's plan credits) — 1,000,000-token window, thinking low · high · max. The smaller newly trained multimodal line (320B/18B, released 2026-08-26), not plain GLM-5.3 run faster. This is the flat-rate route. For spec-driven implementer seats and legwork. Fallback: sol61-high. Never in a company-facing program (no Chinese model)."
+
+[agents.glm53sub-flash-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "zai-coding-plan/glm-5.3-flash"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] GLM-5.3-Flash via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan, the plan's own endpoint /api/coding/paas/v4: flat rate, $0 per token; Flash costs about a third of plain GLM-5.3's plan credits) — 1,000,000-token window, thinking low · high · max (max is its default). The smaller newly trained multimodal line (320B/18B, released 2026-08-26), not plain GLM-5.3 run faster. This is the flat-rate route. For spec-driven implementer seats and legwork. Fallback: sol61-max. Never in a company-facing program (no Chinese model)."
+
+[agents.glm53sub-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "zai-coding-plan/glm-5.3"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH] Same identity as glm53sub-max at variant high. GLM-5.3 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan, the plan's own endpoint /api/coding/paas/v4: flat rate, $0 per token; its 5-hour and weekly credit windows pay) — 1,000,000-token window, 131,072 output, thinking low · high · max. For spec-driven implementer seats and legwork, a tier below Kimi K3.1 Pro on the implementer benchmarks ([ap:UYCFF4]). Fallback: sol61-high. Never in a company-facing program (no Chinese model). Z.AI's 429 1313 (Fair Usage Policy restriction) is Dan's stop sign, and a used-up window or plan is final too: the proxy passes either at once and the seat falls back."
+
+[agents.glm53sub-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "zai-coding-plan/glm-5.3"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] GLM-5.3 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan, the plan's own endpoint /api/coding/paas/v4: flat rate, $0 per token; its 5-hour and weekly credit windows pay) — 1,000,000-token window, 131,072 output, thinking low · high · max (max is its default). For spec-driven implementer seats and legwork, a tier below Kimi K3.1 Pro on the implementer benchmarks ([ap:UYCFF4]). Fallback: sol61-max. Never in a company-facing program (no Chinese model). Z.AI's 429 1313 (Fair Usage Policy restriction) is Dan's stop sign, and a used-up window or plan is final too: the proxy passes either at once and the seat falls back."
+
+[agents.glm54sub-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "zai-coding-plan/glm-5.4"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH] Same identity as glm54sub-max at variant high. GLM-5.4 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan, the plan's own endpoint /api/coding/paas/v4: flat rate, $0 per token; its 5-hour and weekly credit windows pay) — 1,000,000-token window, 131,072 output, thinking low · high · max. For spec-driven implementer seats and legwork. Fallback: sol61-high. Never in a company-facing program (no Chinese model)."
+
+[agents.glm54sub-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "zai-coding-plan/glm-5.4"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] GLM-5.4 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan, the plan's own endpoint /api/coding/paas/v4: flat rate, $0 per token; its 5-hour and weekly credit windows pay) — 1,000,000-token window, 131,072 output, thinking low · high · max. For spec-driven implementer seats and legwork. Fallback: sol61-max. Never in a company-facing program (no Chinese model)."
+
+[agents.grok46]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "xai/grok-4.6"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Grok 4.6 via xAI DIRECT — 500,000-token window (higher pricing above 200K). Reasoning model; reasoning_effort low|medium|high|xhigh (xAI default high; pinned xhigh here per Dan). Navigator / reviewer seat; superseded by grok47 for new programs."
+
+[agents.grok46-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/x-ai/grok-4.6"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Grok 4.6 via OpenRouter — same model as grok46, routed through the OpenRouter credential. 500K window. Fallback route."
+
+[agents.grok47]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "xai/grok-4.7"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Grok 4.7 via xAI DIRECT — 500,000-token window (higher pricing above 200K). Frontier reasoning model, released 2026-09-21; reasoning_effort low|medium|high|xhigh (xAI default high; pinned xhigh here per Dan). Navigator / reviewer seat."
+
+[agents.grok47-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/x-ai/grok-4.7"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Grok 4.7 via OpenRouter — same model as grok47, routed through the OpenRouter credential. 500K window. Fallback route."
+
+[agents.grok47sub-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "xai/grok-4.7"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH] Grok 4.7 via xAI DIRECT on Dan's Grok Ultra subscription (OpenCode's built-in xAI subscription OAuth, the active credential of provider xai: the Ultra weekly pool pays, not the metered API) — 500,000-token window; reasoning_effort low|medium|high|xhigh (xAI default high). Implementer seats, especially detailed-spec execution ([ap:KCTALZ]). OpenCode's cost column shows the API-equivalent value at xAI's API rates, not a bill. Fallback: sol61-high."
+
+[agents.kimi-k3]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "moonshotai/kimi-k3"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Kimi K3 via Moonshot DIRECT — 1,048,576-token window. Fast, cheap; good for recon, audits, prose work. Native-caching route."
+
+[agents.kimi-k3-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/moonshotai/kimi-k3"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Kimi K3 via OpenRouter — 1,048,576-token window. Same model as kimi-k3, routed. Upstream routing pinned in opencode.json (providers.openrouter.models[\"moonshotai/kimi-k3\"].options.provider — order sail-research → parasail → baseten, allow_fallbacks false, so no slow provider is ever hit). Chosen because Kimi K3 has 20 OpenRouter endpoints and runs far slower on some (Moonshot direct ~25 tps); these three are the fast, 1M-context, tool-capable ones (Manager-Session-037)."
+
+[agents.kimi31-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "kimi-code-plan-global/k3.1-pro"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH] Same identity as kimi31-max at variant high. Kimi K3.1 Pro via Kimi Code DIRECT (provider kimi-code-plan-global, Dan's Kimi Code subscription: flat rate, $0 per token) — 1,048,576-token window, 131,072 output, thinking always on (low · high · max). For spec-driven implementer seats: Sol-class at executing a detailed specification, about half of Sol or Opus at deciding for itself ([ap:KCTALZ]). Fallback: sol61-high. Never in a company-facing program (no Chinese model). Moonshot's 429 \"concurrent request limit\" is Dan's stop sign: the proxy passes it at once and the seat falls back."
+
+[agents.kimi31-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "kimi-code-plan-global/k3.1-pro"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] Kimi K3.1 Pro via Kimi Code DIRECT (provider kimi-code-plan-global, Dan's Kimi Code subscription: flat rate, $0 per token) — 1,048,576-token window, 131,072 output, thinking always on (low · high · max; max is its default). For spec-driven implementer seats: Sol-class at executing a detailed specification, about half of Sol or Opus at deciding for itself ([ap:KCTALZ]). Fallback: sol61-max. Never in a company-facing program (no Chinese model). Moonshot's 429 \"concurrent request limit\" is Dan's stop sign: the proxy passes it at once and the seat falls back."
+
+[agents.manager]
+mode = "primary"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol-fast"
+effort = "medium"
+permission_profile = "manager"
+body_template = "manager"
+status = "active"
+description = "The MANAGER: Dan's own conversation agent for Manager Sessions (a primary agent: selectable in the TUI, and the default in the manager-sessions project through its opencode.json default_agent). Its body below is the whole Manager system prompt and replaces OpenCode's built-in coding prompt. Wrapper fallback: GPT-6.1 Sol Fast/medium; GPT speed has no default, so choose Fast or ordinary non-Fast explicitly by the week's program load and allotment risk before reset. Switch model or level mid-session freely (the payload proxy folds V2's mid-session level changes, which the plan would otherwise reject). Denies only execute and skill (never used; they add OpenCode's code-mode catalogue and skills list, about 1.3K tokens, to every request); every other tool stays (added Manager-Session-149)."
+
+[agents.manager-gpt]
+mode = "primary"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol-fast"
+effort = "medium"
+permission_profile = "manager"
+body_template = "manager_gpt"
+status = "active"
+description = "The MANAGER for GPT models: the same Manager prompt as manager.md, with a GPT-only initiative overlay at its very start, at the hinge before the tool reference, and at its very end. Pick it in the agent picker for a Manager Session on GPT. Wrapper fallback: GPT-6.1 Sol Fast/medium (872,000-token harness operating window); GPT speed has no default, so choose Fast (priority service tier: 2 times the Standard rate in API pricing; subscription points unmeasured) or ordinary non-Fast explicitly by the week's program load and allotment risk before reset. Generated by scripts/build_manager_gpt_agent.py from agents/agent/manager.md and agents/manager-gpt/; never edit it by hand."
+
+[agents.manager-quick]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol-fast"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "manager_quick"
+status = "active"
+description = "[QUICK WORKER FOR THE MANAGER · wrapper fallback GPT-6.1 Sol Fast/XHIGH] GPT speed has no default: choose Fast (priority service tier: 2 times the Standard rate in API pricing; subscription points unmeasured) or ordinary non-Fast Sol at the same level by program load and allotment risk before the next reset. At each launch and steer, pass speed/thinking explicitly through the subagent model string, e.g. model openai/gpt-6.1-sol#medium or openai/gpt-6.1-sol-fast#max. Sol is $2 input / $0.10 cached input / $10 output per M Standard ($4 / $0.20 / $15 above 272K input); 872,000-token harness operating window. Its body is generated from quick-worker/AGENTS.md by scripts/build_manager_quick_agent.py; never edit it by hand."
+
+[agents.opus5]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Claude Opus 5 on CLAUDE CODE on Dan's Max subscription (a top-level session started by oc_seat dispatch, id cc-…; never installed into OpenCode, so never dispatched by subagent; per-token Claude through OpenCode is the -or twin) — 1M window, 128K output. Heavyweight: spec authorship, hard audits, adjudication-grade judgment."
+
+[agents.opus5-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/anthropic/claude-opus-5"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Claude Opus 5 via OpenRouter — 1M window. Same model as opus5, routed; use when the direct route is degraded or for provider diversity."
+
+[agents.opus55]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-5"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] Claude Opus 5.5 on CLAUDE CODE on Dan's Max subscription (a top-level session started by oc_seat dispatch, id cc-…; never installed into OpenCode, so never dispatched by subagent; per-token Claude through OpenCode is the -or twin) — 1M window, 128K output, released 2026-09-22. Heavyweight: spec authorship, hard audits, adjudication-grade judgment. Reasoning effort pinned high per Dan (added Manager-Session-035)."
+
+[agents.opus55-max]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-5"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] Same identity as opus55 (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max (added Manager-Session-089-a). Claude Opus 5.5 on CLAUDE CODE on Dan's Max subscription (a top-level session started by oc_seat dispatch, id cc-…; never installed into OpenCode, so never dispatched by subagent; per-token Claude through OpenCode is the -or twin) — 1M window, 128K output, released 2026-09-22. Heavyweight: spec authorship, hard audits, adjudication-grade judgment. "
+
+[agents.opus55-max-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/anthropic/claude-opus-5.5"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] Same identity as opus55-or (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max (added Manager-Session-089-a). Claude Opus 5.5 via OpenRouter — 1M window, 128K output, released 2026-09-22. $4 in / $20 out per M. Same model as opus55, routed; use when the direct route is degraded or for provider diversity. "
+
+[agents.opus55-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/anthropic/claude-opus-5.5"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] Claude Opus 5.5 via OpenRouter — 1M window, 128K output, released 2026-09-22. $4 in / $20 out per M. Same model as opus55, routed; use when the direct route is degraded or for provider diversity. Reasoning effort pinned high per Dan (added Manager-Session-035)."
+
+[agents.opus55-xhigh]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-5"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL XHIGH] Same identity as opus55 (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh (added Manager-Session-089-a). Claude Opus 5.5 on CLAUDE CODE on Dan's Max subscription (a top-level session started by oc_seat dispatch, id cc-…; never installed into OpenCode, so never dispatched by subagent; per-token Claude through OpenCode is the -or twin) — 1M window, 128K output, released 2026-09-22. Heavyweight: spec authorship, hard audits, adjudication-grade judgment. "
+
+[agents.opus55-xhigh-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/anthropic/claude-opus-5.5"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL XHIGH] Same identity as opus55-or (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh (added Manager-Session-089-a). Claude Opus 5.5 via OpenRouter — 1M window, 128K output, released 2026-09-22. $4 in / $20 out per M. Same model as opus55, routed; use when the direct route is degraded or for provider diversity. "
+
+[agents.quick-astra-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6-astra"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL HIGH] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-astra-low]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6-astra"
+effort = "low"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL LOW] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-astra-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6-astra"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL MAX] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-astra-medium]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6-astra"
+effort = "medium"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-astra-xhigh]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6-astra"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL XHIGH] GPT-6 Astra via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-astra62-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-astra"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-astra-high"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL HIGH] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-astra-high instead."
+
+[agents.quick-astra62-low]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-astra"
+effort = "low"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-astra-low"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL LOW] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-astra-low instead."
+
+[agents.quick-astra62-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-astra"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-astra-max"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MAX] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-astra-max instead."
+
+[agents.quick-astra62-medium]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-astra"
+effort = "medium"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-astra-medium"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-astra-medium instead."
+
+[agents.quick-astra62-xhigh]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-astra"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-astra-xhigh"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.2 Astra via OpenAI DIRECT (the ChatGPT plan). Published Standard $8 input / $0.40 cached input / $40 output per M (above 272K input $16 / $0.80 / $60). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-astra-xhigh instead."
+
+[agents.quick-ds41-flash]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/deepseek/deepseek-v4.1-flash-1017"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek V4.1 Flash (1017 build) via OpenRouter, metered: an outage and refusal fallback after the four subscription pools quick-ds41go-flash (Go), quick-ds41ollama-flash (Ollama), quick-ds41cmdcode-flash (Command Code) and quick-ds41opendesign-flash (Open Design), which helpers choose by room left at start. Fixed subscription pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin one. CAST [ap:DDXU5A] owns the full order. Claude Haiku (quick-haiku55-high) is the exception for company-facing programs (rule:no_chinese), where no Chinese model may run. Dan may name another helper for a program. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-ds41cmdcode-flash]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash on Dan's Command Code GOAT (provider commandcode, proxy route cmdcode) — 1,000,000-token window, reasoning effort max. $10 a month buys $100 on Flash; first-use 5-hour $20 and weekly $50 windows. List price $0.15 input / $0.003 cache read / $0.60 output per M off-peak, double weekdays 01:00-04:00 and 06:00-10:00 UTC. Zero-data-retention header on this base model only. oc.sh usage estimates from the ledger. Capacity retries for up to 150 seconds; account limits pass at once. Live helper pool, chosen with Go, Ollama and Open Design by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-ds41go-flash]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "opencode-go/deepseek-v4.1-flash"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek V4.1 Flash on Dan's OpenCode Go plan (provider opencode-go, Go Plus, flat rate). Helpers choose this pool, quick-ds41ollama-flash (Ollama), quick-ds41cmdcode-flash (Command Code) or quick-ds41opendesign-flash (Open Design) by room left at start; ladder order breaks ties. Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. quick-ds41-flash on OpenRouter and later CAST steps remain outage and refusal fallbacks [ap:DDXU5A], on the same socket. Claude Haiku (quick-haiku55-high) is the company-facing exception (rule:no_chinese), where no Chinese model may run. Dan may name another helper for a program. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-ds41ollama-flash]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "ollama-cloud/deepseek-v4.1-flash"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash on Dan's Ollama Cloud Max (provider ollama-cloud, proxy route ollama) — 1,048,576-token window, reasoning effort max. $100 a month buys $300 of usage, one monthly window, 10 concurrent requests. List price $0.15 input / $0.003 cache read / $0.60 output per M off-peak, double weekdays 12:00-18:00 UTC. Ollama's own balance meter feeds oc.sh usage. Capacity retries for up to 150 seconds; account limits pass at once. Live helper pool, chosen with Go, Command Code and Open Design by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-ds41opendesign-flash]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "opendesign/deepseek-v4.1-flash"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash on Dan's Open Design Go Max (provider opendesign, Chat Completions through proxy route opendesign) — 1,048,000-token context, 65,536-token output limit, reasoning effort max. $200 monthly list; the live funding meter reads a 750,000-credit weekly Coding Plan and separate subscription wallet. Published $0.30 input / $0.006 cache read / $1.20 output per M drains Coding Plan credits at 0.5 times those rates. oc.sh usage reads funding windows; the monthly $600 ledger allowance remains an estimate. Capacity retries for up to 150 seconds; account limits pass at once. Live tool-using helper pool, chosen with Go, Ollama and Command Code by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-fable51-high]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-1"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL HIGH] Claude Fable 5.1 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+
+[agents.quick-fable51-max]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-1"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MAX] Claude Fable 5.1 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+
+[agents.quick-fable51-medium]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-1"
+effort = "medium"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Fable 5.1 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+
+[agents.quick-fable51-xhigh]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-1"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Fable 5.1 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+
+[agents.quick-fable52-high]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-2"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL HIGH] Claude Fable 5.2 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+
+[agents.quick-fable52-max]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-2"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MAX] Claude Fable 5.2 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+
+[agents.quick-fable52-medium]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-2"
+effort = "medium"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Fable 5.2 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+
+[agents.quick-fable52-xhigh]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-fable-5-2"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Fable 5.2 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+
+[agents.quick-glm53-flashx]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/z-ai/glm-5.3-flashx"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "retired"
+status_reason = "retired: use quick-glm53-openrouter-flashx"
+twin_agent = "quick-glm53-openrouter-flashx"
+description = "retired: use quick-glm53-openrouter-flashx. Kept so existing prompts that name this file still launch. Metered OpenRouter dollars. The helper fallback is now quick-glm53sub-flash-high on the Coding Plan. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-glm53-openrouter-flashx]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/z-ai/glm-5.3-flashx"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · REASONING PINNED TO MAX in opencode.json] Metered OpenRouter dollars, not the Coding Plan. GLM-5.3-FlashX via OpenRouter. The plan refuses it at high and at max (HTTP 429 code 1311). Fallback quick-sol61. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-glm53-openrouter-prime]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/z-ai/glm-5.3-prime"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · REASONING PINNED TO MAX in opencode.json] Metered OpenRouter dollars, not the Coding Plan. GLM-5.3 Prime via OpenRouter (Alibaba). The plan has no Prime id: glm-5.3-prime is HTTP 400 code 1211 at high and at max. Fallback quick-sol61. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-glm53sub-flash-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "zai-coding-plan/glm-5.3-flash"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL HIGH] GLM-5.3-Flash via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate; about a third of plain GLM-5.3's plan credits) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-high. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-glm53sub-flash-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "zai-coding-plan/glm-5.3-flash"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL MAX] GLM-5.3-Flash via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate; about a third of plain GLM-5.3's plan credits) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-max. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-glm53sub-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "zai-coding-plan/glm-5.3"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL HIGH] GLM-5.3 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-high. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-glm53sub-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "zai-coding-plan/glm-5.3"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL MAX] GLM-5.3 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-max. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-glm54sub-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "zai-coding-plan/glm-5.4"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL HIGH] GLM-5.4 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-high. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-glm54sub-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "zai-coding-plan/glm-5.4"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL MAX] GLM-5.4 via Z.AI DIRECT on Dan's GLM Coding Plan subscription (provider zai-coding-plan: flat rate) — 1,000,000-token window. Spec-driven implementation and legwork; fallback quick-sol61-max. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-grok47sub-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "xai/grok-4.7"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL HIGH] Grok 4.7 via xAI DIRECT on Dan's Grok Ultra subscription (provider xai, OpenCode's subscription OAuth: the Ultra weekly pool pays) — 500,000-token window. Implementation; fallback quick-sol61-high. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-grok47sub-xhigh]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "xai/grok-4.7"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL XHIGH] Grok 4.7 via xAI DIRECT on Dan's Grok Ultra subscription (provider xai, OpenCode's subscription OAuth: the Ultra weekly pool pays) — 500,000-token window. The gatherer of the boom's tool mode (oc.sh view -v --tools); implementation; fallback quick-sol61-xhigh. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-haiku55-high]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-haiku-5-5"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL HIGH] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started by oc_seat quick; doctrine from quick-worker/AGENTS.md, adapted by scripts/claude_headless/seat_prompt.py."
+
+[agents.quick-haiku55-low]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-haiku-5-5"
+effort = "low"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL LOW] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started by oc_seat quick; doctrine from quick-worker/AGENTS.md, adapted by scripts/claude_headless/seat_prompt.py."
+
+[agents.quick-haiku55-max]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-haiku-5-5"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL MAX] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started by oc_seat quick; doctrine from quick-worker/AGENTS.md, adapted by scripts/claude_headless/seat_prompt.py."
+
+[agents.quick-haiku55-medium]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-haiku-5-5"
+effort = "medium"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started by oc_seat quick; doctrine from quick-worker/AGENTS.md, adapted by scripts/claude_headless/seat_prompt.py."
+
+[agents.quick-haiku55-xhigh]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-haiku-5-5"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK HELPER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Haiku 5.5 on Dan's Max subscription through the native host, never the Anthropic API. The restricted-program helper exception (rule:no_chinese), where no Chinese model may run. Other helpers use four DeepSeek subscription pools by room left at start (CAST [ap:DDXU5A]); Haiku remains a later outage fallback unless Dan names it. Fixed DeepSeek pool starts, including live proofs and tests, pass --model, or close the other DeepSeek families; an agent name alone does not pin a pool. Claude Code only, never installed into OpenCode. Started by oc_seat quick; doctrine from quick-worker/AGENTS.md, adapted by scripts/claude_headless/seat_prompt.py."
+
+[agents.quick-kimi-k3-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/moonshotai/kimi-k3"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL MAX] Kimi K3 via OpenRouter, pinned to the fast 1M-context providers (sail-research → parasail → baseten, no fallbacks; see opencode.json). Best-in-class for user-interface design work. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-kimi31-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "kimi-code-plan-global/k3.1-pro"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL HIGH] Kimi K3.1 Pro via Kimi Code DIRECT (provider kimi-code-plan-global, Dan's Kimi Code subscription: flat rate) — 1,048,576-token window. Spec-driven implementation; fallback quick-sol61-high. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-kimi31-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "kimi-code-plan-global/k3.1-pro"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL MAX] Kimi K3.1 Pro via Kimi Code DIRECT (provider kimi-code-plan-global, Dan's Kimi Code subscription: flat rate) — 1,048,576-token window. Spec-driven implementation; fallback quick-sol61-max. Never in a restricted/company-facing program (rule:no_chinese). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-luna6-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6-luna"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK HELPER · THINKING LEVEL HIGH] GPT-6 Luna via OpenAI DIRECT (the ChatGPT plan): an outage fallback helper, never the default (its place in the order: CAST [ap:DDXU5A]); for legwork, not long multi-step debugging. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-neon-high]
+mode = "subagent"
+backend = "antigravity"
+install_in_opencode = false
+model = "antigravity/gemini-4-neon"
+effort = "high"
+family = "neon"
+launch_modes = ["quick", "conductor"]
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "Native Antigravity Gemini 4 Neon (high) quick worker and Conductor."
+
+[agents.quick-neon-xhigh]
+mode = "subagent"
+backend = "antigravity"
+install_in_opencode = false
+model = "antigravity/gemini-4-neon"
+effort = "xhigh"
+family = "neon"
+launch_modes = ["quick", "conductor"]
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "Native Antigravity Gemini 4 Neon (xhigh) quick worker and Conductor."
+
+[agents.quick-opus55-high]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-5"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL HIGH] Claude Opus 5.5 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+
+[agents.quick-opus55-max]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-5"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MAX] Claude Opus 5.5 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+
+[agents.quick-opus55-medium]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-5"
+effort = "medium"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL MEDIUM] Claude Opus 5.5 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+
+[agents.quick-opus55-xhigh]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "anthropic/claude-opus-5-5"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · CLAUDE CODE ON MAX · THINKING LEVEL XHIGH] Claude Opus 5.5 on Dan's Max subscription, as a top-level Claude Code session through the local Claude host (never the Anthropic API). Claude Code only: never installed into OpenCode. Started only by oc_seat quick; its doctrine is the quick-worker folder's AGENTS.md, adapted for Claude Code (scripts/claude_headless/seat_prompt.py)."
+
+[agents.quick-sol61-fast-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol-fast"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL HIGH] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Started only by oc_seat quick in the quick-worker folder."
+
+[agents.quick-sol61-fast-low]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol-fast"
+effort = "low"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL LOW] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Started only by oc_seat quick in the quick-worker folder."
+
+[agents.quick-sol61-fast-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol-fast"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL MAX] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Started only by oc_seat quick in the quick-worker folder."
+
+[agents.quick-sol61-fast-medium]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol-fast"
+effort = "medium"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Started only by oc_seat quick in the quick-worker folder."
+
+[agents.quick-sol61-fast-xhigh]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol-fast"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.1 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Started only by oc_seat quick in the quick-worker folder."
+
+[agents.quick-sol61-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL HIGH] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-sol61-low]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol"
+effort = "low"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL LOW] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick in the quick-worker folder."
+
+[agents.quick-sol61-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL MAX] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick in the quick-worker folder."
+
+[agents.quick-sol61-medium]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol"
+effort = "medium"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-sol61-xhigh]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "[QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.1 Sol via OpenAI DIRECT (the ChatGPT plan). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+
+[agents.quick-sol62-fast-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol-fast"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-sol61-fast-high"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL HIGH] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-fast-high instead."
+
+[agents.quick-sol62-fast-low]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol-fast"
+effort = "low"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-sol61-fast-low"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL LOW] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-fast-low instead."
+
+[agents.quick-sol62-fast-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol-fast"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-sol61-fast-max"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MAX] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-fast-max instead."
+
+[agents.quick-sol62-fast-medium]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol-fast"
+effort = "medium"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-sol61-fast-medium"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-fast-medium instead."
+
+[agents.quick-sol62-fast-xhigh]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol-fast"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-sol61-fast-xhigh"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.2 Sol Fast via OpenAI DIRECT (the ChatGPT plan, priority service tier). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-fast-xhigh instead."
+
+[agents.quick-sol62-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-sol61-high"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL HIGH] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-high instead."
+
+[agents.quick-sol62-low]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol"
+effort = "low"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-sol61-low"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL LOW] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-low instead."
+
+[agents.quick-sol62-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol"
+effort = "max"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-sol61-max"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MAX] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-max instead."
+
+[agents.quick-sol62-medium]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol"
+effort = "medium"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-sol61-medium"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL MEDIUM] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-medium instead."
+
+[agents.quick-sol62-xhigh]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "quick-sol61-xhigh"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [QUICK WORKER · THINKING LEVEL XHIGH] GPT-6.2 Sol via OpenAI DIRECT (the ChatGPT plan). Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15). 872,000-token operating window in this harness (a harness cap). Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md). Use quick-sol61-xhigh instead."
+
+[agents.qwen3-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/qwen/qwen3.8-max-0902"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "Qwen 3.8 Max via OpenRouter — 1M window. The recorded implementer model; strong at source-code reconnaissance and multi-file implementation work."
+
+[agents.sol61]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] GPT-6.1 Sol via OpenAI DIRECT (released 2026-09-29). Close to GPT-6 Astra on agentic coding and real work at about one fifth of its price; cache reuse about $0.10 per M (one tenth of Astra's). Mandatory reasoning. Added Manager-Session-088; first use as the RECON of the LINE COUNT program."
+
+[agents.sol61-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH] Exactly the same as sol61 (the house default, high), with the level spelled out in the name so every OpenAI-direct Sol level has an explicit agent: sol61-medium · sol61-high · sol61-xhigh · sol61-max (added Manager-Session-135). GPT-6.1 Sol via OpenAI DIRECT (released 2026-09-29). Close to GPT-6 Astra on agentic coding and real work at about one fifth of its price; cache reuse about $0.10 per M (one tenth of Astra's). Mandatory reasoning. Added Manager-Session-088; first use as the RECON of the LINE COUNT program."
+
+[agents.sol61-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] Same identity as sol61 (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max (added Manager-Session-089-a). GPT-6.1 Sol via OpenAI DIRECT (released 2026-09-29). Close to GPT-6 Astra on agentic coding and real work at about one fifth of its price; cache reuse about $0.10 per M (one tenth of Astra's). Mandatory reasoning. Added Manager-Session-088; first use as the RECON of the LINE COUNT program."
+
+[agents.sol61-max-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/openai/gpt-6.1-sol"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MAX] Same identity as sol61-or (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max (added Manager-Session-089-a). GPT-6.1 Sol via OpenRouter. Same model as sol61, routed; use when the direct route is degraded or for provider diversity. Added Manager-Session-088."
+
+[agents.sol61-medium]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol"
+effort = "medium"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL MEDIUM] Same identity as sol61 (thinking level high) but every turn runs at variant medium; for lighter jobs and quick tests (added Manager-Session-135). GPT-6.1 Sol via OpenAI DIRECT (released 2026-09-29). Close to GPT-6 Astra on agentic coding and real work at about one fifth of its price; cache reuse about $0.10 per M (one tenth of Astra's). Mandatory reasoning. Added Manager-Session-088; first use as the RECON of the LINE COUNT program."
+
+[agents.sol61-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/openai/gpt-6.1-sol"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] GPT-6.1 Sol via OpenRouter. Same model as sol61, routed; use when the direct route is degraded or for provider diversity. Added Manager-Session-088."
+
+[agents.sol61-xhigh]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.1-sol"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL XHIGH] Same identity as sol61 (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh (added Manager-Session-089-a). GPT-6.1 Sol via OpenAI DIRECT (released 2026-09-29). Close to GPT-6 Astra on agentic coding and real work at about one fifth of its price; cache reuse about $0.10 per M (one tenth of Astra's). Mandatory reasoning. Added Manager-Session-088; first use as the RECON of the LINE COUNT program."
+
+[agents.sol61-xhigh-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/openai/gpt-6.1-sol"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "active"
+description = "[THINKING LEVEL XHIGH] Same identity as sol61-or (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh (added Manager-Session-089-a). GPT-6.1 Sol via OpenRouter. Same model as sol61, routed; use when the direct route is degraded or for provider diversity. Added Manager-Session-088."
+
+[agents.sol62]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "sol61"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] GPT-6.2 Sol via OpenAI DIRECT. Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use sol61 instead."
+
+[agents.sol62-high]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "sol61-high"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL HIGH] Exactly the same as sol62 (the house default, high), with the level spelled out in the name so every Sol level used in the cast has an explicit agent: sol62-medium · sol62-high · sol62-xhigh · sol62-max. GPT-6.2 Sol via OpenAI DIRECT. Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use sol61-high instead."
+
+[agents.sol62-max]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "sol61-max"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL MAX] Same identity as sol62 (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max. GPT-6.2 Sol via OpenAI DIRECT. Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use sol61-max instead."
+
+[agents.sol62-max-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/openai/gpt-6.2-sol"
+effort = "max"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "sol61-max-or"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL MAX] Same identity as sol62-or (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max. GPT-6.2 Sol via OpenRouter, routed; same model as sol62, for when the direct route is degraded or for provider diversity. OpenAI-published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use sol61-max-or instead."
+
+[agents.sol62-medium]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol"
+effort = "medium"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "sol61-medium"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL MEDIUM] Same identity as sol62 (thinking level high) but every turn runs at variant medium; for lighter jobs and quick tests. GPT-6.2 Sol via OpenAI DIRECT. Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use sol61-medium instead."
+
+[agents.sol62-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/openai/gpt-6.2-sol"
+effort = "high"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "sol61-or"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] GPT-6.2 Sol via OpenRouter, routed; same model as sol62, for when the direct route is degraded or for provider diversity. OpenAI-published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use sol61-or instead."
+
+[agents.sol62-xhigh]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openai/gpt-6.2-sol"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "sol61-xhigh"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL XHIGH] Same identity as sol62 (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh. GPT-6.2 Sol via OpenAI DIRECT. Published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use sol61-xhigh instead."
+
+[agents.sol62-xhigh-or]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "openrouter/openai/gpt-6.2-sol"
+effort = "xhigh"
+permission_profile = "worker"
+body_template = "cast_worker"
+status = "not_for_use"
+status_reason = "GPT-6.2 launch ruling [ap:TP7NN2]"
+twin_agent = "sol61-xhigh-or"
+description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\"] [THINKING LEVEL XHIGH] Same identity as sol62-or (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh. GPT-6.2 Sol via OpenRouter, routed; same model as sol62, for when the direct route is degraded or for provider diversity. OpenAI-published Standard $2 input / $0.10 cached input / $10 output per M (above 272K input $4 / $0.20 / $15); Fast mode 2 times Standard. 1,050,000-token model window; 872,000-token operating window in this harness (a harness cap). Mandatory reasoning (reasoning effort none is rejected). Added for the GPT-6.2 integration (2026-11-18). Use sol61-xhigh-or instead."
