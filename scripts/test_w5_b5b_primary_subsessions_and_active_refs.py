@@ -603,7 +603,7 @@ def test_active_references_sql_and_required_table_check_are_meta_owned_on_one_sn
             assert answer["error"] == {
                 "code": "unknown_coverage", "message": f"missing required tables: {omit}"}
             assert answer["coverage"] == {"store": "silent"}
-            assert answer["stale"] == [f"missing tables: {omit}"]
+            assert answer["stale"] == [f"missing tables: {omit}", "store: silent"]
 
 
 def test_active_references_unions_every_source_canonical_sockets_and_excludes_closed_or_null():
