@@ -705,7 +705,9 @@ def test_status_prints_program_cores_answer_and_the_record_and_writes_nothing(en
     assert env.run("--by", "Dan", "--why", "a trial", "--json") == 0 and reply(capsys)["result"] == "paused"
     assert env.run("--status") == 0
     out = capsys.readouterr().out
-    assert f"⏸ paused since {iso(NOW)} by Dan (via cli) · why: a trial" in out
+    # Program Core's pause answer carries the underlying status while it is in force; this fixture indexes no program
+    # row, so it reads UNKNOWN — the honest answer for a store that has not seen the program.
+    assert f"⏸ paused since {iso(NOW)} by Dan (via cli) · underlying UNKNOWN · why: a trial" in out
     assert "Program Core, read fresh now: status paused" in out and '"why": "a trial"' in out
     assert env.run("--status", "--json") == 0
     r = reply(capsys)
