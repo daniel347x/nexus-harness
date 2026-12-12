@@ -268,18 +268,29 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         self.assertIn('<div class="pane-title">Conversation</div>', sessions_html)
         self.assertIn('<div class="pane-title">Rounds</div>', sessions_html)
         # Stage B: Programs direct-mounts the shared V2 pane module; the V1/V2 toggle + iframe are retired.
-        # Desktop quota bar and Standing Agents remain above #v2-programs-host.
+        # Desktop #sessions-notice, quota bar, and Standing Agents remain above #v2-programs-host.
         self.assertIn('id="v2-programs-host"', sessions_html)
         self.assertIn('src="/v2/v2-programs-pane.js"', sessions_html)
         host_idx = sessions_html.index('id="v2-programs-host"')
-        for kept_above in ('id="quota-bar"', 'href="/standing-agents.css"', 'id="standing-agents"'):
+        for kept_above in ('<p id="sessions-notice" role="status" hidden></p>', 'id="quota-bar"', 'href="/standing-agents.css"', 'id="standing-agents"'):
             idx = sessions_html.find(kept_above)
             self.assertGreater(idx, 0, f"Missing desktop sidebar widget in sessions.html: {kept_above}")
             self.assertLess(idx, host_idx, f"{kept_above} must sit above #v2-programs-host")
         self.assertIn('src="/sessions-quota.js"', sessions_html)
         self.assertIn('src="/standing-agents.js"', sessions_html)
-        for gone in ('id="v2-programs-toggle"', 'id="v2-programs-frame"'):
+        for gone in (
+            'id="v2-programs-toggle"',
+            'id="v2-programs-frame"',
+            'id="item-stars"',
+            'src="/marks.js"',
+            'src="/item-stars.js"',
+            'src="/item-tags.js"',
+            'src="/seen-latest.js"',
+            'src="/quota-halt.js"',
+        ):
             self.assertNotIn(gone, sessions_html)
+        sessions_css = (PANE_DIR / "static" / "sessions.css").read_text(encoding="utf-8")
+        self.assertIn("aside > #quota-bar, aside > #standing-agents { flex:none; }", sessions_css)
         # Desktop Conversation & Rounds direct-mount V2 shared core with zero iframes.
         self.assertIn('href="/v2/v2-widgets.css"', sessions_html)
         for src in ('/v2/markdown.js', '/v2/v2-marks-client.js', '/v2/v2-conversation-core.js', '/v2/v2-rounds-pane.js'):
@@ -465,8 +476,10 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         self.assertIn("#m-rounds-host", m_css)
         self.assertIn(".v2-phone-tool-details", m_css)
 
-        # Stage B: Programs is direct-mounted on both surfaces; the V1 Running tab and its strip are retired.
-        self.assertIn('id="item-stars"', sessions_html)
+        # Stage B: Programs is direct-mounted on both surfaces; the V1 Running tab, its strip, and unused
+        # desktop V1 marks/stars/tags/seen-latest scripts are retired from sessions.html.
+        self.assertNotIn('id="item-stars"', sessions_html)
+        self.assertIn('id="sessions-notice"', sessions_html)
         self.assertIn('id="v2-programs-host"', sessions_html)
         self.assertNotIn("sidebarOnly", sessions_js)
         self.assertIn('id="m-programs-host"', m_html)
@@ -682,7 +695,7 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         self.assertTrue((PANE_DIR / "static" / "conversation-reader.js").is_file(), "conversation-reader.js must stay for index.html/app.js/m.js")
         self.assertFalse((PANE_DIR / "static" / "m-programs.html").exists(), "m-programs.html is retired in Stage B")
 
-        # Dead desktop V1 conversation functions excised cleanly; opc-v2-toggle beacons restored.
+        # Dead desktop V1 conversation and sidebar/inventory/marks/cards functions excised cleanly; beacons intact.
         for dead_fn in (
             "function desktopPresenter(",
             "function makeRow(",
@@ -690,6 +703,17 @@ class V2ProxyAndToggleTests(unittest.TestCase):
             "function paintRoundsPanel(",
             "function latestBadge(",
             "function reconnect(",
+            "function loadManagerFamily(",
+            "function positionWhenReady(",
+            "function programPosition(",
+            "function inventory(",
+            "function lineageTree(",
+            "function list(",
+            "function ocList(",
+            "function poll(",
+            "function startCards(",
+            "opcMarks.kind(",
+            "opcProgramPosition",
         ):
             self.assertNotIn(dead_fn, sessions_js)
         self.assertIn("id=opc-pane@roundsHost,\n    //   slice_labels=opc-rounds,opc-pane,opc-v2,opc-v2-toggle,", sessions_js)
@@ -831,6 +855,8 @@ function boot(pageHtml, pageUrl, withV2) {
   if ('expected_version' in desk.st.posted[0]) throw new Error('expected_version must be omitted when base supplied');
   if (desk.st.posted[0].base !== 'base text' || desk.st.posted[0].operation_id !== 'op-1') throw new Error('missing C8 base/op');
   desk.st.noteOpts.afterSave(res1);
+  if (!desk.byId.get('sessions-notice').textContent.includes('version')) throw new Error('displaced notice missing');
+  if (desk.byId.get('sessions-notice').hidden !== false) throw new Error('displaced notice stayed hidden');
 
   // Empty clear with base sends action:'set' (not 'clear') so MarkStore.put_note enforces base.
   desk.st.nextRes = { ok: true, outcome: 'merged', note_version: 6 };
@@ -840,8 +866,15 @@ function boot(pageHtml, pageUrl, withV2) {
   }
   if ('expected_version' in desk.st.posted[1]) throw new Error('expected_version leaked on repeat save');
   desk.st.noteOpts.afterSave(res2);
+  if (!desk.byId.get('sessions-notice').textContent.includes('merged')) throw new Error('merged notice missing');
 
-  // 4. opcSidebar.openRunning routes 's:' + sid (Allocator / Inbox Standing Agents) straight to selectFromV2(sid).
+  // 4. opcSidebar.shown() returns boolean visibility (standing-agents.js checks === false).
+  if (desk.sandbox.opcSidebar.shown() !== true) throw new Error('opcSidebar.shown() must return true initially');
+  if (desk.sandbox.opcSidebar.shown(false) !== false) throw new Error('opcSidebar.shown(false) must return false');
+  if (desk.sandbox.opcSidebar.shown() !== false) throw new Error('opcSidebar.shown() must stay false while hidden');
+  if (desk.sandbox.opcSidebar.shown(true) !== true) throw new Error('opcSidebar.shown(true) must return true');
+
+  // 5. opcSidebar.openRunning routes 's:' + sid (Allocator / Inbox Standing Agents) straight to selectFromV2(sid).
   const openedInbox = desk.sandbox.opcSidebar.openRunning('s:ses_inbox0001abcd');
   if (!openedInbox || openedInbox.key !== 's:ses_inbox0001abcd') throw new Error('openRunning inbox failed: ' + JSON.stringify(openedInbox));
   if (!desk.st.convSessions.includes('ses_inbox0001abcd') || !desk.st.progSessions.includes('ses_inbox0001abcd')) {
@@ -860,6 +893,383 @@ function boot(pageHtml, pageUrl, withV2) {
 """
         proc = subprocess.run(["node", "-e", node_script, static_dir], capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, f"Node VM check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+        self.assertIn("OK", proc.stdout)
+
+    def test_leg15_v2_desktop_excision_composer_watch_and_current_manager_handoff(self):
+        """Leg 15 (Dual Tower #2 Seat A/B blockers 1-3):
+        1. Negative proof with #v2-programs-host present: zero /api/marks/*, zero opcMarks.kind,
+           zero /api/claude/sessions?role=Manager, zero /api/opencode/programs, zero 25 s positionWhenReady
+           spinning (opcProgramPosition absent), and zero V1 capture-phase click/change/keydown/pointerdown listeners.
+        2. Production-path Blocker 2: composer-only opcDesktopView.watchComposer holds strictly one
+           /api/cards?ids=<id>&since=V&hold=25 request when app.js registers a Manager, delivers
+           busy/idle/closedResumable/gone transitions into real app.js applyClaudeCard, and stops cleanly
+           on watchComposer(null) and pagehide.
+        3. Production-path Blocker 3: opcCurrentManager.open(id) sets app.js state.pendingTarget
+           synchronously before returning true (satisfying app.js:1354-1356 for Claude & OpenCode),
+           returns false cleanly when Claude host authority is uncached, and supports forReply."""
+        tests_dir = str(PANE_DIR / "tests")
+        static_dir = str(PANE_DIR / "static")
+        node_script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const staticDir = process.argv[1];
+const testsDir = process.argv[2];
+const { pane } = require(path.join(testsDir, 'pane-fixture.cjs'));
+const sessionsHtml = fs.readFileSync(path.join(staticDir, 'sessions.html'), 'utf8');
+const sessionsJs = fs.readFileSync(path.join(staticDir, 'sessions.js'), 'utf8');
+
+function makeEl(id, tag = 'div') {
+  const classes = new Set();
+  const listeners = new Map();
+  const flatten = ns => ns.flatMap(n => (n && n._isFrag) ? n.children : [n]);
+  return {
+    id, tagName: tag.toUpperCase(), dataset: {}, style: {}, hidden: false, textContent: '', innerHTML: '', value: '',
+    checked: false, disabled: false, children: [],
+    classList: {
+      add: (...cs) => cs.forEach(c => classes.add(c)),
+      remove: (...cs) => cs.forEach(c => classes.delete(c)),
+      toggle: (c, v) => v === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (v ? classes.add(c) : classes.delete(c)),
+      contains: c => classes.has(c),
+    },
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    addEventListener(type, fn, opts) { (listeners.get(type) || listeners.set(type, []).get(type)).push({ fn, opts }); },
+    removeEventListener() {},
+    append(...ns) { this.children.push(...flatten(ns)); },
+    replaceChildren(...ns) { this.children = flatten(ns); },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    closest: () => null,
+    getBoundingClientRect: () => ({ top: 0, bottom: 100, left: 0, right: 100, width: 100, height: 100 }),
+    focus() {},
+  };
+}
+
+const flush = () => new Promise(r => setImmediate(r));
+async function settle(cond, limit = 60) {
+  for (let i = 0; i < limit; i++) {
+    if (cond()) return;
+    await flush();
+  }
+  throw new Error('condition not reached');
+}
+
+(async () => {
+  // Real app.js fixture (parent editor frame).
+  const app = pane();
+  const ref = c => c.repeat(32);
+  const oldUuid = '11111111-1111-4111-8111-111111111111';
+  const curUuid = '22222222-2222-4222-8222-222222222222';
+  const curExec = 'cc-' + curUuid;
+  const oldExec = 'cc-' + oldUuid;
+  const ocMgrId = 'ses_mgr00000001';
+  const curTargetRef = ref('C');
+  const oldTargetRef = ref('O');
+
+  app.api.state.backend = 'claude';
+  app.api.state.claudeTarget = {
+    schemaVersion: 1, backend: 'claude', targetRef: oldTargetRef, storeRef: ref('S'), sessionRef: ref('J'),
+    scopeRef: ref('M'), leafRef: ref('L'), fileEpoch: ref('E'), uuid: oldUuid, leafUuid: null, source: 'host',
+    scope: 'main', title: 'Manager-Session-402', executionId: oldExec, generation: 1, role: 'Manager',
+    lifecycle: 'live', state: 'ready', capabilities: { nativeInput: true, controls: true, reconnect: false },
+  };
+  app.api.state.claudeTargetHint = app.api.state.claudeTarget;
+
+  // Sessions iframe sandbox with instrumented fetch, timers, listeners, and a trap opcMarks global.
+  const byId = new Map();
+  for (const m of sessionsHtml.matchAll(/\bid="([^"]+)"/g)) byId.set(m[1], makeEl(m[1]));
+  const docListeners = [];
+  const winListeners = new Map();
+  const intervals = [];
+  const timeouts = [];
+  const fetched = [];
+  const cardsQueue = [];
+  let cardsInFlight = 0;
+  let maxCardsInFlight = 0;
+  let cardsAborted = 0;
+  let marksKindCalls = 0;
+  let managers = [];
+  let managerListeners = [];
+  let allowTargetAuthority = false;
+  const postedToParent = [];
+
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    documentElement: makeEl('html', 'html'),
+    body: makeEl('body', 'body'),
+    getElementById: id => byId.get(id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: tag => makeEl('', tag),
+    createDocumentFragment: () => ({ _isFrag: true, children: [], append(...ns) { this.children.push(...ns); } }),
+    addEventListener(type, fn, opts) { docListeners.push({ type, fn, opts }); },
+    removeEventListener() {},
+  };
+
+  function emitManagers(next) {
+    managers = next;
+    for (const fn of managerListeners) fn({ type: 'managers', managers });
+  }
+
+  let stConvOpts = null;
+  let stProgOpts = null;
+  const parentProxy = {
+    opcTargetIntent: intent => app.ctx.opcTargetIntent(intent),
+    postMessage: msg => postedToParent.push(msg),
+    opcToolInspector: { held: () => null },
+  };
+
+  const sandbox = {
+    console, URL, URLSearchParams, AbortController, TextDecoder, TextEncoder, Map, Set, Promise, Date, Math, JSON, Error, RegExp, Object, Array, Number, String, Boolean,
+    setTimeout(fn, ms) { const t = setTimeout(fn, ms); timeouts.push(ms); return t; },
+    clearTimeout,
+    setInterval(fn, ms) { intervals.push(ms); return 1; },
+    clearInterval() {},
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: { search: '', pathname: '/sessions.html', origin: 'http://127.0.0.1:9911', href: 'http://127.0.0.1:9911/sessions.html' },
+    origin: 'http://127.0.0.1:9911',
+    document: doc,
+    frameElement: { id: 'claude-sessions-frame', closest: () => null },
+    parent: parentProxy,
+    addEventListener(type, fn, opts) { (winListeners.get(type) || winListeners.set(type, []).get(type)).push({ fn, opts }); },
+    removeEventListener() {},
+    // Deliberate trap: even if opcMarks somehow existed, excised sessions.js must NEVER call opcMarks.kind().
+    opcMarks: { kind(name) { marksKindCalls++; throw new Error('opcMarks.kind called: ' + name); } },
+    opcNoteEditor: { configure() {}, open() { return true; } },
+    opcV2Marks: {
+      createMarksClient() {
+        return {
+          fetchJson: async () => ({ ok: true }),
+          fetchManagers: async () => ({ ok: true, managers }),
+          getManagers: () => managers,
+          postMark: async () => ({ ok: true }),
+          subscribe(fn) { managerListeners.push(fn); return () => {}; },
+          destroy() {},
+        };
+      },
+    },
+    opcV2Programs: {
+      mountV2Programs(_h, opts) {
+        stProgOpts = opts;
+        return { setActiveSession() {}, setVisible() {}, revealSession() { return true; }, refresh() {}, getState() { return { programs: [] }; }, destroy() {} };
+      },
+    },
+    opcV2Conversation: {
+      mountV2Conversation(_h, opts) {
+        stConvOpts = opts;
+        return { setSession() {}, setStatus() {}, jumpToTurn() {}, jumpLatest() {}, destroy() {} };
+      },
+    },
+    opcV2Rounds: {
+      mountV2Rounds() { return { setSession() {}, setVisible() {}, destroy() {} }; },
+    },
+    fetch(url, options = {}) {
+      const u = String(url);
+      fetched.push(u);
+      if (u.startsWith('/api/marks/')) throw new Error('Forbidden V1 marks fetch: ' + u);
+      if (u.startsWith('/api/claude/sessions')) throw new Error('Forbidden V1 claude sessions fetch: ' + u);
+      if (u.startsWith('/api/opencode/programs')) throw new Error('Forbidden V1 opencode programs fetch: ' + u);
+      if (u.startsWith('/api/claude/target?')) {
+        const execId = new URLSearchParams(u.split('?')[1]).get('executionId');
+        if (!allowTargetAuthority) return Promise.resolve({ ok: false, status: 409, text: async () => JSON.stringify({ error: 'stale', status: 'stale' }) });
+        const tref = execId === curExec ? curTargetRef : oldTargetRef;
+        const uid = execId === curExec ? curUuid : oldUuid;
+        return Promise.resolve({
+          ok: true, status: 200,
+          text: async () => JSON.stringify({
+            status: 'authority', backend: 'claude', executionId: execId, generation: 2,
+            targetRef: tref, sessionRef: ref('R'), scopeRef: ref('P'),
+            targetInfo: { uuid: uid, role: 'Manager', title: execId === curExec ? 'Manager-Session-403' : 'Manager-Session-402', lifecycle: 'live', archived: false, capabilities: { nativeInput: true, controls: true, reconnect: false } },
+          }),
+        });
+      }
+      if (u.startsWith('/api/opencode/manager?')) {
+        const sid = new URLSearchParams(u.split('?')[1]).get('id');
+        return Promise.resolve({
+          ok: true, status: 200,
+          text: async () => JSON.stringify({
+            schemaVersion: 1, backend: 'opencode', sessionId: sid, title: 'Manager-Session-404',
+            target: { backend: 'opencode', sessionId: sid, witness: 'a'.repeat(64) },
+            capabilities: { send: true, control: true, context: true },
+          }),
+        });
+      }
+      if (u.startsWith('/api/cards?')) {
+        cardsInFlight++;
+        if (cardsInFlight > maxCardsInFlight) maxCardsInFlight = cardsInFlight;
+        return new Promise((resolve, reject) => {
+          const entry = { url: u, resolve, reject, signal: options.signal };
+          if (options.signal) {
+            options.signal.addEventListener('abort', () => {
+              cardsAborted++;
+              cardsInFlight = Math.max(0, cardsInFlight - 1);
+              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+            }, { once: true });
+          }
+          cardsQueue.push(entry);
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) });
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  doc.defaultView = sandbox;
+
+  vm.runInNewContext(sessionsJs, sandbox, { filename: 'sessions.js' });
+  await flush();
+
+  // ---- 1. Negative assertions with #v2-programs-host present
+  assert.equal(marksKindCalls, 0, 'opcMarks.kind must never run');
+  assert.equal(intervals.length, 0, 'no setInterval should run when V2 modules mounted cleanly');
+  assert.equal(sandbox.opcProgramPosition, undefined, 'opcProgramPosition must be removed');
+  assert.equal(sandbox.opcSidebar.positionWhenReady, undefined, 'opcSidebar.positionWhenReady must be removed');
+  const captureEvents = docListeners.filter(l => l.opts === true || l.opts?.capture === true);
+  assert.equal(captureEvents.length, 0, 'no V1 capture-phase document listeners allowed: ' + JSON.stringify(captureEvents.map(e => e.type)));
+  assert.equal(fetched.filter(u => u.startsWith('/api/cards?')).length, 0, 'no /api/cards before watchComposer');
+
+  // Selecting a numbered Manager or non-Manager worker fires ZERO V1 list walks.
+  allowTargetAuthority = true;
+  emitManagers([
+    { id: curExec, runtime: 'claude', is_primary: true, state: 'open', display_name: 'Manager-Session-403' },
+    { id: oldExec, runtime: 'claude', is_primary: false, state: 'open', display_name: 'Manager-Session-402' },
+  ]);
+  await settle(() => fetched.some(u => u.includes('/api/claude/target?executionId=' + curExec)));
+  stConvOpts.callbacks.onSelectSession(curExec);
+  stProgOpts.callbacks.onSelectSession('cc-33333333-3333-4333-8333-333333333333');
+  await flush();
+  assert.equal(fetched.filter(u => u.startsWith('/api/marks/')).length, 0);
+  assert.equal(fetched.filter(u => u.startsWith('/api/claude/sessions')).length, 0);
+  assert.equal(fetched.filter(u => u.startsWith('/api/opencode/programs')).length, 0);
+
+  // ---- 2. Blocker 2 production-path test: real app.js syncComposerCardWatch + applyClaudeCard
+  app.el('claude-sessions-frame').contentWindow = sandbox;
+  app.api.syncComposerCardWatch();
+  assert.equal(app.api.state.composerCardWatched, true, 'app.js must attach composer card watch');
+  await settle(() => cardsQueue.length === 1);
+  assert.equal(maxCardsInFlight, 1, 'strictly one /api/cards request at a time');
+  assert.equal(cardsQueue[0].url, '/api/cards?ids=' + encodeURIComponent(oldExec));
+
+  function deliverCard(version, cardState) {
+    const req = cardsQueue.shift();
+    cardsInFlight = Math.max(0, cardsInFlight - 1);
+    const payload = {
+      version,
+      cards: { [oldExec]: { id: oldExec, turn: { state: cardState.turnInProgress ? 'in_progress' : 'idle' } } },
+      states: { [oldExec]: cardState },
+    };
+    req.resolve({ ok: true, status: 200, text: async () => JSON.stringify(payload) });
+  }
+
+  // (a) busy
+  deliverCard('i1.1', {
+    generation: 1, role: 'Manager', lifecycle: 'live', state: 'ready', turnInProgress: true,
+    liveState: { state: 'ready', native_session_state: 'running', primary_turn_open: true, pending_message_uuids: [] },
+    capabilities: { nativeInput: true, controls: true, reconnect: false },
+  });
+  await settle(() => cardsQueue.length === 1);
+  assert.equal(maxCardsInFlight, 1, 'still strictly one parked /api/cards hold');
+  assert.ok(cardsQueue[0].url.includes('since=i1.1') && cardsQueue[0].url.includes('hold=25'), 'must park with since & hold=25: ' + cardsQueue[0].url);
+  assert.equal(app.api.state.claudeManager?.liveState?.primary_turn_open, true, 'app.js must receive busy state');
+
+  // (b) idle
+  deliverCard('i1.2', {
+    generation: 1, role: 'Manager', lifecycle: 'live', state: 'ready', turnInProgress: false,
+    liveState: { state: 'ready', native_session_state: 'idle', primary_turn_open: false, pending_message_uuids: [] },
+    capabilities: { nativeInput: true, controls: true, reconnect: false },
+  });
+  await settle(() => cardsQueue.length === 1);
+  assert.equal(app.api.state.claudeManager?.liveState?.primary_turn_open, false, 'app.js must receive idle state');
+
+  // (c) closedResumable
+  deliverCard('i1.3', {
+    generation: 1, role: 'Manager', lifecycle: 'sleeping', state: 'collected', closedResumable: true, gone: false,
+    capabilities: { nativeInput: false, controls: false, reconnect: true },
+  });
+  await settle(() => cardsQueue.length === 1);
+  assert.equal(app.api.state.claudeTarget.closedResumable, true, 'app.js must receive closedResumable');
+  assert.equal(app.api.reconnectableManager(), true, 'closedResumable Manager must remain reconnectable');
+  assert.ok(app.api.state.nativeTargetStatus.includes('closed · resumable'), 'status text must reflect closedResumable');
+
+  // (d) gone
+  deliverCard('i1.4', {
+    generation: 1, role: 'Manager', lifecycle: 'ended', state: 'exited', closedResumable: false, gone: true,
+    capabilities: { nativeInput: false, controls: false, reconnect: false },
+  });
+  await settle(() => cardsQueue.length === 1);
+  assert.equal(app.api.state.claudeTarget.gone, true, 'app.js must receive gone');
+  assert.equal(app.api.reconnectableManager(), false, 'gone Manager must not be reconnectable');
+  assert.ok(app.api.state.nativeTargetStatus.includes('gone'), 'status text must reflect gone');
+
+  // (e) pagehide aborts the parked hold cleanly
+  const abortsBeforePagehide = cardsAborted;
+  for (const h of (winListeners.get('pagehide') || [])) h.fn();
+  await flush();
+  assert.equal(cardsAborted, abortsBeforePagehide + 1, 'pagehide must abort active /api/cards hold');
+  assert.equal(cardsQueue.length, 1); cardsQueue.shift();
+
+  // pageshow re-parks, then watchComposer(null) stops cleanly
+  for (const h of (winListeners.get('pageshow') || [])) h.fn();
+  await settle(() => cardsQueue.length === 1);
+  const abortsBeforeNull = cardsAborted;
+  sandbox.opcDesktopView.watchComposer(null, null);
+  await flush();
+  assert.equal(cardsAborted, abortsBeforeNull + 1, 'watchComposer(null) must abort active hold');
+  cardsQueue.shift();
+  await flush();
+  assert.equal(cardsQueue.length, 0, 'watchComposer(null) must not re-park');
+
+  // ---- 3. Blocker 3 production-path test: app.js:1354-1356 (Move draft to current Manager)
+  // (a) Claude cached authority: open(info.id) sets app.js state.pendingTarget synchronously before returning true!
+  app.api.state.pendingTarget = null;
+  const infoClaude = sandbox.opcCurrentManager.read({ executionId: oldExec });
+  assert.equal(infoClaude?.id, curExec);
+  assert.equal(infoClaude?.sendable, true);
+  const openedClaude = sandbox.opcCurrentManager.open(infoClaude.id);
+  assert.equal(openedClaude, true, 'app.js:1354 open(info.id) must return true when host authority cached');
+  assert.ok(app.api.state.pendingTarget, 'app.js:1355 state.pendingTarget must be set synchronously');
+  assert.equal(app.api.state.pendingTarget.target.targetRef, curTargetRef);
+
+  // (b) Reply forReply=true returns { here, current } once both authorities are cached.
+  assert.equal(sandbox.opcCurrentManager.read({ executionId: oldExec }, true), null, 'first forReply read warms missing older authority');
+  await settle(() => sandbox.opcCurrentManager.read({ executionId: oldExec }, true) !== null);
+  const pair = sandbox.opcCurrentManager.read({ executionId: oldExec }, true);
+  assert.equal(pair?.here?.row?.targetRef, oldTargetRef);
+  assert.equal(pair?.current?.row?.targetRef, curTargetRef);
+
+  // (c) Uncached Claude Manager: open(id) returns false synchronously (app.js keeps error path, never false-true).
+  allowTargetAuthority = false;
+  const coldExec = 'cc-44444444-4444-4444-8444-444444444444';
+  emitManagers([{ id: coldExec, runtime: 'claude', is_primary: true, state: 'open', display_name: 'Manager-Session-405' }]);
+  await flush();
+  app.api.state.pendingTarget = null;
+  assert.equal(sandbox.opcCurrentManager.open(coldExec), false, 'uncached host Manager must return false, never true with null pendingTarget');
+  assert.equal(app.api.state.pendingTarget, null);
+
+  // (d) OpenCode current Manager: open(id) sets state.pendingTarget synchronously before returning true!
+  emitManagers([{ id: ocMgrId, runtime: 'opencode', is_primary: true, state: 'open', display_name: 'Manager-Session-404' }]);
+  app.api.state.pendingTarget = null;
+  const infoOc = sandbox.opcCurrentManager.read({ executionId: oldExec });
+  assert.equal(infoOc?.id, ocMgrId);
+  assert.equal(sandbox.opcCurrentManager.open(infoOc.id), true, 'OpenCode open(info.id) must return true');
+  assert.ok(app.api.state.pendingTarget, 'OpenCode state.pendingTarget must be set synchronously');
+  assert.equal(app.api.state.pendingTarget.target.sessionId, ocMgrId);
+
+  // Final negative check: ZERO V1 sidebar fetches throughout the entire run.
+  assert.equal(fetched.filter(u => u.startsWith('/api/marks/')).length, 0);
+  assert.equal(fetched.filter(u => u.startsWith('/api/claude/sessions')).length, 0);
+  assert.equal(fetched.filter(u => u.startsWith('/api/opencode/programs')).length, 0);
+
+  process.stdout.write('OK\n');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(["node", "-e", node_script, static_dir, tests_dir], capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, f"Leg 15 Node VM check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
         self.assertIn("OK", proc.stdout)
 
 
