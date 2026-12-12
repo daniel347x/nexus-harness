@@ -816,3 +816,87 @@ def test_lg106_seals_failure_sentinel_lg104_lg105_and_program_index_only_skip(tm
         assert reset["data"]["reset"] is True and int(reset["next_cursor"]) == head
     finally:
         world.close()
+
+
+def test_concurrent_seal_and_reopen_arriving_mid_step_are_never_lost(tmp_path, monkeypatch):
+    """WO-C2-1: a prog.sealed / prog.reopened committed after the pre-I/O seals probe is never cursored past.
+
+    ``_observe_mirror_roots`` probes the seal index once, then reads roots; a transition committed inside that read
+    window is invisible to the probe. Reusing it would materialize the pre-seal lifecycle and advance the summary
+    cursor past the event, losing the transition until an unrelated change. The pass must re-probe once inside its
+    ``Store.write("meta")`` transaction, while an idle pass (nothing after the probe) still spends exactly one probe.
+    """
+    require_core()
+    world = W4EWorld(tmp_path, monkeypatch, programs=2, members=1)
+    try:
+        target, other = world.handles
+        assert world.step()["errors"] == []
+        assert summary_rows(world)[target]["status"] == "running"
+
+        def mid_step(hook):
+            """Patch the port's root read (after _seals(), before the meta tx) and run hook on its first call."""
+            original = world.records.root
+            fired = []
+
+            def root(handle):
+                if not fired:
+                    fired.append(handle)
+                    hook()
+                return original(handle)
+
+            return root, fired
+
+        def transition(state=None):
+            world.prog.record_seal_entry(
+                target, sealed_at_ms=int(world.clock() * 1000),
+                seal_ap=None if state == "reopened" else "[ap:SEAL01]",
+                by="acceptance", outcome="completed", state=state)
+
+        def assert_listing_matches():
+            """The listed summary and Room.program's canonical detail agree on every published field."""
+            item = world.room.programs(handles=[target], include_sealed=True)["items"][0]
+            detail = world.room.program(target, index_only=True)["data"]
+            assert item == room_module._program_data(world.room.meta.program(target, index_only=True))
+            assert all(detail[key] == value for key, value in item.items()), item
+
+        # A seal committed mid-step: the pre-I/O probe cannot see it; the in-tx re-probe must.
+        root, fired = mid_step(transition)
+        with monkeypatch.context() as patch:
+            patch.setattr(world.records, "root", root)
+            batch_before = world.records.batch_calls
+            assert world.step()["errors"] == []
+        assert fired == [target], "the hook must run inside _observe_mirror_roots"
+        assert world.records.batch_calls == batch_before + 2, "one pass probe and exactly one in-tx re-probe"
+        row = summary_rows(world)[target]
+        assert (row["status"], row["is_running"]) == ("sealed", 0)
+        assert_listing_matches()
+
+        # The next idle pass neither repairs nor churns it: the summary already agrees with the canonical view.
+        assert world.step()["errors"] == []
+        assert summary_rows(world)[target] == row
+        assert_listing_matches()
+
+        # The symmetric reopen: the target is sealed now, so the hook rides ANOTHER program's root read.
+        root, fired = mid_step(lambda: transition("reopened"))
+        with monkeypatch.context() as patch:
+            patch.setattr(world.records, "root", root)
+            assert world.step()["errors"] == []
+        assert fired == [other], "a sealed program is not observed; the reopen still lands mid-step"
+        row = summary_rows(world)[target]
+        assert (row["status"], row["is_running"]) == ("running", 1)
+        assert_listing_matches()
+
+        # Requirement 3: no transition after the probe -> exactly ONE probe per pass, 20 for 20 idle passes.
+        world.clock.now += 5
+        world.beat()
+        assert world.step()["errors"] == []
+        settled = summary_rows(world)
+        batch_before = world.records.batch_calls
+        for _ in range(20):
+            world.clock.now += 5
+            world.beat()
+            assert world.step()["errors"] == []
+        assert world.records.batch_calls == batch_before + 20
+        assert summary_rows(world) == settled
+    finally:
+        world.close()

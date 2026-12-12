@@ -353,7 +353,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,opc-host-callers,opc-program-core,opc-data-map,
     #   kind=ast,
-    #   comment=Keeper-only lifecycle projection: drain bounded schema-6 and failed-launch reclassification passes from stored cards before feeds. Commit changed OpenCode rows before host reads, then Claude and Neon plus records; unchanged quiet rows retain provenance and completed migrations perform no further writes. Tenures are read from seats_tenures and never written here; journal-changed roots plus a bounded round-robin slice of active unsealed open-tenure roots are recorded in last_mirror_observations for the Keeper's P8 mirror (never sealed, archived, ended, or finished history). W4-E: at the end of Part B's one meta transaction it incrementally materializes meta_program_summaries from this pass's changed sets, cross-module prog and tenure events, due boundaries and the semantic coverage fingerprint, reusing one seals probe with zero churn on idle heartbeats.,
+    #   comment=Keeper-only lifecycle projection: drain bounded schema-6 and failed-launch reclassification passes from stored cards before feeds. Commit changed OpenCode rows before host reads, then Claude and Neon plus records; unchanged quiet rows retain provenance and completed migrations perform no further writes. Tenures are read from seats_tenures and never written here; journal-changed roots plus a bounded round-robin slice of active unsealed open-tenure roots are recorded in last_mirror_observations for the Keeper's P8 mirror (never sealed, archived, ended, or finished history). W4-E: at the end of Part B's one meta transaction it incrementally materializes meta_program_summaries from this pass's changed sets, cross-module prog and tenure events, due boundaries and the semantic coverage fingerprint, reusing one seals probe with zero churn on idle heartbeats and re-probing it once inside that transaction only when a prog.sealed or prog.reopened event landed after the probe.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """Read feeds once, in two ``meta`` transactions (P3 [ap:Y1I5DT] E1.2): A, the OpenCode feed's sessions,
@@ -553,7 +553,7 @@ class Meta:
                 report["errors"].append("workflowy: the journal's lines wait for the next pass (a record read could "
                                         "not reach Workflowy)")
         plan.merge(self._first_seen_programs(plan, now, report, infer=infer_record))
-        step_seals = self._observe_mirror_roots(report)
+        step_seals, seals_as_of = self._observe_mirror_roots(report)
         self._rehydrate(plan, now, report)
         watch_items.sockets(self, plan, now, report)
         self._rebind(plan, now)
@@ -606,7 +606,7 @@ class Meta:
                                               if row.get("program")},
                     changed_leg_programs={row.get("program") for row in plan.legs.values() if row.get("program")},
                     changed_tenure_programs=set(plan.tenures),
-                    seals=step_seals)
+                    seals=step_seals, seals_as_of=seals_as_of)
             except ProgNotMigrated:
                 raise
             except Exception as error:  # noqa: BLE001 — a projection failure is reported, never a failed keeper pass
@@ -658,20 +658,29 @@ class Meta:
     #   id=engine-meta@Meta._materialize_program_summaries,
     #   slice_labels=opc-program-core,opc-engine,
     #   kind=ast,
-    #   comment=W4-E incremental materialization inside Meta.step's ONE Part B meta transaction: reuses the step's one seals batch probe (made by _observe_mirror_roots; a direct caller probes once here) and one semantic coverage_fingerprint, deletes orphan summaries with deleted program.changed events, rebuilds from scratch when the cursor is ahead of the engine_events head (a truncated, even empty, journal) and folds only dirty/due/coverage-mismatched/missing-summary handles from cross-module prog and tenure events plus this pass's changed sets, upserts a summary only when its sha256, fingerprint or next_transition_at moves (integers come from counts; wire lists stay lists), emits program.changed strictly on a changed sha256, and advances the cursor to the post-write event head.,
+    #   comment=W4-E incremental materialization inside Meta.step's ONE Part B meta transaction: reuses the step's one seals batch probe (made by _observe_mirror_roots; a direct caller probes once here) and re-probes it once inside the transaction only when a prog.sealed or prog.reopened event landed after that probe's engine_events high-water mark, then one semantic coverage_fingerprint, deletes orphan summaries with deleted program.changed events, rebuilds from scratch when the cursor is ahead of the engine_events head (a truncated, even empty, journal) and folds only dirty/due/coverage-mismatched/missing-summary handles from cross-module prog and tenure events plus this pass's changed sets, upserts a summary only when its sha256, fingerprint or next_transition_at moves (integers come from counts; wire lists stay lists), emits program.changed strictly on a changed sha256, and advances the cursor to the post-write event head.,
     # ]
     def _materialize_program_summaries(self, tx, now: float, *, changed_programs: set[str],
                                        changed_session_programs: set[str], changed_leg_programs: set[str],
-                                       changed_tenure_programs: set[str], seals=_UNSET) -> dict[str, int]:
+                                       changed_tenure_programs: set[str], seals=_UNSET, seals_as_of=_UNSET) -> dict[str, int]:
         """W4-E §6.2 Steps 1–7, all inside the caller's ``Store.write("meta")`` transaction.
 
         ``seals``: the step's one batch probe, already made by ``_observe_mirror_roots`` and reused here so a pass
-        reads the seal index once; ``_UNSET`` probes it now (a caller outside the step)."""
+        reads the seal index once; ``_UNSET`` probes it now (a caller outside the step). ``seals_as_of``: the
+        ``engine_events`` high-water id taken just before that pass probe (``_UNSET`` when the pass made none): when a
+        ``prog.sealed`` / ``prog.reopened`` row landed after it, the snapshot is stale and is re-probed ONCE inside
+        this transaction, so a concurrent seal transition can never be committed over and cursored past. An idle or
+        normal pass sees no such row and keeps exactly one probe."""
         cur = index.program_summary_cursor(tx.store)
         bounds = tx.store.read("SELECT MIN(id) AS floor, MAX(id) AS head FROM engine_events")[0]
         floor_id, head_id = bounds["floor"], bounds["head"]
         current_coverage = self._listing(self._coverage(now=now))
-        seals = self._seals() if seals is _UNSET else seals
+        if seals is _UNSET:
+            seals = self._seals()          # a caller outside the step: probed inside this transaction, never stale
+        elif seals_as_of is not _UNSET and tx.store.read(
+                "SELECT 1 AS found FROM engine_events WHERE id > ? "
+                "AND kind IN ('prog.sealed', 'prog.reopened') LIMIT 1", (int(seals_as_of),)):
+            seals = self._seals()          # one re-probe: a seal transition landed after the pass's pre-I/O snapshot
         records_state = "silent" if seals is _SEALS_FAILED else "ok"
         fp = semantic_coverage_fingerprint(current_coverage, records_state=records_state, index_present=True)
         cur_event_id = int(cur.get("event_id", 0)) if cur is not None else 0
@@ -1417,20 +1426,26 @@ class Meta:
         so hand edits in Workflowy are noticed without crawling sealed, archived, ended, or finished history.
         ``seals``: the pass's one batch probe when the caller already made it (``_UNSET``: this call makes it); the
         probe (``_UNSET`` when none was needed) is returned so the pass's program-summary materialization reuses the
-        same batch instead of probing a second time.
+        same batch instead of probing a second time. ``seals_as_of`` rides beside it: the ``engine_events`` high-water
+        id read just BEFORE that probe (``_UNSET`` when this call made none), so the materialization can tell whether
+        a ``prog.sealed`` / ``prog.reopened`` transition landed after the snapshot it is about to reuse.
         """
         if not self.store.table_exists("seats_tenures"):
-            return seals
+            return seals, _UNSET
         open_scopes = self.store.read(
             "SELECT DISTINCT scope FROM seats_tenures "
             "WHERE scope LIKE 'program:%' AND role='conductor' AND state='open' ORDER BY scope"
         )
         if not open_scopes:
-            return seals
+            return seals, _UNSET
         if seals is _UNSET:
+            seals_as_of = int(self.store.read(
+                "SELECT COALESCE(MAX(id), 0) AS id FROM engine_events")[0]["id"] or 0)
             seals = self._seals()
+        else:
+            seals_as_of = _UNSET
         if seals is _SEALS_FAILED:
-            return seals   # fail closed: never treat sealed programs as unsealed when seals cannot be read
+            return seals, seals_as_of   # fail closed: never treat sealed programs as unsealed when seals cannot be read
         candidates = [str(row["scope"])[len("program:"):] for row in open_scopes]
         progs = {p["handle"]: p for p in index.programs(self.store)}
         summaries = index.program_summaries_by_handles(self.store, candidates)
@@ -1459,7 +1474,7 @@ class Meta:
             eligible.append(handle)
         if not eligible:
             self._mirror_observe_cursor = None
-            return seals
+            return seals, seals_as_of
         if len(eligible) <= MIRROR_OBSERVE_PER_PASS:
             batch = eligible
             self._mirror_observe_cursor = None
@@ -1485,7 +1500,7 @@ class Meta:
                 continue
             if root is not None:
                 self.last_mirror_observations[handle] = _feeds.raw_mirror_rows(root.get("note") or "")
-        return seals
+        return seals, seals_as_of
 
     def ineligible_mirror_conflict_scopes(self, extra_scopes=None) -> list[str]:
         """The ``program:<handle>`` scopes whose stored mirror conflicts can never clear: sealed or archived programs.
