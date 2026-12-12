@@ -106,7 +106,7 @@ const CONTEXT_PROFILES = (CONTEXT_PROFILE_DATA as ContextProfile[]).map((p) => (
 // @beacon[
 //   id=auto-beacon@resolveProfile-uyqa,
 //   role=resolveProfile,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
 //   comment=Resolves a model to its context profile by exact table ids first (provider/model or model id), then pattern fallback.,
 // ]
@@ -155,7 +155,7 @@ function clockReading() {
 // @beacon[
 //   id=auto-beacon@ContextStatusPlugin-sv9x,
 //   role=ContextStatusPlugin,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
 //   comment=Reports measured occupancy with distinct Conductor primary and worker targets from the shared table beside current UTC and New York clocks; explicit launch and argument overrides remain authoritative.,
 // ]

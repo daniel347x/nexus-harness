@@ -40,7 +40,7 @@ function loadCatalogFamilies(response) {
 
 // @beacon[
 //   id=opc-prose@applyReadableProse,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
 //   comment=Adds the tested strong GPT spacing rule and an idempotent late user reminder before the latest user turn for OpenAI models in GPT catalog families; copies prepared arrays without changing original message content tools options or persisted history.,
 // ]
@@ -73,7 +73,7 @@ export function applyGptVerbosity(event) {
 
 // @beacon[
 //   id=opc-prose@ReadableProsePlugin,
-//   slice_labels=opc-basic,opc-agents-prompts,
+//   slice_labels=opc-basic,opc-agents-prompts,opc-proxy-plugins,
 //   kind=ast,
 //   comment=Loads OpenAI catalog model families at setup and adds the tested strong GPT spacing instruction, late user reminder, and medium verbosity on primary context requests matched by isGptModel; preserves original history and tool bytes response ownership and authority over other records.,
 // ]

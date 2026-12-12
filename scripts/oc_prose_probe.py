@@ -203,7 +203,7 @@ def capture_turn(root, args, capture):
 
 # @beacon[
 #   id=oc-prose-probe@main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Runs a throwaway OpenCode GPT turn into a loopback recorder and checks both supported wire locations for the plugin rule and the late user reminder without using the live service or any login.,
 # ]

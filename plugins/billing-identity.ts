@@ -96,7 +96,7 @@ async function prune() {
 
 // @beacon[
 //   id=billing-identity@BillingIdentityPlugin,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,opc-provider-billing,
 //   kind=ast,
 //   comment=Per model.request on openai/xai/opencode-go/openrouter reads the integration's active connection (public, secret-free) and appends session/provider/kind with credential ID and method to a per-day JSONL; usage_db build joins it to the call and the registry label. Never a value, label or email; never fails the request.,
 // ]

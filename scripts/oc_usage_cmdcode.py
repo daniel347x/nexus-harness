@@ -190,7 +190,7 @@ def render_cmdcode(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-cmdcode@cmdcode_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read Command Code's own billing meter with the active or credential_id-selected saved OpenCode key: the 5-hour and weekly credit windows with exact resets and the monthly window from this read's used plus remaining credits, never a constant or an old value; the period end is reread only once it has passed, a failed later read leaves the earlier windows fresh, and every read runs under the shared identity cache and backoff. Replaces the ledger estimate that read 2x high on the windows and 7x low on the month.,
 # ]
@@ -200,14 +200,9 @@ def cmdcode_usage(**kwargs: Any) -> dict:
 
 
 api.register_provider({
-    "id": "commandcode", "integration_id": "commandcode", "url": CREDITS_URL,
+    "id": "commandcode", "url": CREDITS_URL,
     "headers": lambda key: {"Authorization": f"Bearer {key}", "Accept": "application/json",
                             "User-Agent": USER_AGENT},
     "fetch": _fetch_billing, "parse": parse_cmdcode, "render": render_cmdcode,
     "source": SOURCE, "cache": "cmdcode-usage",
-    "capabilities": {
-        "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
-        "concurrency_limit": None, "model_families": ["commandcode/"],
-    },
 })

@@ -91,6 +91,12 @@ def ensure_tables(db):
 
 # ------------------------------------------------------------------------------------------------ tool classes
 
+# @beacon[
+#   id=usage-db-turns@ToolClasses,
+#   slice_labels=opc-basic,opc-usage-store,
+#   kind=ast,
+#   comment=Loads versioned tool-time YAML rules (usage_db_tooltime_tt04/05.yaml via PyYAML) and classifies stored tool calls including tt0.5 waiting splits.,
+# ]
 class ToolClasses:
     """One rules version by name. tt0.4: tt0.3's classes in priority order (first match wins); a shell command tt0.3
     leaves in `other` is tried again with its wrappers stripped, then on tt0.4's own additions (leg 5's `v4`).
@@ -266,7 +272,7 @@ def waits_of(tool, stored_input):
 
 # @beacon[
 #   id=usage-db-turns@reclass,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Re-derives stored tool_calls after a change of the tool-time rules (TT_VERSION) or of the wait derivation (WAITS_VERSION): class and waits_on from each row's stored tool name and input alone (class_of, waits_of), walking the table by rowid from a cursor kept in the ledger's state; bounded per call so the 15-minute build converges over a few runs, and free once a derivation is complete.,
 # ]
@@ -740,6 +746,12 @@ def opencode_facts(sid, info, messages):
                        manager=is_manager("opencode", info), launch=launch_stamp(info))
 
 
+# @beacon[
+#   id=usage-db-turns@host_receipts,
+#   slice_labels=opc-basic,opc-usage-store,
+#   kind=ast,
+#   comment=Reads Claude host.sqlite3 receipts read-only (mode=ro, 30s) via json_extract(body, '$.stamp') and '$.recovery_id' for turn classification.,
+# ]
 def host_receipts(host_db, natives):
     """{native uuid: {input id: receipt body}} from the host database, read-only; only the facts the turns read."""
     found = {}
@@ -809,7 +821,7 @@ rows_from_facts = ledger_rows
 
 # @beacon[
 #   id=usage-db-turns@write_rows,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
 #   comment=Replaces only one session's turns and tool calls at or after its fold mark, on at and started_at respectively. Replayed prefix rows and protected ids stay untouched and are counted; source signatures describe the written suffix.,
 # ]
@@ -842,7 +854,7 @@ def write_rows(db, session_id, facts, source, signature=None):
 
 # @beacon[
 #   id=usage-db-turns@ingest_turns,
-#   slice_labels=opc-basic,opc-stores,opc-data-map,
+#   slice_labels=opc-basic,opc-stores,opc-data-map,opc-usage-store,
 #   kind=ast,
 #   comment=Fills turns and tool_calls for changed live sources through write_rows, preserving each session's folded prefix and counting skipped replays. Retains stamp and runtime kinds, leg evidence, split OpenCode parts, tool clocks and classes, wait targets and source signatures; a bad session is counted, never fatal.,
 # ]
@@ -1007,7 +1019,7 @@ def history_facts(con, key, row):
 
 # @beacon[
 #   id=usage-db-turns@backfill_turns,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=The one-time (re-runnable, idempotent) backfill of turns and tool_calls for past sessions: every live transcript and OpenCode session, then the full originals of sessions with no live source, then History (its compact copy, else its body); source says which. Also fills past calls' model_start/model_end. A session already built is never overwritten by a weaker source; a bad source is counted and skipped.,
 # ]
@@ -1102,7 +1114,7 @@ def normal_code(row_code, sub_code):
 
 # @beacon[
 #   id=usage-db-turns@import_read_rows,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=The one-shot, idempotent import of the taxonomy's session_rows_t3 (codebook t3) from the path it is given, read-only, into session_rows_read: every source column as t3_<name> plus the code normalized to oc_stamp's FAMILY.sub form (helpers by their parent's t3 row name, usage-tap as NO_NODE.tap) and its basis; a re-run after oc_stamp gains codes updates only the changed rows; never touches sessions or a launch stamp, short transactions, a re-run changes nothing. The session_rows view joins it under the stamp.,
 # ]

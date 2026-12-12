@@ -49,7 +49,25 @@ def register_provider(spec: dict[str, Any]) -> None:
     name = spec["id"]
     if name in PROVIDERS:
         raise RuntimeError(f"duplicate usage provider: {name}")
-    PROVIDERS[name] = spec
+    PROVIDERS[name] = _catalog_defaults(name, spec)
+
+
+def _catalog_defaults(name: str, spec: dict[str, Any]) -> dict[str, Any]:
+    """Fill a built-in provider's integration id and capabilities from the one provider catalog.
+
+    A registration that is not a built-in meter (the synthetic providers the tests register) is
+    kept exactly as it was given: the catalog is the source for the built-ins, never a filter.
+    """
+    import allocator_providers
+    if name not in allocator_providers.subscription_providers():
+        return spec
+    provider = allocator_providers.provider_spec(name)
+    filled = dict(spec)
+    if "integration_id" not in filled and provider.get("call_provider"):
+        filled["integration_id"] = provider["call_provider"]
+    if "capabilities" not in filled:
+        filled["capabilities"] = copy.deepcopy(provider["capabilities"])
+    return filled
 
 
 def _credential_get(route: str, timeout: int) -> Any:
@@ -70,7 +88,7 @@ def _account(label: str = "main", identity: str | None = None, active: bool | No
 
 # @beacon[
 #   id=oc-usage-api@active_api_key,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read OpenCode's credential list into memory and return only the active or explicitly named integration key plus contract account metadata; missing, ambiguous or unreadable credentials become fixed auth/unknown readings, and the full secret response is never printed, logged or cached.,
 # ]
@@ -366,7 +384,7 @@ def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: st
 
 # @beacon[
 #   id=oc-usage-api@read_provider,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Dispatch explicit provider readers and credential_id-selected keys through the identity cache/backoff; preserve provider plan on cache hits, map rejected credentials to auth_needed and admission failures with last-good to stale, and retain true observation age and secret-free normalized readings. An ordinary (unforced) read hands its reading to the provider's declared meter wake (oc_usage_wake.after_read) only when wake=True; forced --refresh-only or wake=False reads never wake.,
 # ]
