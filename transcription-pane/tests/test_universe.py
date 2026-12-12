@@ -7,6 +7,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hub_fixture  # the one real Hub over this test's migrated store, warmed before the first read
 from universe import UniverseEvidence, unit_keys, universe
 from oc_history_settings import load
 from oc_pins import SessionPins
@@ -18,15 +20,21 @@ NOW = 1_800_000_000_000
 
 def seed_marks():
     """A private migrated engine mark store for this test (W5-A): the pins and showcase now live
-    there, never in a Library JSON file. Standalone runs get their own folder, never the live one."""
+    there, never in a Library JSON file. Standalone runs get their own folder, never the live one.
+
+    The App reads only through the process ``AppRoomHub``, so the same fixture admits the unrelated
+    program-records migration and binds one Hub with a cold lap: stars and showcase are the Hub's RAM
+    projection, never a per-test ``SessionPins``/``Showcase`` read."""
     import os
     from engine.mark import MarkStore, schema
     from engine.store import Store
     if not os.environ.get('OC_ENGINE_DIR'):
         os.environ['OC_ENGINE_DIR'] = tempfile.mkdtemp(prefix='mark-store-')
+    hub_fixture.program_records()
     with Store.open() as store:
         schema.ensure(store)
         MarkStore(store).mark_migrated_for_test(ts=0)
+    return hub_fixture.bind()
 
 
 def row(key, *, days=200, program=None, parent=None, live=False, manager=False, idle=False):
@@ -127,9 +135,7 @@ class UniverseTests(unittest.TestCase):
             self.assertIn('program:IDLE01', state.project('week', NOW + DAY)[0])
 
     def test_visual_pins_keep_old_done_units_without_creating_or_changing_stars(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            seed_marks()
-            path = Path(scratch)
+        with tempfile.TemporaryDirectory():
             stars, pins = SessionPins(), Showcase()
             state = UniverseEvidence(settings=self.settings, pins=stars, showcase=pins, ledger=lambda: {'OLD001': {}})
             state.publish('claude', [row('claude:cc-old', program='OLD001'), row('claude:cc-peer', program='OLD001')])
@@ -148,18 +154,21 @@ class UniverseTests(unittest.TestCase):
 
     def test_retained_program_metadata_has_no_star_inclusion(self):
         with tempfile.TemporaryDirectory():
-            seed_marks()
             stars = SessionPins()
             state = UniverseEvidence(settings=self.settings, pins=stars, showcase=Showcase(),
                                      ledger=lambda: {'OLD001': {}})
             state.publish('claude', [row('claude:cc-old', program='OLD001')])
             stars.set('program:OLD001')
+            hub_fixture.refresh(stars)  # the star store writes behind the adapters; the projection must catch up
             stars.mark('program:OLD001', 'keep')
+            hub_fixture.refresh(stars)
             self.assertEqual(state.project('week', NOW)[0], {'program:OLD001'})
             stars.set('program:OLD001', False)
+            hub_fixture.refresh(stars)
             self.assertEqual(stars.retained()['program:OLD001']['mark'], 'keep')
             self.assertEqual(state.project('week', NOW)[0], set())
             stars.set('program:OLD001')
+            hub_fixture.refresh(stars)
             self.assertEqual(state.project('week', NOW)[0], {'program:OLD001'})
 
 

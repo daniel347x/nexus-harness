@@ -23,6 +23,7 @@ from functools import wraps
 from itertools import islice
 from bisect import bisect_right
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from concurrent.futures import Future
 from copy import deepcopy
@@ -32,14 +33,11 @@ from pathlib import Path
 import sys
 import conversation_rows
 import item_keys
-import pane_room
 from tool_diff import claude_diff, recorded_value
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
-from engine.room import SESSION_EVENT_KINDS  # noqa: E402  (the canonical tuple; filtered at use to EVENT_KINDS)
-from engine.store import EVENT_KINDS as _ENGINE_EVENT_KINDS  # noqa: E402
 # The host's own reconnect rule (stdlib only, never the host process): pane and host agree.
 from claude_headless.settlement import reconnect_blockers as host_reconnect_blockers  # noqa: E402
 from claude_headless.agy_delivery_evidence import result_frame  # noqa: E402
@@ -78,9 +76,85 @@ _SOURCE_LOSS_DIAGNOSTICS = frozenset((
 _PROJECT_THROUGH_HAS_DOMAIN = 'domain' in inspect.signature(host_rows.project_through).parameters
 
 
-def _session_event_kinds() -> tuple[str, ...]:
-    """The canonical Room session kinds this store knows (filtered at use to the closed EVENT_KINDS list)."""
-    return tuple(kind for kind in SESSION_EVENT_KINDS if kind in _ENGINE_EVENT_KINDS)
+# ------------------------------------------------------------------ AppRoomHub RAM seam
+# The Manager App has exactly one reader of engine.sqlite3 (transcription-pane/app_room_hub.py). Every
+# observer here consumes the frozen HubSnapshot it publishes: plain attribute/mapping reads of immutable
+# RAM, no lock, no callback into Hub SQLite. A snapshot that is not 'ready' is explicit unavailability.
+
+def _app_hub():
+    """The Manager App's one AppRoomHub singleton (lazy: app_room_hub owns creation and set_hub)."""
+    from app_room_hub import get_hub
+    return get_hub()
+
+
+def _hub_attr(source, name, default=None):
+    """One field of a frozen snapshot (dataclass, mapping proxy or plain mapping)."""
+    if source is None:
+        return default
+    if isinstance(source, Mapping):
+        return source.get(name, default)
+    return getattr(source, name, default)
+
+
+def _hub_snapshot(hub):
+    """The currently published snapshot, or None when the Hub cannot answer (explicitly unavailable)."""
+    try:
+        return hub.snapshot()
+    except Exception:  # noqa: BLE001 — no snapshot is unavailable evidence, never a substitute read
+        return None
+
+
+def _snapshot_ready(snapshot) -> bool:
+    return _hub_attr(snapshot, 'status') == 'ready'
+
+
+def _snapshot_reasons(snapshot) -> tuple[str, ...]:
+    reasons = _hub_attr(snapshot, 'reasons') or ()
+    if isinstance(reasons, str):
+        reasons = (reasons,)
+    return tuple(str(reason) for reason in reasons if isinstance(reason, str) and reason.strip())
+
+
+def _snapshot_sessions(snapshot) -> Mapping:
+    sessions = _hub_attr(snapshot, 'sessions_by_id') or {}
+    return sessions if isinstance(sessions, Mapping) else {}
+
+
+def _snapshot_programs(snapshot) -> Mapping:
+    programs = _hub_attr(snapshot, 'programs_by_handle') or {}
+    return programs if isinstance(programs, Mapping) else {}
+
+
+def _snapshot_witness(snapshot):
+    """The store-identity witness the Hub read under (a replaced store is a fresh instance)."""
+    return _hub_attr(snapshot, 'witness')
+
+
+def _snapshot_cursor(snapshot) -> int | None:
+    cursor = _hub_attr(snapshot, 'cursor')
+    return cursor if type(cursor) is int and not isinstance(cursor, bool) else None
+
+
+def _plain(value):
+    """Mapping proxies to plain JSON-shaped values once per changed row (the App's own copies are mutable)."""
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
+
+
+@dataclass(frozen=True)
+class _NoHubEvidence:
+    """Explicit unavailable evidence for seat_turn before the Hub has published its first snapshot."""
+    status: str = 'unavailable'
+    reasons: tuple = ('the AppRoomHub has published no snapshot',)
+    cursor: int = 0
+    witness: object = None
+    sessions_by_id: Mapping = field(default_factory=dict)
+
+    def watched_evidence(self, session):
+        return None
 
 
 def _replay_complete(page, domain):
@@ -142,7 +216,6 @@ LIST_CURSOR_SECONDS = 120
 
 # A fresh or reset mirror takes its first ``since`` from ``changes`` asked beyond the head, which
 # answers no rows, ``has_more`` false and the store's own version: complete through it ([ap:BQKQDF] items 43, 102).
-HELD_PROBE_SINCE = 1 << 62
 # A window or program core no Programs request asked for in this long is let go, with the rows only it held (looked
 # at once a minute); asked again, it is read whole through v1 once more.
 HELD_IDLE_SECONDS = 600.0
@@ -316,17 +389,6 @@ def _program_core(handle) -> str | None:
     """The bare six-character core of one program handle, or None for anything else."""
     found = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', handle.strip()) if isinstance(handle, str) else None
     return found.group(1) if found else None
-
-
-def _drain_reason(answer, error, fallback: str) -> str:
-    """One concrete reader message from a failed Room drain: its error message, the exception, or the fallback."""
-    if isinstance(answer, dict):
-        failure = answer.get('error')
-        if isinstance(failure, dict) and isinstance(failure.get('message'), str) and failure['message'].strip():
-            return failure['message']
-    if error is not None and str(error).strip():
-        return str(error)
-    return fallback
 
 
 def _card_to_record(card, base=None, *, now=None):
@@ -612,23 +674,21 @@ def projected_activity(record, projection):
 
 
 def room_sessions(ids):
-    """Room's canonical session envelopes for these ids, or {} when Room cannot answer.
+    """Room's canonical session envelopes for these ids from the AppRoomHub's RAM snapshot, or {}.
 
-    The one accepted source (W4-E P4): ONE batched ``Room.sessions_by_id(ids)`` read, never a per-id
-    ``Room.session`` loop and never a native fallback. No direct Meta, Store or default_path access; an
-    unreadable Room is unknown evidence, never a guessed state."""
+    The one accepted App source (W4-E P4): ONE read of the published immutable snapshot (its
+    ``sessions_by_id`` is native-prefixed ids to Room session data), never a per-id ``Room.session``
+    loop, never a Store reader and never a native fallback. No ready snapshot is unknown evidence,
+    never a guessed state.
+    """
     wanted = [sid for sid in dict.fromkeys(ids or ()) if isinstance(sid, str) and sid]
     if not wanted:
         return {}
-    room = pane_room.open_room()
-    if room is None:
+    snapshot = _hub_snapshot(_app_hub())
+    if not _snapshot_ready(snapshot):
         return {}
-    try:
-        return dict(room.sessions_by_id(wanted) or {})
-    except pane_room.ROOM_READ_ERRORS:
-        return {}
-    finally:
-        pane_room.close_room(room)
+    sessions = _snapshot_sessions(snapshot)
+    return {sid: _plain(sessions[sid]) for sid in wanted if sid in sessions}
 
 
 class _LapCardClient:
@@ -674,20 +734,28 @@ class _LapCardClient:
 
 
 # @beacon[
-#   id=opc-pane@ClaudeList,
+#   id=opc-pane@ClaudeHostObserver,
 #   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-programs,opc-room-api,
 #   kind=ast,
-#   comment=One shared Room list and card-map mirror: drain Room changes track backend coverage and enrich watched native cards while reconciling canonical projections from the follower's own Room inventory (self._room_items) even on quiet laps, reading Room through pane_room only for held IDs that inventory does not back and never on a steady healthy lap. Projected records govern membership ordering and Manager successors; immutable snapshots serve every tab and initial no-store startup retains native inventory only.,
+#   comment=One shared Hub-snapshot list and card-map mirror: the AppRoomHub's immutable snapshot supplies session, program and placement facts while native host IPC supplies display enrichment, health and launch rows; projected records govern membership ordering and Manager successors; immutable snapshots serve every tab, and a snapshot that is not ready is explicit unavailability with the last visible rows retained only as unavailable.,
 # ]
-class ClaudeList:
+class ClaudeHostObserver:
     """The App's single list and card-map owner (contracts [ap:FVLKUJ], [ap:Y1I5DT] W2.1/W2.6).
 
     The condition protects demand, watched-card timestamps, wake receipts and cursor bookkeeping
     only. Host reads, membership, labels and row builders never hold it or history_lock.
     Published snapshots structurally share rows and cards; deltas inspect only the log tail.
     """
-    def __init__(self, facade):
+    def __init__(self, facade, hub=None):
         self.facade, self.clock = facade, facade.clock
+        # The one AppRoomHub snapshot source: RAM-only reads, in-memory wakeups, never a SQLite facade.
+        self.hub = hub if hub is not None else _app_hub()
+        self._hub_ready = False
+        self._hub_reasons: tuple[str, ...] = ()
+        self._hub_wake = False
+        self._hub_snapshot_seen = None
+        self._hub_items_seen: dict[str, object] = {}
+        self._hub_unsubscribe = None
         self.condition = threading.Condition()
         self.follow_lock = threading.Lock()  # single writer, never acquired by a request
         self.autostart, self.thread, self.closed = True, None, False
@@ -704,16 +772,13 @@ class ClaudeList:
         self.agy_store, self.agy_version = None, None
         self.room_store_id, self.room_cursor = None, None
         self.room_coverage = {}
-        self._running_program_cores: set[str] = set()  # Room programs running=True, refreshed with each program drain
-        self._room_error: str | None = None            # the last concrete lap-level Room read failure, cleared by a clean lap
-        self._programs_error: str | None = None        # the last program-drain failure, cleared only by a clean program drain
+        self._running_program_cores: set[str] = set()  # Hub programs running, refreshed with each snapshot
+        self._room_error: str | None = None            # the last concrete Hub unavailability, cleared by a ready lap
+        self._programs_error: str | None = None        # the last program read failure, cleared by a ready lap
         self._enrichment_error: str | None = None      # the last native host enrichment failure, cleared by a clean pass
         self._enrichment_retry_at: float = -math.inf   # one bounded refill retry a minute while that error stands
-        self._room_observed_at: float | None = None    # the last successful Room observation behind the snapshot
-        self._room_items: dict[str, dict] = {}  # follower-owned Room inventory and placement provenance
-        self._unknown_checked_at: dict[str, float] = {}  # last clean healthy probe of persistently-unknown rows
-        self._ledger_at: float = -math.inf
-        self._ledger_cache: dict | None = None
+        self._room_observed_at: float | None = None    # the last successful Hub observation behind the snapshot
+        self._room_items: dict[str, dict] = {}  # Hub session mirror and placement provenance
         self.health, self.health_at = {}, -math.inf
         self.loaded, self.programs, self.ids = set(), set(), set()
         self.dirty, self.one_rows = set(), {}
@@ -740,6 +805,28 @@ class ClaudeList:
         self.lookup_lock = threading.Lock()
         self.lookup_rows, self.lookup_reads = {}, {}
         self.lookup_slots = threading.BoundedSemaphore(LOOKUPS_IN_FLIGHT)
+        self._subscribe_hub()
+
+    def _subscribe_hub(self):
+        """Register the one lightweight in-memory wakeup the Hub calls when it swaps a snapshot."""
+        subscribe = getattr(self.hub, 'on_snapshot', None)
+        if callable(subscribe):
+            self._hub_unsubscribe = subscribe(self._on_hub_snapshot)
+
+    def _on_hub_snapshot(self, snapshot):
+        """A Hub snapshot swap: flag the lap and wake this observer. Never read SQLite or build a row here."""
+        with self.condition:
+            self._hub_wake = True
+            self.condition.notify_all()
+
+    def _snapshot(self):
+        """The Hub's current immutable snapshot (None is explicit unavailability, never a fallback)."""
+        return _hub_snapshot(self.hub)
+
+    def _evidence(self):
+        """The frozen evidence passed to seat_turn so every App card/changes read stays in RAM."""
+        snapshot = self._snapshot()
+        return snapshot if snapshot is not None else _NoHubEvidence()
 
     def watch_card(self, execution):
         """Record that a tab has selected, opened or holds an unresolved receipt on ``execution`` (600 s window)."""
@@ -832,17 +919,19 @@ class ClaudeList:
             self.facade._trim_handles()
 
     def close(self):
+        # The Hub owns its callback list for the process lifetime (on_snapshot has no unsubscribe).
+        self._hub_unsubscribe = None
         with self.condition:
             self.closed = True
             self.condition.notify_all()
 
     def _start(self):
         if self.autostart and (self.thread is None or not self.thread.is_alive()):
-            self.thread = threading.Thread(target=self._run, daemon=True, name='claude-list-follower')
+            self.thread = threading.Thread(target=self._run, daemon=True, name='claude-host-observer')
             self.thread.start()
 
     # @beacon[
-    #   id=opc-host-callers@ClaudeList._run,
+    #   id=opc-host-callers@ClaudeHostObserver._run,
     #   slice_labels=opc-host-callers,
     #   kind=ast,
     #   comment=Run one list follower at most once a second while list or row demand is recent; sleep after 60 s without a request while held views retain their separate ten-minute lifetime.,
@@ -922,7 +1011,7 @@ class ClaudeList:
 
     @staticmethod
     def _room_place(room_item) -> dict | None:
-        if not isinstance(room_item, dict):
+        if not isinstance(room_item, Mapping):
             return None
         place = {}
         prog = room_item.get('program')
@@ -944,8 +1033,9 @@ class ClaudeList:
 
     def _apply_room_place(self, sid: str, room_item: dict) -> None:
         """Apply Room placement only on the follower; exact request reads use a local place map."""
-        self._room_items[sid] = dict(room_item)
-        place = self._room_place(room_item)
+        stored = _plain(room_item)
+        self._room_items[sid] = stored
+        place = self._room_place(stored)
         if place:
             self.places[sid] = place
         else:
@@ -955,7 +1045,7 @@ class ClaudeList:
         return execution in self._room_items or '_room_state' in (self.rows.get(execution) or {})
 
     # @beacon[
-    #   id=opc-programs@ClaudeList._room_to_record,
+    #   id=opc-programs@ClaudeHostObserver._room_to_record,
     #   slice_labels=opc-programs,
     #   kind=ast,
     #   comment=Pure Room inventory projection into the existing Claude and Neon display record; takes Room's promoted generation (a truthful 0 kept), public account, manager_session handle, display fields, neutral prompt drift and the one context payload as its only source, normalizes stamp codebook rows into host display roles, types a Conductor self-fork from Room's fork fields (fork labels, worker role, base number preserved) and never lets a non-Conductor's raw conductor role through, promotes a Room Conductor (never a fork) to the Conductor slot with its tenure and registry number, maps every lifecycle reading, and keeps closed resumable rows distinct from archived ended rows.,
@@ -1079,7 +1169,7 @@ class ClaudeList:
         return out
 
     # @beacon[
-    #   id=opc-programs@ClaudeList._merge_room_host,
+    #   id=opc-programs@ClaudeHostObserver._merge_room_host,
     #   slice_labels=opc-programs,
     #   kind=ast,
     #   comment=Pure native display enrichment beneath Room relationships and current lifecycle on every refresh; takes Room's typed generation, public account, manager_session handle, display fields, prompt drift and context as authoritative over a stale host record (a present-but-absent context clears the host copy), preserves native host roles instead of stamp codebook rows, clears stale lifecycle fields, retains fork provenance, never promotes a typed `conductor_fork` / `fork_source='conductor'` Room row, promotes a Room Conductor (never a fork) over a stale host wire role while propagating a non-Conductor's Conductor number, and mutates no input records or follower maps.,
@@ -1187,7 +1277,7 @@ class ClaudeList:
         return out
 
     # @beacon[
-    #   id=opc-programs@ClaudeList._room_card,
+    #   id=opc-programs@ClaudeHostObserver._room_card,
     #   slice_labels=opc-programs,
     #   kind=ast,
     #   comment=Overlay current Room-unknown lifecycle onto card/1 while preserving its native version and store; after recovery replace missing or synthetic native facts with an honest version-zero room_only card, including request-local records without follower mutation.,
@@ -1236,10 +1326,10 @@ class ClaudeList:
         self._refresh_projections(values, touched)
 
     # @beacon[
-    #   id=opc-programs@ClaudeList._refresh_projections,
+    #   id=opc-programs@ClaudeHostObserver._refresh_projections,
     #   slice_labels=opc-programs,opc-host-callers,
     #   kind=ast,
-    #   comment=Reconcile held rows from the follower's own Room inventory (self._room_items) independently of host summary changes; only held IDs that inventory does not back are read through room_sessions via pane_room, and an injected reader keeps its own answers. Changed canonical facts replace universe evidence and dirty the served row without any host RPC or new host observation timestamp.,
+    #   comment=Reconcile held rows from the Hub snapshot's own session mirror (self._room_items) independently of host summary changes; only held IDs the mirror does not back are read through room_sessions (one RAM read of the same snapshot), and an injected reader keeps its own answers. Changed canonical facts replace universe evidence and dirty the served row without any host RPC or new host observation timestamp.,
     # ]
     def _refresh_projections(self, records, touched):
         values = list(records)
@@ -1265,7 +1355,7 @@ class ClaudeList:
                             ('phase', 'turn_live', 'settled', 'process_kept', 'lifecycle', 'projected')}}
 
     # @beacon[
-    #   id=opc-programs@ClaudeList._drain_lookups,
+    #   id=opc-programs@ClaudeHostObserver._drain_lookups,
     #   slice_labels=opc-programs,
     #   kind=ast,
     #   comment=Follower intake of newer lookup rows holds Room lifecycle and placement before card storage, enrolls transient cold native failures for recovery and clears recovery on real native cards. Known equal-version cards replace recovered Room overlays; obsolete Room-unknown lookups are ignored. Publishes with existing membership without host reads.,
@@ -1326,206 +1416,230 @@ class ClaudeList:
         with self.condition:
             self.condition.notify_all()
 
-    # @beacon[
-    #   id=opc-programs@ClaudeList._fill,
-    #   slice_labels=opc-programs,opc-room-api,opc-data-questions,
-    #   kind=ast,
-    #   comment=Room-owned Claude and Neon inventory refill validates the unfiltered head probe and both DRAIN_PAGE drains plus running programs before changing publication, enriches through native selectors with explicit enrichment-error disclosure, then commits lifecycle placement and the backend coverage baseline; cold/established-Room-loss/reset refills run without any temporary revision side channel, established Room loss retains the prior list, and initial no-store start keeps legacy host fill.,
-    # ]
-    def _fill(self, touched, views, *, reset=False):
-        """Validate complete Room inventory, initialize backend coverage, and enrich its members natively."""
-        room = None
-        try:
-            room = pane_room.open_room()
-            if room is None:
-                if self.room_store_id is not None:
-                    self._room_error = 'established Room store unavailable'
-                    raise ReaderError(502, 'read-failure', 'established Room store unavailable')
-            else:
-                store_id = pane_room.store_identity()
-                try:
-                    probe = room.changes(since=0, limit=1)
-                except pane_room.ROOM_READ_ERRORS:
-                    probe = None
-                probe_ok = (isinstance(probe, dict) and bool(probe.get('ok'))
-                            and (probe.get('coverage') or {}).get('store') != 'silent'
-                            and isinstance((probe.get('data') or {}).get('head'), int)
-                            and not isinstance((probe.get('data') or {}).get('head'), bool))
-                try:
-                    cc_items, cc_ans = pane_room.drain_sessions(
-                        room, backend='claude', page_size=pane_room.DRAIN_PAGE)
-                except pane_room.ROOM_READ_ERRORS:
-                    cc_items, cc_ans = [], None
-                try:
-                    agy_items, agy_ans = pane_room.drain_sessions(
-                        room, backend='antigravity', page_size=pane_room.DRAIN_PAGE)
-                except pane_room.ROOM_READ_ERRORS:
-                    agy_items, agy_ans = [], None
-                if not (probe_ok and pane_room.drain_ok(cc_ans) and pane_room.drain_ok(agy_ans)):
-                    self._room_error = 'Room inventory drain failed'
-                    raise ReaderError(502, 'read-failure', 'Room inventory drain failed')
-                self._room_error = None
-                try:
-                    prog_items, prog_ans = pane_room.drain_programs(room, running=True, page_size=200)
-                except pane_room.ROOM_READ_ERRORS as error:
-                    self._programs_error = _drain_reason(None, error, 'Room programs drain failed')
-                else:
-                    if (pane_room.drain_ok(prog_ans)
-                            and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
-                        self._running_program_cores = {
-                            core for item in prog_items if isinstance(item, dict)
-                            and (core := _program_core(item.get('program')))}
-                        self._programs_error = None
-                        self._room_observed_at = float(self.clock())
-                    else:
-                        self._programs_error = _drain_reason(prog_ans, None, 'Room programs drain failed')
+    # ------------------------------------------------------------------ Hub snapshot mirror
+    def _hub_items(self, snapshot) -> dict[str, dict]:
+        """This observer's sessions (Claude and Neon only) from the Hub's immutable session map."""
+        out = {}
+        sessions = _snapshot_sessions(snapshot)
+        for sid, item in sessions.items():
+            if not isinstance(sid, str) or not isinstance(item, Mapping):
+                continue
+            backend = item.get('backend')
+            if backend in ('claude', 'antigravity') or sid.startswith(('cc-', 'agy-')):
+                out[sid] = item
+        return out
 
-                self._state('filling')
-                host_by_id: dict[str, dict] = {}
-                enrichment_errors: list[str] = []
+    def _hub_coverage(self, snapshot) -> dict:
+        """Per-backend coverage when the Hub publishes it; a ready snapshot is current engine evidence."""
+        coverage = _hub_attr(snapshot, 'coverage')
+        if isinstance(coverage, Mapping):
+            return {str(backend): value for backend, value in coverage.items()}
+        state = 'ok' if _snapshot_ready(snapshot) else 'unknown'
+        return {'claude': state, 'antigravity': state}
+
+    def _hub_running_cores(self, snapshot) -> set[str]:
+        """Program handles the Hub publishes as running, as this App's six-character cores."""
+        cores = set()
+        for handle, item in _snapshot_programs(snapshot).items():
+            if not isinstance(item, Mapping) or item.get('status') != 'running':
+                continue
+            core = _program_core(handle) or _program_core(item.get('program'))
+            if core:
+                cores.add(core)
+        return cores
+
+    def _refresh_names(self, touched):
+        """Reuse the facade's launch names; a changed name revisits only rows carrying that native uuid."""
+        try:
+            names = self.facade.names.all() if self.facade.names is not None else {}
+        except Exception:
+            names = self.names
+        if names != self.names:
+            uuids = {k for k in set(names) | set(self.names) if names.get(k) != self.names.get(k)}
+            touched.update(k for k, r in self.rows.items() if r.get('native_uuid') in uuids)
+            self.names = dict(names)
+
+    def _host_health(self, now):
+        """The 10 s host IPC health reading: display evidence beside the Hub, never authority over it."""
+        if now - self.health_at < 10 and self.health:
+            return
+        try:
+            self.health = self._read('health')
+            self.process = json.dumps(
+                self.health.get('process_witness') or self.health.get('host_pid'), sort_keys=True)
+        except ReaderError:
+            self._host_error = None
+        self.health_at = now
+
+    def _native_summaries(self, views, agy_ids=()):
+        """Read native host summaries for these views as display enrichment; failures are disclosed, not fatal."""
+        host_by_id: dict[str, dict] = {}
+        enrichment_errors: list[str] = []
+        try:
+            for r in self._read('list', summary=True, role='Manager'):
+                if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
+                    host_by_id[r['execution_id']] = r
+        except ReaderError as error:
+            enrichment_errors.append(f'native host enrichment failed: {error}')
+            self._host_error = None
+        covered = {'Manager'}
+        settings = self.facade.universe.settings
+        for view in sorted(views - {'Manager'}, key=lambda v: ('all', 'month', 'week', 'live').index(v)):
+            if ((view == 'week' and covered & {'month', 'all'})
+                    or (view == 'month' and 'all' in covered)
+                    or (view == 'live' and covered & {'week', 'month', 'all'})):
+                continue
+            params = ({'live': True} if view == 'live' else {'all': True} if view == 'all' else
+                      {'window_days': settings.view_wide_window_days if view == 'month'
+                       else settings.view_window_days})
+            try:
+                for r in self._read('list', summary=True, **params):
+                    if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
+                        host_by_id[r['execution_id']] = r
+                covered.add(view)
+            except ReaderError as error:
+                enrichment_errors.append(f'native host enrichment failed: {error}')
+                self._host_error = None
+        if self._agy_enabled():
+            try:
+                for selected in agy_pages(lambda **cursor: self._read(
+                        'antigravity', operation='select', by='role', value='Manager', **cursor)):
+                    for r in selected.get('rows') or ():
+                        if isinstance(r, dict):
+                            norm = normalize_agy_record(r)
+                            if isinstance(norm.get('execution_id'), str):
+                                host_by_id[norm['execution_id']] = norm
+            except ReaderError as error:
+                enrichment_errors.append(f'native host enrichment failed: {error}')
+                self._host_error = None
+            for sid in sorted(agy_ids):
+                if sid in host_by_id:
+                    continue
                 try:
-                    for r in self._read('list', summary=True, role='Manager'):
-                        if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
-                            host_by_id[r['execution_id']] = r
+                    for norm in self._agy_select_one(sid):
+                        if isinstance(norm.get('execution_id'), str):
+                            host_by_id[norm['execution_id']] = norm
                 except ReaderError as error:
                     enrichment_errors.append(f'native host enrichment failed: {error}')
                     self._host_error = None
-                covered = {'Manager'}
-                settings = self.facade.universe.settings
-                for view in sorted(views - {'Manager'}, key=lambda v: ('all', 'month', 'week', 'live').index(v)):
-                    if ((view == 'week' and covered & {'month', 'all'})
-                            or (view == 'month' and 'all' in covered)
-                            or (view == 'live' and covered & {'week', 'month', 'all'})):
-                        continue
-                    params = ({'live': True} if view == 'live' else {'all': True} if view == 'all' else
-                              {'window_days': settings.view_wide_window_days if view == 'month'
-                               else settings.view_window_days})
-                    try:
-                        for r in self._read('list', summary=True, **params):
-                            if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
-                                host_by_id[r['execution_id']] = r
-                        covered.add(view)
-                    except ReaderError as error:
-                        enrichment_errors.append(f'native host enrichment failed: {error}')
-                        self._host_error = None
-                if self._agy_enabled():
-                    try:
-                        for selected in agy_pages(lambda **cursor: self._read(
-                                'antigravity', operation='select', by='role', value='Manager', **cursor)):
-                            for r in selected.get('rows') or ():
-                                if isinstance(r, dict):
-                                    norm = normalize_agy_record(r)
-                                    if isinstance(norm.get('execution_id'), str):
-                                        host_by_id[norm['execution_id']] = norm
-                    except ReaderError as error:
-                        enrichment_errors.append(f'native host enrichment failed: {error}')
-                        self._host_error = None
-                    for item in agy_items:
-                        sid = item.get('id')
-                        if not isinstance(sid, str) or sid in host_by_id:
-                            continue
-                        try:
-                            for norm in self._agy_select_one(sid):
-                                if isinstance(norm.get('execution_id'), str):
-                                    host_by_id[norm['execution_id']] = norm
-                        except ReaderError as error:
-                            enrichment_errors.append(f'native host enrichment failed: {error}')
-                            self._host_error = None
-                            break
-                self._enrichment_error = '; '.join(dict.fromkeys(enrichment_errors)) or None
+                    break
+        return host_by_id, enrichment_errors
 
-                reset = reset or (self.room_store_id is not None and store_id != self.room_store_id)
-                if reset:
-                    self.instance, self.seq, self.log, self.floor = secrets.token_hex(12), 0, (), 0
-                    self.encoded = {}
-                    self.card_rev = 0
-                    self._cards_dirty = set(self.cards)
-                previous = set(self.rows)
-                self.rows, self._room_items, self.places = {}, {}, {}
-                self.observed, self.evidence, self.signatures = {}, {}, {}
-                self.manager_ids = set()
-                self.loaded, self.programs, self.ids = set(), set(), set()
-                self._places_complete = True
-                merged = []
-                for item in (*cc_items, *agy_items):
-                    sid = item['id']
-                    self._apply_room_place(sid, item)
-                    merged.append(self._merge_room_host(item, host_by_id.get(sid)))
-                self._hold(merged, touched)
-                for missing in set(self.one_rows) - set(self.rows):
-                    self.one_rows.pop(missing, None)
-                self.manager_selection = {r['execution_id'] for r in merged if r.get('role') == 'Manager'}
-                self.loaded.update({'Manager', 'week', 'month', 'all', 'live'})
-                self.room_store_id = store_id
-                self.room_cursor = int(probe['data']['head'])
-                self.room_coverage = dict(cc_ans.get('coverage') or {})
-                self._room_observed_at = float(self.clock())
-                self._room_error = None
-                touched.update(previous)
-                return
-        finally:
-            pane_room.close_room(room)
+    def _native_by_id(self, ids):
+        """Native host summaries for these exact new ids: one Claude list read plus Neon selects."""
+        host_by_id, enrichment_errors = {}, []
+        wanted = [sid for sid in sorted(ids) if isinstance(sid, str) and sid]
+        cc = [sid for sid in wanted if not is_agy_execution(sid)]
+        if cc:
+            try:
+                for r in self._read('list', summary=True, execution_ids=cc):
+                    if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
+                        host_by_id[r['execution_id']] = r
+            except ReaderError as error:
+                enrichment_errors.append(f'native host enrichment failed: {error}')
+                self._host_error = None
+        for sid in (sid for sid in wanted if is_agy_execution(sid)):
+            if not (self.health and self._agy_enabled()):
+                continue
+            try:
+                for norm in self._agy_select_one(sid):
+                    if isinstance(norm.get('execution_id'), str):
+                        host_by_id[norm['execution_id']] = norm
+            except ReaderError as error:
+                enrichment_errors.append(f'native host enrichment failed: {error}')
+                self._host_error = None
+                break
+        return host_by_id, enrichment_errors
 
-        # A genuinely initial no-store start retains the existing host-only path.
+    def _drop_room_item(self, sid: str):
+        """A Hub session the index no longer holds (pruned or forgotten) leaves every held map and card."""
+        self.rows.pop(sid, None)
+        self._room_items.pop(sid, None)
+        self._hub_items_seen.pop(sid, None)
+        self.evidence.pop(sid, None)
+        self.observed.pop(sid, None)
+        self.signatures.pop(sid, None)
+        self.manager_ids.discard(sid)
+        self.manager_selection.discard(sid)
+        self.places.pop(sid, None)
+        self.one_rows.pop(sid, None)
+        with self.lookup_lock:
+            self.lookup_rows.pop(sid, None)
+        if self.cards.pop(sid, None) is not None:
+            self._cards_dirty.add(sid)
+
+    # @beacon[
+    #   id=opc-programs@ClaudeHostObserver._fill,
+    #   slice_labels=opc-programs,opc-room-api,opc-data-questions,
+    #   kind=ast,
+    #   comment=Rebuild the App's Claude and Neon inventory from one immutable AppRoomHub snapshot plus native host summary enrichment: validate nothing through Room drains or Store readers, merge Room relationships and lifecycle with host display facts, and commit placement, running-program cores, coverage and the read-your-own-writes cursor from the same frozen snapshot.,
+    # ]
+    def _fill(self, snapshot, touched, views, *, reset=False):
+        """Rebuild this observer's inventory from one HubSnapshot plus native host enrichment."""
         self._state('filling')
-        if self.health.get('questions') == 1:
-            probe = self._read('changes', since=HELD_PROBE_SINCE, fields='card', limit=1)
-            store, version = probe.get('store'), probe.get('version')
-            if type(version) is not int or store is None:
-                raise ReaderError(502, 'read-failure', 'the App could not read the Claude list version')
-            reset = reset or (self.host_store is not None and
-                             (store != self.host_store or version < self.host_version))
-            self.host_store, self.host_version = store, version
         if reset:
             self.instance, self.seq, self.log, self.floor = secrets.token_hex(12), 0, (), 0
             self.encoded = {}
             self.card_rev = 0
             self._cards_dirty = set(self.cards)
+        items = self._hub_items(snapshot)
+        self._hub_items_seen = dict(items)
+        agy_ids = [sid for sid in items if is_agy_execution(sid)]
+        host_by_id, enrichment_errors = self._native_summaries(views, agy_ids)
+        self._enrichment_error = '; '.join(dict.fromkeys(enrichment_errors)) or None
         previous = set(self.rows)
-        self.rows, self.observed, self.evidence = {}, {}, {}
-        self.signatures = {}
+        self.rows, self._room_items, self.places = {}, {}, {}
+        self.observed, self.evidence, self.signatures = {}, {}, {}
         self.manager_ids = set()
         self.loaded, self.programs, self.ids = set(), set(), set()
-        manager_rows = self._read('list', summary=True, role='Manager')
-        self.manager_selection = {r.get('execution_id') for r in manager_rows if r.get('role') == 'Manager'}
-        self._hold(manager_rows, touched)
-        if self._agy_enabled():
-            try:
-                agy_probe = self._read('antigravity', operation='changes', since=HELD_PROBE_SINCE, limit=1)
-                agy_store, agy_version = agy_probe.get('store'), agy_probe.get('version')
-                if type(agy_version) is int and agy_store is not None:
-                    self.agy_store, self.agy_version = agy_store, agy_version
-                agy_rows = [normalize_agy_record(r)
-                            for agy_selected in agy_pages(lambda **cursor: self._read(
-                                'antigravity', operation='select', by='role', value='Manager', **cursor))
-                            for r in (agy_selected.get('rows') or ())
-                            if isinstance(r, dict) and r.get('role') == 'Manager']
-                self.manager_selection.update(r.get('execution_id') for r in agy_rows if r.get('execution_id'))
-                self._hold(agy_rows, touched)
-            except ReaderError:
-                pass  # a host without Antigravity Manager support keeps the Claude list healthy
-        self.loaded.add('Manager')
-        # Publish the small view before any window read, at startup and on refill.
-        managers = frozenset(k for k in self.manager_ids if self._manager(self.rows[k]))
-        partial_members = {**(self.snapshot.members if self.snapshot is not None else {}), 'Manager': managers}
-        if not reset or self.snapshot is None:
-            self._build(touched, partial_members, complete=False)
-            touched.difference_update(managers)
-        for view in sorted(views - {'Manager'}, key=lambda v: ('all', 'month', 'week', 'live').index(v)):
-            self._load_view(view, touched)
-        if self.one_rows:
-            wanted = set(self.one_rows)
-            cc_wanted = sorted(k for k in wanted if not is_agy_execution(k))
-            agy_wanted = sorted(k for k in wanted if is_agy_execution(k))
-            exact = list(self._read('list', summary=True, execution_ids=cc_wanted)) if cc_wanted else []
-            for execution in agy_wanted:
-                exact.extend(self._agy_select_one(execution))
-            found = {r.get('execution_id') for r in exact}
-            for missing in wanted - found:
-                self.one_rows.pop(missing, None)
-            self._hold(exact, touched)
-            touched.update(wanted)
+        self._places_complete = True
+        merged = []
+        for sid, item in items.items():
+            self._apply_room_place(sid, item)
+            merged.append(self._merge_room_host(self._room_items[sid], host_by_id.get(sid)))
+        self._hold(merged, touched)
+        for missing in set(self.one_rows) - set(self.rows):
+            self.one_rows.pop(missing, None)
+        self.manager_selection = {r['execution_id'] for r in merged if r.get('role') == 'Manager'}
+        self.loaded.update({'Manager', 'week', 'month', 'all', 'live'})
+        self.room_store_id = _snapshot_witness(snapshot)
+        self.room_cursor = _snapshot_cursor(snapshot)
+        self.room_coverage = self._hub_coverage(snapshot)
+        self._room_observed_at = float(self.clock())
+        self._room_error = None
+        self._programs_error = None
         touched.update(previous)
+
+    def _apply_snapshot(self, snapshot, touched):
+        """Mirror one new Hub snapshot's changed sessions into held rows with no engine read at all."""
+        raw = self._hub_items(snapshot)
+        seen = self._hub_items_seen
+        added = [sid for sid in raw if sid not in seen]
+        changed = [sid for sid in raw if sid in seen and seen[sid] != raw[sid]]
+        for sid in [sid for sid in seen if sid not in raw]:
+            self._drop_room_item(sid)
+        self._hub_items_seen = dict(raw)
+        if not (added or changed):
+            self.room_cursor = _snapshot_cursor(snapshot)
+            self.room_coverage = self._hub_coverage(snapshot)
+            self._room_observed_at = float(self.clock())
+            return
+        host_by_id, enrichment_errors = self._native_by_id(added) if added else ({}, [])
+        if enrichment_errors:
+            self._enrichment_error = '; '.join(dict.fromkeys(
+                [e for e in (self._enrichment_error, *enrichment_errors) if e])) or None
+        for sid in (*added, *changed):
+            self._apply_room_place(sid, raw[sid])
+            base = self.rows.get(sid) if sid in changed else host_by_id.get(sid)
+            merged = self._merge_room_host(self._room_items[sid], base)
+            self._hold([merged], touched)
+            if merged.get('role') == 'Manager':
+                self.manager_selection.add(sid)
+            else:
+                self.manager_selection.discard(sid)
+        self.room_cursor = _snapshot_cursor(snapshot)
+        self.room_coverage = self._hub_coverage(snapshot)
+        self._room_observed_at = float(self.clock())
 
     def _load_view(self, view, touched):
         covered = ((view == 'week' and self.loaded & {'month', 'all'}) or
@@ -1547,25 +1661,18 @@ class ClaudeList:
         self.loaded.add(view)
 
     # @beacon[
-    #   id=opc-programs@ClaudeList._membership,
+    #   id=opc-programs@ClaudeHostObserver._membership,
     #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
     #   comment=Close views over canonical projected evidence and Room program or exact session edges, admitting every running Room program's sessions into week whatever their age; commit coverage and signatures only after successful closure so failed reads retry unchanged demand. Canonical process retention and lifecycle govern live membership while unknown rows remain non-live; pins seals windows and native startup inventory keep their existing lanes.,
     # ]
     def _membership(self, views, touched, force, *, room_full_fill=False):
-        """Close program and parent edges without caching failed Room reads as covered."""
+        """Close program and parent edges from the Hub mirror without caching a failed read as covered."""
         f, now = self.facade, self.clock()
         pins = f.universe.membership()
-        default_ledger = (getattr(f.universe.ledger, '__module__', None) == 'oc_seal_ledger'
-                          and getattr(f.universe.ledger, '__name__', None) == 'read')
-        if (default_ledger and self._ledger_cache is not None
-                and not force and not room_full_fill and now - self._ledger_at < 10.0):
-            ledger = self._ledger_cache
-        else:
-            ledger = f.universe.ledger()
-            if default_ledger:
-                self._ledger_cache = ledger
-                self._ledger_at = now
+        # The sealed set comes from the Hub's frozen seal snapshot (or a caller-injected ledger) in RAM.
+        sealed = getattr(f.universe, '_sealed', None)
+        ledger = sealed() if callable(sealed) else f.universe.ledger()
         with f.universe.lock:
             other = f.universe._rows['opencode']
             idle_cc, idle_oc = f.universe._idle['claude'], f.universe._idle['opencode']
@@ -1642,8 +1749,8 @@ class ClaudeList:
             ids = set().union(*wanted_ids.values()) if wanted_ids else set()
             missing_cores, missing_ids = cores - requested_programs, ids - requested_ids
             if room_full_fill and (missing_cores or missing_ids):
-                # Room _fill just drained every claude and antigravity row uncapped, so all
-                # indexed program members and parents for those backends are already in self.rows.
+                # A full Hub _fill already mirrors every indexed claude and antigravity row, so all
+                # program members and parents for those backends are already held.
                 requested_programs.update(missing_cores)
                 requested_ids.update(missing_ids)
                 missing_cores, missing_ids = set(), set()
@@ -1656,73 +1763,40 @@ class ClaudeList:
                 if not pending:
                     break
                 continue
-            room = None
-            try:
-                room = pane_room.open_room()
-                if room is not None:
-                    fetched, covered_cores, covered_ids = [], set(), set()
-                    for core in sorted(missing_cores):
-                        try:
-                            _, p_items, p_ans = pane_room.drain_program_sessions(
-                                room, f'[ap:{core}]', page_size=pane_room.DRAIN_PAGE, index_only=True)
-                        except pane_room.ROOM_READ_ERRORS as error:
-                            raise ReaderError(502, 'read-failure',
-                                              f'Room program membership drain failed for {core}') from error
-                        if pane_room.drain_ok(p_ans):
-                            fetched.extend(item for item in p_items
-                                           if isinstance(item, dict) and isinstance(item.get('id'), str)
-                                           and item['id'].startswith(('cc-', 'agy-')))
-                            covered_cores.add(core)
-                        elif isinstance(p_ans, dict) and (p_ans.get('error') or {}).get('code') == 'not_found':
-                            covered_cores.add(core)
-                        else:
-                            raise ReaderError(502, 'read-failure',
-                                              f'Room program membership drain failed for {core}')
-                    for sid in sorted(missing_ids):
-                        if not sid.startswith(('cc-', 'agy-')):
-                            covered_ids.add(sid)
-                            continue
-                        try:
-                            res = room.session(sid, index_only=True)
-                        except pane_room.ROOM_READ_ERRORS as error:
-                            raise ReaderError(502, 'read-failure',
-                                              f'Room session membership lookup failed for {sid}') from error
-                        if (isinstance(res, dict) and res.get('ok')
-                                and (res.get('coverage') or {}).get('store') != 'silent'
-                                and isinstance(res.get('data'), dict) and isinstance(res['data'].get('id'), str)):
-                            fetched.append(res['data'])
-                            covered_ids.add(sid)
-                        elif isinstance(res, dict) and (res.get('error') or {}).get('code') == 'not_found':
-                            covered_ids.add(sid)
-                        else:
-                            raise ReaderError(502, 'read-failure',
-                                              f'Room session membership lookup failed for {sid}')
-                    requested_programs.update(covered_cores)
-                    requested_ids.update(covered_ids)
-                    for item in fetched:
-                        sid = item['id']
-                        self._apply_room_place(sid, item)
-                        self._hold([self._merge_room_host(item, self.rows.get(sid))], touched)
-                else:
-                    if self.room_store_id is not None:
+            if not self._hub_ready:
+                raise ReaderError(502, 'read-failure', 'the AppRoomHub snapshot is unavailable')
+            fetched, covered_cores, covered_ids = [], set(), set()
+            for core in sorted(missing_cores):
+                handle = f'[ap:{core}]'
+                fetched.extend(item for item in self._room_items.values()
+                               if isinstance(item, dict) and item.get('program') == handle)
+                covered_cores.add(core)
+            for sid in sorted(missing_ids):
+                if not sid.startswith(('cc-', 'agy-')):
+                    covered_ids.add(sid)
+                    continue
+                item = self._room_items.get(sid)
+                if item is None:
+                    try:
+                        item = self.hub.session_lookup(sid)
+                    except Exception as error:  # noqa: BLE001 — the Hub is the only App engine reader
                         raise ReaderError(502, 'read-failure',
-                                          'established Room store unavailable during membership closure')
-                    cc_missing = sorted(k for k in missing_ids if not is_agy_execution(k))
-                    agy_missing = sorted(k for k in missing_ids if is_agy_execution(k))
-                    params = {}
-                    if missing_cores:
-                        params['programs'] = sorted(missing_cores)
-                        requested_programs.update(missing_cores)
-                    if cc_missing:
-                        params['execution_ids'] = cc_missing
-                    if missing_ids:
-                        requested_ids.update(missing_ids)
-                    if params:
-                        self._hold(self._read('list', summary=True, **params), touched)
-                    for execution in agy_missing:
-                        self._hold(self._agy_select_one(execution), touched)
-            finally:
-                pane_room.close_room(room)
+                                          f'AppRoomHub session lookup failed for {sid}') from error
+                    if item is not None:
+                        item = _plain(item)
+                if isinstance(item, Mapping):
+                    fetched.append(item)
+                covered_ids.add(sid)
+            requested_programs.update(covered_cores)
+            requested_ids.update(covered_ids)
+            seen_fetched = set()
+            for item in fetched:
+                sid = item.get('id')
+                if not isinstance(sid, str) or sid in seen_fetched:
+                    continue
+                seen_fetched.add(sid)
+                self._apply_room_place(sid, item)
+                self._hold([self._merge_room_host(item, self.rows.get(sid))], touched)
         self.inputs = inputs
         self.signatures.update(new_signatures)
         self.programs = requested_programs
@@ -1935,13 +2009,15 @@ class ClaudeList:
                 self._store_card(sid, self._room_card(sid, self.cards.get(sid)), force=True)
 
     # @beacon[
-    #   id=opc-programs@ClaudeList._sync_cards,
+    #   id=opc-programs@ClaudeHostObserver._sync_cards,
     #   slice_labels=opc-programs,opc-host-callers,opc-pane,opc-room-api,
     #   kind=ast,
     #   comment=Maintain watched card/1 sessions through native changes and exact reads; retry recovered Room overlays across transient read failures or disabled Neon reads at unchanged native versions, settle confirmed native absence without hot polling, and overlay every current Room-unknown lifecycle.,
     # ]
-    def _sync_cards(self, wanted_cards, lap_feed):
-        """Retry watched recovery until native facts or confirmed absence arrive; preserve current Room unknown."""
+    def _sync_cards(self, wanted_cards, lap_feed, *, evidence=None):
+        """Retry watched recovery until native facts or confirmed absence arrive; every App seat_turn
+        call carries the Hub's frozen evidence so the engine branch never opens a Store reader."""
+        evidence = evidence if evidence is not None else self._evidence()
         recovering = self._card_recovery
         recovering.intersection_update(wanted_cards)
         for sid in list(self.cards):
@@ -2010,7 +2086,7 @@ class ClaudeList:
                     seed_identity, seed_version = None, 0
                     for sid in store_ids:
                         if sid not in self.cards:
-                            card = seat_turn.card(sid, fresh_if_stale=False)
+                            card = seat_turn.card(sid, fresh_if_stale=False, room_evidence=evidence)
                             if 'not_found' not in (card.get('unknown') or ()):
                                 self._store_card(sid, card, force=True)
                             st = (card.get('store') or {}).get('identity')
@@ -2024,7 +2100,7 @@ class ClaudeList:
                 if store_name == 'antigravity':
                     # W1-F3 P7: no Neon host-summary changes poll; each watched card is read exactly.
                     for sid in store_ids:
-                        card = seat_turn.card(sid, fresh_if_stale=False)
+                        card = seat_turn.card(sid, fresh_if_stale=False, room_evidence=evidence)
                         if 'not_found' not in (card.get('unknown') or ()):
                             self._store_card(sid, card, force=True)
                             version = _card_version(card)
@@ -2038,7 +2114,7 @@ class ClaudeList:
                 client.last_error = None
                 sub_cursor = {store_name: dict(self.card_cursor[store_name])} if store_name in self.card_cursor else {}
                 # Call seat_turn.changes per store so it runs synchronously on this thread (ContextVar preserved).
-                answer = seat_turn.changes(sub_cursor, ids=store_ids, hold_s=0)
+                answer = seat_turn.changes(sub_cursor, ids=store_ids, hold_s=0, room_evidence=evidence)
                 if client.last_error is not None and client.last_error is self._host_error:
                     raise client.last_error
                 new_cursor = (answer.get('cursor') or {}).get(store_name)
@@ -2070,7 +2146,7 @@ class ClaudeList:
                     if ((sid in recovering and sid not in returned_ids)
                             or (sid not in self.cards and sid not in in_flight)):
                         client.last_error = None
-                        card = seat_turn.card(sid, fresh_if_stale=False)
+                        card = seat_turn.card(sid, fresh_if_stale=False, room_evidence=evidence)
                         if client.last_error is not None and client.last_error is self._host_error:
                             raise client.last_error
                         recovering.discard(sid)
@@ -2082,13 +2158,13 @@ class ClaudeList:
         self._overlay_unknown_cards(wanted_cards)
 
     # @beacon[
-    #   id=opc-pane@ClaudeList.follow,
+    #   id=opc-pane@ClaudeHostObserver.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Single list and card-map writer following paged Room changes narrowed by the canonical SESSION_EVENT_KINDS (filtered to EVENT_KINDS) plus O(1) backend coverage via Room.sessions(running=True, state='ended', limit=1) (zero tenure scans); per-session events reconcile only their named session, program.changed refreshes running-program status via Room.programs(handles=...) without draining program sessions, structural program events (leg/tenure/conductor) apply drained p_items directly without per-session re-queries, persistently-unknown rows on healthy coverage throttle redundant re-probes to 30 s while outages and coverage transitions probe immediately, and large session batches read via Room.sessions_by_id. Canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. A cold lap or a reset=True answer runs exactly ONE clean _fill, with no temporary revision side channel. Preserve unknown lifecycle recovery degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
+    #   comment=One App observer lap over the AppRoomHub's immutable RAM snapshot: mirror changed sessions and programs, enrich rows with native host IPC (health, list summaries, launch rows) and rebuild membership and the exact ten-minute delta log from that snapshot, with no Room, Store or Meta reader. A snapshot that is not ready publishes explicit unavailable observation reasons and retains the last visible rows as unavailable, never as host or native authority.,
     # ]
     def follow(self):
-        """Follow Room changes and coverage; recover held unknown lifecycle without events or a coverage transition."""
+        """Consume the Hub's RAM snapshot and reconcile this observer's rows from it."""
         with self.follow_lock:
             started, now, cpu = time.monotonic(), self.clock(), time.thread_time()
             self._host_error = None
@@ -2100,547 +2176,76 @@ class ClaudeList:
                 wanted_cards = set(self.card_wanted)
                 touched, self.dirty = self.dirty, set()
             try:
-                room = None
+                snapshot = self._snapshot()
+                if not _snapshot_ready(snapshot):
+                    self._hub_ready = False
+                    self._hub_reasons = _snapshot_reasons(snapshot) or (
+                        'the AppRoomHub has published no ready snapshot',)
+                    self._room_error = 'AppRoomHub unavailable: ' + '; '.join(self._hub_reasons)
+                    self._host_health(now)
+                    self._refresh_names(touched)
+                    self._state('unavailable')
+                    # With no rows ever published the 503 names the Hub's own reason; once rows exist they
+                    # are served with the explicit unavailable observation, never as fresh authority.
+                    self.last_error = (None if self.snapshot is not None else
+                                       ReaderError(503, 'discovering', self._room_error))
+                    self._hub_wake = False
+                    return
+                self._hub_ready = True
+                self._hub_reasons = ()
+                self._room_error = None
+                self._programs_error = None
+                self._places_complete = True
+                self._host_health(now)
+                self._refresh_names(touched)
+                witness = _snapshot_witness(snapshot)
+                reset_store = (self.room_store_id is not None and witness != self.room_store_id)
+                refill = (self.snapshot is None or (views - self.loaded) or reset_store)
+                if (not refill and self._enrichment_error is not None
+                        and now - self._enrichment_retry_at >= 60):
+                    refill = True
+                    self._enrichment_retry_at = now
+                swapped = snapshot is not self._hub_snapshot_seen
+                self._hub_snapshot_seen = snapshot
+                if refill:
+                    self._fill(snapshot, touched, views, reset=reset_store)
+                elif swapped:
+                    self._apply_snapshot(snapshot, touched)
+                force = refill
+                self._running_program_cores = self._hub_running_cores(snapshot)
+                drained_lookups = self._drain_lookups(touched)
+                wanted_cards.update(drained_lookups)
                 try:
-                    room = pane_room.open_room()
-                    if room is None:
-                        if self.room_store_id is not None:
-                            self._room_error = 'established Room store unavailable'
-                            raise ReaderError(502, 'read-failure', 'established Room store unavailable')
-                        is_room = False
-                    else:
-                        is_room = True
-                        self._places_complete = True
-                        drained_lookups = self._drain_lookups(touched)
-                        wanted_cards.update(drained_lookups)
-                        current_store_id = pane_room.store_identity()
-                        reset_store = (self.room_store_id is not None and current_store_id != self.room_store_id)
-                        refill = (self.snapshot is None or self.room_cursor is None or reset_store)
-                        if not refill and (views - self.loaded):
-                            refill = True
-                        if (not refill and self._enrichment_error is not None
-                                and now - self._enrichment_retry_at >= 60):
-                            # One bounded retry a minute while native enrichment is down: a recovered host
-                            # re-enriches and clears the observation; a still-down one cannot fill-storm.
-                            refill = True
-                            self._enrichment_retry_at = now
-                        force = refill
-                        lap_feed = {}
-                        changed_sessions, changed_programs, changed_program_status, removed_sessions = (
-                            set(), set(), set(), set())
-                        pending_cursor = self.room_cursor
-                        reconcile_ok = True
-                        reconcile_error = None
-                        if not refill:
-                            since = self.room_cursor
-                            while True:
-                                try:
-                                    ans = room.changes(since=since, limit=100, kinds=_session_event_kinds())
-                                except pane_room.ROOM_READ_ERRORS as error:
-                                    self._room_error = 'Room changes drain failed'
-                                    raise ReaderError(502, 'read-failure', 'Room changes drain failed') from error
-                                if (not pane_room.drain_ok(ans)
-                                        or (ans.get('coverage') or {}).get('store') == 'silent'
-                                        or not isinstance(ans.get('data'), dict)):
-                                    self._room_error = 'Room changes drain failed'
-                                    raise ReaderError(502, 'read-failure', 'Room changes drain failed')
-                                data = ans['data']
-                                head = data.get('head')
-                                if type(head) is not int:
-                                    self._room_error = 'Room changes returned invalid head'
-                                    raise ReaderError(502, 'read-failure', 'Room changes returned invalid head')
-                                if data.get('reset') is True or head < since:
-                                    refill = True
-                                    reset_store = True
-                                    break
-                                for ev in ans['items']:
-                                    if not isinstance(ev, dict):
-                                        continue
-                                    ev_kind = ev.get('kind')
-                                    ev_sid = ev.get('session')
-                                    if isinstance(ev_sid, str) and ev_sid.startswith(('cc-', 'agy-')):
-                                        changed_sessions.add(ev_sid)
-                                    ev_prog = ev.get('program')
-                                    if isinstance(ev_prog, str) and ev_prog:
-                                        if ev_kind == 'program.changed':
-                                            changed_program_status.add(ev_prog)
-                                        elif (ev_kind in ('leg.changed', 'conductor.seated', 'conductor.gone',
-                                                          'tenure.changed')
-                                              or not (isinstance(ev_sid, str) and ev_sid)):
-                                            changed_programs.add(ev_prog)
-                                next_cur = ans.get('next_cursor')
-                                next_int = None
-                                if next_cur is not None:
-                                    if isinstance(next_cur, bool):
-                                        self._room_error = 'Room changes returned invalid cursor'
-                                        raise ReaderError(502, 'read-failure', 'Room changes returned invalid cursor')
-                                    try:
-                                        next_int = int(next_cur)
-                                    except (TypeError, ValueError) as error:
-                                        self._room_error = 'Room changes returned invalid cursor'
-                                        raise ReaderError(
-                                            502, 'read-failure', 'Room changes returned invalid cursor') from error
-                                if ans.get('has_more'):
-                                    if next_int is None or next_int <= since:
-                                        self._room_error = 'Room changes cursor did not advance'
-                                        raise ReaderError(
-                                            502, 'read-failure', 'Room changes cursor did not advance')
-                                    since = pending_cursor = next_int
-                                else:
-                                    pending_cursor = next_int if next_int is not None else head
-                                    break
-                            if not refill:
-                                # Changes reports event-store coverage only. Feed silence has no per-session
-                                # event, so ask Room.sessions(running=True, state='ended', limit=1): it returns
-                                # exact backend coverage immediately without scanning sessions or tenures.
-                                prev_room_error = self._room_error
-                                try:
-                                    coverage_answer = room.sessions(running=True, state='ended', limit=1)
-                                except pane_room.ROOM_READ_ERRORS:
-                                    coverage_answer = None
-                                coverage = (coverage_answer.get('coverage') or {}
-                                            if pane_room.drain_ok(coverage_answer) else {})
-                                if coverage.get('store') == 'silent':
-                                    coverage = {}  # a failed coverage read is unknown, not a failed event drain
-                                if (pane_room.drain_ok(coverage_answer)
-                                        and (coverage_answer.get('coverage') or {}).get('store') != 'silent'):
-                                    self._room_observed_at = float(self.clock())
-                                    self._room_error = None  # this lap's Room reads are clean: recover at once
-                                else:
-                                    self._room_error = 'Room coverage read failed'
-                                    self._unknown_checked_at.clear()
-                                if changed_program_status:
-                                    self._ledger_at = -math.inf
-                                if self.minute != int(now // 60):
-                                    # Once a minute, not every one-second lap. Refill laps skip this: _fill
-                                    # has just drained the running programs, and this lap never does a second fill.
-                                    try:
-                                        prog_items, prog_ans = pane_room.drain_programs(
-                                            room, running=True, page_size=200)
-                                    except pane_room.ROOM_READ_ERRORS as error:
-                                        self._programs_error = _drain_reason(None, error, 'Room programs drain failed')
-                                    else:
-                                        if (pane_room.drain_ok(prog_ans)
-                                                and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
-                                            self._running_program_cores = {
-                                                core for item in prog_items if isinstance(item, dict)
-                                                and (core := _program_core(item.get('program')))}
-                                            self._programs_error = None
-                                        else:
-                                            self._programs_error = _drain_reason(
-                                                prog_ans, None, 'Room programs drain failed')
-                                elif changed_program_status:
-                                    # program.changed updates materialized summary status (running vs idle/sealed)
-                                    # without altering indexed sessions; update running-program cores directly via
-                                    # indexed Room.programs(handles=...) instead of draining program sessions.
-                                    status_handles = sorted(changed_program_status)
-                                    for start in range(0, len(status_handles), 200):
-                                        chunk = status_handles[start:start + 200]
-                                        try:
-                                            prog_ans = room.programs(
-                                                handles=chunk, include_sealed=True, limit=max(len(chunk), 20))
-                                        except pane_room.ROOM_READ_ERRORS as error:
-                                            self._programs_error = _drain_reason(
-                                                None, error, 'Room programs read failed')
-                                            break
-                                        if pane_room.drain_ok(prog_ans):
-                                            found_progs = {
-                                                it.get('program'): it for it in (prog_ans.get('items') or ())
-                                                if isinstance(it, dict) and isinstance(it.get('program'), str)
-                                            }
-                                            for handle in chunk:
-                                                core = _program_core(handle)
-                                                if not core:
-                                                    continue
-                                                item = found_progs.get(handle)
-                                                if isinstance(item, dict) and item.get('status') == 'running':
-                                                    self._running_program_cores.add(core)
-                                                else:
-                                                    self._running_program_cores.discard(core)
-                                            self._programs_error = None
-                                        else:
-                                            self._programs_error = _drain_reason(
-                                                prog_ans, None, 'Room programs read failed')
-                                            break
-                                if prev_room_error is not None:
-                                    self._unknown_checked_at.clear()
-                                for sid, held in tuple(self.rows.items()):
-                                    backend = 'antigravity' if is_agy_execution(sid) else 'claude'
-                                    current = coverage.get(backend, 'unknown')
-                                    unread = current not in ('ok', 'stale')
-                                    if unread or current != self.room_coverage.get(backend):
-                                        self._unknown_checked_at.pop(sid, None)
-                                        changed_sessions.add(sid)
-                                    elif held.get('_room_state') == 'unknown':
-                                        checked_at = self._unknown_checked_at.get(sid)
-                                        if checked_at is None or now - checked_at >= 30.0:
-                                            changed_sessions.add(sid)
-                                    if unread:
-                                        item = {**self._room_items.get(sid, {}), 'id': sid,
-                                                'state': 'unknown', 'phase': 'unknown'}
-                                        for stale_key in ('assessment', 'turn_live', 'settled', 'process_kept'):
-                                            item.pop(stale_key, None)
-                                        self._apply_room_place(sid, item)
-                                        self._hold([self._merge_room_host(item, held)], touched)
-
-                                def _apply_room_item(sid, item):
-                                    backend = 'antigravity' if is_agy_execution(sid) else 'claude'
-                                    if coverage.get(backend, 'unknown') not in ('ok', 'stale'):
-                                        item = {**item, 'state': 'unknown', 'phase': 'unknown'}
-                                        for stale_key in ('assessment', 'turn_live', 'settled',
-                                                          'process_kept'):
-                                            item.pop(stale_key, None)
-                                        self._unknown_checked_at.pop(sid, None)
-                                    elif (item.get('state') or 'unknown') == 'unknown':
-                                        self._unknown_checked_at[sid] = now
-                                    else:
-                                        self._unknown_checked_at.pop(sid, None)
-                                    self._apply_room_place(sid, item)
-                                    merged = self._merge_room_host(item, self.rows.get(sid))
-                                    self._hold([merged], touched)
-                                    if merged.get('role') == 'Manager':
-                                        self.manager_selection.add(sid)
-                                    else:
-                                        self.manager_selection.discard(sid)
-
-                                def _drop_room_item(sid):
-                                    self._unknown_checked_at.pop(sid, None)
-                                    self.rows.pop(sid, None)
-                                    self._room_items.pop(sid, None)
-                                    self.evidence.pop(sid, None)
-                                    self.observed.pop(sid, None)
-                                    self.signatures.pop(sid, None)
-                                    self.manager_ids.discard(sid)
-                                    self.manager_selection.discard(sid)
-                                    self.places.pop(sid, None)
-                                    self.one_rows.pop(sid, None)
-                                    with self.lookup_lock:
-                                        self.lookup_rows.pop(sid, None)
-                                    wanted_cards.discard(sid)
-                                    removed_sessions.add(sid)
-                                    if self.cards.pop(sid, None) is not None:
-                                        self._cards_dirty.add(sid)
-                                    touched.add(sid)
-
-                                prefetched_sessions: dict[str, dict] = {}
-                                for prog in sorted(changed_programs):
-                                    try:
-                                        p_data, p_items, p_ans = pane_room.drain_program_sessions(
-                                            room, prog, page_size=pane_room.DRAIN_PAGE, index_only=True)
-                                    except pane_room.ROOM_READ_ERRORS as error:
-                                        reconcile_ok = False
-                                        reconcile_error = reconcile_error or (
-                                            f'Room program sessions read failed for {prog}: {error}')
-                                        continue
-                                    if (pane_room.drain_ok(p_ans)
-                                            and (p_ans.get('coverage') or {}).get('store') != 'silent'):
-                                        canon_prog = (p_data or {}).get('program') or prog
-                                        seen_in_prog = set()
-                                        for it in p_items:
-                                            if (isinstance(it, dict) and isinstance(it.get('id'), str)
-                                                    and it['id'].startswith(('cc-', 'agy-'))):
-                                                sid_in_prog = it['id']
-                                                seen_in_prog.add(sid_in_prog)
-                                                prefetched_sessions[sid_in_prog] = it
-                                        changed_sessions.update(
-                                            k for k, r in self.rows.items()
-                                            if r.get('program') == canon_prog and k not in seen_in_prog
-                                        )
-                                    elif not (isinstance(p_ans, dict)
-                                              and (p_ans.get('error') or {}).get('code') == 'not_found'):
-                                        reconcile_ok = False
-                                        reconcile_error = reconcile_error or (
-                                            f'Room program sessions read failed for {prog}')
-                                # Apply full Room session items already returned by drain_program_sessions directly
-                                # instead of re-querying each member one by one via Room.session().
-                                for sid in sorted(prefetched_sessions):
-                                    _apply_room_item(sid, prefetched_sessions[sid])
-                                changed_sessions.difference_update(prefetched_sessions)
-
-                                remaining_sids = sorted(changed_sessions)
-                                if (len(remaining_sids) > 8 and bool(coverage)
-                                        and callable(getattr(room, 'sessions_by_id', None))):
-                                    try:
-                                        batch_found = room.sessions_by_id(remaining_sids)
-                                    except pane_room.ROOM_READ_ERRORS as error:
-                                        reconcile_ok = False
-                                        reconcile_error = reconcile_error or (
-                                            f'Room sessions batch read failed: {error}')
-                                    else:
-                                        if not isinstance(batch_found, dict):
-                                            reconcile_ok = False
-                                            reconcile_error = reconcile_error or 'Room sessions batch read failed'
-                                        else:
-                                            for sid in remaining_sids:
-                                                item = batch_found.get(sid)
-                                                if isinstance(item, dict) and isinstance(item.get('id'), str):
-                                                    _apply_room_item(sid, item)
-                                                else:
-                                                    _drop_room_item(sid)
-                                else:
-                                    for sid in remaining_sids:
-                                        try:
-                                            res = room.session(sid, index_only=True)
-                                        except pane_room.ROOM_READ_ERRORS as error:
-                                            reconcile_ok = False
-                                            reconcile_error = reconcile_error or (
-                                                f'Room session read failed for {sid}: {error}')
-                                            continue
-                                        cov = (res.get('coverage')
-                                               if isinstance(res, dict) and isinstance(res.get('coverage'), dict) else {})
-                                        if isinstance(res, dict) and (
-                                                (res.get('error') or {}).get('code') == 'not_found'
-                                                or (cov.get('store') != 'silent' and cov.get('index') == 'not_indexed')):
-                                            _drop_room_item(sid)
-                                        elif (isinstance(res, dict) and res.get('ok')
-                                              and cov.get('store') != 'silent'
-                                              and isinstance(res.get('data'), dict)
-                                              and isinstance(res['data'].get('id'), str)):
-                                            _apply_room_item(sid, res['data'])
-                                        else:
-                                            reconcile_ok = False
-                                            reconcile_error = reconcile_error or (f'Room session read failed for {sid}')
-                                if not reconcile_ok and reconcile_error:
-                                    # A failed changed-session reconcile holds the cursor back and names its concrete
-                                    # reason for this lap's observation; the next clean lap clears it at the coverage read.
-                                    parts = [p for p in (self._room_error, reconcile_error) if p]
-                                    self._room_error = '; '.join(dict.fromkeys(parts))
-                finally:
-                    pane_room.close_room(room)
-                    room = None
-
-                if is_room:
-                    if now - self.health_at >= 10:
+                    self._sync_cards(wanted_cards, {}, evidence=snapshot)
+                except ReaderError:
+                    self._host_error = None
+                    self._overlay_unknown_cards(wanted_cards)
+                if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
+                    if 'program_activity' in self.health.get('implemented', ()):
                         try:
-                            self.health = self._read('health')
-                            self.process = json.dumps(
-                                self.health.get('process_witness') or self.health.get('host_pid'),
-                                sort_keys=True)
+                            answer = self._read('program_activity', since=(
+                                now - self.facade.universe.settings.idle_unsealed_days * 86400) * 1000)
+                            self.facade.universe.publish_idle('claude',
+                                {p['core']: p['last_at'] for p in answer['programs']}, answer['as_of'])
                         except ReaderError:
-                            self._host_error = None
-                        self.health_at = now
-                    try:
-                        names = self.facade.names.all() if self.facade.names is not None else {}
-                    except Exception:
-                        names = self.names
-                    if names != self.names:
-                        uuids = {k for k in set(names) | set(self.names) if names.get(k) != self.names.get(k)}
-                        touched.update(k for k, r in self.rows.items() if r.get('native_uuid') in uuids)
-                        self.names = dict(names)
-                    if refill:
-                        self._unknown_checked_at.clear()
-                        self._ledger_at = -math.inf
-                        if reset_store:
-                            lap_feed['refill_claude_reset'] = True
-                            lap_feed['refill_agy_reset'] = True
-                        self._fill(touched, views, reset=reset_store)
-                        force = True
-                    else:
-                        with self.lookup_lock:
-                            in_flight = set(self.lookup_reads)
-                        if in_flight:
-                            wanted_cards.update(in_flight & (changed_sessions - removed_sessions))
-                    try:
-                        self._sync_cards(wanted_cards, lap_feed)
-                    except ReaderError:
-                        self._host_error = None
-                        self._overlay_unknown_cards(wanted_cards)
-                    if self.facade.room is not room_sessions:
-                        self._refresh_projections(self.rows.values(), touched)
-                    if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
-                        if 'program_activity' in self.health.get('implemented', ()):
-                            try:
-                                answer = self._read('program_activity', since=(
-                                    now - self.facade.universe.settings.idle_unsealed_days * 86400) * 1000)
-                                self.facade.universe.publish_idle('claude',
-                                    {p['core']: p['last_at'] for p in answer['programs']}, answer['as_of'])
-                            except ReaderError:
-                                self._host_error = None  # optional evidence keeps its last good value; no legacy window walk
-                        self.activity_at = now
-                    minute = int(now // 60)
-                    periodic = self.minute != minute
-                    if periodic:
-                        self._places_complete = True
-                        if self.facade.list_launch_rows is not None and self.snapshot is not None:
-                            missing = [k for k in self.admitted if self.snapshot.rows.get(k) is not None and
-                                       'launchRow' not in self.snapshot.rows.get(k)]
-                            found = self.facade.list_launch_rows.rows(missing)
-                            touched.update(found)
-                        self.minute = minute
-                        self.one_rows = {k: at for k, at in self.one_rows.items() if now - at <= HELD_IDLE_SECONDS}
-                    members = self._membership(views, touched, force, room_full_fill=refill)
-                    self._build(touched, members, complete=True)
-                    if not refill and reconcile_ok:
-                        self.room_cursor = pending_cursor
-                        self.room_coverage = dict(coverage)
-                        self._room_observed_at = float(now)
-                    self.last_error = None
-                    if periodic:
-                        self._prune_refs()
-                else:
-                    old_process = self.process
-                    if now - self.health_at >= 10 or not self.health:
-                        try:
-                            self.health = self._read('health')
-                        except ReaderError:
-                            if self.snapshot is not None:
-                                raise
-                            self.health = {}  # older hosts can still answer their list
-                        self.health_at = now
-                        self.process = json.dumps(self.health.get('process_witness') or self.health.get('host_pid'),
-                                                  sort_keys=True)
-                    try:
-                        names = self.facade.names.all() if self.facade.names is not None else {}
-                    except Exception:
-                        names = self.names
-                    if names != self.names:
-                        uuids = {k for k in set(names) | set(self.names) if names.get(k) != self.names.get(k)}
-                        touched.update(k for k, r in self.rows.items() if r.get('native_uuid') in uuids)
-                        self.names = dict(names)
-                    drained_lookups = self._drain_lookups(touched)
-                    wanted_cards.update(drained_lookups)
-                    refill = (self.snapshot is None or self.process != old_process or
-                              self.health.get('questions') == 1 and self.host_version is None)
-                    reset_store = False
-                    force = refill
-                    lap_feed = {}
-                    old_cc_store, old_cc_ver = self.host_store, self.host_version
-                    old_agy_store, old_agy_ver = self.agy_store, self.agy_version
-                    if not refill and self.health.get('questions') == 1:
-                        since = self.host_version
-                        cc_from = since
-                        cc_changed, cc_writer = set(), None
-                        while True:
-                            answer = self._read('changes', since=since, fields='summary', limit=100)
-                            version = answer.get('version')
-                            if answer.get('store') != self.host_store or type(version) is not int or version < since:
-                                reset_store = answer.get('store') != self.host_store or (
-                                    type(version) is int and version < since)
-                                lap_feed['refill_claude_reset'] = True
-                                refill = True
-                                break
-                            rows_page = answer.get('rows') or ()
-                            for row in rows_page:
-                                if isinstance(row, dict) and isinstance(row.get('execution_id'), str):
-                                    cc_changed.add(row['execution_id'])
-                            if 'writer' in answer:
-                                cc_writer = answer.get('writer')
-                            self._hold(rows_page, touched)
-                            self.host_version = since = version
-                            if not answer.get('has_more'):
-                                break
-                        if not refill:
-                            lap_feed['claude'] = {
-                                'from_store': self.host_store, 'from_version': cc_from,
-                                'to_store': self.host_store, 'to_version': self.host_version,
-                                'changed_ids': cc_changed, 'writer': cc_writer,
-                            }
-                        if not refill and self._agy_enabled():
-                            if self.agy_version is None:
-                                refill = True
-                            else:
-                                agy_since = self.agy_version
-                                agy_from = agy_since
-                                agy_raw_rows, agy_writer = [], None
-                                while True:
-                                    agy_answer = self._read('antigravity', operation='changes', since=agy_since, limit=200)
-                                    agy_version = agy_answer.get('version')
-                                    if (agy_answer.get('store') != self.agy_store
-                                            or type(agy_version) is not int or agy_version < agy_since):
-                                        reset_store = reset_store or agy_answer.get('store') != self.agy_store or (
-                                            type(agy_version) is int and agy_version < agy_since)
-                                        lap_feed['refill_agy_reset'] = True
-                                        refill = True
-                                        break
-                                    raw_page = agy_answer.get('rows') or ()
-                                    agy_raw_rows.extend(r for r in raw_page if isinstance(r, dict))
-                                    if 'writer' in agy_answer:
-                                        agy_writer = agy_answer.get('writer')
-                                    agy_rows = [normalize_agy_record(r) for r in raw_page
-                                                if isinstance(r, dict) and (r.get('role') == 'Manager'
-                                                                            or r.get('execution_id') in self.rows
-                                                                            or r.get('execution_id') in self.one_rows)]
-                                    self._hold(agy_rows, touched)
-                                    self.agy_version = agy_since = agy_version
-                                    if not agy_answer.get('has_more'):
-                                        break
-                                if not refill:
-                                    lap_feed['agy'] = {
-                                        'from_store': self.agy_store, 'from_version': agy_from,
-                                        'to_store': self.agy_store, 'to_version': self.agy_version,
-                                        'rows': agy_raw_rows, 'writer': agy_writer,
-                                    }
-                    elif not refill and now - (self.host.get('rowsAsOf') or -math.inf) >= 10:
-                        refill = True
-                    if refill:
-                        lap_feed.pop('claude', None)
-                        lap_feed.pop('agy', None)
-                        self._fill(touched, views, reset=reset_store)
-                        if old_cc_store is not None and (self.host_store != old_cc_store
-                                                         or (old_cc_ver is not None and self.host_version is not None
-                                                             and self.host_version < old_cc_ver)):
-                            lap_feed['refill_claude_reset'] = True
-                        if old_agy_store is not None and (self.agy_store != old_agy_store
-                                                          or (old_agy_ver is not None and self.agy_version is not None
-                                                              and self.agy_version < old_agy_ver)):
-                            lap_feed['refill_agy_reset'] = True
-                        force = True
-                    else:
-                        for view in sorted(views - self.loaded,
-                                           key=lambda v: ('all', 'month', 'week', 'live', 'Manager').index(v)):
-                            self._load_view(view, touched)
-                            force = True
-                    # If a lookup for an id is currently in flight while this lap just observed that id change,
-                    # pull its newer card/1 into the snapshot so the in-flight lookup never beats a newer change.
-                    with self.lookup_lock:
-                        in_flight = set(self.lookup_reads)
-                    if in_flight:
-                        if 'claude' in lap_feed:
-                            wanted_cards.update(in_flight & lap_feed['claude']['changed_ids'])
-                        if 'agy' in lap_feed:
-                            agy_changed = {r.get('execution_id') for r in lap_feed['agy']['rows'] if isinstance(r, dict)}
-                            wanted_cards.update(in_flight & agy_changed)
-                    if self.room_store_id is not None:
-                        try:
-                            self._sync_cards(wanted_cards, lap_feed)
-                        except ReaderError:
-                            self._host_error = None
-                            self._overlay_unknown_cards(wanted_cards)
-                    else:
-                        self._sync_cards(wanted_cards, lap_feed)
-                    self._refresh_projections(self.rows.values(), touched)
-                    if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
-                        if 'program_activity' in self.health.get('implemented', ()):
-                            try:
-                                answer = self._read('program_activity', since=(
-                                    now - self.facade.universe.settings.idle_unsealed_days * 86400) * 1000)
-                                self.facade.universe.publish_idle('claude',
-                                    {p['core']: p['last_at'] for p in answer['programs']}, answer['as_of'])
-                            except ReaderError:
-                                pass  # optional evidence keeps its last good value; no legacy window walk
-                        self.activity_at = now
-                    minute = int(now // 60)
-                    periodic = self.minute != minute
-                    if periodic:
-                        if not refill:
-                            if self.room_store_id is None:
-                                current = self.facade._placed(list(self.rows.values()))
-                                touched.update(k for k in set(current) | set(self.places)
-                                               if current.get(k) != self.places.get(k))
-                                self.places = current
-                            self._places_complete = True
-                        if self.facade.list_launch_rows is not None:
-                            missing = [k for k in self.admitted if self.snapshot.rows.get(k) is not None and
-                                       'launchRow' not in self.snapshot.rows.get(k)]
-                            found = self.facade.list_launch_rows.rows(missing)
-                            touched.update(found)
-                        self.minute = minute
-                        self.one_rows = {k: at for k, at in self.one_rows.items() if now - at <= HELD_IDLE_SECONDS}
-                    members = self._membership(views, touched, force)
-                    self._build(touched, members, complete=True)
-                    self.last_error = None
-                    if periodic:
-                        self._prune_refs()
+                            self._host_error = None  # optional evidence keeps its last good value
+                    self.activity_at = now
+                minute = int(now // 60)
+                periodic = self.minute != minute
+                if periodic:
+                    if self.facade.list_launch_rows is not None and self.snapshot is not None:
+                        missing = [k for k in self.admitted if self.snapshot.rows.get(k) is not None and
+                                   'launchRow' not in self.snapshot.rows.get(k)]
+                        found = self.facade.list_launch_rows.rows(missing)
+                        touched.update(found)
+                    self.minute = minute
+                    self.one_rows = {k: at for k, at in self.one_rows.items() if now - at <= HELD_IDLE_SECONDS}
+                members = self._membership(views, touched, force)
+                self._build(touched, members, complete=True)
+                self.last_error = None
+                if periodic:
+                    self._prune_refs()
+                self._hub_wake = False
             except Exception as error:
                 with self.condition:
                     self.dirty.update(touched)
@@ -2685,32 +2290,17 @@ class ClaudeList:
         try:
             with self.lookup_slots:
                 store_name = seat_turn._store_of(execution)
+                evidence = self._evidence()
+                snapshot = self._snapshot()
                 room_item, room_sid_store = None, None
                 if store_name != 'engine':
-                    room = None
-                    try:
-                        room = pane_room.open_room()
-                        if room is None:
-                            if self.room_store_id is not None:
-                                raise ReaderError(502, 'read-failure', 'established Room store unavailable')
-                        else:
-                            try:
-                                res = room.session(execution)
-                            except pane_room.ROOM_READ_ERRORS as error:
-                                raise ReaderError(502, 'read-failure',
-                                                  f'Room session lookup failed for {execution}') from error
-                            if (isinstance(res, dict) and res.get('ok')
-                                    and (res.get('coverage') or {}).get('store') != 'silent'
-                                    and isinstance(res.get('data'), dict) and isinstance(res['data'].get('id'), str)):
-                                room_item = res['data']
-                                room_sid_store = pane_room.store_identity()
-                            elif isinstance(res, dict) and (res.get('error') or {}).get('code') == 'not_found':
-                                room_item = None
-                            else:
-                                raise ReaderError(502, 'read-failure',
-                                                  f'Room session lookup failed for {execution}')
-                    finally:
-                        pane_room.close_room(room)
+                    if _snapshot_ready(snapshot):
+                        room_item = _snapshot_sessions(snapshot).get(execution)
+                        if room_item is not None:
+                            room_item = _plain(room_item)
+                        room_sid_store = _snapshot_witness(snapshot)
+                    elif self.room_store_id is not None:
+                        raise ReaderError(502, 'read-failure', 'AppRoomHub unavailable')
                 retry_native = False
                 if store_name == 'antigravity' and self.health and not self._agy_enabled():
                     if room_item is None:
@@ -2721,7 +2311,7 @@ class ClaudeList:
                     client = _LapCardClient(self._host_read)
                     token = seat_turn._reader_client.set(client)
                     try:
-                        card = seat_turn.card(execution, fresh_if_stale=False)
+                        card = seat_turn.card(execution, fresh_if_stale=False, room_evidence=evidence)
                     finally:
                         seat_turn._reader_client.reset(token)
                     if client.last_error is not None:
@@ -2785,10 +2375,10 @@ class ClaudeList:
         return card
 
     # @beacon[
-    #   id=opc-programs@ClaudeList.lookup,
+    #   id=opc-programs@ClaudeHostObserver.lookup,
     #   slice_labels=opc-programs,opc-host-callers,opc-room-api,
     #   kind=ast,
-    #   comment=Request-thread exact lookup through Room.session and optional native card enrichment; Room-only workers stay readable, transient native gaps carry follower retry intent and confirmed absence does not hot poll. Room unknown overlays card/1. Uses local placement and the bounded lookup table without writing follower rows or waiting on its lap.,
+    #   comment=Request-thread exact lookup through the AppRoomHub snapshot (and one exact native card); Room-only workers stay readable, transient native gaps carry follower retry intent and confirmed absence does not hot poll. Room unknown overlays card/1. Uses local placement and the bounded lookup table without writing follower rows or waiting on its lap.,
     # ]
     def lookup(self, execution):
         """Read one Room-owned row with optional native enrichment and transient retry intent, without a lap wait."""
@@ -2808,7 +2398,7 @@ class ClaudeList:
         return entry.row
 
     def _observation(self, snapshot):
-        """Honest endpoint observation: this App's backends only, with every degraded state named, never hidden."""
+        """Honest endpoint observation: the Hub's status first, then host health and per-backend coverage."""
         host_st = self.host_status(snapshot)
         coverage = {}
         for backend in ('claude', 'antigravity'):
@@ -2819,8 +2409,17 @@ class ClaudeList:
         if observed is None:
             rows_as_of = snapshot.host.get('rowsAsOf') if isinstance(snapshot.host, dict) else None
             observed = rows_as_of if rows_as_of is not None else self.clock()
+        if not self._hub_ready:
+            reasons = [reason for reason in self._hub_reasons if isinstance(reason, str) and reason.strip()]
+            if host_st.get('state') in ('stalled', 'not-answering', 'error'):
+                reasons.append(f"host: {host_st['state']}")
+            return {'status': 'unavailable', 'asOf': float(observed),
+                    'coverage': {'claude': 'unknown', 'antigravity': 'unknown'},
+                    'reasons': list(dict.fromkeys(reasons or ['the AppRoomHub snapshot is unavailable']))}
+        hub_reasons = list(_snapshot_reasons(snapshot))
         reasons = [f'{backend}: {coverage[backend]}'
                    for backend in ('claude', 'antigravity') if coverage[backend] != 'ok']
+        reasons.extend(hub_reasons)
         room_errors = [e for e in (self._room_error, self._programs_error, self._enrichment_error)
                        if isinstance(e, str) and e.strip()]
         reasons.extend(room_errors)
@@ -2829,10 +2428,10 @@ class ClaudeList:
         reasons = list(dict.fromkeys(r for r in reasons if isinstance(r, str) and r.strip()))
         has_rows = next(iter(snapshot.records.items()), None) is not None
         if (coverage['claude'] == 'ok' and coverage['antigravity'] == 'ok'
-                and not room_errors
+                and not room_errors and not hub_reasons
                 and host_st.get('state') not in ('stalled', 'not-answering', 'error')):
             status = 'current'
-        elif not has_rows and (room_errors or (
+        elif not has_rows and (room_errors or hub_reasons or (
                 coverage['claude'] in ('silent', 'unknown')
                 and coverage['antigravity'] in ('silent', 'unknown'))):
             status = 'unknown'
@@ -2913,7 +2512,7 @@ class ClaudeList:
                               **({} if more else {'version': snapshot.version}))
 
     # @beacon[
-    #   id=opc-pane@ClaudeList.answer,
+    #   id=opc-pane@ClaudeHostObserver.answer,
     #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
     #   comment=Snapshot-only list answers: since tokens directly address the ten-minute log and coalesce each changed id once into rows or removed. Full lists lazily order one version and pin 200-row or 4 MiB pages for 120 seconds; foreign expired or oversized deltas become full lists. A list answer never calls the host, builds a row or takes history_lock. An exact row watches its card and serves the newer of the snapshot's row and the versioned lookup table's; one missing from the snapshot is read by the lookup lane on this request via seat_turn.card, never waiting on the follower's lap.,
@@ -2975,6 +2574,9 @@ class ClaudeList:
                                       delta=True, version=snapshot.version,
                                       hasMore=False, nextCursor=None, status='complete')
         return self._full(snapshot, view, workspace)
+
+
+ClaudeList = ClaudeHostObserver  # the historical import name; one implementation, never a second observer
 
 
 # Replay diagnostic that is a receipt observation, not a damaged row.

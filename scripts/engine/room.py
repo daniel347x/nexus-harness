@@ -1084,6 +1084,7 @@ class Room:
         data["socket"] = canonical
         return self._answer(data=data)
 
+    # @beacon[
     #   id=engine-room@Room.prog_records,
     #   slice_labels=opc-room-api,opc-engine,opc-program-core,
     #   kind=ast,
@@ -1632,7 +1633,7 @@ class Room:
     #   id=engine-room@Room.programs,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=W4-E read-only O(page) program listing under ONE Store.read_snapshot: a semantic coverage_fingerprint and the event floor decide between (1) the unmaterialized/reset read-only batched Meta.programs fallback, also taken when the summary cursor is ahead of the engine_events head (including a truncated-empty journal), (2) a coverage-mismatch re-projection that never serves stale positive turn_live/holder/lifecycle and folds missing summary rows into its <=64-handle fresh set, and (3) the materialized keyset page with a <=64-handle zero-lag overlay (dirty prog and tenure events, due boundaries and missing summary rows recovered inside the ONE dirty UNION query) or a >64 batched fallthrough; running-first handle order, status/kind/sealed filters and opaque cursors are unchanged, and ProgNotMigrated answers prog_migration_pending.,
+    #   comment=Read-only O(page) program listing with scoped seals threaded through Meta and WorkflowyRecords on this SAME Store inside ONE read_snapshot. Coverage fingerprints and event bounds choose canonical re-projection or keyset summaries with dirty and due overlays; never serves stale positive lifecycle or holder facts, preserves filters and opaque cursors, and fails closed on migration.,
     # ]
     @_query
     def programs(self, *, running: bool = False, status: str | None = None, kind: str | None = None,
@@ -1655,12 +1656,9 @@ class Room:
             return self._answer(items=[], coverage=self.meta._listing(self.meta._coverage(now=float(self.clock()))))
         now = float(self.clock())
         try:
-            seals = self.meta._seals()
-            # W4-E: ONE read snapshot on the read-only store Room reads (the contract's single-snapshot protocol). A
-            # writable in-process store (test fixtures opening Room.over(store)) is read on its own connection, where a
-            # read transaction would only emit BEGIN into its trace; the answer is identical.
-            snapshot = self.store.read_snapshot() if getattr(self.store, "read_only", False) else nullcontext()
-            with snapshot:
+            # Seals and program summaries share this exact connection and WAL generation.
+            with self.store.read_snapshot():
+                seals = self.meta._seals(handles=wanted, store=self.store)
                 index_present = index.present(self.store)
                 coverage = self.meta._listing(self.meta._coverage(now=now))
                 if not index_present:
@@ -1926,9 +1924,10 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read one prefixed session from Meta with canonical lifecycle phase and assessment; session_card alone decides lifecycle and unknown remains unknown_coverage. No pre-W1-F3 orthogonal-lifecycle bridge or private fallback rewrites the state.,
+    #   comment=Read one prefixed session under the read-only table census so repeated schema probes share one catalog read; Meta supplies canonical lifecycle, phase and assessment, session_card alone decides lifecycle and unknown remains unknown_coverage. No pre-W1-F3 orthogonal-lifecycle bridge or private fallback rewrites the state.,
     # ]
     @_query
+    @_listing
     def session(self, sid: str, *, fresh: bool = False, index_only: bool = False) -> dict:
         _modes(fresh, index_only)
         view = self.meta.session(_sid(sid), fresh=fresh, index_only=index_only)
@@ -2025,6 +2024,27 @@ class Room:
             rows.update((r["id"], r) for r in index.sessions(self.store, ids=chunk))
         views = self.meta.sessions(list(rows), rows=rows)
         return {sid: _session_data(views[sid]) for sid in rows}
+
+    # @beacon[
+    #   id=engine-room@Room.session_evidence,
+    #   slice_labels=opc-room-api,opc-host-callers,opc-programs,
+    #   kind=ast,
+    #   comment=The App Hub's stored card evidence for exact session IDs on its existing Store: batched keeper-owned Meta rows plus the OpenCode feed writer age and index identity. No native observation, second reader, schema write or lifecycle re-projection; seat_turn consumes the published rows through its canonical card adapter.,
+    # ]
+    @_query
+    @_listing
+    def session_evidence(self, ids) -> dict:
+        """Stored inputs for seat_turn's existing card projection, on the caller's read snapshot."""
+        wanted = list(dict.fromkeys(ids or ()))
+        rows = {}
+        for at in range(0, len(wanted), 500):
+            rows.update((row["id"], row) for row in index.sessions(self.store, ids=wanted[at:at + 500]))
+        cursors = index.cursors(self.store, feeds=("opencode", index.IDENTITY))
+        at = (cursors.get("opencode") or {}).get("at")
+        age = max(0.0, (self.clock() - at) * 1000) if isinstance(at, (float, int)) else None
+        writer = {"tick_age_ms": age, "stalled": age is None or age > session_card.WRITER_STALL_MS["engine"]}
+        return self._answer(data={"rows": rows, "writer": writer,
+                                  "identity": (cursors.get(index.IDENTITY) or {}).get("cursor")})
 
     # @beacon[
     #   id=engine-room@Room.active_conductor_blocker,
@@ -2419,7 +2439,7 @@ class Room:
     #   id=engine-room@Room.keeper,
     #   slice_labels=opc-room-api,opc-engine,opc-programs,
     #   kind=ast,
-    #   comment=The keeper heartbeat's freshness from its one primary-key row (engine_heartbeat WHERE id=1, never a session or program scan): absent, last pass time, age and stale/silent state at the caller's clock, so an App follower reusing a cached listing never reports a dead keeper as current.,
+    #   comment=The keeper heartbeat's freshness and keeper-owned index identity from primary-key rows only, so AppRoomHub detects index rebuilds and store replacement without a second reader or PRAGMA side channel; absent, stale and silent remain explicit.,
     # ]
     @_query
     def keeper(self, *, now: float | None = None) -> dict:
@@ -2432,7 +2452,9 @@ class Room:
         state = "silent" if at is None else "stale" if age > STALE_AFTER else "ok"
         why = None if state == "ok" else (
             "the keeper has recorded no heartbeat yet" if at is None else f"the keeper heartbeat is {age:.0f} s old")
+        identity = index.cursor(self.store, index.IDENTITY) if index.present(self.store) else None
         return self._answer(data={"present": bool(rows), "last_at": at, "age_s": age, "state": state,
+                                  "store_identity": identity,
                                   "stale": state != "ok", "why": why}, coverage={"store": "ok"})
     # ------------------------------------------------------------------ mailbox (W2-A §6.7: read-only, narrow, paged)
 

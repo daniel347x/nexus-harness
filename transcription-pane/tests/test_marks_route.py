@@ -1,7 +1,9 @@
 """/api/marks/<kind>: the marks layer's one route over the migrated engine store.
 
 round-reads, view-saved and the legacy marks are served from one private, migrated ``engine.sqlite3``
-(``_mark_store_fixture``): no Library document, shard or lock file is read or written.
+(``_mark_store_fixture``): no Library document, shard or lock file is read or written. Reads answer from the
+process ``AppRoomHub`` (``hub_fixture``): the fixture admits the program-records schema and runs one cold lap, so
+the first GET already answers from RAM.
 """
 import sys
 import tempfile
@@ -19,6 +21,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _mark_store_fixture import T0, scenario, seed_view, sql_rows  # noqa: E402  (also sets the pane and scripts paths)
 
+import hub_fixture  # noqa: E402  (one real Hub over this test's private store)
 import marks  # noqa: E402
 import server  # noqa: E402
 from mark_document import MarkDocument  # noqa: E402
@@ -51,6 +54,15 @@ def body(changes, session=SESSION):
     return {'schemaVersion': 1, 'session': session, 'set': changes}
 
 
+def document(reply):
+    """A reply without its revision.
+
+    The revision is opaque: a write replies with the store's numeric counter, while the next read answers the
+    Hub's ``hub:<event id>`` segment, so only the document (schema, kind, shard, entries/reads) is compared.
+    """
+    return {key: value for key, value in reply.items() if key != 'revision'}
+
+
 class RouteCase(unittest.TestCase):
     """An ephemeral pane server over a private migrated engine store, serving round-reads from self.store."""
 
@@ -63,7 +75,9 @@ class RouteCase(unittest.TestCase):
         patch = pytest.MonkeyPatch()
         self.addCleanup(patch.undo)
         self.path, self.settings = scenario(tmp, patch)
-        sql_rows(self.path, "INSERT INTO mark_meta VALUES ('round_reads_since',?,?)", (str(SINCE), T0))
+        self.seed()
+        # The Hub is the only reader: one cold lap now, before the server's first GET.
+        self.hub = hub_fixture.bind(self.path)
         self.store = RoundReads(clock=lambda: SINCE)
         self.httpd = httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         httpd.marks = marks.Registry({'round-reads': marks.RoundReadsKind(self.store)})
@@ -75,6 +89,10 @@ class RouteCase(unittest.TestCase):
             httpd.server_close()
             thread.join()
         self.addCleanup(stop)
+
+    def seed(self):
+        """The raw fixture rows the Hub's first cold lap must see (a later raw seed needs ``hub_fixture.bind``)."""
+        sql_rows(self.path, "INSERT INTO mark_meta VALUES ('round_reads_since',?,?)", (str(SINCE), T0))
 
     def request(self, route=ROUTE, method='GET', data=None, headers=(), raw=None):
         payload = raw if raw is not None else json.dumps(data).encode() if data is not None else None
@@ -131,7 +149,8 @@ class MarksRoute(RouteCase):
                                                       key('msg_b'): {'read': False, 'at': SINCE}}
         # A call key and an unrelated message of the same conversation address the same shard.
         for item in (key('msg_zzz'), key('msg_a') + '/toolu_01abc'):
-            assert self.request(of(item)) == (200, written)
+            status, reply = self.request(of(item))
+            assert status == 200 and document(reply) == document(written), item
         assert self.request(of(key('msg_a', OTHER)))[1]['reads'] == {}
         status, undone = self.request(method='POST', data=body({key('msg_a'): None}))
         assert status == 200 and set(undone['reads']) == {key('msg_b')}
@@ -142,8 +161,9 @@ class MarksRoute(RouteCase):
         # The Programs rows' unread counts (marks.js peek): the same shard and reply as of=, addressed by the session key.
         written = self.request(method='POST', data=body({key('msg_a'): False}))[1]
         by_session = ROUTE + '?session=' + quote(SESSION, safe='')
-        assert self.request(by_session) == (200, written)
-        assert self.request(by_session + '&rev=' + quote(written['revision'], safe=''))[1]['unchanged'] is True
+        status, current = self.request(by_session)
+        assert status == 200 and document(current) == document(written)
+        assert self.request(by_session + '&rev=' + quote(current['revision'], safe=''))[1]['unchanged'] is True
         status, other = self.request(ROUTE + '?session=' + quote(OTHER, safe=''))
         assert status == 200 and other['session'] == OTHER and other['reads'] == {}
         assert not [row for row in self.round_rows(OTHER)]  # a read writes nothing
@@ -158,8 +178,9 @@ class MarksRoute(RouteCase):
             'schemaVersion': 1, 'kind': 'round-reads', 'session': SESSION, 'revision': first['revision'], 'unchanged': True})
         written = self.request(method='POST', data=body({key('msg_a'): True}))[1]
         status, reply = self.request(of(key('msg_a'), first['revision']))
-        assert status == 200 and reply == written
-        assert self.request(of(key('msg_a'), written['revision']))[1]['unchanged'] is True
+        # The write moved this conversation's revision (the Hub now answers hub:<event id>), so the old stamp is stale.
+        assert status == 200 and document(reply) == document(written) and reply['revision'] != first['revision']
+        assert self.request(of(key('msg_a'), reply['revision']))[1]['unchanged'] is True
 
     def test_query_and_body_schemas(self):
         for route in (ROUTE, ROUTE + '?of=', ROUTE + '?of=item:nope', ROUTE + '?rev=1',
@@ -254,20 +275,24 @@ def saved(changes):
 class ViewSavedRoute(RouteCase):
     """view-saved through the same route: the typed saved-view document, the same envelopes and codes."""
 
+    def seed(self):
+        super().seed()
+        seed_view(self.path, ref='[ap:ROOT01]', view_id=VIEW_ID)
+
     def setUp(self):
         super().setUp()
         self.clock = Clock()
         self.kind = marks.ViewSavedKind(MarkDocument('view-saved', 'view_saved', clock=lambda: self.clock.now))
         self.httpd.marks = marks.Registry({'round-reads': marks.RoundReadsKind(self.store), 'view-saved': self.kind})
-        seed_view(self.path, ref='[ap:ROOT01]', view_id=VIEW_ID)
 
     def test_roundtrip_stamps_saved_and_noted_and_null_removes(self):
         status, written = self.request(SAVED, 'POST', saved({VIEW: descriptor(device='phone')}))
         assert status == 200 and written['entries'][VIEW]['saved'] == 1000.0
         assert written['entries'][VIEW]['root_ref'] == '[ap:ROOT01]'
-        assert self.request(SAVED) == (200, wire(written))
-        assert self.request(SAVED + '?rev=' + quote(written['revision'], safe=''))[1] == {
-            'schemaVersion': 1, 'kind': 'view-saved', 'revision': written['revision'], 'unchanged': True}
+        status, got = self.request(SAVED)
+        assert status == 200 and document(got) == document(wire(written))
+        assert self.request(SAVED + '?rev=' + quote(got['revision'], safe=''))[1] == {
+            'schemaVersion': 1, 'kind': 'view-saved', 'revision': got['revision'], 'unchanged': True}
         # The note alone changes: saved and device stay (the trail was saved on the phone); noted is stamped.
         self.clock.now = 2000.0
         status, noted = self.request(SAVED, 'POST', saved({VIEW: {'text': '# why', 'base': ''}}))
@@ -331,6 +356,7 @@ class ItemFavoritesAlias(unittest.TestCase):
         patch = pytest.MonkeyPatch()
         self.addCleanup(patch.undo)
         self.path, self.settings = scenario(Path(self._folder.name), patch)
+        self.hub = hub_fixture.bind(self.path)
         from item_stars import ItemStars
         self.store = ItemStars(clock=lambda: 50)
         self.httpd = httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)

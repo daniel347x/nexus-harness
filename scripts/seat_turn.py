@@ -7,8 +7,8 @@
     format_state_line(session_id, backend, turn) -> str
     ended_class(phase) -> str | None                       # the return lanes' one ended/live/unknown vocabulary
     return_phase(assessment) -> str
-    card(session, *, fresh_if_stale=True) -> dict          # P3 W1.1: stored card/1, inert until W1.2 and W1.3
-    changes(cursor, *, ids=None, hold_s=25.0) -> dict
+    card(session, *, fresh_if_stale=True, room_evidence=None) -> dict   # P3 W1.1: stored card/1, inert until W1.2 and W1.3
+    changes(cursor, *, ids=None, hold_s=25.0, room_evidence=None) -> dict
     follow(session, *, deadline) -> Iterator[dict]
     hold(session, cls, ref, expiry=None) -> dict            # P3 [ap:Y1I5DT] §4.1: the owner's verbs (seams 5, 6)
     release(session, ref, decider) -> dict
@@ -39,9 +39,16 @@ fallback to the old close.
 ``turn_end`` reads ``card/1`` and delegates its verdict to ``session_card``. Stored evidence preserves existing
 callers' diagnostic and completion identities. A supplied card is reused without rereading it; a supplied Claude
 receipt still names that exact input, never a later wake-up turn. The three private phase adapters are removed.
+
+RAM evidence seam (Manager App only): ``card``, ``changes``, ``_watched`` and ``_stored_evidence`` accept an
+optional ``room_evidence`` — the frozen ``HubSnapshot`` an ``AppRoomHub`` already published. An injected snapshot
+answers every engine read from RAM (its session map, plus any engine index rows it carries) and never opens
+``Store.reader()``; a snapshot that is not ``ready`` answers explicit unavailability, never a host or native
+substitute. Non-App callers pass nothing and keep the stored reads unchanged.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import asyncio
 import copy
@@ -132,8 +139,138 @@ def turn_end(session_id: str, *, host=None, record: dict | None = None, receipt:
     return _card_turn(current, evidence=evidence, watched=_watched(session_id))
 
 
-def _watched(session: str) -> int:
-    """Program Core's recorded open-watch count, not another watch census or card fact."""
+def _evidence_attr(source, name, default=None):
+    """One field of an injected RAM snapshot (frozen record, mapping proxy or plain mapping)."""
+    if source is None:
+        return default
+    if isinstance(source, Mapping):
+        return source.get(name, default)
+    return getattr(source, name, default)
+
+
+def _evidence_sessions(room_evidence) -> Mapping:
+    """The injected snapshot's native-prefixed session map (cc-, agy-, ses_), or an empty mapping."""
+    sessions = _evidence_attr(room_evidence, "sessions_by_id")
+    return sessions if isinstance(sessions, Mapping) else {}
+
+
+def _evidence_row(room_evidence, session: str):
+    """One session's RAM evidence row from an injected HubSnapshot, or None.
+
+    The AppRoomHub snapshot is the only App-path source: ``sessions_by_id`` carries Room's session
+    envelope (``watched_count`` included), and a snapshot may also carry the engine index rows
+    (``engine_rows_by_id``/``rows_by_id``) or answer ``watched_evidence(session)``. No Store is opened.
+    """
+    if room_evidence is None:
+        return None
+    for name in ("watched_evidence", "row_evidence"):
+        getter = _evidence_attr(room_evidence, name)
+        if callable(getter):
+            try:
+                row = getter(session)
+            except Exception:  # noqa: BLE001 — absent evidence is unknown, never a reason to open SQLite
+                row = None
+            if isinstance(row, Mapping):
+                return row
+    for name in ("engine_rows_by_id", "rows_by_id", "evidence_by_id"):
+        rows = _evidence_attr(room_evidence, name)
+        if isinstance(rows, Mapping) and session in rows and isinstance(rows[session], Mapping):
+            return rows[session]
+    row = _evidence_sessions(room_evidence).get(session)
+    return row if isinstance(row, Mapping) else None
+
+
+def _evidence_plain(value):
+    """Mapping proxies to plain JSON-shaped values (card/1 owners deepcopy their stored form)."""
+    if isinstance(value, Mapping):
+        return {key: _evidence_plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_evidence_plain(item) for item in value]
+    return value
+
+
+def _evidence_facts(room_evidence, session: str):
+    """Program Core's stored facts for one session from RAM, or None (never a Store read)."""
+    row = _evidence_row(room_evidence, session)
+    if row is None:
+        return None
+    facts = row.get("facts")
+    if isinstance(facts, Mapping):
+        return _evidence_plain(facts)
+    watched = row.get("watched", row.get("watched_count"))
+    if type(watched) is int and not isinstance(watched, bool):
+        return {"watched": watched}
+    return None
+
+
+def _evidence_writer(room_evidence) -> dict:
+    """Writer currency for a card built from a ready snapshot: the Hub's own age when it publishes one."""
+    writer = _evidence_attr(room_evidence, "writer") or _evidence_attr(room_evidence, "engine_writer")
+    if isinstance(writer, Mapping):
+        return dict(writer)
+    as_of = _evidence_attr(room_evidence, "as_of")
+    age = (max(0.0, (time.time() - float(as_of)) * 1000)
+           if isinstance(as_of, (int, float)) and not isinstance(as_of, bool) and as_of > 0 else 0.0)
+    return {"tick_age_ms": age, "stalled": False}
+
+
+def _evidence_card(session: str, room_evidence) -> dict:
+    """One OpenCode card/1 from an injected HubSnapshot's RAM evidence; never opens the engine store."""
+    import session_card
+    if _evidence_attr(room_evidence, "status") != "ready":
+        return _unknown(session, "read_unavailable")
+    identity = _evidence_attr(room_evidence, "witness")
+    row = _evidence_row(room_evidence, session)
+    stored = None
+    if isinstance(row, Mapping):
+        facts = row.get("facts")
+        if isinstance(facts, Mapping) and isinstance(facts.get("card1"), Mapping):
+            stored = {"id": session, "facts": _evidence_plain(facts), "version": row.get("version")}
+        elif isinstance(row.get("card1"), Mapping):
+            stored = {"id": session, "facts": {"card1": _evidence_plain(row["card1"])},
+                      "version": row.get("version")}
+        elif isinstance(row.get("card"), Mapping) and isinstance(row["card"].get("card1"), Mapping):
+            stored = {"id": session, "facts": {"card1": _evidence_plain(row["card"]["card1"])},
+                      "version": row["card"].get("version")}
+    built = session_card.from_meta_row(stored or {"id": session}, index_identity=identity)
+    if stored is None and "not_indexed" not in (built.get("unknown") or ()):
+        built["unknown"] = list(dict.fromkeys([*(built.get("unknown") or ()), "not_indexed"]))
+    return _writer(built, _evidence_writer(room_evidence))
+
+
+def _evidence_changes(cursor, ids, room_evidence) -> dict:
+    """One snapshot's card answer with the immutable cursor/witness identity as the change cursor."""
+    identity = _evidence_attr(room_evidence, "witness")
+    since = int((cursor or {}).get("version") or 0)
+    previous_identity = (cursor or {}).get("identity")
+    reset = bool(previous_identity is not None and identity is not None and previous_identity != identity)
+    snapshot_cursor = _evidence_attr(room_evidence, "cursor")
+    version = (snapshot_cursor if type(snapshot_cursor) is int and not isinstance(snapshot_cursor, bool)
+               else since)
+    cards = ([] if ids is None else
+             [_evidence_card(_execution_id(sid), room_evidence) for sid in ids])
+    return {"cursor": {"identity": identity, "version": version}, "cards": cards, "reset": reset,
+            "writer": _evidence_writer(room_evidence)}
+
+
+def _watched(session: str, room_evidence=None) -> int:
+    """Program Core's recorded open-watch count, not another watch census or card fact.
+
+    An injected AppRoomHub snapshot answers strictly from RAM; without one the non-App stored read stays.
+    """
+    if room_evidence is not None:
+        row = _evidence_row(room_evidence, session)
+        if row is not None:
+            for key in ("watched", "watched_count"):
+                count = row.get(key)
+                if type(count) is int and not isinstance(count, bool) and count > 0:
+                    return count
+            facts = row.get("facts")
+            if isinstance(facts, Mapping):
+                count = facts.get("watched")
+                if type(count) is int and not isinstance(count, bool) and count > 0:
+                    return count
+        return 0
     from engine.store import Store
     from engine.meta import index
     try:
@@ -183,12 +320,17 @@ def _card_turn(current: dict, *, evidence: dict | None = None, watched: int = 0)
                                            any(f.get("code") == "delivery_incomplete" for f in faults)))
 
 
-def _stored_evidence(session: str, current: dict, *, host=None, record=None, receipt=None) -> dict:
+def _stored_evidence(session: str, current: dict, *, host=None, record=None, receipt=None,
+                     room_evidence=None) -> dict:
     """Fill the census keys from stored reads only; terminal OpenCode messages never judge phase."""
     name = _store_of(session)
     held = {}
     try:
         if name == "engine":
+            if room_evidence is not None:
+                # The AppRoomHub snapshot is the App's whole engine evidence: no second Store reader.
+                held["session"] = _evidence_facts(room_evidence, session)
+                return held
             from engine.store import Store
             from engine.meta import index
             try:
@@ -602,10 +744,15 @@ def _fresh_opencode(session: str) -> dict:
 #   id=seat-turn@card,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Read one stored card/1 through the Reader or the read-only engine index and overlay writer age; only stale or unindexed OpenCode gets the writer's own fresh observation, shared within the process for session_card's bound and never persisted. Claude and Neon never observe on a read.,
+#   comment=Read one stored card/1 through the Reader or the read-only engine index and overlay writer age; only stale or unindexed OpenCode gets the writer's own fresh observation, shared within the process for session_card's bound and never persisted. Claude and Neon never observe on a read. An injected AppRoomHub snapshot answers the engine branch from RAM with no Store reader and explicit unavailability.,
 # ]
-def card(session: str, *, fresh_if_stale: bool = True) -> dict:
-    """Current card/1, with no private keys; transports never decide lifecycle facts."""
+def card(session: str, *, fresh_if_stale: bool = True, room_evidence=None) -> dict:
+    """Current card/1, with no private keys; transports never decide lifecycle facts.
+
+    An injected ``room_evidence`` (the AppRoomHub's frozen snapshot) answers the engine branch strictly
+    from RAM and never opens ``Store.reader()``; a snapshot that is not ready yields an explicit
+    unavailable card, never a host or native substitute. Non-App callers keep the stored read unchanged.
+    """
     session = _execution_id(session)
     name = _store_of(session)
     try:
@@ -620,6 +767,8 @@ def card(session: str, *, fresh_if_stale: bool = True) -> dict:
                 return gone
             row = answer.get("row") if name == "claude" else answer.get("card")
             return _host_card(name, row or {"execution_id": session}, answer)
+        if room_evidence is not None:
+            return _evidence_card(session, room_evidence)
         from engine.store import Store
         from engine.meta import index
         import session_card
@@ -784,7 +933,9 @@ def _engine_changes(cursor, ids, hold_s, stop):
                     break
 
 
-def _component_changes(name, cursor, ids, hold_s, stop):
+def _component_changes(name, cursor, ids, hold_s, stop, room_evidence=None):
+    if name == "engine" and room_evidence is not None:
+        return _evidence_changes(cursor, ids, room_evidence)
     started = time.monotonic()
     try:
         return (_engine_changes(cursor, ids, hold_s, stop) if name == "engine"
@@ -802,10 +953,16 @@ def _component_changes(name, cursor, ids, hold_s, stop):
 #   id=seat-turn@changes,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Hold stored card feeds with independent store cursors and resets; one selected store stays on the calling thread and mixed stores hold on at most three threads, returning at the first cards and dropping late cursors. Claude uses numeric wait, Neon hold_ms, and the engine autocommit data_version; larger selectors split within each store's existing limits.,
+#   comment=Hold stored card feeds with independent store cursors and resets; one selected store stays on the calling thread and mixed stores hold on at most three threads, returning at the first cards and dropping late cursors. Claude uses numeric wait, Neon hold_ms, and the engine autocommit data_version; larger selectors split within each store's existing limits. An injected AppRoomHub snapshot answers the engine component from immutable RAM with no Store reader.,
 # ]
-def changes(cursor: dict | None, *, ids: list[str] | None = None, hold_s: float = 25.0) -> dict:
-    """``{cursor, cards, reset, writers}``; only answering components advance."""
+def changes(cursor: dict | None, *, ids: list[str] | None = None, hold_s: float = 25.0,
+            room_evidence=None) -> dict:
+    """``{cursor, cards, reset, writers}``; only answering components advance.
+
+    An injected ``room_evidence`` answers the engine component from the AppRoomHub's frozen RAM
+    snapshot (its immutable cursor/witness is the change cursor) and never opens ``Store.reader()``.
+    Host components keep their existing holds.
+    """
     hold_s = max(0.0, min(float(hold_s), HOLD_S_MAX))
     cursor = copy.deepcopy(cursor or {})
     groups = {name: None for name in _STORES} if ids is None else {}
@@ -813,6 +970,7 @@ def changes(cursor: dict | None, *, ids: list[str] | None = None, hold_s: float 
         groups.setdefault(_store_of(sid), []).append(_execution_id(sid))
     result = {"cursor": cursor, "cards": [], "reset": dict.fromkeys(_STORES, False), "writers": {}}
     stop = threading.Event()
+    extra = {'room_evidence': room_evidence} if room_evidence is not None else {}
     def accept(name, answer):
         result["cursor"][name] = answer["cursor"]
         result["cards"].extend(answer["cards"])
@@ -820,11 +978,11 @@ def changes(cursor: dict | None, *, ids: list[str] | None = None, hold_s: float 
         result["writers"][name] = answer["writer"]
     if len(groups) == 1:
         name = next(iter(groups))
-        accept(name, _component_changes(name, cursor.get(name), groups[name], hold_s, stop))
+        accept(name, _component_changes(name, cursor.get(name), groups[name], hold_s, stop, **extra))
     elif groups:
         completed = queue.Queue()
         def run(name, wanted):
-            completed.put((name, _component_changes(name, cursor.get(name), wanted, hold_s, stop)))
+            completed.put((name, _component_changes(name, cursor.get(name), wanted, hold_s, stop, **extra)))
         for name, wanted in groups.items():
             threading.Thread(target=run, args=(name, wanted), daemon=True, name=f"card-changes-{name}").start()
         try:

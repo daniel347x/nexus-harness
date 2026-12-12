@@ -2,12 +2,14 @@
 
 SessionNotes writes `mark_notes(subject_kind='session')` through MarkStore and never touches
 `SessionPins.set`/`_write`, never creates a `kind='star'` row, and keeps no Library note file or
-`app-marks/recovery/` folder: exact versions are `mark_history`.
+`app-marks/recovery/` folder: exact versions are `mark_history`. Reads answer from the process `AppRoomHub`'s
+RAM projection of the session-notes document.
 """
 from __future__ import annotations
 
 import time
 
+import hub_mark_projection
 import mark_document
 import note_saves
 from oc_pins import SessionPins
@@ -19,7 +21,7 @@ NOTE_LIMIT = 16000
 #   id=opc-pane@SessionNotes,
 #   slice_labels=opc-pane,opc-history,
 #   kind=ast,
-#   comment=Independent session notes held in the engine store as mark_notes(subject_kind='session') with their C8 versions in mark_history: first pinned_at stays, noted moves only with the text, an empty note leaves no entry. Never calls SessionPins.set/_write and never touches the Library notes file or a recovery folder.,
+#   comment=Independent session notes held in the engine store as mark_notes(subject_kind='session') with their C8 versions in mark_history: first pinned_at stays, noted moves only with the text, an empty note leaves no entry. Reads and the revisioned snapshot answer from the AppRoomHub's frozen RAM snapshot, saves write through MarkStore and wake the Hub, and no Library notes file or recovery folder is touched.,
 # ]
 class SessionNotes:
     """{schemaVersion: 1, notes: {session:KEY: {pinned_at, note, noted}}}; no note, no entry."""
@@ -50,26 +52,23 @@ class SessionNotes:
 
     def _entries(self, marks):
         from engine.mark.addresses import to_wire
-        return {to_wire(row.subject): self._entry(row) for row in marks.list_notes('session') if row.text}
+        return {to_wire(row.subject): self._entry(row) for row in marks.list_notes('session', include_captured=False) if row.text}
 
     def get(self, key):
+        from engine.mark.addresses import to_wire
         native = self._native(key)
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            row = marks.get_note('session', native)
-        return self._entry(row) if row is not None and row.text else None
+        entry = hub_mark_projection.mark_snapshot('session-notes')[1].get(to_wire('session:' + native))
+        return dict(entry) if entry is not None else None
 
     def all(self):
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            return self._entries(marks)
+        return hub_mark_projection.mark_snapshot('session-notes')[1]
 
     def snapshot(self, *, rev=None, uncached=False):
-        """Entries, state and the store's own revision captured in one read, as a marks GET needs."""
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            revision = marks.revision(self.rev_kind)
-            if not uncached and rev is not None and rev == revision:
-                return {'state': 'ok', 'pins': None, 'path': '', 'detail': '', 'revision': revision, 'unchanged': True}
-            return {'state': 'ok', 'pins': self._entries(marks), 'path': '', 'detail': '',
-                    'revision': revision}
+        """Entries, state and the Hub projection's own revision, as a marks GET needs."""
+        revision, entries, _data = hub_mark_projection.mark_snapshot('session-notes')
+        if not uncached and rev is not None and rev == revision:
+            return {'state': 'ok', 'pins': None, 'path': '', 'detail': '', 'revision': revision, 'unchanged': True}
+        return {'state': 'ok', 'pins': entries, 'path': '', 'detail': '', 'revision': revision}
 
     def set_note(self, key, text):
         """Legacy delegate retaining normalization and the entry-or-None return, through the common C8 saver."""
@@ -90,5 +89,4 @@ class SessionNotes:
     def note_versions(self, key):
         """This session's exact C8 versions from mark_history; no recovery files."""
         native = self._native(key)
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            return marks.note_versions('session', native)
+        return hub_mark_projection.hub().view_note_versions(native, subject_kind='session')

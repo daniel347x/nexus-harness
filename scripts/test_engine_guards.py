@@ -3499,13 +3499,7 @@ W4E_LISTING_WITNESS_HOMES = {
     "scripts/engine/meta/typed_migrate.py": frozenset({"LISTING_PROGRAMS", "LISTING_SESSIONS"}),
 }
 W4E_DATA_VERSION_HOME = "transcription-pane/pane_tokens.py"
-W4E_DRAIN_ALLOWED = {
-    "transcription-pane/claude_live.py": frozenset({("ClaudeList", "_fill"), ("ClaudeList", "follow")}),
-    "transcription-pane/pane_program_cards.py": frozenset({
-        ("SnapshotBuilder", "_programs"), ("SnapshotBuilder", "_drain_room_programs"),
-        (None, "room_programs"), (None, "_drain_room_programs")}),
-    "transcription-pane/opencode_programs.py": frozenset({("OpenCodePrograms", "_read_snapshot")}),
-}
+W4E_DRAIN_ALLOWED = frozenset({"transcription-pane/app_room_hub.py"})
 
 
 def _w4e_production_files(repo: Path, roots=("scripts", "transcription-pane")):
@@ -3633,14 +3627,13 @@ def app_engine_pragma_data_version(repo: Path) -> list[str]:
 
 
 def app_drain_calls_outside_followers(repo: Path) -> list[str]:
-    """W4E-4: only the background followers (and ``pane_room``'s own definitions) drain."""
+    """W5-B.1: only AppRoomHub (and pane_room's definitions) may drain engine lists."""
     found = []
-    drains = {"drain_sessions", "drain_programs"}
+    drains = {"drain_sessions", "drain_programs", "drain_turns"}
     for path in _w4e_production_files(repo, ("transcription-pane",)):
         rel = path.relative_to(repo).as_posix()
-        if rel == "transcription-pane/pane_room.py":
+        if rel == "transcription-pane/pane_room.py" or rel in W4E_DRAIN_ALLOWED:
             continue
-        allowed = W4E_DRAIN_ALLOWED.get(rel, frozenset())
         tree = ast.parse(path.read_text(encoding="utf-8"))
         parents = _w4e_parents(tree)
         for node in ast.walk(tree):
@@ -3652,8 +3645,6 @@ def app_drain_calls_outside_followers(repo: Path) -> list[str]:
             if name not in drains:
                 continue
             klass, function = _w4e_enclosing(node, parents)
-            if (klass, function) in allowed:
-                continue
             found.append(f"{rel}:{node.lineno} drains in {klass or '-'}.{function or '-'}")
     return sorted(found)
 
@@ -3723,7 +3714,7 @@ def test_w4e3_app_engine_pragma_data_version_live_and_planted(tmp_path):
 
 
 def test_w4e4_app_drain_calls_outside_followers_live_and_planted(tmp_path):
-    """W4E-4: request-thread and CLI drains are gone; only the four background followers may drain."""
+    """W5-B.1 keeps every inventory drain at the single Hub boundary."""
     assert app_drain_calls_outside_followers(REPO) == []
     violations = [
         ("transcription-pane/view_writer.py", "pane_room.drain_sessions(room)\n"),
@@ -3751,21 +3742,181 @@ def test_w4e4_app_drain_calls_outside_followers_live_and_planted(tmp_path):
         "transcription-pane/pane_room.py":
             "def drain_sessions(room):\n    return room.sessions()\n"
             "def drain_programs(room):\n    return room.programs()\n",
-        "transcription-pane/opencode_programs.py":
-            "class OpenCodePrograms:\n    def _read_snapshot(self):\n"
-            "        return pane_room.drain_sessions(room), pane_room.drain_programs(room)\n",
-        "transcription-pane/pane_program_cards.py":
-            "class SnapshotBuilder:\n    def _programs(self):\n        return pane_room.drain_programs(room)\n"
-            "def room_programs():\n    return pane_room.drain_programs(room)\n",
-        "transcription-pane/claude_live.py":
-            "class ClaudeList:\n    def _fill(self):\n        return pane_room.drain_sessions(room)\n"
-            "    def follow(self):\n        return pane_room.drain_programs(room)\n",
+        "transcription-pane/app_room_hub.py":
+            "class AppRoomHub:\n    def _cold(self):\n"
+            "        return pane_room.drain_sessions(room), pane_room.drain_programs(room), pane_room.drain_turns(room, sid)\n",
     }
     for relative, source in files.items():
         path = allowed / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8")
     assert app_drain_calls_outside_followers(allowed) == []
+
+# --- W5-B.1 C23 guards ---
+
+# Remove at W5-B join once W5-B.2 removes BoomBridge's self.hub is None fallback
+_PRE_W5B2_JOIN_EXEMPT = frozenset({"boom_bridge.py"})
+
+
+def w5b1_app_reader_violations(repo: Path) -> list[str]:
+    """One App engine read owner, including aliased imports and indirect script readers."""
+    found = []
+    for path in _w4e_production_files(repo, ("transcription-pane",)):
+        if path.name in _PRE_W5B2_JOIN_EXEMPT:
+            continue
+        rel = path.relative_to(repo).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        aliases = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    aliases[alias.asname or alias.name] = alias.name
+
+        def qualified(node):
+            name = _w4e_dotted(node)
+            if isinstance(node, ast.Name):
+                name = node.id
+            if not name:
+                return ""
+            first, *rest = name.split(".")
+            return ".".join([aliases.get(first, first), *rest])
+
+        hub = path.name == "app_room_hub.py"
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = qualified(node.func)
+            pieces = name.split(".")
+            owner = pieces[-2] if len(pieces) > 1 else ""
+            method = pieces[-1]
+            reason = None
+            if not hub and (
+                (owner in {"Store", "MarkStore"} and method == "reader")
+                or (owner == "Room" and method == "open")
+                or name.endswith("pane_room.open_room")
+            ):
+                reason = "direct engine reader"
+            if method == "open_marks" and any(
+                k.arg == "read_only" and isinstance(k.value, ast.Constant) and k.value.value is True
+                for k in node.keywords
+            ):
+                reason = "read-only marks bypass"
+            if name.endswith(("oc_meta.open_meta", "oc_meta.places", "oc_seal_ledger.latest", "oc_seal_ledger.read")):
+                reason = "external engine read helper"
+            if name == "program_cards.pauses" and not any(
+                k.arg in {"snapshot", "hub", "room_evidence"} for k in node.keywords
+            ):
+                reason = "pause helper without Hub evidence"
+            if not hub and owner in {"ProgramCards", "cards", "_program_cards", "program_cards"} and method in {"load", "all"}:
+                reason = "ProgramCards engine read"
+            if owner in {"ProgramCards", "cards", "_program_cards"} and method == "sync" and not any(
+                k.arg == "room_evidence" for k in node.keywords
+            ):
+                reason = "card healing without Hub evidence"
+            if owner in {"SessionPins", "pins", "_pins", "session_pins"} and method in {
+                "all", "snapshot", "get", "standing", "retained"
+            }:
+                reason = "SessionPins engine read"
+            if name.endswith(("seat_turn.card", "seat_turn.changes")) and not any(
+                k.arg == "room_evidence" for k in node.keywords
+            ):
+                reason = "seat-turn read without Hub evidence"
+            if reason:
+                found.append(f"{rel}:{node.lineno} {reason}: {name}")
+    return sorted(found)
+
+
+def w5b1_retired_paths(repo: Path) -> list[str]:
+    """Deleted caches, generic engine proxies and silent fallback paths cannot return."""
+    found = []
+    per_file = {
+        "claude_launch.py": {"_cache_rows"},
+        "universe.py": {"_membership_cache"},
+        "claude_live.py": {"_ledger_cache"},
+        "opencode_programs.py": {"_programs_cache", "_ledger_cache", "_activity_recent_live",
+                                 "_first_read_legacy", "_overlay_activity_unknown"},
+        "pane_room.py": {"_SerializedProxy", "serialize_sqlite"},
+        "app_room_hub.py": {"on_demand_read"},
+    }
+    for path in _w4e_production_files(repo, ("transcription-pane",)):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        retired = per_file.get(path.name, set())
+        for node in ast.walk(tree):
+            name = (node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name)
+                    else node.name if isinstance(node, (ast.ClassDef, ast.FunctionDef)) else None)
+            if name in retired:
+                found.append(f"{path.relative_to(repo)}:{node.lineno} retired {name}")
+        if path.name == "claude_launch.py":
+            for fn in ast.walk(tree):
+                if not isinstance(fn, ast.FunctionDef) or fn.name != "next_session_number":
+                    continue
+                for node in ast.walk(fn):
+                    if (isinstance(node, ast.ExceptHandler) and isinstance(node.type, ast.Name)
+                            and node.type.id == "Exception" and all(isinstance(b, ast.Pass) for b in node.body)):
+                        found.append(f"{path.relative_to(repo)}:{node.lineno} silent launch-number fallback")
+    meta = repo / "scripts/oc_meta.py"
+    if meta.exists():
+        for fn in ast.walk(ast.parse(meta.read_text(encoding="utf-8"))):
+            if isinstance(fn, ast.FunctionDef) and fn.name == "open_meta":
+                for node in ast.walk(fn):
+                    if isinstance(node, ast.Call) and (_w4e_dotted(node.func) or "").endswith("Store.memory"):
+                        found.append(f"scripts/oc_meta.py:{node.lineno} silent memory fallback")
+    return sorted(set(found))
+
+
+def test_w5b1_single_app_reader_live():
+    assert w5b1_app_reader_violations(REPO) == []
+
+
+def test_w5b1_deleted_paths_live():
+    assert w5b1_retired_paths(REPO) == []
+
+
+@pytest.mark.parametrize("source", [
+    "Store.reader(path)",
+    "from engine.store import Store as S\nS.reader(path)",
+    "Room.open(path)",
+    "pane_room.open_room()",
+    "from pane_room import open_room as read\nread()",
+    "MarkStore.reader()",
+    "open_marks(read_only=True)",
+    "oc_meta.open_meta()",
+    "oc_meta.places(ids)",
+    "oc_seal_ledger.latest()",
+    "oc_seal_ledger.read()",
+    "program_cards.pauses()",
+    "cards.load(core)",
+    "cards.all()",
+    "cards.sync(wf, root)",
+    "pins.all()",
+    "pins.get(key)",
+    "pins.snapshot()",
+    "pins.standing()",
+    "pins.retained(cores)",
+    "seat_turn.card(sid)",
+    "seat_turn.changes(ids)",
+])
+def test_w5b1_reader_guard_bites_planted_paths(tmp_path, source):
+    path = tmp_path / "transcription-pane/server.py"
+    path.parent.mkdir()
+    path.write_text(source + "\n", encoding="utf-8")
+    assert w5b1_app_reader_violations(tmp_path)
+
+
+def test_w5b1_guard_keeps_writers_separate_stores_and_test_doubles(tmp_path):
+    pane = tmp_path / "transcription-pane"
+    pane.mkdir()
+    (pane / "app_room_hub.py").write_text("Store.reader(path)\n", encoding="utf-8")
+    (pane / "mark_document.py").write_text("Store.open(path)\nopen_marks()\n", encoding="utf-8")
+    (pane / "pane_tokens.py").write_text("sqlite3.connect('usage.sqlite', factory=SerializedConnection)\n", encoding="utf-8")
+    (pane / "tests").mkdir()
+    (pane / "tests/test_fixture.py").write_text("Store.reader(path)\npins.all()\n", encoding="utf-8")
+    assert w5b1_app_reader_violations(tmp_path) == []
+    assert w5b1_retired_paths(tmp_path) == []
+
 
 # ------------------------------------------------------------------ W4-D ([ap:LLW6KF] §8 P7): bookkeeping boundaries
 #

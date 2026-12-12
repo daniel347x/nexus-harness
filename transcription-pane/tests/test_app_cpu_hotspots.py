@@ -1,7 +1,9 @@
-"""Targeted tests for the P3 App CPU follow-up: program-cards-builder version marks + pane-tokens burst fixes."""
+"""Targeted tests for the P3 App CPU follow-up: program-cards-builder version marks + pane-tokens burst fixes.
+
+The cards fixture runs a real App Room Hub over the private migrated engine store; the builder reads that one
+publication (cards, stars, seals, programs) and an idle lap is a pointer read, never a store or file scan."""
 import scratch_settings  # noqa: F401 — isolate Library before pane imports
 from contextlib import closing
-from dataclasses import replace
 import json
 from pathlib import Path
 import sqlite3
@@ -23,11 +25,15 @@ import oc_view_usage  # noqa: E402
 import pane_program_cards  # noqa: E402
 import pane_tokens  # noqa: E402
 import program_cards  # noqa: E402
+from app_room_hub import AppRoomHub, set_hub  # noqa: E402
+from engine.prog import ProgRecords, ensure as ensure_prog  # noqa: E402
+from engine.store import Store  # noqa: E402
 from oc_pins import SessionPins  # noqa: E402
 from program_cards import ProgramCards  # noqa: E402
 from seal_queue import SealQueue, SealScan  # noqa: E402
 from universe import UniverseEvidence  # noqa: E402
 from usage_db_store import connect, update_session_bounds  # noqa: E402
+from _mark_store_fixture import scenario  # noqa: E402
 
 
 # ------------------------------------------------------------------------------------------------ program-cards-builder
@@ -51,9 +57,15 @@ def _write_card(cards: ProgramCards, core: str, title: str, *, state: str = 'run
 
 def _init_engine_store(db_path: Path):
     from engine.meta import index as meta_index
-    from engine.store import Store
     store = Store.open(db_path)
+    ensure_prog(store)
+    ProgRecords(store).mark_migrated()
     meta_index.ensure(store)
+    # The keeper's index identity exists before the first Hub lap: an ordinary later session row is then an
+    # incremental input, never a false "the index was rebuilt" signal.
+    with store.write('meta') as tx:
+        meta_index.put_sessions(tx, [{'id': 'cc-00000000-0000-4000-8000-000000000000', 'backend': 'claude',
+                                      'created': 1_800_000_000.0, 'busy': 0}])
     return store
 
 
@@ -76,17 +88,14 @@ def _put_meta_program(store, core: str, *, paused: bool = False, version: int = 
 
 @pytest.fixture
 def cards_rig(tmp_path, monkeypatch):
-    settings = replace(oc_history_settings.load(),
-                       library_dir=str(tmp_path / 'library'),
-                       lock_dir=str(tmp_path / 'locks'))
+    # The private migrated engine store (mark tables and prog records) is the one source every reader shares.
+    db_path, settings = scenario(tmp_path, monkeypatch)
     monkeypatch.setattr(oc_history_settings, 'load', lambda *a, **kw: settings)
     cards = ProgramCards(settings.mark_path('cards'), settings.mark_lock('cards'))
     pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars'), clock=lambda: 1234.5)
-    evidence = UniverseEvidence(settings=settings, pins=pins)
-    queue = SealQueue(tmp_path / 'library' / 'app-marks' / 'seal-queue.json',
-                      tmp_path / 'locks' / 'seal-queue.json.lock')
+    evidence = UniverseEvidence(settings=settings, pins=pins, ledger=lambda: {})
+    queue = SealQueue(runner=lambda *a: (0, '', ''), clock=lambda: 1_800_000_000.0, gap=0)
     scan = SealScan(runner=lambda *a: (0, '', ''), delay=3600)
-    db_path = tmp_path / 'engine.sqlite3'
     engine_store = _init_engine_store(db_path)
     _put_meta_program(engine_store, 'PROG01', paused=False)
     _put_meta_program(engine_store, 'PROG02', paused=False)
@@ -96,23 +105,34 @@ def cards_rig(tmp_path, monkeypatch):
     pins.set('program:PROG02')
     evidence.publish('claude', [{'program': 'PROG01', 'live': True, 'last_at': int(time.time() * 1000)}])
 
-    owner = SimpleNamespace(seal_queue=queue, seal_scan=scan, pause_reader=program_cards.pauses, meta_db_path=db_path)
+    owner = SimpleNamespace(seal_queue=queue, seal_scan=scan, meta_db_path=db_path)
     room_programs = {}
     # Reset the seal cache so this isolated fixture starts clean.
     with pane_program_cards._seal_cache_lock:
-        pane_program_cards._seal_cache['mark'] = pane_program_cards._UNMARKED
+        pane_program_cards._seal_cache.update(latest=None, queue_doc=None,
+                                              scan_as_of=pane_program_cards._UNMARKED, token=0,
+                                              sealed=None, reopened=None, queue_status=None)
+    hub = AppRoomHub(db_path, cards=cards, interval=3600)
+    set_hub(hub)
+    assert hub._lap().status == 'ready', hub.snapshot().reasons
 
     builder = pane_program_cards.SnapshotBuilder(
         cards, pins, evidence, interval=3600,
         programs=lambda: room_programs,
-        pauses=lambda cores: pane_program_cards.pauses(owner, cards, pins, evidence),
         seals=lambda: pane_program_cards.seal_block(owner),
     ).start()
     builder.refresh(wait=True)
+
+    def refresh():
+        """Publish the test's direct store or card writes through the Hub, then rebuild the cards answer."""
+        assert hub._lap().status == 'ready', hub.snapshot().reasons
+        builder.refresh(wait=True)
+
     yield SimpleNamespace(builder=builder, cards=cards, pins=pins, evidence=evidence,
-                          queue=queue, scan=scan, owner=owner, engine_store=engine_store,
-                          db_path=db_path, settings=settings, room_programs=room_programs)
+                          queue=queue, scan=scan, owner=owner, engine_store=engine_store, hub=hub,
+                          db_path=db_path, settings=settings, room_programs=room_programs, refresh=refresh)
     builder.close()
+    hub.stop()
     engine_store.close()
 
 
@@ -123,7 +143,6 @@ def test_builder_unchanged_lap_skips_full_reads_and_keeps_cpu_near_zero(cards_ri
     with patch.object(rig.cards, 'all', side_effect=AssertionError('idle lap called cards.all()')), \
             patch.object(rig.pins, 'all', side_effect=AssertionError('idle lap called pins.all()')), \
             patch.object(rig.evidence, 'snapshot', side_effect=AssertionError('idle lap called evidence.snapshot()')), \
-            patch.object(rig.evidence, 'ledger', side_effect=AssertionError('idle lap called evidence.ledger()')), \
             patch.object(oc_seal_ledger, 'latest', side_effect=AssertionError('idle lap called seal ledger latest()')), \
             patch.object(pane_program_cards, 'snapshot', side_effect=AssertionError('idle lap called snapshot()')):
         t_cpu0 = time.process_time()
@@ -142,7 +161,7 @@ def test_builder_rebuilds_immediately_on_any_tracked_input_change(cards_rig):
 
     # 1. Card change
     _write_card(rig.cards, 'PROG01', 'Updated title')
-    rig.builder.refresh(wait=True)
+    rig.refresh()
     ans = rig.builder.read(core='PROG01')
     assert ans['revision'] != rev
     assert ans['program']['title'] == 'Updated title'
@@ -151,7 +170,7 @@ def test_builder_rebuilds_immediately_on_any_tracked_input_change(cards_rig):
     # 2. Star / pin change (cards.all should be skipped!)
     with patch.object(rig.cards, 'all', side_effect=AssertionError('pin-only change reread cards.all()')):
         rig.pins.mark('program:PROG01', 'keep')
-        rig.builder.refresh(wait=True)
+        rig.refresh()
     ans = rig.builder.read(core='PROG01')
     assert ans['revision'] != rev
     assert ans['program']['mark'] == 'keep'
@@ -161,7 +180,7 @@ def test_builder_rebuilds_immediately_on_any_tracked_input_change(cards_rig):
     with patch.object(rig.cards, 'all', side_effect=AssertionError('programs-only change reread cards.all()')), \
             patch.object(rig.pins, 'all', side_effect=AssertionError('programs-only change reread pins.all()')):
         rig.room_programs['PROG01'] = {'turn_live': False, 'quiet_since': None, 'pause': None, 'lifecycle': None}
-        rig.builder.refresh(wait=True)
+        rig.refresh()
     ans = rig.builder.read(core='PROG01')
     assert ans['revision'] != rev
     assert ans['program']['live'] is False
@@ -172,28 +191,29 @@ def test_builder_rebuilds_immediately_on_any_tracked_input_change(cards_rig):
                                    'pause': {'in_force': True, 'since': 1_799_000_000.0, 'by': 'Dan',
                                              'via': 'cli', 'why': 'hold', 'underlying': 'running'},
                                    'lifecycle': None}
-    rig.builder.refresh(wait=True)
+    rig.refresh()
     ans = rig.builder.read(core='PROG02')
     assert ans['revision'] != rev
     assert 'PROG02' in ans['pauses']
     assert ans['program']['group'] == 'paused'
     rev = ans['revision']
 
-    # 5. An unrelated write in engine.sqlite3 journals no program-card event and skips meta.program() / snapshot()
-    from engine.meta import Meta, index as meta_index
+    # 5. An unrelated write in engine.sqlite3 journals no program-card event and never rescans the cards
+    from engine.meta import index as meta_index
     with rig.engine_store.write('meta') as tx:
-        meta_index.put_sessions(tx, [{'id': 'cc-unrelated', 'backend': 'claude', 'program': '[ap:PROG01]',
-                                      'created': 1_800_000_000.0, 'busy': 0}])
-    with patch.object(Meta, 'program', side_effect=AssertionError('unrelated engine write called Meta.program()')), \
-            patch.object(rig.cards, 'all', side_effect=AssertionError('unrelated engine write reread cards.all()')):
-        rig.builder.refresh(wait=True)
+        meta_index.put_sessions(tx, [{'id': 'cc-00000000-0000-4000-8000-000000000001', 'backend': 'claude',
+                                      'program': '[ap:PROG01]', 'created': 1_800_000_000.0, 'busy': 0}])
+    with patch.object(rig.cards, 'all', side_effect=AssertionError('unrelated engine write reread cards.all()')), \
+            patch.object(pane_program_cards, 'snapshot', side_effect=AssertionError('unrelated write rebuilt snapshot()')):
+        rig.refresh()
     assert rig.builder.read()['revision'] == rev
 
-    # 6. Seal ledger change (the browser's seals block) and Room.programs' canonical lifecycle together
-    oc_seal_ledger.append('PROG02', int(time.time() * 1000), '[ap:SEAL01]', 'oc_seal', outcome='completed')
+    # 6. A seal record (the browser's seals block, from the Hub's ProgRecords snapshot) and the lifecycle together
+    ProgRecords(rig.engine_store).record_seal_entry('[ap:PROG02]', sealed_at_ms=int(time.time() * 1000),
+                                                    seal_ap='[ap:SEAL01]', by='oc_seal', outcome='completed')
     rig.room_programs['PROG02'] = {'turn_live': True, 'quiet_since': None, 'pause': None,
                                    'lifecycle': {'sealed': 'completed'}}
-    rig.builder.refresh(wait=True)
+    rig.refresh()
     ans = rig.builder.read(core='PROG02')
     assert ans['revision'] != rev
     assert ans['program']['sealed'] is True
@@ -207,13 +227,13 @@ def test_builder_rebuilds_when_quiet_grace_deadline_crosses(cards_rig):
     almost_past = now - program_cards.QUIET_GRACE + 0.08
     rig.room_programs['PROG01'] = {'turn_live': False, 'quiet_since': almost_past,
                                    'pause': None, 'lifecycle': None}
-    rig.builder.refresh(wait=True)
+    rig.refresh()
     before = rig.builder.read(core='PROG01')
     assert before['program']['group'] == 'running'
     time.sleep(0.12)
     with patch.object(rig.cards, 'all', side_effect=AssertionError('quiet crossing should reuse cached cards')), \
             patch.object(rig.pins, 'all', side_effect=AssertionError('quiet crossing should reuse cached pins')):
-        rig.builder.refresh(wait=True)
+        rig.refresh()
     after = rig.builder.read(core='PROG01')
     assert after['revision'] != before['revision']
     assert after['program']['group'] == 'needs_you'

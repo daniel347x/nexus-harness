@@ -905,7 +905,8 @@ def _fast_program_names(conn, handles, cache):
     without invoking program_index() -> program_cards.pauses() -> meta.overview() or uncached NTFS card scans."""
     import oc_view_find
     from oc_running import program_handle
-    from program_cards import ProgramCards, core_of, program_title
+    from program_cards import core_of, program_title
+    from app_room_hub import get_hub
 
     def words(title, handle):
         name = program_title(str(title or ''))
@@ -934,11 +935,9 @@ def _fast_program_names(conn, handles, cache):
             need_card.append(core)
         need_history = []
         if need_card:
-            if cache.cards is None:
-                cache.cards = ProgramCards()
+            program_names = get_hub().snapshot().program_names
             for core in need_card:
-                card = cache.cards.load(core)
-                title = (card or {}).get('title')
+                title = program_names.get(core)
                 if title:
                     if name := words(title, cores[core]):
                         names[cores[core]] = name

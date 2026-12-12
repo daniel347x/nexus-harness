@@ -271,13 +271,14 @@ def glance_from_room_turns(uuid: str, turns_ans: dict, started: float, clock) ->
 #   id=opc-pane@ClaudeGlance,
 #   slice_labels=opc-pane,opc-room-api,
 #   kind=ast,
-#   comment=GET /api/claude/glance (by uuid): one Claude session's glance for an expanded sidebar row (desktop and phone Programs): its newest text messages (glance_messages, the OpenCode glance's rule, over the conversation view's prose) and its running or latest tool call (preview data and times as on its conversation row), from its transcript's tail when a local JSONL file exists (a first read of the last MiB, earlier MiBs while too few messages, at most 8 MiB and 1.5 s, then only what the file grew by), falling back to read-only Room.turns on local miss. Never the inventory, never the history reader's lock, never a write.,
+#   comment=GET /api/claude/glance reads one bounded native transcript tail or asks AppRoomHub for stored turns on a local miss; engine unavailability propagates visibly. Keeps incremental file witnesses and exact tool previews without an inventory scan, direct engine reader or write.,
 # ]
 class ClaudeGlance:
     """The pane server's Claude glances: bounded tail reads of one session's native transcript, incremental per file."""
 
-    def __init__(self, reader, clock=time.monotonic):
+    def __init__(self, reader, clock=time.monotonic, *, hub=None):
         self.reader, self.clock = reader, clock   # a ClaudeReader: its configured roots and transcript lookup only
+        self.hub = hub
         self.lock = threading.Lock()              # this object's maps only; never held while reading a file
         self.files: OrderedDict = OrderedDict()
         self.paths: OrderedDict = OrderedDict()
@@ -355,20 +356,9 @@ class ClaudeGlance:
                                      "error": error}
         sid, path = self._path(uuid, cwd)
         if sid is None:
-            room = pane_room.open_room()
-            if room is not None:
-                try:
-                    turns_ans = room.turns(
-                        f"cc-{uuid}",
-                        last=GLANCE_MESSAGES * 4,
-                        limit=GLANCE_MESSAGES * 4,
-                        body=True,
-                        include_tool_bodies=False,
-                    )
-                finally:
-                    pane_room.close_room(room)
-                return glance_from_room_turns(uuid, turns_ans, started, self.clock)
-            return unavailable("no transcript of this session found yet")
+            from app_room_hub import get_hub
+            turns_ans = (self.hub or get_hub()).session_glance(f"cc-{uuid}")
+            return glance_from_room_turns(uuid, turns_ans, started, self.clock)
         state = self._transcript((sid, str(path)))
         if not state.lock.acquire(timeout=LOCK_SECONDS):
             return unavailable("another read of this transcript is still running")

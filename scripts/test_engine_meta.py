@@ -1363,7 +1363,8 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
                # and the App followers read them, the Manager's inbox log shows none.
                "program.changed", "tenure.changed", "session.changed",
                # Typed program authority events are records, not extra inbox log lines.
-               "prog.pause_changed", "prog.config_changed"}
+               "prog.pause_changed", "prog.config_changed",
+               "mark.changed", "mark.note_changed", "mark.view_changed", "mark.tag_def_changed", "mark.meta_changed"}
     assert set(oc_inbox_agent.RECORD_ONLY) == records
     # The Delivery table's mail kinds, the allocator's policy records, the strand's record and the review retry are
     # records of their own tables, never inbox-log lines (render_journal answers None for each).
@@ -1402,11 +1403,16 @@ def test_a_cold_start_indexes_every_session_and_announces_only_the_new():
     meta, f, _ = build()
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600, last_input_uuid="old"))
     meta.step(T0)                                                   # cold: indexed, never announced
-    assert [(e.kind, e.session) for e in meta.changes().events] == [("program.changed", None)]
+    assert [(e.kind, e.session) for e in meta.changes().events] == [
+        ("session.changed", C1), ("program.changed", None)]
+    import oc_inbox_agent
+    assert "session.changed" in oc_inbox_agent.RECORD_ONLY
+    assert oc_inbox_agent.render_journal({"event": "session.changed", "at": T0}) is None
     assert meta.session(C1).program == P
     f["claude"].put(card(W1, socket="[ap:SOCK01]", created=T0 + 1))
     meta.step(T0 + 5)
     assert [(e.kind, e.session) for e in meta.changes().events] == [
+        ("session.changed", C1),             # Record-only baseline invalidation, never inbox news.
         ("program.changed", None),          # W4-E: the cold start materialized this program's summary
         ("seat.started", W1),
         ("program.changed", None)]          # W4-E: the new session changed this program's bundle

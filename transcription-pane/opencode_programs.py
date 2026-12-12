@@ -1,4 +1,4 @@
-"""Room-owned OpenCode inventory for the sidebar, with native display and activity enrichment.
+"""OpenCode inventory observed from the AppRoomHub's immutable RAM snapshot, with native display enrichment.
 
 The pane lists the OpenCode sessions that belong to a program (Conductors, seats, helpers, workers and the subagent
 children under them), so a mixed program reads as one tree beside its Claude Code sessions, and freestanding sessions
@@ -7,10 +7,11 @@ folder). The shared universe decides inclusion, without a second age filter or c
 sessions and keep their existing exclusion. This module supplies glances (status, outcome, model, cost and
 the last few text messages); opencode_conversation supplies the full conversation rows separately.
 
-Room owns inventory membership and placement; native HTTP reads retain their timeouts, size bounds and server-held
-Basic auth (never sent to the browser). HTTP outages keep Room rows with `httpDegraded`; failed Room drains retain
-a complete cache with `roomDegraded`, or report `unavailable` without one. With no Room store the legacy HTTP-only
-inventory remains available, reporting HTTP failure as `unavailable`. Claude rows never wait on these reads.
+The AppRoomHub owns inventory membership, placement, running programs and canonical turn truth; this observer reads
+that frozen snapshot from RAM and keeps native HTTP reads only for display enrichment, retaining their timeouts,
+size bounds and server-held Basic auth (never sent to the browser). HTTP outages keep Hub rows with `httpDegraded`.
+A snapshot that is not ready is an explicit `status: "unavailable"` with its reasons, retaining the last visible
+rows only as unavailable — never a legacy HTTP-only inventory, never a Room drain and never native authority.
 """
 from __future__ import annotations
 
@@ -22,13 +23,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 
-import pane_room
 from universe import UniverseEvidence, session_key
 
 import session_card  # noqa: E402  (universe put scripts/ on sys.path; card/1's phase vocabulary)
-from engine.room import SESSION_EVENT_KINDS  # noqa: E402  (the canonical tuple; filtered at use to EVENT_KINDS)
-from engine.store import EVENT_KINDS as _ENGINE_EVENT_KINDS  # noqa: E402
 
 READ_LIMIT = 16 * 1024 * 1024        # one OpenCode response, bytes
 LIST_TIMEOUT = 10.0                  # seconds for the whole session list while nothing is cached yet
@@ -48,16 +47,13 @@ ACTIVITY_ACTIVE_TIMEOUT = 5.0        # the one /api/session/active read
 ACTIVITY_CALL_TIMEOUT = 3.0          # one session's newest message page
 ACTIVITY_FANOUT = 8                  # session detail reads in flight at once
 ACTIVITY_MESSAGES = 4                # small tail pages; continue past notifications to the newest assistant/idle
+# A RAM-side payload bound: below it every cached id is projected; above it only active, shell-owning, live
+# and unknown ids are, so a large historical inventory never emits thousands of projections in one tick.
 SESSION_ID = re.compile(r"ses_[A-Za-z0-9]{8,64}")
 SHELL_ID = re.compile(r"sh_[A-Za-z0-9]{8,64}")
 CLAUDE_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 AGY_ID = re.compile(r"agy-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CORE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
-
-
-def _session_event_kinds() -> tuple[str, ...]:
-    """The canonical Room session kinds this store knows (filtered at use to the closed EVENT_KINDS list)."""
-    return tuple(kind for kind in SESSION_EVENT_KINDS if kind in _ENGINE_EVENT_KINDS)
 
 
 class Unavailable(Exception):
@@ -66,6 +62,79 @@ class Unavailable(Exception):
     def __init__(self, message, *, code=502, status="read-failure"):
         super().__init__(message)
         self.code, self.status = code, status
+
+
+# ------------------------------------------------------------------ AppRoomHub RAM seam
+# The Manager App has one engine.sqlite3 reader (transcription-pane/app_room_hub.py). This observer
+# reads only the frozen HubSnapshot it publishes: plain attribute/mapping reads of immutable RAM, no
+# lock, no callback into Hub SQLite, and explicit unavailability when no ready snapshot exists.
+
+def _app_hub():
+    """The Manager App's one AppRoomHub singleton (lazy: app_room_hub owns creation and set_hub)."""
+    from app_room_hub import get_hub
+    return get_hub()
+
+
+def _hub_attr(source, name, default=None):
+    """One field of a frozen snapshot (dataclass, mapping proxy or plain mapping)."""
+    if source is None:
+        return default
+    if isinstance(source, Mapping):
+        return source.get(name, default)
+    return getattr(source, name, default)
+
+
+def _hub_snapshot(hub):
+    """The currently published snapshot, or None when the Hub cannot answer (explicitly unavailable)."""
+    try:
+        return hub.snapshot()
+    except Exception:  # noqa: BLE001 — no snapshot is unavailable evidence, never a substitute read
+        return None
+
+
+def _snapshot_ready(snapshot) -> bool:
+    return _hub_attr(snapshot, 'status') == 'ready'
+
+
+def _snapshot_reasons(snapshot) -> tuple[str, ...]:
+    reasons = _hub_attr(snapshot, 'reasons') or ()
+    if isinstance(reasons, str):
+        reasons = (reasons,)
+    return tuple(str(reason) for reason in reasons if isinstance(reason, str) and reason.strip())
+
+
+def _snapshot_sessions(snapshot) -> Mapping:
+    sessions = _hub_attr(snapshot, 'sessions_by_id') or {}
+    return sessions if isinstance(sessions, Mapping) else {}
+
+
+def _snapshot_programs(snapshot) -> Mapping:
+    programs = _hub_attr(snapshot, 'programs_by_handle') or {}
+    return programs if isinstance(programs, Mapping) else {}
+
+
+def _snapshot_witness(snapshot):
+    """The store-identity witness the Hub read under (a replaced store is a fresh instance)."""
+    return _hub_attr(snapshot, 'witness')
+
+
+def _snapshot_cursor(snapshot) -> int | None:
+    cursor = _hub_attr(snapshot, 'cursor')
+    return cursor if type(cursor) is int and not isinstance(cursor, bool) else None
+
+
+def _hub_unavailable_reason(snapshot) -> str:
+    reasons = _snapshot_reasons(snapshot)
+    return 'AppRoomHub unavailable: ' + '; '.join(reasons or ('no ready snapshot',))
+
+
+def _plain(value):
+    """Mapping proxies to plain JSON-shaped values once per changed row (the App's own copies are mutable)."""
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
 
 
 # @beacon[
@@ -106,17 +175,6 @@ def _number(value) -> int | None:
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,3}", value):
         value = int(value)
     return value if type(value) is int and 1 <= value <= 999 else None
-
-
-def _drain_error(answer, error, fallback: str) -> str:
-    """One concrete reader message from a failed Room drain: its error message, the exception, or the fallback."""
-    if isinstance(answer, dict):
-        failure = answer.get('error')
-        if isinstance(failure, dict) and isinstance(failure.get('message'), str) and failure['message'].strip():
-            return failure['message']
-    if error is not None and str(error).strip():
-        return str(error)
-    return fallback
 
 
 def _text(value, limit=4096) -> str | None:
@@ -344,46 +402,6 @@ _ORIG_OPENCODE_EVIDENCE = opencode_evidence
 
 
 # @beacon[
-#   id=opc-pane@opencode_programs.room_live_envelopes,
-#   slice_labels=opc-pane,opc-programs,
-#   kind=ast,
-#   comment=Read Room's paged running membership and the canonical state of each displayed native id through pane_room.open_room (serialized on SQLITE_READ_LOCK); known done attention and gone are not lost just because the running page excludes them. No native field rescues an unknown Room answer.,
-# ]
-def room_live_envelopes(ids=()):
-    """Read the complete live set and each displayed native row's canonical state, including done and unknown."""
-    room = pane_room.open_room()
-    if room is None:
-        return {}
-    out, cursor = {}, None
-    try:
-        while True:
-            page = room.sessions(running=True, limit=100, cursor=cursor)
-            for item in page.get('items') or []:
-                sid = item.get('id')
-                if isinstance(sid, str):
-                    out[sid] = dict(item)
-            cursor = page.get('next_cursor')
-            if not cursor:
-                break
-        missing = [sid for sid in dict.fromkeys(ids) if sid not in out]
-        batched = room.sessions_by_id(missing)
-        for sid in missing:
-            data = batched.get(sid)
-            if isinstance(data, dict):
-                out[sid] = data
-            else:
-                # an id the index does not hold: its own canonical answer (a cold id, never the common path)
-                data = (room.session(sid, index_only=True) or {}).get('data')
-                if isinstance(data, dict):
-                    out[sid] = data
-    except Exception:  # noqa: BLE001 — a page that fails mid-walk leaves the rest unknown, never guessed
-        pass
-    finally:
-        pane_room.close_room(room)
-    return out
-
-
-# @beacon[
 #   id=opc-pane@opencode_programs.project_turn_truth,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
@@ -470,17 +488,18 @@ def _message_text(m: dict) -> str:
     return ""
 
 
-class OpenCodePrograms:
-    """Coherent Room inventory with optional native enrichment, activity diagnostics and glances."""
+class OpenCodeNativeObserver:
+    """The App's non-SQLite OpenCode observer: HubSnapshot RAM membership with native HTTP enrichment."""
 
     def __init__(self, request=default_request, clock=time.time, spawn=None, *, universe_state=None, places=None,
-                 room=None, poll_interval: float = 2.0, cold_wait_timeout: float | None = None):
+                 room=None, poll_interval: float = 2.0, cold_wait_timeout: float | None = None, hub=None):
         self.request, self.clock = request, clock
+        # The one AppRoomHub snapshot source: RAM-only reads, in-memory wakeups, never a SQLite facade.
+        self.hub = hub if hub is not None else _app_hub()
         # Meta's answers for the tree (ids → {id: {program, conductor_n, parent}}: oc_meta.places, wired by
         # server.main); None: the stamps' own reading only.
         self.places = places
-        # Room's canonical envelopes by id; the default reads Room's own live set (no server wiring).
-        # A test may inject a focused mapping; the native evidence is kept beside, never over, it.
+        # A test may inject a focused RAM envelope reader; None reads the AppRoomHub snapshot.
         self.room = room
         # Runs one background refresh; tests pass a synchronous one.
         self.spawn = spawn or (lambda work: threading.Thread(target=work, daemon=True,
@@ -488,18 +507,16 @@ class OpenCodePrograms:
         self.lock = threading.Lock()
         self.cached: tuple[float, dict] | None = None
         self._snap_gen: int = 0
-        self._programs_cache: dict[str, tuple[tuple, dict]] = {}
-        self._ledger_at: float = -float('inf')
-        self._ledger_cache: dict | None = None
-        self._activity_recent_live: dict[str, float] = {}
         self._room_unknown: frozenset[str] = frozenset()
         self._room_by_id: dict[str, dict] = {}
-        self._running_cores: frozenset[str] = frozenset()  # Room programs running=True, for the week unit rule
-        self._room_store_id: tuple[str, int, int] | None = None  # the Room store a successful snapshot came from
-        self._healthy_observation_at: float | None = None  # the last published status == 'current' observation's asOf
+        self._running_cores: frozenset[str] = frozenset()  # Hub programs running, for the week unit rule
+        self._room_store_id = None  # the Hub witness a successful snapshot came from
+        self._running_key = None
+        self._running_handles: frozenset[str] = frozenset()
+        self._running_error: str | None = None
         self.refreshing = False
-        # The one persistent Room.changes follower (P4): single-flight inventory refreshes on its own daemon
-        # thread, so HTTP request threads never run a Room inventory drain.
+        # The one persistent Hub-snapshot observer (P4): single-flight inventory refreshes on its own daemon
+        # thread, so HTTP request threads never run a Room drain or an engine read.
         self.inventory_cond = threading.Condition()
         self.inventory_loading = False
         self.universe = universe_state if universe_state is not None else UniverseEvidence()
@@ -523,10 +540,23 @@ class OpenCodePrograms:
         self._follower_error: BaseException | None = None
         self._room_cursor: int | None = None
         self._room_seen = False
+        self._hub_snapshot_seen = None
+        self._hub_unsubscribe = None
         self._poll_interval = poll_interval
         self._cold_wait_timeout = cold_wait_timeout
         # The window this reader last served (None for view='all'), the LG-123 wire value on unavailable answers.
         self.window_days: int | None = None
+        self._subscribe_hub()
+
+    def _subscribe_hub(self):
+        """Register the one lightweight in-memory wakeup the Hub calls when it swaps a snapshot."""
+        subscribe = getattr(self.hub, 'on_snapshot', None)
+        if callable(subscribe):
+            self._hub_unsubscribe = subscribe(self._on_hub_snapshot)
+
+    def _on_hub_snapshot(self, snapshot):
+        """A Hub snapshot swap wakes the follower; never read SQLite or build a row on the Hub thread."""
+        self._follower_wake.set()
 
     def _list(self, limit: float = LIST_TIMEOUT, *, full=False) -> list:
         """Read newest-updated pages until an unchanged cached member is reached.
@@ -589,257 +619,156 @@ class OpenCodePrograms:
             return {}
 
     def _room_envelopes(self, ids) -> dict:
-        """Room's canonical envelopes for these ids in ONE batched read; the App follower owns inventory
-        caching, so this path caches nothing and an injected room reader answers directly."""
+        """Room's canonical envelopes for these ids: one injected RAM reader or the Hub snapshot, never SQLite."""
         wanted = [sid for sid in dict.fromkeys(ids or ()) if isinstance(sid, str) and sid]
         if not wanted:
             return {}
         if self.room is not None:
             return self.room(wanted) or {}
-        room = pane_room.open_room()
-        if room is None:
+        snapshot = _hub_snapshot(self.hub)
+        if not _snapshot_ready(snapshot):
             return {}
-        try:
-            return dict(room.sessions_by_id(wanted) or {})
-        except pane_room.ROOM_READ_ERRORS:
-            return {}
-        finally:
-            pane_room.close_room(room)
+        sessions = _snapshot_sessions(snapshot)
+        return {sid: _plain(sessions[sid]) for sid in wanted if sid in sessions}
 
     # @beacon[
-    #   id=opc-pane@OpenCodePrograms._read_snapshot,
+    #   id=opc-pane@OpenCodeNativeObserver._read_snapshot,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Build an uncapped Room sessions/program snapshot (DRAIN_PAGE) with Conductor tenure slots, running-program union, C6 observation, native display enrichment and unknown precedence; runs only on the persistent opencode-programs-follower or the legacy no-Room cold read, never on an HTTP request thread. HTTP outages degrade Room rows and failed global drains defer cache retention to the locked publisher. Always closes its read-only Room.,
+    #   comment=Build one uncapped OpenCode inventory snapshot from the AppRoomHub's immutable RAM snapshot plus native HTTP display enrichment: session membership, program running state and placement come from the frozen Hub snapshot, native list/busy reads keep their timeouts and disclose httpDegraded, and unknown rows never become live. Runs only on the persistent opencode-programs-follower or a direct read, never on an HTTP request thread.,
     # ]
     def _read_snapshot(self, limit: float, *, full=False) -> dict:
-        """Build rows, unknown IDs and evidence without publishing any inventory state."""
-        now, programs_error = float(self.clock()), None
-        with self.lock:
-            established = self._room_store_id is not None
-            prior_running = self._running_cores
-        room = None
+        """Build rows, unknown IDs and evidence from the Hub snapshot with no SQLite read at all."""
+        now = float(self.clock())
+        hub_snapshot = _hub_snapshot(self.hub)
+        if not _snapshot_ready(hub_snapshot):
+            return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
+                    "room_error": _hub_unavailable_reason(hub_snapshot),
+                    "running_cores": frozenset(), "programs_error": None, "room_store_id": None}
+        room_by_id = {}
+        for sid, item in _snapshot_sessions(hub_snapshot).items():
+            if not isinstance(sid, str) or not isinstance(item, Mapping):
+                continue
+            backend = item.get('backend')
+            if backend == 'opencode' or SESSION_ID.fullmatch(sid):
+                room_by_id[sid] = _plain(item)
+        running = set()
+        for handle, item in _snapshot_programs(hub_snapshot).items():
+            if isinstance(item, Mapping) and item.get('status') == 'running':
+                core = _core(handle) or _core(item.get('program'))
+                if core:
+                    running.add(core)
+        running.update(core for item in room_by_id.values()
+                       if isinstance(item, dict) and item.get('turn_live') is True
+                       and (core := _core(item.get('program'))))
+        native_sessions, native_busy, http_degraded = [], set(), None
         try:
-            room = pane_room.open_room()
-            if room is None:
-                if established:
-                    return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
-                            "room_error": 'established Room store unavailable',
-                            "running_cores": prior_running, "programs_error": None, "room_store_id": None}
-                try:
-                    sessions = self._list(limit, full=full)
-                    busy = self._busy(GLANCE_TIMEOUT)
-                    ids = [s['id'] for s in sessions if isinstance(s.get('id'), str)]
-                    views = self.room(ids) if self.room is not None else room_live_envelopes(ids)
-                    from oc_view_now import _session_from_room
-                    sessions += [_session_from_room({**data, "id": sid}) for sid, data in views.items()
-                                 if sid.startswith("ses_") and sid not in ids and data.get("turn_live") is True]
-                    rows = project_turn_truth(program_rows(sessions, busy, places=self._placed(sessions)), views)
-                    return {
-                        "result": {"schemaVersion": 1, "backend": "opencode", "status": "complete",
-                                   "sessions": rows, "read": len(sessions), "observedAt": self.clock(),
-                                   "observation": {"status": 'stale' if rows else 'unknown', "asOf": now,
-                                                   "coverage": {"opencode": 'unknown'},
-                                                   "reasons": ['Room store unavailable']}},
-                        "unknown_ids": frozenset(), "evidence": opencode_evidence(rows),
-                        "full_scan": bool(self._last_list_full), "room_error": None,
-                        "running_cores": frozenset(), "programs_error": None, "room_store_id": None,
-                    }
-                except Unavailable as error:
-                    return {
-                        "result": {"schemaVersion": 1, "backend": "opencode", "status": "unavailable",
-                                   "error": str(error), "sessions": [],
-                                   "observation": {"status": 'unknown', "asOf": now,
-                                                   "coverage": {"opencode": 'unknown'},
-                                                   "reasons": list(dict.fromkeys(
-                                                       ['Room store unavailable', str(error)]))}},
-                        "unknown_ids": frozenset(), "evidence": None, "full_scan": False, "room_error": None,
-                        "running_cores": frozenset(), "programs_error": None, "room_store_id": None,
-                    }
-            store_id = pane_room.store_identity()
-            try:
-                room_items, oc_ans = pane_room.drain_sessions(
-                    room, backend='opencode', page_size=pane_room.DRAIN_PAGE)
-                if not pane_room.drain_ok(oc_ans):
-                    error = oc_ans.get('error') if isinstance(oc_ans, dict) else None
-                    message = error.get('message') if isinstance(error, dict) else str(error) if error else None
-                    return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
-                            "room_error": message or "Room OpenCode inventory drain failed",
-                            "running_cores": prior_running, "programs_error": None, "room_store_id": None}
-            except pane_room.ROOM_READ_ERRORS as error:
-                return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
-                        "room_error": str(error) or "Room OpenCode inventory drain failed",
-                        "running_cores": prior_running, "programs_error": None, "room_store_id": None}
-            oc_obs = {'coverage': dict(oc_ans.get('coverage') or {}),
-                      'stale': [r for r in (oc_ans.get('stale') or ()) if isinstance(r, str)]}
-            room_by_id = {item['id']: item for item in room_items
-                          if isinstance(item, dict) and isinstance(item.get('id'), str)}
-            oc_progs = {
-                item['program'] for item in room_by_id.values()
-                if isinstance(item.get('program'), str) and item['program']
-            }
-            recent_cutoff = self.clock() - 86400
-            progs = {
-                item['program'] for item in room_by_id.values()
-                if isinstance(item.get('program'), str) and item['program'] and (
-                    item.get('turn_live') is True or item.get('phase') in session_card.LIVE_PHASES
-                    or (isinstance(ts := (item.get('recency') or item.get('created') or 0), (int, float))
-                        and ts >= recent_cutoff)
-                )
-            }
-            running: set[str] = set()
-            try:
-                prog_items, prog_ans = pane_room.drain_programs(room, running=True, page_size=200)
-            except pane_room.ROOM_READ_ERRORS as error:
-                programs_error = _drain_error(None, error, 'Room programs drain failed')
+            native_sessions = self._list(limit, full=full)
+            native_busy = self._busy(GLANCE_TIMEOUT)
+        except Unavailable as error:
+            native_busy = set()
+            http_degraded = str(error)
+        native_by_id = {s['id']: dict(s) for s in native_sessions
+                        if isinstance(s, dict) and isinstance(s.get('id'), str)}
+        by_id = {}
+        for sid, item in room_by_id.items():
+            if sid in native_by_id:
+                by_id[sid] = dict(native_by_id[sid])
             else:
-                if (pane_room.drain_ok(prog_ans)
-                        and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
-                    for item in prog_items:
-                        if not isinstance(item, dict):
-                            continue
-                        handle = item.get('program')
-                        if isinstance(handle, str) and handle:
-                            if handle in oc_progs:
-                                progs.add(handle)
-                            core = _core(handle)
-                            if core:
-                                running.add(core)
-                else:
-                    programs_error = _drain_error(prog_ans, None, 'Room programs drain failed')
-            if programs_error:
-                running.update(prior_running)
-                progs.update(f'[ap:{core}]' for core in prior_running if f'[ap:{core}]' in oc_progs)
-            running.update(core for item in room_by_id.values()
-                           if isinstance(item, dict) and item.get('turn_live') is True
-                           and (core := _core(item.get('program'))))
-            running_cores = frozenset(running)
-            for prog in sorted(progs):
-                try:
-                    _, members, answer = pane_room.drain_program_sessions(
-                        room, prog, page_size=pane_room.DRAIN_PAGE, index_only=True)
-                except pane_room.ROOM_READ_ERRORS:
-                    continue  # The successful global inventory still owns these records.
-                if pane_room.drain_ok(answer):
-                    for item in members:
-                        if (isinstance(item, dict) and isinstance(item.get('id'), str) and
-                                (item.get('backend') == 'opencode' or SESSION_ID.fullmatch(item['id']))):
-                            room_by_id[item['id']] = item
-            native_sessions, native_busy, http_degraded = [], set(), None
-            try:
-                native_sessions = self._list(limit, full=full)
-                native_busy = self._busy(GLANCE_TIMEOUT)
-            except Unavailable as error:
-                native_busy = set()
-                http_degraded = str(error)
-            native_by_id = {s['id']: dict(s) for s in native_sessions
-                            if isinstance(s, dict) and isinstance(s.get('id'), str)}
-            by_id = {}
-            for sid, item in room_by_id.items():
-                if sid in native_by_id:
-                    by_id[sid] = dict(native_by_id[sid])
-                else:
-                    by_id[sid] = {
-                        'id': sid, 'title': item.get('title') or sid,
-                        'time': {'created': int(round((item.get('created') or 0) * 1000)),
-                                 'updated': int(round((item.get('recency') or item.get('created') or 0) * 1000))},
-                        'metadata': {key: value for key, value in (
-                            ('program', item.get('program')), ('socket', item.get('socket')),
-                            ('kind', item.get('kind')), ('role', item.get('role')),
-                            ('parent_seat', item.get('parent'))) if value is not None},
-                    }
-            # In Room mode room_by_id already carries Room's program/conductor/parent placement for every session;
-            # skip the default oc_meta.places batch read (which would re-query all 5,000+ sessions a second time).
-            default_places = (getattr(self.places, '__module__', None) == 'oc_meta'
-                              and getattr(self.places, '__name__', None) == 'places')
-            places = {} if default_places else dict(self._placed(list(by_id.values())))
-            for sid, item in room_by_id.items():
-                entry = dict(places.get(sid) or {})
-                if isinstance(item.get('program'), str) and item['program']:
-                    entry['program'] = item['program']
-                tenure = item.get('tenure')
-                n = _number(item.get('conductor_n'))
-                if n is None and isinstance(tenure, dict):
-                    n = _number(tenure.get('number'))
-                if n is not None:
-                    entry['conductor_n'] = n
-                if item.get('is_conductor') is True or (
-                        isinstance(tenure, dict) and tenure.get('role') == 'conductor'):
-                    entry['is_conductor'] = True
-                if isinstance(item.get('parent'), str) and item['parent']:
-                    entry['parent'] = item['parent']
-                if entry:
-                    places[sid] = entry
-                else:
-                    places.pop(sid, None)
-            unknown_ids = frozenset(sid for sid, item in room_by_id.items()
-                                    if (item.get('state') or 'unknown') == 'unknown')
-            views = self.room(list(by_id)) if self.room is not None else room_by_id
-            rows = project_turn_truth(program_rows(list(by_id.values()), native_busy - unknown_ids, places=places), views)
-            state = (oc_obs.get('coverage') or {}).get('opencode') or 'unknown'
-            reasons = []
-            if state != 'ok':
-                stale = [r for r in (oc_obs.get('stale') or ())
-                         if isinstance(r, str) and r.startswith('opencode:')]
-                reasons.extend(stale or [f'opencode: {state}'])
-            if http_degraded:
-                reasons.append(str(http_degraded))
-            if programs_error:
-                reasons.append(str(programs_error))
-            reasons = list(dict.fromkeys(r for r in reasons if isinstance(r, str) and r.strip()))
-            if state == 'ok' and not http_degraded and not programs_error:
-                status = 'current'
-            elif not rows and (state in ('silent', 'unknown') or http_degraded or programs_error):
-                status = 'unknown'
+                by_id[sid] = {
+                    'id': sid, 'title': item.get('title') or sid,
+                    'time': {'created': int(round((item.get('created') or 0) * 1000)),
+                             'updated': int(round((item.get('recency') or item.get('created') or 0) * 1000))},
+                    'metadata': {key: value for key, value in (
+                        ('program', item.get('program')), ('socket', item.get('socket')),
+                        ('kind', item.get('kind')), ('role', item.get('role')),
+                        ('parent_seat', item.get('parent'))) if value is not None},
+                }
+        default_places = (getattr(self.places, '__module__', None) == 'oc_meta'
+                          and getattr(self.places, '__name__', None) == 'places')
+        places = {} if default_places else dict(self._placed(list(by_id.values())))
+        hub_places = _hub_attr(hub_snapshot, 'placements') or {}
+        for sid, item in room_by_id.items():
+            entry = (dict(hub_places.get(sid) or {})
+                     if isinstance(hub_places, Mapping) and isinstance(hub_places.get(sid), Mapping) else {})
+            if isinstance(item.get('program'), str) and item['program']:
+                entry['program'] = item['program']
+            tenure = item.get('tenure')
+            n = _number(item.get('conductor_n'))
+            if n is None and isinstance(tenure, Mapping):
+                n = _number(tenure.get('number'))
+            if n is not None:
+                entry['conductor_n'] = n
+            if item.get('is_conductor') is True or (
+                    isinstance(tenure, Mapping) and tenure.get('role') == 'conductor'):
+                entry['is_conductor'] = True
+            if isinstance(item.get('parent'), str) and item['parent']:
+                entry['parent'] = item['parent']
+            if entry:
+                places[sid] = entry
             else:
-                status = 'stale'
-            return {
-                "result": {"schemaVersion": 1, "backend": "opencode", "status": "complete", "sessions": rows,
-                           "read": len(by_id), "observedAt": self.clock(),
-                           **({"httpDegraded": http_degraded} if http_degraded else {}),
-                           "observation": {"status": status, "asOf": now,
-                                           "coverage": {"opencode": state}, "reasons": reasons}},
-                "unknown_ids": unknown_ids, "room_by_id": room_by_id,
-                "evidence": opencode_evidence(rows, unknown_ids=unknown_ids),
-                "full_scan": True, "room_error": None, "running_cores": running_cores,
-                "programs_error": programs_error, "room_store_id": store_id,
-            }
-        finally:
-            pane_room.close_room(room)
+                places.pop(sid, None)
+        unknown_ids = frozenset(sid for sid, item in room_by_id.items()
+                                if (item.get('state') or 'unknown') == 'unknown')
+        views = self.room(list(by_id)) if self.room is not None else room_by_id
+        rows = project_turn_truth(program_rows(list(by_id.values()), native_busy - unknown_ids, places=places), views)
+        coverage = _hub_attr(hub_snapshot, 'coverage')
+        open_state = (str(dict(coverage).get('opencode') or 'ok')
+                      if isinstance(coverage, Mapping) else 'ok')
+        hub_reasons = list(_snapshot_reasons(hub_snapshot))
+        reasons = []
+        if open_state != 'ok':
+            reasons.append(f'opencode: {open_state}')
+        if http_degraded:
+            reasons.append(str(http_degraded))
+        reasons.extend(hub_reasons)
+        reasons = list(dict.fromkeys(r for r in reasons if isinstance(r, str) and r.strip()))
+        if open_state == 'ok' and not http_degraded and not hub_reasons:
+            status = 'current'
+        elif not rows:
+            status = 'unknown'
+        else:
+            status = 'stale'
+        return {
+            "result": {"schemaVersion": 1, "backend": "opencode", "status": "complete", "sessions": rows,
+                       "read": len(by_id), "observedAt": self.clock(),
+                       **({"httpDegraded": http_degraded} if http_degraded else {}),
+                       "observation": {"status": status, "asOf": now,
+                                       "coverage": {"opencode": open_state}, "reasons": reasons}},
+            "unknown_ids": unknown_ids, "room_by_id": room_by_id,
+            "evidence": opencode_evidence(rows, unknown_ids=unknown_ids),
+            "full_scan": True, "room_error": None, "running_cores": frozenset(running),
+            "programs_error": None, "room_store_id": _snapshot_witness(hub_snapshot),
+        }
 
     # @beacon[
-    #   id=opc-pane@OpenCodePrograms._publish_snapshot,
+    #   id=opc-pane@OpenCodeNativeObserver._publish_snapshot,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=The sole inventory commit point (the persistent P4 follower's commit, or the legacy no-Room cold read) swaps rows unknown IDs scan time and universe evidence under one lock; failed Room drains retain the complete cache and its evidence or report unavailable without publishing an empty census.,
+    #   comment=The sole inventory commit point: one coherent Hub generation swaps rows, unknown IDs, running cores and universe evidence under one lock; a Hub-unavailable lap retains the complete cache only as explicit status unavailable with its reasons, never as a stale ready answer and never as a host or native substitute.,
     # ]
     def _publish_snapshot(self, snap: dict) -> dict:
-        """Commit one coherent generation; Room drain failures retain the cache current at commit time."""
+        """Commit one coherent generation; a Hub-unavailable lap retains rows only as explicit unavailability."""
         now = self.clock()
         with self.lock:
             if snap['room_error'] is not None:
-                if self.cached is not None and self.cached[1].get('status') == 'complete':
+                reason = snap['room_error']
+                if self.cached is not None and self.cached[1].get('sessions'):
                     prev = self.cached[1]
                     prev_obs = prev.get('observation') if isinstance(prev.get('observation'), dict) else {}
-                    prev_as_of = prev_obs.get('asOf')
-                    prev_coverage = prev_obs.get('coverage')
-                    retained = {**prev, 'roomDegraded': snap['room_error'],
-                                'observation': {
-                                    'status': 'stale',
-                                    'asOf': (float(prev_as_of) if isinstance(prev_as_of, (int, float))
-                                             and not isinstance(prev_as_of, bool) else float(now)),
-                                    'coverage': {'opencode': (prev_coverage or {}).get('opencode', 'unknown')
-                                                 if isinstance(prev_coverage, dict) else 'unknown'},
-                                    'reasons': list(dict.fromkeys(
-                                        [r for r in (prev_obs.get('reasons') or ())
-                                         if isinstance(r, str) and r.strip()] + [snap['room_error']]))}}
+                    retained = {**prev, 'status': 'unavailable', 'error': reason, 'roomDegraded': reason,
+                                'observation': {'status': 'unavailable', 'asOf': float(now),
+                                                'coverage': {'opencode': 'unknown'},
+                                                'reasons': list(dict.fromkeys(
+                                                    [r for r in (prev_obs.get('reasons') or ())
+                                                     if isinstance(r, str) and r.strip()] + [reason]))}}
                     self.cached = (now, retained)
                     return retained
                 result = {"schemaVersion": 1, "backend": "opencode", "status": "unavailable",
-                          "error": snap['room_error'], "sessions": [],
-                          "observation": {'status': 'unknown', 'asOf': float(now),
+                          "error": reason, "sessions": [],
+                          "observation": {'status': 'unavailable', 'asOf': float(now),
                                           'coverage': {'opencode': 'unknown'},
-                                          'reasons': [snap['room_error']]}}
+                                          'reasons': [reason]}}
                 self.cached = (now, result)
                 self._room_unknown = frozenset()
                 self._room_by_id = {}
@@ -849,29 +778,18 @@ class OpenCodePrograms:
             result = snap['result']
             self.cached = (now, result)
             self._snap_gen += 1
-            self._programs_cache.clear()
-            self._ledger_at = -float('inf')
             self._room_unknown = snap['unknown_ids']
             if isinstance(snap.get('room_by_id'), dict):
                 self._room_by_id = dict(snap['room_by_id'])
             self._running_error = snap.get('programs_error')
             if not snap.get('programs_error'):
-                # Only a clean running-program read replaces the cores and its witness; a failed one keeps the prior
-                # set so pre-window running members stay visible in view=week, and retires the witness so the next lap
-                # reads again instead of trusting the failed lap's claim.
+                # Only a clean program read replaces the cores and its witness; a failed one keeps the prior
+                # set so pre-window running members stay visible in view=week.
                 self._running_cores = snap.get('running_cores', frozenset())
                 self._running_key = snap.get('running_witness')
                 self._running_handles = frozenset(snap.get('running_handles') or ())
             if snap.get('room_store_id') is not None:
-                if self._room_store_id is not None and self._room_store_id != snap['room_store_id']:
-                    # A replaced store's healthy timestamp says nothing about this one.
-                    self._healthy_observation_at = None
                 self._room_store_id = snap['room_store_id']
-            observation = result.get('observation') if isinstance(result, dict) else None
-            if isinstance(observation, dict) and observation.get('status') == 'current':
-                observed = observation.get('asOf')
-                self._healthy_observation_at = (float(observed) if isinstance(observed, (int, float))
-                                                and not isinstance(observed, bool) else float(now))
             if result.get('status') != 'complete':
                 return result
             self.universe.publish('opencode', snap['evidence'])
@@ -898,153 +816,36 @@ class OpenCodePrograms:
                 self.refreshing = False
 
     # @beacon[
-    #   id=opc-pane@OpenCodePrograms._follow_once,
+    #   id=opc-pane@OpenCodeNativeObserver._follow_once,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=One single-flight follower lap: anchor Room.changes(since=0, limit=1, kinds=SESSION_EVENT_KINDS) before a cold drain, poll the incremental cursor while ignoring idle heartbeats and Claude/Neon-only session events (including seat.started/ended, leg.changed, conductor.seated/gone on cc-/agy- sids), refresh running-program cores via Room.programs(handles=...) on program.changed without draining sessions, and run one coalesced _read_snapshot on OpenCode/structural session or tenure events or reset; never on a request thread. When an established Room store becomes unreadable the lap keeps _room_seen True, clears the cursor for one clean anchored refill, and publishes roomDegraded through _publish_snapshot without any legacy native HTTP fallback.,
+    #   comment=One single-flight follower lap over the AppRoomHub's immutable RAM snapshot: refill only when the OpenCode session/program identity or the store witness changed (or when forced), and publish one coalesced native-enriched snapshot. A snapshot that is not ready publishes explicit unavailable with retained rows only as unavailable; no Room open, no SQLite drain and no legacy native cold fallback.,
     # ]
     def _follow_once(self, *, force: bool = False) -> None:
-        """One follower lap over the read-only Room: cold anchor, idle cursor advance, or one coalesced refill."""
-        room = None
-        try:
-            room = pane_room.open_room()
-            store_id = pane_room.store_identity()
-            if room is None:
-                if self._room_seen or self._room_store_id is not None:
-                    with self.lock:
-                        self._room_seen = True
-                    self._room_cursor = None  # force one clean anchored refill once the established Room returns
-                    self._publish_snapshot({
-                        "result": None,
-                        "unknown_ids": frozenset(),
-                        "evidence": None,
-                        "full_scan": False,
-                        "room_error": "established Room store unavailable",
-                    })
-                    return
-                if self.cached is None:
-                    self._publish_snapshot(self._read_snapshot(LIST_TIMEOUT))
-                return
+        """One follower lap over the Hub's immutable RAM snapshot; never opens Room or drains SQLite."""
+        snapshot = _hub_snapshot(self.hub)
+        if not _snapshot_ready(snapshot):
             with self.lock:
-                self._room_seen = True
-            kinds = _session_event_kinds()
-            if self._room_cursor is None or (store_id is not None and store_id != self._room_store_id) or force:
-                head = self._room_head(room, kinds)
-                pane_room.close_room(room)
-                room = None
-                snap = self._read_snapshot(LIST_TIMEOUT if self.cached is None else REFRESH_TIMEOUT)
-                self._publish_snapshot(snap)
-                if head is not None and snap.get("result") is not None and \
-                        snap["result"].get("status") == "complete":
-                    self._room_cursor = head
-                    self._room_store_id = store_id
-                return
-            since, head = int(self._room_cursor), int(self._room_cursor)
-            saw_events = reset = False
-            changed_program_status: set[str] = set()
-            ignored_other_backend = frozenset({
-                "session.context", "session.changed", "steer.arrived",
-                "session.closed", "session.captured", "session.forgotten",
-                "seat.started", "seat.ended", "leg.changed",
-                "conductor.seated", "conductor.gone",
-            })
-            while True:
-                try:
-                    answer = room.changes(since=since, limit=200, kinds=kinds)
-                except pane_room.ROOM_READ_ERRORS:
-                    return  # a transient Room error keeps the cache and retries on the next lap
-                data = answer.get("data") if isinstance(answer, dict) else None
-                if not isinstance(data, dict) or type(data.get("head")) is not int:
-                    return
-                head = int(data["head"])
-                if data.get("reset") is True or head < since:
-                    reset = True
-                    break
-                for ev in (answer.get("items") or ()):
-                    if not isinstance(ev, dict):
-                        continue
-                    ev_kind = ev.get("kind")
-                    ev_sid = ev.get("session")
-                    ev_prog = ev.get("program")
-                    if ev_kind == "program.changed":
-                        if isinstance(ev_prog, str) and ev_prog:
-                            changed_program_status.add(ev_prog)
-                        continue
-                    if (isinstance(ev_sid, str) and ev_sid.startswith(("cc-", "agy-"))
-                            and ev_kind in ignored_other_backend):
-                        continue  # Claude/Neon-only telemetry cannot alter OpenCode rows
-                    saw_events = True
-                if not answer.get("has_more"):
-                    break
-                try:
-                    next_since = int(answer.get("next_cursor"))
-                except (TypeError, ValueError):
-                    return
-                if next_since <= since:
-                    return
-                since = next_since
-            # Anchor the cursor at the pre-drain head on every coalesced refresh: commits landing during the
-            # drain stay after the cursor and trigger exactly one more lap instead of being skipped.
-            if reset or saw_events:
-                pane_room.close_room(room)
-                room = None
-                snap = self._read_snapshot(REFRESH_TIMEOUT, full=True)
-                self._publish_snapshot(snap)
-                if snap.get("result") is not None and snap["result"].get("status") == "complete":
-                    self._room_cursor = head
-                    self._room_store_id = store_id
-                return
-            if changed_program_status:
-                handles = sorted(changed_program_status)
-                updated_running: set[str] | None = None
-                with self.lock:
-                    updated_running = set(self._running_cores)
-                ok_progs = True
-                for start in range(0, len(handles), 200):
-                    chunk = handles[start:start + 200]
-                    try:
-                        p_ans = room.programs(handles=chunk, include_sealed=True, limit=max(len(chunk), 20))
-                    except pane_room.ROOM_READ_ERRORS:
-                        ok_progs = False
-                        break
-                    if not pane_room.drain_ok(p_ans):
-                        ok_progs = False
-                        break
-                    found_progs = {
-                        it.get("program"): it for it in (p_ans.get("items") or ())
-                        if isinstance(it, dict) and isinstance(it.get("program"), str)
-                    }
-                    for handle in chunk:
-                        core = _core(handle)
-                        if not core:
-                            continue
-                        item = found_progs.get(handle)
-                        if isinstance(item, dict) and item.get("status") == "running":
-                            updated_running.add(core)
-                        else:
-                            updated_running.discard(core)
-                if ok_progs:
-                    with self.lock:
-                        if frozenset(updated_running) != self._running_cores:
-                            self._running_cores = frozenset(updated_running)
-                            self._programs_cache.clear()
-                        self._ledger_at = -float('inf')
-                    self._room_cursor = head
-                return
-            self._room_cursor = head  # idle heartbeats/desk/mark/non-OpenCode telemetry: cursor only, zero drains
-        finally:
-            pane_room.close_room(room)
-
-    @staticmethod
-    def _room_head(room, kinds: tuple[str, ...]) -> int | None:
-        """The pre-drain event head, so a commit racing the drain triggers one more lap instead of vanishing."""
-        try:
-            answer = room.changes(since=0, limit=1, kinds=kinds)
-        except pane_room.ROOM_READ_ERRORS:
-            return None
-        data = answer.get("data") if isinstance(answer, dict) else None
-        head = data.get("head") if isinstance(data, dict) else None
-        return head if type(head) is int else None
+                self._room_cursor = None
+                self._hub_snapshot_seen = None
+            self._publish_snapshot({
+                "result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
+                "room_error": _hub_unavailable_reason(snapshot)})
+            return
+        witness = _snapshot_witness(snapshot)
+        previous = self._hub_snapshot_seen
+        with self.lock:
+            self._room_seen = True
+            changed = (previous is None
+                       or snapshot.sessions_by_id != previous.sessions_by_id
+                       or snapshot.programs_by_handle != previous.programs_by_handle
+                       or witness != self._room_store_id)
+        if not changed and self.cached is not None and not force:
+            return
+        self._hub_snapshot_seen = snapshot
+        self._room_cursor = _snapshot_cursor(snapshot)
+        snap = self._read_snapshot(REFRESH_TIMEOUT if self.cached is not None else LIST_TIMEOUT, full=True)
+        self._publish_snapshot(snap)
 
     def _follow_loop(self) -> None:
         """The one persistent daemon loop: lap, wake the inventory waiters, then sleep until woken or cadence."""
@@ -1080,6 +881,8 @@ class OpenCodePrograms:
 
     def close(self, timeout: float = 5.0) -> None:
         """Stop and join the follower; safe when it was never started."""
+        # The Hub owns its callback list for the process lifetime (on_snapshot has no unsubscribe).
+        self._hub_unsubscribe = None
         with self._follower_lock:
             thread = self._follower_thread
             self._follower_stop.set()
@@ -1113,34 +916,6 @@ class OpenCodePrograms:
             raise self._follower_error
         return None
 
-    @staticmethod
-    def _room_reachable() -> bool:
-        """Whether a readable Room exists now (the legacy HTTP-only path is used only when it does not)."""
-        room = pane_room.open_room()
-        if room is None:
-            return False
-        pane_room.close_room(room)
-        return True
-
-    def _first_read_legacy(self, limit: float) -> dict:
-        """The pre-existing no-Room cold read, still single-flight: one caller leads, the others wait, then serve."""
-        deadline = time.monotonic() + limit + 2.0
-        with self.inventory_cond:
-            while self.inventory_loading:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self.inventory_cond.wait(remaining)
-            if self.cached is not None:
-                return self.cached[1]  # a competing cold caller already published the one snapshot
-            self.inventory_loading = True
-        try:
-            return self._read(limit)
-        finally:
-            with self.inventory_cond:
-                self.inventory_loading = False
-                self.inventory_cond.notify_all()
-
     def _unavailable_result(self, window: int | None, now: float) -> dict:
         """The honest cold-start unavailable answer: LG-123 windowDays plus the exact LG-126 observation."""
         return {
@@ -1156,22 +931,26 @@ class OpenCodePrograms:
         }
 
     def _with_unavailable_observation(self, result: dict, window: int | None, now: float) -> dict:
-        """Add LG-123/LG-126 to an unavailable cache answer without touching complete or degraded answers."""
+        """Add LG-123/LG-126 to an unavailable cache answer, keeping its own concrete reasons."""
         if result.get("status") != "unavailable":
             return result
+        observation = result.get('observation') if isinstance(result.get('observation'), dict) else {}
+        reasons = [reason for reason in (observation.get('reasons') or ())
+                   if isinstance(reason, str) and reason.strip()]
+        observed = observation.get('observedAt')
         return {**result, "windowDays": window,
                 "observation": {"status": "unavailable",
-                                "reasons": ["OpenCode inventory is not readable yet"],
-                                "observedAt": float(now)}}
+                                "reasons": list(dict.fromkeys(reasons or ["OpenCode inventory is not readable yet"])),
+                                "observedAt": observed if isinstance(observed, (int, float)) else float(now)}}
 
     # @beacon[
-    #   id=opc-pane@OpenCodePrograms.programs,
+    #   id=opc-pane@OpenCodeNativeObserver.programs,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Project whole units over uncapped Room membership placement and canonical turn truth from the immutable cached snapshot only; a cold start wakes and wait-bounds the persistent opencode-programs-follower and never drains on the request thread, stale Room caches are served while the follower refreshes, and unavailable answers carry LG-123 windowDays plus the LG-126 observation. In Room mode (a seen Room or an established store id) HTTP reads never force a follower drain and never flip refreshing on CACHE_SECONDS or universe_idle_scan_minutes; timer-spawned native refreshes belong strictly to legacy no-Room mode. Preserve age-window live members HTTP degradation retained cache and native browser IDs; shell evidence never overrides unknown or canonical work.,
+    #   comment=Project whole units over the immutable Hub snapshot's uncapped OpenCode membership, canonical turn truth and Hub running programs; a cold start wakes and wait-bounds the persistent observer and never drains on the request thread, and unavailable answers carry LG-123 windowDays plus the LG-126 observation. Preserve age-window live members HTTP degradation native browser IDs and unknown precedence; no Room read, program cache or engine read runs here.,
     # ]
     def programs(self, view='all') -> dict:
-        """Project the immutable cached Room snapshot with unknown precedence; the follower owns every drain."""
+        """Project the immutable Hub generation with unknown precedence; the follower owns every refresh."""
         if view not in ('week', 'month', 'all'):
             raise ValueError('view must be week, month or all')
         now = self.clock()
@@ -1180,85 +959,22 @@ class OpenCodePrograms:
         self.window_days = window
         with self.lock:
             first = self.cached is None
-            room_mode = self._room_seen or self._room_store_id is not None
-            full = self.last_full_scan is None or now - self.last_full_scan >= self.universe.settings.universe_idle_scan_minutes * 60
-            start = (not first and not room_mode and not self.refreshing
-                     and (full or now - self.cached[0] >= CACHE_SECONDS))
-            if start:
-                self.refreshing = True
         if first:
-            # Nothing to serve yet: the persistent follower (or, with no readable Room, the legacy single-flight
-            # cold read) builds the one coherent snapshot. This caller only waits, bounded below the browser's 12 s.
-            if self._follower_thread is not None and self._follower_thread.is_alive():
-                self._follower_wake.set()
-                first_result = self._await_first_snapshot()
-            elif self._room_reachable():
-                with self.lock:
-                    self._room_seen = True
-                self._wake_follower()
-                first_result = self._await_first_snapshot()
-            else:
-                first_result = self._first_read_legacy(LIST_TIMEOUT)
-            # One page is enough to work. Old members and deletions arrive from
-            # the background enumeration, never from the other backend's read.
-            with self.lock:
-                room_mode = self._room_seen or self._room_store_id is not None
-                if (not room_mode and first_result is not None
-                        and first_result.get('status') == 'complete'
-                        and self.last_full_scan is None):
-                    start = not self.refreshing
-                    if start:
-                        self.refreshing = True
-                    full = True
-        if start:
-            self.spawn(lambda: self._refresh(full=full))
-        if self.cached is None:
-            return self._unavailable_result(window, now)
-        # Read activity first, then release its condition before taking the inventory lock.
+            # Nothing to serve yet: the persistent observer builds the one coherent snapshot from the
+            # Hub snapshot plus native HTTP. This caller only waits, bounded below the browser's 12 s.
+            self._wake_follower()
+            self._await_first_snapshot()
         with self.activity_cond:
             activity = self.activity_cached[1] if self.activity_cached and not self.activity_last_error else {}
         owners = frozenset(row['id'] for row in activity.get('sessions', []) if row.get('runningShells') and
                            now - row.get('shellObservedAt', 0) <= 15)
-        can_cache = (
-            opencode_evidence is _ORIG_OPENCODE_EVIDENCE
-            and type(self.universe) is UniverseEvidence
-            and getattr(self.universe.project, '__func__', None) is UniverseEvidence.project
-            and self.universe._default_membership_stores()
-            and getattr(self.universe.ledger, '__module__', None) == 'oc_seal_ledger'
-            and getattr(self.universe.ledger, '__name__', None) == 'read'
-        )
-        if can_cache:
-            with self.lock:
-                if self.cached is not None and self.cached[1].get('status') == 'complete':
-                    snap_gen = self._snap_gen
-                    running_cores = self._running_cores
-                    refreshing = self.refreshing
-                    cached_entry = self._programs_cache.get(view)
-                else:
-                    snap_gen = None
-                    cached_entry = None
-            if snap_gen is not None:
-                import mark_document
-                store_id = pane_room.store_identity()
-                if store_id is not None:
-                    with mark_document.open_marks(read_only=True) as marks:
-                        m_key = (store_id, marks.revision('stars'), marks.revision('showcase'))
-                    with self.universe.lock:
-                        u_ids = (id(self.universe._rows['claude']), id(self.universe._rows['opencode']),
-                                 id(self.universe._idle['claude']), id(self.universe._idle['opencode']))
-                    cache_key = (snap_gen, owners, running_cores, int(now // 60), u_ids, m_key, window)
-                    if cached_entry is not None and cached_entry[0] == cache_key and now - self._ledger_at < 5.0:
-                        return {**cached_entry[1], 'refreshing': refreshing}
         with self.lock:
             if self.cached is None:
-                # A leader that could not publish (its own read raised): status unavailable, never stale rows.
-                return {"schemaVersion": 1, "backend": "opencode", "status": "unavailable",
-                        "error": "OpenCode inventory is not readable yet", "sessions": [], "refreshing": False}
+                return self._unavailable_result(window, now)
             result = dict(self.cached[1])
             result['refreshing'] = self.refreshing
             unknown_ids = self._room_unknown
             running_cores = self._running_cores
-            snap_gen = self._snap_gen
             if result.get('status') == 'complete':
                 result['sessions'] = [
                     {**row, 'nativeWaiting': row['id'] in owners,
@@ -1278,85 +994,32 @@ class OpenCodePrograms:
                 units = units | {f'program:{core}' for core in running_cores}
             result['sessions'] = [row for row in result['sessions']
                                   if assignment['opencode:' + row['id']] in units]
-            if can_cache:
-                import mark_document
-                store_id = pane_room.store_identity()
-                if store_id is not None:
-                    with mark_document.open_marks(read_only=True) as marks:
-                        m_key = (store_id, marks.revision('stars'), marks.revision('showcase'))
-                    with self.universe.lock:
-                        u_ids = (id(self.universe._rows['claude']), id(self.universe._rows['opencode']),
-                                 id(self.universe._idle['claude']), id(self.universe._idle['opencode']))
-                    cache_key = (snap_gen, owners, running_cores, int(now // 60), u_ids, m_key, window)
-                    with self.lock:
-                        if self._snap_gen == snap_gen:
-                            self._programs_cache[view] = (cache_key, dict(result))
-                            self._ledger_at = now
         return result
 
     # @beacon[
-    #   id=opc-pane@OpenCodePrograms.activity,
+    #   id=opc-pane@OpenCodeNativeObserver.activity,
     #   slice_labels=opc-pane,opc-room-api,
     #   kind=ast,
-    #   comment=GET /api/opencode/activity: preserve native busy calls shells clocks and stale disclosure beside a fresh index-only Room projection map that updates canonical work without the slow inventory; reads immutable cached evidence only and performs zero Room inventory drains on the request thread. Filter Room-unknown native activity after releasing the raw cache condition using one batched Room.sessions_by_id read for multiple candidates (single Room.session for one candidate); never substitute native busy for unknown truth or boot evicted locations.,
+    #   comment=GET /api/opencode/activity overlays the current immutable Hub generation on the independently cached native activity, strictly in RAM. A newly unknown or pruned ID is suppressed immediately even while the native cache is warm; no engine reader, inventory drain, historical expansion or native rescue of unknown truth.,
     # ]
     def activity(self) -> dict:
-        """Overlay Room-unknown precedence without changing cached native diagnostics or Send."""
-        return self._overlay_activity_unknown(self._activity_raw())
-
-    def _overlay_activity_unknown(self, result: dict) -> dict:
-        """Suppress unknown activity after the activity condition is released, never nesting the two locks.
-
-        Candidates not already marked unknown by the follower's Room inventory are verified read-only in one
-        batched Room.sessions_by_id call when multiple ids are active (or one Room.session call for a single id);
-        missing, unreadable or unknown answers are suppressed fail-closed."""
-        if not isinstance(result, dict) or result.get('status') != 'complete':
-            return result
-        candidate_ids = {sid for sid in (result.get('active') or ()) if isinstance(sid, str)} | {
-            row['id'] for row in (result.get('sessions') or ())
-            if isinstance(row, dict) and isinstance(row.get('id'), str)
-        }
-        if not candidate_ids:
-            return result
-        with self.lock:
-            unknown_ids = self._room_unknown
-        remaining = sorted(candidate_ids - unknown_ids)
-        if remaining:
-            room, extra = None, set()
-            try:
-                room = pane_room.open_room()
-                if room is not None:
-                    if len(remaining) > 1 and callable(getattr(room, 'sessions_by_id', None)):
-                        try:
-                            found = room.sessions_by_id(remaining)
-                        except pane_room.ROOM_READ_ERRORS:
-                            extra.update(remaining)
-                        else:
-                            if not isinstance(found, dict):
-                                extra.update(remaining)
-                            else:
-                                for sid in remaining:
-                                    data = found.get(sid)
-                                    if not isinstance(data, dict) or (data.get('state') or 'unknown') == 'unknown':
-                                        extra.add(sid)
-                    else:
-                        for sid in remaining:
-                            try:
-                                answer = room.session(sid, index_only=True)
-                                data = answer.get('data') if isinstance(answer, dict) else None
-                                if not isinstance(data, dict) or (data.get('state') or 'unknown') == 'unknown':
-                                    extra.add(sid)
-                            except pane_room.ROOM_READ_ERRORS:
-                                extra.add(sid)
-            finally:
-                pane_room.close_room(room)
-            if extra:
-                unknown_ids = unknown_ids | frozenset(extra)
-        if not unknown_ids:
-            return result
-        return {**result, 'active': [sid for sid in result.get('active', []) if sid not in unknown_ids],
-                'sessions': [row for row in result.get('sessions', [])
-                             if not (isinstance(row, dict) and row.get('id') in unknown_ids)]}
+        """Overlay current Hub truth even when the independent native cache is still warm."""
+        shot = _hub_snapshot(self.hub)
+        if not _snapshot_ready(shot):
+            return self._activity_failure(_hub_unavailable_reason(shot))
+        result = dict(self._activity_raw())
+        wanted = set(result.get("active") or ())
+        wanted.update(row.get("id") for row in result.get("sessions") or () if isinstance(row, dict))
+        wanted.update(result.get("projections") or ())
+        wanted.discard(None)
+        views = {sid: _plain(row) for sid, row in _snapshot_sessions(shot).items() if sid in wanted}
+        projected = project_turn_truth([{"id": sid} for sid in sorted(wanted)], views)
+        unknown = {row["id"] for row in projected if row.get("phase") == "unknown"}
+        result["active"] = [sid for sid in result.get("active") or () if sid not in unknown]
+        result["sessions"] = [row for row in result.get("sessions") or () if row.get("id") not in unknown]
+        result["projections"] = {row["id"]: {key: row[key] for key in
+            ("projected", "phase", "turn_live", "settled", "process_kept")} for row in projected}
+        return result
 
     def _activity_raw(self) -> dict:
         """Busy turns and owned running shells (idle owners included), single-flight cached ~1 s."""
@@ -1469,7 +1132,7 @@ class OpenCodePrograms:
                 "runningCalls": running_calls(sid, messages, True, newest_first=True)}
 
     # @beacon[
-    #   id=opc-pane@OpenCodePrograms._shell_list,
+    #   id=opc-pane@OpenCodeNativeObserver._shell_list,
     #   slice_labels=opc-pane,
     #   kind=ast,
     #   comment=Read one location's live /api/shell registry and retain only session-owned running shell identities commands and start times; no outputs/PIDs or completed launch-part guesses. Location read failure stays unknown rather than empty.,
@@ -1581,10 +1244,10 @@ class OpenCodePrograms:
         return {'sessions': list(sessions.values()), 'shellLocations': list(scopes.values())}
 
     # @beacon[
-    #   id=opc-pane@OpenCodePrograms._activity_read,
+    #   id=opc-pane@OpenCodeNativeObserver._activity_read,
     #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
-    #   comment=Join the fast native activity observation to index-only Room facts: reuse the follower's Room inventory map for quiet cached ids and query Room.sessions_by_id only for active, shell-owning or uncached ids so 1 s activity ticks never re-query thousands of idle sessions; on large inventories (>200 cached sessions) emit projections only for active, shell-owning, live, unknown, or recently-live (300 s) ids rather than thousands of historical settled sessions so idle and unknown transitions reach the sidebar in a bounded ~2 KB payload without a native fallback.,
+    #   comment=Join native activity to canonical Hub facts strictly in RAM: project active, shell-owning and canonical live or unknown IDs, without historical-inventory expansion or a size-dependent branch. Suppress every ID the Hub does not hold or marks unknown; native busy never replaces unknown truth.,
     # ]
     def _activity_read(self, limit: float) -> dict:
         deadline = time.monotonic() + limit
@@ -1595,48 +1258,40 @@ class OpenCodePrograms:
             live_ids = set(ids) | {r['id'] for r in activity['sessions']}
             now = float(self.clock())
             with self.lock:
-                cached_ids = [r['id'] for r in (self.cached[1].get('sessions', []) if self.cached else [])]
-                follower_views = self._room_by_id
-            if self.room is None and follower_views and len(cached_ids) > 200:
-                room_interesting = {
-                    sid for sid, item in follower_views.items()
-                    if isinstance(item, dict) and (
-                        item.get('turn_live') is True
-                        or item.get('phase') in session_card.LIVE_PHASES
-                        or (item.get('state') or 'unknown') == 'unknown'
-                    )
-                }
-                for sid in live_ids | room_interesting:
-                    self._activity_recent_live[sid] = now
-                cutoff = now - 300.0
-                self._activity_recent_live = {
-                    sid: ts for sid, ts in self._activity_recent_live.items() if ts >= cutoff
-                }
-                scope_ids = live_ids | room_interesting | set(self._activity_recent_live)
-                trimmed_scope = True
-            else:
-                scope_ids = live_ids | set(cached_ids)
-                trimmed_scope = False
-            wanted = sorted(scope_ids)
-            if self.room is not None or not follower_views:
-                try:
-                    views = self._room_envelopes(wanted)
-                except Exception:  # noqa: BLE001 — absent Room truth is projected unknown, never native busy
-                    views = {}
+                follower_views = dict(self._room_by_id)
+                unknown_ids = set(self._room_unknown)
+            with self.activity_cond:
+                previous = dict((self.activity_cached[1].get("projections") or {}) if self.activity_cached else {})
+            hub_ready = _snapshot_ready(_hub_snapshot(self.hub))
+            # Select activity evidence in RAM; historical idle rows need no per-tick projection.
+            interesting = {
+                sid for sid, item in follower_views.items()
+                if isinstance(item, dict) and (
+                    item.get('turn_live') is True
+                    or item.get('phase') in session_card.LIVE_PHASES
+                    or (item.get('state') or 'unknown') == 'unknown'
+                )
+            }
+            interesting.update(sid for sid, row in previous.items()
+                               if row.get("phase") != (follower_views.get(sid) or {}).get("phase"))
+            wanted = sorted(live_ids | interesting)
+            if self.room is not None:
+                views = self._room_envelopes(wanted)
             else:
                 views = {sid: follower_views[sid] for sid in wanted if sid in follower_views}
-                fresh_needed = wanted if trimmed_scope else sorted(live_ids | (set(wanted) - set(views)))
-                if fresh_needed:
-                    try:
-                        views.update(self._room_envelopes(fresh_needed))
-                    except Exception:  # noqa: BLE001 — absent Room truth stays unknown
-                        for sid in fresh_needed:
-                            views.pop(sid, None)
-            wanted = sorted(set(wanted) | {sid for sid in (views or {}) if sid.startswith('ses_')})
-            projections = project_turn_truth([{'id': sid} for sid in wanted], views or {})
+            if not hub_ready:
+                # No ready Hub snapshot: every candidate is unknown evidence, never native busy.
+                unknown_ids.update(wanted)
+            else:
+                unknown_ids.update(sid for sid in wanted if sid not in views)
+            projections = project_turn_truth([{'id': sid} for sid in wanted], views)
             return {"schemaVersion": 1, "backend": "opencode", "status": "complete",
-                    "observedAt": self.clock(), "active": ids,
-                    **activity, "projections": {r['id']: {key: r[key] for key in
+                    "observedAt": self.clock(),
+                    "active": [sid for sid in ids if sid not in unknown_ids],
+                    "sessions": [row for row in activity['sessions']
+                                 if not (isinstance(row, dict) and row.get('id') in unknown_ids)],
+                    "shellLocations": activity['shellLocations'],
+                    "projections": {r['id']: {key: r[key] for key in
                         ('projected', 'phase', 'turn_live', 'settled', 'process_kept')} for r in projections}}
         except Unavailable as error:
             return self._activity_failure(str(error))
@@ -1657,7 +1312,7 @@ class OpenCodePrograms:
             self.activity_cond.notify_all()
 
     # @beacon[
-    #   id=opc-pane@OpenCodePrograms.glance,
+    #   id=opc-pane@OpenCodeNativeObserver.glance,
     #   slice_labels=opc-pane,
     #   kind=ast,
     #   comment=GET /api/opencode/glance?id=ses_…: one OpenCode session's whole stored title without a character crop, busy/idle, outcome, model, cost, its last few text messages (glance_messages: text parts only, each clipped), its running or latest tool call (glance_call: the conversation row's own name, preview data and times) and every still-open call of the same newest-24 page (running_calls, with toolStatus disclosing an unreadable detail page), from one bounded page read server-side; other field limits stay unchanged, never a transcript or write.,
@@ -1753,7 +1408,7 @@ class OpenCodePrograms:
         return legacy
 
     # @beacon[
-    #   id=opc-pane@OpenCodePrograms.turns,
+    #   id=opc-pane@OpenCodeNativeObserver.turns,
     #   slice_labels=opc-pane,
     #   kind=ast,
     #   comment=GET /api/opencode/turns?id=ses_…: one OpenCode session's first and last OWN turn times for the sidebar row's times line and hover, from its own messages (user/assistant/synthetic; idle and switch markers skipped): for a labelled fork, the first turn is the oldest turn at/after its creation stamp (copied base history keeps its older stamps), else today's oldest stamp; the newest message's latest stamp for the last unless the tail is still copied history. Read once when the row is first drawn, cached 8 s; unknown stays null.,
@@ -1788,3 +1443,6 @@ class OpenCodePrograms:
             while len(self.turn_cache) > TURN_CACHE:
                 self.turn_cache.pop(next(iter(self.turn_cache)))
         return result
+
+
+OpenCodePrograms = OpenCodeNativeObserver  # the historical import name; one implementation, never a second observer

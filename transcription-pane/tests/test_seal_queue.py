@@ -1,6 +1,8 @@
-"""The seal queue and its route: a fake seal child, isolated Library stores, never the live pane or Workflowy."""
+"""The seal queue and its route: a fake seal child, isolated Library stores, never the live pane or Workflowy.
+
+The route fixture runs a real App Room Hub over the private migrated engine store the queue and the
+seal records write, so a POST's committed rows are verified through the Hub's refreshed publication."""
 import scratch_settings  # noqa: F401  (a scratch Library before any project import)
-from dataclasses import replace
 import contextlib
 import http.client
 from http.server import ThreadingHTTPServer
@@ -17,10 +19,13 @@ import time
 import unittest
 from unittest import mock
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
-import oc_seal_ledger
 import seal_queue
+from app_room_hub import AppRoomHub, set_hub
+from engine.meta import index as meta_index
 from engine.prog import ProgRecords, ensure as ensure_prog
 from engine.store import Store
 from oc_history_settings import load
@@ -28,6 +33,7 @@ from oc_pins import SessionPins
 from program_cards import ProgramCards
 from seal_queue import SealQueue, SealScan, RETRY_AFTER, NOTES_EVERY
 from universe import UniverseEvidence
+from _mark_store_fixture import scenario
 
 
 def reply(core, ok=True, cls=None, placement='root', message=None):
@@ -647,17 +653,24 @@ class ChildLifecycle(unittest.TestCase):
 class Route(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        settings = replace(load(), library_dir=str(Path(self.temp.name) / 'library'),
-                           lock_dir=str(Path(self.temp.name) / 'locks'))
+        self.monkey = pytest.MonkeyPatch()
+        self.addCleanup(self.monkey.undo)
+        self.engine_path, settings = scenario(Path(self.temp.name), self.monkey)
         self.pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars'), clock=lambda: 1234.5)
         self.cards = ProgramCards(settings.mark_path('cards'), settings.mark_lock('cards'))
         self.ledger = {}
         self.child = FakeChild()
+        # The queue's injected store is the same private engine file the real Hub reads, so a POST's committed
+        # rows are what the refreshed Hub publication answers.
         self.store = Store.open()
         ensure_prog(self.store)
         ProgRecords(self.store).mark_migrated()
+        meta_index.ensure(self.store)
         self.queue = SealQueue(store=self.store, runner=self.child, gap=0)
         self.room = {}
+        self.hub = AppRoomHub(self.engine_path, cards=self.cards, interval=3600)
+        set_hub(self.hub)
+        self.assertTrue(self.hub._lap().status == 'ready', self.hub.snapshot().reasons)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.session_pins = self.pins
         self.httpd.program_cards = self.cards
@@ -667,8 +680,6 @@ class Route(unittest.TestCase):
             {'as_of': 77, 'programs': [{'core': 'ARCH01', 'archived': True}]}), ''))
         self.httpd.program_card_snapshot = server.pane_program_cards.SnapshotBuilder(
             self.cards, self.pins, self.httpd.session_universe, interval=3600, programs=lambda: self.room,
-            pauses=lambda cores: server.pane_program_cards.pauses(
-                self.httpd, self.cards, self.pins, self.httpd.session_universe),
             seals=lambda: server.pane_program_cards.seal_block(self.httpd)).start()
         self.httpd.program_card_snapshot.refresh(wait=True)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -678,11 +689,14 @@ class Route(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
         self.httpd.program_card_snapshot.close()
+        self.hub.stop()
         self.store.close()
         self.temp.cleanup()
 
     def request(self, route, method='GET', data=None, headers=None):
         if route.split('?', 1)[0] == '/api/program-cards':
+            # Direct worker runs and seal-record writes commit outside the route: publish them, then rebuild.
+            self.assertTrue(self.hub._lap().status == 'ready', self.hub.snapshot().reasons)
             self.httpd.program_card_snapshot.refresh(wait=True)
         conn = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=5)
         body = None if data is None else json.dumps(data)
@@ -696,7 +710,11 @@ class Route(unittest.TestCase):
             'items': [{'core': 'LIVE01', 'outcome': 'auto'}, {'core': 'ARCH01', 'outcome': 'stopped'}]})
         assert status == 200 and [e['core'] for e in answer['queued']] == ['LIVE01', 'ARCH01']
         assert [e['state'] for e in answer['queue']['entries']] == ['queued', 'queued']
+        # The answer is the refreshed Hub publication over rows this POST actually committed.
+        assert [(e['core'], e['state']) for e in ProgRecords(self.store).seal_queue_status(self.store)['entries']] == [
+            ('LIVE01', 'queued'), ('ARCH01', 'queued')]
         assert self.queue.run_one()['state'] == 'done' and self.child.calls[0][3] == 'LIVE01'
+        assert [e['state'] for e in ProgRecords(self.store).seal_queue_status(self.store)['entries']] == ['done', 'queued']
         status, cards = self.request('/api/program-cards')
         assert status == 200 and [e['state'] for e in cards['seals']['queue']['entries']] == ['done', 'queued']
         assert 'LIVE01' not in cards['seals']['sealed']   # the fake child writes no index line
@@ -719,20 +737,17 @@ class Route(unittest.TestCase):
         assert status == 403
 
     def test_cards_answer_names_sealed_and_reopened_and_projects_the_outcome(self):
-        oc_seal_ledger.append('STOP01', 5, '[ap:SEAL01]', 'oc_seal', via='app:phone', outcome='stopped')
-        oc_seal_ledger.append('REOP01', 5, '[ap:SEAL02]', 'oc_seal')
-        oc_seal_ledger.append('REOP01', 5, '[ap:SEAL02]', 'oc_seal', state='reopened')
-        # P4's O(1) seal witness reads prog_records, the records surface P3 will write; mirror the same transitions so
-        # the SQLite witness moves on P1+P4 alone. The presentation rows below still come from the base JSONL ledger.
+        # The Hub's seals_latest is ProgRecords' own record, the one production seal store; no JSONL ledger.
         records = ProgRecords(self.store)
         records.record_seal_entry('[ap:STOP01]', sealed_at_ms=5, seal_ap='[ap:SEAL01]', by='oc_seal',
                                   via='app:phone', outcome='stopped')
         records.record_seal_entry('[ap:REOP01]', sealed_at_ms=5, seal_ap='[ap:SEAL02]', by='oc_seal')
         records.record_seal_entry('[ap:REOP01]', sealed_at_ms=5, seal_ap='[ap:SEAL02]', by='oc_seal',
                                   state='reopened')
+        # The evidence ledger the injected program answer reads is the same real record the Hub publishes.
+        self.ledger.update(ProgRecords.seals_latest(self.store))
         # Program Core's lifecycle is the one source of a card row's sealed state (W1-F2); name it here.
         self.room['STOP01'] = {'lifecycle': {'sealed': 'stopped'}}
-        self.ledger.update(oc_seal_ledger.read())
         self.pins.set('program:STOP01')
         status, cards = self.request('/api/program-cards')
         assert status == 200
@@ -750,6 +765,9 @@ class Route(unittest.TestCase):
                 'items': [{'core': 'REL001'}, {'core': 'REL002'}]})
             assert status == 200 and [e['action'] for e in answer['queued']] == [action, action]
             assert answer['queued'][0]['batch'] == answer['queued'][1]['batch']
+            assert [(e['core'], e['action'], e['state'])
+                    for e in ProgRecords(self.store).seal_queue_status(self.store)['entries'][-2:]] == [
+                ('REL001', action, 'queued'), ('REL002', action, 'queued')]
             assert self.queue.run_one()['state'] == 'done'
             status, cards = self.request('/api/program-cards')
             assert status == 200 and cards['seals']['queue']['entries'][-2]['action'] == action
