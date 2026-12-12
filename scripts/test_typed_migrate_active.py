@@ -37,6 +37,39 @@ def test_a_live_running_program_and_sample_swarm_stay_active(monkeypatch):
                                         "name": BANNER}) is True
 
 
+def _fake_proc(tmp_path, argv):
+    import os
+    pid = tmp_path / "proc" / "424242"
+    pid.mkdir(parents=True)
+    (pid / "status").write_text(f"Name:\tx\nUid:\t{os.getuid()}\t{os.getuid()}\n", encoding="utf-8")
+    (pid / "cmdline").write_bytes(b"\0".join(part.encode() for part in argv) + b"\0")
+    return tmp_path / "proc"
+
+
+def _hidden_cwd(monkeypatch):
+    real = typed_migrate.os.readlink
+
+    def readlink(path, *args, **kwargs):
+        if str(path).endswith("/cwd"):
+            raise PermissionError(13, "Permission denied")
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(typed_migrate.os, "readlink", readlink)
+
+
+def test_a_non_dumpable_non_writer_with_a_hidden_cwd_does_not_block_the_cutover(monkeypatch, tmp_path):
+    proc = _fake_proc(tmp_path, ["/usr/lib/systemd/systemd", "--user"])
+    _hidden_cwd(monkeypatch)
+    assert typed_migrate.active_old_writers(proc, required_ancestor="a" * 40, repo=tmp_path) == []
+
+
+def test_a_hidden_cwd_on_a_manager_app_still_fails_closed(monkeypatch, tmp_path):
+    import pytest
+    proc = _fake_proc(tmp_path, ["python3", "/x/transcription-pane/server.py"])
+    _hidden_cwd(monkeypatch)
+    with pytest.raises(typed_migrate.TypedMigrationOldWriterActive):
+        typed_migrate.active_old_writers(proc, required_ancestor="a" * 40, repo=tmp_path)
+
+
 def test_a_banner_mentioned_mid_title_is_not_an_archive(monkeypatch):
     _patch(monkeypatch)
     row = {"handle": "[ap:CCCCCC]", "status": "running", "name": "Fix the ⚠️⚠️⚠️ ARCHIVED NODE banner"}

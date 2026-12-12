@@ -285,7 +285,14 @@ def active_old_writers(proc_root: str | Path = "/proc", required_ancestor: str |
                     continue
             argv = [part.decode("utf-8", "replace")
                     for part in (entry / "cmdline").read_bytes().split(b"\0") if part]
-            cwd = os.readlink(entry / "cwd")
+            try:
+                cwd = os.readlink(entry / "cwd")
+            except PermissionError:
+                # A non-dumpable process (systemd --user) hides its cwd. Only the Manager App stage reads cwd:
+                # an argv naming no server.py cannot be that stage, so the other four stages decide it from argv.
+                if any(os.path.basename(token) == "server.py" for token in argv):
+                    raise
+                cwd = ""
         except (FileNotFoundError, ProcessLookupError, NotADirectoryError, OSError) as error:
             if isinstance(error, PermissionError):
                 raise TypedMigrationOldWriterActive(
