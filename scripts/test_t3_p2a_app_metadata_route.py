@@ -307,11 +307,33 @@ const injected = {
 function makeEnv(metaPayload) {
   const requests = [];
   const sandbox = {
-    console, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams,
-    fetch: async (url, init = {}) => {
-      requests.push({url: String(url), method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null});
-      return {ok: true, status: 200, text: async () => JSON.stringify({schemaVersion: 1, revision: '1', entries: {}, reads: {}, stars: {}, notes: {}, noted: {}})};
-    },
+    console, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams, JSON,
+    fetch: (() => {
+      const documents = new Map();
+      return async (url, init = {}) => {
+        requests.push({url: String(url), method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null});
+        const kind = new URL(String(url), 'http://test.local').pathname.split('/').pop();
+        if (!documents.has(kind)) documents.set(kind, {revision: 0, entries: {}});
+        const document = documents.get(kind);
+        if (init.method === 'POST') {
+          const {schemaVersion, key, ...value} = requests.at(-1).body;
+          const changes = kind === 'item-favorites' ? {[key]: value} : requests.at(-1).body.set;
+          for (const [entryKey, entry] of Object.entries(changes)) {
+            if (entry === null) delete document.entries[entryKey];
+            else if (kind === 'item-tags' && ('add' in entry || 'remove' in entry)) {
+              const tags = new Set(document.entries[entryKey]?.tags || []);
+              for (const tag of entry.remove || []) tags.delete(tag);
+              for (const tag of entry.add || []) tags.add(tag);
+              if (tags.size) document.entries[entryKey] = {tags: [...tags]};
+              else delete document.entries[entryKey];
+            } else document.entries[entryKey] = {...document.entries[entryKey], ...entry};
+          }
+          document.revision++;
+        }
+        const reply = JSON.stringify({schemaVersion: 1, revision: String(document.revision), entries: document.entries, reads: {}, stars: {}, notes: {}, noted: {}});
+        return {ok: true, status: 200, text: async () => reply};
+      };
+    })(),
   };
   sandbox.globalThis = sandbox;
   sandbox.window = sandbox;
