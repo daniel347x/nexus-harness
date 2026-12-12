@@ -1,20 +1,22 @@
 """🎛️ 📥 Standing agents in the Manager App: the allocator's and the inbox's health, and the inbox's history.
 
-    GET /api/standing-agents[?refresh=1]                      every held role's reading from Room.health/Room.holder
+    GET /api/standing-agents[?refresh=1]                      every held role's reading from the App Room Hub's health snapshot
     GET /api/standing-agents/inbox-log?since=24h|7d|all[&refresh=1]   the inbox's history: `inbox_agent log --json`
 
-server.Handler._standing_agents_route → StandingAgents.status() / .inbox_log(since). Status reads Room.health's
-per-role reading and Room.holder's tenure (the one standing source, W1-F1) — status, session, page, title, reason,
-the wake and batch times — in the shape the page reads; the inbox's history is the one `bash scripts/oc.sh inbox_agent
-log --json --since …` child, in its own process group on a worker thread. The roles are the held roles declared by
-config/standing_roles.toml (`usage_db_sources.standing_roles`), never a hardcoded pair: a new standing role appears
-with no code edit. Nothing here is a second store of program or conversation truth. A reading answers again for
-STATUS_SECONDS (a log window for LOG_SECONDS), so the desktop and the phone polling together start one child; identical
-reads in flight share it; refresh=1 reads again. A child silent for CHILD_SECONDS is stopped with its group and answered
-as unavailable. The browser names no flag, path or command: only `since`, one of three fixed windows.
+server.Handler._standing_agents_route → StandingAgents.status() / .inbox_log(since). Status reads the App Room Hub's
+cached health_snapshot — Room.health's per-role reading and Room.holder's tenure (the one standing source, W1-F1) —
+status, session, page, title, reason, the wake and batch times — in the shape the page reads; the inbox's history is
+the one `bash scripts/oc.sh inbox_agent log --json --since …` child, in its own process group on a worker thread. The
+roles are the held roles declared by config/standing_roles.toml (`usage_db_sources.standing_roles`), never a hardcoded
+pair: a new standing role appears with no code edit. Nothing here is a second store of program or conversation truth.
+A reading answers again for STATUS_SECONDS (a log window for LOG_SECONDS), so the desktop and the phone polling together
+start one child; identical reads in flight share it; refresh=1 reads again. A child silent for CHILD_SECONDS is stopped
+with its group and answered as unavailable. The browser names no flag, path or command: only `since`, one of three fixed
+windows.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
@@ -54,46 +56,55 @@ def _utc(value):
     return datetime.fromtimestamp(float(value), tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
 
 
-def room_status(roles=None):
-    """Every declared role's reading from Room.health and Room.holder — the one standing source.
+def _holder_data(value):
+    """One Hub standing entry as the holder's data payload (a {data: …} envelope is unwrapped)."""
+    if isinstance(value, Mapping) and 'number' not in value and isinstance(value.get('data'), Mapping):
+        return value['data']
+    return value if isinstance(value, Mapping) else {}
 
-    The status word, holder identity, page, reason, holder existence/resumability and the wake/batch
-    times all come from Room (W1-F1); no parallel ``standing health`` CLI result is read for status.
-    Raises when Room cannot answer, so the route reports unavailable rather than inventing a role."""
-    import pane_room
-    room = pane_room.open_room()
-    if room is None:
+
+# @beacon[
+#   id=opc-pane@standing_agents.room_status,
+#   slice_labels=opc-pane,opc-allocator-agent,
+#   kind=ast,
+#   comment=Every declared role's reading from the App Room Hub's health_snapshot in RAM: the cached Room.health role reading and the per-role holder tenure (number, session, page, backend, phase) with zero request-thread Store.reader()/Room.holder opens and zero idle SQLite polls; an unavailable Hub raises, so the route reports unavailable rather than inventing a role.,
+# ]
+def room_status(roles=None, *, snapshot=None):
+    """Every declared role's reading from the App Room Hub's health snapshot — the one standing source.
+
+    The status word, holder identity, page, reason, holder existence/resumability and the wake/batch times all
+    come from the Hub's cached Room.health + Room.holder projection (W1-F1); no parallel ``standing health`` CLI
+    result is read for status. Raises when the Hub cannot answer, so the route reports unavailable rather than
+    inventing a role. A test may hand a focused snapshot in."""
+    from app_room_hub import get_hub
+    declared = tuple(roles) if roles is not None else tuple(sorted(standing_roles()))
+    reading = snapshot if snapshot is not None else get_hub().health_snapshot(max_age=5.0)
+    if not isinstance(reading, Mapping):
         raise RuntimeError('Room store unavailable')
-    try:
-        health = (room.health() or {}).get('data') or {}
-        declared = tuple(roles) if roles is not None else tuple(sorted(standing_roles()))
-        known = health.get('roles') if isinstance(health.get('roles'), dict) else {}
-        out = {}
-        for name in declared:
-            reading = known.get(name) if isinstance(known.get(name), dict) else {}
-            try:
-                holder = (room.holder(f'role:{name}') or {}).get('data') or {}
-            except Exception:  # noqa: BLE001 — one unread holder is an unknown role, never a failed page
-                holder = {}
-            facts = reading.get('facts') if isinstance(reading.get('facts'), dict) else {}
-            number = holder.get('number')
-            state = reading.get('state')
-            out[name] = {
-                'status': state if state in WORDS else 'unknown',
-                'session': holder.get('session'), 'page': holder.get('page'),
-                'title': f'{name.title()}-{number:03d}' if isinstance(number, int) else None,
-                'agent': None, 'reason': reading.get('reason'),
-                'last_wake_at': _utc(facts.get('last_done_at')),
-                'next_wake_at': _utc(facts.get('next_due_at')),
-                'due_at': _utc(facts.get('due_at')),
-                'host': holder.get('backend') or None,
-                'open': facts.get('open'), 'unhandled': facts.get('unhandled'), 'out': facts.get('out'),
-                'holder_exists': reading.get('holder_exists'),
-                'resumable_holder': reading.get('resumable_holder'),
-                'backend': holder.get('backend'), 'phase': holder.get('phase')}
-        return out
-    finally:
-        pane_room.close_room(room)
+    health = (reading.get('health') or {}).get('data') or {}
+    standing = reading.get('standing') if isinstance(reading.get('standing'), Mapping) else {}
+    known = health.get('roles') if isinstance(health.get('roles'), Mapping) else {}
+    out = {}
+    for name in declared:
+        role = known.get(name) if isinstance(known.get(name), Mapping) else {}
+        holder = _holder_data(standing.get(name))
+        facts = role.get('facts') if isinstance(role.get('facts'), Mapping) else {}
+        number = holder.get('number')
+        state = role.get('state')
+        out[name] = {
+            'status': state if state in WORDS else 'unknown',
+            'session': holder.get('session'), 'page': holder.get('page'),
+            'title': f'{name.title()}-{number:03d}' if isinstance(number, int) else None,
+            'agent': None, 'reason': role.get('reason'),
+            'last_wake_at': _utc(facts.get('last_done_at')),
+            'next_wake_at': _utc(facts.get('next_due_at')),
+            'due_at': _utc(facts.get('due_at')),
+            'host': holder.get('backend') or None,
+            'open': facts.get('open'), 'unhandled': facts.get('unhandled'), 'out': facts.get('out'),
+            'holder_exists': role.get('holder_exists'),
+            'resumable_holder': role.get('resumable_holder'),
+            'backend': holder.get('backend'), 'phase': holder.get('phase')}
+    return out
 
 
 class StandingError(Exception):
@@ -142,7 +153,7 @@ class _Job:
 #   id=opc-pane@StandingAgents,
 #   slice_labels=opc-pane,opc-allocator-agent,
 #   kind=ast,
-#   comment=GET /api/standing-agents and /api/standing-agents/inbox-log's owner: every held role (config/standing_roles.toml via usage_db_sources.standing_roles, never a hardcoded pair) read from Room.health's role reading and Room.holder's tenure — the one standing source and its page/wake/batch facts, no parallel standing-health CLI result — and the inbox's `oc.sh inbox_agent log --json --since 24h|7d|0`, an own-process-group child on a worker thread, stopped after 60 s. Status is reused 15 s and a usable log window 10 s (refresh skips it), identical reads in flight share it, Room unreadable answers 502 unavailable rather than a guessed role, and nothing is stored.,
+#   comment=GET /api/standing-agents and /api/standing-agents/inbox-log's owner: every held role (config/standing_roles.toml via usage_db_sources.standing_roles, never a hardcoded pair) read from the App Room Hub's health_snapshot in RAM — Room.health's role reading and Room.holder's tenure, the one standing source and its page/wake/batch facts, no parallel standing-health CLI result and no request-thread reader — and the inbox's `oc.sh inbox_agent log --json --since 24h|7d|0`, an own-process-group child on a worker thread, stopped after 60 s. Status is reused 15 s and a usable log window 10 s (refresh skips it), identical reads in flight share it, an unavailable Hub answers 502 unavailable rather than a guessed role, and nothing is stored.,
 # ]
 class StandingAgents:
     def __init__(self, *, runner=None, clock=time.time, start=None, oc_sh=OC_SH, cwd=REPO,
@@ -209,11 +220,11 @@ class StandingAgents:
             job.done.set()
 
     def _read_status(self):
-        """Every declared role's reading from Room.health/Room.holder; no parallel standing-health child."""
+        """Every declared role's reading from the Hub's health snapshot; no parallel standing-health child."""
         read_at = int(self.clock() * 1000)
         try:
             readings = self.room(self.roles)
-        except Exception as error:  # noqa: BLE001 — Room unreadable: answered as unavailable, never guessed
+        except Exception as error:  # noqa: BLE001 — Hub unreadable: answered as unavailable, never guessed
             return 502, {'schemaVersion': SCHEMA, 'ok': False,
                          'error': f'Room could not answer the standing roles: {error}'}
         agents = {name: {'ok': True, 'readAt': read_at, 'status': reading}

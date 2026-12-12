@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 import oc_backend as B
+import agent_catalog
 from oc_backend import SeatError
 
 NOW = 1_800_000_000
@@ -29,7 +30,7 @@ def test_anthropic_routes_to_claude_everything_else_to_opencode():
     assert B.backend_for({"providerID": "openai", "id": "gpt-6.1-sol"}, settings=s) == "opencode"
     with pytest.raises(SeatError, match="no `model:` line"):
         B.backend_for("conductor", settings=s)
-    with pytest.raises(SeatError, match="no agent file"):
+    with pytest.raises(SeatError, match="no registered agent"):
         B.backend_for("no-such-agent-xyz", settings=s)
     with pytest.raises(SeatError, match="not an agent name"):
         B.backend_for("..passwd", settings=s)
@@ -46,7 +47,8 @@ def test_host_only_neon_alias_does_not_install_a_provider_or_change_existing_rou
     choice = B.native_quick_worker(alias)
     assert (choice["model"], choice["effort"]) == ("gemini-4-neon", effort)
     assert choice["launch"] == ["quick", "conductor"]
-    assert not (B.AGENT_DIR / f"{alias}.md").exists()
+    spec = agent_catalog.require_agent(alias)
+    assert spec.backend == "antigravity" and not spec.install_in_opencode
     assert choice == {**B.native_quick_worker("quick-neon-xhigh"), "effort": effort}
     assert B.backend_for("google/gemini-4-neon") == "opencode"
     assert B.backend_for("openrouter/google/gemini-4-neon") == "opencode"
@@ -144,20 +146,51 @@ def test_global_switch_is_loud_env_wins_and_bad_values_refuse(capsys):
 
 
 def test_claude_only_marker_refuses_the_switch_and_opencode_marker_pins(tmp_path, monkeypatch):
-    monkeypatch.setattr(B, "AGENT_DIR", tmp_path)
-    (tmp_path / "quick-opus55-high.md").write_text(
-        "---\ndescription: 'x'\nmodel: anthropic/claude-opus-5-5#high\nbackend: claude-code\n---\nbody\n")
-    (tmp_path / "opus55-api.md").write_text("---\nmodel: anthropic/claude-opus-5-5#high\nbackend: opencode\n---\n")
-    (tmp_path / "wrong.md").write_text("---\nmodel: openai/gpt-6.1-sol#high\nbackend: claude-code\n---\n")
-    (tmp_path / "bodyonly.md").write_text("---\ndescription: x\n---\nmodel: anthropic/claude-opus-5-5#high\n")
+    catalog = tmp_path / "agents.toml"
+    raw = agent_catalog.DEFAULT_PATH.read_text(encoding="utf-8")
+    raw += """
+[agents.opus55-api]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+model = "anthropic/claude-opus-5-5"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "Explicit OpenCode backend pin"
+
+[agents.bodyonly]
+mode = "subagent"
+backend = "opencode"
+install_in_opencode = true
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "No catalog model"
+"""
+    catalog.write_text(raw, encoding="utf-8")
+    monkeypatch.setattr(agent_catalog, "DEFAULT_PATH", catalog)
     assert B.backend_for("quick-opus55-high", settings=S()) == "claude"
     with pytest.raises(SeatError, match="exists only in Claude Code"):
         B.backend_for("quick-opus55-high", settings=S(OC_CLAUDE_BACKEND="opencode"))
     assert B.backend_for("opus55-api", settings=S()) == "opencode"
-    with pytest.raises(SeatError, match="not anthropic"):
-        B.backend_for("wrong", settings=S())
-    with pytest.raises(SeatError, match="no `model:` line"):    # only the front matter counts
+    with pytest.raises(SeatError, match="no `model:` line"):    # only the catalog counts
         B.backend_for("bodyonly", settings=S())
+    catalog.write_text(raw + """
+[agents.wrong]
+mode = "subagent"
+backend = "claude-code"
+install_in_opencode = false
+model = "openai/gpt-6.1-sol"
+effort = "high"
+permission_profile = "worker"
+body_template = "quick_worker"
+status = "active"
+description = "Invalid Claude backend model"
+""", encoding="utf-8")
+    with pytest.raises(agent_catalog.InvalidAgentCatalogError, match="anthropic/"):
+        B.backend_for("wrong", settings=S())
 
 
 def test_launch_choice_precedence_conflicts_and_host_admission():
@@ -570,9 +603,7 @@ def test_start_lock_serializes_and_reports(tmp_path):
 
 def test_preflight_claude_route_uses_typed_error_not_message_text(tmp_path, monkeypatch):
     import oc_preflight as P
-    monkeypatch.setattr(B, "AGENT_DIR", tmp_path)
-    (tmp_path / "quick-opus55-high.md").write_text(
-        "---\nmodel: anthropic/claude-opus-5-5#high\nbackend: claude-code\n---\n")
+    assert agent_catalog.require_agent("quick-opus55-high").backend == "claude-code"
     with pytest.raises(B.ClaudeOnlyBackendError) as e:
         B.backend_for("quick-opus55-high", settings=S(OC_CLAUDE_BACKEND="opencode"))
     assert e.value.code == "claude_only_backend" and e.value.backend == "claude"

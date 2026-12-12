@@ -82,7 +82,8 @@ def test_unknown_provider_needs_a_definition(tmp_path):
 
 
 def test_real_proxy_routes_parse_without_importing_the_proxy():
-    routes = check._proxy_routes()
+    import transport_routes as tr
+    routes = {row["route_id"]: row["upstream_base"] for row in tr.load_routes()["routes"]}
     assert routes["zai"] == "https://api.z.ai" and routes["kimi"] == "https://api.kimi.ai"
 
 

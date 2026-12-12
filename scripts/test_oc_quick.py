@@ -48,7 +48,7 @@ def registry_from_note(note, history=None):
     return interface, list(interface.get("sessions") or [])
 import mark_files
 
-import build_manager_quick_agent as manager_quick  # noqa: E402
+import agent_catalog  # noqa: E402
 from oc_client import parse_model_ref  # noqa: E402
 
 AUTH = "Dan, Manager-Session-163, 2026-10-10 — 'go ahead, and don't overbuild it'"
@@ -1169,16 +1169,17 @@ class ModelSelection(unittest.TestCase):
             pol, _ = oc_common.quick_policy(note(route=route, worker=worker))
             self.assertEqual(pol["worker"], "quick-sol61-max")
 
-    def test_manager_direct_generator_pins_fast_xhigh_and_keeps_override_syntax(self):
-        self.assertIn("model: openai/gpt-6.1-sol-fast#xhigh\n", manager_quick.HEADER)
-        self.assertIn("model openai/gpt-6.1-sol#medium", manager_quick.HEADER)
+    def test_manager_direct_agent_pins_fast_xhigh_and_keeps_override_syntax(self):
+        rendered = agent_catalog.render_opencode_agent_md("manager-quick").decode("utf-8")
+        self.assertIn("model: openai/gpt-6.1-sol-fast#xhigh\n", rendered)
+        self.assertIn("model openai/gpt-6.1-sol#medium", rendered)
         for spec in ("openai/gpt-6.1-sol#medium", "openai/gpt-6.1-sol-fast#max"):
             ref = parse_model_ref(spec)
             self.assertEqual(ref["providerID"], "openai")
             self.assertIn(ref["variant"], oc_seat.VARIANTS)
-        generated = (oc_seat.REPO / "agents/agent/manager-quick.md").read_text(encoding="utf-8")
-        self.assertEqual(generated, manager_quick.HEADER + manager_quick.PREAMBLE +
-                         manager_quick.SOURCE.read_text(encoding="utf-8"))
+        body, _, _ = agent_catalog.agent_body_text("manager-quick")
+        self.assertTrue(rendered.endswith(body))
+        self.assertEqual(rendered, agent_catalog.render_opencode_agent_md("manager-quick").decode("utf-8"))
 
     def test_fast_ceiling_and_profile_do_not_fall_back(self):
         cfg = json.loads((oc_seat.REPO / "config/opencode.json").read_text())
@@ -1193,6 +1194,13 @@ class ModelSelection(unittest.TestCase):
 
 class RuntimeAdmission(unittest.TestCase):
     def setUp(self):
+        quick_home = tempfile.TemporaryDirectory()
+        self.addCleanup(quick_home.cleanup)
+        quick_dir = Path(quick_home.name)
+        (quick_dir / "AGENTS.md").write_text("Offline quick-worker doctrine.\n", encoding="utf-8")
+        doctrine = patch.object(oc_seat, "QUICK_DIR", quick_dir)
+        doctrine.start()
+        self.addCleanup(doctrine.stop)
         numbering = patch.object(oc_seat, "SocketRunNumber", return_value=None)  # no cosmetic live history reads
         numbering.start()
         self.addCleanup(numbering.stop)

@@ -1,13 +1,15 @@
 """Visual-only 📌 pins in the engine's mark tables, independent of ★.
 
 Showcase writes `mark_marks(kind='showcase')` through MarkStore and never touches `SessionPins.set`/`_write`,
-never creates a `kind='star'` row, and never reads stars, cards, Workflowy or program records. The Library
-path and lock a caller may still pass are accepted and ignored.
+never creates a `kind='star'` row, and never reads stars, cards, Workflowy or program records. Reads answer from
+the process `AppRoomHub`'s RAM projection of the showcase document. The Library path and lock a caller may still
+pass are accepted and ignored.
 """
 from __future__ import annotations
 
 import time
 
+import hub_mark_projection
 import mark_document
 from oc_pins import SessionPins
 
@@ -16,7 +18,7 @@ from oc_pins import SessionPins
 #   id=opc-pane@Showcase,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Visual-only 📌 pins held in the engine store as mark_marks(kind='showcase') with no retention and no star: set/unset, one promised batch and a revisioned snapshot go straight through MarkStore. Never calls SessionPins.set/_write and never touches the Library showcase file.,
+#   comment=Visual-only 📌 pins held in the engine store as mark_marks(kind='showcase') with no retention and no star: set/unset and one promised batch write through MarkStore, while every read and the revisioned snapshot answer from the AppRoomHub's frozen RAM snapshot. Never calls SessionPins.set/_write and never touches the Library showcase file.,
 # ]
 class Showcase:
     """Independent {schemaVersion: 1, showcase: {key: {pinned_at}}}; no retention."""
@@ -43,23 +45,20 @@ class Showcase:
         return {to_wire(row.subject): {'pinned_at': row.set_at} for row in marks.list_marks('showcase')}
 
     def get(self, key):
+        from engine.mark.addresses import to_wire
         subject = self._subject(key)
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            row = marks.get_mark(subject, self.kind)
-        return {'pinned_at': row.set_at} if row is not None else None
+        entry = hub_mark_projection.mark_snapshot('showcase')[1].get(to_wire(subject))
+        return dict(entry) if entry is not None else None
 
     def all(self):
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            return self._entries(marks)
+        return hub_mark_projection.mark_snapshot('showcase')[1]
 
     def snapshot(self, *, rev=None, uncached=False):
-        """Entries, state and the store's own revision captured in one read, as a marks GET needs."""
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            revision = marks.revision(self.rev_kind)
-            if not uncached and rev is not None and rev == revision:
-                return {'state': 'ok', 'pins': None, 'path': '', 'detail': '', 'revision': revision, 'unchanged': True}
-            return {'state': 'ok', 'pins': self._entries(marks), 'path': '', 'detail': '',
-                    'revision': revision}
+        """Entries, state and the Hub projection's own revision, as a marks GET needs."""
+        revision, entries, _data = hub_mark_projection.mark_snapshot('showcase')
+        if not uncached and rev is not None and rev == revision:
+            return {'state': 'ok', 'pins': None, 'path': '', 'detail': '', 'revision': revision, 'unchanged': True}
+        return {'state': 'ok', 'pins': entries, 'path': '', 'detail': '', 'revision': revision}
 
     def _set_change(self, key, pinned):
         """The per-key mutation behind set(): applies to the in-batch pins dict, holding no lock itself."""

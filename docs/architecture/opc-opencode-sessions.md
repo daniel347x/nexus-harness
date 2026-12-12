@@ -178,6 +178,11 @@ without a deadline. A new listener alone does not prove predecessor exit,
 native catch-up or reclaimed RAM. See
 [server-lifecycle.md](../server-lifecycle.md) and
 [opc-runtime-code.md](opc-runtime-code.md) for replacement details.
+The proxy's route, retry-budget and refusal policy lives in
+`config/transport_routes.json` (`transport-routes/1`) and its wire contract in
+`config/proxy_wire_contract.json` (`proxy-wire-contract/1`), both read through
+`scripts/transport_routes.py` and, for the plugins, `plugins/companion-schema.ts`;
+see [opc-proxy-plugins.md](opc-proxy-plugins.md).
 
 OpenCode restart preserves the persistent conversation store. Native execution
 claims survive shutdown/crash and managed boot can resume suspended turns with

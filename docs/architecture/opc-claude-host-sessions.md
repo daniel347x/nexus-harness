@@ -52,9 +52,13 @@ The conversation owner lock is inherited by the native child; a PID witness
 includes PID, process start ticks and boot ID (`host.witness`, `owner_lock`).
 One matching PID alone is not proof of a usable writer.
 
-Fresh composition uses `manager.compose_manager_prompt`,
+Fresh composition is single-sourced: `manager.compose_manager_prompt`,
 `seat_prompt.compose_quick_worker_prompt`, `compose_cast_worker_prompt`,
-`compose_conductor_prompt` and `quick_agent.manager_quick_definition`.
+`compose_conductor_prompt` and `quick_agent.manager_quick_definition` are thin
+callers of `prompt_composer.compose` over `config/prompt_slots.toml` and
+`agents/prompts/**` (the declared `claude_*` profiles), with no caller-side prose
+adaptation. See [opc-agents-prompts.md](opc-agents-prompts.md) for the
+three-runtime slot assembly.
 Stored resumes preserve primary prompt/settings sources and permit URL-only
 Workflowy endpoint migration; Manager resumes regenerate their private
 `agents.json`. Worker forks retain base agent bytes and request environment.

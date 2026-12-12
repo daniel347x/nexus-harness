@@ -24,6 +24,7 @@ from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session
                      render_items, run_ended, send, set_model, tok, warm)
 from oc_client import (OpenCodeError, confirm_prompt, new_message_id, oc_get, oc_inbox, oc_models,  # noqa: E402
                        oc_recent_messages, prompt_evidence)
+import agent_catalog  # noqa: E402 — the one config/agents.toml reader for agent identity
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the cc- router, exit codes
 import oc_kimi_seats  # noqa: E402 — the Kimi Code count and shared launch admission
 import gpt62_launch_guard  # noqa: E402 — Dan's model ruling, applied only to new sessions
@@ -213,26 +214,28 @@ def unknown_base(bid: str | None) -> SystemExit:
 
 # ------------------------------------------------------------------------------------ small helpers
 
+# @beacon[
+#   id=oc-seat@agent_model,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Returns the registered agent's provider/model from agent_catalog (config/agents.toml), never a Markdown scan; beside agent_variant and cast_agent, QUICK_DIR points OpenCode quick workers at composer-staged managed runtime doctrine.,
+# ]
 def agent_model(agent: str) -> str:
-    """The model pinned in the agent's definition file (agents/agent/<agent>.md) as `provider/model`, without its level:
+    """The model registered for this agent in config/agents.toml (`provider/model`), without its level:
     seats must use exactly it."""
-    f = REPO / "agents" / "agent" / f"{agent}.md"
-    if not f.exists():
-        raise SystemExit(f"❌ no agent file {f} — give --model, or use a registered agent name (CAST [ap:DDXU5A])")
-    m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
-    if not m:
-        raise SystemExit(f"❌ {f} has no `model:` line — give --model")
-    return m.group(1).partition("#")[0]
+    spec = agent_catalog.get_agent(agent)
+    if spec is None:
+        raise SystemExit(f"❌ unregistered agent {agent!r} — give --model, or use a registered agent name (CAST [ap:DDXU5A])")
+    if not spec.model:
+        raise SystemExit(f"❌ agent {agent!r} has no model in config/agents.toml — give --model")
+    return spec.model
 
 
 def agent_variant(agent: str) -> str | None:
-    """The thinking level in the agent's definition file (the `#variant` of its `model: provider/model#variant` line),
-    or None (then a config pin, e.g. GLM's max, or the provider default applies)."""
-    f = REPO / "agents" / "agent" / f"{agent}.md"
-    if not f.exists():
-        return None
-    m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
-    return (m.group(1).partition("#")[2] or None) if m else None
+    """The thinking level registered for this agent in config/agents.toml, or None (then a config pin, e.g. GLM's
+    max, or the provider default applies)."""
+    spec = agent_catalog.get_agent(agent)
+    return spec.effort if spec else None
 
 
 def level_label(explicit: str | None, agent: str | None) -> str:
@@ -682,13 +685,13 @@ def claude_hints():
 
 def seat_backend(agent: str | None, model: str | None) -> str:
     """Native quick aliases first, else the existing model or agent route (oc_backend.backend_for,
-    decision D1). An agent with no file, or a --model without a provider, stays on the OpenCode path, whose own refusal
+    decision D1). An unregistered agent, or a --model without a provider, stays on the OpenCode path, whose own refusal
     names the problem exactly as before."""
     if oc_backend.native_quick_worker(agent):
         return "antigravity"
     if model:
         return oc_backend.backend_for(model) if "/" in model else "opencode"
-    if not agent or not (REPO / "agents" / "agent" / f"{agent}.md").exists():
+    if not agent or agent_catalog.get_agent(agent) is None:
         return "opencode"
     return oc_backend.backend_for(agent)
 
@@ -1620,10 +1623,10 @@ def fork_agy(a) -> int:
 
 # ------------------------------------------------------------------------------------ quick workers
 
-# The folder every quick worker and quick helper runs in: it holds only the quick workers' AGENTS.md, and it lies outside
-# home, so OpenCode's instruction walk never reaches ~/AGENTS.md (core/src/config/plugin/instruction.ts). That folder's
-# AGENTS.md is the quick worker's whole doctrine. A `subagent` call cannot choose a folder, which is why this script exists.
-QUICK_DIR = "/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker"
+# The managed runtime folder for quick workers and helpers holds their composer-rendered AGENTS.md.
+# OpenCode loads that doctrine from its quick-worker cwd; native backends compose the tracked source directly.
+# A `subagent` call cannot choose a folder, which is why this script exists.
+QUICK_DIR = str(Path.home() / ".local" / "share" / "opencode-companion" / "quick-worker")
 
 
 # @beacon[
@@ -1896,6 +1899,7 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
     Room.allocator read; an unreadable closure refuses the start rather than starting as asked. Unreadable bands warn
     and keep the request unless a known closure requires the old step-down. No new marker or stored helper choice."""
     import oc_seat_posture as posture
+    from allocator_providers import deepseek_pools
     if posture.disabled():
         return agent, model, variant
     families = posture.call_families()
@@ -1906,7 +1910,7 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
     from oc_view_research import company_facing
 
     company = company_facing(program)
-    deepseek = family in posture.DEEPSEEK_POOLS
+    deepseek = family in deepseek_pools()
     closed = family in closure.families
     by_room = deepseek and not model and not company
     if closure.warning:   # the answered read carries no warning; a constructed one is never a licence to start
@@ -2006,10 +2010,12 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
     honouring company-facing RULES['no_chinese'] and skipping unnamed OpenRouter cash; unmapped roles warn and start as
     asked, and no open rung refuses in helper shape. Open families and hot bands start as asked."""
     import oc_seat_posture as posture
+    from allocator_providers import deepseek_pools
     closure = closure or posture.Closure()
     if closure.warning:   # a constructed warning is never a licence to start: the answered read cannot carry one
         raise SystemExit(f"❌ {closure.warning}: no worker seat is started (the program's closure is unreadable).")
     families = posture.call_families()
+    ds_pools = deepseek_pools()
     load_policy = read_policy or posture.read_ladder_policy
     if row in {"RESEARCH.explain", "MGR_TOOL.desk_report"} and not posture.disabled():
         from oc_html import WRITER_AGENT
@@ -2068,7 +2074,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
     origin = f"{program}'s allocator line closes {family} ({', '.join(closure.where[family])}): "
     from oc_view_research import company_facing
     company = company_facing(program)
-    if family in posture.DEEPSEEK_POOLS:
+    if family in ds_pools:
         if company:
             raise SystemExit(f"❌ {origin}{program} is company-facing, so no other DeepSeek pool may be chosen: no worker "
                              "seat is open, nothing started. Name another seat with --agent, or ask your Conductor.")
@@ -2085,9 +2091,9 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
         allowed_cash = (policy["cash_routes"] if policy else frozenset()) | closure.cash_seats()
         rung = posture.step_down(agent, closure.families, ladders, families, model=model, bands=bands,
                                  cash_routes=allowed_cash)
-        if rung is None or rung.family not in posture.DEEPSEEK_POOLS:
+        if rung is None or rung.family not in ds_pools:
             shut = ", ".join(f"{pool} {'closed' if pool in closure.families else 'wall'}"
-                             for pool in sorted(posture.DEEPSEEK_POOLS)
+                             for pool in sorted(ds_pools)
                              if pool in closure.families or (bands or {}).get(pool) == "wall")
             raise SystemExit(f"❌ {origin}no DeepSeek pool on the helpers ladder {source} is open"
                              + (f" ({shut})" if shut else "") + ": no worker seat is open, nothing started. "
@@ -2149,7 +2155,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   id=oc-seat@start_quick,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Start a registered quick kind through its native owner after the Conductor hold fence. Preserve birth attribution, exact first-input delivery, admission and allocation receipts; ANALYST.tower carries optimizer_mode tower as identity only, never a scheduling hook.,
+#   comment=Start a registered quick kind through its native owner after the Conductor hold fence; only OpenCode requires installed managed quick-worker doctrine while Claude and Neon compose tracked sources. Preserve birth attribution, exact first-input delivery, admission and allocation receipts; ANALYST.tower is identity only.,
 # ]
 def start_quick(*, agent: str, socket: str | None, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2193,8 +2199,6 @@ def start_quick(*, agent: str, socket: str | None, program: str | None = None, t
     existing offer owner. Extra metadata carries that owner's run facts; an explicit kind owns its birth class
     and accounting owner. Ordinary starts retain their existing defaults."""
     inline = first_message is not None
-    if not Path(QUICK_DIR, "AGENTS.md").exists():
-        raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     if attachment is not None and not isinstance(attachment, str):
         raise SystemExit(f"❌ attachment: text, not {type(attachment).__name__}: nothing started")
     helper = bool(parent_seat) or helper
@@ -2239,6 +2243,8 @@ def start_quick(*, agent: str, socket: str | None, program: str | None = None, t
                                    **({"kind": kind} if kind is not None else {}),
                                   **({"socket_source": socket_source} if socket_source is not None else {}),
                                   **({"map_levels": map_levels} if map_levels else {}))
+    if not Path(QUICK_DIR, "AGENTS.md").exists():
+        raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     parent_program = None
     if parent_seat:
         parent_seat, parent_program = parent
@@ -2572,7 +2578,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@start_quick_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Launch the host-only Neon alias with registered kind and birth attribution while preserving existing background admission; ANALYST.tower also stamps optimizer_mode tower. Keep exact input identity file-only results native ownership and the typed never-written preload retry; carry explicit kind through that retry and publish only the ready execution.,
+#   comment=Launch the host-only Neon alias using the composer's tracked doctrine and source provenance, not OpenCode's marker-free runtime copy; preserve registered birth attribution, background admission, exact input, native ownership and the never-written preload retry. ANALYST.tower stamps optimizer_mode tower and only the ready execution is published.,
 # ]
 def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=None, variant=None, target=None,
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
@@ -2650,7 +2656,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
         raise oc_backend.SeatError("❌ the native quick-worker composer is not integrated yet; nothing launched",
                                    oc_backend.EXIT_NO_HOST) from None
     try:
-        composed = compose_quick_worker_prompt(agent, source=Path(choice["doctrine_source"]))
+        composed = compose_quick_worker_prompt(agent)
     except ValueError as error:
         raise oc_backend.SeatError(f"❌ native quick-worker prompt could not be composed: {error}") from error
     oc_backend.composition_warnings(composed)
@@ -2679,7 +2685,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     host = oc_agy.connect()
     try:
         record = oc_agy.call(host, "launch", host_uuid=eid[4:], model=choice["model"], effort=choice["effort"],
-                             system_prompt=composed["text"], doctrine_source=choice["doctrine_source"], agent=agent,
+                             system_prompt=composed["text"], doctrine_source=composed["doctrine_source"], agent=agent,
                              **provenance, labels=labels, **({"context_target": target} if target is not None else {}))
     except oc_backend.SeatError as error:
         if not error.lost:
@@ -6091,7 +6097,7 @@ def dispatch_prompt(*, sid: str, socket: str, program: str, lead: bool, pre_pass
 
 
 def cast_agent(agent: str) -> None:
-    """A fresh seat runs a CAST agent (CAST [ap:DDXU5A]): a registered agent file with `mode: subagent` that is neither
+    """A fresh seat runs a CAST agent (CAST [ap:DDXU5A]): a registered catalog entry with `mode: subagent` that is neither
     a quick agent (its doctrine is the quick-worker folder: `oc_seat quick`) nor the Manager's own. Else: a loud stop
     before anything starts."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", agent or ""):
@@ -6099,12 +6105,11 @@ def cast_agent(agent: str) -> None:
     if agent.startswith("quick-"):
         raise SystemExit(f"❌ {agent} is a quick agent: start it with `oc_seat quick` (its doctrine is the quick-worker "
                          "folder's); `dispatch` starts a cast agent (CAST [ap:DDXU5A])")
-    f = REPO / "agents" / "agent" / f"{agent}.md"
-    if not f.exists():
-        raise SystemExit(f"❌ no agent file {f}: use a registered cast agent name (CAST [ap:DDXU5A])")
-    head = f.read_text(encoding="utf-8").split("\n---", 1)[0]
-    m = re.search(r"^mode:\s*(\S+)\s*$", head, re.M)
-    if agent.startswith("manager") or not m or m.group(1).strip("'\"") != "subagent":
+    spec = agent_catalog.get_agent(agent)
+    if spec is None:
+        raise SystemExit(f"❌ unregistered cast agent {agent!r} in config/agents.toml: use a registered cast agent name "
+                         "(CAST [ap:DDXU5A])")
+    if agent.startswith("manager") or spec.mode != "subagent":
         raise SystemExit(f"❌ {agent} is not a cast worker agent: the Manager's agents and the conductor are never "
                          "dispatched (CAST [ap:DDXU5A])")
 

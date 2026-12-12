@@ -7,6 +7,8 @@ from pathlib import Path
 import uuid
 
 import pytest
+import model_catalog
+import prompt_composer
 from claude_headless import manager, quick_agent
 from test_claude_headless_launch import build, pair
 from test_claude_headless_supervision import setup, cleanup, frame, held
@@ -16,14 +18,34 @@ def test_one_source_verbatim_and_inherited_tools_model():
     definitions, evidence = quick_agent.manager_quick_definition()
     definition = definitions['manager-quick']
     raw = quick_agent.SOURCE.read_bytes()
-    assert definition['prompt'] == quick_agent.PREAMBLE + raw.decode('utf-8')
+    expected = prompt_composer.compose(
+        'claude_manager_quick', strict=True,
+        source_overrides={'quick_worker_doctrine': quick_agent.SOURCE})['text']
+    assert definition['prompt'] == expected
+    assert definition['prompt'].rstrip().endswith(raw.decode('utf-8').rstrip('\n').splitlines()[-1])
     assert definition['model'] == 'inherit'
     assert 'tools' not in definition  # inherited MCP, not a built-ins-only allow-list
     assert definition['disallowedTools'] == ['Agent', 'SendMessage']
+    assert evidence['source_path'] == str(quick_agent.SOURCE)
     assert evidence['source_sha256'] == hashlib.sha256(raw).hexdigest()
     for text in ('## Result', 'absolute path', '--helper', 'cannot start subagents',
                  'do NOT call it', 'never pass', 'No OpenCode'):
         assert text.lower() in definition['prompt'].lower(), text
+
+
+def test_manager_quick_keeps_every_slot_default_and_never_calls_the_primary_context():
+    composed = prompt_composer.compose('claude_manager_quick', strict=True)
+    assert set(composed['slots_applied']) == {
+        'native_workdir', 'native_workflowy_tools', 'native_grep_glob', 'native_helper_wait',
+        'native_context', 'native_oversized_output'}
+    assert 'do NOT call it or claim its reading is yours' in composed['text']
+    assert 'mcp__context__context_status' in composed['text']
+
+
+def test_manager_quick_has_no_inline_preamble_or_effort_variants():
+    """H22 retirement: the preamble is the manifest's overlay and the variants come from the models catalog."""
+    assert not hasattr(quick_agent, 'PREAMBLE')
+    assert not hasattr(quick_agent, 'EFFORT_VARIANTS')
 
 
 def test_generated_each_launch_and_resume_local_snapshot(tmp_path, monkeypatch):
@@ -63,10 +85,10 @@ def test_inherited_child_model_force_is_removed(tmp_path):
 def test_missing_or_empty_doctrine_refuses_restart_preflight(tmp_path, monkeypatch):
     source = tmp_path/'AGENTS.md'
     monkeypatch.setattr(quick_agent, 'SOURCE', source)
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises((FileNotFoundError, ValueError)):
         manager.compose_manager_prompt()
     source.write_text(' \n')
-    with pytest.raises(ValueError, match='doctrine is empty'):
+    with pytest.raises(ValueError, match='empty'):
         manager.compose_manager_prompt()
 
 
@@ -233,15 +255,15 @@ def test_pinned_cli_session_state_probe_second_send_while_child_holds(tmp_path):
 
 def test_effort_variants_share_the_one_doctrine():
     definitions, evidence = quick_agent.manager_quick_definition()
-    assert set(definitions) == {'manager-quick', 'manager-quick-medium', 'manager-quick-high',
-                                'manager-quick-xhigh', 'manager-quick-max'}
+    levels = model_catalog.manager_quick_efforts()
+    assert set(definitions) == {'manager-quick'} | {'manager-quick-' + level for level in levels}
     assert 'effort' not in definitions['manager-quick']
-    for level in ('medium', 'high', 'xhigh', 'max'):
+    for level in levels:
         variant = definitions['manager-quick-' + level]
         assert variant['effort'] == level and variant['prompt'] == definitions['manager-quick']['prompt']
         assert variant['model'] == 'inherit' and variant['disallowedTools'] == ['Agent', 'SendMessage'] and 'tools' not in variant
         assert level in variant['description']
-    assert evidence['effort_variants'][-1] == 'manager-quick-max'
+    assert evidence['effort_variants'] == ['manager-quick-' + level for level in levels]
     assert 'manager-quick-xhigh' in manager.compose_manager_prompt()['text']
 
 

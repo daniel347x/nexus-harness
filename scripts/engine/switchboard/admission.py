@@ -74,7 +74,8 @@ def read(commitment: dict) -> tuple[bool, str]:
     program's recorded allocator line included. A helper commitment reads the same by-room or closed-family rung its
     start will choose, naming a move; an explicit pinned model is not an ordinary by-room request."""
     program, agent = commitment.get("program"), commitment.get("agent")
-    from oc_seat_posture import DEEPSEEK_POOLS, call_families, closed_families, family_of, read_bands, seat_model
+    from oc_seat_posture import call_families, closed_families, family_of, read_bands, seat_model
+    from allocator_providers import deepseek_pools
     from oc_view_research import company_facing
     try:
         entry, hold = _queue_and_hold(program)
@@ -110,7 +111,7 @@ def read(commitment: dict) -> tuple[bool, str]:
     if fixed and commitment.get("pinned_model"):
         model = str(commitment["pinned_model"])
         family = family_of(model, call_families()) or family
-    if _helper(commitment) and (named or family in DEEPSEEK_POOLS and (not fixed or company_facing(program))):
+    if _helper(commitment) and (named or family in deepseek_pools() and (not fixed or company_facing(program))):
         try:
             rung = _step_down(agent, model, closure.families, program, bands=bands)
         except Exception as error:  # noqa: BLE001 — doubt fails

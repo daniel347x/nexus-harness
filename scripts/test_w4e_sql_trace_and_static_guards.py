@@ -223,14 +223,8 @@ def test_w4e_four_static_guards_live_and_planted_violations(tmp_path):
     _plant(allowed, "transcription-pane/pane_room.py",
            "def drain_sessions(room):\n    return room.sessions()\n"
            "def drain_programs(room):\n    return room.programs()\n")
-    _plant(allowed, "transcription-pane/opencode_programs.py",
-           "class OpenCodePrograms:\n    def _read_snapshot(self):\n"
+    _plant(allowed, "transcription-pane/app_room_hub.py",
+           "class AppRoomHub:\n    def _cold(self):\n"
            "        return pane_room.drain_sessions(room), pane_room.drain_programs(room)\n")
-    _plant(allowed, "transcription-pane/pane_program_cards.py",
-           "class SnapshotBuilder:\n    def _programs(self):\n        return pane_room.drain_programs(room)\n"
-           "def room_programs():\n    return pane_room.drain_programs(room)\n")
-    _plant(allowed, "transcription-pane/claude_live.py",
-           "class ClaudeList:\n    def _fill(self):\n        return pane_room.drain_sessions(room)\n"
-           "    def follow(self):\n        return pane_room.drain_programs(room)\n")
     for name, scanner in scanners.items():
         assert scanner(allowed) == [], (name, scanner(allowed))

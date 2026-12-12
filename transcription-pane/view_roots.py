@@ -17,6 +17,7 @@ import time
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
+import hub_mark_projection
 import mark_document
 import note_saves
 LIMITS = (10, 20, 30, 50, 100)
@@ -122,7 +123,7 @@ def _bare_key(raw):
 #   id=opc-pane@ViewRoots,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Recent roots over the engine store: one mark_views row per root keyed by its opaque vw_ id with kind ref render spec last open and device, the root's note in mark_notes('view_recent'), the list limit in mark_meta, and the revision the recent and note counters together. read apply note_versions and describe accept both vw_… and view:vw_… keys; a visit is either a typed descriptor (root_kind root_ref render_spec title description device) or the legacy key plus root, and open/note/remove/limit each run in one mark transaction. describe is a read-only metadata fill, and older noted roots stay; no trail, Library document or lock is read or written.,
+#   comment=Recent roots over the engine store: one mark_views row per root keyed by its opaque vw_ id with kind ref render spec last open and device, the root's note in mark_notes('view_recent'), the list limit in mark_meta, and the revision the recent and note counters together. Reads, describe and versions answer from the AppRoomHub's frozen RAM projection (versions through its one serialized note read); a visit is either a typed descriptor (root_kind root_ref render_spec title description device) or the legacy key plus root, and open/note/remove/limit each run in one mark transaction and wake the Hub. describe is a read-only metadata fill, older noted roots stay, and no trail, Library document or lock is read or written.,
 # ]
 class ViewRoots:
     """Recent roots and their notes for every View page, in the one engine store."""
@@ -166,7 +167,7 @@ class ViewRoots:
 
     def _listed(self, marks, key=None):
         """The list, most recently used first, at most `limit` plus every older root that carries a note."""
-        notes = {row.subject_id: row for row in marks.list_notes('view_recent')}
+        notes = {row.subject_id: row for row in marks.list_notes('view_recent', include_captured=False)}
         limit = self._limit(marks)
         views = marks.list_views(recent=True)
         kept = views[:limit] + [view for view in views[limit:] if view.view_id in notes]
@@ -179,15 +180,27 @@ class ViewRoots:
             out['opened'] = opened
         return out
 
+    @staticmethod
+    def _listed_from(data, key=None):
+        """The same list from the Hub projection's frozen cards; only a route answer's own copy is mutable."""
+        out = {'schemaVersion': 1, 'limit': data['limit'], 'limits': data['limits'], 'notedMax': data['notedMax'],
+               'roots': [dict(card) for card in data['roots']]}
+        if key is not None:
+            opened = next((card for card in out['roots'] if card['key'] == key), None)
+            if opened is None:
+                raise Missing('that root is no longer in the list')
+            out['opened'] = opened
+        return out
+
     def read(self, key=None, *, snapshot=False, rev=None, uncached=False):
         """The list; with a key, also that root's card as `opened`, changing nothing. Both ``vw_…`` and
-        ``view:vw_…`` are accepted. snapshot pairs the list with its revision."""
+        ``view:vw_…`` are accepted. snapshot pairs the list with its revision; both answer from the Hub's RAM
+        projection of the recent-roots document."""
         key = _bare_key(key) if key is not None else None
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            revision = self._revision(marks)
-            if snapshot and not uncached and key is None and rev is not None and rev == revision:
-                return revision, None
-            out = self._listed(marks, key)
+        revision, _entries, data = hub_mark_projection.mark_snapshot('view-roots')
+        if snapshot and not uncached and key is None and rev is not None and rev == revision:
+            return revision, None
+        out = self._listed_from(data, key)
         return (revision, out) if snapshot else out
 
     # ------------------------------------------------------------------ changes
@@ -300,8 +313,7 @@ class ViewRoots:
         view_id = _bare_key(key)
         if not VIEW_ID.fullmatch(view_id):
             raise ValueError('a root key is required')
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            return marks.note_versions('view_recent', view_id)
+        return hub_mark_projection.hub().view_note_versions(view_id, subject_kind='view_recent')
 
     # @beacon[
     #   id=opc-pane@ViewRoots.describe,
@@ -322,9 +334,8 @@ class ViewRoots:
         if len(set(normalized)) != len(normalized):
             raise ValueError(f'describe takes 1 to {DESCRIBE_MAX} distinct root keys')
         wanted = set(normalized)
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            revision = self._revision(marks)
-            out = self._listed(marks)
+        revision, _entries, data = hub_mark_projection.mark_snapshot('view-roots')
+        out = self._listed_from(data)
         for card in out['roots']:
             if card['key'] not in wanted or card.get('rootTitle'):
                 continue

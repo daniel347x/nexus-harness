@@ -1,0 +1,1 @@
+Search a named folder inside a repository with the native advertised search tools or a bounded `run_command` using `rg --column` (never search `__repos`, `$HOME`, or a repository root via whole-tree walks); do not assume OpenCode's `grep`/`glob` or Claude Code's `Grep`/`Glob` tools.

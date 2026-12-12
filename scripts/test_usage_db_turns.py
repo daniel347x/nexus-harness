@@ -297,15 +297,17 @@ class ToolCalls(unittest.TestCase):
         self.assertEqual([(r["kind"], r["absorbed"], r["leg"]) for r in rows],
                          [("launch", "first", 1), ("notice", "mid-turn", 1), ("follow-up", "after-turn", 2)])
 
-    def test_tt04_classes_strip_wrappers_and_keep_tt03_first(self):
-        classify = T.tool_classes("tt0.4").classify   # still loadable by name
-        self.assertEqual(classify("Bash", "bash /x/oc_seat.sh wait cc-1 --max 540"), "waiting")
+    def test_tt06_classes_strip_wrappers_and_keep_work_classes_first(self):
+        classify = T.tool_classes().classify   # the one taxonomy: config/tool_taxonomy.toml
+        self.assertEqual(classify("Bash", "bash /x/oc_seat.sh wait cc-1 --max 540"), "waiting_agent")
         self.assertEqual(classify("Bash", "cd /r && python3 -m pytest scripts/test_x.py -q"), "tests")
         self.assertEqual(classify("Bash", "OMP_NUM_THREADS=1 taskset -c 1 python3 score_run.py"), "replays_experiments")
         self.assertEqual(classify("Bash", "cd /r && git push origin main"), "builds_deploys")
+        self.assertEqual(classify("Bash", "git status"), "git")
         self.assertEqual(classify("Bash", "ls -la"), "other")
-        self.assertEqual(classify("Agent", "{}"), "waiting")
-        self.assertEqual(classify("Read", "pytest"), "other")
+        self.assertEqual(classify("Agent", "{}"), "waiting_agent")
+        self.assertEqual(classify("Read", "pytest"), "code_read")
+        self.assertEqual(classify("Edit", "{}"), "code_edit")
 
     def test_a_long_non_command_string_is_cut_in_the_middle_and_a_command_never(self):
         command = "echo " + "x" * 20_000
@@ -413,42 +415,40 @@ class RulesSwap(unittest.TestCase):
             ("t3", "Write", {"file_path": "/r/a", "content": "pytest " * 3000})])), SID)
         for call in facts["tool_calls"]:
             self.assertEqual(T.class_of(call["tool"], call["input"]), call["class"])
-        self.assertEqual([c["class"] for c in facts["tool_calls"]], ["tests", "waiting_agent", "other"])
+        self.assertEqual([c["class"] for c in facts["tool_calls"]], ["tests", "waiting_agent", "code_edit"])
 
-    def test_tt05_is_current_and_splits_tt04_s_waiting(self):
-        self.assertEqual(T.TT_VERSION, "tt0.5")
-        cases = {   # command → (tt0.4, tt0.5)
-            f"bash /x/oc_seat.sh wait {CC_ID} --max 540": ("waiting", "waiting_agent"),
-            "sleep 600": ("waiting", "waiting_agent"),
-            "while kill -0 $PID 2>/dev/null; do sleep 5; done": ("waiting", "waiting_process"),
-            "until [ -f /r/run.done ]; do sleep 9; done; python3 -m pytest -q": ("waiting", "tests"),
-            "bash scripts/watch_fits.sh /r/out": ("waiting", "waiting_process"),
-            f"bash scripts/watch_seat.sh {CC_ID}": ("waiting", "waiting_agent"),
-            "cd /r && python3 -m pytest scripts -q": ("tests", "tests"),
+    def test_tt06_is_current_and_splits_waiting(self):
+        self.assertEqual(T.TT_VERSION, "tt0.6")
+        cases = {   # command → the tt0.6 class, waiting split included
+            f"bash /x/oc_seat.sh wait {CC_ID} --max 540": "waiting_agent",
+            "sleep 600": "waiting_agent",
+            "while kill -0 $PID 2>/dev/null; do sleep 5; done": "waiting_process",
+            "until [ -f /r/run.done ]; do sleep 9; done; python3 -m pytest -q": "tests",
+            "bash scripts/watch_fits.sh /r/out": "waiting_process",
+            f"bash scripts/watch_seat.sh {CC_ID}": "waiting_agent",
+            "cd /r && python3 -m pytest scripts -q": "tests",
         }
-        for command, (old, new) in cases.items():
-            self.assertEqual((T.class_of("Bash", json.dumps({"command": command}), "tt0.4"),
-                              T.class_of("Bash", json.dumps({"command": command}))), (old, new), command)
-        self.assertEqual((T.class_of("Agent", "{}", "tt0.4"), T.class_of("Agent", "{}")), ("waiting", "waiting_agent"))
+        for command, expected in cases.items():
+            self.assertEqual(T.class_of("Bash", json.dumps({"command": command})), expected, command)
+        self.assertEqual(T.class_of("Agent", "{}"), "waiting_agent")
 
-    def test_rows_stored_under_tt04_are_re_derived_to_tt05(self):
+    def test_rows_stored_under_the_retired_rules_are_re_derived_to_the_current_ones(self):
         facts = T.claude_facts(lines(user(0, "go", "a"), assistant(1, "m1", [
             ("t1", "Bash", {"command": "sleep 60"})])), SID)
         T.write_rows(self.db, SID, facts, "live")
         self.db.execute("UPDATE tool_calls SET class='waiting', class_rules='tt0.4'")
         self.assertEqual(T.reclass(self.db), 1)
         self.assertEqual(tuple(self.db.execute("SELECT class, class_rules FROM tool_calls").fetchone()),
-                         ("waiting_agent", "tt0.5"))
+                         ("waiting_agent", T.TT_VERSION))
 
     def test_a_swap_reclasses_stored_rows_in_bounded_batches_then_costs_nothing(self):
         facts = T.claude_facts(lines(user(0, "go", "a"), assistant(1, "m1", [
             (f"t{n}", "Bash", {"command": "pytest -q"}) for n in range(5)])), SID)
         T.write_rows(self.db, SID, facts, "live")
         self.db.execute("UPDATE tool_calls SET class='old', class_rules='tt0.3'")
-        with mock.patch.dict(T.TOOLTIME_RULES, {"tt9": T.TOOLTIME_RULES[T.TT_VERSION]}):
-            self.assertEqual(T.reclass(self.db, "tt9", limit=3), 3)
-            self.assertEqual(T.reclass(self.db, "tt9", limit=3), 2)
-            self.assertEqual(T.reclass(self.db, "tt9", limit=3), 0)
+        self.assertEqual(T.reclass(self.db, "tt9", limit=3), 3)
+        self.assertEqual(T.reclass(self.db, "tt9", limit=3), 2)
+        self.assertEqual(T.reclass(self.db, "tt9", limit=3), 0)
         rows = {tuple(r) for r in self.db.execute("SELECT class, class_rules FROM tool_calls")}
         self.assertEqual(rows, {("tests", "tt9")})
 
@@ -457,6 +457,64 @@ class RulesSwap(unittest.TestCase):
         facts["tool_calls"][0].update({"class": "old", "class_rules": "tt0.3"})
         _turns, calls = T.ledger_rows(SID, facts, "history")
         self.assertEqual((calls[0]["class"], calls[0]["class_rules"]), ("tests", T.TT_VERSION))
+
+    def test_custom_toml_version_names_its_tool_classes(self):
+        path = Path(self.tmp.name) / "tool_taxonomy.toml"
+        path.write_text(T.TOOL_TAXONOMY_PATH.read_text().replace('rules_version = "tt0.6"',
+                                                              'rules_version = "tt0.7"'), encoding="utf-8")
+        self.assertEqual(T.ToolClasses(path=path).version, "tt0.7")
+        self.assertEqual(T.ToolClasses("explicit", path=path).version, "explicit")
+
+    def test_toml_version_drives_default_reclass_and_ledger_rows(self):
+        from usage_db_store import state_get, state_put
+
+        facts = T.claude_facts(lines(user(0, "go", "a"), assistant(1, "m1", [
+            ("t1", "Bash", {"command": "pytest"})])), SID)
+        T.write_rows(self.db, SID, facts, "live")
+        self.db.execute("UPDATE tool_calls SET class='old', class_rules='tt0.6'")
+        state_put(self.db, "tool_calls_derivation", {"rules": "tt0.6", "waits": T.WAITS_VERSION, "done": True})
+        path = Path(self.tmp.name) / "tool_taxonomy.toml"
+        path.write_text(T.TOOL_TAXONOMY_PATH.read_text().replace('rules_version = "tt0.6"',
+                                                              'rules_version = "tt0.7"'), encoding="utf-8")
+        with mock.patch.object(T, "TOOL_TAXONOMY_PATH", path), mock.patch.object(T, "_CLASSES", {}):
+            self.assertEqual(T.reclass(self.db), 1)
+            self.assertEqual(tuple(self.db.execute("SELECT class, class_rules FROM tool_calls").fetchone()),
+                             ("tests", "tt0.7"))
+            self.assertEqual(state_get(self.db, "tool_calls_derivation")["rules"], "tt0.7")
+            self.assertEqual(T.reclass(self.db), 0)
+            self.assertIs(T.tool_classes(), T.tool_classes("tt0.7"))
+            self.assertEqual(T.class_of("Bash", '{"command":"pytest"}'), "tests")
+            facts["tool_calls"][0].update({"class": "old", "class_rules": "tt0.6"})
+            _turns, calls = T.ledger_rows(SID, facts, "history")
+            self.assertEqual((calls[0]["class"], calls[0]["class_rules"]), ("tests", "tt0.7"))
+            self.assertEqual(facts["tool_calls"][0]["class_rules"], "tt0.6")  # the source copy stays immutable
+
+    def test_reclass_cli_reports_the_loaded_taxonomy_version(self):
+        import contextlib
+        import io
+        import oc_usage_db
+
+        self.db.commit()
+        path = Path(self.tmp.name) / "tool_taxonomy.toml"
+        path.write_text(T.TOOL_TAXONOMY_PATH.read_text().replace('rules_version = "tt0.6"',
+                                                              'rules_version = "tt0.7"'), encoding="utf-8")
+        output = io.StringIO()
+        with mock.patch.object(T, "TOOL_TAXONOMY_PATH", path), mock.patch.object(T, "_CLASSES", {}):
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(oc_usage_db.main(["--db", str(Path(self.tmp.name) / "ledger.sqlite"),
+                                                  "reclass", "--json"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["rules"], "tt0.7")
+
+    def test_embedded_scratch_fragments_are_neutral_but_worktree_source_is_product(self):
+        import oc_telemetry as tel
+
+        for path in ("/home/daniel347x/.local/share/opencode/tool-output/capture.json",
+                     "/home/daniel347x/.cache/result.json",
+                     "/mnt/e/repos/quick-worker/capture.json"):
+            self.assertIsNone(tel.test_side_of([{"tool": "read", "path": path}]), path)
+        worktree_source = str(Path(T.__file__).parent / "oc_seat.py")
+        self.assertFalse(tel._repo_path_kinds()["is_scratch_path"](worktree_source))
+        self.assertEqual(tel.test_side_of([{"tool": "edit", "path": worktree_source}]), "product")
 
 
 CC_ID = "cc-0de487ed-aff1-4858-ac45-24ed5ac06140"

@@ -23,9 +23,17 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import claude_manager_headless as launcher  # noqa: E402  (path set above)
 from claude_headless import manager  # noqa: E402  (path set above)
+import prompt_composer  # noqa: E402  (path set above)
 
 
 SOURCE = manager.MANAGER_PATH
+RUNTIME_OVERLAY = SCRIPTS_DIR.parent / "agents" / "prompts" / "overlays" / "claude_manager_runtime.md"
+
+
+def runtime_text() -> str:
+    return RUNTIME_OVERLAY.read_text(encoding="utf-8")
+
+
 CANONICAL = "3ae84e1e-0d58-47d4-97a9-6111eba2a11d"
 STORED = "STORED MANAGER PROMPT — the host's exact per-run snapshot\n"
 
@@ -33,10 +41,6 @@ STORED = "STORED MANAGER PROMPT — the host's exact per-run snapshot\n"
 @pytest.fixture(autouse=True)
 def private_latest_prompt(tmp_path, monkeypatch):
     monkeypatch.setattr(manager, 'latest_prompt_path', lambda: tmp_path / 'latest.md')
-
-
-def strip_frontmatter(text: str) -> str:
-    return re.sub(r"\A---\r?\n.*?\r?\n---\r?\n", "", text, count=1, flags=re.S)
 
 
 def composed() -> dict:
@@ -114,14 +118,15 @@ def test_composition_is_body_only_with_frontmatter_stripped():
 def test_current_prompt_residual_scan_is_clean_and_runtime_is_excluded():
     result = manager.compose_manager_prompt(strict=True)
     assert result['warnings'] == []
-    assert '`subagent`' in manager.NATIVE_RUNTIME
-    assert '--fork-from' in manager.NATIVE_RUNTIME
+    assert '`subagent`' in runtime_text()
+    assert '--fork-from' in runtime_text()
+    assert runtime_text().strip() in result['text']
 
 
 def test_native_manager_gpt_choices_use_6_1_without_a_subscription_multiplier():
     result = manager.compose_manager_prompt(strict=True)
-    runtime = " ".join(manager.NATIVE_RUNTIME.split())
-    assert manager.NATIVE_RUNTIME.strip() in result["text"]
+    runtime = " ".join(runtime_text().split())
+    assert runtime_text().strip() in result["text"]
     assert "`quick-sol61-…`" in runtime
     assert "2 times the Standard rate in API pricing; subscription points unmeasured" in runtime
     assert "quick-sol62" not in runtime
@@ -130,7 +135,7 @@ def test_native_manager_gpt_choices_use_6_1_without_a_subscription_multiplier():
 
 
 def test_manager_prompts_say_warm_forks_cost_nothing_extra_and_keep_the_login_override():
-    for prompt in (SOURCE.read_text(encoding='utf-8'), manager.NATIVE_RUNTIME):
+    for prompt in (SOURCE.read_text(encoding='utf-8'), runtime_text()):
         text = ' '.join(prompt.split())
         for words in ('A warm, same-model fork costs nothing you would not pay anyway.',
                       'Its calls read the same cached conversation your own calls would read',
@@ -153,7 +158,7 @@ def test_manager_prompts_say_warm_forks_cost_nothing_extra_and_keep_the_login_ov
 def test_a_pending_relay_is_not_closed_by_the_one_line_relay():
     """The Manager's own side of a STEERED pending report. The PARALLEL PROGRAMS clauses behind it (piggyback,
     permission ask, a late answer) are the fork's, in its own first message (oc_seat.manager_fork_prompt)."""
-    text = ' '.join(manager.NATIVE_RUNTIME.split())
+    text = ' '.join(runtime_text().split())
     for words in ('not closed by the one-line relay', 'moves no launch to you',
                   "an ordinary handover stays its Conductor's even late",
                   'only after telling that Conductor by steer', "when the doorbell's 📥 line says"):
@@ -171,7 +176,7 @@ REUSE = ("An engage fork already at work on a very similar topic may take the ne
 def test_native_fork_guidance_teaches_one_call_by_every_name_and_keeps_its_refusals():
     """One call ([ap:NO3P6I] §0.3, §2.5, §2.7, §5): Dan's six names, the fork deciding as it goes, what comes back, the
     bell's outcomes and the re-use sentence. The refusals and the clean no-launch routes are unchanged."""
-    text = ' '.join(manager.NATIVE_RUNTIME.split())
+    text = ' '.join(runtime_text().split())
     for name in ('"engage …"', '"fork it"', '"forklift …"', '"fork boom"', 'the Universal Engage tool',
                  'the Universal Program tool'):
         assert name in text
@@ -197,7 +202,7 @@ def test_native_fork_guidance_teaches_one_call_by_every_name_and_keeps_its_refus
 
 def test_fork_boom_is_the_one_call_titled_boom():
     """The runtime names the title convention and the report; the body (manager.md) keeps the boom's mechanics."""
-    runtime = ' '.join(manager.NATIVE_RUNTIME.split())
+    runtime = ' '.join(runtime_text().split())
     for words in ('A **fork boom**', 'the same call titled `Boom · ‹what›`', '`seat report --no-human`',
                   'a plain boom in your own turn is enough'):
         assert words in runtime
@@ -207,17 +212,17 @@ def test_fork_boom_is_the_one_call_titled_boom():
 
 
 @pytest.mark.parametrize('added', [
-    '<!-- opencode-only: native-tools -->Use OpenCode tools.<!-- /opencode-only -->',
-    '<!-- opencode-only: gotcha -->This is an OpenCode gotcha.<!-- /opencode-only -->',
-    '<!-- opencode-only -->Unlabelled OpenCode section.<!-- /opencode-only -->',
+    "Prefer OpenCode's own `grep` tool.",
+    "Give every command the shell tool's `workdir`.",
+    "Read the `outputPath` in the stub.",
 ])
-def test_new_opencode_only_doctrine_warns_and_strict_refuses(tmp_path, monkeypatch, added):
+def test_new_residual_opencode_text_warns_and_strict_refuses(tmp_path, monkeypatch, added):
     source = tmp_path / 'manager.md'
-    source.write_text(SOURCE.read_text(encoding='utf-8') + '\n' + added, encoding='utf-8')
+    source.write_text(SOURCE.read_text(encoding='utf-8') + '\n' + added + '\n', encoding='utf-8')
     monkeypatch.setattr(manager, 'MANAGER_PATH', source)
     result = manager.compose_manager_prompt()
     assert len(result['warnings']) == 1
-    assert 'Residual OpenCode-only text:' in result['warnings'][0]
+    assert 'Residual OpenCode-only text' in result['warnings'][0]
     assert added in result['text']
     with pytest.raises(ValueError, match='Residual OpenCode-only text'):
         manager.compose_manager_prompt(strict=True)
@@ -225,7 +230,7 @@ def test_new_opencode_only_doctrine_warns_and_strict_refuses(tmp_path, monkeypat
 
 def test_unmarked_prose_does_not_trigger_residual_opencode_warning(tmp_path, monkeypatch):
     source = tmp_path / 'manager.md'
-    source.write_text(SOURCE.read_text(encoding='utf-8') + "\nNote: OpenCode's own legacy flag --fork-from.\n",
+    source.write_text(SOURCE.read_text(encoding='utf-8') + "\nNote: OpenCode's legacy flag --fork-from.\n",
                       encoding='utf-8')
     monkeypatch.setattr(manager, 'MANAGER_PATH', source)
     result = manager.compose_manager_prompt(strict=True)
@@ -234,7 +239,8 @@ def test_unmarked_prose_does_not_trigger_residual_opencode_warning(tmp_path, mon
 
 def test_prepare_prints_warnings_and_writes_stable_exact_prompt(tmp_path, monkeypatch, capsys):
     source = tmp_path / 'manager.md'
-    source.write_text(SOURCE.read_text(encoding='utf-8') + '\n<!-- opencode-only: subagent -->Call `subagent`.<!-- /opencode-only -->\n', encoding='utf-8')
+    source.write_text(SOURCE.read_text(encoding='utf-8')
+                      + "\nPrefer OpenCode's own `grep` tool.\n", encoding='utf-8')
     monkeypatch.setattr(manager, 'MANAGER_PATH', source)
     assert launcher.main(['prepare']) == 0
     captured = capsys.readouterr()
@@ -273,14 +279,15 @@ def test_fresh_launch_publishes_exact_prompt_before_host_write(tmp_path, fake_ho
     assert payload['warnings'] == []
 
 
-def test_composition_is_the_source_body_with_only_the_declared_overrides():
-    body = strip_frontmatter(SOURCE.read_text(encoding="utf-8"))
-    expected = body
-    for name, anchor, replacement in manager.BODY_OVERRIDES:
-        assert expected.count(anchor) == 1, name
-        expected = expected.replace(anchor, replacement, 1)
-    from claude_headless.context import RUNTIME
-    assert composed()["text"] == expected.rstrip() + "\n\n" + manager.NATIVE_RUNTIME.strip() + "\n\n" + RUNTIME
+def test_composition_is_the_declared_profile_over_the_shared_doctrine():
+    """The composer is a thin route onto prompt_composer's declared ``claude_manager`` profile: the same bytes, strict or
+    not, over the same tracked doctrine (the launcher's extra provenance keys aside)."""
+    expected = prompt_composer.compose('claude_manager', strict=False)
+    actual = composed()
+    for key in ('text', 'doctrine_source', 'sources', 'slots_applied', 'overrides',
+                'prompt_sha256', 'bytes', 'warnings', 'drifted', 'drift'):
+        assert actual[key] == expected[key], key
+    assert actual['text'] == prompt_composer.compose('claude_manager', strict=True)['text']
 
 
 def test_composed_body_preserves_key_doctrine_lines():
@@ -350,42 +357,55 @@ def test_open_code_dispatch_bridge_is_kept_with_no_native_uuid_fork():
     assert "oc.sh quick" in text and "oc.sh seat quick" in text
 
 
-def test_manifest_reports_both_hashes_and_the_override_names():
+def test_manifest_reports_both_hashes_and_the_slot_names():
     result = composed()
     source_bytes = SOURCE.read_bytes()
     assert result["source_path"] == str(SOURCE)
     assert result["source_sha256"] == hashlib.sha256(source_bytes).hexdigest()
     assert result["prompt_sha256"] == hashlib.sha256(result["text"].encode("utf-8")).hexdigest()
     assert result["bytes"] == len(result["text"].encode("utf-8"))
-    assert result["overrides"] == [name for name, _, _ in manager.BODY_OVERRIDES]
+    assert result["overrides"] == prompt_composer.compose("claude_manager")["slots_applied"]
+    assert set(result["overrides"]) == {
+        "native_workflowy_tools", "native_mcp_discovery", "native_context",
+        "native_oversized_output", "native_grep_glob", "manager_gpt_bridge"}
 
 
 def test_composition_is_deterministic():
     assert composed() == composed()
 
 
-def test_source_drift_composes_anyway_with_a_loud_warning(tmp_path, monkeypatch):
-    """Dan, Manager-Session-185: drift never stops a Manager launch; every drifted override is named, strict refuses."""
+def test_source_slot_drift_composes_anyway_with_a_loud_warning(tmp_path, monkeypatch):
+    """Dan, Manager-Session-185: drift never stops a Manager launch; every faulted slot is named, strict refuses."""
     fake = tmp_path / "manager.md"
-    fake.write_text("---\nname: fake\n---\n# BODY\nNo override anchor lives here.\n",
-                    encoding="utf-8")
+    fake.write_text(SOURCE.read_text(encoding="utf-8").replace(
+        "<!-- @end:native_workflowy_tools -->", "", 1), encoding="utf-8")
     monkeypatch.setattr(manager, "MANAGER_PATH", fake)
     result = manager.compose_manager_prompt()
-    names = [name for name, _, _ in manager.BODY_OVERRIDES]
-    assert result["drifted"] == names and result["overrides"] == []
-    assert len(result["drift"]) == len(names) and all("DOCTRINE DRIFT" in w for w in result["drift"])
-    assert result["warnings"][:len(names)] == result["drift"]
-    assert "# BODY" in result["text"] and "No override anchor lives here." in result["text"]
-    with pytest.raises(ValueError, match="DOCTRINE DRIFT"):
+    assert "slot_nested:native_workflowy_tools:native_mcp_discovery" in result["drifted"]
+    assert result["drift"] and all("PROMPT SLOT DRIFT" in warning for warning in result["drift"])
+    assert result["warnings"] == result["drift"]
+    assert "# CONVERSATION CONTINUITY AGENT" in result["text"]
+    assert "**The Workflowy tools" in result["text"]          # the faulted inline slot keeps its passage
+    with pytest.raises(prompt_composer.PromptSlotError) as error:
         manager.compose_manager_prompt(strict=True)
+    assert "slot_nested:native_workflowy_tools:native_mcp_discovery" in error.value.faults
 
 
-def test_source_without_frontmatter_is_refused(tmp_path, monkeypatch):
+def test_an_empty_or_whitespace_source_is_refused(tmp_path, monkeypatch):
     fake = tmp_path / "manager.md"
-    fake.write_text("# BODY\n", encoding="utf-8")
+    fake.write_text("  \n\t\n", encoding="utf-8")
     monkeypatch.setattr(manager, "MANAGER_PATH", fake)
-    with pytest.raises(ValueError, match="frontmatter"):
+    with pytest.raises(ValueError, match="empty"):
         manager.compose_manager_prompt()
+    with pytest.raises(ValueError, match="empty"):
+        manager.compose_manager_prompt(source=fake)
+
+
+def test_the_manager_composer_holds_no_english_anchor_machinery():
+    """H22 retirement: the Manager prompt is composed declaratively, with no override table or inline runtime left."""
+    for retired in ("BODY_OVERRIDES", "AGY_MANAGER_OVERRIDES", "_AGY_MANAGER_REPLACEMENTS", "_apply_overrides",
+                    "OPENCODE_ONLY_MARKER", "NATIVE_RUNTIME", "AGY_MANAGER_PREAMBLE", "AGY_MANAGER_RUNTIME"):
+        assert not hasattr(manager, retired), retired
 
 
 # ---------------------------------------------------------------------------------------------

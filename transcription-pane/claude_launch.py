@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Mapping
 from pathlib import Path
 import re
 import sqlite3
@@ -28,6 +29,7 @@ import time
 import uuid as uuid_module
 
 from claude_reader import ReaderError
+import hub_mark_projection
 import mark_files
 import oc_history_settings
 
@@ -35,6 +37,7 @@ _SCRIPTS_PATH = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS_PATH not in sys.path:
     sys.path.insert(0, _SCRIPTS_PATH)
 import mark_document  # noqa: E402  (the one lazily opened MarkStore per call)
+import model_catalog  # noqa: E402  (the one models, effort and launch catalog)
 from engine.mark.addresses import MarkAddressError, validate_subject  # noqa: E402  (canonical session subjects)
 
 REPO = Path(__file__).resolve().parent.parent
@@ -42,16 +45,6 @@ SCRIPTS = REPO / 'scripts'
 OC_CONFIG = SCRIPTS / '.oc_config.json'
 NAME_LIMIT = 80
 NAMES_LIMIT = 4096
-DEFAULT_MODEL, DEFAULT_EFFORT = 'claude-opus-5-5', 'xhigh'
-# Suggestions for the New Manager form only, never a gate: the form takes any model and the
-# host's own launch rule (claude_headless.launch._validated_model) decides, so a new release
-# launches from the pane without a code change.
-MODELS = ('claude-opus-5-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5')
-AGY_DEFAULT_MODEL, AGY_DEFAULT_EFFORT = 'gemini-4-neon', 'xhigh'
-# Suggestions for the Antigravity (Neon) New Manager form only, never a gate: the host's ACP
-# configOptions check decides live on launch.
-AGY_MODELS = ('gemini-4-neon',)
-AGY_EFFORTS = ('low', 'medium', 'high', 'xhigh')
 BACKENDS = ('claude', 'antigravity')
 # One launch runs the host's native auth/version preflight before it answers. This bounds only
 # this observer's wait; the host's launch is never cancelled by it.
@@ -89,7 +82,7 @@ def valid_manager_session(value):
 #   id=opc-pane@SessionNames,
 #   slice_labels=opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=Display-only names and optional typed manager_session numbers in the engine store as mark_marks(kind='name'): storage is prefixed session:cc-/agy-/ses_, while all()/manager_sessions() answer by native bare UUID and get/set/forget accept both. set/set_manager_session/forget preserve any existing typed manager_session stamp. Display names never grant identity or Send authority.,
+#   comment=Display-only names and optional typed manager_session numbers in the engine store as mark_marks(kind='name'): storage is prefixed session:cc-/agy-/ses_, while all()/manager_sessions() answer by native bare UUID and get/set/forget accept both. Reads answer from the AppRoomHub's frozen RAM projection (no name cache), writes go through one mark transaction and wake the Hub, and set/set_manager_session/forget preserve any existing typed manager_session stamp. Display names never grant identity or Send authority.,
 # ]
 class SessionNames:
     """Durable display names and typed manager_session stamps in the engine store; prefixed storage, native readers."""
@@ -97,9 +90,6 @@ class SessionNames:
     def __init__(self, path=None, lock_path=None):
         self.path = path          # accepted from callers that still pass a Library path; never read
         self.lock_path = lock_path
-        self.lock = threading.Lock()
-        self._cache_key = None
-        self._cache_rows = None
 
     # ---- addresses (binding A2: prefixed storage, native bare-UUID readers)
 
@@ -136,65 +126,52 @@ class SessionNames:
             raise ValueError(str(error)) from None
 
     @classmethod
-    def _read_row(cls, marks, ident):
-        """One name row: a prefixed sid names its own subject; a bare UUID tries Claude, then Antigravity."""
+    def _candidates(cls, ident):
+        """The subjects one ident names, in lookup order: its own, or Claude then Antigravity for a bare UUID."""
         if not isinstance(ident, str) or not ident:
             raise ValueError('a canonical session UUID or a prefixed session id is required')
         if ident.startswith(('session:', 'cc-', 'agy-', 'ses_')):
-            return marks.get_mark(cls._to_subject(ident), 'name')
+            return (cls._to_subject(ident),)
         canonical = cls._to_subject(ident)[len('session:cc-'):]
-        for subject in ('session:cc-' + canonical, 'session:agy-' + canonical):
-            row = marks.get_mark(subject, 'name')
-            if row is not None:
-                return row
+        return ('session:cc-' + canonical, 'session:agy-' + canonical)
+
+    @staticmethod
+    def _hub_rows():
+        """The AppRoomHub projection's subject-keyed name rows, each {'value', 'manager_session'}."""
+        return hub_mark_projection.mark_snapshot('session-names')[2]['by_subject']
+
+    def _row(self, ident):
+        """One name row by subject, or None; a bare UUID tries Claude, then Antigravity, as storage does."""
+        rows = self._hub_rows()
+        for subject in self._candidates(ident):
+            if subject in rows:
+                return rows[subject]
         return None
-
-    def _rows(self):
-        import pane_room
-        store_id = pane_room.store_identity()
-        with mark_document.open_marks(read_only=True) as marks:
-            rev = marks.revision('session-names')
-            key = (store_id, rev)
-            if store_id is not None:
-                with self.lock:
-                    if self._cache_key == key and self._cache_rows is not None:
-                        return self._cache_rows
-            rows = tuple(marks.list_marks('name'))
-        if store_id is not None:
-            with self.lock:
-                self._cache_key, self._cache_rows = key, rows
-        return rows
-
-    def _invalidate_cache(self):
-        with self.lock:
-            self._cache_key = None
-            self._cache_rows = None
 
     def _read(self):
         """Every remembered name, keyed by its native bare UUID (or its own ses_… id), for display readers."""
-        return {self._to_native_key(row.subject): row.value for row in self._rows() if row.value}
+        return {self._to_native_key(subject): info['value']
+                for subject, info in self._hub_rows().items() if info['value']}
 
     def _numbers(self):
-        return {self._to_native_key(row.subject): str(row.meta['manager_session'])
-                for row in self._rows() if row.meta.get('manager_session')}
+        return {self._to_native_key(subject): info['manager_session']
+                for subject, info in self._hub_rows().items() if info.get('manager_session')}
 
     def get(self, native_uuid):
         """The chosen display name for a session, or None; a display read never raises on an odd ident."""
         try:
-            with mark_document.open_marks(read_only=True) as marks:
-                row = self._read_row(marks, native_uuid)
+            row = self._row(native_uuid)
         except ValueError:
             return None
-        return row.value if row is not None and row.value else None
+        return (row.get('value') or None) if row is not None else None
 
     def all(self):
         return self._read()
 
     def manager_session(self, native_uuid):
         """Typed manager_session number stored for native_uuid, or None (never parsed from display name)."""
-        with mark_document.open_marks(read_only=True) as marks:
-            row = self._read_row(marks, native_uuid)
-        return str(row.meta['manager_session']) if row is not None and row.meta.get('manager_session') else None
+        row = self._row(native_uuid)
+        return row['manager_session'] if row is not None and row.get('manager_session') else None
 
     def manager_sessions(self):
         """{native_uuid: manager_session} from the typed manager_session field only (never parsed from names)."""
@@ -222,7 +199,6 @@ class SessionNames:
                         if existing is not None and existing.meta.get('manager_session') else None)
             marks.set_mark(subject, 'name', value=name,
                            meta={'manager_session': kept} if kept else {}, preserve_set_at=False)
-        self._invalidate_cache()
         return name
 
     def set_manager_session(self, native_uuid, manager_session):
@@ -242,7 +218,6 @@ class SessionNames:
             else:
                 marks.set_mark(subject, 'name', value=kept_name,
                                meta={'manager_session': stamped}, preserve_set_at=False)
-        self._invalidate_cache()
         return stamped
 
     def forget(self, native_uuid):
@@ -256,7 +231,6 @@ class SessionNames:
                 marks.set_mark(subject, 'name', value='', meta={'manager_session': kept}, preserve_set_at=False)
             else:
                 marks.clear_mark(subject, 'name', retain=False)
-        self._invalidate_cache()
 
 
 FIRST_MESSAGE_LIMIT = 16 * 1024
@@ -344,28 +318,20 @@ def apply_names(rows, names):
 
 
 def next_session_number(config_path=OC_CONFIG, *, stamped=()):
-    """Next numeric Manager-Session integer: one above Room's primary holder or the highest typed stamp, or 1.
+    """Next numeric Manager-Session integer: one above the Hub's primary holder or the highest typed stamp.
 
-    The number comes from Room's primary standing holder (`Room.holder("primary")`): the
+    The number comes from the AppRoomHub's RAM ``primary_holder`` (``Room.holder("primary")``): the
     ``Manager-Session-NNN`` ordinal in its title first, else its number — never the legacy
-    `.oc_config.json` at ``config_path`` (the parameter stays only for caller compatibility)."""
+    `.oc_config.json` at ``config_path`` (the parameter stays only for caller compatibility). An unavailable
+    engine raises the Hub's own unavailable error to the route; there is no fallback number."""
     numbers = []
-    try:
-        import pane_room
-        room = pane_room.open_room()
-        try:
-            answer = room.holder("primary", index_only=True) if room is not None else None
-        finally:
-            pane_room.close_room(room)
-        held = answer.get("data") if isinstance(answer, dict) else None
-        if isinstance(answer, dict) and answer.get("ok") and isinstance(held, dict) and held.get("session"):
-            match = re.search(r"Manager-Session-([0-9]+)", str(held.get("title") or ""), re.I)
-            if match:
-                numbers.append(int(match.group(1)))
-            elif held.get("number") is not None:
-                numbers.append(int(held["number"]))
-    except Exception:
-        pass
+    held = hub_mark_projection.hub().primary_holder()
+    if isinstance(held, Mapping) and held.get("session"):
+        match = re.search(r"Manager-Session-([0-9]+)", str(held.get("title") or ""), re.I)
+        if match:
+            numbers.append(int(match.group(1)))
+        elif held.get("number") is not None:
+            numbers.append(int(held["number"]))
     for value in stamped:
         text = str(value).strip() if value is not None else ''
         if re.fullmatch(r'[0-9]{1,6}', text):
@@ -389,6 +355,31 @@ def _launcher():
         sys.path.insert(0, str(SCRIPTS))
     import claude_manager_headless
     return claude_manager_headless
+
+
+# @beacon[
+#   id=opc-pane@launch_defaults_payload,
+#   slice_labels=opc-pane,opc-agents-prompts,
+#   kind=ast,
+#   comment=Projects live Claude and Antigravity launch defaults suggestions and efforts from the one models catalog, preserving the browser route's string model ids without a duplicate table.,
+# ]
+def launch_defaults_payload():
+    """New Manager's default model/effort and suggestion lists, read live from the one models catalog.
+
+    Suggestions only guide the two forms, never a gate: the browser sends an explicit model and effort,
+    and the host's own launch rule decides. A release edited into ``config/models.json`` appears in both
+    forms with no code change, and no model or effort list lives here."""
+    claude = model_catalog.claude_launch_descriptor()
+    antigravity = model_catalog.antigravity_launch_descriptor()
+    agy_model = antigravity['launch_default']['model']
+    return {'model': claude['launch_default']['model'],
+            'effort': claude['launch_default']['effort'],
+            'models': [item['id'] for item in claude['launch_suggestions']],
+            'efforts': list(claude['efforts']),
+            'antigravity': {'model': agy_model,
+                            'effort': antigravity['launch_default']['effort'],
+                            'models': list(antigravity['models']),
+                            'efforts': list(antigravity['models'][agy_model]['efforts'])}}
 
 
 def _validated_choices(model, effort, backend='claude'):
@@ -475,9 +466,9 @@ def _reach_host(client, start_host, clock, sleep):
 
 # @beacon[
 #   id=opc-pane@launch_manager,
-#   slice_labels=opc-pane,opc-manager,opc-host-callers,
+#   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-agents-prompts,
 #   kind=ast,
-#   comment=Launch Claude or Neon Managers with the shared Manager registry birth labels and optional typed Manager Session; retain browser UUID names host-owner joining no-effect retries and exact registered-UUID replay. Native role and result_required behavior remain unchanged.,
+#   comment=Launch Claude or Neon Managers with the shared Manager registry birth labels and optional typed Manager Session using launch_defaults_payload() — the one config/models.json catalog's Claude and Antigravity defaults, suggestion lists and canonical efforts — and retain browser UUID names host-owner joining no-effect retries and exact registered-UUID replay. Native role and result_required behavior remain unchanged.,
 # ]
 def launch_manager(*, native_uuid, name, model, effort, names, client, start_host=None, run_launch=None,
                    manager_session=None, backend='claude', clock=time.monotonic, sleep=time.sleep):

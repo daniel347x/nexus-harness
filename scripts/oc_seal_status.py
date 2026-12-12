@@ -182,10 +182,10 @@ def card_verdict(card: dict | None) -> str | None:
 def _status(card: dict | None, live: bool | None, quick_state: str | None, pause: dict | None = None) -> str:
     """Program Core's status reading (``engine.meta.rules.program_status``) over a scan's facts: no lifecycle (these
     readers ask about a program the seal has not yet closed), Program Core's pause (``meta.program(p).pause``: paused
-    while in force, UNKNOWN while it cannot be read), open work while live, the card, the root's quick_state."""
+    while in force, UNKNOWN while it cannot be read), genuine turn liveness, the card and the root's quick_state."""
     from engine.meta import rules
-    return rules.program_status(None, open_work=live is True, card=rules.card_records(card), quick_state=quick_state,
-                                pause=pause)
+    return rules.program_status(None, turn_live=live, open_legs=False, card=rules.card_records(card),
+                                quick_state=quick_state, pause=pause)
 
 
 def _quick_state(parsed: dict | None) -> str | None:

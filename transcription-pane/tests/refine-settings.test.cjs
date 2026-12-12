@@ -13,8 +13,10 @@ const __u29Model = fs.readFileSync(path.join(__dirname, '../static/conversation.
 const __u23Selection = fs.readFileSync(path.join(__dirname, '../static/conversation-selection.js'), 'utf8');
 
 const staticDir = path.join(__dirname, '..', 'static');
+const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, '../../config/models.json'), 'utf8'));
+const hydration = '\nopcModelDescriptors.hydrate(' + JSON.stringify({ schema_version: 1, models: catalog }) + ');\n';
 const sources = ['refine-defaults.js', 'refine-core.js', 'refine-settings.js']
-  .map((name) => fs.readFileSync(path.join(staticDir, name), 'utf8')).join('\n');
+  .map((name) => fs.readFileSync(path.join(staticDir, name), 'utf8')).join('\n') + hydration;
 
 function storage(saved = {}) {
   const values = new Map(Object.entries(saved));
@@ -178,7 +180,7 @@ test('readPart/savePart/restorePart keep overrides byte-exact and mark a broken 
 test('resolveWriterSettings keeps the writer route separate: one table, defaults Opus 5.5 at medium, invalid marked', () => {
   const f = boot({ refine_note_writer_model: 'claude-fable-5-1', refine_note_writer_thinking: 'high' });
   assert.deepEqual(plain(f.api.resolveWriterSettings(f.store)), { model: 'claude-fable-5-1', thinking: 'high',
-    provenance: { model: 'saved', thinking: 'saved' }, invalidFields: {} });
+    provenance: { model: 'saved', thinking: 'saved', descriptor: 'ready' }, invalidFields: {}, ready: true });
   const bad = boot({ refine_note_writer_model: 'gpt-anything', refine_note_writer_thinking: 'ultra' });
   const r = bad.api.resolveWriterSettings(bad.store);
   assert.deepEqual([r.model, r.thinking], ['claude-opus-5-5', 'medium']);
@@ -202,7 +204,7 @@ const { pane } = require('./pane-fixture.cjs');
 const readSource = (name) => fs.readFileSync(path.join(staticDir, name), 'utf8');
 // The shared context service's real bytes, loaded right after the resolver when the asset exists and nothing before it.
 const CONTEXT_SERVICE = (() => { const file = path.join(staticDir, 'context-service.js'); return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''; })();
-const SETTINGS_SOURCE = readSource('refine-settings.js') + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '');
+const SETTINGS_SOURCE = readSource('refine-settings.js') + hydration + (CONTEXT_SERVICE ? '\n' + CONTEXT_SERVICE : '');
 function plainStorage(saved) { return storage(saved); }
 
 test('U32 G3: desktop main, phone main, note/Reply and Read Aloud send the same effective settings for the same persisted values', async () => {
@@ -219,7 +221,8 @@ test('U32 G3: desktop main, phone main, note/Reply and Read Aloud send the same 
   const phoneStore = new Map(Object.entries(saved));
   const phoneEl = new Map();
   const phoneCtx = { TextEncoder, TextDecoder, AbortController, DOMException, URLSearchParams, crypto: require('node:crypto').webcrypto,
-    document: { getElementById: (id) => { if (!phoneEl.has(id)) phoneEl.set(id, { value: '', dataset: {}, style: {}, textContent: '', selectionStart: 0, selectionEnd: 0, classList: { add() {}, remove() {} }, setAttribute(name, value) { this[name] = String(value); }, toggleAttribute(name, force) { const on = force === undefined ? this[name] == null : !!force; if (on) this[name] = ''; else delete this[name]; return on; }, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; } }); return phoneEl.get(id); } },
+    parent: { opcModelDescriptors: { state: { status: 'ready', models: catalog } } },
+    document: { getElementById: (id) => { if (!phoneEl.has(id)) phoneEl.set(id, { value: '', dataset: {}, style: {}, textContent: '', selectionStart: 0, selectionEnd: 0, querySelector: () => null, classList: { add() {}, remove() {} }, setAttribute(name, value) { this[name] = String(value); }, toggleAttribute(name, force) { const on = force === undefined ? this[name] == null : !!force; if (on) this[name] = ''; else delete this[name]; return on; }, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; } }); return phoneEl.get(id); } },
     window: { matchMedia: () => ({ matches: true }) },
     localStorage: { getItem: (k) => phoneStore.get(k) ?? null, setItem: (k, v) => phoneStore.set(k, v) },
     setTimeout: () => 1, clearTimeout() {}, setInterval() { throw new Error('phone provider has no deadline'); },
@@ -241,7 +244,7 @@ test('U32 G3: desktop main, phone main, note/Reply and Read Aloud send the same 
 
   // Note/Reply and Read Aloud: the engines' delegates over the same storage.
   const engineCtx = vm.createContext({ TextEncoder, console, localStorage: plainStorage(saved) });
-  vm.runInContext(readSource('refine-defaults.js') + '\n' + SETTINGS_SOURCE + '\n' + readSource('note-editor.js'), engineCtx);
+  vm.runInContext(readSource('refine-defaults.js') + '\n' + readSource('refine-core.js') + '\n' + SETTINGS_SOURCE + '\n' + readSource('note-editor.js'), engineCtx);
   const note = vm.runInContext('opcNoteEditor.engine.refineSettings()', engineCtx);
   const raCtx = vm.createContext({ btoa, localStorage: plainStorage(saved), crypto: globalThis.crypto, TextEncoder,
     AbortController, URLSearchParams, setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},

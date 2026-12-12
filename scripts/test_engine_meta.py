@@ -1199,7 +1199,8 @@ def test_the_cards_edit_as_the_journal_records_it_and_its_writers_turn_end_each_
     meta.step(T0 + 20)
     assert [e.facts["phase"] for e in meta.changes().events if e.kind == "seat.ended"] == ["done"]
     assert meta.program(P).records["card"] == {"state": "done", "at": T0 + 9, "text": "Done.", "owed": [],
-                                               "resumed_at": None, "seal_request": None}
+                                               "resumed_at": None, "seal_request": None,
+                                               "purpose": None, "progress": None}
     # W4-A P3/P8.5: each journal line under the root re-reads the root and its children for the keeper's mirror
     # observations; the card's own content still comes from the local file, never Workflowy.
     assert f["records"].reads - reads == 4
@@ -1363,7 +1364,8 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
                # and the App followers read them, the Manager's inbox log shows none.
                "program.changed", "tenure.changed", "session.changed",
                # Typed program authority events are records, not extra inbox log lines.
-               "prog.pause_changed", "prog.config_changed"}
+               "prog.pause_changed", "prog.config_changed",
+               "mark.changed", "mark.note_changed", "mark.view_changed", "mark.tag_def_changed", "mark.meta_changed"}
     assert set(oc_inbox_agent.RECORD_ONLY) == records
     # The Delivery table's mail kinds, the allocator's policy records, the strand's record and the review retry are
     # records of their own tables, never inbox-log lines (render_journal answers None for each).
@@ -1402,11 +1404,16 @@ def test_a_cold_start_indexes_every_session_and_announces_only_the_new():
     meta, f, _ = build()
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600, last_input_uuid="old"))
     meta.step(T0)                                                   # cold: indexed, never announced
-    assert [(e.kind, e.session) for e in meta.changes().events] == [("program.changed", None)]
+    assert [(e.kind, e.session) for e in meta.changes().events] == [
+        ("session.changed", C1), ("program.changed", None)]
+    import oc_inbox_agent
+    assert "session.changed" in oc_inbox_agent.RECORD_ONLY
+    assert oc_inbox_agent.render_journal({"event": "session.changed", "at": T0}) is None
     assert meta.session(C1).program == P
     f["claude"].put(card(W1, socket="[ap:SOCK01]", created=T0 + 1))
     meta.step(T0 + 5)
     assert [(e.kind, e.session) for e in meta.changes().events] == [
+        ("session.changed", C1),             # Record-only baseline invalidation, never inbox news.
         ("program.changed", None),          # W4-E: the cold start materialized this program's summary
         ("seat.started", W1),
         ("program.changed", None)]          # W4-E: the new session changed this program's bundle
@@ -1523,24 +1530,29 @@ def test_u03_pause_now_is_the_one_rule_over_dans_record_and_three_record_times()
     assert rules.pause_now(doubled, sealed_at=PAUSED + 9) == {"unknown": doubled["problem"]}
 
 
-def _status_before_u03(lifecycle_, *, open_work, card=None, quick_state=None):
-    """``rules.program_status`` as the base had it (main ``37313858``), verbatim, for the compatibility grid."""
+def _status_without_pause(lifecycle_, *, turn_live, open_legs, card=None, quick_state=None):
+    """``rules.program_status``'s no-pause order (§4.7's eleven rows, W5-B.5 restored), for the pause grid."""
     if (lifecycle_ or {}).get("sealed"):
         return "sealed"
-    if open_work:
+    if turn_live is True:
         return "running"
     verdict = rules.card_verdict(card)
     if verdict:
         return verdict
+    asked = (lifecycle_ or {}).get("seal_requested")
+    if isinstance(asked, dict) and not asked.get("fulfilled"):
+        return "waiting"
+    if bool(open_legs) or rules.result_now(card) == "running":
+        return "running"
     if quick_state == "seeded":
         return "running"
     return quick_state if quick_state in ("running", "halted", "done") else "UNKNOWN"
 
 
 def test_u03_program_status_reads_paused_in_its_order_and_without_a_pause_exactly_as_before():
-    """§5.2's order: sealed → UNKNOWN for a pause record that cannot be read → paused while in force → running →
-    the card's verdict → quick_state → UNKNOWN. Sealed beats paused; paused beats running, halted and done; an ended
-    pause, or none, gives exactly the answer before U03 on every combination of the other facts."""
+    """§5.2's order: sealed → UNKNOWN for a pause record that cannot be read → paused while in force → the §4.7
+    eleven-row answer (W5-B.5 restored) for every other combination. Sealed beats paused; paused beats running, halted
+    and done; an ended pause, or none, gives the same answer as no pause at all."""
     import itertools
     in_force = rules.pause_now(pause_record())
     ended = rules.pause_now(pause_record(), worked_at=PAUSED + 60)
@@ -1550,15 +1562,15 @@ def test_u03_program_status_reads_paused_in_its_order_and_without_a_pause_exactl
              {"state": "done", "at": T0, "resumed_at": T0 + 1})
     quick = (None, "seeded", "running", "halted", "done", "sealed", "paused")
     for life, work, card_, q in itertools.product(lifecycles, (False, True), cards, quick):
-        before = _status_before_u03(life, open_work=work, card=card_, quick_state=q)
-        facts = {"open_work": work, "card": card_, "quick_state": q}
+        before = _status_without_pause(life, turn_live=work, open_legs=work, card=card_, quick_state=q)
+        facts = {"turn_live": work, "open_legs": work, "card": card_, "quick_state": q}
         assert rules.program_status(life, **facts) == before
         assert rules.program_status(life, pause=None, **facts) == before
         assert rules.program_status(life, pause=ended, **facts) == before
         sealed = bool((life or {}).get("sealed"))
         assert rules.program_status(life, pause=in_force, **facts) == ("sealed" if sealed else "paused")
         assert rules.program_status(life, pause=unknown, **facts) == ("sealed" if sealed else "UNKNOWN")
-    assert "paused" not in {_status_before_u03(None, open_work=False, quick_state="paused")}   # quick_state never says
+    assert "paused" not in {_status_without_pause(None, turn_live=False, open_legs=False, quick_state="paused")}
 
 
 def test_u03_a_paused_program_reads_paused_with_its_underlying_status_and_its_problems():
@@ -1650,7 +1662,9 @@ def test_u03_a_resume_ends_a_pause_in_every_card_state_and_an_unread_card_keeps_
     f["records"].cards[P] = {"purpose": {"text": "the trial"}, "owed": {"items": []}}       # no Result part
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600))
     assert meta.step(T0 + 200)["errors"] == [] and meta.program(P).status == "paused"
-    assert meta.program(P).records["card"] is None
+    assert meta.program(P).records["card"] == {
+        "state": None, "at": None, "text": "", "owed": [], "resumed_at": None,
+        "seal_request": None, "purpose": {"text": "the trial", "at": None}, "progress": None}
     f["records"].cards[P] = {"purpose": {"text": "the trial"}, "owed": {"items": []}, "resumed_at": PAUSED + 30}
     f["journal"].append(dict(CARD_EDIT))                     # the card read again (a write under the root, a turn end)
     assert meta.step(T0 + 300)["errors"] == []

@@ -52,7 +52,7 @@ def _dedupe_roots(roots: tuple[Path, ...]) -> list[Path]:
 #   id=opc-v2@V2Updater,
 #   slice_labels=opc-v2,opc-v2-updater,
 #   kind=ast,
-#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts, realpath-deduplicated Claude JSONL roots with Room-active and LRU-pinned direct-stat watchlist, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl (zero host.sqlite3 reads), and Room (closed per tick, paged Room.sessions, canonical status/turn_live/context, archived/sealed excluded, bounded recent Managers, marks refreshed strictly on witness change or reset, Room errors surfaced to health), plus on-demand single-session ingest and atomic daily 30-day archive pruning (cleaning cursors, caches, and reader LRU).,
+#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts, realpath-deduplicated Claude JSONL roots with Room-active and LRU-pinned direct-stat watchlist, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl (zero host.sqlite3 reads), and Room (closed per tick, paged Room.sessions, canonical status/turn_live/context/card_summary forwarded directly from Room.programs() with zero N+1 Room calls, archived/sealed excluded, bounded recent Managers via Room.tenures+Room.sessions, plus Room.marks/Room.notes/Room.mark_revisions snapshots refreshed strictly on witness change or reset, Room errors surfaced to health), plus on-demand single-session ingest and atomic daily 30-day archive pruning (cleaning cursors, caches, and reader LRU).,
 # ]
 class V2Updater:
     def __init__(
@@ -1225,6 +1225,7 @@ class V2Updater:
                 "kind": p.get("kind"),
                 "status": p.get("status") or "UNKNOWN",
                 "turn_live": bool(p.get("turn_live")),
+                "card_summary": p.get("card_summary"),
                 "active_sessions": active_sessions,
                 "quiet_since": _epoch_ms(p.get("quiet_since")),
                 "paused": bool(p.get("paused")),

@@ -85,7 +85,8 @@ def test_the_production_card_reader_reads_the_librarys_local_file_and_never_work
                                         "resumed_at": None}), encoding="utf-8")
     records._run = None                                                   # no Workflowy client is ever asked
     assert card_records(records.card(P)) == {"state": "done", "at": T0, "text": "Done. For the human → [ap:HUMAN1]",
-                                             "owed": ["x"], "resumed_at": None, "seal_request": None}
+                                             "owed": ["x"], "resumed_at": None, "seal_request": None,
+                                             "purpose": None, "progress": None}
 
 
 def test_the_production_child_listing_names_each_node_as_the_port_does(monkeypatch):

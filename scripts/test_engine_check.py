@@ -7,13 +7,12 @@ and still raises at the next (Desk-041, [ap:X4EJPL]) is told the same way. The s
 exporter's bookmark standing still, is told once, and once more when it runs well again.
 
 Real here: the store on a file (Store.open and its patience, a second connection's open BEGIN IMMEDIATE), Seats'
-heartbeat reader, the tripwire's halt reader, the check's memory, the delivery table, oc_managers.manager_state (the
-inbox's status, the primary's tenure and every role's health, read from the store) and oc_steer.run_manager's at-once
-route through run_opencode. Faked only at the edge: the unit's systemctl reading, the jobs' systemd facts (w.jobs, as
-job_readings returns them; the readers themselves on a faked subprocess), the Workflowy pages and the conversations, a
-holder's liveness, and OpenCode's send (oc_prompt, confirm_prompt). No keeper runs but in one real-path test of a
-raising step (its own Door, on a fake backend): everywhere else the keeper is dead, and the engine's Door (the keeper's
-sender) refuses to be used."""
+heartbeat reader, the tripwire's halt reader, the check's memory, and every verdict, state machine and alarm text.
+Faked only at the edge: the unit's systemctl reading, the jobs' systemd facts (w.jobs, as job_readings returns them;
+the readers themselves on a faked subprocess), and the check's one send (oc_engine.send, injected here as a stub that
+returns delivered, refused or dry run and records each attempt's Mail key and text). Real durable Mail is covered in
+test_w5b3_mail_workers_halt.py. No keeper runs but in one real-path test of a raising step (its own Door, on a fake
+backend): everywhere else the keeper is dead, and the engine's Door (the keeper's sender) refuses to be used."""
 from __future__ import annotations
 
 import json
@@ -30,8 +29,6 @@ REAL_DOOR_SEND = Door.send   # the keeper's own sends (the world below forbids t
 HEALTH = "claude-host-health"   # the Claude host's own answer, judged apart from its count (Desk-108, [ap:R0UWHX])
 T = 1_800_000_000.0          # 2027-01-15 08:00 UTC
 M = 60.0
-PRIMARY = "ses_mgr00000000000000000345"
-INBOX = "ses_inbox0000000000000000001"
 QUICK = 0.3                  # the tests' patience for the store: the same path as the check's 5 s, shorter waits
 SPAWNS: list = []            # every detached child this module asks for: recorded, never run (the check's one act)
 
@@ -54,14 +51,6 @@ def _never_spawn_a_real_child(monkeypatch):
     yield SPAWNS
 
 
-class _NoWorkflowy:
-    async def __aenter__(self):
-        raise RuntimeError("Workflowy not reachable in this test")
-
-    async def __aexit__(self, *a):
-        return False
-
-
 def unit(active="active", sub="running", *, frozen=False, restarts=0, since=T - 3600, installed=True,
          result="success"):
     """oc-engine's systemctl reading, as unit_state returns it (the one thing read from systemd)."""
@@ -80,36 +69,28 @@ def beat(at, number=7, errors=None):
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    """Manager-Session-345, the primary, on OpenCode; the inbox covering on another session; no tripwire halt."""
-    import oc_common
-    import oc_managers
-    import oc_steer
-    from engine.seats import Seats, health
-    w = SimpleNamespace(sent=[], unit=unit(), halt=tmp_path / "tripwire-state.json", jobs={})
-    mgr = {"id": PRIMARY, "agent": "manager", "title": "Manager-Session-345", "time": {"created": 1, "updated": 2}}
-    convs = {PRIMARY: {"id": PRIMARY, "backend": "opencode", "numbers": ["345"], "title": mgr["title"],
-                       "status": "idle", "busy": False, "active_at": 2}}
+    """Manager-Session-345, the primary, with the check's one send edge injected: an in-process stub that records
+    each attempt's Mail key, text and outcome and returns the outcome the test asks for (delivered, refused or dry
+    run). Every other input is a real store read or a faked systemd/answer reading."""
+    w = SimpleNamespace(sent=[], unit=unit(), halt=tmp_path / "tripwire-state.json", jobs={}, refuse=None)
 
-    async def pages():
-        return oc_common.newest_session_row([{"name": "Manager-Session-345 #wfy-ns--local", "uuid": "dock-345"}]), []
+    def send(text, *, key, kind="notice", dry_run=False, patience=None):
+        if dry_run:
+            print(f"Dry run: Mail notice → role:primary · {key}\n{text}")
+            return {"outcome": "dry run", "code": 0, "to": "role:primary", "message_id": None,
+                    "mail_row_id": None, "mail_key": key, "worker_launch": None, "detail": None}
+        outcome = "refused" if w.refuse else "delivered"
+        w.sent.append((key, text, outcome))
+        return {"outcome": outcome, "code": 1 if w.refuse else 0,
+                "to": "role:primary" if w.refuse else "Manager-Session-345",
+                "message_id": None if w.refuse else f"M-{len(w.sent)}",
+                "mail_row_id": None if w.refuse else len(w.sent),
+                "mail_key": key, "worker_launch": None, "detail": w.refuse}
 
-    def prompt(sid, message, delivery="steer", metadata=None, **pinned):
-        w.sent.append((sid, message, delivery))
-        return 200, {"id": pinned.get("id") or "msg_1"}
-
-    monkeypatch.setattr(oc_managers, "read_pages", pages)
-    monkeypatch.setattr(oc_managers, "read_conversations", lambda: (convs, {"claude": True, "opencode": True}, []))
-    monkeypatch.setattr(health, "_alive", lambda session: (True, "alive (OpenCode)"))
-    monkeypatch.setattr(oc_steer, "oc_sessions", lambda: [mgr])
-    monkeypatch.setattr(oc_steer, "oc_status", lambda: (True, {}))
-    monkeypatch.setattr(oc_steer, "oc_prompt", prompt)
-    monkeypatch.setattr(oc_steer, "confirm_prompt", lambda sid, mid: ("delivered", f"{mid} in the history"))
-    monkeypatch.setattr(oc_steer, "Workflowy", _NoWorkflowy)
-    monkeypatch.setattr(oc_steer, "WorkflowyHTTP", _NoWorkflowy)
+    monkeypatch.setattr(oc_engine, "send", send)
     monkeypatch.setattr(Door, "send", lambda *a, **k: pytest.fail("the alarm never goes through the keeper's Door"))
     monkeypatch.setattr(oc_engine, "job_readings", lambda memory=None: w.jobs, raising=False)  # faked edge facts
     monkeypatch.setenv("OC_TRIPWIRE_STATE", str(w.halt))
-    Seats.open().hand_over("inbox", to=INBOX, page="[ap:INBX01]", tell=False)   # the inbox covers
     return w
 
 
@@ -129,11 +110,10 @@ def test_a_hung_keeper_is_told_to_the_primary_at_once_never_through_the_inbox(wo
     result = look(world, T)
     assert (result["state"], result["told"], result["sent"]["outcome"]) == ("hung", "alarm", "delivered")
     assert result["sent"]["to"] == "Manager-Session-345" and not result["owed"]
-    [(target, message, delivery)] = world.sent
-    assert target == PRIMARY and delivery == "steer"            # straight to the primary while the inbox covers
-    assert message.startswith("Engine check writes: ENGINE DOWN: the keeper is hung: its unit reads active (running), "
+    [(key, message, outcome)] = world.sent
+    assert key.startswith("engine-alarm:keeper:") and outcome == "delivered"
+    assert message.startswith("ENGINE DOWN: the keeper is hung: its unit reads active (running), "
                               f"but no pass since {oc_engine._hhmm(T - 6 * M)} (5 minutes).")   # 5 min 59.5 s
-    assert message.endswith("(from Engine check, not Dan)")   # the engine check's, never Dan's
     for words in ("no inbox batches, no program rings, no check-in or allocator wakes", "oc.sh engine status",
                   f"in one command: {oc_engine.LAUNCHER} engine restart", "sudo systemctl restart oc-engine",
                   "tells you once more, when passes resume"):
@@ -161,8 +141,8 @@ def test_passes_resuming_are_told_once(world):
     result = look(world, T + 9 * M + 5)
     assert (result["state"], result["told"], result["sent"]["outcome"]) == ("passing", "recovery", "delivered")
     message = world.sent[-1][1]
-    assert world.sent[-1][0] == PRIMARY and message.startswith(
-        f"Engine check writes: ENGINE BACK: oc-engine passes again (pass 8 at {oc_engine._hhmm(T + 9 * M)}), quiet for "
+    assert result["sent"]["to"] == "Manager-Session-345" and message.startswith(
+        f"ENGINE BACK: oc-engine passes again (pass 8 at {oc_engine._hhmm(T + 9 * M)}), quiet for "
         f"15 minutes ({oc_engine._hhmm(T - 6 * M)} to {oc_engine._hhmm(T + 9 * M)}; it was hung).")
     for later in (10, 11, 30):
         beat(T + later * M - 5, number=later)
@@ -190,32 +170,36 @@ def test_a_stopped_unit_is_told_once(world, reading, words):
 
 # ---------------------------------------------------------------------------------------------- the store unavailable
 
-def test_a_store_held_by_another_connections_write_transaction_still_gets_its_alarm_out(world):
-    """The hung keeper holds its write transaction open: every Store.open (the check's own look, and the inbox's, the
-    roles' and the primary's tenure reads on the send path) waits its patience and is refused; the primary still
-    comes from Workflowy and the conversations, and the alarm goes out, at once, to the primary."""
+def test_a_store_held_by_another_connections_write_transaction_is_told_and_the_send_fails_closed(world):
+    """The hung keeper holds its write transaction open. The check's read still sees the last committed pass (a WAL
+    reader is not blocked), and the keeper's own silence past five minutes is the alarm; a durable Mail send cannot
+    commit against the held store, so it is refused and the alarm stays owed — never a native fallback. The real
+    send's failure is covered centrally (test_w5b3_mail_workers_halt.py); this is the verdict."""
+    world.refuse = "OperationalError: database is locked"       # what a send against the held store meets
     beat(T - 30)
     assert look(world, T)["state"] == "passing"                 # the check saw the pass at T - 30 s
     holder = Store.open()
     with holder.write("engine") as tx:                          # a second real connection: BEGIN IMMEDIATE, a write
         tx.execute("UPDATE engine_heartbeat SET pid = 9999 WHERE id = 1")
         unsure = look(world, T + 2 * M)
-        assert (unsure["state"], unsure["told"]) == ("unsure", None) and "database is locked" in unsure["reason"]
+        assert (unsure["state"], unsure["told"]) == ("passing", None)   # a reader sees the committed heartbeat
         result = look(world, T + 6 * M)
-        assert (result["state"], result["told"], result["sent"]["outcome"]) == ("unreadable", "alarm", "delivered")
+        assert (result["state"], result["told"], result["sent"]["outcome"]) == ("hung", "alarm", "refused")
+        assert result["owed"] is True
     holder.close()                                              # committed only now: the check waited on nobody
-    [(target, message, _)] = world.sent
-    assert target == PRIMARY and message.startswith("Engine check writes: ENGINE DOWN: the engine's store cannot be "
-                                                    "opened (OperationalError: database is locked)")
-    assert f"no pass seen since {oc_engine._hhmm(T - 30)} (6 minutes)" in message
+    [(key, message, outcome)] = world.sent
+    assert key.startswith("engine-alarm:keeper:") and outcome == "refused"
+    assert message.startswith("ENGINE DOWN: the keeper is hung")
+    assert f"no pass since {oc_engine._hhmm(T - 30)} (6 minutes)" in message
     assert inbox_items() == {}
     with Store.open() as store:
         [row] = store.read("SELECT pass, started_at, pid FROM engine_heartbeat")
     assert tuple(row) == (7, T - 30, 9999)                      # the check wrote nothing; the holder's write stands
 
 
-def test_a_damaged_store_is_told_as_unreadable(world):
+def test_a_damaged_store_is_told_as_unreadable_and_the_send_fails_closed(world):
     from engine.store import default_path
+    world.refuse = "DatabaseError: file is not a database"      # a send against the damaged store cannot commit
     beat(T - 30)
     look(world, T)
     for suffix in ("", "-wal", "-shm"):
@@ -225,8 +209,8 @@ def test_a_damaged_store_is_told_as_unreadable(world):
     default_path().write_bytes(b"not a database at all " * 64)
     assert look(world, T + 3 * M)["state"] == "unsure"
     result = look(world, T + 6 * M)
-    assert (result["state"], result["sent"]["outcome"]) == ("unreadable", "delivered")
-    assert "file is not a database" in world.sent[0][1]
+    assert (result["state"], result["sent"]["outcome"], result["owed"]) == ("unreadable", "refused", True)
+    assert world.sent[0][2] == "refused" and "file is not a database" in world.sent[0][1]
 
 
 # ---------------------------------------------------------------------------------------------- restarts, halts, starts
@@ -294,9 +278,9 @@ def test_a_keeper_that_cannot_read_its_delivery_table_is_told_once_and_once_more
     beat(T - 30, errors={"delivery table": [TABLE_ERROR]})
     result = look(world, T)
     assert (result["state"], result["told"], result["sent"]["outcome"]) == ("table", "alarm", "delivered")
-    [(target, message, delivery)] = world.sent
-    assert target == PRIMARY and delivery == "steer" and message.startswith(
-        f"Engine check writes: ENGINE TABLE UNREADABLE: oc-engine passes (pass 7 at {oc_engine._hhmm(T - 30)}), but it "
+    [(key, message, outcome)] = world.sent
+    assert key.startswith("engine-alarm:keeper:") and outcome == "delivered" and message.startswith(
+        f"ENGINE TABLE UNREADABLE: oc-engine passes (pass 7 at {oc_engine._hhmm(T - 30)}), but it "
         f"cannot read its delivery table ({TABLE_ERROR}).")
     for words in ("everything it sends you rides the inbox's batch", "said as what it is", "standing delivery",
                   "sudo systemctl restart oc-engine", "tells you once more, when it reads its table again"):
@@ -313,7 +297,7 @@ def test_a_keeper_that_cannot_read_its_delivery_table_is_told_once_and_once_more
     result = look(world, T + 6 * M)
     assert (result["state"], result["told"], result["sent"]["outcome"]) == ("passing", "recovery", "delivered")
     assert world.sent[-1][1].startswith(
-        f"Engine check writes: ENGINE BACK: oc-engine reads its delivery table again (pass 1 at "
+        f"ENGINE BACK: oc-engine reads its delivery table again (pass 1 at "
         f"{oc_engine._hhmm(T + 5 * M + 10)}); for 5 minutes ({oc_engine._hhmm(T - 30)} to "
         f"{oc_engine._hhmm(T + 5 * M + 10)}) everything it sent you rode the batch.")
     assert look(world, T + 7 * M)["told"] is None and len(world.sent) == 2 and inbox_items() == {}
@@ -326,7 +310,7 @@ def test_a_keeper_with_an_unreadable_table_that_then_stops_passing_is_told_as_a_
     assert look(world, T)["told"] == "alarm"
     result = look(world, T + 6 * M)                                          # no pass since T - 30 s: hung
     assert (result["state"], result["told"], result["sent"]["outcome"]) == ("hung", "alarm", "delivered")
-    assert world.sent[-1][1].startswith("Engine check writes: ENGINE DOWN: the keeper is hung")
+    assert world.sent[-1][1].startswith("ENGINE DOWN: the keeper is hung")
     world.unit = unit(since=T + 7 * M)                                       # restarted, on the same unreadable table
     beat(T + 7 * M + 10, number=1, errors={"delivery table": [TABLE_ERROR]})
     result = look(world, T + 8 * M)
@@ -354,15 +338,15 @@ def test_a_step_raising_at_two_looks_is_told_once_and_once_more_at_a_clean_look(
     assert len(world.sent) == 1, "a step raising at two looks and the check silent: the morning's case"
     assert f"its seats step raised at {oc_engine._hhmm(T)}: told if still raising at the next look" in first["reason"]
     assert (result["state"], result["told"], result["sent"]["outcome"]) == ("step", "alarm", "delivered")
-    [(target, message, delivery)] = world.sent
-    assert target == PRIMARY and delivery == "steer" and message.startswith(
-        f"Engine check writes: ENGINE STEP FAILING: oc-engine passes (pass 112 at {oc_engine._hhmm(T + M - 30)}), but "
+    [(key, message, outcome)] = world.sent
+    assert key.startswith("engine-alarm:keeper:") and outcome == "delivered" and message.startswith(
+        f"ENGINE STEP FAILING: oc-engine passes (pass 112 at {oc_engine._hhmm(T + M - 30)}), but "
         f"its seats step has raised at every look since {oc_engine._hhmm(T)} (1 minute): {IMPORT}.\nIts other steps "
         "still run at every pass; this one does none of its work")
     for words in ("engine status (every pass's errors)", "changed on disk after it started (a merge to main)",
                   "sudo systemctl restart oc-engine", "tells you once more, when a look finds its steps running clean"):
         assert words in message
-    assert message.endswith("(from Engine check, not Dan)") and inbox_items() == {}
+    assert inbox_items() == {}
     beat(T + 2 * M - 30, number=124, errors={"seats": [IMPORT]})
     assert look(world, T + 2 * M)["told"] is None and len(world.sent) == 1          # still raising: told once
     monkeypatch.setattr(oc_engine, "unit_state", lambda name=None: {**world.unit, "installed": True})
@@ -374,7 +358,7 @@ def test_a_step_raising_at_two_looks_is_told_once_and_once_more_at_a_clean_look(
     result = look(world, T + 3 * M)
     assert (result["state"], result["told"], result["sent"]["outcome"]) == ("passing", "recovery", "delivered")
     assert world.sent[-1][1].startswith(
-        f"Engine check writes: ENGINE BACK: oc-engine's steps run clean again (pass 136 at "
+        f"ENGINE BACK: oc-engine's steps run clean again (pass 136 at "
         f"{oc_engine._hhmm(T + 3 * M - 30)}); its seats step raised at every look for 2 minutes "
         f"({oc_engine._hhmm(T)} to {oc_engine._hhmm(T + 3 * M - 30)}).")
     beat(T + 4 * M - 30, number=148)
@@ -418,7 +402,7 @@ def test_a_raising_step_and_a_silence_are_two_outages_each_told(world):
     assert look(world, T + M)["told"] == "alarm"
     result = look(world, T + 6 * M)                                 # no pass since T + M - 30 s: hung
     assert (result["state"], result["told"], result["sent"]["outcome"]) == ("hung", "alarm", "delivered")
-    assert world.sent[-1][1].startswith("Engine check writes: ENGINE DOWN: the keeper is hung")
+    assert world.sent[-1][1].startswith("ENGINE DOWN: the keeper is hung")
     world.unit = unit(since=T + 7 * M)                              # restarted; its batch still raises
     beat(T + 7 * M + 10, number=113, errors={"seats": [IMPORT]})
     result = look(world, T + 8 * M)
@@ -426,7 +410,7 @@ def test_a_raising_step_and_a_silence_are_two_outages_each_told(world):
     beat(T + 9 * M - 30, number=125, errors={"seats": [IMPORT]})
     result = look(world, T + 9 * M)
     assert (result["state"], result["told"], result["sent"]["outcome"]) == ("step", "alarm", "delivered")
-    assert len(world.sent) == 4 and world.sent[-1][1].startswith("Engine check writes: ENGINE STEP FAILING")
+    assert len(world.sent) == 4 and world.sent[-1][1].startswith("ENGINE STEP FAILING")
     import oc_steer
     steps = {name: "RuntimeError: " + "x" * 286 for name in ("intents", "meta", "switchboard", "seats", "housekeeping")}
     drilled = oc_engine.drill("step", T, patience=QUICK)
@@ -443,6 +427,7 @@ def test_a_real_keeper_whose_batch_raises_at_every_pass_is_told_at_the_second_lo
     look can land there every time). That first beat says the last pass's errors, so the second look tells. Restarted
     on code that runs, its first pass's first beat still says the old error; the look after a pass ran clean recovers."""
     from engine.meta import Meta
+    from engine.prog import ProgRecords
     from engine.seats import Seats, batch, load
     from test_engine_keeper import keeper as a_keeper
     from test_engine_seats import FakeBackend
@@ -452,6 +437,8 @@ def test_a_real_keeper_whose_batch_raises_at_every_pass_is_told_at_the_second_lo
     monkeypatch.setattr(Door, "send", REAL_DOOR_SEND)              # the keeper's own sends reach its fake backend
     monkeypatch.setattr(batch, "advance", stale)                    # a lazy import of the stale module, every pass
     store, backend = Store.open(), FakeBackend()
+    ProgRecords.ensure(store)
+    ProgRecords(store).mark_migrated(at=T)
     seats = Seats(store, load(), door=Door(store, {"claude": backend, "opencode": backend}))
     looks, real_step = {}, Meta.step
 
@@ -465,9 +452,9 @@ def test_a_real_keeper_whose_batch_raises_at_every_pass_is_told_at_the_second_lo
         keeper.run_pass(float(now))
     assert [looks[T + m * M]["state"] for m in range(4)] == ["passing", "passing", "step", "step"]
     assert [looks[T + m * M]["told"] for m in range(4)] == [None, None, "alarm", None]
-    [(target, message, _)] = world.sent
-    assert target == PRIMARY and message.startswith(
-        f"Engine check writes: ENGINE STEP FAILING: oc-engine passes (pass 7 at {oc_engine._hhmm(T + 2 * M)}), but its "
+    [(key, message, outcome)] = world.sent
+    assert key.startswith("engine-alarm:keeper:") and outcome == "delivered" and message.startswith(
+        f"ENGINE STEP FAILING: oc-engine passes (pass 7 at {oc_engine._hhmm(T + 2 * M)}), but its "
         f"seats step has raised at every look since {oc_engine._hhmm(T + M)} (1 minute): inbox:batch: ImportError: "
         "cannot import name 'prose_flag' from 'oc_common' (/repo/scripts/oc_common.py).")
     monkeypatch.setattr(batch, "advance", lambda *a, **k: None)    # restarted: it loads the code on disk, which runs
@@ -476,9 +463,9 @@ def test_a_real_keeper_whose_batch_raises_at_every_pass_is_told_at_the_second_lo
     for now in range(int(T + 4 * M), int(T + 5 * M) + 1, 20):
         keeper.run_pass(float(now))
     assert (looks[T + 4 * M]["state"], looks[T + 4 * M]["told"]) == ("step", None)   # its first beat: the old error
-    assert (looks[T + 5 * M]["state"], looks[T + 5 * M]["told"]) == ("passing", "recovery")
+    assert (looks[T + 5 * M]["state"], looks[T + 5 * M]["told"]) == ("passing", "recovery"), looks[T + 5 * M]
     assert len(world.sent) == 2 and world.sent[1][1].startswith(
-        f"Engine check writes: ENGINE BACK: oc-engine's steps run clean again (pass 14 at {oc_engine._hhmm(T + 5 * M)}); "
+        f"ENGINE BACK: oc-engine's steps run clean again (pass 14 at {oc_engine._hhmm(T + 5 * M)}); "
         f"its seats step raised at every look for {oc_engine._minutes(4 * M - 1)}")
     assert inbox_items() == {}
 
@@ -490,8 +477,8 @@ def test_a_dry_run_and_a_drill_send_nothing_and_change_nothing(world, capsys):
     result = look(world, T, dry_run=True)
     assert (result["told"], result["sent"]["outcome"]) == ("alarm", "dry run") and world.sent == []
     shown = capsys.readouterr().out
-    assert "Engine check writes: ENGINE DOWN: the keeper is hung" in shown and "DRY RUN" in shown
-    assert ", at once (the delivery table: the engine check" in shown       # the route the real one takes
+    assert "ENGINE DOWN: the keeper is hung" in shown
+    assert "Dry run: Mail notice → role:primary · engine-alarm:keeper:" in shown   # the exact Mail key and recipient
     assert oc_engine.recall() == {}                             # no memory: the real look still owes the alarm
     drilled = oc_engine.drill("unreadable", T, patience=QUICK)
     assert drilled["sent"]["outcome"] == "dry run" and world.sent == [] and oc_engine.recall() == {}
@@ -521,19 +508,19 @@ def test_a_hung_or_unreadable_keepers_alarm_carries_the_one_capture_then_restart
     assert world.sent == []
 
 
-def test_a_send_refused_before_it_was_handed_over_is_owed_and_tried_again(world, monkeypatch):
-    import oc_steer
+def test_a_send_refused_before_it_was_handed_over_is_owed_and_tried_again(world):
     beat(T - 10 * M)
-    real = oc_steer.oc_sessions
-    monkeypatch.setattr(oc_steer, "oc_sessions", lambda: (_ for _ in ()).throw(ConnectionError("OpenCode down")))
+    world.refuse = "Mail admission refused: the engine store cannot be opened"   # the send's own refusal, at its edge
     result = look(world, T)
     assert (result["told"], result["sent"]["outcome"], result["owed"]) == ("alarm", "refused", True)
-    assert "OpenCode unavailable" in result["sent"]["detail"] and world.sent == []
+    assert "Mail admission refused" in result["sent"]["detail"]
+    [(key, _, outcome)] = world.sent
+    assert key.startswith("engine-alarm:keeper:") and outcome == "refused"
     assert oc_engine.recall()["outage"]["told"] is None
-    monkeypatch.setattr(oc_steer, "oc_sessions", real)
+    world.refuse = None
     again = look(world, T + M)
     assert (again["told"], again["sent"]["outcome"], again["owed"]) == ("alarm", "delivered", False)
-    assert len(world.sent) == 1
+    assert len(world.sent) == 2 and world.sent[-1][2] == "delivered"
 
 
 def test_the_check_as_a_command_and_its_lines_in_engine_status(world, monkeypatch, capsys):
@@ -648,15 +635,15 @@ def test_a_job_whose_runs_keep_failing_is_told_once_and_once_more_when_it_runs_w
     result = watch(world, T + M)
     assert len(world.sent) == 1, "a job failing fifteen minutes and the check silent: the report's case"
     assert result["jobs"]["oc-export"] == "failing" and result["jobs_told"] == [("oc-export", "alarm")]
-    [(target, message, delivery)] = world.sent
-    assert target == PRIMARY and delivery == "steer" and message.startswith(
-        "Engine check writes: BACKGROUND JOB FAILING: oc-export (nexus-data, every program in Git, every minute): every "
+    [(key, message, outcome)] = world.sent
+    assert key.startswith("engine-alarm:oc-export:") and outcome == "delivered" and message.startswith(
+        "BACKGROUND JOB FAILING: oc-export (nexus-data, every program in Git, every minute): every "
         f"run since {hhmm(first)} has failed (15 runs in 15 minutes; the newest at {hhmm(T + M - 30)}: exit-code); its "
         f"last good run was at {hhmm(T - 15 * M)}.")
     for words in ("journalctl -u oc-export -n 50", "oc.sh export status", "its row on ✅ A HEALTHY SYSTEM [ap:813C0E]",
                   "tells you once more when it runs well again"):
         assert words in message
-    assert message.endswith("(from Engine check, not Dan)") and inbox_items() == {}
+    assert inbox_items() == {}
     for minute in range(2, 40):                                             # it keeps failing: told once
         world.jobs = {"oc-export": timer_job(T - 15 * M, T + minute * M - 30, failed=14 + minute, since=first)}
         assert watch(world, T + minute * M)["jobs_told"] == []
@@ -669,7 +656,7 @@ def test_a_job_whose_runs_keep_failing_is_told_once_and_once_more_when_it_runs_w
     result = watch(world, T + 54 * M)
     assert result["jobs_told"] == [("oc-export", "recovery")] and len(world.sent) == 2
     assert world.sent[1][1].startswith(
-        "Engine check writes: BACKGROUND JOB BACK: oc-export (nexus-data, every program in Git, every minute) runs well "
+        "BACKGROUND JOB BACK: oc-export (nexus-data, every program in Git, every minute) runs well "
         f"again (its last good run {hhmm(T + 54 * M - 20)}), after 67 minutes ({hhmm(first)} to "
         f"{hhmm(T + 54 * M - 20)}; it was failing).")
     for minute in (55, 56):
@@ -680,7 +667,7 @@ def test_a_job_whose_runs_keep_failing_is_told_once_and_once_more_when_it_runs_w
     assert memory["last_alarm"]["outcome"] == memory["last_recovery"]["outcome"] == "delivered"
     world.jobs = {"oc-export": timer_job(T + 56 * M - 20, T + 72 * M - 30, failed=15, since=T + 57 * M)}
     watch(world, T + 72 * M)                                                # failing again: a new outage, told
-    assert len(world.sent) == 3 and world.sent[2][1].startswith("Engine check writes: BACKGROUND JOB FAILING")
+    assert len(world.sent) == 3 and world.sent[2][1].startswith("BACKGROUND JOB FAILING")
     monkeypatch.setattr(oc_engine, "unit_state", lambda name=None, **k: {**world.unit, "installed": True})
     monkeypatch.setattr(oc_engine.time, "time", lambda: T + 72 * M)
     oc_engine.main(["status"])
@@ -704,7 +691,7 @@ def test_one_failed_run_of_a_frequent_job_is_never_told_and_the_one_run_of_a_dai
     assert watch(world, T + 17 * M)["jobs"]["wsl-backup-daily"] == "watching" and world.sent == []
     result = watch(world, T + 18 * M)
     assert result["jobs_told"] == [("wsl-backup-daily", "alarm")] and world.sent[0][1].startswith(
-        "Engine check writes: BACKGROUND JOB FAILING: wsl-backup-daily (the daily base and local Git set, daily): "
+        "BACKGROUND JOB FAILING: wsl-backup-daily (the daily base and local Git set, daily): "
         f"every run since {hhmm(daily)} has failed "
         f"(1 run in 15 minutes; the newest at {hhmm(daily)}: "
         f"exit-code); its last good run was at 2027-01-14 08:00 UTC.")
@@ -717,7 +704,7 @@ def test_a_run_that_hangs_is_told_and_a_timer_switched_off_or_a_halt_keeps_a_job
     assert watch(world, T)["jobs"]["oc-export"] == "hung"
     [(_, message, _)] = world.sent
     assert message.startswith(
-        "Engine check writes: BACKGROUND JOB HUNG: oc-export (nexus-data, every program in Git, every minute): a run has "
+        "BACKGROUND JOB HUNG: oc-export (nexus-data, every program in Git, every minute): a run has "
         f"been going since {hhmm(T - 61 * M)} (61 minutes), and none has ended well since {hhmm(T - 62 * M)}.")
     world.jobs = {"oc-export": timer_job(timer="inactive", enabled="disabled")}   # `oc.sh export timer --off`
     result = watch(world, T + M)
@@ -749,13 +736,13 @@ def test_the_exporters_bookmark_standing_through_an_hour_of_its_runs_is_told_and
     assert watch(world, start + 61 * M)["jobs"]["oc-export"] == "stuck"
     [(_, message, _)] = world.sent
     assert message.startswith(
-        "Engine check writes: BACKGROUND JOB STUCK: oc-export (nexus-data, every program in Git, every minute): its runs "
+        "BACKGROUND JOB STUCK: oc-export (nexus-data, every program in Git, every minute): its runs "
         f"end, but its bookmark in the write journal has not moved since {hhmm(start)} (61 minutes) while the journal "
         "grew past it: what was written since is not in Git.")
     moved = {"cursor": "activity-2027-01.jsonl:9000", "end": "activity-2027-01.jsonl:9400"}
     world.jobs = {"oc-export": timer_job(start + 62 * M - 20, positions=moved)}
     assert watch(world, start + 62 * M)["jobs_told"] == [("oc-export", "recovery")]
-    assert world.sent[1][1].startswith("Engine check writes: BACKGROUND JOB BACK: oc-export") and "it was stuck" in \
+    assert world.sent[1][1].startswith("BACKGROUND JOB BACK: oc-export") and "it was stuck" in \
         world.sent[1][1]
     world.jobs = {"oc-export": timer_job(start + 63 * M - 20, positions={"error": "AttributeError: no cursor"})}
     result = watch(world, start + 63 * M)                                     # its reader broke: said, never an alarm
@@ -768,13 +755,13 @@ def test_a_service_that_stays_down_five_minutes_is_told_once_and_once_more_when_
     for minute in range(5):
         assert watch(world, T + minute * M)["jobs"]["oc-tripwire"] == "watching"
     assert watch(world, T + 5 * M)["jobs"]["oc-tripwire"] == "down" and world.sent[0][1].startswith(
-        "Engine check writes: BACKGROUND JOB DOWN: oc-tripwire (the WSL sentinel watcher, continuous): it is not "
+        "BACKGROUND JOB DOWN: oc-tripwire (the WSL sentinel watcher, continuous): it is not "
         f"running since {hhmm(T)}: its unit reads failed (failed, exit-code).")
     assert "systemctl status oc-tripwire" in world.sent[0][1]
     world.jobs = {"oc-tripwire": service_job(since=T + 9 * M - 10)}
     assert watch(world, T + 9 * M)["jobs_told"] == [("oc-tripwire", "recovery")]
     assert world.sent[1][1].startswith(
-        "Engine check writes: BACKGROUND JOB BACK: oc-tripwire (the WSL sentinel watcher, continuous) runs well again "
+        "BACKGROUND JOB BACK: oc-tripwire (the WSL sentinel watcher, continuous) runs well again "
         f"(running since {hhmm(T + 9 * M - 10)}), after 8 minutes ({hhmm(T)} to {hhmm(T + 9 * M - 10)}; it was down).")
     for minute in range(10, 17):                                            # a crash loop: restarts at every look
         world.jobs = {"oc-memory-cap-watch": service_job(restarts=minute, since=T + minute * M - 5)}
@@ -783,25 +770,31 @@ def test_a_service_that_stays_down_five_minutes_is_told_once_and_once_more_when_
     assert "systemd keeps restarting it (16 automatic restarts so far)" in world.sent[2][1]
 
 
-def test_jobs_told_at_one_look_are_one_message_and_a_long_one_is_told_in_brief(world):
+def test_jobs_told_at_one_look_are_independent_messages_in_jobs_order(world):
+    """One independent send per owed job, in JOBS order: nothing is merged into one message, and no job's alarm is
+    compacted away by another's."""
+    import oc_steer
     world.jobs = {"wsl-backup-daily": timer_job(T - DAY, T - 15 * M, failed=1, since=T - 15 * M),
                   "oc-history-capture": timer_job(T - 31 * M, T - M, failed=2, since=T - 15 * M)}
     result = watch(world, T)
     assert result["jobs_told"] == [("oc-history-capture", "alarm"), ("wsl-backup-daily", "alarm")]
-    [(_, message, _)] = world.sent
-    assert "BACKGROUND JOB FAILING: oc-history-capture" in message and "\n\nBACKGROUND JOB FAILING: wsl-backup-daily" \
-        in message
+    assert [s["unit"] for s in result["jobs_sent"]] == ["oc-history-capture", "wsl-backup-daily"]
+    assert len(world.sent) == 2 and [outcome for _, _, outcome in world.sent] == ["delivered", "delivered"]
+    first, second = world.sent[0][1], world.sent[1][1]
+    assert first.startswith("BACKGROUND JOB FAILING: oc-history-capture") and "wsl-backup-daily" not in first
+    assert second.startswith("BACKGROUND JOB FAILING: wsl-backup-daily") and "oc-history-capture" not in second
     down = "unreadable (SubprocessError: Failed to connect to bus: No medium found)"   # the user manager unreachable
     world.jobs = {job.unit: service_job(error=down) for job in oc_engine.JOBS if job.user}
     watch(world, T + M)
     result = watch(world, T + 6 * M)
-    assert len(result["jobs_told"]) == 7 and len(world.sent) == 2
-    message = world.sent[1][1]
-    assert message.startswith("Engine check writes: BACKGROUND JOBS: 7 to tell at once, in brief (")
-    assert "engine status gives each in full" in message
-    assert f"- oc-phone-links: UNREADABLE since {hhmm(T + M)}" in message and "--user for a user unit" in message
-    import oc_steer
-    assert len(message.split("Engine check writes: ", 1)[1]) <= oc_steer.MANAGER_CAP + 100
+    units = [job.unit for job in oc_engine.JOBS if job.user]
+    assert len(result["jobs_told"]) == 7 and len(world.sent) == 2 + 7
+    assert [s["unit"] for s in result["jobs_sent"]] == units
+    for (key, message, outcome), unit in zip(world.sent[2:], units):
+        assert key.startswith(f"engine-alarm:{unit}:") and outcome == "delivered"
+        assert message.startswith(f"BACKGROUND JOB UNREADABLE: {unit} (")
+        assert f"journalctl --user -u {unit} -n 50" in message
+        assert len(message) <= oc_steer.MANAGER_CAP
 
 
 def test_job_runs_reads_systemds_own_records_by_their_catalogued_ids(monkeypatch):
@@ -922,31 +915,31 @@ def test_a_part_with_no_systemd_unit_that_stops_answering_is_told_once_and_once_
     assert len(world.sent) == 1, "Manager App not answering for five minutes, and the check silent"
     assert seen == ["watching"] * 5 and result["jobs"]["manager-app"] == "down"
     assert result["jobs_told"] == [("manager-app", "alarm")]
-    [(target, message, delivery)] = world.sent
-    assert target == PRIMARY and delivery == "steer" and message.startswith(
-        "Engine check writes: BACKGROUND JOB DOWN: manager-app (the Manager App, desktop and phone, 127.0.0.1:9911, "
+    [(key, message, outcome)] = world.sent
+    assert key.startswith("engine-alarm:manager-app:") and outcome == "delivered" and message.startswith(
+        "BACKGROUND JOB DOWN: manager-app (the Manager App, desktop and phone, 127.0.0.1:9911, "
         f"continuous): not seen running since {hhmm(T)}: {REFUSED}.\nLook: its row on ✅ A HEALTHY SYSTEM [ap:813C0E]: "
         "its read-only check, and the guide that brings it back\nThe engine check tells you once more when it runs "
         "well again.")
-    assert "journalctl" not in message and message.endswith("(from Engine check, not Dan)") and inbox_items() == {}
+    assert "journalctl" not in message and inbox_items() == {}
     for minute in range(6, 9):                                              # still down: told once
         assert watch(world, T + minute * M)["jobs_told"] == []
     world.jobs = {"manager-app": part()}
     result = watch(world, T + 9 * M)
     assert result["jobs_told"] == [("manager-app", "recovery")] and len(world.sent) == 2
     assert world.sent[1][1].startswith(
-        "Engine check writes: BACKGROUND JOB BACK: manager-app (the Manager App, desktop and phone, 127.0.0.1:9911, "
+        "BACKGROUND JOB BACK: manager-app (the Manager App, desktop and phone, 127.0.0.1:9911, "
         f"continuous) runs well again (seen running again {hhmm(T + 9 * M)}), after 9 minutes ({hhmm(T)} to "
         f"{hhmm(T + 9 * M)}; it was down).")
     assert watch(world, T + 10 * M)["jobs"]["manager-app"] == "ok" and len(world.sent) == 2
     assert oc_engine.recall()["jobs"]["manager-app"]["reason"] == "it takes a connection at 127.0.0.1:4096"
 
 
-def test_a_windows_tasks_file_gone_stale_is_told_and_parts_down_at_one_look_are_one_message(world):
+def test_a_windows_tasks_file_gone_stale_is_told_and_parts_down_at_one_look_are_independent_messages(world):
     """A Windows task is seen through the file it rewrites: the E: watcher's state.json every five minutes (oc.sh
     tripwire status reads it alive under 660 s), fresh within two of its periods and a minute. Stale for five minutes
     more is told, and so is a file never written; a task whose folder is not on this machine is off. A health call that
-    never comes back is the part's fault, not the check's. Several parts down at one look are one message."""
+    never comes back is the part's fault, not the check's. Several parts down at one look get one message each."""
     state = "/mnt/c/ProgramData/oc-tripwire/state.json"
     world.jobs = {"oc-tripwire-e": {"answer": {"written": T - 5 * M, "said": state}},
                   "wsl-backup-watchdog": {"answer": {"off": "/mnt/e/WSL-Backup/receipts is not here"}}}
@@ -955,7 +948,7 @@ def test_a_windows_tasks_file_gone_stale_is_told_and_parts_down_at_one_look_are_
     assert watch(world, T + 7 * M)["jobs"]["oc-tripwire-e"] == "watching"
     result = watch(world, T + 12 * M)
     assert result["jobs_told"] == [("oc-tripwire-e", "alarm")] and world.sent[0][1].startswith(
-        "Engine check writes: BACKGROUND JOB DOWN: oc-tripwire-e (the E: sentinel watcher, a Windows task, its "
+        "BACKGROUND JOB DOWN: oc-tripwire-e (the E: sentinel watcher, a Windows task, its "
         f"heartbeat every 5 minutes): not seen running since {hhmm(T + 7 * M)}: its {state} was last written "
         f"{hhmm(T - 5 * M)}.")
     assert result["jobs"]["wsl-backup-watchdog"] == "off"                     # not set up here: never told
@@ -971,12 +964,13 @@ def test_a_windows_tasks_file_gone_stale_is_told_and_parts_down_at_one_look_are_
     result = watch(world, T + 25 * M)
     assert sorted(result["jobs_told"]) == [("manager-app", "alarm"), ("payload-proxy", "alarm"),
                                            ("wsl-backup-watchdog", "alarm")]
-    assert len(world.sent) == 3                                               # three parts down: one message
-    message = world.sent[2][1]
-    assert f"not seen running since {hhmm(T + 20 * M)}: it has never written {never}" in message or \
-        f"- wsl-backup-watchdog: DOWN since {hhmm(T + 20 * M)}" in message
+    assert [s["unit"] for s in result["jobs_sent"]] == ["payload-proxy", "manager-app", "wsl-backup-watchdog"]
+    assert len(world.sent) == 5                                               # three parts down: one message each
+    messages = {key.split(":")[1]: message for key, message, outcome in world.sent[2:] if outcome == "delivered"}
     for unit in ("manager-app", "payload-proxy", "wsl-backup-watchdog"):
-        assert unit in message
+        assert messages[unit].startswith(f"BACKGROUND JOB DOWN: {unit} (")
+    assert f"not seen running since {hhmm(T + 20 * M)}: it has never written {never}" in messages[
+        "wsl-backup-watchdog"]
 
 
 def test_answer_reads_the_fact_a_person_checks_and_sends_nothing_on_a_port(tmp_path, monkeypatch):
@@ -990,6 +984,7 @@ def test_answer_reads_the_fact_a_person_checks_and_sends_nothing_on_a_port(tmp_p
                     "tailscale-8505": "tailscale",
                     "claude-host": "claude-host", HEALTH: "claude-host", "nexus-daemon": "workflowy",
                     "workflowy-tab": "workflowy-tab", "native-surface": "native-surface",
+                    "desk-health": "desk-health", "mail-health": "mail-health",
                     "oc-tripwire-e": "file:/mnt/c/ProgramData/oc-tripwire/state.json",
                     "wsl-backup-watchdog": "file:/mnt/e/WSL-Backup/receipts/watchdog-last.json"}
     listener = socket.socket()
@@ -1507,7 +1502,7 @@ def test_proc_cpu_has_no_sleep_or_powershell_and_pid_reuse_is_not_a_cpu_interval
     assert "replaced" in oc_engine.process_cpu(4242, sample)["error"]
 
 
-def test_three_new_watchdogs_share_the_existing_sustained_alarm_primary_route_and_one_recovery(world, monkeypatch,
+def test_three_new_watchdogs_share_the_existing_sustained_alarm_primary_route_and_one_recovery_each(world, monkeypatch,
                                                                                             capsys):
     import oc_engine as engine
     names = ("opencode", "claude-host", "nexus-daemon")
@@ -1525,16 +1520,18 @@ def test_three_new_watchdogs_share_the_existing_sustained_alarm_primary_route_an
     assert world.sent == []
     result = watch(world, T + engine.FAILING_AFTER)
     assert result["jobs_told"] == [(name, "alarm") for name in names]
-    assert len(world.sent) == 1 and world.sent[0][0] == PRIMARY and world.sent[0][2] == "steer"
+    assert [s["unit"] for s in result["jobs_sent"]] == list(names)
+    assert len(world.sent) == 3 and all(key.startswith("engine-alarm:") and outcome == "delivered"
+                                        for key, _, outcome in world.sent)
     assert inbox_items() == {}
-    assert watch(world, T + 16 * M)["jobs_told"] == [] and len(world.sent) == 1
+    assert watch(world, T + 16 * M)["jobs_told"] == [] and len(world.sent) == 3
     world.jobs = readings(True)
     for minute in range(17, 31):
         assert watch(world, T + minute * M)["jobs_told"] == []
     result = watch(world, T + 31 * M)
-    assert result["jobs_told"] == [(name, "recovery") for name in names] and len(world.sent) == 2
+    assert result["jobs_told"] == [(name, "recovery") for name in names] and len(world.sent) == 6
     assert all(result["memory"]["jobs"][name]["last_recovery"]["resumed_at"] == T + 17 * M for name in names)
-    assert watch(world, T + 32 * M)["jobs_told"] == [] and len(world.sent) == 2
+    assert watch(world, T + 32 * M)["jobs_told"] == [] and len(world.sent) == 6
     monkeypatch.setattr(engine, "unit_state", lambda name=None, **kw: {**world.unit, "installed": True})
     monkeypatch.setattr(engine.time, "time", lambda: T + 32 * M)
     engine.main(["status"])
@@ -1637,9 +1634,9 @@ def test_no_workspace_tab_opens_one_replacement_never_a_second_and_rings_once_af
     assert len(tabs.launches) == 1 and world.sent == []
     result = tab_look(world, T + 15 * M)
     assert result["jobs_told"] == [("workflowy-tab", "alarm")] and len(tabs.launches) == 1
-    [(target, message, delivery)] = world.sent
-    assert target == PRIMARY and delivery == "steer" and message.startswith(
-        "Engine check writes: BACKGROUND JOB DOWN: workflowy-tab (Dan's Workflowy workspace tab")
+    [(key, message, outcome)] = world.sent
+    assert key.startswith("engine-alarm:workflowy-tab:") and outcome == "delivered" and message.startswith(
+        "BACKGROUND JOB DOWN: workflowy-tab (Dan's Workflowy workspace tab")
     for words in ("no workspace tab: the broker lists", "one replacement tab launched at 08:00 UTC in Chrome profile "
                   "Default (Personal) at workspace://home", "no second one while this lasts"):
         assert words in message
@@ -1663,7 +1660,7 @@ def test_a_dropped_workspace_tab_is_replaced_at_its_route_recovers_once_and_a_la
         assert tab_look(world, T + minute * M)["jobs_told"] == []
     result = tab_look(world, T + 31 * M)
     assert result["jobs_told"] == [("workflowy-tab", "recovery")] and len(world.sent) == 2
-    assert world.sent[1][1].startswith("Engine check writes: BACKGROUND JOB BACK: workflowy-tab")
+    assert world.sent[1][1].startswith("BACKGROUND JOB BACK: workflowy-tab")
     assert tab_memory()["tab_launch"] is None and len(tabs.launches) == 1
     tabs.broker = roster(*PAGES)                             # a later crash is a new episode: one replacement again
     tab_look(world, T + 40 * M)
@@ -1798,7 +1795,7 @@ def test_a_host_that_stops_answering_is_told_on_its_own_while_the_count_alarm_st
     assert result["jobs_told"] == [(HEALTH, "alarm")] and len(world.sent) == 2
     message = world.sent[1][1]
     assert message.startswith(
-        "Engine check writes: BACKGROUND JOB DOWN: claude-host-health (the Claude Code host, which supervises the "
+        "BACKGROUND JOB DOWN: claude-host-health (the Claude Code host, which supervises the "
         f"native sessions, continuous): unhealthy since {hhmm(T + 16 * M)}: no real answer within 5 s.")
     assert "BACKGROUND JOB DOWN: claude-host (" not in message              # the count's alarm is not told twice
     jobs = oc_engine.recall()["jobs"]
@@ -1811,7 +1808,7 @@ def test_a_host_that_stops_answering_is_told_on_its_own_while_the_count_alarm_st
         assert watch(world, T + minute * M)["jobs_told"] == []
     result = watch(world, T + 54 * M)                                       # fifteen quiet minutes after its last fault
     assert result["jobs_told"] == [(HEALTH, "recovery")] and len(world.sent) == 3
-    assert world.sent[2][1].startswith("Engine check writes: BACKGROUND JOB BACK: claude-host-health (")
+    assert world.sent[2][1].startswith("BACKGROUND JOB BACK: claude-host-health (")
     assert result["jobs"]["claude-host"] == "down" and oc_engine.recall()["jobs"]["claude-host"]["outage"]["told"]
 
 
@@ -1848,7 +1845,7 @@ def test_the_count_is_told_again_at_twenty_above_the_count_last_told_and_never_f
     result = watch(world, T + 23 * M)
     assert result["jobs_told"] == [("claude-host", "alarm")] and len(world.sent) == 2
     assert world.sent[1][1].startswith(
-        "Engine check writes: BACKGROUND JOB DOWN, RISEN AGAIN: claude-host (the Claude processes not host-owned or "
+        "BACKGROUND JOB DOWN, RISEN AGAIN: claude-host (the Claude processes not host-owned or "
         f"overdue for collection, every minute): 40 Claude leaks now, 20 above the 20 it told you at "
         f"{hhmm(T + 15 * M)}; unhealthy since {hhmm(T)}: fake host answers; live excess 40; overdue 0; "
         "ineligible overdue 0 (0 ineligible); leaks 40")
@@ -1867,26 +1864,24 @@ def test_the_count_is_told_again_at_twenty_above_the_count_last_told_and_never_f
     assert "told Manager-Session-345 at 2027-01-15 08:27:00 UTC · tells again at 80 leaks" in capsys.readouterr().out
 
 
-def test_a_refused_retelling_leaves_the_baseline_and_the_next_look_decides_again(world, monkeypatch):
+def test_a_refused_retelling_leaves_the_baseline_and_the_next_look_decides_again(world):
     """A refused send moves nothing: the next look measures from the count last told, so a rise still 20 above it is
     told then, and one that fell back below it is not owed on."""
-    import oc_steer
     count_alarm(world)                                                      # told at 28
-    real = oc_steer.oc_sessions
-    monkeypatch.setattr(oc_steer, "oc_sessions", lambda: (_ for _ in ()).throw(ConnectionError("OpenCode down")))
+    world.refuse = "Mail admission refused: the store cannot be opened"
     world.jobs = host(50)
     result = watch(world, T + 16 * M)
-    assert (result["jobs_told"], result["jobs_sent"]["outcome"], result["owed"]) == (
+    assert (result["jobs_told"], result["jobs_sent"][0]["outcome"], result["owed"]) == (
         [("claude-host", "alarm")], "refused", True)
     memory = oc_engine.recall()["jobs"]["claude-host"]
-    assert memory["count_told"]["count"] == 20 and memory["last_failure"]["what"] == "alarm" and len(world.sent) == 1
-    monkeypatch.setattr(oc_steer, "oc_sessions", real)
+    assert memory["count_told"]["count"] == 20 and memory["last_failure"]["what"] == "alarm" and len(world.sent) == 2
+    world.refuse = None
     world.jobs = host(45)                                                   # fell back under +20: nothing owed on
-    assert watch(world, T + 17 * M)["jobs_told"] == [] and len(world.sent) == 1
+    assert watch(world, T + 17 * M)["jobs_told"] == [] and len(world.sent) == 2
     world.jobs = host(49)                                                   # 21 above the 28 still told: told now
     result = watch(world, T + 18 * M)
-    assert (result["jobs_told"], result["jobs_sent"]["outcome"]) == ([("claude-host", "alarm")], "delivered")
-    assert len(world.sent) == 2 and "41 Claude leaks now, 21 above the 20 it told you" in world.sent[1][1]
+    assert (result["jobs_told"], result["jobs_sent"][0]["outcome"]) == ([("claude-host", "alarm")], "delivered")
+    assert len(world.sent) == 3 and "41 Claude leaks now, 21 above the 20 it told you" in world.sent[-1][1]
     assert oc_engine.recall()["jobs"]["claude-host"]["count_told"]["count"] == 41
 
 
@@ -1932,7 +1927,7 @@ def test_one_recovery_ends_a_count_episode_through_its_retelling_and_a_host_gap(
     result = watch(world, T + 35 * M)
     assert result["jobs_told"] == [("claude-host", "recovery")] and len(world.sent) == 3
     assert world.sent[2][1].startswith(
-        "Engine check writes: BACKGROUND JOB BACK: claude-host (the Claude processes not host-owned or overdue for "
+        "BACKGROUND JOB BACK: claude-host (the Claude processes not host-owned or overdue for "
         f"collection, every minute) runs well again (seen running again {hhmm(T + 21 * M)}), after 21 "
         f"minutes ({hhmm(T)} to {hhmm(T + 21 * M)}; it was down).")
     for minute in range(36, 40):
@@ -2089,7 +2084,7 @@ def test_a_native_reading_with_one_item_is_told_at_once_in_its_own_words(world):
     item = native_item("unknown:claude/subtype/plan_updated",
                        say="Claude Code 2.1.340 sent a system subtype the inventory does not know (plan_updated)")
     result = native_look(world, T, [item])
-    assert (result["jobs"][NATIVE], result["jobs_told"], result["jobs_sent"]["outcome"]) == (
+    assert (result["jobs"][NATIVE], result["jobs_told"], result["jobs_sent"][0]["outcome"]) == (
         "failing", [(NATIVE, "alarm")], "delivered")
     job = watchdog(NATIVE)
     outage = native_state()["outage"]
@@ -2098,7 +2093,8 @@ def test_a_native_reading_with_one_item_is_told_at_once_in_its_own_words(world):
     assert text.startswith("🧬 RUNTIME COMPATIBILITY")
     assert text.endswith("Review: oc.sh native status · docs/native-surface.md")
     message = world.sent[-1][1]
-    assert world.sent[-1][0] == PRIMARY and message.startswith("Engine check writes: 🧬 RUNTIME COMPATIBILITY")
+    assert result["jobs_sent"][0]["to"] == "Manager-Session-345"
+    assert message.startswith("🧬 RUNTIME COMPATIBILITY")
     assert "Review: oc.sh native status · docs/native-surface.md" in message
     assert item["say"] in message and "BACKGROUND JOB" not in message
 
@@ -2135,25 +2131,20 @@ def test_a_second_open_key_tells_at_once_and_hands_over_every_key(world):
     assert "register is full" in world.sent[-1][1]
 
 
-def test_a_refused_native_alarm_is_owed_and_a_dispatched_one_is_never_resent(world, monkeypatch):
-    """A refused send stays owed and touches no key record; a dispatched one records the keys and is not resent."""
-    import oc_steer
+def test_a_refused_native_alarm_is_owed_and_the_next_look_delivers_and_records_its_keys(world):
+    """A refused send stays owed and touches no key record; the next look's delivered alarm records the keys once."""
     item = native_item("unknown:claude/subtype/plan_updated")
-    real = oc_steer.oc_sessions
-    monkeypatch.setattr(oc_steer, "oc_sessions",
-                        lambda: (_ for _ in ()).throw(ConnectionError("OpenCode down")))
+    world.refuse = "Mail admission refused: the store cannot be opened"
     refused = native_look(world, T, [item])
-    assert (refused["jobs_sent"]["outcome"], refused["owed"]) == ("refused", True)
+    assert (refused["jobs_sent"][0]["outcome"], refused["owed"]) == ("refused", True)
     assert native_state()["outage"]["told"] is None and "keys_told" not in native_state()
-    assert world.sent == []
-    monkeypatch.setattr(oc_steer, "oc_sessions", real)
-    monkeypatch.setattr(oc_steer, "confirm_prompt",
-                        lambda sid, mid: (_ for _ in ()).throw(RuntimeError("no confirmation")))
+    assert len(world.sent) == 1 and world.sent[0][2] == "refused"
+    world.refuse = None
     sent = native_look(world, T + M, [item])
-    assert sent["jobs_sent"]["outcome"] == "dispatched"
+    assert sent["jobs_sent"][0]["outcome"] == "delivered"
     assert native_state()["keys_told"]["keys"] == ["unknown:claude/subtype/plan_updated"]
     assert native_look(world, T + 2 * M, [item])["jobs_told"] == []
-    assert len(world.sent) == 1
+    assert len(world.sent) == 2
 
 
 def test_an_empty_native_reading_after_items_tells_one_recovery(world):
@@ -2358,20 +2349,24 @@ def test_a_solo_twenty_five_item_native_alarm_fits_the_manager_cap(world):
     assert "BACKGROUND JOBS" not in message
 
 
-def test_a_multi_job_brief_fallback_keeps_the_native_count_and_review_line(world):
-    """F-01 (b): another job's alarm forces _within_cap's brief form; the native line still carries its open-item count
-    and the message still says how to review, and stays inside the cap as delivered."""
+def test_a_native_alarm_keeps_its_whole_block_when_another_job_alarms_beside_it(world):
+    """F-01 (b): another job's alarm no longer compacts the native row into a shared brief: each job gets its own
+    independent message, the native alarm keeps its count and review line whole, and both stay inside the cap."""
     import oc_steer
     items = [native_item(f"unknown:claude/env/NATIVE_{n:03d}", say=native_say(n)) for n in range(1, 26)]
     world.jobs = {NATIVE: {"answer": native_reading(items, at=T)},
                   "oc-export": timer_job(T - 15 * M, T - 30, failed=15, since=T - 15 * M)}
     result = watch(world, T)
     assert sorted(result["jobs_told"]) == [("native-surface", "alarm"), ("oc-export", "alarm")]
-    message = world.sent[-1][1]
-    assert len(message) <= oc_steer.MANAGER_CAP
-    assert "BACKGROUND JOBS: 2 to tell at once, in brief" in message
-    assert "- native-surface: UNREVIEWED (25 item(s)) since " in message
-    assert "Review: oc.sh native status · docs/native-surface.md" in message
+    assert [s["unit"] for s in result["jobs_sent"]] == ["oc-export", "native-surface"]
+    native_message = next(message for key, message, _ in world.sent if key.startswith("engine-alarm:native-surface:"))
+    export_message = next(message for key, message, _ in world.sent if key.startswith("engine-alarm:oc-export:"))
+    assert len(native_message) <= oc_steer.MANAGER_CAP
+    assert native_message.startswith("🧬 RUNTIME COMPATIBILITY: 25 unreviewed item(s) on the native surface")
+    assert "Review: oc.sh native status · docs/native-surface.md" in native_message
+    assert "BACKGROUND JOBS" not in native_message
+    assert export_message.startswith("BACKGROUND JOB FAILING: oc-export") and "native-surface" not in export_message
+    assert len(world.sent) == 2
 
 
 def test_a_new_key_retell_lists_the_new_key_first(world):

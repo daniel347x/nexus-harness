@@ -2,7 +2,8 @@
  * billing-identity.ts — which saved login paid for each model call. Observation only.
  *
  * The ChatGPT plan (two accounts), Grok (subscription OAuth or metered key), OpenCode Go and
- * OpenRouter bill whichever credential is ACTIVE for their integration when a step's model is
+ * OpenRouter — every provider whose allocator row sets `billing_identity` (config/allocator-providers.json) —
+ * bill whichever credential is ACTIVE for their integration when a step's model is
  * resolved; a switch reaches a running session at its next step, even inside a turn. OpenCode
  * keeps no credential on its messages, so each `model.request` on those providers reads the
  * integration's active connection (`ctx.integration.connection.active`: the same public,
@@ -15,13 +16,13 @@
  * OpenCode stamps a step's start after this hook, again on every retry) and maps the credential ID
  * to its subscription-registry label. A failed lookup or write records less; the request never
  * waits on the file and never fails because of this hook. The integration ID is the provider ID
- * for these four providers (OpenCode's own fallback when a provider names no integration).
+ * for every provider the allocator marks this way (OpenCode's own fallback when a provider names no integration).
  */
 import { appendFile, mkdir, readdir, unlink } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { loadAllocatorProviders } from "./companion-schema.ts"
 
-const PROVIDERS = ["openai", "xai", "opencode-go", "openrouter"]
 const KINDS = new Set(["primary", "compaction", "title", "generate"])
 const METHODS = new Set(["key", "oauth", "external"])
 const LOOKUP_MS = 2000
@@ -96,15 +97,16 @@ async function prune() {
 
 // @beacon[
 //   id=billing-identity@BillingIdentityPlugin,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,opc-provider-billing,
 //   kind=ast,
-//   comment=Per model.request on openai/xai/opencode-go/openrouter reads the integration's active connection (public, secret-free) and appends session/provider/kind with credential ID and method to a per-day JSONL; usage_db build joins it to the call and the registry label. Never a value, label or email; never fails the request.,
+//   comment=Registers one model.request hook per provider in allocator_providers.billed_providers(); each reads the integration's active connection (public, secret-free) and appends session/provider/kind with credential ID and method to a per-day JSONL; usage_db build joins it to the call and the registry label. Never a value, label or email; never fails the request.,
 // ]
 const BillingIdentityPlugin = {
   id: "opencode-companion.billing-identity",
   async setup(ctx: any) {
     void prune()
-    for (const providerID of PROVIDERS) {
+    const providers = loadAllocatorProviders().billedProviders!()
+    for (const providerID of providers) {
       await ctx.session.hook("model.request", async (event: any) => {
         try {
           // Taken before the lookup: the step's own start is stamped after this hook returns.

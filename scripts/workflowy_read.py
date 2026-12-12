@@ -11,17 +11,17 @@ _ELISION = re.compile(
 )
 
 
+def is_archive_banner(line: str) -> bool:
+    """True when one line is exactly the ARCHIVED NODE banner a live miss is answered under."""
+    return bool(_ARCHIVE.fullmatch(line))
+
+
 # @beacon[
 #   id=workflowy-read@split_node_read,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
 #   comment=Splits node.read into archive status name and exact remaining note bytes after only recognized leading archive and elision banners; raw replies and banner-like note content stay untouched.,
 # ]
-def is_archive_banner(line: str) -> bool:
-    """True when one line is exactly the ARCHIVED NODE banner a live miss is answered under."""
-    return bool(_ARCHIVE.fullmatch(line))
-
-
 def split_node_read(text: str) -> tuple[bool, str, str]:
     """Return (archived, name, note), preserving the first non-banner line and its remainder.
 

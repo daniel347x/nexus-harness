@@ -142,7 +142,7 @@ def test_meta_program_summaries_schema_constraints_and_helpers(tmp_path, monkeyp
     )
     assert all(callable(getattr(index, name, None)) for name in required), "W4-E summary helpers are unbuilt"
     assert index.PROGRAM_SUMMARIES_CURSOR == "program_summaries"
-    assert index.PROGRAM_SUMMARIES_SCHEMA_VERSION == 1
+    assert index.PROGRAM_SUMMARIES_SCHEMA_VERSION == 2
     assert "meta_program_summaries" in index.TABLES
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
     with Store.open() as store:

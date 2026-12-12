@@ -1,0 +1,1 @@
+- **Oversized tool output:** Workflowy text is retained and injected automatically as identified tool data; a pointer alone is not delivery. Check bound context_status after a large read. Other native results keep their preview and file behavior; read native file windows rather than rerun a command. Do not assume OpenCode's outputPath or line-window schema.

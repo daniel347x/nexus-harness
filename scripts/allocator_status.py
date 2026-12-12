@@ -20,13 +20,13 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from allocator_providers import load_provider_data
+from allocator_providers import load_provider_data, single_account_map
 from allocator_windows import build_windows, number
+import agent_catalog
 from engine.alloc.models import STANDARD_LOOKBACKS, format_lookback
 
 DEFAULT_OUT = Path.home() / ".local/state/opencode-companion/allocator"
 DEFAULT_DB = Path.home() / ".local/state/opencode-companion/usage.sqlite"
-AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents/agent"
 LOOKBACKS = tuple(STANDARD_LOOKBACKS)
 
 
@@ -46,33 +46,40 @@ def _program_key(value):
     return f"[ap:{match[1].upper()}]" if match else text
 
 
-def _level(row, agents_dir):
+def _level(row, agents_dir=None):
     level = row.get("thinking_level")
     if level not in (None, "", "default"):
         return str(level)
     agent = row.get("agent") or ""
     if re.fullmatch(r"[a-z0-9][a-z0-9._-]*", agent):
+        if agents_dir is None or Path(agents_dir) == agent_catalog.DEFAULT_PATH:
+            spec = agent_catalog.get_agent(agent)
+            return spec.effort if spec is not None and spec.effort else "unknown"
         try:
-            found = re.search(r"^model:\s*\S+#([^\s]+)\s*$",
-                              (Path(agents_dir) / f"{agent}.md").read_text(encoding="utf-8"), re.M)
-            if found:
-                return found[1]
+            text = (Path(agents_dir) / f"{agent}.md").read_text(encoding="utf-8")
+            front = text.split("\n---", 1)[0] if text.startswith("---") else text
+            for line in front.splitlines():
+                if line.startswith("model:"):
+                    level = line.partition(":")[2].strip().strip("'\"").partition("#")[2]
+                    if level:
+                        return level
         except OSError:
             pass
     return "unknown"  # do not pretend that OpenCode's default names a thinking level
 
 
 def _call_pool(row, accounts):
-    from usage_db_report import ACCOUNT_PROVIDERS
+    providers = load_provider_data()["providers"]
     provider, label = row.get("provider"), row.get("billing_account")
-    candidates = [a["id"] for a in accounts if ACCOUNT_PROVIDERS.get(a.get("provider")) == provider
-                  or provider in ((a.get("provider_data") or {}).get("opencode_providers") or [])]
+    candidates = [
+        a["id"] for a in accounts
+        if (providers.get(a.get("provider")) or {}).get("call_provider") == provider
+        or provider in ((a.get("provider_data") or {}).get("opencode_providers") or [])
+    ]
     if label:
         exact = next((aid for aid in candidates if label in (aid, aid.split(":", 1)[-1])), None)
         return exact or f"{provider}:{label}"
-    # These single plan routes identify their own main pool; current GPT/Claude
-    # selection never supplies a historical call's missing account.
-    if provider in {"kimi-code-plan-global", "zai-coding-plan", "opencode-go"} and len(candidates) == 1:
+    if provider in single_account_map(include_refusal_defaults=True) and len(candidates) == 1:
         return candidates[0]
     return f"{provider or 'unknown'}:unknown"
 
@@ -89,11 +96,11 @@ def _cost(row):
 
 # @beacon[
 #   id=allocator-status@read_ledger_burn,
-#   slice_labels=opc-allocator,
+#   slice_labels=opc-allocator,opc-agents-prompts,
 #   kind=ast,
-#   comment=Reads account-bound program burn by role model and level over typed one six and twenty-four hour Lookbacks plus today's cash and outside-program Claude routing; opens the usage ledger read-only and never builds or migrates it.,
+#   comment=Reads account-bound program burn by role model and level, filling missing thinking levels from agent_catalog through _level or an explicit legacy fixture, over typed one six and twenty-four hour Lookbacks plus today's cash and outside-program Claude routing; opens the irreplaceable usage ledger mode ro and never builds or migrates it.,
 # ]
-def read_ledger_burn(path, accounts, programs, *, now, agents_dir=AGENTS_DIR):
+def read_ledger_burn(path, accounts, programs, *, now, agents_dir=None):
     """One provisional query, with historical account attribution, not live routing.
 
     Returns program rows, today's cash spend, reserve routing weights and notes.
@@ -215,7 +222,7 @@ def _binding(windows):
 #   kind=ast,
 #   comment=Builds the read-only pools cockpit from every window plus provisional program burn with visible unknown stale and estimated values explicit binding windows a once-split Claude reserve and the OpenRouter cash day.,
 # ]
-def build_status(usage, running, *, now=None, ledger_path=None, ledger_settings=None, agents_dir=AGENTS_DIR,
+def build_status(usage, running, *, now=None, ledger_path=None, ledger_settings=None, agents_dir=None,
                  notes=()):
     """Pure snapshot composition except for the explicitly read-only ledger query."""
     now = time.time() if now is None else now

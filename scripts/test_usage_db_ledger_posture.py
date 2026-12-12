@@ -12,6 +12,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import allocator_providers  # noqa: E402
 import oc_posture as posture  # noqa: E402
 import oc_usage  # noqa: E402,F401
 import oc_usage_api as api  # noqa: E402
@@ -96,7 +97,7 @@ def test_each_pool_bands_by_its_worst_window(tmp_path, label, provider, name, ho
         assert result["band"] == "hot"
     assert result["decided_by"] == hot_window
     assert all(login["estimated"] for w in result["windows"] for login in w["logins"])
-    assert posture.PRIMARY_WINDOW[name] == ("weekly" if name == "opendesign" else "monthly")
+    assert allocator_providers.primary_windows()[name] == ("weekly" if name == "opendesign" else "monthly")
     if name == "go":
         assert "no meter in the ledger" not in posture.render(build(conn, now=NOW + 1))
     conn.close()
@@ -248,7 +249,7 @@ def test_model_sublimits_stay_out_of_account_capacity(tmp_path, provider, accoun
     pace = quota.pace_report(conn, now=NOW)
     scoped = next(row for row in pace if row["window"] != "weekly")
     assert scoped["window_scope"] == "model" and scoped["window"].startswith("weekly:")
-    result = family(build(conn), posture.METER_FAMILIES[provider])
+    result = family(build(conn), allocator_providers.meter_families()[provider])
     assert [window["window"] for window in result["windows"]] == ["weekly"]
     assert len(result["windows"][0]["logins"]) == 1
     assert result["windows"][0]["logins"][0]["used"] == 20

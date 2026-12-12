@@ -27,9 +27,10 @@ from .meta import (Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, _SEALS_FAIL
                    sensitivity_program)
 from .meta import closes as close_state
 from .meta.holds import decider as make_decider, is_decider
+from .meta.references import _canon_ap, read_active_session_references
 from .meta.views import coverage_entry, coverage_state, format_coverage
 from .mark import MarkAddressError, MarkMigrationPendingError, MarkNotFoundError
-from .prog.boom import Boom, BoomNotMigrated
+from .prog.boom import Boom, BoomAnswerError, BoomNotMigrated, verify_question_record
 from .prog.bookkeeping import (Bookkeeping, BookkeepingConflict, BookkeepingInvalid, BookkeepingNotFound,
                                normalize_outcome)
 from .seats import Seats, ResolveStatus, queue
@@ -85,9 +86,12 @@ POLICY_ERROR_CODES: tuple[str, ...] = (
     "not_indexed", "workflowy_unreadable", "stage_config_missing", "stage_config_unparseable",
     "root_policy_unparseable", "stale_workflowy_unreadable",
 )
-# W4-B (prog_records) and W4-C (Boom) fail closed before their own cutovers; these two answers are internal to the
-# engine's migration gates, so _answer admits them beside the closed public vocabulary above.
-_INTERNAL_ERROR_CODES = frozenset({"prog_migration_pending", "boom_migration_pending"})
+# Internal migration and verified-answer failures extend the envelope without changing H19's public vocabulary.
+_INTERNAL_ERROR_CODES = frozenset({
+    "prog_migration_pending", "boom_migration_pending",
+    "boom_not_migrated", "boom_answer_not_found", "ambiguous_boom_answer_key",
+    "blob_missing", "blob_corrupt", "question_sha_mismatch", "store_unavailable",
+})
 
 
 def _query(method):
@@ -104,6 +108,8 @@ def _query(method):
         except BoomNotMigrated as error:   # subclasses ProgNotMigrated, itself a StoreError: caught first
             return self._answer(coverage={"prog": "migration_pending"},
                                 error=("boom_migration_pending", str(error)))
+        except BoomAnswerError as error:
+            return self._answer(coverage={"prog": "ok"}, error=(error.code, str(error)))
         except ProgNotMigrated as error:
             # Fail closed before the store clause: a prog answer that is not migrated is never "unknown coverage".
             return self._answer(
@@ -502,19 +508,16 @@ def _read_permanent_questions(program_uuid: str) -> list[dict]:
     for path in sorted(folder.glob("*.json")):
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, UnicodeError, ValueError):
             record = None
-        if not isinstance(record, dict) or not all(
-                isinstance(record.get(key), str) for key in ("runId", "question", "answer")):
-            rows.append({"runId": path.stem, "program": program_uuid, "question": None, "answer": None,
-                         "answeredAt": 0, "error": f"corrupt question record: {path.name}"})
-            continue
-        for field in ("sha256", "answerSha256", "answer_sha256"):
-            stored = record.get(field)
-            if isinstance(stored, str) and stored and stored.lower() != hashlib.sha256(
-                    record["answer"].encode("utf-8")).hexdigest():
+        try:
+            verify_question_record(record)
+        except BoomAnswerError as error:
+            if error.code == "question_sha_mismatch":
                 record = {**record, "error": "checksum_mismatch"}
-                break
+            else:
+                record = {"runId": path.stem, "program": program_uuid, "question": None, "answer": None,
+                          "answeredAt": 0, "error": f"corrupt question record: {path.name}"}
         rows.append(record)
     rows.sort(key=lambda row: (_boom_answer_at(row.get("answeredAt")), str(row.get("runId") or "")), reverse=True)
     return rows
@@ -664,8 +667,8 @@ class Room:
                 "stale": list(dict.fromkeys(reasons)), "data": data, "items": items, "has_more": bool(more),
                 "next_cursor": cursor, "error": {"code": code, "message": message} if code else None}
 
-    def _standing(self, *, role=None, session=None):
-        """The explicitly permitted standing-tenure read, including stores with no standing schema.
+    def _standing(self, *, role=None, session=None, root_only: bool = False):
+        """The explicitly permitted standing-tenure read, optionally excluding primary sub-sessions from root authority.
 
         The store's one per-snapshot table census gives the CREATE statement, so no ``PRAGMA table_info`` runs per
         call and a store without the table still answers []."""
@@ -676,6 +679,8 @@ class Room:
         where, args = [], []
         if re.search(r"\bscope\b", low):
             where.append("scope=''")
+        if root_only and re.search(r"\bsub_ordinal\b", low):
+            where.append("sub_ordinal=''")
 
         if role is not None:
             where.append("role=?")
@@ -704,12 +709,14 @@ class Room:
         return self.store.table_exists(name)
 
     def _standing_holder(self, role):
-        """Read the open standing declaration, honoring elected fallbacks without Seats.ensure."""
+        """Read root standing authority, honoring elected fallbacks without adopting primary sub-sessions."""
         decl = self.seats.roles.roles[role]
-        current = next((r for r in self._standing(role=role) if self._standing_open(r)), None)
+        current = next((r for r in self._standing(role=role, root_only=(role == "primary"))
+                        if self._standing_open(r)), None)
         fallback = ELECT_FALLBACK.get(decl.elect) if decl.how == "elected" else None
         if current is None and fallback:
-            current = next((r for r in self._standing(role=fallback) if self._standing_open(r)), None)
+            current = next((r for r in self._standing(role=fallback, root_only=(fallback == "primary"))
+                            if self._standing_open(r)), None)
 
         return current
 
@@ -731,11 +738,11 @@ class Room:
     #   id=engine-room@Room.me,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read the calling process's canonical session, address, role, program, socket, lifetime class, and lifecycle from the index (or source with fresh=True); returns not_found when no calling session env var is set.,
+    #   comment=Read caller identity and address from Meta, granting primary role authority only to a root tenure; independent primary sub-sessions retain their own socket or session address. Returns not_found when the process names no calling session.,
     # ]
     @_query
     def me(self, *, env=None, fresh: bool = False, index_only: bool | None = None) -> dict:
-        """Read the caller from the index by default, or from its source when fresh is explicitly requested."""
+        """Read the caller without letting an open primary sub-session claim the root role address."""
         index_only = not fresh if index_only is None else index_only
         _modes(fresh, index_only)
         sid = (calling_session() if env is None else
@@ -747,7 +754,8 @@ class Room:
         if answer["data"] is None:
             return answer
         s = answer["data"]
-        held = next((r for r in self._standing(session=sid) if self._standing_open(r)), None)
+        held = next((r for r in self._standing(session=sid) if self._standing_open(r)
+                     and (r.get("role") != "primary" or (r.get("sub_ordinal") or "") == "")), None)
         address = (f"role:{held['role']}" if held else f"socket:{s['socket']}" if s["socket"] else
                    f"program:{s['program']}" if s["role"] == "conductor" and s["program"] else f"session:{sid}")
         answer["data"] = {"session": sid, "backend": s["backend"], "address": address,
@@ -1084,6 +1092,7 @@ class Room:
         data["socket"] = canonical
         return self._answer(data=data)
 
+    # @beacon[
     #   id=engine-room@Room.prog_records,
     #   slice_labels=opc-room-api,opc-engine,opc-program-core,
     #   kind=ast,
@@ -1238,7 +1247,7 @@ class Room:
     #   id=engine-room@allocator,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read policy plus global and program look closures through posture's shared meter mapping including OpenRouter cash caps, retaining exact provenance and versions. Unknown meters, unreadable storage or validation failure return unknown coverage without a fallback.,
+    #   comment=Read policy plus global and program look closures through allocator_providers.meter_families() including OpenRouter cash caps, retaining exact provenance and versions. Unknown meters, unreadable storage or validation failure return unknown coverage without a fallback.,
     # ]
     def allocator(self, program: str | None) -> dict:
         """Read policy and look closures only from admitted storage; programless work uses the global look."""
@@ -1252,9 +1261,10 @@ class Room:
                 raise CoverageError("allocator tables are not present")
             policy = read_policy(self.store, p) if p else None
             global_look, program_look = read_look(self.store, p)
-            from oc_posture import METER_FAMILIES
+            from allocator_providers import meter_families
             from oc_seat_posture import neon_validation_closed
             neon = neon_validation_closed()
+            meters = meter_families()
             where = {}
             for family in (policy or {}).get("closed_families", []):
                 where.setdefault(family, []).append("policy")
@@ -1262,7 +1272,7 @@ class Room:
             for look in looks:
                 for account in set(look["hard_accounts"]) | set(look["closed_routes"]):
                     meter = str(account).split(":", 1)[0]
-                    family = METER_FAMILIES.get(meter)
+                    family = meters.get(meter)
                     if family is None:
                         raise CoverageError(f"unknown allocator meter account: {account}")
                     look_closed.add(family)
@@ -1632,7 +1642,7 @@ class Room:
     #   id=engine-room@Room.programs,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=W4-E read-only O(page) program listing under ONE Store.read_snapshot: a semantic coverage_fingerprint and the event floor decide between (1) the unmaterialized/reset read-only batched Meta.programs fallback, also taken when the summary cursor is ahead of the engine_events head (including a truncated-empty journal), (2) a coverage-mismatch re-projection that never serves stale positive turn_live/holder/lifecycle and folds missing summary rows into its <=64-handle fresh set, and (3) the materialized keyset page with a <=64-handle zero-lag overlay (dirty prog and tenure events, due boundaries and missing summary rows recovered inside the ONE dirty UNION query) or a >64 batched fallthrough; running-first handle order, status/kind/sealed filters and opaque cursors are unchanged, and ProgNotMigrated answers prog_migration_pending.,
+    #   comment=Read-only O(page) program listing with scoped seals threaded through Meta and WorkflowyRecords on this SAME Store inside ONE read_snapshot. Coverage fingerprints and event bounds choose canonical re-projection or keyset summaries with dirty and due overlays; never serves stale positive lifecycle or holder facts, preserves filters and opaque cursors, and fails closed on migration.,
     # ]
     @_query
     def programs(self, *, running: bool = False, status: str | None = None, kind: str | None = None,
@@ -1655,12 +1665,9 @@ class Room:
             return self._answer(items=[], coverage=self.meta._listing(self.meta._coverage(now=float(self.clock()))))
         now = float(self.clock())
         try:
-            seals = self.meta._seals()
-            # W4-E: ONE read snapshot on the read-only store Room reads (the contract's single-snapshot protocol). A
-            # writable in-process store (test fixtures opening Room.over(store)) is read on its own connection, where a
-            # read transaction would only emit BEGIN into its trace; the answer is identical.
-            snapshot = self.store.read_snapshot() if getattr(self.store, "read_only", False) else nullcontext()
-            with snapshot:
+            # Seals and program summaries share this exact connection and WAL generation.
+            with self.store.read_snapshot():
+                seals = self.meta._seals(handles=wanted, store=self.store)
                 index_present = index.present(self.store)
                 coverage = self.meta._listing(self.meta._coverage(now=now))
                 if not index_present:
@@ -1860,23 +1867,24 @@ class Room:
     #   id=engine-room@Room.tenures,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page seats_tenures for a standing role (scope '') or a program's Conductor tenure in descending (number, sub_ordinal) keyset order, projecting the 27 typed fields with the session lifecycle and phase joined from Meta; strictly read-only and never a SQL JSON predicate.,
+    #   comment=Page tenure history in strict number DESC and sub_ordinal DESC order, explicitly disabling Meta's holder-first sort so older open sub-sessions cannot skip newer ended rows at a composite keyset boundary; joins session lifecycle and phase read-only.,
     # ]
     @_query
     @_listing
     def tenures(self, scope: str, *, limit: int = 20, cursor: str | None = None,
                 index_only: bool = False) -> dict:
+        """Page every root and sub-session row in the same strict composite order as its cursor."""
         _limit(limit)
         text = str(scope or "").strip()
         role = text.removeprefix("role:").lower()
         if role == "manager":
             role = self._role_name(role)
         if role in self.seats.roles.roles:
-            rows = self.meta._read_seats_tenures(scope="", role=role)
+            rows = self.meta._read_seats_tenures(scope="", role=role, order_open_first=False)
             key_kind = f"tenures:role:{role}"
         else:
             p = _handle(text.removeprefix("program:").removeprefix("conductor:"))
-            rows = self.meta._read_seats_tenures(scope=f"program:{p}", role="conductor")
+            rows = self.meta._read_seats_tenures(scope=f"program:{p}", role="conductor", order_open_first=False)
             key_kind = f"tenures:{p}"
         key = _uncursor(key_kind, cursor)
         if key is not None:
@@ -1926,9 +1934,10 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read one prefixed session from Meta with canonical lifecycle phase and assessment; session_card alone decides lifecycle and unknown remains unknown_coverage. No pre-W1-F3 orthogonal-lifecycle bridge or private fallback rewrites the state.,
+    #   comment=Read one prefixed session under the read-only table census so repeated schema probes share one catalog read; Meta supplies canonical lifecycle, phase and assessment, session_card alone decides lifecycle and unknown remains unknown_coverage. No pre-W1-F3 orthogonal-lifecycle bridge or private fallback rewrites the state.,
     # ]
     @_query
+    @_listing
     def session(self, sid: str, *, fresh: bool = False, index_only: bool = False) -> dict:
         _modes(fresh, index_only)
         view = self.meta.session(_sid(sid), fresh=fresh, index_only=index_only)
@@ -2027,6 +2036,28 @@ class Room:
         return {sid: _session_data(views[sid]) for sid in rows}
 
     # @beacon[
+    #   id=engine-room@Room.session_evidence,
+    #   slice_labels=opc-room-api,opc-host-callers,opc-programs,
+    #   kind=ast,
+    #   comment=The App Hub's stored card evidence for exact session IDs on its existing Store: batched keeper-owned Meta rows plus the OpenCode feed writer age and the typed singleton's index identity. Feed cursors stay cohort-scoped; no native observation, second reader, schema write or lifecycle re-projection occurs, and seat_turn consumes the published rows through its canonical card adapter.,
+    # ]
+    @_query
+    @_listing
+    def session_evidence(self, ids) -> dict:
+        """Stored inputs for seat_turn's existing card projection, on the caller's read snapshot."""
+        wanted = list(dict.fromkeys(ids or ()))
+        rows = {}
+        for at in range(0, len(wanted), 500):
+            rows.update((row["id"], row) for row in index.sessions(self.store, ids=wanted[at:at + 500]))
+        cursors = index.cursors(self.store, feeds=("opencode",))
+        at = (cursors.get("opencode") or {}).get("at")
+        age = max(0.0, (self.clock() - at) * 1000) if isinstance(at, (float, int)) else None
+        writer = {"tick_age_ms": age, "stalled": age is None or age > session_card.WRITER_STALL_MS["engine"]}
+        identity = (index.index_meta(self.store) or {}).get("index_identity")
+        return self._answer(data={"rows": rows, "writer": writer,
+                                  "identity": identity})
+
+    # @beacon[
     #   id=engine-room@Room.active_conductor_blocker,
     #   slice_labels=opc-room-api,opc-engine,opc-seat-lifecycle,
     #   kind=ast,
@@ -2111,13 +2142,13 @@ class Room:
     #   id=engine-room@Room.holds,
     #   slice_labels=opc-room-api,opc-engine,opc-addressing,
     #   kind=ast,
-    #   comment=Read program or declared standing authority without writes or YAML fallback; definitive false is a successful query and unread coverage returns ok None. Manager resolution follows declaration-driven SQL health rather than Seats.ensure paths. Standing rows are decoded through seats.tenures._tenure into the five-field Hold, and standing openness is the W4-A state column.,
+    #   comment=Read program or standing authority without writes or YAML fallback; primary authority filters to root sub_ordinal='', so concurrent sub-sessions never hold role:primary. Definitive false is a successful query and unread coverage returns ok None; elected fallbacks and typed Hold decoding remain shared.,
 
     # ]
     @_query
     def holds(self, scope: str, *, session: str | None = None, role: str = "conductor",
               fresh: bool = False, index_only: bool = False) -> dict:
-        """Check holder authority; an unread store never authorizes a mutation."""
+        """Check root holder authority, excluding primary sub-sessions and failing closed on unread coverage."""
         _modes(fresh, index_only)
         caller = session if session is not None else calling_session()
         if not caller:
@@ -2136,11 +2167,13 @@ class Room:
                 data.update(scope=f"role:{name}", role=name)
                 if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
                     return self._holds_unknown(data, coverage, "standing tenures table not present")
-                rows = self._standing(role=name)
+                rows = self._standing(role=name, root_only=(name == "primary"))
                 current = self._standing_holder(name)
                 mine = next((r for r in rows if r["session"] == sid), None)
                 if mine is None and current and current["role"] != name:
-                    mine = next((r for r in self._standing(role=current["role"]) if r["session"] == sid), None)
+                    mine = next((r for r in self._standing(role=current["role"],
+                                                          root_only=(current["role"] == "primary"))
+                                 if r["session"] == sid), None)
                 hold = Hold("", name, sid, _tenure(mine) if mine else None, _tenure(current) if current else None)
 
                 data.update(ok=hold.ok, holder_session=current["session"] if current else None,
@@ -2419,11 +2452,11 @@ class Room:
     #   id=engine-room@Room.keeper,
     #   slice_labels=opc-room-api,opc-engine,opc-programs,
     #   kind=ast,
-    #   comment=The keeper heartbeat's freshness from its one primary-key row (engine_heartbeat WHERE id=1, never a session or program scan): absent, last pass time, age and stale/silent state at the caller's clock, so an App follower reusing a cached listing never reports a dead keeper as current.,
+    #   comment=Keeper heartbeat freshness and the typed meta_index_meta index identity from primary-key rows only, so AppRoomHub detects index rebuilds and store replacement without a retired cursor row, second reader or PRAGMA side channel; absent, stale and silent remain explicit.,
     # ]
     @_query
     def keeper(self, *, now: float | None = None) -> dict:
-        """Whether the keeper heartbeat is fresh enough for its feeds to read current, at ``now`` (default: this clock)."""
+        """Keeper heartbeat freshness at ``now`` and the typed index identity used by the Hub's store witness."""
         now = float(self.clock() if now is None else now)
         rows = self.store.read("SELECT started_at, ended_at FROM engine_heartbeat WHERE id=1")
         beat = rows[0] if rows else {}
@@ -2432,7 +2465,9 @@ class Room:
         state = "silent" if at is None else "stale" if age > STALE_AFTER else "ok"
         why = None if state == "ok" else (
             "the keeper has recorded no heartbeat yet" if at is None else f"the keeper heartbeat is {age:.0f} s old")
+        identity = (index.index_meta(self.store) or {}).get("index_identity")
         return self._answer(data={"present": bool(rows), "last_at": at, "age_s": age, "state": state,
+                                  "store_identity": identity,
                                   "stale": state != "ok", "why": why}, coverage={"store": "ok"})
     # ------------------------------------------------------------------ mailbox (W2-A §6.7: read-only, narrow, paged)
 
@@ -2492,6 +2527,61 @@ class Room:
                       if self._has_table("msg_handover_obligations") else [])
         data["handover_obligation"] = dict(obligation[0]) if obligation else None
         return self._answer(data=data)
+
+    # @beacon[
+    #   id=engine-room@Room.mail_health,
+    #   slice_labels=opc-room-api,opc-engine-check,
+    #   kind=ast,
+    #   comment=One read snapshot reports overdue non-legacy now messages with a live recipient holder, stuck sending attempts and overdue scheduled uncertain probes. Parked or future uncertainty is a distinct informational message count, never an alarm; no schema admission or writes.,
+    # ]
+    @_query
+    def mail_health(self, *, now=None, overdue_pending_s=900.0, stuck_sending_s=600.0,
+                    unresolved_uncertain_s=600.0) -> dict:
+        """Read mailbox liveness in one snapshot; durable uncertainty alone is not a fault.
+
+        Recipient resolution reuses Room's canonical index-only reader (including open seats_tenures), rather than
+        inventing a second routing predicate. Lists contain envelope/attempt facts, never message bodies.
+        """
+        at = float(self.clock() if now is None else now)
+        with self.store.read_snapshot() as snap:
+            overdue = []
+            holders = {}
+            candidates = snap.read(
+                'SELECT id, recipient, program, created_at FROM msg_messages '
+                'WHERE legacy = 0 AND state = \'pending\' AND "when" = \'now\' AND created_at < ? ORDER BY id',
+                (at - overdue_pending_s,))
+            for row in candidates:
+                recipient = row["recipient"]
+                if recipient not in holders:
+                    resolved = self.resolve(recipient, index_only=True, fallback_program=row["program"])
+                    if (resolved.get("error") or {}).get("code") == "unknown_coverage":
+                        return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
+                                            error=("unknown_coverage", "mail recipient holder is unreadable"))
+                    holders[recipient] = resolved.get("data") or {}
+                held = holders[recipient]
+                if held.get("status") == "live" and held.get("session") and held.get("state") in ("open", "closed"):
+                    overdue.append({"id": int(row["id"]), "mail_id": f"M-{row['id']}", "recipient": recipient,
+                                    "age_s": at - float(row["created_at"])})
+            sending = [dict(row) for row in snap.read(
+                "SELECT id, message, session, adapter, taken_at, write_started_at FROM msg_attempts "
+                "WHERE state = 'sending' AND COALESCE(write_started_at, taken_at) < ? ORDER BY id",
+                (at - stuck_sending_s,))]
+            uncertain = [dict(row) for row in snap.read(
+                "SELECT id, message, session, adapter, next_look_at FROM msg_attempts "
+                "WHERE state = 'uncertain' AND next_look_at IS NOT NULL AND next_look_at + ? < ? ORDER BY id",
+                (unresolved_uncertain_s, at))]
+            # Count messages, not both the message and its attempt. An uncertain envelope with no uncertain
+            # attempt is also parked; a due probe inside its grace window is neither overdue nor future.
+            durable = int(snap.read(
+                "SELECT COUNT(*) FROM ("
+                "SELECT message FROM msg_attempts WHERE state = 'uncertain' "
+                "AND (next_look_at IS NULL OR next_look_at > ?) "
+                "UNION SELECT id FROM msg_messages m WHERE m.state = 'uncertain' "
+                "AND NOT EXISTS (SELECT 1 FROM msg_attempts a WHERE a.message = m.id AND a.state = 'uncertain'))",
+                (at,))[0][0])
+            return self._answer(
+                data={"overdue_pending": overdue, "stuck_sending": sending, "actionable_uncertain": uncertain,
+                      "durable_uncertain_count": durable}, coverage={})
 
     @_query
     def mail_by_record(self, record_ap: str, *, limit: int = 20, cursor: str | None = None) -> dict:
@@ -2600,8 +2690,10 @@ class Room:
 
     @staticmethod
     def _note_item(row) -> dict:
+        raw_meta = row["capture_meta_json"] if "capture_meta_json" in row.keys() else None
         return {"id": int(row["id"]), "subject": row["subject"], "subject_kind": row["subject_kind"],
                 "subject_id": row["subject_id"], "text": row["text"],
+                "capture_meta": json.loads(raw_meta) if raw_meta else None,
                 "captured_sha256": row["captured_sha256"], "created_at": float(row["created_at"]),
                 "updated_at": float(row["updated_at"]),
                 "noted_at": float(row["noted_at"]) if row["noted_at"] is not None else None,
@@ -2644,7 +2736,7 @@ class Room:
     #   id=engine-room@Room.marks,
     #   slice_labels=opc-room-api,opc-marks,
     #   kind=ast,
-    #   comment=Read mark rows read-only and narrow by default (20 per page, id keyset, active only unless include_cleared) with optional kind, exact subject or subject-prefix filters and tag definitions; fails closed with mark_migration_pending before the one-time import recorded migrated_at.,
+    #   comment=Read mark rows read-only and narrow by default with the standard limit, id keyset, kind, exact subject and literal prefix filters. include_cleared applies to marks and optional tag definitions, allowing Room-only writers to reserve retired tag IDs. Fail closed before migrated_at.,
     # ]
     @_query
     def marks(self, *, kind=None, subject=None, subject_prefix=None, include_cleared=False,
@@ -2683,21 +2775,58 @@ class Room:
                  "created_at": float(row["created_at"]), "updated_at": float(row["updated_at"]),
                  "cleared_at": float(row["cleared_at"]) if row["cleared_at"] is not None else None,
                  "version": int(row["version"])}
-                for row in self.store.read(
-                    "SELECT * FROM mark_tag_defs WHERE cleared_at IS NULL ORDER BY tag_id")]}
+                for row in self.store.read("SELECT * FROM mark_tag_defs"
+                                           + ("" if include_cleared else " WHERE cleared_at IS NULL")
+                                           + " ORDER BY tag_id")]}
         return self._answer(data=data, items=items, coverage={"store": "ok"}, more=more,
                             cursor=_cursor("marks", items[-1]["id"]) if (more and items) else None)
+
+    # @beacon[
+    #   id=engine-room@Room.mark_revisions,
+    #   slice_labels=opc-room-api,opc-marks,
+    #   kind=ast,
+    #   comment=Read the global marks revision witness and round_reads_since through Room only, with optional round-reads session shard. Missing revisions are zero; every read fails closed before migrated_at and never opens a writer.,
+    # ]
+    @_query
+    def mark_revisions(self, kinds=None, *, shard=None) -> dict:
+        """The read-only mark_meta witness, including rev:round-reads:<shard> when requested."""
+        self._require_marks_migrated()
+        if kinds is None:
+            kinds = ("stars", "item-favorites", "turn", "showcase", "bookmarks", "item-tags",
+                     "session-names", "round-reads")
+        elif isinstance(kinds, (str, bytes)):
+            raise ValueError("kinds must be an iterable of non-empty strings")
+        try:
+            kinds = tuple(kinds)
+        except TypeError as error:
+            raise ValueError("kinds must be an iterable of non-empty strings") from error
+        if any(not isinstance(kind, str) or not kind for kind in kinds):
+            raise ValueError("kinds must be an iterable of non-empty strings")
+        if shard is not None and (not isinstance(shard, str) or not shard):
+            raise ValueError("shard must be a non-empty string")
+        keys = [f"rev:{kind}" for kind in kinds]
+        if shard is not None:
+            keys.append(f"rev:round-reads:{shard}")
+        wanted = ["round_reads_since", *keys]
+        values = {row["key"]: row["value"] for row in self.store.read(
+            f"SELECT key, value FROM mark_meta WHERE key IN ({','.join('?' for _ in wanted)})", tuple(wanted))}
+        since = values.get("round_reads_since")
+        since = float(since) if since not in (None, "") else None
+        revisions = {kind: int(values.get(f"rev:{kind}", "0")) for kind in kinds}
+        if shard is not None:
+            revisions[f"round-reads:{shard}"] = int(values.get(f"rev:round-reads:{shard}", "0"))
+        return self._answer(data={"round_reads_since": since, "revisions": revisions}, coverage={"store": "ok"})
 
     # @beacon[
     #   id=engine-room@Room.notes,
     #   slice_labels=opc-room-api,opc-marks,
     #   kind=ast,
-    #   comment=Read note rows read-only and narrow by default (20 per page, id keyset, live notes with words, captured omitted) with state/subject/kind filters, optional parts, and the deleted tombstone kept visible because its deletion contract empties its text.,
+    #   comment=Read notes through the standard page limit and id keyset with literal subject-prefix, exact subject, kind and state filters. Compact capture metadata and optional parts are included; full captured bodies are never selected. Deleted tombstones remain visible.,
     # ]
     @_query
     def notes(self, *, subject=None, subject_kind=None, state="live", include_empty=False,
-              include_parts=False, limit=20, cursor=None) -> dict:
-        """Note rows by state, subject or kind; captured bodies stay off the list."""
+              include_parts=False, subject_prefix: str | None = None, limit=20, cursor=None) -> dict:
+        """Notes by state, subject, literal prefix or kind; full captured bodies stay off the list."""
         self._require_marks_migrated()
         limit = _limit(limit)
         if state not in ("live", "deleted", "all"):
@@ -2713,6 +2842,11 @@ class Room:
         if subject_kind is not None:
             where.append("subject_kind=?")
             args.append(subject_kind)
+        if subject_prefix is not None:
+            if not isinstance(subject_prefix, str) or not subject_prefix:
+                raise ValueError("subject_prefix must be a non-empty string")
+            where.append("substr(subject, 1, ?)=?")
+            args.extend((len(subject_prefix), subject_prefix))
         if not include_empty:
             # A deleted note is a tombstone: its deletion contract empties the text, so the empty-note
             # filter hides wordless live notes only and never the row `--state deleted` exists to show.
@@ -2720,7 +2854,9 @@ class Room:
         if after is not None:
             where.append("id > ?")
             args.append(after)
-        sql = "SELECT * FROM mark_notes" + (f" WHERE {' AND '.join(where)}" if where else "")
+        columns = [row["name"] for row in self.store.read("PRAGMA table_info(mark_notes)")
+                   if row["name"] != "captured"]
+        sql = "SELECT " + ", ".join(columns) + " FROM mark_notes" + (f" WHERE {' AND '.join(where)}" if where else "")
         rows = self.store.read(sql + " ORDER BY id ASC LIMIT ?", (*args, limit + 1))
         more, selected = len(rows) > limit, rows[:limit]
         items = [self._note_item(row) for row in selected]
@@ -2757,6 +2893,19 @@ class Room:
             data["parts"] = [self._part_item(part) for part in self.store.read(
                 "SELECT * FROM mark_note_parts WHERE note_id=? ORDER BY seq", (row["id"],))]
         return self._answer(data=data, coverage={"store": "ok"})
+
+    # @beacon[
+    #   id=engine-room@Room.note_versions,
+    #   slice_labels=opc-room-api,opc-marks,
+    #   kind=ast,
+    #   comment=Read the exact C8 note versions and evidence through the one shared read_note_versions helper used by MarkStore too. Fail closed before marks migration; the entire projection is read-only in one snapshot.,
+    # ]
+    @_query
+    def note_versions(self, subject_kind: str, subject_id: str) -> dict:
+        """The exact C8 ?versions=1 shape with no MarkStore read bypass."""
+        from .mark.store import read_note_versions
+        self._require_marks_migrated()
+        return self._answer(data=read_note_versions(self.store, subject_kind, subject_id), coverage={"store": "ok"})
 
     # @beacon[
     #   id=engine-room@Room.views,
@@ -3015,6 +3164,63 @@ class Room:
                             cursor=next_cursor)
 
 
+    # @beacon[
+    #   id=engine-room@Room.rulings,
+    #   slice_labels=opc-room-api,opc-desk-rulings,
+    #   kind=ast,
+    #   comment=Read Desk rulings newest-first through one snapshot and shared Desk hydration, with since/program/outcome/state filters and a composite timestamp/id cursor. Slim sent receipts to receiptChars; missing Desk tables fail closed with unknown_coverage and never initialize schema.,
+    # ]
+    @_query
+    def rulings(self, *, since: float | None = None, program: str | None = None,
+                outcome: str | None = None, state: str | None = None,
+                limit: int = 20, cursor: str | None = None) -> dict:
+        """Cursor-paged Desk history; large sent receipt strings stay off list responses."""
+        from .desk.store import Desk
+        limit = _limit(limit)
+        after = _uncursor("rulings", cursor)
+        if after is not None and not (
+                isinstance(after, list) and len(after) == 2 and type(after[0]) is int
+                and isinstance(after[1], str)):
+            raise ValueError("invalid cursor for this question")
+        if not self._has_table("desk_rulings"):
+            return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
+                                stale=["desk_rulings table not present"],
+                                error=("unknown_coverage", "desk_rulings table not present"))
+        where, args = [], []
+        page_key = _handle(program) if program is not None else None
+        if since is not None:
+            value = float(since)
+            where.append("r.written_at_ms >= ?")
+            args.append(int(value * 1000) if value < 1e11 else int(value))
+        if page_key is not None:
+            where.append("r.program_ap = ?")
+            args.append(page_key)
+        if outcome is not None:
+            where.append("r.outcome = ?")
+            args.append(outcome)
+        if state is not None:
+            where.append("r.state = ?")
+            args.append(state)
+        if after is not None:
+            where.append("(r.written_at_ms < ? OR (r.written_at_ms = ? AND r.ruling_id < ?))")
+            args.extend((after[0], after[0], after[1]))
+        sql = "SELECT r.* FROM desk_rulings r" + (f" WHERE {' AND '.join(where)}" if where else "")
+        sql += " ORDER BY r.written_at_ms DESC, r.ruling_id DESC LIMIT ?"
+        desk = Desk(self.store)
+        with self.store.read_snapshot() as snap:
+            rows = snap.read(sql, (*args, limit + 1))
+            more, page = len(rows) > limit, rows[:limit]
+            items = desk._hydrate(snap, page)
+        for item in items:
+            sent = item.get("sent")
+            if isinstance(sent, dict) and "receipt" in sent:
+                receipt = sent.pop("receipt")
+                sent["receiptChars"] = len(receipt) if isinstance(receipt, str) else 0
+        return self._answer(
+            data={"count": len(items), "since": since, "program": page_key, "outcome": outcome, "state": state},
+            items=items, more=more,
+            cursor=_cursor("rulings", [int(page[-1]["written_at_ms"]), page[-1]["ruling_id"]]) if more else None)
+
     # ------------------------------------------------------------------ Boom (W4-C §5.4: strictly read-only)
 
     # @beacon[
@@ -3037,12 +3243,12 @@ class Room:
     #   id=engine-room@Room.boom,
     #   slice_labels=opc-room-api,opc-boom,
     #   kind=ast,
-    #   comment=One program's Boom state in a single read snapshot: its program record, standing account, latest standing run, exact retry_eligibility, optional verified body_path text (SHA-256 checked read-only; a mismatch answers corrupt_blob and never returns bytes), up to 20 recent runs with live owner and waiter witnesses, and the permanent questions/<record_id>.json history that outlives reclaimed account rows and pruned runs.,
+    #   comment=One program's Boom metadata in a single read snapshot, including standing account, latest run, retry eligibility and recent run witnesses. Optional standing body and cut use indexed answer metadata followed by off-snapshot SHA-256 verification with typed blob errors; permanent question history uses the shared shape and checksum verifier and preserves per-row error reporting.,
     # ]
     @_query
     def boom(self, handle: str, *, include_runs: bool = False, include_questions: bool = False,
              body: bool = False) -> dict:
-        """One program's standing account, latest run, optional recent runs, verified body and permanent questions."""
+        """One program's standing state; optional answer verification and permanent history run off-snapshot."""
         Boom.require_migrated(self.store)
         now = float(self.clock())
         cur_boot = boot_id()
@@ -3070,17 +3276,16 @@ class Room:
                         "SELECT * FROM prog_boom_waiters WHERE run_id IN (" + marks + ")",
                         tuple(item["run_id"] for item in recent)):
                     waiters_by_run.setdefault(waiter["run_id"], []).append(waiter)
+            answer_meta = None
+            if body and standing_rows and standing_rows[0]["published_run_id"]:
+                answer_meta = Boom.read_account_meta(snapshot, program_uuid, standing_rows[0]["published_run_id"])
         standing = standing_rows[0] if standing_rows else None
         body_text = None
-        if body is True and standing is not None and standing["body_path"]:
+        if answer_meta is not None:
             try:
-                raw = Path(standing["body_path"]).read_bytes()
-            except OSError:
-                raw = None
-            if raw is None or hashlib.sha256(raw).hexdigest() != standing["body_sha256"]:
-                return self._answer(coverage={"prog": "ok"}, error=(
-                    "corrupt_blob", f"body sha256 mismatch or missing for {standing['published_run_id']}"))
-            body_text = raw.decode("utf-8")
+                body_text = Boom.verify_and_load_answer(answer_meta)["body"]
+            except BoomAnswerError as error:
+                return self._answer(coverage={"prog": "ok"}, error=(error.code, str(error)))
         data = {"program_uuid": program_uuid, "program": resolved["program"], "aliases": resolved["aliases"],
                 "source": resolved["source"],
                 "program_record": dict(programs[0]) if programs else None,
@@ -3185,3 +3390,45 @@ class Room:
         next_cursor = _cursor("boom_runs", [items[-1]["started_at"], items[-1]["run_id"]]) if more else None
         return self._answer(data={"program_uuid": resolved["program_uuid"], "program": resolved["program"]},
                             items=items, coverage={"prog": "ok"}, more=more, cursor=next_cursor)
+
+    # @beacon[
+    #   id=engine-room@Room.boom_answer,
+    #   slice_labels=opc-room-api,opc-boom,
+    #   kind=ast,
+    #   comment=Resolve one standing or question answer by record_id, published_run_id or run_id through SQLite-only Boom metadata in one read snapshot, then release the snapshot before any body/cut or permanent-question SHA-256 read. Migration, ambiguity, missing/corrupt content and store failure retain typed errors; no disk scan or fallback exists.,
+    # ]
+    def boom_answer(self, program: str | None, key: str, *, root: Path | None = None) -> dict:
+        """One indexed answer envelope, with every disk read strictly outside the SQLite snapshot."""
+        try:
+            with self.store.read_snapshot() as snapshot:
+                meta = Boom.read_account_meta(snapshot, program, key)
+        except BoomNotMigrated as error:
+            return self._answer(coverage={"prog": "migration_pending"}, error=("boom_not_migrated", str(error)))
+        except BoomAnswerError as error:
+            return self._answer(coverage={"prog": "ok"}, error=(error.code, str(error)))
+        except (StoreError, sqlite3.Error) as error:
+            return self._answer(coverage={"store": "silent"}, error=("store_unavailable", str(error)))
+        try:
+            verified = Boom.verify_and_load_answer(meta, root=root)
+        except BoomAnswerError as error:
+            return self._answer(coverage={"prog": "ok"}, error=(error.code, str(error)))
+        return self._answer(data=verified, coverage={"prog": "ok"})
+
+    # @beacon[
+    #   id=engine-room@Room.active_session_references,
+    #   slice_labels=opc-room-api,opc-history,
+    #   kind=ast,
+    #   comment=Present Meta's complete active session reference union on one Store snapshot without naming or reading Meta tables here; preserve canonical socket joins and return unknown_coverage for missing or unreadable required tables.,
+    # ]
+    @_query
+    def active_session_references(self) -> dict:
+        """Present the Meta-owned reference reading in the unchanged fail-closed Room envelope."""
+        with self.store.read_snapshot() as snap:
+            missing, data = read_active_session_references(snap)
+            if missing:
+                detail = ", ".join(missing)
+                return self._answer(
+                    data=data,
+                    coverage={"store": "silent"}, stale=[f"missing tables: {detail}"],
+                    error=("unknown_coverage", f"missing required tables: {detail}"))
+            return self._answer(data=data, coverage={"store": "ok"})

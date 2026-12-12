@@ -2,8 +2,10 @@
 
 Each kind is one permanent document of valued entries, now held in the engine store through `MarkStore`:
 `view-saved` in `mark_views(saved=1)` + `mark_notes('view_saved')`, `model-choices` in
-`mark_marks(kind='model')`, `item-tags` in `mark_tag_defs` + `mark_marks(kind='tag')`. There is no Library
-document and no recovery folder: C8 versions are `mark_history`, and every write is one mark transaction.
+`mark_marks(kind='model')`, `item-tags` in `mark_tag_defs` + `mark_marks(kind='tag')`. Reads answer from the
+process `AppRoomHub`'s frozen RAM projection (`hub_mark_projection`); the one `open_marks()` door is the writer,
+and every write is one mark transaction whose committed event wakes the Hub. There is no Library document, no
+recovery folder and no per-request reader: C8 versions are `mark_history`.
 """
 from __future__ import annotations
 
@@ -12,8 +14,8 @@ import sys
 from pathlib import Path
 import time
 
+import hub_mark_projection
 import note_saves
-import pane_room
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
@@ -27,36 +29,32 @@ class ReadFailure(Exception):
 
 
 @contextmanager
-def open_marks(clock=time.time, *, read_only=False):
-    """One lazily opened MarkStore for this call: OC_ENGINE_DIR is read here, never at import time.
+def open_marks(clock=time.time):
+    """The one WRITE door to the engine's mark tables: ``MarkStore.open()`` for one mark transaction.
 
-    Read callers pass ``read_only=True`` to open SQLite strictly through ``Store.reader()`` (mode=ro, zero
-    PRAGMA/schema writes, zero WAL_WRITE_LOCK contention). Write callers keep ``MarkStore.open()``.
-    Returned stores serialize SQLite reads on ``pane_room.SQLITE_READ_LOCK``."""
-    from engine.mark import MarkMigrationPendingError, MarkStore
-    from engine.store import StoreError
-    with pane_room.SQLITE_READ_LOCK:
-        if read_only:
-            try:
-                marks = MarkStore.reader(clock=clock)
-            except StoreError as error:
-                if 'no engine store at ' in str(error):
-                    raise MarkMigrationPendingError('mark migration pending; run oc.sh room mark import-legacy') from None
-                raise
-        else:
-            marks = MarkStore.open(clock=clock)
+    Reads answer from the process ``AppRoomHub`` RAM snapshot (``hub_mark_projection``) and never open a store.
+    After a block that completed normally the committed event id is handed to ``AppRoomHub.refresh_domain_sync``
+    so the next read sees its own write; a no-op write (``None``) skips the wait, and a failed block refreshes
+    nothing. A refresh that cannot catch up raises the Hub's own timeout/unavailable error to the route (HTTP 503
+    with ``committed: true``)."""
+    from engine.mark import MarkStore
+    marks = MarkStore.open(clock=clock)
+    completed = False
     try:
-        yield pane_room.serialize_sqlite(marks)
+        yield marks
+        completed = True
     finally:
-        with pane_room.SQLITE_READ_LOCK:
-            marks.close()
+        event_id = marks.last_event_id if completed else None
+        marks.close()
+    if event_id is not None:
+        hub_mark_projection.hub().refresh_domain_sync(event_id)
 
 
 # @beacon[
 #   id=opc-pane@MarkDocument,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The single-document adapter over the engine's mark tables, dispatching by kind: saved views from mark_views(saved=1) and their own view_saved notes, model choices from mark_marks(kind='model'), tag definitions and assignments from mark_tag_defs and mark_marks(kind='tag'). Every write runs in one mark transaction, C8 results come from mark_history, and no Library JSON, recovery file or file witness is read or written.,
+#   comment=The single-document adapter over the engine's mark tables, dispatching by kind: saved views from mark_views(saved=1) and their own view_saved notes, model choices from mark_marks(kind='model'), tag definitions and assignments from mark_tag_defs and mark_marks(kind='tag'). Reads answer from the AppRoomHub's frozen RAM projection and versions from its one serialized note read; every write runs in one mark transaction and wakes the Hub with its committed event. No Library JSON, recovery file or per-request reader is opened.,
 # ]
 class MarkDocument:
     """{entity key: value} for one kind, in the one engine store shared by every pane tab and device."""
@@ -78,7 +76,7 @@ class MarkDocument:
 
     def _entries(self, marks):
         if self.kind == 'view-saved':
-            notes = {row.subject_id: row for row in marks.list_notes('view_saved')}
+            notes = {row.subject_id: row for row in marks.list_notes('view_saved', include_captured=False)}
             entries = {}
             for view in marks.list_views(saved=True):
                 note = notes.get(view.view_id)
@@ -124,13 +122,18 @@ class MarkDocument:
     # ------------------------------------------------------------------ read
 
     def read(self, rev=None):
-        """The GET reply {schemaVersion, kind, revision, entries}; {…, unchanged: true} while `rev` still matches."""
-        with open_marks(self.clock, read_only=True) as marks:
-            revision = self._revision(marks)
-            if rev is not None and rev == revision:
-                return {'schemaVersion': SCHEMA, 'kind': self.kind, 'revision': revision, 'unchanged': True}
-            return {'schemaVersion': SCHEMA, 'kind': self.kind, 'revision': revision,
-                    'entries': self._entries(marks)}
+        """The GET reply {schemaVersion, kind, revision, entries}; {…, unchanged: true} while `rev` still matches.
+
+        Entries and the revision come from the Hub's RAM projection of this kind (one coherent snapshot), never a
+        per-request store; the model-choice read filter is this instance's own, as on a write reply."""
+        document = hub_mark_projection.hub().marks_document(self.kind)
+        revision = document['revision']
+        if rev is not None and rev == revision:
+            return {'schemaVersion': SCHEMA, 'kind': self.kind, 'revision': revision, 'unchanged': True}
+        entries = document['entries']
+        if self.kind == 'model-choices':
+            entries = {key: value for key, value in entries.items() if self.valid(key, value)}
+        return {'schemaVersion': SCHEMA, 'kind': self.kind, 'revision': revision, 'entries': entries}
 
     # ------------------------------------------------------------------ write
 
@@ -233,8 +236,7 @@ class MarkDocument:
         if self.kind != 'view-saved':
             raise ValueError(f'{self.kind} keeps no note versions')
         view_id = key[len('view:'):] if key.startswith('view:') else key
-        with open_marks(self.clock, read_only=True) as marks:
-            return marks.note_versions('view_saved', view_id)
+        return hub_mark_projection.hub().view_note_versions(view_id)
 
 
 def _note_only(value):

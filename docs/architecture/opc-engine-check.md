@@ -1,14 +1,14 @@
 # Engine minute check, background-job watch, and daily pass
 
-**Beacon tags:** `opc-engine-check` (19 curated symbols in `scripts/oc_engine.py`, also in umbrella `opc-engine`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
+**Beacon tags:** `opc-engine-check` (`scripts/oc_engine.py`, `scripts/engine/msg/store.py` and `scripts/engine/room.py`, also in umbrella `opc-engine`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
 
-**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 42 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how the `native-surface` row tells every unreviewed runtime-compatibility item at once (and starts an unchecked runtime's static check as its own transient unit), how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, how Tailscale and actual Serve GETs share one Windows snapshot and repair path, how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries, and which additive versioned JSON envelopes and witnessed process identities the status and check surfaces carry.
+**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 43 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager through durable Mail with an immediate worker kick even while the keeper is stopped, how the `mail-health` row watches the mailbox, how the `native-surface` row tells every unreviewed runtime-compatibility item at once (and starts an unchecked runtime's static check as its own transient unit), how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, how Tailscale and actual Serve GETs share one Windows snapshot and repair path, how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries, and which additive versioned JSON envelopes and witnessed process identities the status and check surfaces carry.
 
 For how published `origin/main` code reaches scripts, timers, startup-pinned daemons, and commit-addressed root installs (`/usr/local/lib/oc-tripwire/commits/<C>`, `/usr/local/lib/oc-memory-cap/commits/<C>`), see `docs/architecture/opc-runtime-code.md`. For program cards and `Owed` lines (`oc.sh card`, `oc.sh starred`), see `docs/program-cards.md`.
 
 ## 1. Two-phase minute check and daily pass
 
-Every minute, `oc-engine-check.timer` runs `oc.sh engine check` as a fresh process from published `origin/main` (`published_source.stable_entry`). Under `_alone()` (`engine-check.json.lock`), Phase 1 judges and tells the keeper first so no job probe can block a keeper alarm; Phase 2 then probes all 42 `JOBS` rows (systemd and component readings, zero Git history reads per minute), retries and repairs Tailscale if needed, updates `engine-check.json`, and sends at most one combined at-once notice to the primary Manager via `oc_steer.run_manager` (`ENGINE_CHECK` label, bypassing the inbox batch).
+Every minute, `oc-engine-check.timer` runs `oc.sh engine check` as a fresh process from published `origin/main` (`published_source.stable_entry`). Under `_alone()` (`engine-check.json.lock`), `_reconcile_pending()` runs before both judges; Phase 1 then judges and tells the keeper first so no job probe can block a keeper alarm; Phase 2 then probes all 43 `JOBS` rows (systemd and component readings, zero Git history reads per minute), retries and repairs Tailscale if needed and updates `engine-check.json`. Each owed alarm or recovery is one durable `Mail.send` row for `role:primary`, followed by an immediate `Mail.launch_worker` kick, so the word leaves even while the keeper is stopped; `advance()` stays pure and each job tells its own row (§5).
 
 ```mermaid
 flowchart TB
@@ -25,8 +25,8 @@ flowchart TB
             KRead --> KJudge --> KAdv --> KSend
         end
 
-        subgraph Phase2["Phase 2: 42 Background JOBS (runs after keeper word is out)"]
-            JRead["job_readings(known): 27 systemd-backed jobs + 15 answer rows"]
+        subgraph Phase2["Phase 2: 43 Background JOBS (runs after keeper word is out)"]
+            JRead["job_readings(known): 27 systemd-backed jobs + 16 answer rows"]
             TS["repair_tailscale: pause, reread, repair a down service or missing Serve entry, verify; journal every action"]
             JJudge["judge_jobs() -> _job_verdict() per Job"]
             Tab["replace_workspace_tab() once per episode if workflowy-tab requests launch"]
@@ -39,10 +39,10 @@ flowchart TB
         Lock --> Recall --> Halt --> Phase1 --> Phase2 --> Save
     end
 
-    subgraph Delivery["Primary Manager direct delivery (outside keeper Door)"]
-        Steer["oc_managers.manager_state(env={}) + local_duty() -> oc_steer.run_manager(ENGINE_CHECK)"]
-        KSend --> Steer
-        JTell --> Steer
+    subgraph Delivery["Primary Manager delivery through durable Mail (section 5)"]
+        MailSend["Mail.send(sender=engine, recipient=role:primary) + Room.holder('primary') -> Mail.launch_worker(runtime)"]
+        KSend --> MailSend
+        JTell --> MailSend
     end
 
     subgraph StatusAndDaily["Status readback and daily frontier pass"]
@@ -104,7 +104,7 @@ flowchart TB
     TimerCheck -- "no" --> OkTmr["state='ok' (last good run or no run yet -> closes open outage / recovery)"]
 ```
 
-## 3. `JOBS` inventory (42 rows in `scripts/oc_engine.py`)
+## 3. `JOBS` inventory (43 rows in `scripts/oc_engine.py`)
 
 | Category | Count | Units in `JOBS` | Probe / verdict path |
 |---|---:|---|---|
@@ -112,7 +112,7 @@ flowchart TB
 | System systemd services | 3 | `oc-tripwire`, `oc-memory-cap-watch`, `cloudflared` (vendor) | `unit_state` (service active + `NRestarts`) |
 | User systemd timers | 6 | `usage-db-sample`, `usage-db-build`, `usage-db-backup`, `oc-strands`, `oc-upgrade-watch`, `oc-base-warm` | `unit_state(user=True)` (`XDG_RUNTIME_DIR`), `job_runs(user=True)` |
 | User systemd services | 1 | `oc-phone-links` | `unit_state(user=True)` |
-| Real-answer watchdogs (`WATCHDOG_ANSWERS`) | 6 | `opencode`, `claude-host`, `claude-host-health`, `nexus-daemon`, `workflowy-tab`, `native-surface` | `answer()` within `REAL_ANSWER_WAIT` (5 s), `FAILING_AFTER`/`CALM_AFTER` (15 m); `claude-host` and `claude-host-health` share one call (`claude-host-health` judges latency; `claude-host` judges `leaks = max(0, processes - live) + overdue + ineligible_overdue` with top 1–2 `collection_refusal` reasons); `workflowy-tab` triggers one `replace_workspace_tab()` per episode; `native-surface` tells any item at once and triggers one `start_native_checks()` per unchecked runtime |
+| Real-answer watchdogs (`WATCHDOG_ANSWERS`) | 7 | `opencode`, `claude-host`, `claude-host-health`, `nexus-daemon`, `workflowy-tab`, `native-surface`, `mail-health` | `answer()` within `REAL_ANSWER_WAIT` (5 s), `FAILING_AFTER`/`CALM_AFTER` (15 m); `claude-host` and `claude-host-health` share one call (`claude-host-health` judges latency; `claude-host` judges `leaks = max(0, processes - live) + overdue + ineligible_overdue` with top 1–2 `collection_refusal` reasons); `workflowy-tab` triggers one `replace_workspace_tab()` per episode; `native-surface` tells any item at once and triggers one `start_native_checks()` per unchecked runtime; `mail-health` reads `Room.mail_health()` in one snapshot beside each mail unit's `systemctl is-failed` (§5) |
 | Engine answer rows (not `WATCHDOG_ANSWERS`) | 1 | `desk-health` | `answer()` → `desk_health_reading()`: silent `off` until the exact `(1, "live")` Desk protocol; then one read snapshot counts non-legacy active, stalled and troubled **`msg_messages`** rows (`sender='desk'`, `legacy=0`), falling back to `desk_rulings.delivery_state` only before the mailbox table exists, counts every `abandoned` run (no legacy filter on runs: the runs the cutover imported as `abandoned` count too), and reads the sweep heartbeat; once the store records an `archive_commit`, read-only `git ls-tree -z --name-only HEAD` under `nexus_data` (5 s timeout) flags the retired `memory/rulings` / `memory/desk-modes.yaml` paths; `STALE_AFTER` (5 m) before an alarm |
 | Connection-only ports | 2 | `payload-proxy` (`127.0.0.1:4097`), `manager-app` (`127.0.0.1:9911`) | TCP connect (`ANSWER_WAIT` 3 s), `STALE_AFTER` (5 m) |
 | Windows task files (`file:`) | 2 | `oc-tripwire-e`, `wsl-backup-watchdog` | File mtime `<= 2 * every + 60s`, `STALE_AFTER` (5 m); missing parent dir returns silent `off` |
@@ -122,7 +122,7 @@ flowchart TB
 pauses three seconds and rereads before acting. It restarts a non-running Windows service and reapplies only missing
 Serve entries, then pauses and verifies; every attempt, result and verification goes to the existing check journal.
 HTTP errors and health warnings alone do not reset a healthy service or restart the App/A100. Windows service-control
-permission errors remain failures. The existing `send()` path tells the primary without Tailscale; its alarm names
+permission errors remain failures. The Mail send path tells the primary without Tailscale; its alarm names
 the Cloudflare backup door `https://mgr.example-app.test/m`. This is conversation delivery, not an external phone push,
 and an App outage can make both App doors unreadable. See `docs/REFERENCE.md`, *The engine check*.
 
@@ -130,7 +130,7 @@ and an App outage can make both App doors unreadable. See `docs/REFERENCE.md`, *
 
 ### `native-surface` row (`oc_native.reading()`)
 
-The row reads `oc_native.reading()` once a look (`answer()`, within `REAL_ANSWER_WAIT`), which opens nothing and starts nothing; the look judges `items` and `unread` and tells the items through the existing Engine check notice (no new sender, no new delivery row). Three verdicts:
+The row reads `oc_native.reading()` once a look (`answer()`, within `REAL_ANSWER_WAIT`), which opens nothing and starts nothing; the look judges `items` and `unread` and tells the items through the engine check's own job tell (the same `Mail.send` path, §5). Three verdicts:
 
 - **`ok`** — no item and no unread source. Ends the standing outage and sends one recovery: `🧬 RUNTIME COMPATIBILITY CLEARED: … (it was unreviewed).`
 - **`watching`** — the reading is not a reading (raises, times out, or is not the six-key shape) or only `unread` sources are listed. Nothing new is told, and the standing outage (`trouble_since`) is held: an unread source is never read as clean.
@@ -169,14 +169,37 @@ The systemd-backed units use two off mechanisms:
 
 ### Engine unit set, install and halt coverage (W2-C)
 
-`oc.sh engine install` writes **every** Engine template from `scripts/systemd/` — `oc-engine.service`, `oc-engine-check.{service,timer}`, `oc-engine-daily.{service,timer}`, `oc-desk-sweep.{service,timer}` and the three on-demand `oc-mail-{claude,opencode,antigravity}.service` — all `chmod 0644`; it enables the keeper at boot and enables and starts the check, daily and **`oc-desk-sweep.timer`**, while the three `oc-mail-*.service` templates stay **installed but never enabled or started** (the keeper launches them detached per runtime). The unit list is `oc_engine.UNITS`; `oc_tripwire.DEFAULT_TIMERS['system']` covers `oc-engine`, `oc-desk-sweep` and `oc-mail-{claude,opencode,antigravity}`, so a sentinel halt pauses and freezes all of them without any private halt path: **zero** production file under `scripts/engine/` (including `desk/sweep.py` and `msg/worker.py`) imports `oc_tripwire` or reads `/etc/oc-tripwire`, and the static guard in `test_engine_guards.py` fails if either reappears.
+`oc.sh engine install` writes **every** Engine template from `scripts/systemd/` — `oc-engine.service`, `oc-engine-check.{service,timer}`, `oc-engine-daily.{service,timer}`, `oc-desk-sweep.{service,timer}` and the three on-demand `oc-mail-{claude,opencode,antigravity}.service` — all `chmod 0644`; before it writes one it runs the read-only `sudo -n -l` preflight for the three literal worker starts and never writes `/etc/sudoers.d` (the rule is installed once per machine by root bootstrap; `docs/install.md` step 11). It enables the keeper at boot and enables and starts the check, daily and **`oc-desk-sweep.timer`**, while the three `oc-mail-*.service` templates stay **installed but never enabled or started**: each mail send starts one through the root-bootstrapped `92-oc-mail-workers` rule, and each carries `ConditionPathExists=!/var/lib/oc-tripwire/halt.lock`. The unit list is `oc_engine.UNITS`; `oc_tripwire.DEFAULT_TIMERS['system']` covers `oc-engine`, `oc-desk-sweep` and `oc-mail-{claude,opencode,antigravity}`, so a sentinel halt pauses and freezes all of them, writes the halt lock and runtime-masks the three mail workers (§5) without any private halt path: **zero** production file under `scripts/engine/` (including `desk/sweep.py` and `msg/worker.py`) imports `oc_tripwire` or reads `/etc/oc-tripwire`, and the static guard in `test_engine_guards.py` fails if either reappears.
 
-## 5. Activation-drift boundaries
+## 5. Engine-down alarms, mail workers and the two halt layers
+
+The check must reach the primary while the keeper is stopped, so it delivers through the mailbox rather than a side channel or the keeper's Door. Each owed alarm or recovery is one `Mail.send` row (`sender=engine`, `recipient=role:primary`), followed by one immediate worker kick: `Room.holder('primary')` resolves the holder behind `role:primary`, and, when a live primary holder exists, `Mail.launch_worker(runtime)` starts that runtime's on-demand `oc-mail-*.service` at once. `MailWorker` claims and settles the row in `engine.sqlite3`, and `Door.send_prepared` remains the sole native send.
+
+```mermaid
+flowchart LR
+    K["oc-engine.service (Keeper · system)<br/>Mail.step Phase 5"] -->|"Mail.launch_worker(rt)"| SUDO["sudo -n systemctl start --no-block<br/>(root-bootstrapped 92-oc-mail-workers: 3 literal units;<br/>engine install preflight sudo -n -l;<br/>live default ALWAYS even w/o INVOCATION_ID;<br/>fail-closed systemctl_refused; 0 --user/Popen)"]
+    CHK["oc-engine-check.timer (system · outside keeper)<br/>check(): _reconcile_pending AHEAD of BOTH judge() &amp; judge_jobs()<br/>oc_engine.send() + per-job _tell_jobs + pure advance() + JOBS['mail-health']"] -->|"1. Direct Mail.send (sender=engine, recipient=role:primary,<br/>monotonic key=engine-alarm/recovery:scope:opened_ms:seq)<br/>outage/recovery['pending'] + 60s re-kick + seq++ on again/returned (0 dupes)"| DB[("engine.sqlite3<br/>msg_messages + msg_attempts")]
+    CHK -->|"2. Room.holder('primary') -> Mail.launch_worker(rt)<br/>(matches role:primary; works while oc-engine stopped; 0 native fallback)"| SUDO
+    CHK -->|"mail-health: Room.mail_health()<br/>(alarms stuck_sending/overdue uncertain;<br/>ignores next_look_at IS NULL durable uncertain)"| DB
+    SUDO --> MW["oc-mail-{claude,opencode,antigravity}.service<br/>(system Type=oneshot · ProtectSystem=full<br/>ConditionPathExists=!/var/lib/oc-tripwire/halt.lock -> exit 0, 0 runs)"]
+    MW <-->|"claim &amp; settle"| DB
+    MW -->|"Door.send_prepared (SOLE native send)"| PM["Primary Manager (role:primary)"]
+    TW["oc-tripwire.service (root)<br/>zero /etc/oc-tripwire reads in scripts/engine/"] -. "1. write halt.lock if not cfg.drill (Layer 2)<br/>2. freeze active + mask --runtime if not dry_run (Layer 1 -> non-zero)<br/>(resume: unmask --runtime + unlink if not cfg.drill)" .-> K & MW
+```
+
+- **Reconcile, then judge.** `_reconcile_pending()` runs ahead of both `judge()` and `judge_jobs()`; `advance()` is pure (state and pending only, never a send). A row left `pending` is re-kicked after 60 s instead of being committed again.
+- **Monotonic keys, symmetric pending.** An alarm key is `engine-alarm:‹scope›:‹opened_ms›:‹seq›`; a recovery's says `engine-recovery`. `seq` increments only on an `again` alarm or a returned row, so retries and re-kicks reuse the same key (0 duplicates), and the outage and its recovery carry `pending` alike.
+- **Each job tells its own.** The keeper's alarm and every `JOBS` row's alarm or recovery is its own `Mail.send` row and its own kick, so one job's retry never holds another's word.
+- **The worker path is fail-closed.** The live default always starts the system unit with `sudo -n /usr/bin/systemctl start --no-block`, with or without `INVOCATION_ID`; a refusal is `systemctl_refused` and stays owed, never `systemd-run --user` or a `Popen`. Only an explicit isolated test store may spawn a detached worker.
+- **`mail-health` reads the mailbox.** `Room.mail_health()` (beside each mail unit's `systemctl is-failed`) alarms an overdue `pending` message with a live recipient holder, a stuck `sending` attempt, an overdue scheduled `uncertain` probe and a failed worker unit; an unreadable mailbox is `unknown`, never healthy. A durable uncertainty with `next_look_at IS NULL` (or still in the future) is informational and never an alarm.
+- **Two halt layers, one drill guard.** A real halt writes `/var/lib/oc-tripwire/halt.lock` before it freezes or pauses anything (Layer 2: `ConditionPathExists=!` makes a start exit 0 with zero `ExecStart` runs, also after a reboot clears the runtime masks) and runtime-masks the three mail workers (Layer 1: a start exits non-zero while the mask stands). Resume unmasks them and unlinks the lock before thawing. Every lock write and mask is guarded by `not cfg.drill`, so `oc.sh tripwire drill` creates neither, and `scripts/engine/` reads no `/etc/oc-tripwire` state.
+
+## 6. Activation-drift boundaries
 
 - **Per-minute check (`oc-engine-check.timer`, deterministic systemd state only):** detects any systemd-backed `JOBS` row whose `.timer` or `.service` reads `LoadState=not-found` within `STALE_AFTER` (5 m) with zero Git reads per minute.
 - **Daily pass (`oc-engine-daily.timer`, frontier-model seat launched via `daily_brief()`):** inspects what systemd state cannot show — drifted installed unit templates vs `scripts/systemd/`, root-installed pinned copies (`oc-tripwire`, `oc-memory-cap`), startup-pinned resident daemons (gated by `git log <C>..origin/main -- <component paths>` and cross-checked against `oc.sh starred` `Owed`), and expired dated policy exceptions (`SEAT LADDERS`, `CAST`, Field Notes, starred `Owed`). Because `daily()` launches a model seat on a daily schedule (subject to skip/halt/start-failure behavior), it is a recurring inspection rather than a deterministic proof; live handoff authority remains on `#prog-card` `Owed` (`oc.sh card --owed`, plus `oc.sh steer --manager --asks` when immediate).
 
-## 6. Versioned health envelopes and witnessed process identity
+## 7. Versioned health envelopes and witnessed process identity
 
 The health surfaces are **additive and versioned**: each JSON envelope names its schema beside
 every existing key, and no caller's keys, exit codes or text output change.

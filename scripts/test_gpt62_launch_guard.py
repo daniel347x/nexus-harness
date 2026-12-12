@@ -77,7 +77,11 @@ def test_running_cast_exception_warns_without_changing_the_model(monkeypatch, ca
 
 
 @pytest.mark.parametrize("kind,agent", [("quick", "quick-sol62-xhigh"), ("dispatch", "sol62-xhigh")])
-def test_fresh_starters_check_the_resolved_model_before_native_creation(kind, agent, refusing, monkeypatch):
+def test_fresh_starters_check_the_resolved_model_before_native_creation(kind, agent, refusing, monkeypatch, tmp_path):
+    quick_home = tmp_path / "managed-quick-worker"
+    quick_home.mkdir()
+    (quick_home / "AGENTS.md").write_text("Offline quick-worker doctrine.\n", encoding="utf-8")
+    monkeypatch.setattr(oc_seat, "QUICK_DIR", quick_home)
     created = Mock()
     monkeypatch.setattr(oc_seat, "SocketRunNumber", lambda *a: None)
     monkeypatch.setattr(oc_seat, "guard_socket", lambda *a: None)

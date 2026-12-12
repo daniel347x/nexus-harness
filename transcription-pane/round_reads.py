@@ -2,13 +2,15 @@
 
 A round's state is keyed by its reply's permanent item key (item_keys), so live and 📦 History share it, and
 it lives in `mark_marks(kind='read')` under the canonical `turn:<prefixed sid>@<message>` subject, one
-half-open range per conversation; the baseline is `mark_meta['round_reads_since']`. There is no Library
-shard, no `since.json` and no lock file.
+half-open range per conversation; the baseline is `mark_meta['round_reads_since']`. Reads answer from the
+process `AppRoomHub`'s RAM projection of the round-reads document; writes keep one mark transaction. There is
+no Library shard, no `since.json` and no lock file.
 """
 from __future__ import annotations
 
 import time
 
+import hub_mark_projection
 import item_keys
 import mark_document
 
@@ -25,7 +27,7 @@ class ReadFailure(Exception):
 #   id=opc-pane@RoundReads,
 #   slice_labels=opc-pane,opc-rounds,opc-marks,opc-data-map,
 #   kind=ast,
-#   comment=Explicit read/unread over mark_marks(kind='read') in one half-open subject range per conversation, with the baseline in mark_meta['round_reads_since'] and the revision the shard and baseline counters together. True/false/null in one mark transaction; no Library shard, baseline file or lock.,
+#   comment=Explicit read/unread over mark_marks(kind='read') in one half-open subject range per conversation, with the baseline in mark_meta['round_reads_since'] and the revision the shard and baseline counters together. Reads answer from the AppRoomHub's frozen RAM projection; true/false/null write in one mark transaction and wake the Hub. No Library shard, baseline file or lock.,
 # ]
 class RoundReads:
     """Explicit item marks and their known baseline for every pane device, in the one engine store."""
@@ -46,23 +48,23 @@ class RoundReads:
         return session.partition(':')[2]
 
     @staticmethod
-    def _revision(marks, session):
-        return f"{marks.revision('round-reads', shard=session)}.{marks.revision('round-reads-since')}"
+    def _revision_of(data, session):
+        """The shard counter and the baseline counter, as one change witness."""
+        return f"{data['revisions'].get(session, '0')}.{data['baseline_revision']}"
+
+    @staticmethod
+    def _snapshot():
+        """The Hub projection's (revision, entries, data) for this kind, thawed for a route answer."""
+        return hub_mark_projection.mark_snapshot(KIND)
 
     def since(self):
         """The baseline mark_meta records, float seconds, or None when it is not known."""
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            value = marks.get_meta('round_reads_since')
-        try:
-            return float(value) if value not in (None, '') else None
-        except (TypeError, ValueError):
-            return None
+        return self._snapshot()[2]['since']
 
     def revision(self, session):
         """The shard's own counter and the baseline's, as one change witness."""
         self.check_session(session)
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            return self._revision(marks, session)
+        return self._revision_of(self._snapshot()[2], session)
 
     def _reply(self, session, since, revision, reads):
         return {'schemaVersion': SCHEMA, 'kind': KIND, 'session': session, 'since': since,
@@ -72,17 +74,16 @@ class RoundReads:
         """The GET reply {schemaVersion, kind, session, since, revision, reads}; {…, unchanged: true} while
         `rev` still matches. An absent shard reads as empty."""
         self.check_session(session)
-        with mark_document.open_marks(self.clock, read_only=True) as marks:
-            revision = self._revision(marks, session)
-            if rev is not None and rev == revision:
-                return {'schemaVersion': SCHEMA, 'kind': KIND, 'session': session, 'revision': revision,
-                        'unchanged': True}
-            since = self._since_of(marks)
-            reads = self._reads(marks, session)
-        return self._reply(session, since, revision, reads)
+        _revision, _entries, data = self._snapshot()
+        revision = self._revision_of(data, session)
+        if rev is not None and rev == revision:
+            return {'schemaVersion': SCHEMA, 'kind': KIND, 'session': session, 'revision': revision,
+                    'unchanged': True}
+        return self._reply(session, data['since'], revision, data['reads'].get(session, {}))
 
     @staticmethod
     def _since_of(marks):
+        """The baseline text from an open writer, float seconds or None (the write reply's own snapshot)."""
         value = marks.get_meta('round_reads_since')
         try:
             return float(value) if value not in (None, '') else None
@@ -116,7 +117,7 @@ class RoundReads:
                     else:
                         store.set_mark(subject, 'read', value='1' if value else '0', preserve_set_at=False)
             marks.batch(commit)
-            revision = self._revision(marks, session)
+            revision = f"{marks.revision('round-reads', shard=session)}.{marks.revision('round-reads-since')}"
             since = self._since_of(marks)
             reads = self._reads(marks, session)
         return self._reply(session, since, revision, reads)

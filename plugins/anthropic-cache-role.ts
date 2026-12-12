@@ -1,45 +1,87 @@
-/** Metadata-only Anthropic request hook: sends OpenCode's agent name to the local payload proxy for cache TTL selection.
- * Never sends the private header to non-proxy URLs; the proxy strips x-oc-agent before forwarding upstream. No I/O. */
-export const PROXY_AGENT_HEADER = "x-oc-agent"
+/**
+ * Metadata-only Anthropic request hook: sends the session's stamped lifetime class to the local payload proxy for
+ * cache TTL selection. It never sends a private header to a direct provider URL and moves no bytes. No I/O.
+ */
+import { isProxyUrl, loadProxyWireContract, loadSessionMetadataSchema } from "./companion-schema.ts"
+
+const WIRE = loadProxyWireContract()
+const SESSION_SCHEMA = loadSessionMetadataSchema()
+const VALID_CLASSES = new Set(SESSION_SCHEMA.lifetime_classes)
+const MAX_CACHE = 4096
+
+/** The proxy's private lifetime-class header, from config/proxy_wire_contract.json. */
+export const LIFETIME_CLASS_HEADER: string = WIRE.lifetime_class_header
 
 /** True only when baseURL targets the local payload proxy on loopback. @param {any} baseURL */
 export function proxyRoute(baseURL) {
-  if (typeof baseURL !== "string" || !baseURL) return false
-  try {
-    const u = new URL(baseURL)
-    const proxy = new URL(process.env.OC_PROXY_URL || `http://127.0.0.1:${process.env.OC_PROXY_PORT || "4097"}`)
-    const local = new Set(["127.0.0.1", "localhost", "::1"])
-    return u.protocol === "http:" && local.has(u.hostname) && u.port === (proxy.port || "80")
-  } catch {
-    return false
-  }
+  return isProxyUrl(baseURL)
+}
+
+const lifetimeCache = new Map<string, string>()
+
+/** Drop every cached session class, so the next hook call re-reads session metadata (tests and probes). */
+export function resetLifetimeClassCache(): void {
+  lifetimeCache.clear()
 }
 
 // @beacon[
 //   id=opc-proxy@applyAnthropicCacheRole,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
-//   comment=Stamps the typed OpenCode agent name in x-oc-agent on local-proxy Anthropic model.request events so oc_payload_proxy chooses Manager/Conductor cache TTL without scanning prompt text; never mutates direct upstream requests.,
+//   comment=Reads the session's stamped metadata.lifetime_class and stamps the proxy's lifetime-class header on local-proxy Anthropic model.request events, caching only immutable non-base classes so a base session promotes on its very next turn; absent metadata falls back to the unstamped agent table, a direct URL is untouched, and a session.get error fails open with no header.,
 // ]
-/** Stamp x-oc-agent on proxied Anthropic requests. @param {any} event */
-export function applyAnthropicCacheRole(event) {
-  if (event?.model?.providerID !== "anthropic" || !proxyRoute(event.baseURL)) return
+/** Stamp the lifetime-class header on proxied Anthropic requests from the session's stamped class. @param {any} event @param {any} ctx */
+export async function applyAnthropicCacheRole(event: any, ctx?: any): Promise<void> {
+  if (event?.model?.providerID !== "anthropic" || !isProxyUrl(event.baseURL)) return
+  const sid = typeof event.sessionID === "string" && event.sessionID ? event.sessionID : ""
   const agent = typeof event.agent === "string" ? event.agent.trim() : ""
-  if (!agent) return
+  const unstamped = (): string | undefined => {
+    const fallback = SESSION_SCHEMA.unstamped_agent_lifetime_class?.[agent]
+    return typeof fallback === "string" && VALID_CLASSES.has(fallback) ? fallback : undefined
+  }
+  let lifetimeClass: string | undefined
+  if (sid && lifetimeCache.has(sid)) {
+    lifetimeClass = lifetimeCache.get(sid)
+  } else if (sid && typeof ctx?.session?.get === "function") {
+    let session: any
+    try {
+      const result = await ctx.session.get({ sessionID: sid })
+      session = result && typeof result === "object" && "data" in result ? result.data : result
+    } catch {
+      // Fail open: an unreadable session omits the header, so the proxy keeps its 5m default.
+      return
+    }
+    const raw = session?.metadata?.lifetime_class
+    if (typeof raw === "string" && VALID_CLASSES.has(raw)) {
+      lifetimeClass = raw
+      // Never cache "base": warm-base promotion must flip on the very next turn.
+      if (raw !== "base") {
+        if (lifetimeCache.size >= MAX_CACHE) lifetimeCache.delete(lifetimeCache.keys().next().value!)
+        lifetimeCache.set(sid, raw)
+      }
+    } else {
+      lifetimeClass = unstamped()
+    }
+  } else {
+    lifetimeClass = unstamped()
+  }
+  if (!lifetimeClass) return
   const headers = event.headers ?? (event.headers = {})
-  headers[PROXY_AGENT_HEADER] = agent
+  headers[LIFETIME_CLASS_HEADER] = lifetimeClass
 }
 
 // @beacon[
 //   id=opc-proxy@AnthropicCacheRolePlugin,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
-//   comment=Registers the metadata-only model.request hook for Anthropic so the local payload proxy reads typed agent identity (x-oc-agent) instead of prompt-text markers.,
+//   comment=Registers the metadata-only model.request hook for Anthropic so the local payload proxy reads the typed, stamped lifetime class instead of prompt-text markers or a forwarded agent name.,
 // ]
 const AnthropicCacheRolePlugin = {
   id: "opencode-companion.anthropic-cache-role",
-  async setup(ctx) {
-    await ctx.session.hook("model.request", applyAnthropicCacheRole, { providerID: "anthropic" })
+  async setup(ctx: any) {
+    await ctx.session.hook("model.request", (event: any) => applyAnthropicCacheRole(event, ctx), {
+      providerID: "anthropic",
+    })
   },
 }
 

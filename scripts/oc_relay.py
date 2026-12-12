@@ -1799,11 +1799,12 @@ class Runtime:
     def start_leg(self, agent, socket, program, role) -> str:
         import oc_seat
         import oc_seat_posture as posture
+        from allocator_providers import deepseek_pools
         require_program_hold(program)   # a retired Conductor starts no leg
         row = START_ROWS.get(role, "IMPL.primary")
         if role == "step-down implementer" and program and not posture.disabled():
             family = posture.family_of(posture.model_of_agent(agent), posture.call_families())
-            if family in posture.DEEPSEEK_POOLS:
+            if family in deepseek_pools():
                 closure = posture.closed_families(program)
                 agent, _, _ = oc_seat.worker_seat(agent, program=program, closure=closure, row=row)
         return oc_seat.start_quick(agent=agent, socket=socket, program=program, launcher="oc_relay", row=row)
@@ -2253,13 +2254,14 @@ def claude_first_error(result: dict | None, messages: list[dict]) -> Evidence:
 
 def quick_cast_agent(agent: str | None) -> str | None:
     """Use an exact quick twin without changing a registered rung's model or backend pin."""
-    from oc_backend import AGENT_DIR, agent_front_matter
+    import agent_catalog
+    from oc_backend import agent_front_matter
     if agent is None or agent.startswith("quick-") or not re.fullmatch(r"[A-Za-z0-9-]+", agent):
         return agent
     quick = f"quick-{agent}"
-    if not (AGENT_DIR / f"{quick}.md").is_file():
+    if agent_catalog.get_agent(quick) is None:
         return agent
-    if (AGENT_DIR / f"{agent}.md").is_file():
+    if agent_catalog.get_agent(agent) is not None:
         rung = agent_front_matter(agent)
         if not rung["model"] or rung != agent_front_matter(quick):
             return agent

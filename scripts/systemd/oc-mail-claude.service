@@ -1,6 +1,7 @@
 [Unit]
 Description=The Engine Room mail worker for claude (opencode-companion oc.sh mail_worker --runtime claude)
 Documentation=file:@REPO@/docs/REFERENCE.md
+ConditionPathExists=!/var/lib/oc-tripwire/halt.lock
 After=local-fs.target network-online.target
 Wants=network-online.target
 

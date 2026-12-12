@@ -2,8 +2,12 @@
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_catalog  # noqa: E402
 
 from claude_headless import manager
 
@@ -11,17 +15,23 @@ from claude_headless import manager
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _rendered_body(name):
+    """The body OpenCode receives for one catalog-rendered agent, without its managed frontmatter."""
+    text = agent_catalog.render_opencode_agent_md(name).decode("utf-8")
+    return text.split("\n---\n", 1)[1]
+
+
 def test_both_manager_agents_and_native_prompt_teach_outcomes_not_failure_notices():
-    texts = [(ROOT / "agents/agent" / name).read_text(encoding="utf-8")
-             for name in ("manager.md", "manager-gpt.md")]
+    texts = [_rendered_body(name) for name in ("manager", "manager-gpt")]
     texts.append(manager.compose_manager_prompt()["text"])
     for text in texts:
         assert "Normal background outcomes" in text
         assert "Report the outcome in one plain line" in text
         assert "still running is not done" in text
         assert "Conductors' and workers' numeric wait loops are unchanged" in text
-    assert "STEERED, WAITING or ASK DAN exit-4 ring" not in manager.NATIVE_RUNTIME
-    assert "reported STEERED, WAITING or ASK DAN route ends cleanly" in manager.NATIVE_RUNTIME
+    runtime = (ROOT / "agents/prompts/overlays/claude_manager_runtime.md").read_text(encoding="utf-8")
+    assert "STEERED, WAITING or ASK DAN exit-4 ring" not in runtime
+    assert "reported STEERED, WAITING or ASK DAN route ends cleanly" in runtime
 
 
 def test_help_data_parses_and_its_code_clauses_distinguish_manager_notifications():

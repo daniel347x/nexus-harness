@@ -1,0 +1,1 @@
+- **Oversized tool output:** when a result says it was truncated or saved to a file, read the rest from that file instead of re-running the command. Claude Code's Read returns at most 2,000 lines per call; continue a longer file with an offset window.

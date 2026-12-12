@@ -15,9 +15,10 @@ flowchart TD
     subgraph APP["Manager App process and connected browser pages"]
         BROWSER["Desktop and phone pages: one held /api/cards each;<br/>events pages only while card.turn is in progress or once on move"]
         CARDS_ROUTE["Handler._cards_route: held /api/cards (<instance>.<rev>);<br/>foreign token at once, 503 on PaneHTTPServer shutdown"]
-        LIST["ClaudeList follower thread: Room.changes/sessions mirror + watched card/1 map (600 s)<br/>Room/assess owns phase and turn_live; residency never proves work"]
-        LANE["ClaudeList.lookup: exact-row lookup lane on Room.session + optional seat_turn.card"]
-        APP_ROOM["OpenCodePrograms, SnapshotBuilder/_EnginePauseCache,<br/>ClaudeGlance &amp; /api/claude/turns fallbacks (pane_room.py)"]
+        LIST["ClaudeHostObserver: Hub RAM + host IPC<br/>watched card map and ten-minute since-delta log"]
+        LANE["Exact-row lane: hub.session_lookup + optional host card enrichment"]
+        APP_ROOM["OpenCodeNativeObserver · SnapshotBuilder · marks and pins<br/>ClaudeGlance · turns · launch defaults · View · cards · health"]
+        HUB["AppRoomHub: sole App engine reader<br/>one daemon and non-reentrant I/O lock · zero idle FDs<br/>frozen RAM snapshots and closed named reads"]
         FACADE["ClaudeFacade: session state from ClaudeList card map (zero state polls);<br/>stored events/replay, exact receipts and commands on IPC"]
         TELEMETRY_MEMO["PaneTelemetry: immediate memo answer and pure live marking; no source read"]
         BROWSER -->|"one parked /api/cards per page"| CARDS_ROUTE --> LIST
@@ -84,10 +85,11 @@ flowchart TD
     WF["Workflowy node reads"]
     TELEMETRY_SOURCES["Program Core and local telemetry sources; disposable parse cache"]
 
-    LIST -->|"read-only Room (pane_room.py)"| ENGINE_READ
-    LANE -->|"read-only Room (pane_room.py)"| ENGINE_READ
-    APP_ROOM -->|"read-only Room / engine.meta.index (pane_room.py)"| ENGINE_READ
-    LIST -->|"health, card/1 enrichment &amp; initial no-store fallback"| IPC
+    LIST -->|"immutable snapshot"| HUB
+    LANE -->|"named read"| HUB
+    APP_ROOM -->|"RAM or named read"| HUB
+    HUB -->|"one short shared Store.reader per lap/read"| ENGINE_READ
+    LIST -->|"host health and card enrichment; never an engine-down fallback"| IPC
     LANE -->|"optional card/1 enrichment"| IPC
     FACADE --> IPC
     TELEMETRY_MEMO -.->|"at most one run a minute; recent 120 s demand"| TELEMETRY
@@ -152,9 +154,10 @@ browser page, archive child or keeper has its own budget and cursor.
 
 | Owner | Read surface | Cadence and fan-out | What happens while idle |
 |---|---|---|---|
-| App list follower and card map, `ClaudeList._run` / `follow` / `_sync_cards` (P3 W2.1 + W1-E) | Read-only `Room.changes` / `Room.sessions` / `Room.program` via `pane_room.py` for Claude and all Neon roles; host `health` (10 s backoff on outage); watched `card/1` map via `seat_turn.changes(cursor, ids=…, hold_s=0)` + `seat_turn.card(id, fresh_if_stale=False)` with Room-unknown A7 overlay (read-only engine index for OpenCode; initial no-store start keeps legacy host changes) | At most one follower lap per second; warm laps drain paged `Room.changes` with reset refills on retention gaps/store replacement; health refreshes every 10 s; publishes watched `{session: card}` with each immutable snapshot; serves no page's exact-row request | Follows while views or watched cards stay within 60 s of demand (entries expire after 600 s idle); sleeps after 60 s without demand |
-| App lookup lane, `ClaudeList.lookup` (P3 W2.6 + W2.1 + W1-E) | Positional `Room.session(id)` via `pane_room.py` plus optional native `seat_turn.card(id, fresh_if_stale=False)` enrichment (Room-only Neon workers readable; A7 unknown overlays `card/1`) | One lookup per exact-row (`executionId=` / `uuid=`) or cold `card_for` request for an id missing from the snapshot, on the asking request; integer `card/1` versions for every runtime; one in flight per id, at most four across the App; never waits on the follower's lap | No read without a page's exact-row or cold card request; the follower drains its rows at each lap's start and retires them once a published snapshot holds that version or later |
-| App OpenCode inventory, program-card pause scan &amp; Claude Room fallbacks (`OpenCodePrograms`, `SnapshotBuilder`/`_EnginePauseCache`, `ClaudeGlance`, `Handler._claude_route` `/api/claude/turns`) | Read-only `Room` / `engine.meta.index` via `pane_room.py` (`Room.sessions`/`Room.program` + optional OpenCode HTTP enrichment; `engine.meta.index` pause scan with zero `meta_*` SQL; local JSONL/ledger fast path with `Room.turns` fallback on local miss) | `OpenCodePrograms` 8 s cache + 1 s activity overlay; `SnapshotBuilder` one builder thread with unchanged-witness skip; glance and `/api/claude/turns` per request | Zero host IPC; OpenCode HTTP outage retains Room rows (`httpDegraded`); local transcript/ledger files stay fast paths; `card/1` (`/api/cards`) and `[ap:1SQC8N]`'s leg-2 Send gate remain unchanged |
+| App engine reader, `AppRoomHub` | One shared read-only Store per lap for Room and MarkStore; full cold pagination, targeted event patches and named serialized reads | One `app-room-hub` daemon; event-woken read-your-own-writes; keeper index identity detects replacement | Zero idle engine FDs; health/reaping/standing use demand-driven 5 s reuse, not an idle SQL poll |
+| App host observer, `ClaudeHostObserver` | Hub RAM plus host health and `seat_turn.card/changes(room_evidence=...)`; owns launch-row enrichment and the ten-minute list delta log | Existing host cadence, including 10 s health; Hub notifications are RAM-only wakeups | No direct engine reads and no host-only authority when the Hub is unavailable |
+| App lookup lane | `hub.session_lookup(id)` plus optional host card enrichment | Exact-row request only; indexed rows come directly from RAM; historical lookup is one named serialized read | No independent engine connection or inventory walk |
+| App native observer and display adapters | `OpenCodeNativeObserver`, cards builder, marks/pins, View, shape, launch numbering, stored glance/turns and SealQueue consume Hub publications or closed named reads | Native HTTP enrichment retains its own cadence; cards builder projects RAM; SealQueue wakes on queue publication or its RAM retry deadline | Engine unavailable is explicit, never a native-HTTP or memory substitute; separate usage, History and manager stores keep their own `SerializedConnection` |
 | App telemetry, `PaneTelemetry` (P3 W2.5a and W2.8) | Requests read only the memo and apply pure live marking; one niced `oc.sh telemetry --pane-batch --json` child owns inventory, signatures, probes, computation and sweep | At most one child and one run a minute, for program and session-group demand within 120 s; unchanged signatures skip computation; each completed JSON line publishes independently | A cold ask starts the first eligible batch immediately; no recent demand means no child. At 120 s send SIGTERM, then SIGKILL 10 s later; preserve finished lines and prior memos, mark unfinished keys with the failure and put them first next time |
 | Desktop conversation & held cards, `sessions.js:poll` / `cardsLoop` (P3 W2.3) | One parked `GET /api/cards?ids=…&since=V&hold=25` per page (covering the open conversation and composer Manager) in `<instance>.<rev>` space; events HTTP route gated by `card.turn.state === 'in_progress'` or a single read when the card's version moves; zero `state` calls | Held `/api/cards` refreshes every 25 s when quiet (or wakes immediately on card move); events read on the 600 ms clock only while a turn is in progress, otherwise once on card move and then stop | Idle selected Neon/Claude Manager makes **0 events reads** and **0 `/api/claude/state` reads** (~2.4 held `/api/cards` per minute); pauses when hidden |
 | Phone conversation & held cards, `m.js:poll` / `cardsLoop` (P3 W2.3) | One parked `GET /api/cards?ids=…&since=V&hold=25` per phone page (selected Manager + viewed chat); events HTTP route gated by `card.turn.state === 'in_progress'` or a single read on card move; zero `state` calls | Held `/api/cards` refreshes every 25 s when quiet (wakes immediately on card move); events read on the 1 s clock only while a turn is in progress, otherwise once on card move and then stop | Idle Chat makes **0 events reads** and **0 `/api/claude/state` reads** (~2.4 held `/api/cards` per minute); pauses when hidden |
@@ -225,14 +228,14 @@ every 3 s. These renew follower demand but are not per-row native state polls.
 The follower's 60 s sleep rule is separate from its 600 s held-view and watched-card
 expiry. An ordinary quiet follower lap is one Claude `changes` plus one Neon `changes`,
 with watched cards updated from those drained envelopes (plus one `changes(fields=card, ids=…)`
-only when a watched Claude id changed, and a local read-only SQLite check when OpenCode
-cards are watched).
+only when a watched Claude id changed). Watched OpenCode cards use the Hub's stored
+card evidence, not a second local SQLite check.
 
 The shared non-lean HTTP `target_info` recheck now reads `ClaudeList`'s card map with
 no host call, matching lean Rounds pages on zero `state` traffic. Unread counts recount
 on invalidation or incomplete outline, not by scanning every unchanged Manager on every
 tick. Glance (`ClaudeGlance`) and `/api/claude/turns` keep their local transcript/ledger
-fast paths and fall back to read-only `Room.turns` via `pane_room.py` on local miss
+fast paths and ask the Hub's named stored-turn reads on local miss
 (zero host IPC); `card/1` (`/api/cards`) and `[ap:1SQC8N]`'s leg-2 Send gate remain
 unchanged.
 

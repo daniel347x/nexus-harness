@@ -32,6 +32,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
+import agent_catalog
 import oc_backend
 import oc_common as common
 import oc_pack as pack
@@ -89,12 +90,8 @@ class ResearchError(RuntimeError):
         self.details = details
 
 
-def _agents_dir() -> Path:
-    return seat.REPO / "agents" / "agent"
-
-
 def _registered_quick(agent: str) -> bool:
-    return bool(_QUICK_AGENT.fullmatch(agent or "")) and bool(posture.model_of_agent(agent, _agents_dir()))
+    return bool(_QUICK_AGENT.fullmatch(agent or "")) and agent_catalog.get_agent(agent) is not None
 
 
 def non_chinese_model(model) -> bool:
@@ -108,7 +105,7 @@ def non_chinese_model(model) -> bool:
 
 
 def non_chinese_agent(agent) -> bool:
-    return _registered_quick(agent) and non_chinese_model(posture.model_of_agent(agent, _agents_dir()))
+    return _registered_quick(agent) and non_chinese_model(posture.model_of_agent(agent))
 
 
 class SensitivityUnreadableError(RuntimeError):
@@ -189,6 +186,7 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
     """Up to two distinct seats, chosen once from measured walls, the H2 Neon start gate and the named ladder.
     The ladder is the typed boom overlay's replacement, else the ordinary engine ladder, else the role's default."""
     from background_seat_policy import background_role, check_launch, is_neon
+    from allocator_providers import deepseek_pools
     name, _, env, default = BOOM_ROLES[role]
     forbid_neon = bool(background_role(role=f"boom {role}"))
     gate_closed = None if forbid_neon else posture.neon_gate_closed()
@@ -205,7 +203,7 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
             print(f"⚠️ Boom ladder {name} is unreadable; using its built-in default.", file=sys.stderr)
         builtin = COMPANY_HELPER_AGENT if role == "finder" and no_chinese else default
         ladders = {**ladders, name: {"preferred": [builtin]}}
-    families, chosen, agents = posture.call_families(), [], _agents_dir()
+    families, chosen = posture.call_families(), []
     for agent in (value, os.environ.get(env)):
         agent = str(agent or "").strip()
         if agent and _registered_quick(agent):
@@ -218,7 +216,7 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
                       file=sys.stderr)
                 break
             chosen.append(agent)
-            if bands.get(posture.family_of(posture.model_of_agent(agent, agents), families)) == "wall":
+            if bands.get(posture.family_of(posture.model_of_agent(agent), families)) == "wall":
                 print(f"⚠️ Explicit boom {role} {agent} reads wall; starting as asked.", file=sys.stderr)
             break
         if agent:
@@ -227,17 +225,16 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
     rungs = posture.helper_rungs(ladders, company_facing=no_chinese, ladder_name=name)
     if forbid_neon:
         rungs = [r for r in rungs if not is_neon(agent=r if r.startswith("quick-") else f"quick-{r}",
-                                              model=posture.seat_model(r, agents))]
+                                              model=posture.seat_model(r))]
     while len(chosen) < 2:
         remaining = [r for r in rungs if (r if r.startswith("quick-") else "quick-" + r) not in chosen]
         available = {name: {"preferred": remaining}}
         open_rungs = [r for r in remaining
-                      if (fam := posture.family_of(posture.seat_model(r, agents), families))
+                      if (fam := posture.family_of(posture.seat_model(r), families))
                       and fam not in closed and bands.get(fam) != "wall"]
-        first_model = posture.seat_model(open_rungs[0], agents) if open_rungs else None
+        first_model = posture.seat_model(open_rungs[0]) if open_rungs else None
         pick = posture.step_down("", closed, available, families, company_facing=no_chinese, ladder_name=name,
-                                 agents=agents,
-                                 model=first_model if posture.family_of(first_model, families) in posture.DEEPSEEK_POOLS
+                                 model=first_model if posture.family_of(first_model, families) in deepseek_pools()
                                  else None, bands=bands, forbid_neon=forbid_neon)
         if not pick:
             break

@@ -349,21 +349,26 @@ def ladder_policy(block: dict | None, *, agents_dir: str | Path = AGENTS_DIR) ->
 
 # @beacon[
 #   id=oc-allocator-compile@SeatCatalog,
-#   slice_labels=opc-allocator,
+#   slice_labels=opc-allocator,opc-agents-prompts,
 #   kind=ast,
-#   comment=Resolves agent names, quick twins, model@level routes, and host-only native entries from config/native-quick-workers.json with each native entry's declared launch modes and optional role-specific launch projection.,
+#   comment=Resolve agent names, quick twins and model@level routes directly from agent_catalog and its native quick projection, including declared launch modes and role-specific launch projection; explicit legacy fixture directories retain their own model frontmatter reader.,
 # ]
 class SeatCatalog:
     """Resolve names exactly, then quick-NAME, or every route of model@level.
 
     Agents owns the model reader and the allocator's existing provider-prefix
     mapping owns the pools, including registry-defined ledger providers.
-    Host-only native entries read their eligible launch modes from
-    config/native-quick-workers.json instead of hard-coding quick-only.
+    Host-only native entries read their eligible launch modes from the catalog
+    projection instead of hard-coding quick-only.
     """
 
-    def __init__(self, directory):
-        self.directory = Path(directory)
+    def __init__(self, directory: Path | str | None = None):
+        import agent_catalog
+        self.directory = Path(directory) if directory is not None else None
+        self.live = (self.directory is None or self.directory == agent_catalog.DEFAULT_PATH
+                     or not self.directory.is_dir() or not any(self.directory.glob("*.md")))
+        if self.live:
+            self.directory = None
         self.agents = Agents(self.directory)
         families = provider_families()
         for account, settings in _ledger_settings().items():
@@ -373,7 +378,9 @@ class SeatCatalog:
         self.cache = {}
 
     def route(self, name, *, launch=None):
-        if name in self.cache:
+        import agent_catalog
+        catalog = agent_catalog.load_catalog() if self.live else None
+        if not self.live and name in self.cache:
             cached = self.cache[name]
         else:
             from oc_backend import native_quick_worker
@@ -384,9 +391,13 @@ class SeatCatalog:
                           "launch": _route_launch(native.get("launch"))}
             else:
                 model = self.agents.model(name, "seat")
-                text = (self.directory / f"{name}.md").read_text(encoding="utf-8")
-                line = re.search(r"^model:\s*(\S+)", text, re.M)
-                ref = line.group(1).strip("'\"")
+                if self.live:
+                    ref = catalog[name].model_ref
+                else:
+                    text = (self.directory / f"{name}.md").read_text(encoding="utf-8")
+                    front = text.split("\n---", 1)[0] if text.startswith("---") else text
+                    ref = next(line.partition(":")[2].strip().strip("'\"")
+                               for line in front.splitlines() if line.startswith("model:"))
                 level = ref.partition("#")[2] or "default"
                 cached = {"agent": name, "seat": f"{model.partition('/')[2] or model}@{level}",
                           "model": model, "pool": _group_of(self.table, model)}
@@ -399,13 +410,19 @@ class SeatCatalog:
     def resolve(self, entry, *, launch=None):
         if not isinstance(entry, str):
             return []
+        import agent_catalog
+        import model_catalog
+        catalog = agent_catalog.load_catalog() if self.live else None
         if "@" in entry:
             routes = []
             from oc_backend import native_quick_workers
-            names = sorted({file.stem for file in self.directory.glob("*.md")} | native_quick_workers().keys())
+            names = sorted((set(catalog) if self.live else
+                            {file.stem for file in self.directory.glob("*.md")}) | native_quick_workers().keys())
             for name in names:
                 try:
                     route = self.route(name, launch=launch)
+                except (agent_catalog.InvalidAgentCatalogError, model_catalog.InvalidModelsConfig):
+                    raise
                 except (ValueError, OSError):
                     continue
                 if route["seat"] == entry:
@@ -414,6 +431,8 @@ class SeatCatalog:
         for name in (entry, f"quick-{entry}"):
             try:
                 return [self.route(name, launch=launch)]
+            except (agent_catalog.InvalidAgentCatalogError, model_catalog.InvalidModelsConfig):
+                raise
             except (ValueError, OSError):
                 continue
         return []

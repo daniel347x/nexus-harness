@@ -27,6 +27,10 @@ W3-A's real `engine.dk`.
 The W4-C Boom cutover ([ap:0OECIY]) makes `prog_boom_*` the one standing-account, run, operation and waiter authority
 (`scripts/engine/prog/boom.py`), read through read-only `Room.boom*` and `BoomBridge` and written only by `Boom`,
 and retires the per-program `entry.json`, `run.json` and `program.json`.
+The W5-B.5 delta moves V2's mark reads wholly onto `Room` (`mark_revisions`, `notes(subject_prefix,
+capture_meta)`, `note_versions`, `rulings`), gives each program a `card_summary` in
+`meta_program_summaries` v2, puts the 11-row `rules.program_status` back under one owner, and records
+`manager-v2/v2.sqlite3` as Companion Store #10 (Group `V`, derived UI read model, never an authority).
 
 **Single-source identity codecs and structured codes (H19).** Five zero-dependency stdlib codecs are the only
 parsers and formatters for every identity stored here — `anchor_ids.py` (AP handles), `session_ids.py` (runtime
@@ -55,6 +59,7 @@ flowchart LR
         HIST["oc_history.capture (15 min)"]
         UDB["oc_usage_db.build (15 min)<br/>usage_db_quota.sample (5 min)"]
         APP["Manager App :9911<br/>(marks, notes, stars; SealQueue over prog_records)"]
+        HUB["AppRoomHub · sole App engine reader<br/>one short shared Store → Room + MarkStore<br/>frozen RAM publications · zero idle engine FDs"]
         PROGREC["ProgRecords (scripts/engine/prog/)<br/>sole prog_* writer: card locals, seal ledger, SealQueue;<br/>atomic seal Store.write(('prog','seats','msg','dk'))"]
         WFD["NEXUS daemon<br/>(every Workflowy write)"]
         EXP["oc_export (1 min)"]
@@ -68,7 +73,7 @@ flowchart LR
         HOSTDB[("host.sqlite3: sessions, cards, receipts, events ·<br/>agy_records, agy_cards, agy_versions, agy_event_order<br/>(truth for Claude/Neon host state)")]
         ROWS[("rows.sqlite3 (Claude display rows; derived)")]
         HISTDB[("history/archive.sqlite3 (v3/v4): sessions (lowercase role, H19 ids/ordinals,<br/>is_subagent/agent_id), bodies, session_turns (author_kind, segments_json), facts, units<br/>(truth after a trim)")]
-        USE[("usage.sqlite: sessions, calls, turns, tool_calls<br/>(turns/tool_calls: Claude + OpenCode only)")]
+        USE[("usage.sqlite v6: sessions, calls, turns, tool_calls<br/>(turns/tool_calls: Claude + OpenCode only; additive typed columns,<br/>tap_observations.match_kind, tap_state; config/{tool_taxonomy,repo_path_kinds}.toml)")]
         META[("engine.sqlite3 meta_sessions (+7 typed cols, has_card1)<br/>assignment_at + accepted qualifying_assignments<br/>(rebuildable index, all three runtimes)")]
         CLOSE[("engine.sqlite3 meta_session_closes<br/>(truth for per-generation close and release)")]
         ACT["Door lifecycle transport<br/>close/seed futures · OpenCode shell DELETE"]
@@ -136,7 +141,7 @@ flowchart LR
     end
 
     subgraph USG["Usage and backups"]
-        LED[("usage.sqlite calls, quota_readings, refusals<br/>(truth once native sessions are trimmed)")]
+        LED[("usage.sqlite calls, quota_readings, refusals<br/>(truth once native sessions are trimmed; v6 additive typed columns,<br/>tap_observations.match_kind, tap_state; read via connect(..., readonly=True))")]
         BDEC[("backup/decisions/ + shrink-credits.json ·<br/>E:\\WSL-Backup\\receipts\\{health,alarms}.json")]
     end
 
@@ -207,11 +212,12 @@ flowchart LR
     ROOT -.->|"registry rows"| MPROG
     HOSTDB -.->|"HostClaude / HostAntigravity feeds"| META
     NAT -.->|"ServerOpenCode feed"| META
-    META -.->|"read-only Room / Store.reader (pane_room.py, oc_meta.py)"| APP
-    MPROG -.->|"read-only Room / engine.meta.index (zero meta_* SQL)"| APP
+    META -.->|"Room sessions and exact-ID evidence"| HUB
+    MPROG -.->|"Room programs and single-snapshot seals"| HUB
     PROGDB -.->|"Room.policy / prog_records / seal* (Store.reader)"| ROOM
-    PROGDB -.->|"ProgRecords.card_locals on load/all"| APP
-    SUMS -.->|"read-only Room.programs page and Room.changes feed"| APP
+    PROGDB -.->|"shared-Store card locals, seals and queue"| HUB
+    SUMS -.->|"Room.programs and Room.changes"| HUB
+    HUB -.->|"immutable RAM and closed named reads"| APP
     RUL -.-> IDX
     HISTDB -.-> IDX
     CLAIMS -.->|"changed_since"| IDX
@@ -221,7 +227,20 @@ flowchart LR
 
 Every star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session
 name, note and saved/recent view lives in `engine.sqlite3` `mark_*` through ONE `MarkStore`
-(writes) and `Room` (reads). The Library `app-marks/` documents, `round-reads/`,
+(writes) and `Room` (reads). Mark mutations emit `MARK_EVENT_KINDS` in the same transaction:
+`mark.changed`, `mark.note_changed`, `mark.view_changed`, `mark.tag_def_changed` and
+`mark.meta_changed`, with `subject = domain_kind:entity_id`; these are record-only notifications,
+not inbox news. `Store.last_tx_event_id` becomes visible only after the outer commit, including
+nested effects, and is `None` after rollback or an event-free write. `MarkStore.last_event_id`
+exposes it; `SessionPins.last_event_id` retains each calling thread's own commit.
+The App reads through `AppRoomHub`, sharing one short read-only Store between Room
+and MarkStore, never opening a separate SessionPins reader. It applies non-tag events
+with entity lookups; `tag:<subject>` invalidates one indexed subject-scoped tag cohort,
+not an ambiguous assignment PK. Frozen `MappingProxyType` snapshots contain the ten
+mark route kinds, names, sessions/programs/cards, seals, pauses, placements and queue.
+Post-commit App writes wait up to 2 s for their event cursor; failure is a no-store
+HTTP 503 with `committed: true` and `snapshot_fresh: false`.
+The Library `app-marks/` documents, `round-reads/`,
 `item-favorites/` and `app-marks/recovery/` are one-time import inputs only
 (`oc.sh room mark import-legacy` → `parity` → `--archive-legacy`); the four co-residents
 (`program-cards/`, `program-seals.jsonl`, `seal-queue.json`, `first-messages.json`) are not part
@@ -238,7 +257,9 @@ flowchart LR
     subgraph APP["Manager App :9911 (Desktop & /m)"]
         JS["static/marks.js · view-history.js · item-tags.js · note-editor.js<br/>(opaque view_id · structured note_parts ·<br/>per-device localStorage view_trail wrapper)"]
         MK["marks.py Registry (10 *Kind adapters)<br/>ItemStars · RoundReads · SessionNames · ViewRoots<br/>Showcase · Bookmarks · SessionNotes · MarkDocument · note_saves"]
+        HUB["AppRoomHub · immutable RAM<br/>marks + sessions/programs/cards + seals/pauses/queue<br/>body/version reads are closed named methods"]
         JS -->|"/api/marks/* & /api/claude/rename"| MK
+        HUB -->|"RAM reads"| MK
     end
     subgraph ENG["engine.sqlite3 · scripts/engine/mark/ (Group N 15m+daily)"]
         MS["MarkStore (Store.write('mark') · CAS version · migrated_at gate)"]
@@ -256,8 +277,26 @@ flowchart LR
     MK --> MS
     PINS --> MS
     RM --> HT & MN & PINS
+    RM -->|"App's one reader boundary"| HUB
     MIG -. "single tx version=1" .-> MS
 ```
+
+### 1b. The Manager App V2 boundary: Room-only reads, Companion Store #10 (W5-B.5)
+
+V2 asks the engine only through `Room` and writes only through `MarkStore` mutators (opened via
+`engine.store.default_path()`, closed in `finally:`: `0` idle engine FDs). Its five read extensions are
+`Room.mark_revisions` (canonical `round_reads_since` + `rev:round-reads:<shard>`), `Room.notes(subject_prefix=...)`
+with `capture_meta_json` (≤ 1024 B, allowlisted keys), `Room.note_versions`, `Room.rulings` (newest-first
+composite cursor, `sent.receiptChars`), and the 5-key session `display` (`cwd`, `actual_model`,
+`actual_effort`, `workflowy_ready`, `quota_halt`). `manager-v2/v2.sqlite3` is Companion Store #10, a derived UI
+read model (`sessions`, `turns`, `cursors`; Group `V`, 30-day rolling export) that never backs `Room.turns`; V2
+never reads `host.sqlite3` or `rows.sqlite3`.
+
+Status and card summaries are forwarded, never re-derived: `Room.programs` serves the 11-row
+`rules.program_status` (`turn_live` Row 4 before `done`/`halted` Row 5, unfulfilled `seal_requested` Row 6a and
+an active `scheduled_wait` Row 6b before `open_legs` Row 7, with no `open_work` parameter anywhere) and the
+materialized `card_summary` (`meta_program_summaries` v2, ≤ 200 chars, `None` while the program's records are
+unread) to the V2 Programs pane and the updater's `notify()`.
 
 ## 2. Program and session: the copies, and who answers "which session is live"
 
@@ -287,10 +326,11 @@ no tenure table of its own, its index step 9 drops `meta_tenures` — while excl
 Conductor self-forks and codebook workers and keeping Neon's `role=worker` host wire stamp untouched; plus
 `rules.acting_conductor`, `rules.conductor_now`, `rules.current_conductor`, `oc_common.current_conductor`), and
 `Seats.resolve` (`engine/seats/address.py`) provide the shared three-runtime read layer across Claude, OpenCode, and
-Neon. Manager App readers (`ClaudeList`, `OpenCodePrograms` via `pane_room.py` incl. `drain_programs(running=True)`,
-`sessions.js`, and `running-strip.js` on desktop and `/m`) consume Room Conductor tenure and C6 `observation`
-envelopes directly. W1-F3 closes the policy and blocker gaps: `Room.policy(P)` (typed `prog_records(program_config)`,
-zero live Workflowy HTTP, fail-closed `unknown`) is the one policy reader for Groups 1–7, `Room.active_conductor_blocker` is the one
+Neon. Manager App observers (`ClaudeHostObserver`, `OpenCodeNativeObserver`) consume Room
+Conductor tenure and C6 observation through AppRoomHub's immutable RAM; desktop and `/m`
+keep their existing browser projections. W1-F3 closes the policy and blocker gaps: `Room.policy(P)` (typed
+`prog_records(program_config)`, zero live Workflowy HTTP, fail-closed `unknown`) is the one policy reader for Groups 1–7,
+`Room.active_conductor_blocker` is the one
 active-Conductor launch guard (7 rules over 36 cells, retired tenures drained), and `scripts/oc_policy.py` is the
 only Workflowy-writing policy orchestrator while `ProgRecords.set_program_config` owns the SQLite write.
 `seats_tenures` is the sole tenure authority; `Meta.step` observes each program root's raw `program_interface.sessions`
@@ -346,7 +386,7 @@ flowchart TD
         ENG["oc_engage.conductor_card / build_card (Room, 3 runtimes)"]
         VIEW["oc_view_now.window_inventory / program_sessions ·<br/>oc_running.collect_running (Room + exact-ID native joins)"]
         PEEK["oc_peek / oc_search (Room membership + oc_claude_view.conversation)"]
-        PANE["Manager App via pane_room.py (Room / Store.reader + drain_programs):<br/>ClaudeList, OpenCodePrograms (Conductor slots + C6 observation),<br/>sessions.js + running-strip.js (desktop & /m), SnapshotBuilder,<br/>view_writer, ClaudeGlance & /api/claude/turns (zero meta_* SQL)"]
+        PANE["AppRoomHub: sole Manager App engine reader<br/>ClaudeHostObserver and OpenCodeNativeObserver over RAM<br/>cards, marks/pins, View, shape, turns, launch defaults, health and queue<br/>desktop and /m · zero idle engine FDs"]
         FRZ["oc_freeze.live_sessions · oc_seal.quiescence<br/>(Room + assessment; zero private 3-runtime calls)"]
         FORK["oc_seat.conductor_of / start_conductor_fork ·<br/>oc_manager_fork.start_conductor · seat_turn.read_state · oc_standing.read_session"]
         SNAP["oc_sessions.programs_from_meta · oc_telemetry · oc_doorbells · oc_optimizer"]
@@ -516,14 +556,14 @@ flowchart LR
 | Sessions | `host.sqlite3` `agy_records`, `agy_cards`, `agy_versions`, `agy_event_order`, `agy_events` | one Neon execution record (by kind) / card / ordered step | truth for Neon host state | Claude host `Store.agy_put` |
 | Session closes | `engine.sqlite3` `meta_session_closes` (`meta.closes`) | one generation's admission, teardown, absence and release receipt; old generations remain visible | truth | `Close.admit` / `Close.step`; host `close_task` and natural exit write the `card/1` release evidence; read by `Room` through Meta only. By-hand `oc.sh seat close` / `oc_agy.close` ask the host directly and write no row |
 | Turns | `claude-headless/rows.sqlite3` `rows`, `row_keys`, … | one Claude display row | derived (rebuilt) | host projector |
-| Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
+| Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` (v6 additive typed columns: `calls.billing_provider`/`billing_account_label`/`billing_account_kind`, `sessions.is_subagent`/`seat_role_id`/`work_kind`/`attribution_kind`/`attribution_source`/`launched_by`; `config/{tool_taxonomy,repo_path_kinds}.toml`; readers on `connect(..., readonly=True)`) | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
 | Turns | `history/archive.sqlite3` `sessions`, `bodies`, `session_turns`, `facts`, `units` | one archived conversation, and one persisted turn authorship (`author_kind`, offset-addressed `segments_json` with no prose duplicated) | truth after a trim (v3/v4: closed lowercase `role`, H19 `native_uuid` + manager ordinals, subagent flags; `oc.sh history migrate` metadata-only v2→v3 and `oc.sh history backfill-turns`; an unmigrated v2 fails closed with `ArchiveMigrationRequired`) | `oc_history.write_session` |
 | Programs | Workflowy program root (`program_interface.sessions` ≤2-row human mirror, `sessions_archive` parts, the `program_interface`/`policy`/`quick_state`/`program_pause` islands, ConductorState, card, seal note) | one program's one-way human mirror of the tenure, policy and pause authorities | mirror (islands via `engine.meta.islands`; never read back as authority after the typed cutover) | `tenures.bind` + `oc_registry.sync_root_mirror` (tenure rows), `oc_pause` / `oc_policy` / `oc_records_check --sync-mirrors` (islands), `oc_seal` |
 | Programs | `engine/engine.sqlite3` `meta_programs`, `meta_legs`, `meta_sessions`, `meta_cursors`, and `seats_tenures` as the one tenure authority | one program / socket leg / session / Conductor tenure | rebuildable projection (`seats_tenures` projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; `meta_programs` carries the eight W1-F3 policy columns (five pinned by the cutover triggers) and its `session.context` fingerprint, while the policy authority is `prog_records(program_config)`; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step` (read-only toward `seats_tenures`); `ProgRecords.set_program_config` through `oc_policy` for the policy row |
 | Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored human notes plus the one-way islands | mirror (the typed authorities are SQLite) | `oc_launch`, `oc_registry`, Conductors, `oc_seal`; islands through `engine.meta.islands` |
 | Programs | `engine/engine.sqlite3` `meta_programs` (+8 typed columns; legacy policy columns frozen after cutover), `meta_legs` (rebuilt: reuses `status`), `meta_sessions` (+7 typed columns, `has_card1`), `meta_cursors` (typed bookmark columns), `meta_index_meta` (singleton; `meta_tenures` dropped at W4-A) | one program / socket leg / session / typed cursor / index singleton | rebuildable projection (read via read-only `Room` / `Store.reader` in `oc_meta.py` and `pane_room.py`, zero direct `meta_*` SQL in App readers) | `Meta.step` |
-| Listing summaries | `engine.sqlite3` `meta_program_summaries` (`meta.index`) | one program's listing summary, its semantic `coverage_fingerprint` and its dual-boundary `next_transition_at` | rebuildable (rebuilt by `Meta.step`; never migrated) | `Meta.step` / `engine/meta/index.py`; read by `Room.programs` only |
-| Events | `engine.sqlite3` `engine_events` (+ `engine_events_kind_id`) | one change-feed row (`program.changed`, `tenure.changed`, `prog.*`, `seat.*`) | durable change feed (RECORD_ONLY) | `Store.Tx.event`; read by `Room.changes` |
+| Listing summaries | `engine.sqlite3` `meta_program_summaries` (`meta.index`, schema v2) | one program's listing summary, its semantic `coverage_fingerprint`, its dual-boundary `next_transition_at` and its `card_summary` (≤ 200 chars, display prose only; `None` while the program's records are unread) | rebuildable (rebuilt by `Meta.step`; never migrated) | `Meta.step` / `engine/meta/index.py` (Part B one-time v2 card refresh and the pre-commit `prog.card_changed`/`prog.owed_changed` refresh); read by `Room.programs` only |
+| Events | `engine.sqlite3` `engine_events` (+ `engine_events_kind_id`) | one change-feed row (`program.changed`, `tenure.changed`, `prog.*`, `seat.*`, `MARK_EVENT_KINDS`) | durable change feed (RECORD_ONLY) | `Store.Tx.event`; read by `Room.changes` |
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` and the 15 extended `alloc_*` tables (`alloc_queue`, `alloc_holds`, `alloc_hold_blockers`, `alloc_spikes`, `alloc_spike_programs`, `alloc_spike_families`, `alloc_ladders`, `alloc_ladder_rungs`, `alloc_directives`, `alloc_directive_seats`, `alloc_actuations`, `alloc_price_runs`, `alloc_price_cells`, `alloc_artifacts`, `alloc_notices`) | one program policy / global or program look / one queue entry, hold, spike, ladder, directive, actuation, price run and cell, artifact or notice | truth after explicit legacy cutover; `actions.sqlite3`, `state.json`, `statements.json` and `settings.json` carry no allocator authority | `Allocator` only (`commit_directive_and_notify`, `commit_look_checkpoint`, `begin/attach/finish/resolve_external_actuation`, `reconcile_step`, `prune_step`, `reclaim_artifacts`); `Room.allocator*` reads one WAL snapshot without migrating, and `[ap:153CP4]`/`[ap:UM3CSW]` are strictly one-way post-commit mirrors |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
 | Programs | `engine/engine.sqlite3` `prog_records`, `prog_meta` | one program record (wait, milestone, stop, resume, pause, program_config, the seven extended kinds), one program's seal-ledger row, or one SealQueue entry / the cutover gate and queue counters | truth (15 closed kinds; `program_config` is the sole policy authority and `pause` carries `until` as `due_at`; CAS `version`, zero `json_extract`; `program-seals.jsonl` and `seal-queue.json` retired) | `ProgRecords` (sole `prog_*` writer); read by `ProgramCards`, `oc_seal_ledger`, `SealQueue`, `Room.prog_records`, `Room.policy`, `Room.program` and the pane witnesses |
@@ -557,11 +597,14 @@ flowchart LR
 | Backups | `engine.sqlite3` `engine_restore_receipts` + `restore-marker.json` (Group N write-before-link) | one consumed or quarantined Group N restore marker receipt | truth (deterministic crash-stable quarantine) | `backup.vault.restore_in_place`, `engine.store.Store.open` |
 | Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_proxy_rounds`, `desk_proxy_answers`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / proxy round / proxy answer / mode / sequence witness / counter | truth (W2-C: `commit_ruling`/`finish_run` also commit the ruling's `msg_messages` row in ONE `("desk","msg")` transaction; `desk_rulings.delivery_state` mirrors the Mail state; `desk_deliveries` is dropped; `rounds/pending.json` is gone) | `engine.desk` (`oc_desk`), `oc-desk-sweep` |
 | Desk (pre-D-4 archive) | `nexus-data/memory/archive/rulings-pre-db/` and `desk-modes-pre-db.yaml` | one pre-cutover ruling file / the old modes file | read-only history | none (archived at the D-4 cutover) |
-| Marks | `engine.sqlite3` `mark_*` (`mark_marks`, `mark_tag_defs`, `mark_notes`, `mark_note_parts`, `mark_views`, `mark_history`, `mark_meta`) | one star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session name, note or saved/recent view | truth (no age deletion: an explicit clear/delete only; every version stays in `mark_history`) | `engine.mark.MarkStore` (writes) and `Room` (reads); the retired `ManagerLibrary/app-marks/*.json`, `round-reads/` and `item-favorites/` are one-time import inputs of `oc.sh room mark import-legacy` |
+| Marks | `engine.sqlite3` `mark_*` (`mark_marks`, `mark_tag_defs`, `mark_notes`, `mark_note_parts`, `mark_views`, `mark_history`, `mark_meta`) | one star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session name, note (with its ≤ 1024 B `capture_meta_json`) or saved/recent view | truth (no age deletion: an explicit clear/delete only; every version stays in `mark_history`) | `engine.mark.MarkStore` (writes) and `Room` (reads, incl. `Room.mark_revisions`/`note_versions`); the retired `ManagerLibrary/app-marks/*.json`, `round-reads/` and `item-favorites/` are one-time import inputs of `oc.sh room mark import-legacy` |
+| Session display | `engine.sqlite3` `meta_sessions`, projected by `Room.sessions(kind='manager')` | one session's 5-key `display` (`cwd`, `actual_model`, `actual_effort`, `workflowy_ready`, `quota_halt`) | projection of `card/1` (OpenCode cards populate it; `Meta._plan` carries a mid-turn model/effort forward) | host `card/1` writes; projected by `Meta._session_view` → `Room._session_data` |
+| Manager App V2 | `manager-v2/v2.sqlite3` (`sessions`, `turns`, `cursors`) | one V2 session / turn / cursor | derived UI read model — Companion Store #10, Group `V` 15m+daily backup, 30-day rolling export | `V2Updater` (sole RW conn); never read outside V2, never backs `Room.turns`, zero `MarkStore` reads and zero idle engine FDs |
 | Memory | `~/.local/state/opencode-companion/memory/claims.sqlite3` (9 tables, `0600`, Group `P`); `~/.cache/opencode-companion/memory/index.sqlite3` (v3); `nexus-data/memory/claims/*.md`, `horizon.md` | one claim / claim run / S10 render receipt; one indexed document, chunk, vector, edge; one strictly one-way rendered copy | truth (`claims.sqlite3`; no persisted topic header or per-quote metadata) / derived (`index.sqlite3`) / rendered copy (the Markdown) | `ClaimsStore` + `oc.sh mem claims`, `oc.sh mem ingest`, `gitwriter`'s S10 renderer |
 | Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` (with `seats_batch_replies` and `sb_unsettled_episodes` beside them) | one tenure (program Conductor or standing role) / duty / coverage / waited-on mark / Manager-answer reply / idle-unsettled episode | truth (every Seats message producer commits through the injected `seats.mail`, never a native Door send; `Seats.deliver` is deleted at W2-C) | `engine/seats/*`, `oc_managers.adopt_primary` |
-| Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
+| Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` (v6 additive typed columns, incl. `quota_readings.(meter_kind, window_kind, parent_window, rollup_kind, window_scope_model, budget_period_kind)`; `tap_observations.match_kind`; `tap_state`; readers on `connect(..., readonly=True)`) | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
 | Decisions | `engine.sqlite3` `dk_decisions`, `dk_counters`, `dk_handover_watermarks` | one decision / counter / handover watermark | truth | `engine.dk.Docket`, `oc_desk`, `oc_inbox_agent`, `oc_room`, `Keeper` |
+| Plugin & provider configs | `config/allocator-providers.json` (`allocator-providers/2`), `config/transport_routes.json` (`transport-routes/1`), `config/proxy_wire_contract.json` (`proxy-wire-contract/1`), and the plugin JSON configs (`session_metadata.schema.json`, `context_profiles.json`, `lifecycle_commands.json`, `command_memory_cap.json`, `prompt_rules.json`, `config/stamp_rows.json`) | one single-source typed config, read through zero-dependency `plugins/companion-schema.ts` and the Python `@lru_cache` loaders | truth (one copy; zero TOML twin, zero npm dependency) | `allocator_providers` / `transport_routes` (Python) and the 8 OpenCode TS plugins via `plugins/companion-schema.ts` |
 
 Both vocabularies are distinct from W7's `scripts/nexus_adapter.py`, which decodes snapshot and export JSON; neither
 row routes through it.
@@ -576,6 +619,14 @@ RSS sampler used by `delete_guard`/`backup.decisions`, `backup.vault` and `oc_ce
 (`pid_is_alive` delegates strictly to `proc_witness.proc_witness`). Neither adapter imports
 `engine.*`, `Room` or `Mail`, so WSL backup capture/restore and the delete guards stay usable
 with `oc-engine.service` stopped; they read raw files and the OS, never the rows above.
+
+**Configuration stores.** Model, agent and prompt definitions are repository configuration
+truth, not runtime state: `config/models.json` (read by `scripts/model_catalog.py`,
+`plugins/companion-schema.ts` and `scripts/agent_catalog.py`), `config/agents.toml` (146
+agents, read by `scripts/agent_catalog.py`), and `config/prompt_slots.toml` with
+`agents/prompts/**` (read by `scripts/prompt_composer.py`). No per-runtime copy is
+authoritative; the browser reads the model descriptors through `GET /api/app/metadata`
+under `models`. See [opc-agents-prompts.md](opc-agents-prompts.md).
 
 ## 5. What the slices select
 

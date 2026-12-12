@@ -452,7 +452,7 @@ window.opcHelpContent = {
               ['The long answer lives', 'In that same socket, under `## Result`, for good. No new Anchor Point is made.'],
               ['What comes back', 'Its final message, and only that one. By its instructions it is "one short summary of what you wrote into the socket", then `done`, `partial` or `failed` and the socket\'s handle. Everything it wrote before was working notes between tool calls; they stay in its history (`oc.sh peek --sid ‹id›`).'],
               ['The doorbell', 'Only a wait the Manager started: a session of its own sends no notice when it stops. `oc.sh seat wait ‹id›` ends then and prints the end of that final message. The wait ending means the worker stopped, not that the job succeeded: read the socket.'],
-              ['Where it is written', 'Its standing instructions: the quick worker\'s rules, `quick-worker/AGENTS.md` (`QUICK_RULES`). Code: `scripts/oc_seat.py` (`cmd_quick`, `start_quick`, `cmd_wait`).'],
+              ['Where it is written', 'Its standing instructions: `agents/prompts/quick_worker_doctrine.md`, the quick worker doctrine (`QUICK_RULES`), staged to `~/.local/share/opencode-companion/quick-worker/AGENTS.md`. Code: `scripts/oc_seat.py` (`cmd_quick`, `start_quick`, `cmd_wait`).'],
             ],
             fine: [
               '- Without `--no-wait` the start itself waits, up to 540 s.',
@@ -485,12 +485,12 @@ window.opcHelpContent = {
               ['The long answer lives', 'In the socket, under `## Result`.'],
               ['What comes back', 'Its final reply: a short completion, delivered in the notice that wakes the Manager. The Manager then reads the socket.'],
               ['The doorbell', 'The completion notice (Claude Code\'s task notification; OpenCode\'s subagent return). A later Manager re-attaches with `oc.sh seat wait --socket "[ap:JOB]"`: for a Claude child it reads the socket every 90 s until a `## Result` or `## PARTIAL` holds still.'],
-              ['Where it is written', 'Code: `scripts/claude_headless/quick_agent.py` builds the Claude child\'s definition at every Manager launch, from the quick worker\'s own instructions; on OpenCode, the agent file `agents/agent/manager-quick.md`.'],
+              ['Where it is written', 'Code: `scripts/claude_headless/quick_agent.py` builds the Claude child\'s definition at every Manager launch, from the quick worker\'s own instructions; on OpenCode, `manager-quick` in `config/agents.toml`, rendered in memory by `agent_catalog` and `prompt_composer`.'],
             ],
             fine: [
               '- It cannot start subagents of its own. Its helpers are ordinary sessions started with `oc.sh seat quick --helper`.',
               '- It is never used inside a program.',
-              '- On OpenCode the child is a real `ses_…` session; its model comes from its agent file or the `subagent` call.',
+              '- On OpenCode the child is a real `ses_…` session; its model comes from `config/agents.toml` or the `subagent` call.',
             ],
           },
           {group: 'Programs', sub: 'what a fork starts', cat: 'quick-program'},
@@ -2251,10 +2251,10 @@ window.opcHelpContent = {
             run: [
               'family band = the worst window band               # cold < on line < hot < wall',
               '# a tie goes to the primary window, then to the first by name: 5h, monthly, monthly:code, weekly',
-              'PRIMARY_WINDOW: claude, chatgpt, grok, glm, opendesign → weekly · kimi, ollama, go, cmdcode → monthly',
+              'primary_window (config/allocator-providers.json): claude, chatgpt, grok, glm, opendesign → weekly · kimi, ollama, go, cmdcode → monthly · neon → 5h',
             ],
             fine: [
-              '- Code: `scripts/oc_posture.py` (`family_table`, `PRIMARY_WINDOW`, `BANDS`).',
+              '- Code: `scripts/oc_posture.py` (`family_table`, `BANDS`) and `config/allocator-providers.json` (`subscription_families.*.primary_window` via `allocator_providers.primary_windows()`).',
             ],
           },
           {
@@ -2309,7 +2309,7 @@ window.opcHelpContent = {
             ],
             fine: [
               '- Ollama, Command Code and Open Design have no peak clock.',
-              '- Code: `scripts/oc_posture.py` (`PEAK_FAMILIES`, `_band`); the clocks: `config/allocator-providers.json`, read by `usage_db_prices` (`PEAK_CLOCKS`).',
+              '- Code: `scripts/oc_posture.py` (`_band`) and `config/allocator-providers.json` (`subscription_families.*.peak_band_bump` via `allocator_providers.peak_families()`; clocks via `usage_db_prices` `PEAK_CLOCKS`).',
             ],
           },
           {
@@ -2476,7 +2476,7 @@ window.opcHelpContent = {
               ['A whole worked trace', '{{al-example|A worked example}}.'],
             ],
             fine: [
-              '- Code: `scripts/oc_posture.py` (`family_table`, `PRIMARY_WINDOW`).',
+              '- Code: `scripts/oc_posture.py` (`family_table`) and `config/allocator-providers.json` (`allocator_providers.primary_windows()`).',
             ],
           },
           {
@@ -2508,7 +2508,7 @@ window.opcHelpContent = {
               'commandcode → cmdcode       opendesign → opendesign',
             ],
             fine: [
-              '- Code: `scripts/oc_posture.py` (`CALL_FAMILIES`; meters by `METER_FAMILIES`).',
+              '- Code: `scripts/allocator_providers.py` (`call_families()`; meters by `meter_families()`), loaded from `config/allocator-providers.json`.',
             ],
           },
           {
@@ -5735,7 +5735,7 @@ window.opcHelpContent = {
             ['`scripts/oc_steer.py`', '`compose` and `voice` (the labels); `run_manager` (a question to the Manager).'],
             ['`plugins/context-status.ts` · `scripts/claude_context_mcp.py`', 'The `context_status` tool on OpenCode and on Claude Code, and the one table of targets.'],
             ['`scripts/claude_headless/seat_prompt.py`', '`NATIVE_CONDUCTOR_RUNTIME`: what a Claude Conductor is told about its harness, the same in both modes.'],
-            ['`agents/agent/conductor.md`', 'An OpenCode Conductor\'s standing instructions.'],
+            ['`config/agents.toml` · `agents/prompts/conductor.md`', 'An OpenCode Conductor\'s standing instructions: the `[agents.conductor]` entry, composed from `agents/prompts/conductor.md` by `prompt_composer`.'],
           ]},
         ],
       },
@@ -6866,7 +6866,7 @@ window.opcHelpContent = {
             ],
             fields: [
               ['Three edges', 'Changing a frozen Dock\'s local or favorite setting is refused. So is a touch of a frozen page. And a hand edit the daemon has not yet seen can make an agent\'s tag change look like a rename, which is refused: the safe direction.'],
-              ['Where it is written', 'MasterSpec [ap:NMAS6N] §4.4; UNIVERSAL RULES [ap:93GK36], R5. Every agent\'s instructions carry it: `agents/AGENTS.md` in the repository.'],
+              ['Where it is written', 'MasterSpec [ap:NMAS6N] §4.4; UNIVERSAL RULES [ap:93GK36], R5. Every agent\'s instructions carry it: `agents/prompts/worker_doctrine.md`, staged to `~/AGENTS.md`.'],
             ],
           },
           {note: '**The commands, and the daemon\'s own verbs.** Naming a command here is not a go-ahead to run it: all but the listings change a mark or the daemon\'s record.'},
@@ -7371,7 +7371,7 @@ window.opcHelpContent = {
         {term: 'Receipt', text: 'A word the scripts use for several things, none of them an answer: a fork\'s result Anchor Point; the id of a sent message, which `--wait-on` takes to re-attach; the record of a test run. This Help says *report* and *delivery confirmation* instead.'},
       ]},
       {title: 'The allocator: the reading', terms: [
-        {term: 'Subscription', also: ['subscriptions', 'family', 'families', 'subscription family'], text: 'One plan with all its logins, as the allocator counts it: Claude (three Max logins), ChatGPT (two), Grok, Kimi, GLM on z.ai, Ollama and Open Design; and Go and Command Code, which have no meter and are banded from estimates. The code calls it a family: `METER_FAMILIES` names them by meter, `CALL_FAMILIES` by a call\'s route.'},
+        {term: 'Subscription', also: ['subscriptions', 'family', 'families', 'subscription family'], text: 'One plan with all its logins, as the allocator counts it: Claude (three Max logins), ChatGPT (two), Grok, Kimi, GLM on z.ai, Ollama and Open Design; and Go and Command Code, which have no meter and are banded from estimates. The code calls it a family: `allocator_providers.meter_families()` names them by meter and `call_families()` by a call\'s route, from `config/allocator-providers.json`.'},
         {term: 'Login', also: ['logins'], text: 'One account on one plan: `personal`, `work` and `third` for Claude; `personal` and `work` for ChatGPT; `main` for a plan with one account. Each has its own meter.'},
         {term: 'Window', also: ['windows', 'window kind', 'five-hour window', 'weekly window', 'monthly window'], text: 'One limit of a login\'s meter, with its own reset: `5h`, `weekly`, `monthly` (Kimi also reports `monthly:code`). Each window is read on its own; the windows of one kind are added across logins.'},
         {term: 'Point', also: ['points'], text: 'One percent of one login\'s window. Claude\'s three logins make 300 points a week; Kimi\'s one login, 100 a month. Lines and burns are in points an hour.'},
@@ -7381,10 +7381,10 @@ window.opcHelpContent = {
         {term: 'Ratio', also: ['ratios'], text: 'Six-hour burn ÷ line, each summed over a window\'s logins; for Claude, the programs\' burn ÷ the line less your lane. `ratio` in `oc_posture.py`. The one-hour ratio, `ratio_h1`, is printed and never sets a band.'},
         {term: 'Band', also: ['bands', 'cold', 'on line', 'hot'], text: 'One word per window and per subscription: cold (ratio under 0.7), on line (0.7 to 1.3), hot (over 1.3), or wall. `_band`, `COLD_BELOW`, `HOT_OVER` in `oc_posture.py`.'},
         {term: 'Wall', text: 'Every login of a window at 92% or more (95 − 3), or at its limit (`WALL_MARGIN = 3.0`). The allocator then closes that subscription to programs.'},
-        {term: 'Decided by', also: ['primary window'], text: 'The window whose band is the subscription\'s: the worst, a tie going to the primary window (weekly for Claude, ChatGPT, Grok, GLM and Open Design; monthly for Kimi, Ollama, Go and Command Code). `decided_by`, `PRIMARY_WINDOW`.'},
+        {term: 'Decided by', also: ['primary window'], text: 'The window whose band is the subscription\'s: the worst, a tie going to the primary window (weekly for Claude, ChatGPT, Grok, GLM and Open Design; monthly for Kimi, Ollama, Go and Command Code). `decided_by`, `allocator_providers.primary_windows()` (`config/allocator-providers.json`).'},
         {term: 'Your lane', also: ['lane', 'buffer', 'Claude buffer'], text: 'Your own Claude use (your Managers, their forks and their jobs, the allocator\'s own wakes included), which the allocator does not govern: 10 points a day (0.4167 an hour) come off Claude\'s line for it, and only the programs\' share of the burn is set against the rest. `BUFFER_POINTS_A_DAY = 10.0`, a constant in `oc_posture.py`.'},
         {term: 'Programs\' share', also: ['programs\' burn'], text: 'Of all Claude API dollars in the last six hours, the part spent by programs. Claude\'s burn × that share is the programs\' burn. `claude_program_share_h6`, `programs_burn_h6`.'},
-        {term: 'Peak hours', also: ['peak'], text: 'Hours a provider counts every call double: z.ai weekdays 06:00–10:00 UTC (GLM reads one band hotter); Go weekdays 01:00–04:00 and 06:00–10:00 UTC (on its estimated band; and the allocator names no DeepSeek seat then). `PEAK_FAMILIES`; `PEAK_CLOCKS` in `usage_db_prices.py`.'},
+        {term: 'Peak hours', also: ['peak'], text: 'Hours a provider counts every call double: z.ai weekdays 06:00–10:00 UTC (GLM reads one band hotter); Go weekdays 01:00–04:00 and 06:00–10:00 UTC (on its estimated band; and the allocator names no DeepSeek seat then). `allocator_providers.peak_families()` (`config/allocator-providers.json`); `PEAK_CLOCKS` in `usage_db_prices.py`.'},
         {term: 'Stale meter', also: ['stale', 'stale meters'], text: 'A meter whose reading is over 15 minutes old, or not ok: flagged, and still banded, by the code; unknown, never room, to the allocator. `STALE_AFTER`, `stale`.'},
         {term: 'Meter wake', text: 'A reader renewing a stale meter by itself: one tiny Grok call for Grok, a fresh billing read for Open Design, a call load for the Go and Command Code ledger. `after_read` and `trigger` in `oc_usage_wake.py`; by hand, `oc.sh usage --wake ‹provider›`.'},
         {term: 'Ledger estimate', text: 'For Go and Command Code, which have no meter: a window\'s percent worked out from our own calls at list prices, model by model against each model\'s allowance. Stored every 5 minutes and banded by the reading, labelled *estimated* (`_share_used` in `oc_usage_ledger.py`).'},

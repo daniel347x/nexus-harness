@@ -24,10 +24,11 @@ from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 
 TESTS = pathlib.Path(__file__).resolve().parent
-for entry in (TESTS.parent, TESTS):
+for entry in (TESTS.parent, TESTS, TESTS.parent.parent / "scripts"):
     if str(entry) not in sys.path:
         sys.path.insert(0, str(entry))
 
+import model_catalog  # noqa: E402
 import opencode_managers as om  # noqa: E402
 import read_aloud as ra  # noqa: E402
 import server  # noqa: E402
@@ -37,6 +38,11 @@ from opencode_conversation import row_ref  # noqa: E402
 from test_claude_live import InertHost  # noqa: E402
 from test_claude_reader import SESSION, record, uid  # noqa: E402
 from test_opencode_managers import SID, Proto, assistant_message, manager_session, text_part, user_message  # noqa: E402
+
+# Read Aloud's defaults and TTS fallback list live in config/models.json (AP-P4); these are its fixtures.
+_RA_DESCRIPTOR = model_catalog.read_aloud_descriptor()
+RA_DEFAULTS = _RA_DESCRIPTOR["defaults"]
+RA_FALLBACK_TTS_MODELS = _RA_DESCRIPTOR["fallback_tts_models"]
 
 SEPARATOR = "\n\n---\n\n"
 KEY = {"backend": "claude", "conversation": "conv-1", "message": "msg-1", "part": "text"}
@@ -118,7 +124,7 @@ class Clock:
 
 
 def fixed_config(**overrides):
-    data = {**ra.DEFAULTS, "api_key": "offline-fixture-not-a-key", "voice_id": "voice-fixture", "chunk_chars": 300}
+    data = {**RA_DEFAULTS, "api_key": "offline-fixture-not-a-key", "voice_id": "voice-fixture", "chunk_chars": 300}
     data.update(overrides)
     return FakeConfig(data)
 
@@ -343,10 +349,10 @@ class ConfigTests(unittest.TestCase):
         self.write(chunk_chars=10**6, continuity_chars=-5)
         data = ra.ReadAloudConfig(self.path).load()
         self.assertEqual((data["chunk_chars"], data["continuity_chars"]), (9500, 0))
-        self.assertEqual(data["model_id"], ra.DEFAULTS["model_id"])
-        self.assertEqual(data["voice_settings"], ra.DEFAULTS["voice_settings"])
-        self.assertEqual(data["output_format"], ra.DEFAULTS["output_format"])
-        self.assertEqual(data["first_chunk_chars"], ra.DEFAULTS["first_chunk_chars"])
+        self.assertEqual(data["model_id"], RA_DEFAULTS["model_id"])
+        self.assertEqual(data["voice_settings"], RA_DEFAULTS["voice_settings"])
+        self.assertEqual(data["output_format"], RA_DEFAULTS["output_format"])
+        self.assertEqual(data["first_chunk_chars"], RA_DEFAULTS["first_chunk_chars"])
         self.assertEqual(data["cache_max_mb"], 2048)
 
     def test_an_unusable_file_is_not_configured_and_says_why(self):
@@ -382,7 +388,7 @@ class ConfigTests(unittest.TestCase):
     def test_a_voice_settings_override_is_merged_over_the_defaults(self):
         self.write(voice_settings={"stability": 0.9})
         data = ra.ReadAloudConfig(self.path).load()
-        self.assertEqual(data["voice_settings"], {**ra.DEFAULTS["voice_settings"], "stability": 0.9})
+        self.assertEqual(data["voice_settings"], {**RA_DEFAULTS["voice_settings"], "stability": 0.9})
 
 
 class Reply:
@@ -412,7 +418,7 @@ class VoiceTests(unittest.TestCase):
 
     def setUp(self):
         self.config = {"api_key": "offline-fixture-not-a-key"}
-        self.voice = ra.voice_of({**ra.DEFAULTS, "voice_id": "voice-fixture"})
+        self.voice = ra.voice_of({**RA_DEFAULTS, "voice_id": "voice-fixture"})
 
     def opener(self, *replies):
         calls, queue = [], list(replies)
@@ -440,8 +446,8 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(headers["accept"], "audio/mpeg")
         body = json.loads(request.data)
         self.assertEqual(body["text"], "hello there")
-        self.assertEqual(body["model_id"], ra.DEFAULTS["model_id"])
-        self.assertEqual(body["voice_settings"], ra.DEFAULTS["voice_settings"])
+        self.assertEqual(body["model_id"], RA_DEFAULTS["model_id"])
+        self.assertEqual(body["voice_settings"], RA_DEFAULTS["voice_settings"])
         self.assertEqual((body["previous_text"], body["next_text"]), ("before", "after"))
 
     def test_empty_neighbours_are_not_sent_and_a_missing_cost_stays_none(self):
@@ -1194,7 +1200,7 @@ class ExplicitVoiceTests(unittest.TestCase):
         call = self.voice.calls[0]
         self.assertEqual((call["voice"]["voice_id"], call["voice"]["model_id"], call["voice"]["output_format"]),
                          ("voice-other", "eleven_multilingual_v2", "mp3_44100_128"))
-        self.assertEqual(call["voice"]["voice_settings"], ra.DEFAULTS["voice_settings"])
+        self.assertEqual(call["voice"]["voice_settings"], RA_DEFAULTS["voice_settings"])
         self.assertEqual(call["text"], PARAGRAPHS[1])
         self.assertEqual((call["previous"], call["next"]), (PARAGRAPHS[0], PARAGRAPHS[2]))
         self.assertEqual(seconds, ra.mp3_seconds(len(data), "mp3_44100_128"))
@@ -1243,7 +1249,7 @@ class ExplicitVoiceTests(unittest.TestCase):
         call = self.voice.calls[0]
         self.assertEqual((call["voice"]["voice_id"], call["voice"]["model_id"], call["voice"]["output_format"]),
                          ("voice-other", "eleven_turbo_v2_5", "mp3_44100_64"))
-        self.assertEqual(call["voice"]["voice_settings"], {**ra.DEFAULTS["voice_settings"], "speed": 1})
+        self.assertEqual(call["voice"]["voice_settings"], {**RA_DEFAULTS["voice_settings"], "speed": 1})
         self.assertEqual(seconds, ra.mp3_seconds(len(data), "mp3_44100_64"))
         self.assertIsNone(store.get(dict(KEY))["item"]["voice"])
         store.audio(saved["id"], 0)  # the ordinary request still fixes the captured voice on its first synthesis
@@ -1800,10 +1806,10 @@ class SettingsTests(unittest.TestCase):
     def test_defaults_are_todays_choices_and_nothing_calls_elevenlabs(self):
         view = self.settings.view()
         self.assertEqual((view["voiceId"], view["modelId"], view["rewrite"]),
-                         (ra.DEFAULTS["voice_id"], "eleven_multilingual_v2", {"provider": None, "model": None, "thinking": None}))
+                         (RA_DEFAULTS["voice_id"], "eleven_multilingual_v2", {"provider": None, "model": None, "thinking": None}))
         self.assertEqual(view["key"], {"set": False, "masked": None})
         self.assertIsNone(view["voices"])
-        self.assertEqual(view["models"], ra.FALLBACK_TTS_MODELS)
+        self.assertEqual(view["models"], RA_FALLBACK_TTS_MODELS)
         self.assertEqual(self.account.calls, [])
 
     def test_the_key_is_saved_owner_only_and_only_its_last_four_characters_come_back(self):
@@ -1874,7 +1880,7 @@ class SettingsTests(unittest.TestCase):
         self.account.models_error = ra.ReadAloudError(502, "tts-permission", "no models_read")
         self.settings.update({"apiKey": SECRET})
         view = self.settings.refresh()
-        self.assertEqual((view["models"], view["modelsFromAccount"]), (ra.FALLBACK_TTS_MODELS, False))
+        self.assertEqual((view["models"], view["modelsFromAccount"]), (RA_FALLBACK_TTS_MODELS, False))
 
     def test_voice_selection_persists_and_new_readings_and_cues_use_the_saved_voice(self):
         self.settings.update({"apiKey": SECRET, "voiceId": "v-a", "voiceName": "Adam"})
@@ -2180,7 +2186,7 @@ class RouteTests(unittest.TestCase):
         self.httpd.read_aloud_settings = ra.ReadAloudSettings(ra.ReadAloudConfig(root / "elevenlabs.json"), account,
                                                               root / "read-aloud.json", root / "catalog.json")
         code, _, data = self.request("GET", "/api/read-aloud/settings")
-        self.assertEqual((code, data["key"]["set"], data["voiceId"]), (200, False, ra.DEFAULTS["voice_id"]))
+        self.assertEqual((code, data["key"]["set"], data["voiceId"]), (200, False, RA_DEFAULTS["voice_id"]))
         code, _, data = self.request("POST", "/api/read-aloud/settings", {"schemaVersion": 1, "apiKey": SECRET})
         self.assertEqual((code, data["key"]["masked"]), (200, "…WXYZ"))
         self.assertNotIn(SECRET, json.dumps(data))

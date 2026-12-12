@@ -1,0 +1,22 @@
+{
+  "schema": "lifecycle-commands/1",
+  "service_verbs": [
+    "restart",
+    "stop",
+    "start"
+  ],
+  "opencode_service_subcommand": "service",
+  "systemctl_command": "systemctl",
+  "shell_interpreters": [
+    "bash",
+    "sh",
+    "python",
+    "python3"
+  ],
+  "launcher_script": "oc.sh",
+  "restart_script_names": [
+    "claude_restart",
+    "oc_claude_restart"
+  ],
+  "restart_script_pattern": "^restart_.*\\.(?:sh|py|ps1)$"
+}

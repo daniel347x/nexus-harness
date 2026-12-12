@@ -68,8 +68,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                    and operation observations through fixed oc.sh view routes off the request thread
                                    (boom_bridge.py). Questions go on stdin; exact CLI answers are not re-derived.
                                    Ordinary program reuse lasts 600 s unless refresh; same origin policy as /m
-  GET  /api/standing-agents[?refresh=1]  🎛️ 📥 the allocator agent's and the inbox agent's own `status --json`, unchanged,
-                                   each read by an oc.sh child off the request thread (standing_agents.py), reused 15 s
+  GET  /api/standing-agents[?refresh=1]  🎛️ 📥 declared roles from AppRoomHub's demand-driven health and holder reading,
+                                   projected by standing_agents.py and reused 15 s; no status child or idle SQL poll
   GET  /api/neon/sessions          fresh distinct session and native process counts from `oc.sh neon_switch quiet --json`,
                                    enriched optionally from `health.lifecycle.neon.live` and keyed host cards; no cache or timeout
   GET  /api/claude/open-sessions   a fresh open Claude session count from `oc.sh unbog show --json`;
@@ -148,6 +148,7 @@ from email.header import decode_header, make_header
 from email.utils import formatdate, parsedate_to_datetime
 import glob
 import gzip
+import hashlib
 import ipaddress
 import json
 import math
@@ -188,6 +189,7 @@ import claude_accounts  # noqa: E402  (the one durable account-switch operation)
 import chatgpt_accounts  # noqa: E402  (public native inventory and optional quota bindings)
 from chatgpt_switch import ChatGptSwitch  # noqa: E402  (receipts around native activation, not a selector)
 import claude_launch  # noqa: E402
+import model_catalog  # noqa: E402  (the one models catalog behind GET /api/app/metadata)
 from opencode_programs import OpenCodePrograms  # noqa: E402
 from opencode_conversation import OpenCodeConversation, PROVIDER_FIELDS, safe_ref  # noqa: E402
 from opencode_managers import OpenCodeManagers  # noqa: E402
@@ -216,7 +218,7 @@ from engine.mark import MarkMigrationPendingError  # noqa: E402  (every live mar
 from view_writer import resolve_writer, WriterSources  # noqa: E402  (read-only View attribution, request-local)
 import boom_bridge  # noqa: E402  (💥 Boom: oc.sh view --json children off the request thread)
 import pane_tokens  # noqa: E402  (📊 Tokens: the usage ledger read-only, off the request thread)
-import standing_agents  # noqa: E402  (🎛️ 📥 Standing agents: status and the inbox's log, oc.sh children off the request thread)
+import standing_agents  # noqa: E402  (🎛️ 📥 Hub health and the inbox log child)
 import backup_status  # noqa: E402  (💾 the backup warning box: oc.sh backup status --json, a child off the request thread)
 import native_status  # noqa: E402  (🧬 runtime compatibility: oc.sh native status --json, a child off the request thread)
 import desk_history  # noqa: E402  (⚖️ the Desk's decisions: oc.sh desk history --json, a child off the request thread)
@@ -278,10 +280,9 @@ _view_roots = ViewRoots()  # View's recent roots (the outer history), one list f
 
 
 def _require_mark_migration():
-    """Fail closed until the one-time mark import has run: strictly read-only over Store.reader()."""
-    import mark_document
-    with mark_document.open_marks(read_only=True) as store:
-        store.require_migrated()
+    """Distinguish an unavailable engine from a genuinely pending marks migration."""
+    if not get_hub().require_ready().marks_migrated:
+        raise MarkMigrationPendingError("mark migration pending; run oc.sh room mark import-legacy")
 
 
 def _view_root_metadata(factory):
@@ -390,9 +391,13 @@ class PaneActivity:
 
 
 _activity = PaneActivity()
+from app_room_hub import get_hub, HubUnavailableError, HubRefreshTimeout, thaw
+import logging
+_hub = get_hub()
 _boom = boom_bridge.BoomBridge(activity=_activity)  # 💥 Boom's one owner; a child it runs holds start.sh restart
+_boom.hub = _hub
 _tokens = pane_tokens.PaneTokens()  # 📊 Tokens' one owner: read-only ledger answers, kept until the next build
-_standing = standing_agents.StandingAgents()  # 🎛️ 📥 the Standing agents group's one owner: oc.sh status/log readings
+_standing = standing_agents.StandingAgents()  # 🎛️ 📥 Hub health and inbox log readings
 _backup = backup_status.BackupStatus()  # 💾 the backup warning box's one owner: oc.sh backup status readings
 _native = native_status.NativeStatus()  # 🧬 the runtime-compatibility item's one owner: oc.sh native status readings
 _desk = desk_history.DeskHistory()  # ⚖️ the Desk's decisions' one owner: oc.sh desk history readings, read-only
@@ -2833,70 +2838,6 @@ def send_prompt(d, request=opencode_json):
         return {"data": result, "thinking": note}
 
 
-def _default_reaping_queue():
-    """Read-only watch queue half of P3 §4.8's reaping line: {items_open, oldest_item_s}, or None."""
-    try:
-        import pane_room
-        from engine.store import Store
-        from engine.seats.watch import reaping as watch_reaping
-        with pane_room.SQLITE_READ_LOCK:
-            with Store.reader() as eng:
-                return watch_reaping(eng, at=time.time())
-    except Exception:  # noqa: BLE001 — unreadable engine store degrades to unavailable, never fails a page
-        return None
-
-
-class _RoomHealthReading:
-    """Room.health for the reaping line: the last reading, refreshed in the background after TTL_SECONDS.
-
-    ``/api/cards`` and the Claude list ask for it on every poll, and Room.health walks standing roles, close
-    receipts and the watch backlog. A request is answered from the published reading at once (the very first
-    call reads once for that request); a stale reading starts ONE background refresh (P0 #3, 2026-12-10)."""
-    TTL_SECONDS = 5.0
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.at, self.value, self.refreshing = -math.inf, {}, False
-
-    @staticmethod
-    def _read():
-        import pane_room
-        room = pane_room.open_room()
-        if room is None:
-            return {}
-        try:
-            return room.health()
-        except Exception:  # noqa: BLE001 — unreadable evidence stays visibly unavailable
-            return {}
-        finally:
-            pane_room.close_room(room)
-
-    def _fill(self):
-        try:
-            value = self._read()
-        except Exception:  # noqa: BLE001 — a refresh never takes the pane down
-            value = {}
-        with self.lock:
-            self.at, self.value, self.refreshing = time.time(), value if isinstance(value, dict) else {}, False
-
-    def get(self):
-        with self.lock:
-            first = self.at == -math.inf
-            start = not self.refreshing and (first or time.time() - self.at >= self.TTL_SECONDS)
-            if start:
-                self.refreshing = True
-        if start and first:
-            self._fill()
-        elif start:
-            try:
-                threading.Thread(target=self._fill, name="reaping-room-health", daemon=True).start()
-            except Exception:  # noqa: BLE001 — a thread that cannot start leaves the last reading standing
-                with self.lock:
-                    self.refreshing = False
-        with self.lock:
-            return self.value
-
-
 def _reaping_status(server_obj, facade):
     """Project Room's close lists to browser counts beside existing resident and watch facts.
 
@@ -2920,14 +2861,7 @@ def _reaping_status(server_obj, facade):
         if callable(room_reader):
             room_health = room_reader()
         elif _reaping_reader is not None:
-            reading = getattr(server_obj, "_room_health_reading", None)
-            if reading is None:
-                reading = _RoomHealthReading()
-                try:
-                    server_obj._room_health_reading = reading
-                except (AttributeError, TypeError):
-                    pass
-            room_health = reading.get()
+            room_health = thaw(get_hub().health_snapshot(max_age=5.0)["health"])
     except Exception:  # noqa: BLE001 — unreadable evidence stays visibly unavailable
         pass
     import oc_managers
@@ -3057,7 +2991,7 @@ def _neon_session_name(card, live_row, program_cards) -> tuple[str | None, str]:
             saved = None
             if program_cards is not None:
                 try:
-                    saved = program_cards.load(core)
+                    saved = get_hub().program_card(core)
                 except (OSError, ValueError):
                     saved = None
             title = saved.get("title") if isinstance(saved, dict) and isinstance(saved.get("title"), str) else None
@@ -3867,27 +3801,7 @@ class Handler(BaseHTTPRequestHandler):
                 if ledger is not None:
                     turn_facts = ledger.summary()
                 else:
-                    import pane_room
-                    from claude_reader import turn_facts_from_room_turns
-                    turn_facts = None
-                    room = pane_room.open_room()
-                    if room is not None:
-                        try:
-                            try:
-                                if fork_at is None:
-                                    s_ans = room.session(f"cc-{uid}", index_only=True)
-                                    if (isinstance(s_ans, dict) and s_ans.get("ok")
-                                            and isinstance(s_ans.get("data"), dict)):
-                                        fork_at = s_ans["data"].get("fork_at")
-                                items, ans = pane_room.drain_turns(room, f"cc-{uid}", page_size=100, body=False)
-                                if pane_room.drain_ok(ans):
-                                    turn_facts = turn_facts_from_room_turns(
-                                        items, complete=not bool(ans.get("has_more")), fork_at=fork_at,
-                                    )
-                            except pane_room.ROOM_READ_ERRORS:
-                                turn_facts = None
-                        finally:
-                            pane_room.close_room(room)
+                    turn_facts = get_hub().claude_turn_facts(uid, fork_at=fork_at)
                 return self._json(200, {"schemaVersion": 1, "backend": "claude", "uuid": uid,
                                        "turnFacts": turn_facts})
             schemas = {
@@ -4197,9 +4111,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._claude_launch_route,
-    #   slice_labels=opc-pane,opc-manager,
+    #   slice_labels=opc-pane,opc-manager,opc-agents-prompts,
     #   kind=ast,
-    #   comment=New Manager and naming routes: GET defaults (next Manager-Session name, typed managerSession number, model, thinking from host labels and SessionNames stamps), POST one named launch with a browser-allocated UUID and optional typed managerSession through the operator launcher, POST a sidebar rename into the same name store (preserving any typed manager_session), GET/POST the saved default first messages (FirstMessages) the launch pages send; no paths, prompt or argv from the browser.,
+    #   comment=New Manager and naming routes: GET /api/claude/launch-defaults (next Manager-Session name, typed managerSession number, and claude_launch.launch_defaults_payload() — the one config/models.json catalog's Claude/Antigravity defaults, model suggestions and canonical efforts), POST one named launch with a browser-allocated UUID and optional typed managerSession through the operator launcher, POST a sidebar rename into the same name store (preserving any typed manager_session), GET/POST the saved default first messages (FirstMessages) the launch pages send; no paths, prompt or argv from the browser.,
     # ]
     def _claude_launch_route(self, path, query):
         if path == '/api/claude/first-messages':
@@ -4238,13 +4152,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass  # Before the mark import, launch defaults show the host's stamps only.
             next_num = claude_launch.next_session_number(stamped=stamped)
             return self._json(200, envelope(name=f'Manager-Session-{next_num}',
-                managerSession=str(next_num),
-                model=claude_launch.DEFAULT_MODEL, effort=claude_launch.DEFAULT_EFFORT,
-                models=list(claude_launch.MODELS), efforts=['low', 'medium', 'high', 'xhigh', 'max'],
-                antigravity={'model': claude_launch.AGY_DEFAULT_MODEL,
-                             'effort': claude_launch.AGY_DEFAULT_EFFORT,
-                             'models': list(claude_launch.AGY_MODELS),
-                             'efforts': list(claude_launch.AGY_EFFORTS)}))
+                managerSession=str(next_num), **claude_launch.launch_defaults_payload()))
         if self.command != 'POST' or query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
             raise ReaderError(403, 'origin', 'same-origin JSON New Manager request only')
         args = self._bounded_json(64 * 1024)
@@ -4303,7 +4211,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'GET':
                 if query:
                     raise ReaderError(400, 'schema', 'pins takes no query')
-                return self._json(200, {'schemaVersion': 1, 'pins': store.all()})
+                return self._json(200, {'schemaVersion': 1, 'pins': get_hub().marks_document("stars")["entries"]})
             if self.command != 'POST':
                 raise ReaderError(405, 'method', 'pins is GET or POST only')
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
@@ -4321,7 +4229,9 @@ class Handler(BaseHTTPRequestHandler):
                     store.set(args['key'], args['pinned'])
             except ValueError as error:
                 raise ReaderError(400, 'schema', str(error)) from error
-            return self._json(200, {'schemaVersion': 1, 'pins': store.all()})
+            self._committed_event_id = store.last_event_id
+            get_hub().refresh_domain_sync(self._committed_event_id)
+            return self._json(200, {'schemaVersion': 1, 'pins': get_hub().marks_document("stars")["entries"]})
         except ReaderError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
         except MarkMigrationPendingError as error:
@@ -4816,7 +4726,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._standing_agents_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/standing-agents (both standing agents' status) and GET /api/standing-agents/inbox-log?since=24h|7d|all (the inbox's history) behind the shared loopback/Serve origin guard, GET only, refresh=1 optional: standing_agents.StandingAgents (server.standing_agents in tests, else the one _standing) reads them through oc.sh children off the request thread, answered under the 16 MiB final-wire convention (status: 200 with each agent's reading or its own error; a log: 200, or 502 with a plain error; 400 a bad query, 404 another path). A page gone while waiting gets no answer.,
+    #   comment=Guarded standing-role status from AppRoomHub health and holder RAM, plus the independent inbox-log child; GET and optional refresh preserve existing envelopes and final wire bounds. Status never launches an oc.sh child or an engine reader here; unreadable health remains unavailable. A departed page gets no answer.,
     # ]
     def _standing_agents_route(self, path, query):
         """🎛️ 📥 Standing agents: fixed readings only; the commands and children belong to standing_agents."""
@@ -5376,6 +5286,8 @@ class Handler(BaseHTTPRequestHandler):
                                      'resume or dismiss')
             except (ValueError, TypeError, QueueError) as error:
                 raise ReaderError(400, 'schema', str(error)) from error
+            self._committed_event_id = queue.last_committed_event_id
+            get_hub().refresh_domain_sync(self._committed_event_id)
             return self._json(200, {'schemaVersion': 1, **result, **self._seal_block()})
         except ReaderError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
@@ -5429,6 +5341,7 @@ class Handler(BaseHTTPRequestHandler):
                     checked = pane_program_cards.fresh(cards, core,
                                 getattr(self.server, 'glimpse_client_factory', GlimpseClient))
                     if checked == 'checked':
+                        get_hub().refresh_cards_sync()
                         builder.refresh(wait=True)
                 answer = builder.read(core=core, **page)
                 if checked is not None:
@@ -5472,11 +5385,13 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         raise ValueError('clear needs group forgettable or cores')
                     removed = pins.remove_many('program:' + core for core in cores)
+                    self._committed_event_id = pins.last_event_id
+                    get_hub().refresh_domain_sync(self._committed_event_id)
                     # A lost reply's evidence: requested cores this call did not remove because an earlier
                     # clear or unstar had already made them inactive; their whole retained entries still
                     # serve an exact Undo. Repeating the operationId reconciles against that same evidence.
-                    held = pins.retained(['program:' + core for core in cores
-                                          if 'program:' + core not in removed])
+                    held = get_hub().retained_program_stars(['program:' + core for core in cores
+                                                            if 'program:' + core not in removed])
                     result = {'operationId': operation,
                               'cleared': [{'core': key[len('program:'):], **entry} for key, entry in removed.items()],
                               'reconciled': [{'core': key[len('program:'):], **entry} for key, entry in held.items()]}
@@ -5492,8 +5407,11 @@ class Handler(BaseHTTPRequestHandler):
                     restored = pins.restore(entries)
                     result = {'operationId': operation,
                               'restored': [{'core': key[len('program:'):], **entry} for key, entry in restored.items()]}
+                self._committed_event_id = pins.last_event_id
+                get_hub().refresh_domain_sync(self._committed_event_id)
                 self.server.program_card_snapshot.refresh()
-                return self._json(200, {'schemaVersion': 1, **result, 'pins': pins.all()})
+                return self._json(200, {'schemaVersion': 1, **result,
+                                       'pins': get_hub().marks_document("stars")["entries"]})
             except (ValueError, TypeError) as error:
                 raise ReaderError(400, 'schema', str(error)) from error
         except ReaderError as error:
@@ -6246,11 +6164,12 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._route,
     #   slice_labels=opc-pane,opc-host-callers,
     #   kind=ast,
-    #   comment=Every request's one entry (do_GET … do_HEAD), with the per-route timing (P3 W2.0): wall and its thread's CPU (time.thread_time) around the Cloudflare gate and _dispatch, then after the reply PaneSampler.record gets route, method, status, reply bytes, X-Pane-Tab and the thread count. Counts mutation POSTs for the quiet restart.,
+    #   comment=Every request's entry records route timing and quiet-restart activity; Hub failures become honest no-store HTTP 503 replies, with committed event receipts when a write succeeded but its snapshot did not catch up.,
     # ]
     def _route(self):
         started, cpu = time.monotonic(), time.thread_time()
         self._reply_status = self._reply_bytes = None
+        self._committed_event_id = None
         path = urlsplit(self.path).path
         try:
             if self._cloudflare_bound():
@@ -6271,6 +6190,15 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 if counted:
                     _activity.end(path)
+        except HubUnavailableError as error:
+            event_id = error.committed_event_id or self._committed_event_id
+            payload = {"schemaVersion": 1, "ok": False, "status": "unavailable",
+                       "error": error.code, "detail": str(error)}
+            if event_id is not None:
+                payload.update(committed=True, snapshot_fresh=False, committed_event_id=event_id)
+                logging.getLogger(__name__).warning("committed App write has no fresh Hub snapshot",
+                    extra={"committed_event_id": event_id, "hub_error": error.code, "route": path})
+            return self._json(503, payload, headers={"Cache-Control": "no-store"})
         finally:
             sampler = getattr(getattr(self, "server", None), "pane_sampler", None)
             if sampler is not None:  # the reply is written: the witness costs the request nothing it waits for
@@ -6316,6 +6244,42 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(e.code, {"error": str(e)})
         except ReaderError as e:
             return self._json(e.code, {"error": str(e)})
+
+    # @beacon[
+    #   id=opc-pane@Handler._app_metadata_route,
+    #   slice_labels=opc-pane,opc-agents-prompts,
+    #   kind=ast,
+    #   comment=GET /api/app/metadata: the browser's whole model catalog (efforts, claude_max, antigravity, refine, read_aloud) projected by model_catalog.app_metadata_projection() as {schema_version 1, models}, with an ETag hashed from those exact serialized bytes plus the companion commit so a live models.json edit changes it, If-None-Match answered 304, and an absent, unreadable or invalid catalog answered 503 models_catalog_unavailable with Cache-Control no-store and no models key at all (never an empty fake catalog).,
+    # ]
+    def _app_metadata_route(self, query):
+        """The one browser model catalog: content-pinned 200/304, fail-closed 503, never a second route."""
+        try:
+            if self.command not in ("GET", "HEAD"):
+                raise ReaderError(405, "method", "GET /api/app/metadata is read-only")
+        except ReaderError as error:
+            return self._json(error.code, {"schema_version": 1, "status": error.status, "error": str(error)})
+        try:
+            models = model_catalog.app_metadata_projection()
+        except model_catalog.InvalidModelsConfig as error:
+            failure = json.dumps({"schema_version": 1,
+                                  "error": {"code": "models_catalog_unavailable", "message": str(error)}},
+                                 ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return self._send(503, failure, cache_control="no-store")
+        body = json.dumps({"schema_version": 1, "models": models},
+                          ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        source = getattr(self.server, "companion_source", None)
+        commit = source.get("commit") if isinstance(source, dict) else None
+        etag = '"' + hashlib.sha256(str(commit or "").encode("utf-8") + b"\n" + body).hexdigest() + '"'
+        match = self.headers.get("If-None-Match")
+        if match is not None:
+            tags = {tag.strip() for tag in match.split(",")}
+            if "*" in tags or etag in tags or "W/" + etag in tags:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return
+        return self._send(200, body, cache_control="no-cache", headers={"ETag": etag})
 
     # @beacon[
     #   id=opc-pane@Handler._read_aloud_route,
@@ -7041,7 +7005,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._dispatch,
     #   slice_labels=opc-pane,opc-runtime-code,opc-v2,opc-v2-toggle,
     #   kind=ast,
-    #   comment=Desktop HTTP dispatch sends paths under /oc/, /v2/*, /api/v2/* and JSON /api/send through the existing _claude_origin policy before upstream access; forwards /v2/* and /api/v2/* statelessly via _v2_proxy to 127.0.0.1:9912; HTML routes select the newest compatible published snapshot via _page_source_plan (holding paired C0/N0 with restart-required meta when server Python and browser/NEXUS assets both changed, and honoring compatible materialized ?_c=&_n= iframe pins) and stamp /src/companion/<commit>/ and /src/nexus/<commit>/ via asset_document, exposes startup and additive page_source identity on /api/pane-quiet, routes deliberate Neon and Claude session counts to their read-only census funnels, keeps other specialized routes on their own funnels and keeps the CodeNomad watcher local.,
+    #   comment=Desktop HTTP dispatch preserves origin policy for /oc/ v2 and JSON Send, routes /api/app/metadata to the sole catalog projection, and forwards v2 statelessly to 9912. HTML uses the newest compatible published snapshot through _page_source_plan, preserving paired C0/N0 restart notices and compatible iframe pins, then stamps commit-addressed assets. Startup and page-source identities remain on /api/pane-quiet; census and specialized routes retain their own funnels and the CodeNomad watcher stays local.,
     # ]
     def _dispatch(self):
         parsed = urlsplit(self.path)
@@ -7065,6 +7029,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(405, {"schemaVersion": 1, "status": "request", "error": "glimpse pages are GET only"})
         if parsed.path in ("/api/pane-quiet", "/api/pane-activity"):
             return self._activity_route(parsed.path, parsed.query)
+        if parsed.path == "/api/app/metadata":
+            return self._app_metadata_route(parsed.query)
         if parsed.path.startswith("/api/read-aloud/"):
             return self._read_aloud_route(parsed.path, parsed.query)
         if parsed.path == "/api/pins":
@@ -7442,12 +7408,13 @@ def main(argv: list[str] | None = None) -> int:
     ).start()
     # The sidebar tree asks Meta (spec VXED27 §5 M13): one batch read of its index a read, wired here only, so a test
     # that imports this module never opens the live store.
-    import oc_meta
-    _opencode_programs.places = _claude_reader.places = oc_meta.places
+    _hub.cards = _program_cards
+    _hub.start()
+    httpd.room_hub = _hub
+    _opencode_programs.places = _claude_reader.places = _hub.places
     global _seal_queue, _seal_scan, _pause_reader, _reaping_reader
-    import program_cards
-    _pause_reader = program_cards.pauses  # U03: the cards answer's pauses, Program Core's index read-only
-    _reaping_reader = _default_reaping_queue  # P3 §4.8 / W2.5r: watch queue reaping summary, read-only
+    _pause_reader = lambda: thaw(_hub.require_ready().pauses_by_program)
+    _reaping_reader = lambda: thaw(_hub.health_snapshot(max_age=5.0)["reaping_queue"])
     _seal_queue = SealQueue().start()  # the one seal worker: a part-run queue is picked up again after a restart
     _seal_scan = SealScan().start()    # the status scan: a minute after start, then every universe_idle_scan_minutes
     httpd.program_card_snapshot = pane_program_cards.SnapshotBuilder(
@@ -7468,6 +7435,7 @@ def main(argv: list[str] | None = None) -> int:
         _claude_reader.claude_list.close()
         httpd.program_card_snapshot.close()
         _opencode_programs.close()
+        _hub.stop()
     return 0
 
 

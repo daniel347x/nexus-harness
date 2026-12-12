@@ -104,6 +104,12 @@ and a shadow ``profile``/``leg_status``/``cursor_state`` column.
 
 P7b adds guards 11–13: no private Meta role tables, no Room lifecycle bridge, and no host override of
 Room generation or invented generation on a pre-card birth stub. Each is proved against temporary planted code.
+
+C23 (W5-B.2, [ap:TE5SN4]) adds the one Boom SQL owner and the fail-closed answer seam: production Python outside
+`scripts/engine/prog/boom.py` and `scripts/engine/room.py` spells no raw `prog_boom_*` SQL (the one-time
+`boom_migrate.py` keeps its exemption only while it still writes the three tables), and `scripts/oc_view_run.py`
+defines and calls no `_store_rows`, swallows no `StoreError` with `pass`, and `_account_entry` never turns a failed
+verified body read into an empty body.
 """
 from __future__ import annotations
 
@@ -1930,6 +1936,277 @@ def test_w5a_the_four_a4_call_sites_read_only_through_room(tmp_path):
         assert mark_writer_callsites(REPO / rel, (name,)) == [], spec
 
 
+# ------------------------------------------- W5-B.5a Companion Store #10 and the one program-status owner
+
+# V2's marks boundary (Companion Store #10, [ap:QFDR6V] §3.7): every read travels through Room. A MarkStore
+# construction over an open store (``MarkStore(room.store)``) is the read bypass itself, and every MarkStore
+# read method below is a read wherever it is called, in a GET or in a POST write handler; the handlers mutate
+# only. ``note_versions`` is judged by receiver, because ``Room.note_versions`` is the legitimate read.
+V2_MARK_READS = frozenset({
+    "get_meta", "revision", "list_marks", "list_notes", "get_mark", "get_note", "get_view",
+    "list_views", "list_tag_defs",
+})
+V2_MARK_DEAD_TOKENS = ("round-reads-since", "rev:read:")
+
+
+def _markstore_ctor(func) -> bool:
+    """``MarkStore(...)`` in any spelling (``MarkStore(...)``, ``engine.mark.MarkStore(...)``)."""
+    return ((isinstance(func, ast.Name) and func.id == "MarkStore")
+            or (isinstance(func, ast.Attribute) and func.attr == "MarkStore"))
+
+
+def _is_markstore_call(value) -> bool:
+    """A MarkStore construction or ``MarkStore.open(...)``: whatever a local name holds after the assignment."""
+    if not isinstance(value, ast.Call):
+        return False
+    if _markstore_ctor(value.func):
+        return True
+    return (isinstance(value.func, ast.Attribute) and value.func.attr in ("open", "reader")
+            and _markstore_ctor(value.func.value))
+
+
+def _markstore_names(tree) -> set:
+    """Local names holding a MarkStore: an assigned constructor/``MarkStore.open`` or a typed parameter."""
+    names = {"MarkStore"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg) and isinstance(node.annotation, ast.Name) and node.annotation.id == "MarkStore":
+            names.add(node.arg)
+        elif isinstance(node, ast.Assign) and _is_markstore_call(node.value):
+            names.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.AnnAssign):
+            if node.value is not None and _is_markstore_call(node.value) and isinstance(node.target, ast.Name):
+                names.add(node.target.id)
+            elif isinstance(node.annotation, ast.Name) and node.annotation.id == "MarkStore" \
+                    and isinstance(node.target, ast.Name):
+                names.add(node.target.id)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if _is_markstore_call(item.context_expr) and isinstance(item.optional_vars, ast.Name):
+                    names.add(item.optional_vars.id)
+    return names
+
+
+def v2_markstore_reads(root: Path) -> list[str]:
+    """Production modules under ``manager-v2/`` reading marks through MarkStore instead of Room (Store #10)."""
+    folder = root / "manager-v2"
+    if not folder.is_dir():
+        return []
+    found: list[str] = []
+    for path in sorted(folder.rglob("*.py")):
+        parts = path.relative_to(folder).parts
+        if "tests" in parts or path.name.startswith("test_"):
+            continue
+        rel = f"manager-v2/{path.relative_to(folder).as_posix()}"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                for token in V2_MARK_DEAD_TOKENS:
+                    if token in node.value:
+                        found.append(f"{rel}:{node.lineno} names {token!r}")
+        bound = _markstore_names(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if _markstore_ctor(node.func):
+                for arg in (*node.args, *(kw.value for kw in node.keywords)):
+                    rendered = ast.unparse(arg)
+                    if rendered == "store" or rendered.endswith(".store"):
+                        found.append(f"{rel}:{node.lineno} constructs MarkStore over {rendered}")
+            elif isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                if attr in V2_MARK_READS:
+                    found.append(f"{rel}:{node.lineno} reads {attr} instead of Room")
+                elif attr == "note_versions" and (
+                        (isinstance(node.func.value, ast.Name) and node.func.value.id in bound)
+                        or _is_markstore_call(node.func.value)):
+                    found.append(f"{rel}:{node.lineno} reads MarkStore.note_versions instead of Room")
+    return sorted(found)
+
+
+def program_status_owner_sites(root: Path) -> list[str]:
+    """Every place the program-status predicate is widened back past its one owner (rules.program_status)."""
+    found: list[str] = []
+    for path in python_files(root):
+        rel = path.relative_to(root).as_posix()
+        if _is_test(rel):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "program_status":
+                params = [a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)]
+                if "open_work" in params:
+                    found.append(f"{rel}:{node.lineno} program_status still takes open_work")
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else (
+                    func.attr if isinstance(func, ast.Attribute) else None)
+                if name == "program_status" and any(kw.arg == "open_work" for kw in node.keywords):
+                    found.append(f"{rel}:{node.lineno} program_status called with open_work=")
+    meta = root / "scripts" / "engine" / "meta" / "__init__.py"
+    if meta.is_file():
+        for node in ast.walk(ast.parse(meta.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                    and node.value.value == "waiting"
+                    and any(isinstance(t, ast.Name) and t.id == "status" for t in node.targets)):
+                found.append(f"scripts/engine/meta/__init__.py:{node.lineno} overrides status = \"waiting\"")
+    return sorted(found)
+
+
+V2_DEPENDENCY_TOKENS = ("manager_v2", "v2.sqlite3", ":9912")
+
+
+def room_v2_dependency_sites(root: Path) -> list[str]:
+    """``scripts/engine/`` importing ``manager_v2``, naming ``v2.sqlite3`` or reaching the V2 ``:9912`` port."""
+    engine = root / "scripts" / "engine"
+    if not engine.is_dir():
+        return []
+    found: list[str] = []
+    for path in python_files(engine):
+        rel = path.relative_to(root).as_posix()
+        if _is_test(rel):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except SyntaxError:
+            continue
+        prose = _prose_values(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "manager_v2" or alias.name.startswith("manager_v2."):
+                        found.append(f"{rel}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if module == "manager_v2" or module.startswith("manager_v2."):
+                    found.append(f"{rel}:{node.lineno} imports from {module}")
+            elif isinstance(node, ast.Name) and node.id == "manager_v2":
+                found.append(f"{rel}:{node.lineno} references manager_v2")
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose:
+                for token in V2_DEPENDENCY_TOKENS:
+                    if token in node.value:
+                        found.append(f"{rel}:{node.lineno} names {token!r}")
+            elif isinstance(node, ast.Constant) and type(node.value) is int and node.value == 9912:
+                found.append(f"{rel}:{node.lineno} names port 9912")
+    return sorted(found)
+
+
+def _plant(root: Path, rel: str, text: str) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_v2_no_markstore_reads(tmp_path):
+    """Companion Store #10: V2 reads marks only through Room; the planted bypass is caught by the same scanner."""
+    _plant(tmp_path / "bad", "manager-v2/marks_bridge.py", (
+        'KINDS = ("stars", "round-reads-since")\n'
+        'def read(room):\n'
+        '    ms = MarkStore(room.store)\n'
+        '    return ms.get_meta("round_reads_since"), ms.revision("stars")\n'
+        'def peek(room):\n'
+        '    marks = MarkStore(room.store)\n'
+        '    return marks.get_mark("turn:x", "star")\n'
+        'def witness(room):\n'
+        '    return room.mark_revisions()\n'
+        'def versions(room):\n'
+        '    return room.note_versions("turn", "x")\n'))
+    assert v2_markstore_reads(tmp_path / "bad") == [
+        "manager-v2/marks_bridge.py:1 names 'round-reads-since'",
+        "manager-v2/marks_bridge.py:3 constructs MarkStore over room.store",
+        "manager-v2/marks_bridge.py:4 reads get_meta instead of Room",
+        "manager-v2/marks_bridge.py:4 reads revision instead of Room",
+        "manager-v2/marks_bridge.py:6 constructs MarkStore over room.store",
+        "manager-v2/marks_bridge.py:7 reads get_mark instead of Room",
+    ]
+    _plant(tmp_path / "clean", "manager-v2/marks_bridge.py", (
+        'def witness(room):\n'
+        '    return room.mark_revisions(kinds=("stars", "round-reads"))\n'
+        'def versions(room):\n'
+        '    return room.note_versions("turn", "x")\n'
+        'def write(path):\n'
+        '    marks = MarkStore.open(path)\n'
+        '    try:\n'
+        '        marks.set_mark("turn:x", "star")\n'
+        '        marks.put_note("turn", "x", text="")\n'
+        '    finally:\n'
+        '        marks.close()\n'))
+    assert v2_markstore_reads(tmp_path / "clean") == []
+    _plant(tmp_path / "chained", "manager-v2/bridge.py", (
+        'def history(path):\n'
+        '    return MarkStore.reader(path).note_versions("turn", "x")\n'
+        'BAD = "rev:read:session"\n'))
+    assert v2_markstore_reads(tmp_path / "chained") == [
+        "manager-v2/bridge.py:2 reads MarkStore.note_versions instead of Room",
+        "manager-v2/bridge.py:3 names 'rev:read:'",
+    ]
+    assert v2_markstore_reads(REPO) == []
+
+
+def test_single_program_status_owner(tmp_path):
+    """One 11-row program status: no open_work parameter or caller, and no post-hoc waiting override."""
+    _plant(tmp_path / "planted", "scripts/engine/rules.py", (
+        'def program_status(lifecycle, *, open_work: bool, card=None):\n'
+        '    return "running" if open_work else "UNKNOWN"\n'))
+    _plant(tmp_path / "planted", "scripts/engine/meta/__init__.py", (
+        'def _program_view(self, handle):\n'
+        '    status = rules.program_status(lifecycle, open_work=True, card=records.get("card"))\n'
+        '    row["phase"] = "waiting"\n'
+        '    phase = "waiting"\n'
+        '    if wait is not None:\n'
+        '        status = "waiting"\n'
+        '    return status\n'))
+    assert program_status_owner_sites(tmp_path / "planted") == [
+        'scripts/engine/meta/__init__.py:2 program_status called with open_work=',
+        'scripts/engine/meta/__init__.py:6 overrides status = "waiting"',
+        "scripts/engine/rules.py:1 program_status still takes open_work",
+    ]
+    _plant(tmp_path / "clean", "scripts/engine/rules.py", (
+        'def program_status(lifecycle, *, turn_live, open_legs, card=None, scheduled_wait=None):\n'
+        '    return "UNKNOWN"\n'))
+    _plant(tmp_path / "clean", "scripts/engine/meta/__init__.py", (
+        'def _program_view(self, handle):\n'
+        '    status = rules.program_status(lifecycle, turn_live=turn_live, open_legs=open_legs)\n'
+        '    row["phase"] = "waiting"\n'
+        '    phase = "waiting"\n'
+        '    return status\n'))
+    assert program_status_owner_sites(tmp_path / "clean") == []
+    assert program_status_owner_sites(REPO) == []
+
+
+def test_room_turns_no_v2_dependency(tmp_path):
+    """Room.turns never reaches V2: no manager_v2 import, no v2.sqlite3 name, no :9912 port under engine/."""
+    _plant(tmp_path / "bad", "scripts/engine/room.py", (
+        '"""Room.turns never reads v2.sqlite3 or opens a :9912 socket."""\n'
+        'import manager_v2.server\n'
+        'from manager_v2 import reader\n'
+        'DB = "manager-v2/v2.sqlite3"\n'
+        'URL = "http://127.0.0.1:9912/api/v2/programs"\n'
+        'PORT = 9912\n'
+        'def f():\n'
+        '    return manager_v2.server.health()\n'
+        'def g():\n'
+        '    """never reads v2.sqlite3."""\n'
+        '    return 1\n'))
+    assert room_v2_dependency_sites(tmp_path / "bad") == [
+        "scripts/engine/room.py:2 imports manager_v2.server",
+        "scripts/engine/room.py:3 imports from manager_v2",
+        "scripts/engine/room.py:4 names 'v2.sqlite3'",
+        "scripts/engine/room.py:5 names ':9912'",
+        "scripts/engine/room.py:6 names port 9912",
+        "scripts/engine/room.py:8 references manager_v2",
+    ]
+    _plant(tmp_path / "clean", "scripts/engine/room.py", (
+        '"""Room.turns never reads v2.sqlite3 and never opens a :9912 socket (this sentence is prose)."""\n'
+        'PORT_V1 = 9911\n'
+        'def turns(store, session):\n'
+        '    return store.read_snapshot()\n'))
+    assert room_v2_dependency_sites(tmp_path / "clean") == []
+    assert room_v2_dependency_sites(REPO) == []
+
+
 # ------------------------------------------------- W2-B no-bypass and retired-owner postconditions (P8)
 
 # What W2-B retired, and where it used to live: a definition, a name load or an attribute read of any of these is a
@@ -3279,7 +3556,7 @@ def w2c_engine_unit_gaps(unit_names, units) -> list[str]:
 
 
 def w2c_engine_install_gaps(commands, units) -> list[str]:
-    """Every unit written and chmod-ed, the sweep timer enabled --now, and no mail worker enabled or started."""
+    """Every unit written and chmod-ed, sweep enabled, mail workers never started; exact sudo -l reads are not starts."""
     problems: list[str] = []
     lines = [" ".join(str(part) for part in command) for command in commands]
     for unit in units:
@@ -3291,6 +3568,8 @@ def w2c_engine_install_gaps(commands, units) -> list[str]:
         problems.append("install does not enable --now oc-desk-sweep.timer")
     for unit in ("oc-mail-claude.service", "oc-mail-opencode.service", "oc-mail-antigravity.service"):
         for line in lines:
+            if line == f"sudo -n -l /usr/bin/systemctl start --no-block {unit}":
+                continue
             if ("systemctl enable" in line or "systemctl start" in line) and line.endswith(unit):
                 problems.append(f"install enables or starts {unit}")
     return problems
@@ -3388,6 +3667,9 @@ def test_w2c_engine_systemd_units_and_tripwire_coverage(tmp_path):
     assert unit_names, "the systemd templates are missing"
     assert w2c_engine_unit_gaps(unit_names, oc_engine.UNITS) == []
     assert w2c_engine_install_gaps(oc_engine.install_commands(), oc_engine.UNITS) == []
+    planted = oc_engine.install_commands() + [
+        ["sudo", "-n", "systemctl", "start", "--no-block", "oc-mail-claude.service"]]
+    assert w2c_engine_install_gaps(planted, oc_engine.UNITS) == ["install enables or starts oc-mail-claude.service"]
     assert w2c_tripwire_unit_gaps(oc_tripwire.DEFAULT_TIMERS["system"], W2C_TRIPWIRE_UNITS) == []
     assert w2c_engine_tripwire_io(ENGINE) == []
 
@@ -3499,13 +3781,7 @@ W4E_LISTING_WITNESS_HOMES = {
     "scripts/engine/meta/typed_migrate.py": frozenset({"LISTING_PROGRAMS", "LISTING_SESSIONS"}),
 }
 W4E_DATA_VERSION_HOME = "transcription-pane/pane_tokens.py"
-W4E_DRAIN_ALLOWED = {
-    "transcription-pane/claude_live.py": frozenset({("ClaudeList", "_fill"), ("ClaudeList", "follow")}),
-    "transcription-pane/pane_program_cards.py": frozenset({
-        ("SnapshotBuilder", "_programs"), ("SnapshotBuilder", "_drain_room_programs"),
-        (None, "room_programs"), (None, "_drain_room_programs")}),
-    "transcription-pane/opencode_programs.py": frozenset({("OpenCodePrograms", "_read_snapshot")}),
-}
+W4E_DRAIN_ALLOWED = frozenset({"transcription-pane/app_room_hub.py"})
 
 
 def _w4e_production_files(repo: Path, roots=("scripts", "transcription-pane")):
@@ -3633,14 +3909,13 @@ def app_engine_pragma_data_version(repo: Path) -> list[str]:
 
 
 def app_drain_calls_outside_followers(repo: Path) -> list[str]:
-    """W4E-4: only the background followers (and ``pane_room``'s own definitions) drain."""
+    """W5-B.1: only AppRoomHub (and pane_room's definitions) may drain engine lists."""
     found = []
-    drains = {"drain_sessions", "drain_programs"}
+    drains = {"drain_sessions", "drain_programs", "drain_turns"}
     for path in _w4e_production_files(repo, ("transcription-pane",)):
         rel = path.relative_to(repo).as_posix()
-        if rel == "transcription-pane/pane_room.py":
+        if rel == "transcription-pane/pane_room.py" or rel in W4E_DRAIN_ALLOWED:
             continue
-        allowed = W4E_DRAIN_ALLOWED.get(rel, frozenset())
         tree = ast.parse(path.read_text(encoding="utf-8"))
         parents = _w4e_parents(tree)
         for node in ast.walk(tree):
@@ -3652,8 +3927,6 @@ def app_drain_calls_outside_followers(repo: Path) -> list[str]:
             if name not in drains:
                 continue
             klass, function = _w4e_enclosing(node, parents)
-            if (klass, function) in allowed:
-                continue
             found.append(f"{rel}:{node.lineno} drains in {klass or '-'}.{function or '-'}")
     return sorted(found)
 
@@ -3723,7 +3996,7 @@ def test_w4e3_app_engine_pragma_data_version_live_and_planted(tmp_path):
 
 
 def test_w4e4_app_drain_calls_outside_followers_live_and_planted(tmp_path):
-    """W4E-4: request-thread and CLI drains are gone; only the four background followers may drain."""
+    """W5-B.1 keeps every inventory drain at the single Hub boundary."""
     assert app_drain_calls_outside_followers(REPO) == []
     violations = [
         ("transcription-pane/view_writer.py", "pane_room.drain_sessions(room)\n"),
@@ -3751,21 +4024,176 @@ def test_w4e4_app_drain_calls_outside_followers_live_and_planted(tmp_path):
         "transcription-pane/pane_room.py":
             "def drain_sessions(room):\n    return room.sessions()\n"
             "def drain_programs(room):\n    return room.programs()\n",
-        "transcription-pane/opencode_programs.py":
-            "class OpenCodePrograms:\n    def _read_snapshot(self):\n"
-            "        return pane_room.drain_sessions(room), pane_room.drain_programs(room)\n",
-        "transcription-pane/pane_program_cards.py":
-            "class SnapshotBuilder:\n    def _programs(self):\n        return pane_room.drain_programs(room)\n"
-            "def room_programs():\n    return pane_room.drain_programs(room)\n",
-        "transcription-pane/claude_live.py":
-            "class ClaudeList:\n    def _fill(self):\n        return pane_room.drain_sessions(room)\n"
-            "    def follow(self):\n        return pane_room.drain_programs(room)\n",
+        "transcription-pane/app_room_hub.py":
+            "class AppRoomHub:\n    def _cold(self):\n"
+            "        return pane_room.drain_sessions(room), pane_room.drain_programs(room), pane_room.drain_turns(room, sid)\n",
     }
     for relative, source in files.items():
         path = allowed / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8")
     assert app_drain_calls_outside_followers(allowed) == []
+
+# --- W5-B.1 C23 guards ---
+
+def w5b1_app_reader_violations(repo: Path) -> list[str]:
+    """One App engine read owner, including aliased imports and indirect script readers."""
+    found = []
+    for path in _w4e_production_files(repo, ("transcription-pane",)):
+        rel = path.relative_to(repo).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        aliases = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    aliases[alias.asname or alias.name] = alias.name
+
+        def qualified(node):
+            name = _w4e_dotted(node)
+            if isinstance(node, ast.Name):
+                name = node.id
+            if not name:
+                return ""
+            first, *rest = name.split(".")
+            return ".".join([aliases.get(first, first), *rest])
+
+        hub = path.name == "app_room_hub.py"
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = qualified(node.func)
+            pieces = name.split(".")
+            owner = pieces[-2] if len(pieces) > 1 else ""
+            method = pieces[-1]
+            reason = None
+            if not hub and (
+                (owner in {"Store", "MarkStore"} and method == "reader")
+                or (owner == "Room" and method == "open")
+                or name.endswith("pane_room.open_room")
+            ):
+                reason = "direct engine reader"
+            if method == "open_marks" and any(
+                k.arg == "read_only" and isinstance(k.value, ast.Constant) and k.value.value is True
+                for k in node.keywords
+            ):
+                reason = "read-only marks bypass"
+            if name.endswith(("oc_meta.open_meta", "oc_meta.places", "oc_seal_ledger.latest", "oc_seal_ledger.read")):
+                reason = "external engine read helper"
+            if name == "program_cards.pauses" and not any(
+                k.arg in {"snapshot", "hub", "room_evidence"} for k in node.keywords
+            ):
+                reason = "pause helper without Hub evidence"
+            if not hub and owner in {"ProgramCards", "cards", "_program_cards", "program_cards"} and method in {"load", "all"}:
+                reason = "ProgramCards engine read"
+            if owner in {"ProgramCards", "cards", "_program_cards"} and method == "sync" and not any(
+                k.arg == "room_evidence" for k in node.keywords
+            ):
+                reason = "card healing without Hub evidence"
+            if owner in {"SessionPins", "pins", "_pins", "session_pins"} and method in {
+                "all", "snapshot", "get", "standing", "retained"
+            }:
+                reason = "SessionPins engine read"
+            if name.endswith(("seat_turn.card", "seat_turn.changes")) and not any(
+                k.arg == "room_evidence" for k in node.keywords
+            ):
+                reason = "seat-turn read without Hub evidence"
+            if reason:
+                found.append(f"{rel}:{node.lineno} {reason}: {name}")
+    return sorted(found)
+
+
+def w5b1_retired_paths(repo: Path) -> list[str]:
+    """Deleted caches, generic engine proxies and silent fallback paths cannot return."""
+    found = []
+    per_file = {
+        "claude_launch.py": {"_cache_rows"},
+        "universe.py": {"_membership_cache"},
+        "claude_live.py": {"_ledger_cache"},
+        "opencode_programs.py": {"_programs_cache", "_ledger_cache", "_activity_recent_live",
+                                 "_first_read_legacy", "_overlay_activity_unknown"},
+        "pane_room.py": {"_SerializedProxy", "serialize_sqlite"},
+        "app_room_hub.py": {"on_demand_read"},
+    }
+    for path in _w4e_production_files(repo, ("transcription-pane",)):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        retired = per_file.get(path.name, set())
+        for node in ast.walk(tree):
+            name = (node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name)
+                    else node.name if isinstance(node, (ast.ClassDef, ast.FunctionDef)) else None)
+            if name in retired:
+                found.append(f"{path.relative_to(repo)}:{node.lineno} retired {name}")
+        if path.name == "claude_launch.py":
+            for fn in ast.walk(tree):
+                if not isinstance(fn, ast.FunctionDef) or fn.name != "next_session_number":
+                    continue
+                for node in ast.walk(fn):
+                    if (isinstance(node, ast.ExceptHandler) and isinstance(node.type, ast.Name)
+                            and node.type.id == "Exception" and all(isinstance(b, ast.Pass) for b in node.body)):
+                        found.append(f"{path.relative_to(repo)}:{node.lineno} silent launch-number fallback")
+    meta = repo / "scripts/oc_meta.py"
+    if meta.exists():
+        for fn in ast.walk(ast.parse(meta.read_text(encoding="utf-8"))):
+            if isinstance(fn, ast.FunctionDef) and fn.name == "open_meta":
+                for node in ast.walk(fn):
+                    if isinstance(node, ast.Call) and (_w4e_dotted(node.func) or "").endswith("Store.memory"):
+                        found.append(f"scripts/oc_meta.py:{node.lineno} silent memory fallback")
+    return sorted(set(found))
+
+
+def test_w5b1_single_app_reader_live():
+    assert w5b1_app_reader_violations(REPO) == []
+
+
+def test_w5b1_deleted_paths_live():
+    assert w5b1_retired_paths(REPO) == []
+
+
+@pytest.mark.parametrize("source", [
+    "Store.reader(path)",
+    "from engine.store import Store as S\nS.reader(path)",
+    "Room.open(path)",
+    "pane_room.open_room()",
+    "from pane_room import open_room as read\nread()",
+    "MarkStore.reader()",
+    "open_marks(read_only=True)",
+    "oc_meta.open_meta()",
+    "oc_meta.places(ids)",
+    "oc_seal_ledger.latest()",
+    "oc_seal_ledger.read()",
+    "program_cards.pauses()",
+    "cards.load(core)",
+    "cards.all()",
+    "cards.sync(wf, root)",
+    "pins.all()",
+    "pins.get(key)",
+    "pins.snapshot()",
+    "pins.standing()",
+    "pins.retained(cores)",
+    "seat_turn.card(sid)",
+    "seat_turn.changes(ids)",
+])
+@pytest.mark.parametrize("filename", ["server.py", "boom_bridge.py"])
+def test_w5b1_reader_guard_bites_planted_paths(tmp_path, source, filename):
+    path = tmp_path / "transcription-pane" / filename
+    path.parent.mkdir()
+    path.write_text(source + "\n", encoding="utf-8")
+    assert w5b1_app_reader_violations(tmp_path)
+
+
+def test_w5b1_guard_keeps_writers_separate_stores_and_test_doubles(tmp_path):
+    pane = tmp_path / "transcription-pane"
+    pane.mkdir()
+    (pane / "app_room_hub.py").write_text("Store.reader(path)\n", encoding="utf-8")
+    (pane / "mark_document.py").write_text("Store.open(path)\nopen_marks()\n", encoding="utf-8")
+    (pane / "pane_tokens.py").write_text("sqlite3.connect('usage.sqlite', factory=SerializedConnection)\n", encoding="utf-8")
+    (pane / "tests").mkdir()
+    (pane / "tests/test_fixture.py").write_text("Store.reader(path)\npins.all()\n", encoding="utf-8")
+    assert w5b1_app_reader_violations(tmp_path) == []
+    assert w5b1_retired_paths(tmp_path) == []
+
 
 # ------------------------------------------------------------------ W4-D ([ap:LLW6KF] §8 P7): bookkeeping boundaries
 #
@@ -6049,3 +6477,546 @@ def test_w6_p7b_g13_generation_authority_and_birth_stub_planted_violations_bite(
     sid = "cc-00000000-0000-4000-8000-000000000001"
     assert double_card(sid, "claude", "starting")["generation"] is None
     assert double_card(sid, "claude", "starting", generation=0)["generation"] == 0
+
+
+# --- W5-B.2 C23 guards ---
+
+# Boom and Room are the only production modules that spell a ``prog_boom_*`` SQL statement. The one-time cutover
+# importer keeps its raw write SQL only while it still writes the three tables, and the view run never degrades a
+# failed verified read into an empty answer. Every scanner is exercised against a planted violation first.
+W5B2_BOOM_SQL_OWNERS = frozenset({"scripts/engine/prog/boom.py", "scripts/engine/room.py"})
+W5B2_BOOM_SQL_MIGRATOR = "scripts/engine/prog/boom_migrate.py"
+W5B2_VIEW_RUN = "scripts/oc_view_run.py"
+W5B2_BOOM_TABLES = ("prog_boom_programs", "prog_boom_runs", "prog_boom_accounts")
+_W5B2_TABLE = re.compile(r"\bprog_boom_[A-Za-z0-9_]+\b")
+_W5B2_SQL_START = re.compile(
+    r"\A(?:\(\s*)*(?:SELECT|INSERT|REPLACE|UPDATE|DELETE|CREATE|DROP|ALTER|PRAGMA|WITH|FROM|WHERE|JOIN|VALUES)\b",
+    re.IGNORECASE)
+_W5B2_SQL_STRUCTURE = re.compile(
+    r"\b(?:FROM|WHERE|SET|INTO|VALUES|TABLE|INDEX|VIEW|TRIGGER|JOIN|PRAGMA|GROUP\s+BY|ORDER\s+BY)\b|\?",
+    re.IGNORECASE)
+
+
+def _w5b2_sql_text(text: str) -> str:
+    """One literal without leading SQL comments, so a statement's own verb decides whether it is SQL."""
+    cleaned = text.lstrip()
+    while cleaned.startswith("--") or cleaned.startswith("/*"):
+        if cleaned.startswith("--"):
+            _, _, cleaned = cleaned.partition("\n")
+        else:
+            end = cleaned.find("*/")
+            if end < 0:
+                return ""
+            cleaned = cleaned[end + 2:]
+        cleaned = cleaned.lstrip()
+    return cleaned
+
+
+def _w5b2_is_sql(text: str) -> bool:
+    """A SQL statement, not harmless prose: it names a ``prog_boom_*`` table, opens with a SQL verb and carries SQL
+    structure (a clause keyword or a bound placeholder). "Update prog_boom_* through Boom" is prose, not SQL."""
+    if not _W5B2_TABLE.search(text):
+        return False
+    statement = _w5b2_sql_text(text)
+    return bool(_W5B2_SQL_START.match(statement) and _W5B2_SQL_STRUCTURE.search(statement))
+
+
+def _w5b2_string_text(node) -> str | None:
+    """A literal or a ``+`` concatenation of literals as one string; anything dynamic is ``None``."""
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _w5b2_string_text(node.left), _w5b2_string_text(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _w5b2_sql_candidates(tree) -> list[tuple[int, str]]:
+    """Every non-docstring string in one module that is a ``prog_boom_*`` SQL statement, adjacent literals and ``+``
+    concatenations read as the one statement Python builds from them."""
+    docstrings = _w2c_docstrings(tree)
+    parents = _w4e_parents(tree)
+    found: dict[tuple[int, str], None] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in docstrings:
+                continue
+            parent = parents.get(id(node))
+            if isinstance(parent, (ast.BinOp, ast.JoinedStr)):
+                combined = _w5b2_string_text(parent) if isinstance(parent, ast.BinOp) else " ".join(
+                    value.value for value in parent.values
+                    if isinstance(value, ast.Constant) and isinstance(value.value, str))
+                if combined is not None:
+                    continue
+            text = node.value
+        elif isinstance(node, ast.JoinedStr):
+            text = " ".join(value.value for value in node.values
+                            if isinstance(value, ast.Constant) and isinstance(value.value, str))
+            if not text:
+                continue
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            combined = _w5b2_string_text(node)
+            if combined is None:
+                continue
+            parent = parents.get(id(node))
+            if isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.Add) \
+                    and _w5b2_string_text(parent) is not None:
+                continue
+            text = combined
+        else:
+            continue
+        if _w5b2_is_sql(text):
+            found[(getattr(node, "lineno", 0), text)] = None
+    return sorted(found)
+
+
+def w5b2_boom_migrator_writes_tables(repo: Path) -> list[str]:
+    """The migrator's raw-SQL exemption is earned only by writing the three tables in its one cutover transaction.
+
+    ``boom_migrate.py`` is the one-time W4-C importer: it fsyncs the immutable blobs and then INSERTs runs/accounts
+    (through ``_insert``) and UPDATEs the program row inside one ``Store.write("prog")``. If it stops writing a table,
+    its exemption is stale and its raw SQL must move behind Boom like every other reader's."""
+    path = repo / W5B2_BOOM_SQL_MIGRATOR
+    rel = W5B2_BOOM_SQL_MIGRATOR
+    if not path.is_file():
+        return [f"{rel} missing: no file may carry the Boom raw-SQL exemption"]
+    tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    written: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            statement = _w5b2_sql_text(node.value)
+            match = re.match(
+                r"(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE)\s+(prog_boom_[A-Za-z0-9_]+)",
+                statement, re.IGNORECASE)
+            if match:
+                written.add(match.group(1))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_insert"
+              and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+              and isinstance(node.args[1].value, str)):
+            written.add(node.args[1].value)
+    return [f"{rel} no longer writes {table}: its raw-SQL exemption is stale"
+            for table in W5B2_BOOM_TABLES if table not in written]
+
+
+def w5b2_raw_boom_sql(repo: Path) -> list[str]:
+    """W5-B.2: only Boom and Room spell a raw ``prog_boom_*`` SQL statement. The migrator keeps its exemption while
+    ``w5b2_boom_migrator_writes_tables`` is empty; a stale exemption reports here as a finding."""
+    found: dict[str, None] = {}
+    stale = w5b2_boom_migrator_writes_tables(repo)
+    for path in _w4e_production_files(repo):
+        rel = path.relative_to(repo).as_posix()
+        if rel in W5B2_BOOM_SQL_OWNERS:
+            continue
+        if rel == W5B2_BOOM_SQL_MIGRATOR:
+            for finding in stale:
+                found[finding] = None
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        for line, text in _w5b2_sql_candidates(tree):
+            found[f"{rel}:{line} raw prog_boom_ SQL {text.strip()!r}"] = None
+    return sorted(found)
+
+
+def w5b2_view_run_store_rows(repo: Path) -> list[str]:
+    """W5-B.2: ``oc_view_run`` neither defines nor calls ``_store_rows``; every Boom read is Room's."""
+    path = repo / W5B2_VIEW_RUN
+    rel = W5B2_VIEW_RUN
+    if not path.is_file():
+        return []
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8", errors="replace"))):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_store_rows":
+            found.add(f"{rel}:{node.lineno} defines _store_rows")
+        elif isinstance(node, ast.Name) and node.id == "_store_rows":
+            found.add(f"{rel}:{node.lineno} calls _store_rows")
+        elif isinstance(node, ast.Attribute) and node.attr == "_store_rows":
+            found.add(f"{rel}:{node.lineno} calls _store_rows")
+        elif isinstance(node, ast.ImportFrom) and any(alias.name == "_store_rows" for alias in node.names):
+            found.add(f"{rel}:{node.lineno} imports _store_rows")
+    return sorted(found)
+
+
+def _w5b2_pass_only(body) -> bool:
+    return len(body) == 1 and isinstance(body[0], ast.Pass)
+
+
+def w5b2_view_run_storeerror_pass(repo: Path) -> list[str]:
+    """W5-B.2: the migrated-store gate read never degrades into ``except StoreError: pass``."""
+    path = repo / W5B2_VIEW_RUN
+    rel = W5B2_VIEW_RUN
+    if not path.is_file():
+        return []
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8", errors="replace"))):
+        if (isinstance(node, ast.ExceptHandler) and isinstance(node.type, ast.Name)
+                and node.type.id == "StoreError" and _w5b2_pass_only(node.body)):
+            found.add(f"{rel}:{node.lineno} swallows StoreError with pass")
+    return sorted(found)
+
+
+def _w5b2_oserror_valueerror(node) -> bool:
+    """``(OSError, ValueError)`` in either order."""
+    if not isinstance(node, ast.Tuple):
+        return False
+    names = {element.id for element in node.elts if isinstance(element, ast.Name)}
+    return {"OSError", "ValueError"} <= names
+
+
+def w5b2_account_entry_empty_body_swallow(repo: Path) -> list[str]:
+    """W5-B.2: ``_account_entry`` never turns a failed body read into an empty body; the answer fails closed."""
+    path = repo / W5B2_VIEW_RUN
+    rel = W5B2_VIEW_RUN
+    if not path.is_file():
+        return []
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8", errors="replace"))):
+        if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_account_entry"):
+            continue
+        for inner in ast.walk(node):
+            if not isinstance(inner, ast.ExceptHandler) or not _w5b2_oserror_valueerror(inner.type):
+                continue
+            for statement in inner.body:
+                if isinstance(statement, (ast.Assign, ast.AnnAssign)) \
+                        and isinstance(statement.value, ast.Constant) and statement.value.value == "":
+                    found.add(f"{rel}:{inner.lineno} swallows (OSError, ValueError) into an empty body")
+                elif isinstance(statement, ast.Return) and isinstance(statement.value, ast.Constant) \
+                        and statement.value.value == "":
+                    found.add(f"{rel}:{inner.lineno} swallows (OSError, ValueError) into an empty body")
+    return sorted(found)
+
+
+def test_w5b2_boom_sql_only_in_owners_and_earning_migrator(tmp_path):
+    """W5-B.2: raw ``prog_boom_*`` SQL lives in Boom and Room; the migrator's exemption is proven by its own writes,
+    and planted reads in ``oc_view_run.py`` and ``boom_bridge.py`` bite while prose and docstrings do not."""
+    clean = tmp_path / "clean"
+    (clean / "scripts" / "engine" / "prog").mkdir(parents=True)
+    (clean / "scripts" / "engine" / "prog" / "boom.py").write_text(
+        'QUERY = "SELECT * FROM prog_boom_accounts WHERE program_uuid = ?"\n', encoding="utf-8")
+    (clean / "scripts" / "engine" / "room.py").write_text(
+        'QUERY = "SELECT run_id FROM prog_boom_runs WHERE program_uuid = ?"\n', encoding="utf-8")
+    (clean / "scripts" / "oc_view.py").write_text(
+        '"""SELECT * FROM prog_boom_accounts is never executed here; that is Boom\'s read."""\n'
+        'HELP = "Update prog_boom_* through Boom and Room only"\n', encoding="utf-8")
+    (clean / "scripts" / "engine" / "prog" / "boom_migrate.py").write_text(
+        'def migrate(tx):\n'
+        '    _insert(tx, "prog_boom_runs", {"run_id": "r"})\n'
+        '    _insert(tx, "prog_boom_accounts", {"account_key": "a"})\n'
+        '    tx.execute("UPDATE prog_boom_programs SET last_used_at=? WHERE program_uuid=?", (1.0, "p"))\n',
+        encoding="utf-8")
+    assert w5b2_boom_migrator_writes_tables(clean) == []
+    assert w5b2_raw_boom_sql(clean) == []
+
+    planted = tmp_path / "planted"
+    (planted / "scripts").mkdir(parents=True)
+    (planted / "transcription-pane").mkdir()
+    (planted / "scripts" / "oc_view_run.py").write_text(
+        'def _runs(run_id):\n'
+        '    return store.read("SELECT * FROM prog_boom_runs WHERE run_id=?", (run_id,))\n',
+        encoding="utf-8")
+    (planted / "transcription-pane" / "boom_bridge.py").write_text(
+        'QUERY = ("SELECT account_key, is_standing FROM prog_boom_accounts "\n'
+        '         "WHERE program_uuid = ? AND record_id = ?")\n',
+        encoding="utf-8")
+    (planted / "scripts" / "oc_boom_read.py").write_text(
+        'UPDATE_SQL = "UPDATE prog_boom_accounts SET last_used_at=? WHERE program_uuid=?"\n'
+        'DELETE_SQL = "DELETE FROM prog_boom_reclaim WHERE path=?"\n'
+        'INSERT_SQL = "INSERT INTO prog_boom_operations(operation_id) VALUES (?)"\n'
+        'CREATE_SQL = "CREATE INDEX IF NOT EXISTS by_run ON prog_boom_runs(program_uuid)"\n',
+        encoding="utf-8")
+    assert w5b2_raw_boom_sql(planted) == [
+        'scripts/oc_boom_read.py:1 raw prog_boom_ SQL '
+        "'UPDATE prog_boom_accounts SET last_used_at=? WHERE program_uuid=?'",
+        'scripts/oc_boom_read.py:2 raw prog_boom_ SQL '
+        "'DELETE FROM prog_boom_reclaim WHERE path=?'",
+        'scripts/oc_boom_read.py:3 raw prog_boom_ SQL '
+        "'INSERT INTO prog_boom_operations(operation_id) VALUES (?)'",
+        'scripts/oc_boom_read.py:4 raw prog_boom_ SQL '
+        "'CREATE INDEX IF NOT EXISTS by_run ON prog_boom_runs(program_uuid)'",
+        "scripts/oc_view_run.py:2 raw prog_boom_ SQL 'SELECT * FROM prog_boom_runs WHERE run_id=?'",
+        "transcription-pane/boom_bridge.py:1 raw prog_boom_ SQL "
+        "'SELECT account_key, is_standing FROM prog_boom_accounts WHERE program_uuid = ? AND record_id = ?'",
+    ]
+
+    stale = tmp_path / "stale"
+    (stale / "scripts" / "engine" / "prog").mkdir(parents=True)
+    (stale / "scripts" / "engine" / "prog" / "boom_migrate.py").write_text(
+        'def verify(store):\n'
+        '    return store.read("SELECT * FROM prog_boom_accounts")\n',
+        encoding="utf-8")
+    stale_findings = w5b2_boom_migrator_writes_tables(stale)
+    assert len(stale_findings) == 3
+    assert any("no longer writes prog_boom_runs" in finding for finding in stale_findings)
+    assert sorted(stale_findings) == w5b2_raw_boom_sql(stale)
+
+    # The repository: Boom and Room own the SQL, the migrator still earns its exemption, and no reader holds one.
+    assert w5b2_boom_migrator_writes_tables(REPO) == []
+    assert w5b2_raw_boom_sql(REPO) == []
+
+
+def test_w5b2_view_run_no_store_rows_or_storeerror_pass(tmp_path):
+    """W5-B.2: ``oc_view_run`` defines and calls no ``_store_rows`` and never swallows ``StoreError`` with ``pass``;
+    a raising handler stays clean and the planted definition/call/except each bite."""
+    planted = tmp_path / "planted"
+    (planted / "scripts").mkdir(parents=True)
+    (planted / "scripts" / "oc_view_run.py").write_text(
+        "def _store_rows(sql, args=()):\n"
+        "    return []\n"
+        "\n"
+        "\n"
+        "def _entry(key):\n"
+        "    return _store_rows('SELECT 1', (key,))\n"
+        "\n"
+        "\n"
+        "def show_answer(run_id):\n"
+        "    try:\n"
+        "        return run_id\n"
+        "    except StoreError:\n"
+        "        pass\n",
+        encoding="utf-8")
+    assert w5b2_view_run_store_rows(planted) == [
+        "scripts/oc_view_run.py:1 defines _store_rows",
+        "scripts/oc_view_run.py:6 calls _store_rows",
+    ]
+    assert w5b2_view_run_storeerror_pass(planted) == [
+        "scripts/oc_view_run.py:12 swallows StoreError with pass"]
+
+    clean = tmp_path / "clean"
+    (clean / "scripts").mkdir(parents=True)
+    (clean / "scripts" / "oc_view_run.py").write_text(
+        "def show_answer(run_id):\n"
+        "    try:\n"
+        "        return run_id\n"
+        "    except StoreError:\n"
+        "        raise\n",
+        encoding="utf-8")
+    assert w5b2_view_run_store_rows(clean) == []
+    assert w5b2_view_run_storeerror_pass(clean) == []
+
+    # The repository: every Boom read is Room's and the gate read fails closed.
+    assert w5b2_view_run_store_rows(REPO) == []
+    assert w5b2_view_run_storeerror_pass(REPO) == []
+
+
+def test_w5b2_account_entry_never_fabricates_empty_body(tmp_path):
+    """W5-B.2: ``_account_entry`` never swallows ``(OSError, ValueError)`` into an empty body; the same tuple elsewhere
+    and a raising handler stay clean, while the live assignment and a reversed-order tuple both bite."""
+    planted = tmp_path / "planted"
+    (planted / "scripts").mkdir(parents=True)
+    (planted / "scripts" / "oc_view_run.py").write_text(
+        "def _account_entry(cache, row):\n"
+        "    try:\n"
+        "        text = cache.read_body_blob(row['body_path'], row['body_sha256'])\n"
+        "    except (OSError, ValueError):\n"
+        "        text = ''\n"
+        "    return {'text': text}\n"
+        "\n"
+        "\n"
+        "def load_json(path, default=None):\n"
+        "    try:\n"
+        "        return path\n"
+        "    except (OSError, ValueError):\n"
+        "        return default\n",
+        encoding="utf-8")
+    assert w5b2_account_entry_empty_body_swallow(planted) == [
+        "scripts/oc_view_run.py:4 swallows (OSError, ValueError) into an empty body"]
+
+    reversed_order = tmp_path / "reversed"
+    (reversed_order / "scripts").mkdir(parents=True)
+    (reversed_order / "scripts" / "oc_view_run.py").write_text(
+        "def _account_entry(cache, row):\n"
+        "    try:\n"
+        "        text = cache.read_body_blob(row['body_path'], row['body_sha256'])\n"
+        "    except (ValueError, OSError):\n"
+        "        text = ''\n"
+        "    return {'text': text}\n",
+        encoding="utf-8")
+    assert w5b2_account_entry_empty_body_swallow(reversed_order) == [
+        "scripts/oc_view_run.py:4 swallows (OSError, ValueError) into an empty body"]
+
+    clean = tmp_path / "clean"
+    (clean / "scripts").mkdir(parents=True)
+    (clean / "scripts" / "oc_view_run.py").write_text(
+        "def _account_entry(cache, row):\n"
+        "    try:\n"
+        "        text = cache.read_body_blob(row['body_path'], row['body_sha256'])\n"
+        "    except (OSError, ValueError) as error:\n"
+        "        raise BoomError('unverified body') from error\n"
+        "    return {'text': text}\n",
+        encoding="utf-8")
+    assert w5b2_account_entry_empty_body_swallow(clean) == []
+
+    # The repository: a verified body read fails closed, never as an empty account body.
+    assert w5b2_account_entry_empty_body_swallow(REPO) == []
+
+
+def w5b3_retired_mail_launcher(msg: Path) -> list[str]:
+    return [str(path.relative_to(msg)) for path in python_files(msg)
+            if "oc_usage_wake" in path.read_text(encoding="utf-8")]
+
+
+def w5b3_mail_halt_condition_gaps(units: Path) -> list[str]:
+    import configparser
+    from oc_engine import MAIL_UNITS
+    missing = []
+    for unit in MAIL_UNITS:
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        parser.read(units / unit)
+        if parser.get("Unit", "ConditionPathExists", fallback=None) != "!/var/lib/oc-tripwire/halt.lock":
+            missing.append(unit)
+    return missing
+
+
+def test_w5b3_no_retired_mail_launcher_and_planted_import_bites(tmp_path):
+    assert w5b3_retired_mail_launcher(ENGINE / "msg") == []
+    (tmp_path / "worker.py").write_text("import oc_usage_wake\noc_usage_wake._SPAWN([])\n")
+    assert w5b3_retired_mail_launcher(tmp_path) == ["worker.py"]
+
+
+def test_w5b3_no_engine_private_halt_reads_and_planted_read_bites(tmp_path):
+    assert w2c_engine_tripwire_io(ENGINE) == []
+    (tmp_path / "reader.py").write_text("from pathlib import Path\nPath('/etc/oc-tripwire/halt.lock').read_text()\n")
+    assert len(w2c_engine_tripwire_io(tmp_path)) == 1
+
+
+def test_w5b3_all_mail_units_have_pid1_halt_condition_and_removal_bites(tmp_path):
+    from oc_engine import MAIL_UNITS
+    assert w5b3_mail_halt_condition_gaps(SCRIPTS / "systemd") == []
+    for unit in MAIL_UNITS:
+        text = (SCRIPTS / "systemd" / unit).read_text()
+        (tmp_path / unit).write_text(text)
+    unit = MAIL_UNITS[0]
+    (tmp_path / unit).write_text("[Unit]\nDescription=Planted missing condition\n[Service]\nType=oneshot\n")
+    assert w5b3_mail_halt_condition_gaps(tmp_path) == [unit]
+
+
+def primary_subsession_contract_violations(repo: Path) -> list[str]:
+    """C23: enforce the schema, root isolation, cursor and static SQL in both active-reference owners."""
+    import sqlite3
+
+    found = []
+    base = repo / "scripts" / "engine"
+    source = (base / "seats" / "tenures.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    schema = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "SCHEMA" for t in node.targets))
+    try:
+        with sqlite3.connect(":memory:") as db:
+            for step in ast.literal_eval(schema):
+                for sql in step:
+                    db.execute(sql)
+            indexes = dict(db.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='seats_tenures'"))
+            if "seats_tenures_open" in indexes:
+                found.append("schema: legacy open index survives")
+            single = indexes.get("seats_tenures_open_single") or ""
+            if not all(part in single for part in ("UNIQUE INDEX", "scope != ''", "role != 'primary'",
+                                                   "sub_ordinal = ''", "state = 'open'")):
+                found.append("schema: primary sub-session open-single predicate missing")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_meta'").fetchone():
+                found.append("schema: seats_meta missing")
+    except (sqlite3.Error, ValueError) as error:
+        found.append(f"schema: migration failed: {error}")
+    room_source = (base / "room.py").read_text(encoding="utf-8")
+    room_tree = ast.parse(room_source)
+    room = next(n for n in room_tree.body if isinstance(n, ast.ClassDef) and n.name == "Room")
+    methods = {n.name: n for n in room.body if isinstance(n, ast.FunctionDef)}
+    for path in (base / "seats" / "handover.py", base / "seats" / "address.py", base / "room.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.search(
+                    r"ORDER\s+BY\s+sub_ordinal\s+DESC\s+LIMIT\s+1", node.value, re.I):
+                found.append(f"{path.name}: root-selecting sub-ordinal order")
+    for method in ("_standing_holder", "holds"):
+        calls = [n for n in ast.walk(methods[method]) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Attribute) and n.func.attr == "_standing"]
+        if not calls or any(not any(k.arg == "root_only" for k in c.keywords) for c in calls):
+            found.append(f"Room.{method}: root-only filter missing")
+    me = ast.get_source_segment(room_source, methods["me"])
+    if 'r.get("sub_ordinal")' not in me or '== ""' not in me:
+        found.append("Room.me: root-only filter missing")
+    tenure = methods["tenures"]
+    reads = [n for n in ast.walk(tenure) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+             and n.func.attr == "_read_seats_tenures"]
+    if len(reads) != 2 or any(not any(k.arg == "order_open_first" and isinstance(k.value, ast.Constant)
+                                     and k.value.value is False for k in call.keywords) for call in reads):
+        found.append("Room.tenures: holder-first order breaks the cursor")
+    text = ast.get_source_segment(room_source, tenure)
+    if ('(int(r.get("number") or 0), str(r.get("sub_ordinal") or "")) < floor' not in text
+            or '[items[-1]["number"], items[-1]["sub_ordinal"]]' not in text):
+        found.append("Room.tenures: composite cursor missing")
+    active_queries = [("Room.active_session_references", methods.get("active_session_references"))]
+    references = base / "meta" / "references.py"
+    if not references.is_file():
+        found.append("meta/references.py: active-reference file missing")
+    else:
+        reference_tree = ast.parse(references.read_text(encoding="utf-8"))
+        active_queries.append(("read_active_session_references", next(
+            (n for n in reference_tree.body if isinstance(n, ast.FunctionDef)
+             and n.name == "read_active_session_references"), None)))
+    for name, active in active_queries:
+        if active is None:
+            found.append(f"{name}: query missing")
+            continue
+        for node in ast.walk(active):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.search(
+                    r"PRAGMA\s+(?:table_info|table_xinfo)", node.value, re.I):
+                found.append(f"{name}: runtime schema probing")
+    return found
+
+
+def test_primary_subsession_tenures_and_cursor(tmp_path):
+    """C23: the real tree passes and each independently planted contract violation fails loudly."""
+    import shutil
+
+    assert primary_subsession_contract_violations(REPO) == []
+    sample = tmp_path / "sample"
+    files = ("scripts/engine/seats/tenures.py", "scripts/engine/seats/handover.py",
+             "scripts/engine/seats/address.py", "scripts/engine/room.py", "scripts/engine/meta/references.py")
+    for relative in files:
+        target = sample / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / relative, target)
+    mutations = (
+        (files[0], "CREATE UNIQUE INDEX seats_tenures_open_single", "CREATE UNIQUE INDEX seats_tenures_open",
+         "legacy open index"),
+        (files[0], "CREATE TABLE IF NOT EXISTS seats_meta", "CREATE TABLE IF NOT EXISTS seats_wrong_meta",
+         "seats_meta missing"),
+        (files[0], "OR sub_ordinal = '')", "OR sub_ordinal != '')", "open-single predicate"),
+        (files[1], '"AND sub_ordinal=\'\'", (role, tenure.successor_of)',
+         '"ORDER BY sub_ordinal DESC LIMIT 1", (role, tenure.successor_of)', "root-selecting"),
+        (files[3], "order_open_first=False", "order_open_first=True", "holder-first"),
+        (files[3], '(int(r.get("number") or 0), str(r.get("sub_ordinal") or "")) < floor',
+         '(int(r.get("number") or 0), "") < floor', "composite cursor"),
+        (files[3], "root_only=(role == \"primary\")", "ignored=(role == \"primary\")", "root-only"),
+        (files[3], 'and (r.get("role") != "primary" or (r.get("sub_ordinal") or "") == "")',
+         'and r.get("role") != "primary"', "Room.me"),
+        (files[4], 'for row in snapshot.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = \'open\'")',
+         'for row in snapshot.read("PRAGMA table_info(meta_legs)")', "read_active_session_references: runtime schema probing"),
+        (files[4], 'for row in snapshot.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = \'open\'")',
+         'for row in snapshot.read("PRAGMA table_xinfo(meta_legs)")', "read_active_session_references: runtime schema probing"),
+        (files[4], 'for row in snapshot.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = \'open\'")',
+         'for row in snapshot.read("pragma TABLE_XINFO(meta_legs)")', "read_active_session_references: runtime schema probing"),
+        (files[4], "def read_active_session_references(", "def missing_active_session_references(",
+         "read_active_session_references: query missing"),
+        (files[3], "def active_session_references(self) -> dict:",
+         'def active_session_references(self) -> dict:\n        self.store.read("pragma TABLE_INFO(meta_legs)")',
+         "Room.active_session_references: runtime schema probing"),
+        (files[3], "def active_session_references(self) -> dict:",
+         'def active_session_references(self) -> dict:\n        self.store.read("pragma TABLE_XINFO(meta_legs)")',
+         "Room.active_session_references: runtime schema probing"),
+    )
+    for relative, old, new, expected in mutations:
+        path = sample / relative
+        original = path.read_text(encoding="utf-8")
+        assert old in original, f"Planting anchor moved: {old}"
+        path.write_text(original.replace(old, new, 1), encoding="utf-8")
+        hits = primary_subsession_contract_violations(sample)
+        assert any(expected in hit for hit in hits), (expected, hits)
+        path.write_text(original, encoding="utf-8")
+    references = sample / files[4]
+    references.unlink()
+    hits = primary_subsession_contract_violations(sample)
+    assert "meta/references.py: active-reference file missing" in hits, hits

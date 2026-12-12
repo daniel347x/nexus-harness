@@ -519,14 +519,18 @@ def _paused_reason(card, pause) -> str:
 #   id=program-cards@pauses,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Program Core's pause for each of these programs it reads paused (U03 2UPBBM §5.4, the card rule's one source of pause=): one read of its index (overview(): every program's status), then program(p).pause for the paused ones only, never a fresh read, never the root note. cores=None reads every program and an optional now is accepted for a one-snapshot caller. → {core: pause} (since, by, via, why, ref, underlying; epoch seconds); Program Core unreadable → {} (no pause shown, never a guess; a pause written since the keeper's last pass shows at its next).,
+#   comment=Program Core's pause for each of these programs it reads paused (U03 2UPBBM §5.4, the card rule's one source of pause=): the App passes the App Room Hub's published snapshot and the pauses come from its RAM pauses_by_program projection (the builder's published pauses map is read the same way) with zero oc_meta.open_meta() or engine reader opens; without a snapshot one read of Program Core's index (overview(): every program's status), then program(p).pause for the paused ones only, never a fresh read, never the root note. → {core: pause} (since, by, via, why, ref, underlying; epoch seconds); Program Core unreadable → {} (no pause shown, never a guess; a pause written since the keeper's last pass shows at its next).,
 # ]
-def pauses(cores=None, *, meta=None, now=None) -> dict:
-    """{core: Program Core's pause} for each of ``cores`` whose status Program Core's index reads ``paused`` (an
-    in-force pause, with its ``underlying`` status), from ``meta`` (default: ``oc_meta.open_meta()``, the live store
-    read-only). ``cores=None`` reads every program; none asked, none read. Many programs at once, as [ap:2UPBBM] §5.4
-    says: ``overview()`` for their statuses, then ``program(p)`` for the paused. Program Core unreadable → {}. ``now``
-    is accepted for a caller reading one snapshot (the typed pause/until exits are evaluated by Program Core's clock)."""
+def pauses(cores=None, *, meta=None, snapshot=None, now=None) -> dict:
+    """{core: Program Core's pause} for each of ``cores`` whose pause is in force, never one guessed.
+
+    ``snapshot`` is the App Room Hub's published snapshot (or the cards builder's publication): the App reads its
+    frozen RAM ``pauses_by_program`` projection — the same canonical Room pause, built once per Hub lap — and never
+    opens ``oc_meta.open_meta()`` or a store reader. A CLI call without a snapshot reads Program Core's index through
+    ``meta`` (default: ``oc_meta.open_meta()``, the live store read-only) as before; none asked, none read. Many
+    programs at once, as [ap:2UPBBM] §5.4 says: ``overview()`` for their statuses, then ``program(p)`` for the
+    paused. ``cores=None`` reads every program; ``now`` preserves the caller's snapshot clock.
+    Program Core unreadable → {}."""
     def core(handle):
         try:
             return core_of(handle)
@@ -535,6 +539,18 @@ def pauses(cores=None, *, meta=None, now=None) -> dict:
     wanted = None if cores is None else {c for c in map(core, cores or ()) if c}
     if cores is not None and not wanted:
         return {}
+    if snapshot is not None:
+        source = getattr(snapshot, 'pauses_by_program', None)
+        if not hasattr(source, 'items'):
+            source = getattr(snapshot, 'pauses', None)
+        if not hasattr(source, 'items'):
+            return {}
+        found = {}
+        for handle, pause in source.items():
+            identity = core(handle)
+            if (wanted is None or identity in wanted) and hasattr(pause, 'items') and pause.get('in_force'):
+                found[identity] = {key: value for key, value in pause.items()}
+        return found
     try:
         if meta is None:
             import oc_meta
@@ -558,11 +574,13 @@ def pauses(cores=None, *, meta=None, now=None) -> dict:
 #   id=program-cards@surface_group,
 #   slice_labels=opc-basic,opc-pane,opc-programs,
 #   kind=ast,
-#   comment=One action-group projection for Room program status and card obligations; paused needs_you and unjudged stay distinct from forgettable while unknown work never becomes finished.,
+#   comment=One string action-group projection for Room status and card obligations: idle unfulfilled seal requests need attention while scheduled and bare waiting remain running; paused and unjudged stay distinct from forgettable.,
 # ]
-def surface_group(status, *, card=None, owed=None, unjudged=False) -> str:
+def surface_group(status, *, card=None, owed=None, unjudged=False, lifecycle=None, scheduled_wait=None) -> str:
     """Project a canonical status, preserving obligations and unknown judgment."""
     if isinstance(status, dict):
+        lifecycle = status.get("lifecycle") if lifecycle is None else lifecycle
+        scheduled_wait = status.get("scheduled_wait") if scheduled_wait is None else scheduled_wait
         if status.get("paused"):
             return "paused"
         status = status.get("status")
@@ -576,6 +594,9 @@ def surface_group(status, *, card=None, owed=None, unjudged=False) -> str:
         return "unjudged"
     if status == "running":
         return "running"
+    if status == "waiting":
+        asked = (lifecycle or {}).get("seal_requested")
+        return "needs_you" if isinstance(asked, dict) and not asked.get("fulfilled") else "running"
     if status in ("forgettable", "finished", "done", "sealed"):
         return "forgettable"
     return "unjudged"
@@ -585,7 +606,7 @@ def surface_group(status, *, card=None, owed=None, unjudged=False) -> str:
 #   id=program-cards@group,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The sole five-group rule, reading Program Core's one reading (R8 e of R8L9XH): the lifecycle (engine.meta.rules.lifecycle: the seal's outcome and the card's typed seal request), its pause (pause=, every caller passing meta.program(p).pause, U03 2UPBBM §6.8) and the card's current Result (rules.result_now). A stopped seal is Dan's answer (forgettable unless kept); a pause in force is the group Paused (reason paused since …, with a halted card's question), outranking halt/Owed/Keep/done but never a stopped or completed seal; a completed seal ends the liveness questions (no stuck, no superseded or missing Result read as running), while halt/Owed/Keep still outrank it; otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank a current running Result and unjudged fallbacks; a done card owing nothing whose seal request no seal has fulfilled reads forgettable · done; seal requested (the Manager's act, not Dan's obligation); a current running Result is progress not a stop and keeps the quiet-grace stuck check, and liveness never overrides a current done/halted verdict.,
+#   comment=The sole five-group card rule over canonical lifecycle, pause and current Result. An idle unfulfilled seal request without a current Result needs attention before the quiet fallback, respecting Owed and Keep; genuinely live turns do not take that branch. Terminal done with nothing owed stays forgettable even while its seal request waits.,
 # ]
 def group(card, *, live, quiet_since, sealed, mark, pause=None) -> tuple[str, str]:
     """Return (stable group key, reason); quiet_since is epoch seconds or None.
@@ -638,6 +659,13 @@ def group(card, *, live, quiet_since, sealed, mark, pause=None) -> tuple[str, st
                            and not (resumed and resumed > (seen.get('at') or 0)))
     now = _current(card)                             # None: no Result, or one a later resume superseded
     superseded = bool(result) and now is None
+    asked = life.get('seal_requested')
+    if not sealed and live is not True and now is None and isinstance(asked, dict) and not asked.get('fulfilled'):
+        if (card.get('owed') or {}).get('items'):
+            return 'needs_you', 'owed'
+        if mark == 'keep':
+            return 'needs_you', 'kept'
+        return 'needs_you', 'seal requested · awaiting seal'
     if not sealed and ((result is None and not done_without_result) or superseded):
         if live is False and quiet_since is not None and time.time() - quiet_since >= QUIET_GRACE:
             return 'needs_you', 'stuck'
@@ -689,7 +717,7 @@ async def _terrain(wf, root):
     return answer['root'], answer.get('children') or []
 
 
-def _state(root, *, room=None):
+def _state(root, *, room=None, room_evidence=None):
     from oc_common import extract_yaml_block
     # Some cached root notes store their YAML with HTML-escaped quotes (&quot;).
     note = html.unescape(root.get('note') or '')
@@ -699,7 +727,9 @@ def _state(root, *, room=None):
         # A named program's kind is Room's alone: an unknown or unreadable Room is never re-read from the note,
         # so a promoted full program cannot be taken for a quick one by its historical policy fence.
         try:
-            if room is None:
+            if room_evidence is not None:
+                kind = (room_evidence.programs_by_handle.get(f"[ap:{match.group(1)}]") or {}).get("kind")
+            elif room is None:
                 from engine.room import Room
                 opened = Room.open()
                 try:
@@ -863,7 +893,7 @@ def _ending(value, what):
 #   id=program-cards@ProgramCards,
 #   slice_labels=opc-basic,opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=One per-program projection over the rebuildable Workflowy cache (program-cards/CORE.json) and the engine's prog_records: every local-only section (stop · waits · milestones · resumed_at/resumed_how) is read and written there through ProgRecords and merged on load/all, so deleting the cache loses none of them, and an unmigrated store fails closed ProgNotMigrated. write/sync hold the WSL lock only around Workflowy read/edit/sync and the stripped cache publish; the local writers take no program flock. A bound Conductor's Room hold is checked before local or Workflowy writes, including a new root's card; preserve strict previous-card reads, verified atomic publication and cache-only healing. Cheap display reads never persist a view; no polling or private liveness verdict.,
+#   comment=One per-program projection over the rebuildable Workflowy cache (program-cards/CORE.json) and the engine's prog_records: every local-only section (stop · waits · milestones · resumed_at/resumed_how) is read and written there through ProgRecords and merged on load/all, so deleting the cache loses none of them, and an unmigrated store fails closed ProgNotMigrated. write/sync hold the WSL lock only around Workflowy read/edit/sync and the stripped cache publish; the local writers take no program flock. load/all accept the App Room Hub lap's already-open read-only Store so the App shares that one connection and never opens a second reader. A bound Conductor's Room hold is checked before local or Workflowy writes, including a new root's card; preserve strict previous-card reads, verified atomic publication and cache-only healing. Cheap display reads never persist a view; no polling or private liveness verdict.,
 # ]
 class ProgramCards:
     """Shared store. wf has the existing async call/read_note client interface.
@@ -885,13 +915,26 @@ class ProgramCards:
         self._cache = {}
         self._cache_lock = threading.Lock()
 
-    def _require_hold(self, core):
+    def _require_hold(self, core, *, room_evidence=None):
         """Use the shared caller-bound fence before local or Workflowy writes, including a new root's card."""
-        from conductor_fence import require_conductor_hold
+        from conductor_fence import require_conductor_hold, conductor_program
         from engine.meta import calling_session
         if not calling_session():
             return  # Dan's CLI has no Conductor session to fence.
-        require_conductor_hold()
+        if room_evidence is None:
+            require_conductor_hold()
+            return
+        caller = room_evidence.sessions_by_id.get(calling_session()) or {}
+        bound = conductor_program(dict(caller), caller.get("role"), caller.get("program"))
+        if bound is None and ({caller.get("role"), caller.get("lifetime_class"), caller.get("kind")}
+                              & {"conductor", "conductor_fork"}):
+            bound = caller.get("program")
+        if bound is not None:
+            from app_room_hub import get_hub
+            refusal = get_hub().conductor_hold_refusal(bound, calling_session())
+            if refusal is not None:
+                print(refusal, file=sys.stderr)
+                raise SystemExit(5)
 
     def _path(self, core):
         return self.folder / f'{core_of(core)}.json'
@@ -926,15 +969,17 @@ class ProgramCards:
         finally:
             os.close(fd)
 
-    def load(self, root, *, strict=False):
+    def load(self, root, *, strict=False, store=None):
         """Return display_card, or strict raw parts for preservation; I/O failures propagate strictly.
 
         The rebuildable Workflowy cache is merged with prog_records' local-only sections, so the answer is the whole
         card record: deleting program-cards/CORE.json loses none of them. An unmigrated store fails closed
-        (ProgNotMigrated) — never an empty section and never a JSON fallback.
+        (ProgNotMigrated) — never an empty section and never a JSON fallback. ``store`` is the caller's already-open
+        read-only engine Store (the App Room Hub's one lap connection): the local sections are read on it and no
+        second reader is opened; without it this call opens and closes its own ``Store.reader()``.
         """
         core = core_of(root)
-        local = self._local_sections(core)
+        local = self._local_sections(core, store=store)
         raw = self._read_raw(core, strict=strict)
         if raw is None:
             return None
@@ -948,9 +993,14 @@ class ProgramCards:
         from engine.store import Store
         return Store, ProgRecords
 
-    def _local_sections(self, core):
-        """The card record's local-only sections, read strictly from prog_records (fails closed before the cutover)."""
+    def _local_sections(self, core, *, store=None):
+        """The card record's local-only sections, read strictly from prog_records (fails closed before the cutover).
+
+        On the App Room Hub's lap the caller supplies that lap's one read-only Store, so the card read never opens a
+        reader of its own; a CLI call without a store reads through ``Store.reader()`` as before."""
         Store, ProgRecords = self._store()
+        if store is not None:
+            return ProgRecords.card_locals(store, f'[ap:{core_of(core)}]')
         with Store.reader() as reader:
             return ProgRecords.card_locals(reader, f'[ap:{core_of(core)}]')
 
@@ -990,18 +1040,23 @@ class ProgramCards:
             card = self._cache[path][1]
         return {key: deepcopy(value) for key, value in card.items() if key not in _LOCAL_KEYS}
 
-    def all(self, cores=None):
+    def all(self, cores=None, *, store=None):
         """Local only; callers normally select their program stars first.
 
         One read of prog_records for every asked program, then each rebuildable cache file; a program with no cache
-        file stays absent exactly as before, and an unmigrated store fails closed before any file is read.
+        file stays absent exactly as before, and an unmigrated store fails closed before any file is read. ``store``
+        is the App Room Hub's already-open read-only engine Store: the batch of local sections is read on that one
+        connection (never a second reader); without it this call opens and closes its own ``Store.reader()``.
         """
         if cores is None:
             cores = [p.stem for p in self.folder.glob('*.json') if re.fullmatch(r'[A-Z0-9]{6}\.json', p.name)]
         Store, ProgRecords = self._store()
         handles = [f'[ap:{core_of(core)}]' for core in cores]
-        with Store.reader() as reader:
-            batch = ProgRecords.card_locals_many(reader, handles)
+        if store is not None:
+            batch = ProgRecords.card_locals_many(store, handles)
+        else:
+            with Store.reader() as reader:
+                batch = ProgRecords.card_locals_many(reader, handles)
         found = {}
         for core, handle in zip(cores, handles):
             raw = self._read_raw(core)
@@ -1009,14 +1064,15 @@ class ProgramCards:
                 found[core_of(core)] = display_card({**raw, **batch.get(handle, {})})
         return found
 
-    def _save(self, card):
+    def _save(self, card, *, local_sections=None):
         """Publish the rebuildable cache without any local-only section; return the same display view as load."""
         payload = {key: value for key, value in card.items() if key not in _LOCAL_KEYS}
         path = self._path(payload['core'])
         mark_files.publish(path, (json.dumps(payload, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
         with self._cache_lock:
             self._cache.pop(path, None)
-        return display_card({**payload, **self._written_locals(payload['core'])})
+        local = self._written_locals(payload['core']) if local_sections is None else local_sections
+        return display_card({**payload, **local})
 
     @contextmanager
     def _local_write(self):
@@ -1036,9 +1092,9 @@ class ProgramCards:
         """The card record after a local write: the rebuildable cache merged with the fresh prog_records sections."""
         return display_card({**raw, **self._written_locals(core)})
 
-    def _project(self, root, card, parts, previous, source, kind=None, *, room=None):
+    def _project(self, root, card, parts, previous, source, kind=None, *, room=None, room_evidence=None):
         core = _identity(root)
-        observed_kind, state = _state(root, room=room)
+        observed_kind, state = _state(root, room=room, room_evidence=room_evidence)
 
         return {'schemaVersion': SCHEMA_VERSION, 'core': core, 'root': f'[ap:{core}]',
                 'card': card['id'], 'title': program_title(root['name']), 'kind': kind or observed_kind,
@@ -1194,9 +1250,9 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.sync,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Verify a bound Conductor's Room hold before local healing; then retain part precision under the program flock, publishing the rebuildable cache with no local-only section (prog_records owns them and load merges them back). Never replace newer card data with older data or persist derived Progress.,
+    #   comment=Heal the rebuildable Workflowy card cache under the existing program flock, preserving raw part precision and newer local data. App fresh reads inject Hub evidence for prior locals and program kind, use the Hub's named hold check for known Conductors, and never open an engine reader or retain a writable Store; CLI sync keeps its existing read path.,
     # ]
-    async def sync(self, wf, root, *, source='sync'):
+    async def sync(self, wf, root, *, source='sync', room_evidence=None):
         """No Workflowy writes. source='fresh' for a single-card popup read.
 
         The pane/CLI owns the read's observer deadline/fail-soft presentation.
@@ -1208,10 +1264,17 @@ class ProgramCards:
         if source not in ('sync', 'fresh'):
             raise ValueError('sync source must be sync or fresh')
         core = await _root_core(wf, root)
-        self._require_hold(core)
+        self._require_hold(core, room_evidence=room_evidence)
         async with self._async_locked(core):
             identity, children = await _terrain(wf, f'[ap:{core}]')
-            previous = self.load(core, strict=True)
+            if room_evidence is None:
+                previous = self.load(core, strict=True)
+                local = None
+            else:
+                prior = room_evidence.cards_by_program.get(core) or {}
+                local = {key: prior[key] for key in _LOCAL_KEYS if key in prior}
+                raw = self._read_raw(core, strict=True)
+                previous = {**raw, **local} if raw is not None else None
             found = find_card(children, warn=self.warn)
             if found is None:
                 return display_card(previous)
@@ -1221,7 +1284,8 @@ class ProgramCards:
                 return display_card(previous)
             parts = _retain_precision(parse_note(found.get('note') or ''), previous, modified, children=children)
             return self._save(self._project(identity, found, parts, previous, source,
-                                            room=getattr(wf, '_state_room', None)))
+                                            room=getattr(wf, '_state_room', None),
+                                            room_evidence=room_evidence), local_sections=local)
 
     # @beacon[
     #   id=program-cards@ProgramCards.resume,

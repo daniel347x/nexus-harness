@@ -7,11 +7,14 @@ const vm = require('node:vm');
 const { messageEvents, streamResponse, contentText } = require('./pane-fixture.cjs');
 const defaults = fs.readFileSync(path.join(__dirname, '../static/refine-defaults.js'), 'utf8');
 const source = fs.readFileSync(path.join(__dirname, '../static/refine-core.js'), 'utf8');
+const resolver = fs.readFileSync(path.join(__dirname, '../static/refine-settings.js'), 'utf8');
+const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, '../../config/models.json'), 'utf8'));
 const goodAnthropic = text => ({ stop_reason: 'end_turn', content: [{ type: 'text', text }] });
 const goodJSON = text => ({ choices: [{ finish_reason: 'stop', message: { content: text } }], usage: { cost: .012 } });
 function standalone() {
   const ctx = { TextEncoder, TextDecoder, AbortController, DOMException };
-  vm.createContext(ctx); vm.runInContext(defaults + '\n' + source, ctx);
+  vm.createContext(ctx); vm.runInContext(defaults + '\n' + source + '\n' + resolver, ctx);
+  ctx.opcModelDescriptors.hydrate({ schema_version: 1, models: catalog });
   const parts = vm.runInContext('({system:REFINE_DEFAULT_SYSTEM_PROMPT,context:REFINE_DEFAULT_CONTEXT_PREAMBLE,transcription:REFINE_DEFAULT_TRANSCRIPTION_PREAMBLE,finalfence:REFINE_DEFAULT_FINAL_FENCE})', ctx);
   return { ctx, core: ctx.opcRefineCore, parts };
 }

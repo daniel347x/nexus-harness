@@ -28,7 +28,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import re
 import signal
 import subprocess
 import threading
@@ -38,9 +37,8 @@ from types import MappingProxyType
 from claude_headless.accounts import account_environment, capture_selection, login_health, transition_lock
 from claude_headless.annual_enrollment import AnnualCredentialUnavailable, capture_launch_credential
 from claude_headless.launch import CLI, _with_annual_token, _without_annual_overrides, sanitize_environment
+import model_catalog  # the one models catalog: no model or effort list lives here
 
-MODEL = re.compile(r'claude-(?:opus|sonnet|haiku|fable)-[0-9]+(?:-[0-9]+)*')
-EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 TIME_LIMIT = 300            # seconds for the whole call
 SYSTEM_LIMIT = 64 * 1024    # UTF-8 bytes; the system prompt is one argv string (Linux caps one at 128 KiB)
 BODY_LIMIT = 8 * 1024 * 1024
@@ -57,9 +55,9 @@ class WriterError(Exception):
 
 # @beacon[
 #   id=note-writer@parse_choice,
-#   slice_labels=opc-pane,opc-boom,
+#   slice_labels=opc-pane,opc-boom,opc-agents-prompts,
 #   kind=ast,
-#   comment=Parse every sealed caller's shared Claude or crunch-enabled OpenCode model and effort grammar; preserve legacy levels and reject conflicting embedded effort without inventing a second writer selection rule.,
+#   comment=Parse every sealed caller's shared Claude (validated against the one config/models.json catalog's Claude id pattern and canonical efforts) or crunch-enabled OpenCode model and effort grammar; preserve legacy levels and reject conflicting embedded effort without inventing a second writer selection rule.,
 # ]
 def parse_choice(value, default_effort='high'):
     """The sealed writer's model grammar; the public OpenCode stopgap is crunch-gated."""
@@ -79,10 +77,11 @@ def parse_choice(value, default_effort='high'):
             raise ValueError('model thinking conflicts with the supplied level')
         effort = embedded or effort
         model = f"{ref['providerID']}/{ref['id']}"
-    elif not MODEL.fullmatch(model):
+    elif not model_catalog.is_valid_claude_max_model(model, allow_family_alias=False):
         raise ValueError('use a Claude model id or an enabled provider/model reference')
-    if effort not in EFFORTS:
-        raise ValueError('thinking must be one of ' + ', '.join(EFFORTS))
+    efforts = model_catalog.canonical_efforts()
+    if effort not in efforts:
+        raise ValueError('thinking must be one of ' + ', '.join(efforts))
     return model, effort
 
 
@@ -273,13 +272,14 @@ def _parse_writer_result(text):
 #   id=opc-pane@note_writer.write,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Dispatch through the captured Claude print route or the crunch-gated public OpenCode stateless text route. The latter combines instructions and material without tools MCP or session history and reports unavailable usage and cancellation honestly; never substitute a tool-enabled turn. Every refusal carries a stable WriterError.detail_code beside its HTTP code and status.,
+#   comment=Validates efforts and Claude reply model ids through the shared models catalog, then dispatches through the captured Claude print route or crunch-gated public OpenCode stateless text route. The latter has no tools MCP or session history and reports usage and cancellation honestly; never substitute a tool-enabled turn. Cold-404 replay and stable WriterError.detail_code remain unchanged.,
 # ]
 def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None, workdir=None, select=None,
           gate=None, base_env=None, clock=time.monotonic, route=None):
     """Run on the selected route and return truthful route evidence or a safe WriterError."""
-    if effort not in EFFORTS:
-        raise WriterError(400, 'schema', 'thinking must be one of ' + ', '.join(EFFORTS), detail_code='writer_invalid_request')
+    efforts = model_catalog.canonical_efforts()
+    if effort not in efforts:
+        raise WriterError(400, 'schema', 'thinking must be one of ' + ', '.join(efforts), detail_code='writer_invalid_request')
     try:
         model, effort = parse_choice(f'{model}:{effort}')
     except (ValueError, TypeError):
@@ -415,7 +415,8 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None,
         raise WriterError(502, 'claude', 'Claude answered with no text', detail_code='claude_empty_text')
     usage = result.get('usage') if isinstance(result.get('usage'), dict) else {}
     actual_model = init.get('model')
-    reply = {'text': text, 'model': actual_model if isinstance(actual_model, str) and MODEL.fullmatch(actual_model) else model,
+    actual_valid = isinstance(actual_model, str) and model_catalog.is_valid_claude_max_model(actual_model)
+    reply = {'text': text, 'model': actual_model if actual_valid else model,
              'effort': effort, 'account': account.get('label'),
              'seconds': round(clock() - started, 1),
              'durationMs': result['duration_ms'] if type(result.get('duration_ms')) is int else None,

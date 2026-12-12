@@ -997,14 +997,14 @@ def test_any_model_outside_the_neon_effort_levels_stays_unknown(model):
 def test_every_level_a_neon_seat_can_be_started_at_is_a_known_model():
     """CF-27 was two launch definitions and this list drifting apart: each (model, effort) the native quick
     registry or the Manager App's New Manager form can start must be a name the transcript will report."""
-    repo = Path(__file__).resolve().parent.parent
-    registry = json.loads((repo / "config" / "native-quick-workers.json").read_text())
-    startable = {(entry["model"], entry["effort"]) for entry in registry.values()
-                 if entry.get("backend") == "antigravity"}
-    sys.path.append(str(repo / "transcription-pane"))
-    import claude_launch
-    startable |= {(model, effort) for model in claude_launch.AGY_MODELS for effort in claude_launch.AGY_EFFORTS}
-    unknown = {f"{model}-{effort}" for model, effort in startable} - neon.MODELS
+    import agent_catalog
+    import model_catalog
+    startable = {(spec.model.removeprefix("antigravity/"), spec.effort)
+                 for spec in agent_catalog.antigravity_agents()}
+    models = model_catalog.antigravity_models()
+    startable |= {(model, effort) for model, spec in models.items() for effort in spec["efforts"]}
+    unknown = {models[model]["transcript_model_format"].format(model=model, effort=effort)
+               for model, effort in startable} - model_catalog.neon_transcript_models()
     assert not unknown, f"Neon can be started at a level the usage accounting does not know: {sorted(unknown)}"
     assert startable  # the guard reads real definitions, never an empty set
 

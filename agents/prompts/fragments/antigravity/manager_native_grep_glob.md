@@ -1,0 +1,1 @@
+Use the native file and search tools actually advertised by Antigravity. For mapped code, the Slice Catalog and `beacon.snippet` remain first. A shell search is aimed at one named folder, under an explicit timeout, never a whole-tree search from a repository root or above. Do not assume OpenCode grep/glob parameters or Claude Code Grep/Glob tools exist here.

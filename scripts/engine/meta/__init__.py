@@ -247,10 +247,10 @@ def _scheduled_wait(card_locals: Mapping[str, Any] | None, now: float) -> dict[s
 #   id=engine-meta@program_data,
 #   slice_labels=opc-program-core,opc-engine,
 #   kind=ast,
-#   comment=The one canonical program dict Room's detail and listing answers and meta_program_summaries' summary_json share: program, name, kind, status, version, paused, holder, lifecycle, pause, turn_live, quiet_since, active_sessions and open_legs as wire lists, counts and problems, plus scheduled_wait only when the view projected one; never the volatile as_of.,
+#   comment=The canonical program dict shared by Room detail, listings and meta_program_summaries v2: execution facts, canonical status and display-only card_summary, with scheduled_wait when present. Summary text participates in the semantic hash and program.changed; volatile as_of never does.,
 # ]
 def program_data(view: "ProgramView") -> dict[str, Any]:
-    """Present one canonical ProgramView identically in a detail answer, a listing and a materialized summary."""
+    """Present canonical execution and card_summary identically in detail, listing and summary-v2 answers."""
     reading = rules.acting_conductor(view)
     latest = max((t for t in view.tenures if t.get("session")),
                  key=lambda t: (t.get("tenure_state") == "open", int(t.get("number") or 0),
@@ -275,6 +275,7 @@ def program_data(view: "ProgramView") -> dict[str, Any]:
             "lifecycle": dict(view.lifecycle) if isinstance(view.lifecycle, dict) else {},
             "pause": dict(view.pause) if isinstance(view.pause, dict) else {},
             "turn_live": view.turn_live, "quiet_since": view.quiet_since,
+            "card_summary": dict(view.card_summary) if isinstance(view.card_summary, Mapping) else None,
             "active_sessions": list(view.active_sessions), "open_legs": [asdict(leg) for leg in view.running],
             "problems": list(view.problems),
             "counts": {"sessions": len(view.members), "tenures": len(view.tenures),
@@ -360,7 +361,8 @@ class Meta:
     @property
     def feeds(self) -> dict:
         if self._feeds is None:
-            self._feeds = _feeds.production()
+            self._feeds = (_feeds.production(store=self.store) if getattr(self.store, "read_only", False)
+                           else _feeds.production())
         return self._feeds
 
     # ================================================================== the step (the keeper's, §6)
@@ -369,7 +371,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,opc-host-callers,opc-program-core,opc-data-map,
     #   kind=ast,
-    #   comment=Keeper-only lifecycle projection: drain bounded schema-6 and failed-launch reclassification passes from stored cards before feeds. Commit changed OpenCode rows before host reads, then Claude and Neon plus records; unchanged quiet rows retain provenance and completed migrations perform no further writes. Tenures are read from seats_tenures and never written here; journal-changed roots plus a bounded round-robin slice of active unsealed open-tenure roots are recorded in last_mirror_observations for the Keeper's P8 mirror (never sealed, archived, ended, or finished history). W4-E: at the end of Part B's one meta transaction it incrementally materializes meta_program_summaries from this pass's changed sets, cross-module prog and tenure events, due boundaries and the semantic coverage fingerprint, reusing one seals probe with zero churn on idle heartbeats and re-probing it once inside that transaction only when a prog.sealed or prog.reopened event landed after the probe.,
+    #   comment=Keeper-only lifecycle projection: drain bounded schema-6 and failed-launch reclassification passes from stored cards before feeds. Commit changed OpenCode rows before host reads, then Claude and Neon plus records; unchanged quiet rows retain provenance and completed migrations perform no further writes. Tenures are read from seats_tenures and never written here; journal-changed roots plus a bounded round-robin slice of active unsealed open-tenure roots are recorded in last_mirror_observations for the Keeper's P8 mirror (never sealed, archived, ended, or finished history). Part B refreshes legacy card readings once for summary schema v2 and refreshes prog.card_changed/prog.owed_changed before committing programs and incrementally materializing meta_program_summaries in the same transaction, reusing one seals probe with zero churn on idle heartbeats and re-probing it once only when a prog.sealed or prog.reopened event landed after the probe.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """Read feeds once, in two ``meta`` transactions (P3 [ap:Y1I5DT] E1.2): A, the OpenCode feed's sessions,
@@ -383,6 +385,7 @@ class Meta:
         births. An unreadable fact leaves inference and every other feed running.
         Birth ancestry uses this instance's file-checked snapshot cache unless a
         snapshot callable was injected; that callable is still read on each pass.
+        Part B refreshes legacy v2 card readings and card-change event inputs before its one summary commit.
         """
         now = self.clock() if now is None else now
         index.ensure(self.store)
@@ -579,6 +582,28 @@ class Meta:
         plan.merge(self._conductor_ended(plan, now))
 
         self._pending, self._silent_now = {}, None
+        # Refresh cards before the commit: summaries must never advance their cursor over an old card reading.
+        cur = index.program_summary_cursor(self.store)
+        refreshed = set()
+        if cur is None or cur.get("schema_version") != index.PROGRAM_SUMMARIES_SCHEMA_VERSION:
+            for row in index.programs(self.store):
+                records = row.get("records")
+                if not isinstance(records, dict):
+                    continue
+                card = records.get("card")
+                if card is None or "purpose" not in card or "progress" not in card:
+                    handle = row["handle"]
+                    self._read_card(handle, plan, now, row=plan.programs.get(handle) or row)
+                    refreshed.add(handle)
+        cur_event_id = int(cur.get("event_id", 0)) if cur is not None else 0
+        for event in self.store.read(
+                "SELECT DISTINCT program FROM engine_events WHERE id > ? "
+                "AND kind IN ('prog.card_changed', 'prog.owed_changed') AND program IS NOT NULL",
+                (cur_event_id,)):
+            handle = event["program"]
+            if handle not in refreshed:
+                self._read_card(handle, plan, now)
+                refreshed.add(handle)
         with self.store.write("meta") as tx:
             if births:
                 try:
@@ -689,16 +714,16 @@ class Meta:
     #   id=engine-meta@Meta._seals,
     #   slice_labels=opc-program-core,opc-engine,
     #   kind=ast,
-    #   comment=W4-E LG-106: probe the records port's class-level batch seals once — a callable returns seals() or, on any non-ProgNotMigrated exception, the _SEALS_FAILED sentinel (zero per-row port.seal calls); ProgNotMigrated re-raises untouched and a class without seals (a test double) returns None so the per-row fallback stays.,
+    #   comment=Probe the records port's batch seals once, forwarding optional handles and the caller's Store so Room.programs reads seals inside its one WAL snapshot. Non-migration failures remain _SEALS_FAILED with zero per-row fallback; ProgNotMigrated raises.,
     # ]
-    def _seals(self):
-        """The records port's one batch read: its seals, ``None`` (no class-level method) or ``_SEALS_FAILED``."""
+    def _seals(self, handles=None, *, store: Store | None = None):
+        """One optional scoped, shared-Store batch: seals, None when unsupported, or _SEALS_FAILED."""
         port = self.feeds.get("records")
         batch = getattr(type(port), "seals", None) if port is not None else None
         if not callable(batch):
             return None
         try:
-            return port.seals()
+            return port.seals() if handles is None and store is None else port.seals(handles=handles, store=store)
         except ProgNotMigrated:
             raise
         except Exception:  # noqa: BLE001 — fail closed: a failed batch never fans out into N per-row reads
@@ -1042,13 +1067,15 @@ class Meta:
     #   id=engine-meta@_plan,
     #   slice_labels=opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Plan changed ownership, lifecycle and accepted assignment facts with their clocks and a deduplicated newest-32 history. Native registration alone assigns no work; preserve prior accepted evidence across feed refreshes and retain existing card, watch and event ownership. Emit one coalesced session.context when a tracked live session's twelve card/1.context figures changed and the record-only session.changed when an already-indexed tracked session's displayed phase or busy bit moves, each only when no other event for it already fired in the pass.,
+    #   comment=Plan ownership, lifecycle and accepted assignment facts with their clocks and newest-32 history without treating registration as work. Preserve accepted evidence, baseline news rules and card/watch ownership across feeds; active OpenCode cards retain last known display model and effort when the lazy observation has neither. Emit a coalesced record-only session.changed for a new or semantically changed persisted row not already carried by another event, including baseline and untracked inventory rows, so the Hub's single event feed never misses indexed membership or display changes; updated-at and version-only churn emit nothing.,
     # ]
     def _plan(self, changed: dict[str, dict], now: float, report: dict, silent: dict, looked: dict) -> "_Plan":
         """Owners, places and events for every changed session (the detail reads happen here, only on a change).
         A session seen for the first time is news (``seat.started``, its inputs) only when it is new since the
         previous look at its backend; on a cold start, or for an older session first seen now, it is the baseline:
-        indexed, never announced, its newest input history."""
+        indexed, never announced, its newest input history. Record-only invalidations
+        still carry a new baseline row to already-running inventory readers. Busy OpenCode observations preserve prior
+        non-null display model and effort when the lazy writer has no replacement."""
         plan = _Plan()
         if not changed:
             return plan
@@ -1082,11 +1109,25 @@ class Meta:
                 or self._write_card(sid, row, report, owned) is not None
             if _card(row) is None and _card(old) is not None:      # its last card stands until its writer's next
                 row["facts"] = {**(row.get("facts") or {}), "card1": _card(old)}
+            if backend == "opencode" and row.get("busy") and _card(row) is not None:
+                card1 = dict(_card(row))
+                display = dict(card1.get("display") or {})
+                previous_display = (_card(old) or {}).get("display") or {}
+                for key in ("actual_model", "actual_effort"):
+                    if display.get(key) is None and previous_display.get(key) is not None:
+                        display[key] = previous_display[key]
+                card1["display"] = session_card._display(display)
+                row["facts"] = {**(row.get("facts") or {}), "card1": card1}
             _claim(row, owned)                                      # Program Core's own claim on a done host card (§18)
             row.update(_lifecycle(row, prior=old, now=now))
             migrating = old is not None and _card(old) is None     # indexed before Meta read cards: a baseline
             plan.sessions[sid] = row
             if not row["tracked"]:
+                if old is None or any(row.get(key) != old.get(key) for key in index.SESSION_COLUMNS
+                                      if key not in ("updated_at", "version")):
+                    plan.events.append(("session.changed", now, {
+                        "program": row.get("program"), "session": sid,
+                        "subject": _core(row.get("socket")), "backend": row["backend"]}))
                 continue
             prior_event_count = len(plan.events)     # P3b: any event this pass already carries the session's change
             program = row["program"]
@@ -1208,6 +1249,10 @@ class Meta:
                 plan.events.append(("session.changed", now, {**who, "backend": row["backend"]}))
             if context_changed:
                 plan.events.append(("session.context", now, {**who, "backend": row["backend"]}))
+            if len(plan.events) == prior_event_count and (
+                    old is None or any(row.get(key) != old.get(key) for key in index.SESSION_COLUMNS
+                                       if key not in ("updated_at", "version"))):
+                plan.events.append(("session.changed", now, {**who, "backend": row["backend"]}))
         return plan
 
     # @beacon[
@@ -1392,8 +1437,8 @@ class Meta:
                 return
 
     def _read_seats_tenures(self, *, scope: str | None = None, session: str | None = None,
-                            role: str | None = None) -> list[dict]:
-        """Read the one tenure authority, strictly read-only; an unreadable table raises (never an empty answer)."""
+                            role: str | None = None, order_open_first: bool = True) -> list[dict]:
+        """Read tenure authority, optionally in strict composite keyset order rather than holder-first order."""
         if not self.store.table_exists("seats_tenures"):
             return []
         where, args = [], []
@@ -1401,9 +1446,11 @@ class Meta:
             if value is not None:
                 where.append(f"{column}=?")
                 args.append(value)
+        order = "(state = 'open') DESC, number DESC, sub_ordinal DESC" if order_open_first else (
+            "number DESC, sub_ordinal DESC")
         rows = self.store.read(
             "SELECT * FROM seats_tenures" + (" WHERE " + " AND ".join(where) if where else "")
-            + " ORDER BY (state = 'open') DESC, number DESC, sub_ordinal DESC", tuple(args))
+            + " ORDER BY " + order, tuple(args))
         out = []
         for row in rows:
             item = dict(row)
@@ -2702,7 +2749,7 @@ class Meta:
     #   id=engine-meta@sessions,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Read many session views from the index in chunks, with coverage and standing holders gathered once and the legs, close rows, every program's tenures and every session's primary Manager tenure read in one grouped read each (none per session, none per program); rows= projects a listing's already-read index rows without a second read (W4-E, Room.sessions_by_id). One session-kind catalog is hoisted for the whole batch, so its members cost no per-session stat. Non-fresh reads never cold-fetch missing ids. Fresh batches share OpenCode active and shell reads but fetch Claude and Antigravity cards individually for every requested id; unavailable backend evidence remains unknown. Fresh patches affect this answer only, not the SQLite index.,
+    #   comment=Batch session views with coverage, holders, legs and close rows gathered once; Conductor tenures are scoped to this cohort's distinct programs rather than the whole table. rows= reuses listing rows and one session-kind catalog serves the batch. Non-fresh reads never cold-fetch missing ids; fresh backend failures remain unknown and never write the index.,
     # ]
     def sessions(self, ids, *, fresh: bool = False, rows: dict | None = None) -> dict[str, SessionView]:
         """``session(id)`` for each of ``ids`` at once, from the index: ``{id: SessionView}`` in the order asked. One
@@ -2727,7 +2774,7 @@ class Meta:
         # A batch spanning more than one program reads every program's tenures once (a grouped read), never one
         # index.tenures query per program as `_session_view`'s lazy fill would (P0 #3, 2026-12-10).
         programs = {r.get("program") for r in read.values() if r.get("program")}
-        by_prog = index.tenures_by_program(self.store) if programs else {}
+        by_prog = index.tenures_by_program(self.store, programs=programs) if programs else {}
         tenures = {p: by_prog.get(p, []) for p in programs}
         primary_tenures = self._primary_tenures_for(list(read))
         catalog = session_kinds.catalog()
@@ -3470,7 +3517,15 @@ class Meta:
             elif primary.get("number") is not None:
                 number = int(primary.get("number") or 0)
                 manager_session = f"{number}-{sub}" if sub else str(number)
-        display = dict(shown["display"]) if isinstance(shown.get("display"), dict) else None
+        given_display = shown.get("display")
+        display = session_card._display(given_display)
+        if not isinstance(given_display, dict) or "quota_halt" not in given_display:
+            for fault in shown.get("faults") or ():
+                if isinstance(fault, dict) and fault.get("code") == "quota_halt":
+                    halt = session_card._quota_halt(fault.get("detail"))
+                    if halt is not None:
+                        display = session_card._display({**(display or {}), "quota_halt": halt})
+                        break
         prompt_drift = session_card.prompt_drift_of(shown)
         context = copy.deepcopy(shown["context"]) if isinstance(shown.get("context"), dict) else None
         assessment = session_card.assess(card, context={
@@ -3568,7 +3623,7 @@ class Meta:
     #   id=engine-meta@_program_view,
     #   slice_labels=opc-program-core,opc-optimizer-clock,opc-engine,
     #   kind=ast,
-    #   comment=Project one program snapshot with accepted optimizer work and clock passes using one immutable kind catalog. Lean listings reuse batch seals and tenure-session maps and preserve scheduled waits. Conductor membership comes from seats_tenures, never the root mirror; historical Conductors stay outside support. Overlay durable meta_program_truth fields and typed program_config, and read ProgRecords.pause after the engine_typed gate without YAML read-back.,
+    #   comment=Project one program snapshot with canonical execution facts, accepted optimizer work and clock passes using one immutable kind catalog. Conductor membership comes from seats_tenures, never the root mirror; retired Conductors stay outside live turns and support. The sole eleven-row program_status predicate receives scheduled_wait and determines both status and pause.underlying; card_summary is display-only and None for unread records. Overlay durable meta_program_truth fields and typed program_config, and read ProgRecords.pause after the engine_typed gate without YAML read-back. Lean listings reuse batch seals and tenure-session maps without per-program reads.,
     # ]
     def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False,
                       sessions: bool = False, include_work_facts: bool = True, seals: Any = None,
@@ -3760,24 +3815,13 @@ class Meta:
         typed_mode, typed_pause, config = (self._typed_program_authority(handle)
                                            if typed is _UNSET else typed)
         pause = rules.pause_now(typed_pause if typed_mode else records.get("pause"), now=ts, **ends)
-        facts = {"open_work": bool(running) or (turn_live is True),
-                 "card": records.get("card"), "quick_state": row.get("status")}
-        status = rules.program_status(lifecycle, pause=pause, **facts)
-        # W4-E Row 6: an open scheduled wait between due_at and due_at + QUIET_GRACE reads waiting, below Row 4 live
-        # work and Row 5's card verdict (a program whose bundle the wait alone changes).
         card_locals = snap.get("card_locals")
         if card_locals is None:
             card_locals = self._card_locals_for(handle)
         wait = _scheduled_wait(card_locals, ts)
-        # W4-E Row 6: an open scheduled wait reads waiting from before due_at until due_at + QUIET_GRACE, below Row 4
-        # live work and Row 5's card verdict (wake_due moves at due_at; overdue only at the grace end).
-        if wait is not None and not wait["overdue"]:
-            sealed = bool((lifecycle or {}).get("sealed"))
-            pause_unknown = isinstance(pause, dict) and "unknown" in pause
-            pause_in_force = isinstance(pause, dict) and bool(pause.get("in_force"))
-            verdict = rules.card_verdict(records.get("card"))
-            if not sealed and not pause_unknown and not pause_in_force and not facts["open_work"] and not verdict:
-                status = "waiting"
+        facts = {"turn_live": turn_live, "open_legs": bool(running), "card": records.get("card"),
+                 "scheduled_wait": wait, "quick_state": row.get("status")}
+        status = rules.program_status(lifecycle, pause=pause, **facts)
         if pause and pause.get("in_force"):     # what it would read unpaused (a halted one keeps its question in view)
             pause = {**pause, "underlying": rules.program_status(lifecycle, **facts)}
         dropped = records.get("pause_dropped")
@@ -3819,6 +3863,8 @@ class Meta:
                                                      legs=leg_by_socket, closes=closes_by_session,
                                                      primary_tenures=primary_tenures)
                                   for m in members)
+        card_summary = (rules.card_summary(records.get("card"), status=status)
+                        if row.get("records") is not None else None)
         view = ProgramView(handle, row.get("name"), row.get("kind") or UNKNOWN, row.get("promoted"), status,
                            row.get("launched_by"), conductor, tenures,
                            tuple({"name": name, "legs": tuple(items)} for name, items in lines.items()),
@@ -3827,7 +3873,8 @@ class Meta:
                            int(row.get("version") or 0), finished, lifecycle,
                            rules.program_activity(status, conductor, reading.status, busy=busy), pause=pause,
                             session_views=session_views, turn_live=turn_live, quiet_since=quiet_since,
-                             active_sessions=active_sessions, work_facts=work_facts, clock_passes=clock_passes,
+                             active_sessions=active_sessions, card_summary=card_summary,
+                             work_facts=work_facts, clock_passes=clock_passes,
                              sensitivity_class=(row.get("sensitivity_class") or "standard"),
                              job_ap=row.get("job_ap"), card_node_uuid=row.get("card_node_uuid"),
                              working_notes_uuid=row.get("working_notes_uuid"), skyview_ap=row.get("skyview_ap"),
@@ -4032,7 +4079,7 @@ class Meta:
                                     never_read=True)
                for name in FEEDS}
         if index.present(self.store):
-            held = index.cursors(self.store)
+            held = index.cursors(self.store, feeds=FEEDS)
             if "antigravity" not in held and any(name in held for name in FEEDS):   # its keeper predates the feed
                 out["antigravity"] = coverage_entry("not_offered",
                                                     why="this store's keeper predates the antigravity feed")

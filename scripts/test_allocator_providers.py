@@ -27,7 +27,7 @@ MON_0730 = datetime(2026, 11, 16, 7, 30, tzinfo=timezone.utc).timestamp()   # a 
 
 def test_the_file_carries_the_contract_shape():
     data = providers.load_provider_data()
-    assert data["schema"] == "allocator-providers/1"
+    assert data["schema"] == "allocator-providers/2"
     assert data["seat_caps"] == {"kimi": 4}
     assert isinstance(data["rules"]["no_chinese"], list)
     assert data["families"] and all(set(row) == {"family", "keys"} and row["keys"] for row in data["families"])
@@ -148,7 +148,7 @@ def test_policy_values_live_only_in_the_data_file():
 
 @pytest.mark.parametrize("mutation,where", [
     (lambda data: data.pop("families"), "families"),
-    (lambda data: data.update(schema="allocator-providers/2"), "schema"),
+    (lambda data: data.update(schema="allocator-providers/99"), "schema"),
     (lambda data: data["families"][0].update(keys=[]), "families[0].keys"),
     (lambda data: data["rules"].update(no_chinese=["nonesuch"]), "rules.no_chinese"),
     (lambda data: data["peak_clocks"]["zai"].update(tz="Mars/Olympus"), "peak_clocks.zai.tz"),

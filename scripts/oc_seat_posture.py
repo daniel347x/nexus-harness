@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-AGENTS = HERE.parent / "agents" / "agent"
+AGENTS = None
 POSTURE = HERE / "oc_posture.py"
 LADDERS_PAGE = "[ap:UM3CSW]"
 LADDERS_SOURCE = "engine.sqlite3"   # the typed ladders' one source name
@@ -51,11 +51,15 @@ TIERS = ("preferred", "acceptable", "last_resort")
 POSTURE_TIMEOUT_S = 25
 ROLE_WORDS = {"conductor": "Conductor", "implementers": "worker"}
 HELPERS = "helpers"        # the seat ladders page's ladder for quick helpers and helper bases
-DEEPSEEK_POOLS = frozenset(("go", "ollama", "cmdcode", "opendesign"))
-FAMILY_WORDS = {"gpt": "chatgpt", "z.ai": "glm", "opencode go": "go", "command code": "cmdcode",
-                "open design": "opendesign"}   # spoken names a line may use, beside the family and provider names
 
 sys.path.insert(0, str(HERE))
+
+from allocator_providers import (  # noqa: E402  the one typed provider registry
+    call_families as _provider_call_families,
+    deepseek_pools,
+    family_aliases,
+    meter_families,
+)
 
 
 def disabled() -> bool:
@@ -64,13 +68,12 @@ def disabled() -> bool:
 
 
 def call_families() -> dict[str, str]:
-    """Provider id → subscription family, from the posture itself (one source of truth)."""
-    from oc_posture import CALL_FAMILIES
-    return dict(CALL_FAMILIES)
+    """Provider id → subscription family, from the one typed provider registry (exact parity with it)."""
+    return _provider_call_families()
 
 
-def seat_model(seat: str, agents: Path = AGENTS) -> str | None:
-    """A file-backed seat or its quick twin, including a registered host-only quick alias."""
+def seat_model(seat: str, agents: Path | None = AGENTS) -> str | None:
+    """A catalog seat or its quick twin, with an optional legacy fixture directory."""
     for name in (seat, f"quick-{seat}"):
         model = model_of_agent(name, agents)
         if model:
@@ -405,29 +408,41 @@ def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--ag
         return [f"🎛️ posture check failed ({str(e)[:160] or type(e).__name__}): seats not checked."]
 
 
-def model_of_agent(agent: str | None, agents: Path = AGENTS) -> str | None:
-    """A quick agent's file or native registry model identity, never an invented installed agent."""
+# @beacon[
+#   id=oc-seat-posture@model_of_agent,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Resolve an agent's provider/model#effort from the native quick projection or agent_catalog, preserving an explicit legacy fixture directory without scraping the live Markdown tree; reused by posture step_down and oc_view_research._registered_quick.,
+# ]
+def model_of_agent(agent: str | None, agents: Path | None = None) -> str | None:
+    """A catalog or native model identity, with an explicit legacy fixture override."""
     if not agent:
         return None
     from oc_backend import native_quick_worker
     native = native_quick_worker(agent)
     if native:
         return f"{native['backend']}/{native['model']}#{native['effort']}"
-    f = agents / f"{agent}.md"
+    import agent_catalog
+    if agents is None or Path(agents) == agent_catalog.DEFAULT_PATH:
+        spec = agent_catalog.get_agent(agent)
+        return spec.model_ref if spec is not None else None
+    f = Path(agents) / f"{agent}.md"
     if not f.exists():
         return None
-    m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
-    return m.group(1) if m else None
+    text = f.read_text(encoding="utf-8")
+    front = text.split("\n---", 1)[0] if text.startswith("---") else text
+    return next((line.partition(":")[2].strip().strip("'\"") for line in front.splitlines()
+                 if line.startswith("model:")), None)
 
 
 # ---------------------------------------------------------------------------------------------- closed families
 
 def family_words(value) -> set[str]:
     """The families a `closed:` value names (`go`, `Go, Claude`, `[go, glm]`, `none`): each word lower-cased and read as
-    its family (a family name, a provider or meter account name, or one of FAMILY_WORDS); `none` names none."""
-    from oc_posture import CALL_FAMILIES, METER_FAMILIES
-    names = {**CALL_FAMILIES, **METER_FAMILIES, **FAMILY_WORDS,
-             **{f: f for f in (*CALL_FAMILIES.values(), *METER_FAMILIES.values())}}
+    its family (a family name, a provider or meter account name, or a registry alias); `none` names none."""
+    calls, meters, aliases = _provider_call_families(), meter_families(), family_aliases()
+    names = {**calls, **meters, **aliases,
+             **{f: f for f in (*calls.values(), *meters.values())}}
     words = value if isinstance(value, (list, tuple, set)) else re.split(r",|;|&|\band\b", str(value or ""))
     found = set()
     for word in words:
@@ -493,9 +508,9 @@ def neon_gate_closed() -> str | None:
 
 # @beacon[
 #   id=oc-seat-posture@closed_families,
-#   slice_labels=opc-allocator,opc-session-lifecycle,
+#   slice_labels=opc-allocator,opc-session-lifecycle,opc-provider-billing,
 #   kind=ast,
-#   comment=Read the sole Room.allocator closure authority, retaining exact source labels, role seats and line policy. Unread coverage raises before admission; no Workflowy, state-file or last-known closure fallback remains.,
+#   comment=Read the sole Room.allocator closure authority, which resolves every look's meter account through allocator_providers.meter_families(), retaining exact source labels, role seats and line policy. Unread coverage raises before admission; no Workflowy, state-file or last-known closure fallback remains.,
 # ]
 def closed_families(program: str | None) -> Closure:
     """An answered Room allocator policy, or explicit failure before a launch can use it."""
@@ -524,6 +539,10 @@ class Rung:
     family: str
     passed: tuple = ()       # each rung passed over: "seat (why)"
 
+    def __getitem__(self, index):
+        """The ladder tuple's order (agent, seat, family, passed): a rung stays readable by index as well as by name."""
+        return (self.agent, self.seat, self.family, self.passed)[index]
+
 
 def helper_rungs(ladders: dict, *, company_facing: bool = False, ladder_name: str = HELPERS) -> list[str]:
     """The named ladder's seats in order (preferred, acceptable, last_resort); a company-facing program's from the
@@ -548,21 +567,24 @@ def helper_rungs(ladders: dict, *, company_facing: bool = False, ladder_name: st
 
 # @beacon[
 #   id=oc-seat-posture@step_down,
-#   slice_labels=opc-allocator,
+#   slice_labels=opc-allocator,opc-provider-billing,
 #   kind=ast,
-#   comment=Choose on a named ladder (helpers by default): with bands a DeepSeek subscription request takes the coldest open subscription pool with ladder order breaking ties; wall and program-closed families are skipped. Otherwise walk the named ladder in refusal order, enforcing company-facing RULES['no_chinese'] exclusions (even without a company_facing sub-block), skipping OpenRouter cash unless named in cash_routes, and skipping Neon on standing/background ladders (background_seat_policy) or when forbid_neon is set (e.g. a background parent's helper) even from a cached ladder. Unknown bands never become walls; no usable rung returns None.,
+#   comment=Choose on a named ladder (helpers by default): with bands a DeepSeek subscription request takes the coldest open subscription pool, the pools named by allocator_providers.deepseek_pools() with ladder order breaking ties; wall and program-closed families are skipped. Otherwise walk the named ladder in refusal order, enforcing company-facing RULES['no_chinese'] exclusions (even without a company_facing sub-block), skipping OpenRouter cash unless named in cash_routes, and skipping Neon on standing/background ladders (background_seat_policy) or when forbid_neon is set (e.g. a background parent's helper) even from a cached ladder. Unknown bands never become walls; no usable rung returns None.,
 # ]
-def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, company_facing: bool = False,
+def step_down(agent: str, closed, ladders: dict, families: dict[str, str] | None = None, *,
+              company_facing: bool = False,
               model: str | None = None, agents: Path = AGENTS, bands=None, ladder_name: str = HELPERS,
               cash_routes=frozenset(), forbid_neon: bool = False) -> Rung | None:
     """A named ladder's Rung, or None: by room among DeepSeek subscription pools when bands are supplied, otherwise the
-    existing refusal order. Program closures always bind; company-facing programs use their company_facing order when
-    present and always exclude RULES['no_chinese'] models; OpenRouter cash is skipped unless named in `cash_routes`;
-    standing and background ladders (`background_seat_policy`) and callers passing `forbid_neon=True` always skip Neon
-    even when an old cached ladder names it. A missing band is unknown, after measured room but before a wall, not an
-    invented cold reading."""
+    existing refusal order. ``families`` defaults to allocator_providers.call_families(). Program closures always bind;
+    company-facing programs use their company_facing order when present and always exclude RULES['no_chinese'] models;
+    OpenRouter cash is skipped unless named in `cash_routes`; standing and background ladders
+    (`background_seat_policy`) and callers passing `forbid_neon=True` always skip Neon even when an old cached ladder
+    names it. A missing band is unknown, after measured room but before a wall, not an invented cold reading."""
     from background_seat_policy import is_neon
     from oc_allocator_compile import is_chinese_model
+
+    families = call_families() if families is None else families
 
     def quick(seat: str) -> str:
         return seat if seat.startswith("quick-") else f"quick-{seat}"
@@ -583,16 +605,17 @@ def step_down(agent: str, closed, ladders: dict, families: dict[str, str], *, co
     allowed_cash = _normalize_cash(cash_routes)
     skip_neon = forbid_neon or _neon_forbidden_ladder(ladder_name)
     if bands is not None:
+        ds_pools = deepseek_pools()
         blocked.update(fam for _, _, fam in checked if bands.get(fam) == "wall")
-        if own in DEEPSEEK_POOLS and not company_facing:
-            pools = [(seat, fam) for seat, _, fam in checked if fam in DEEPSEEK_POOLS and fam not in blocked]
+        if own in ds_pools and not company_facing:
+            pools = [(seat, fam) for seat, _, fam in checked if fam in ds_pools and fam not in blocked]
             if pools:
                 order = {"cold": 0, "on line": 1, "hot": 2}
                 seat, fam = min(pools, key=lambda row: order.get(bands.get(row[1]), 3))
                 passed = tuple(f"{other} ({other_fam} "
                                f"{'wall' if bands.get(other_fam) == 'wall' else 'closed' if other_fam in blocked else bands.get(other_fam) or 'unknown'})"
                                for other, _, other_fam in checked
-                               if other != seat and other_fam in DEEPSEEK_POOLS)
+                               if other != seat and other_fam in ds_pools)
                 return Rung(quick(seat), seat, fam, passed)
     at = next((i for i, s in enumerate(seats) if agent in (s, quick(s))), None)
     if at is None and own:

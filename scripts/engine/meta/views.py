@@ -310,7 +310,7 @@ class ProgramView:
     name: str | None
     kind: str
     promoted: dict | None
-    status: str                   # sealed · paused · running · halted · done · UNKNOWN (rules.program_status)
+    status: str                   # sealed · paused · running · waiting · halted · done · UNKNOWN (rules.program_status)
     launched_by: str | None
     conductor: dict | None        # {session, number, state} | None
     tenures: tuple = ()           # {number, session, state, live}
@@ -323,8 +323,8 @@ class ProgramView:
     coverage: dict = field(default_factory=dict)
     version: int = 0
     # the root's records a ring reads (R7 of [ap:2QSGA4]), eleven keys: {quick: {state, result, question, updated} |
-    # None (a full program; updated quick_state's time, U04), card: {state, at, text, owed, resumed_at, seal_request} |
-    # None (the 📇 card's Result part and its typed seal request), resumed_at: the 📇 card's resume stamp whatever its
+    # None (a full program; updated quick_state's time, U04), card: {state, at, text, owed, resumed_at, seal_request,
+    # purpose, progress} | None (the card's eight-key reading, even without Result), resumed_at: its resume stamp whatever its
     # Result (U03: a resume ends a pause in every card state), seal: the root's seal pointer, pause: Dan's pause record
     # as the root holds it (rules.pause_record: None, the record, or {problem}), pause_dropped: a pause record the root
     # lost without an unpause (rules.pause_dropped), why: [a record unread], read_at, and U04's three readings
@@ -349,6 +349,7 @@ class ProgramView:
     turn_live: bool | None = None
     quiet_since: float | None = None
     active_sessions: tuple[str, ...] = ()
+    card_summary: dict | None = None
     work_facts: dict = field(default_factory=lambda: {
         "qualifying_units": [], "latest_at": None, "active_qualifying": False, "coverage": "unknown"})
     clock_passes: dict = field(default_factory=lambda: {

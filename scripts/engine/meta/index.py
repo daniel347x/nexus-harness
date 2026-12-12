@@ -9,7 +9,7 @@ import json
 import sqlite3
 import time
 import base64
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 from ..store import (RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, RetentionStep, StoreError,
                      step_retention_delete)
@@ -260,7 +260,7 @@ SCHEMA = (
 VERSION = "sessions.version"     # meta_index_meta: the last version a session row was written at
 IDENTITY = "index.identity"      # meta_index_meta: this index's identity (a new one whenever the index is emptied)
 PROGRAM_SUMMARIES_CURSOR = "program_summaries"   # meta_index_meta: the materialized summaries' event cursor (W4-E)
-PROGRAM_SUMMARIES_SCHEMA_VERSION = 1             # the summary_json payload's schema version (W4-E P1)
+PROGRAM_SUMMARIES_SCHEMA_VERSION = 2             # canonical status and display-only card_summary (W5-B.5a)
 LISTING_PROGRAMS = "listing.programs"             # meta_index_meta: the programs listing's revision witness
 LISTING_SESSIONS = "listing.sessions"             # meta_index_meta: the sessions listing's revision witness
 # The seven singleton feeds Step 11 moved out of meta_cursors: set_cursor routes them, and cursors() projects the two
@@ -349,17 +349,24 @@ def cursor(store, feed: str) -> str | None:
 
 # ------------------------------------------------------------------ cursors and coverage
 
-def cursors(store) -> dict[str, dict]:
-    """Every feed bookmark, plus the two pre-P7 hold/seat-base singletons projected from ``meta_index_meta``.
+def cursors(store, feeds=None) -> dict[str, dict]:
+    """Scoped feed bookmarks, including requested hold/seat-base projections from ``meta_index_meta``.
 
     ``meta_cursors`` itself carries zero rows for the seven retired singleton feeds (Step 11 moved them); the two that
     a pre-P7 ``Meta`` still reads through this map (``holds``, ``seatbases``) answer here from the singleton until the
     cutover turns those readers into the typed accessors below.
     """
-    out = {r["feed"]: dict(r) for r in _read(store, "SELECT * FROM meta_cursors")}
-    held = index_meta(store)
+    wanted = None if feeds is None else tuple(dict.fromkeys(feeds))
+    if wanted == ():
+        return {}
+    sql = "SELECT * FROM meta_cursors"
+    if wanted is not None:
+        sql += f" WHERE feed IN ({','.join('?' * len(wanted))})"
+    out = {r["feed"]: dict(r) for r in _read(store, sql, wanted or ())}
+    projected = tuple(feed for feed in _PROJECTED_FEEDS if wanted is None or feed in wanted)
+    held = index_meta(store) if projected else None
     if held:
-        for feed in _PROJECTED_FEEDS:
+        for feed in projected:
             value = held.get(f"{feed}_snapshot_json" if feed == "holds" else "seatbases_json")
             if value is not None and feed not in out:
                 out[feed] = {"feed": feed, "cursor": value, "state": "ok"}
@@ -853,13 +860,23 @@ def tenures_for(store, program: str) -> list[dict]:
                "ORDER BY (state = 'open') DESC, number, sub_ordinal", (f"program:{program}",))]
 
 
-def tenures_by_program(store) -> dict[str, list[dict]]:
-    """Every program's Conductor tenures grouped by that handle, each in ``tenures_for()``' order, from one read."""
+def tenures_by_program(store, programs: Collection[str] | None = None) -> dict[str, list[dict]]:
+    """Conductor tenures grouped by program, optionally reading only the requested session cohort."""
     out: dict[str, list[dict]] = {}
+    wanted = None if programs is None else tuple(dict.fromkeys(programs))
+    if wanted == ():
+        return out
     if not _has_table(store, "seats_tenures"):
         return out
-    for r in _read(store, "SELECT * FROM seats_tenures WHERE role='conductor' AND scope LIKE 'program:%' "
-                          "ORDER BY scope, (state = 'open') DESC, number, sub_ordinal"):
+    sql = "SELECT * FROM seats_tenures WHERE role='conductor'"
+    args = ()
+    if wanted is None:
+        sql += " AND scope LIKE 'program:%'"
+    else:
+        sql += f" AND scope IN ({','.join('?' * len(wanted))})"
+        args = tuple(f"program:{p}" for p in wanted)
+    sql += " ORDER BY scope, (state = 'open') DESC, number, sub_ordinal"
+    for r in _read(store, sql, args):
         item = _tenure_row(r)
         if item.get("program"):
             out.setdefault(item["program"], []).append(item)

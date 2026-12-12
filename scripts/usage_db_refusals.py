@@ -35,6 +35,7 @@ import re
 import time
 
 import allocator_providers as provider_table
+import transport_routes
 from oc_backend import GUARD_JOURNAL
 from usage_db_store import state_get, state_put, upsert_refusal
 
@@ -43,15 +44,14 @@ PROXY_LOG = (Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "sta
 PROXY_LOG_SCHEMA = 2          # the request-log record schema this loader reads; a greater one resets the cursor
 MATCH_WINDOW_S = 10.0         # a refusal the proxy and OpenCode both saw: same session within this many seconds
 
-# The proxy's route names → the provider id stored on calls; read from the unified provider table.
-ROUTE_PROVIDER = provider_table.route_providers()
+# The proxy's route names → the provider id stored on calls, and back, from the one transport route table.
+ROUTE_PROVIDER = transport_routes.route_providers()
 PROVIDER_ROUTE = {v: k for k, v in ROUTE_PROVIDER.items()}
-SINGLE_ACCOUNT = {"kimi-code-plan-global": "main", "zai-coding-plan": "main", "opencode-go": "main"}
 
 
 # @beacon[
 #   id=usage-db-refusals@classify_refusal,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Delegates refusal classification to the unified provider table in config/allocator-providers.json (allocator_providers.classify_refusal): provider code first, table text when no decisive code exists, proxy coarse kind, then HTTP status; unknowns are other.,
 # ]
@@ -121,9 +121,9 @@ def _match_row(db, session_id, provider, at, source_pattern):
 
 # @beacon[
 #   id=usage-db-refusals@ingest_proxy_log,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Streams the payload proxy's request log from byte cursors across its one rotated copy (a renamed file already read as current is not re-read; a greater record schema resets the cursor), stages every new refusal event from its observed_at_ms, and folds into an OpenCode error-part row when one saw the same event first.,
+#   comment=Streams the payload proxy's request log from byte cursors across its one rotated copy (a renamed file already read as current is not re-read; a greater record schema resets the cursor), stages every new refusal event from its observed_at_ms with the account its provider table's refusal default names, and folds into an OpenCode error-part row when one saw the same event first.,
 # ]
 def ingest_proxy_log(db, path, since, until):
     if not path.exists():
@@ -185,7 +185,8 @@ def _consume_proxy_log(db, path, cursor, size, since, diagnostics, counter="line
             http_status = first_status or row.get("status")
             kind = classify_refusal(provider, http_status, row.get("refusal_code"), None,
                                     None if coarse == "status" else coarse)
-            fields = {"timestamp": at, "provider": provider, "account": SINGLE_ACCOUNT.get(provider),
+            fields = {"timestamp": at, "provider": provider,
+                      "account": provider_table.single_account_map(include_refusal_defaults=True).get(provider),
                       "route": route or None, "http_status": http_status, "provider_code": row.get("refusal_code"),
                       "kind": kind, "session_id": row.get("session") or None, "model": row.get("model"),
                       "retried": int(bool(history)), "retry_attempts": len(history) or None,
@@ -214,7 +215,7 @@ def _consume_proxy_log(db, path, cursor, size, since, diagnostics, counter="line
 
 # @beacon[
 #   id=usage-db-refusals@ingest_error_parts,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Scans OpenCode's stored error parts over the creation-time window with the shared overlap cursor (resetting coverage when refusal rules change), keeps only provider refusals (429/401/402/403 or a known typed refusal code or marker; transport, aborts and plain 5xx are not refusals), reads the provider's own code from the stored body, and folds idempotently into the proxy's row when it saw the same event first.,
 # ]
@@ -251,7 +252,8 @@ def ingest_error_parts(db, source_path, since, until):
         code = provider_code_of(row["body"], provider=provider)
         kind = classify_refusal(provider, status, code, row["body"])
         fields = {"id": "opencode:" + row["id"], "timestamp": at, "provider": provider,
-                  "account": SINGLE_ACCOUNT.get(provider), "route": PROVIDER_ROUTE.get(provider),
+                  "account": provider_table.single_account_map(include_refusal_defaults=True).get(provider),
+                  "route": PROVIDER_ROUTE.get(provider),
                   "http_status": status, "provider_code": code, "kind": kind,
                   "session_id": row["session_id"], "model": row["model"],
                   "retried": None, "retry_attempts": None, "retry_wait_s": None, "source": "opencode",
@@ -280,7 +282,7 @@ def ingest_error_parts(db, source_path, since, until):
 
 # @beacon[
 #   id=usage-db-refusals@ingest_guard_journal,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Streams oc_backend.quota_guard's refusal journal from a byte cursor, one claude_guard row per refused launch (exit 6 quota, exit 7 seat cap) with the captured account label and the guard's reason; the journal keeps no session because no seat was started.,
 # ]
@@ -344,7 +346,7 @@ def refresh_seat_failed(db):
 
 # @beacon[
 #   id=usage-db-refusals@ingest_refusals,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=The build's refusal pass: the proxy request log, the guard journal and OpenCode's error parts, one event row per refusal with cursors per source, then the seat-failed refresh; each source's status is reported on the receipt.,
 # ]
