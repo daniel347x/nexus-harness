@@ -27,6 +27,33 @@ ROOMY = {"used": 300_000, "window": 1_000_000, "handoff": 0.6, "land_by": 0.7}
 FULL = {"used": 720_000, "window": 1_000_000, "handoff": 0.6, "land_by": 0.7}
 
 
+@pytest.fixture(autouse=True)
+def typed_room_fixture(_private_engine_store):
+    """Admit the isolated typed Card and program truth used by the Room-backed engagement caller."""
+    from engine.meta import records
+    from engine.prog import ProgRecords
+    from engine.prog.cards import CardsStore
+    from engine.prog.reports import ReportsStore
+    from engine.store import Store
+    with Store.open() as store:
+        records.ensure(store)
+        ProgRecords.ensure(store)
+        owner = ProgRecords(store)
+        owner.mark_migrated()
+        owner.mark_engine_typed_migrated()
+        CardsStore(store)
+        ReportsStore(store)
+        with store.write("prog") as tx:
+            tx.execute("INSERT OR REPLACE INTO prog_cards_meta VALUES ('migrated_at', '1795600000')")
+        with store.write("meta") as tx:
+            for handle, root_id, sensitivity in (
+                    (PROG, "11111111-2222-4333-8444-555555555555", "standard"),
+                    ("[ap:SWSMP1]", "22222222-2222-4333-8444-555555555555", "company_restricted")):
+                records.put_program_truth(tx, {"handle": handle, "core": handle[4:-1], "root_id": root_id,
+                                                "sensitivity_class": sensitivity, "kind": "full",
+                                                "updated_at": 1795600000})
+
+
 @pytest.mark.parametrize("sid", ["ses_gone123", "agy-00000000-0000-4000-8000-000000000001"])
 @pytest.mark.parametrize("reason", ["operator_force_closed", "fresh_socket_gone", "launch_failed", "no_native_id"])
 def test_lg20_ended_unarchived_workers_are_gone_not_askable(sid, reason):
@@ -300,6 +327,9 @@ def test_a_conductor_past_its_land_by_line_is_neither_asked_nor_offered(host):
 
 def test_a_quick_program_follow_up_writes_the_job_child_then_steers_and_a_halt_leads(host):
     quick = look(kind="quick", job="[ap:JOB001]", quick_state={"state": "halted", "question": "Which reading?"})
+    quick["card"]["parts"]["owed"] = stamp(items=[{
+        "owed_id": "reading", "text": "Which reading?", "state": "open", "owners": ["dan"],
+        "action_kind": "decision"}])
     card = card_for(quick, standard_window())
     m = moves(card)
     assert card["state"]["text"] == "waiting on Dan: Which reading?"
@@ -309,8 +339,20 @@ def test_a_quick_program_follow_up_writes_the_job_child_then_steers_and_a_halt_l
     gone = card_for({**quick, "quick_state": {"state": "done"}}, window())
     assert gone["state"]["text"] == "done" and moves(gone)["follow-up"]["command"].startswith(f'{e.OC_SH} launch "{PROG}" --resume')
     full_halt = look(card={"parts": {"purpose": stamp(text="p"), "result": stamp(text="r", state="halted"),
-                                     "owed": stamp(items=["Dan: answer — Keep both?"])}, "source": "workflowy"})
+                                     "owed": stamp(items=[{"owed_id": "choice", "text": "Keep both?",
+                                                           "state": "open", "owners": ["dan"],
+                                                           "action_kind": "decision"}])}, "source": "room"})
     assert card_for(full_halt, standard_window())["state"]["text"] == "waiting on Dan: Keep both?"
+
+
+def test_quick_waiting_question_comes_from_typed_owed_not_root_prose(host):
+    quick = look(kind="quick", quick_state={"state": "halted", "question": "Stale root question"})
+    quick["card"]["parts"]["owed"] = stamp(items=[{
+        "owed_id": "timing", "text": "Approve cutover timing", "state": "open", "owners": ["dan"],
+        "action_kind": "decision"}])
+    assert card_for(quick, standard_window())["state"]["text"] == "waiting on Dan: Approve cutover timing"
+    quick["card"]["parts"]["owed"]["items"] = []
+    assert "Stale root question" not in card_for(quick, standard_window())["state"]["text"]
 
 
 class Parsed(Exception):
@@ -402,7 +444,7 @@ def test_one_unreadable_handle_prints_one_line_and_the_others_print(host, monkey
     assert bad.value.code == 2
 
 
-def test_read_program_reads_the_root_the_seal_and_the_card_cache_only(monkeypatch):
+def test_read_program_reads_typed_card_and_owed_without_card_mirror_reads(monkeypatch):
     import asyncio
     note = ("```yaml\nprogram_interface:\n  schema_version: 1\n  seal: null\n  sessions:\n    - number: 1\n"
             f"      execution: {{backend: claude, id: \"{COND}\"}}\n      state: running\n```\n\n"
@@ -432,10 +474,27 @@ def test_read_program_reads_the_root_the_seal_and_the_card_cache_only(monkeypatc
     monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(
         program=lambda handle, **kw: {"ok": True, "data": {"kind": "quick"}},
         policy=lambda handle, **kw: {"ok": True, "data": {"kind": "quick", "policy": {"job": "[ap:JOB001]"}}},
+        card=lambda handle: {"ok": True, "data": {"program": PROG, "kind": "quick",
+                                                    "purpose_text": "Engage.", "purpose_at": 1795600000,
+                                                    "purpose_by": "Manager", "updated_at": 1795600000}},
+        owed=lambda **kw: {"ok": True, "items": [], "data": {"items": []}},
+        reports=lambda **kw: {"ok": True, "items": [], "data": {"items": []}},
         store=SimpleNamespace(close=lambda: None))))
     monkeypatch.setattr(e, "_room_tenures", lambda program: [{"number": 1, "session": COND}])
     got = asyncio.run(e.read_program(Wf(), PROG))
     assert got["error"] is None and got["ap"] == PROG and got["kind"] == "quick" and got["job"] == "[ap:JOB001]"
     assert got["title"] == "Engage it" and got["seal"]["state"] == "open" and got["rows"][0]["number"] == 1
-    assert got["card"]["source"] == "workflowy" and got["card"]["parts"]["purpose"]["text"] == "Engage."
-    assert all(verb in ("scry", "run") for _, verb in calls)   # cache-only reads; no write, no live read
+    assert got["card"]["source"] == "room" and got["card"]["parts"]["purpose"]["text"] == "Engage."
+    assert calls == [("node", "scry")]  # root only; no Workflowy Card read
+
+
+@pytest.mark.parametrize("owners,state,expected", [
+    (["manager"], "open", None), (["conductor"], "open", None),
+    (["dan"], "done", None), (["dan"], "withdrawn", None),
+    (["dan"], "open", "Approve timing"),
+    (["dan", "manager"], "open", "Approve timing"),
+])
+def test_owed_question_is_typed_and_formal_decisions_stay_first(owners, state, expected):
+    card = {"owed": {"items": [{"owed_id": "timing", "text": "Approve timing", "owners": owners, "state": state}]}}
+    assert e.owed_question(card) == expected
+    assert e.owed_question(card, decisions=[{"id": "D-1", "decider": "dan"}]) == "D-1 · decider dan"

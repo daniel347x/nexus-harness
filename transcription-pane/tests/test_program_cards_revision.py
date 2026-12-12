@@ -19,7 +19,6 @@ import server
 import pane_program_cards
 from engine.prog import ProgRecords, ensure as ensure_prog
 from engine.store import Store
-import seal_queue
 
 
 class Cards:
@@ -37,7 +36,7 @@ class Cards:
         self.folder = folder
         self.reads = []
 
-    def all(self):
+    def all(self, cores=None, *, room=None):
         self.reads.append(threading.current_thread().name)
         return deepcopy(self.values)
 
@@ -71,6 +70,13 @@ def pane():
     store = Store.open()
     ensure_prog(store)
     ProgRecords(store).mark_migrated()
+    from engine.prog import cards as cards_mod
+    from engine.prog import reports as reports_mod
+    from fixtures.w1_fixtures import T0
+    cards_mod.CardsStore(store)
+    reports_mod.ReportsStore(store)
+    with store.write("prog") as tx:
+        tx.execute("INSERT OR REPLACE INTO prog_cards_meta(key, value) VALUES ('migrated_at', ?)", (str(T0),))
     cards, pins = Cards(2000), Pins(2000)
     evidence = Evidence(pins, 2000)
     room = {}
@@ -230,52 +236,43 @@ def test_invalid_page_parameters_keep_the_existing_schema_failure(pane):
         assert get(pane, **query)[0] == 400
 
 
-def test_sqlite_witnesses_and_local_section_invalidation_without_p2_p3(tmp_path):
-    """P4 on the P1 records surface: the O(1) witnesses move on prog_records writes and the builder re-reads cards.
+def test_progress_batches_typed_room_cards_without_local_prog_records(tmp_path, monkeypatch):
+    """The two-argument progress caller reads one typed Room.cards batch: only the CardsStore gate is seeded.
 
-    This proves P4's own half of the immutable `[SQLite invalidation]` case directly through `ProgRecords`, so the
-    P2/P3 peer-track join is the only remaining dependency of that case.
-    """
-    store = Store.open()
-    ensure_prog(store)
-    records = ProgRecords(store)
-    records.mark_migrated()
-    queue = seal_queue.SealQueue(store=store)
-    cards, pins = Cards(3, folder=tmp_path), Pins(3)
-    evidence = Evidence(pins, 3)
-    seals = {'sealed': {}, 'reopened': [], 'queue': None, 'scan_as_of': None}
-    builder = None
+    This is the server's call shape (``progress(cards, cores)``) against a migrated cards store that has
+    no prog_records tables, proving progress needs the typed card facts alone (no ProgRecords gate, no
+    per-core Store.reader and no JSON card cache)."""
+    from engine.prog import cards as cards_mod
+    from engine.prog import reports as reports_mod
+    monkeypatch.setenv('OC_ENGINE_DIR', str(tmp_path))
+    db_path = tmp_path / 'engine.sqlite3'
+    store = Store.open(db_path)
     try:
-        builder = pane_program_cards.SnapshotBuilder(
-            cards, pins, evidence, seals=lambda: deepcopy(seals), interval=3600).start()
-        reads = []
-        real_all = cards.all
-        cards.all = lambda: (reads.append(threading.current_thread().name), real_all())[1]
-        builder.refresh(wait=True)
-        builder.refresh(wait=True)
-        assert len(reads) == 1, 'an unchanged SQLite witness must keep the published cache'
-        before = pane_program_cards._cards_mark(cards)
-        records.record_resume('[ap:P00000]', at=1.0, how='accepted')
-        assert pane_program_cards._cards_mark(cards) != before, 'resume did not move the cards witness'
-        builder.refresh(wait=True)
-        assert len(reads) == 2, 'the builder kept stale local card sections'
-        for change in (
-                lambda: records.record_stop('[ap:P00000]', at=2.0, identity=['D-1'], since=1.0, by='watch'),
-                lambda: records.upsert_decision_wait('[ap:P00000]', decision='D-1', ref='[ap:DEC001]',
-                                                     since=1.0, by='Manager'),
-                lambda: records.record_milestone('[ap:P00000]', name='Accepted', on='Unit 1', at=3.0,
-                                                 record='[ap:PROOF1]', by='Manager')):
-            before = pane_program_cards._cards_mark(cards)
-            change()
-            assert pane_program_cards._cards_mark(cards) != before
-        before = pane_program_cards._seals_ledger_stamp()
-        records.record_seal_entry('[ap:P00001]', sealed_at_ms=1000, seal_ap='[ap:SEAL01]', by='oc_seal')
-        assert pane_program_cards._seals_ledger_stamp() != before
-        before = pane_program_cards._queue_mark(queue)
-        queue.submit([{'core': 'P00002'}], via='app:phone')
-        assert pane_program_cards._queue_mark(queue) != before
+        cards_mod.CardsStore(store)
+        reports_mod.ReportsStore(store)
+        with store.write('prog') as tx:
+            tx.execute("INSERT OR REPLACE INTO prog_cards_meta(key, value) VALUES ('migrated_at', ?)", ('1.0',))
+        cs = cards_mod.CardsStore(store)
+        for n, core in enumerate(('PG0001', 'PG0002', 'PG0003')):
+            cs.upsert_card(f'[ap:{core}]', kind='full', purpose_text='Work',
+                           progress_text=f'~{n * 10}% · leg {n}', progress_at=1.0 + n,
+                           progress_by='Conductor -001', updated_at=1.0 + n)
+        cs.upsert_card('[ap:PG0003]', kind='full', progress_text='~20% · leg 2', updated_at=9.0)
     finally:
-        if builder is not None:
-            builder.close()
-        queue.stop()
         store.close()
+    reply = pane_program_cards.progress(None, ['PG0001', '[ap:PG0002]', 'PG0003', 'GONE01'])
+    assert reply['schemaVersion'] == 1
+    assert reply['progress'] == {'PG0001': {'text': '~0% · leg 0', 'at': 1.0, 'by': 'Conductor -001'},
+                                 'PG0002': {'text': '~10% · leg 1', 'at': 2.0, 'by': 'Conductor -001'},
+                                 'PG0003': {'text': '~20% · leg 2', 'at': 3.0, 'by': 'Conductor -001'}}
+    assert reply['reports'] == {}
+
+
+def test_card_follower_kinds_include_the_typed_card_facts():
+    """The App's local follower adds card, Owed and report writes to the canonical program kinds."""
+    from engine.store import EVENT_KINDS
+    kinds = pane_program_cards._program_card_event_kinds()
+    for kind in ('prog.card_changed', 'prog.owed_changed', 'prog.report_changed'):
+        assert kind in kinds, f'{kind} must refresh the cards projection'
+    assert all(kind in EVENT_KINDS for kind in kinds)
+    assert set(pane_program_cards.PROGRAM_CARD_EVENT_KINDS) <= set(kinds)

@@ -1,7 +1,6 @@
 """Actual-wire cards API, isolated stores and inert Workflowy; never the live pane."""
 import scratch_settings
 from dataclasses import replace
-import fcntl
 import http.client
 from http.server import ThreadingHTTPServer
 import json
@@ -17,9 +16,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 from pane_program_cards import SnapshotBuilder
 from oc_pins import SessionPins
-from program_cards import ProgramCards, render_note
+from program_cards import ProgramCards
 from universe import UniverseEvidence
 from oc_history_settings import load
+from engine.store import Store
+
+
+class _TypedCards:
+    """The real typed ProgramCards with no mirror folder witness: a fixture re-reads its typed batch per lap."""
+
+    def __init__(self, cards):
+        self.cards, self.folder = cards, None
+
+    def all(self, cores=None, *, room=None):
+        return self.cards.all(cores, room=room)
 
 
 class CardsRoutes(unittest.TestCase):
@@ -38,6 +48,25 @@ class CardsRoutes(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         settings = replace(load(), library_dir=str(Path(self.temp.name) / 'library'),
                            lock_dir=str(Path(self.temp.name) / 'locks'))
+        # Isolate the engine store per test: typed cards, Owed and reports live there now.
+        engine_dir = Path(self.temp.name) / 'engine'
+        engine_dir.mkdir()
+        self._engine_env = patch.dict('os.environ', {'OC_ENGINE_DIR': str(engine_dir)})
+        self._engine_env.start()
+        self.addCleanup(self._engine_env.stop)
+        from engine.prog import ProgRecords, ensure as ensure_prog
+        from engine.prog import cards as cards_mod
+        from engine.prog import reports as reports_mod
+        self.engine = Store.open()
+        ensure_prog(self.engine)
+        ProgRecords(self.engine).mark_migrated()
+        from engine.mark import MarkStore, schema as mark_schema
+        mark_schema.ensure(self.engine)
+        MarkStore(self.engine).mark_migrated_for_test(ts=0)
+        self.cards_store = cards_mod.CardsStore(self.engine)
+        self.reports_store = reports_mod.ReportsStore(self.engine)
+        with self.engine.write('prog') as tx:
+            tx.execute("INSERT OR REPLACE INTO prog_cards_meta(key, value) VALUES ('migrated_at', ?)", ('1.0',))
         self.path = Path(settings.mark_path('stars'))
         self.pins = SessionPins(self.path, settings.mark_lock('stars'), clock=lambda: 1234.5)
         self.cards = ProgramCards(settings.mark_path('cards'), settings.mark_lock('cards'))
@@ -51,11 +80,11 @@ class CardsRoutes(unittest.TestCase):
         self.httpd.session_universe = self.evidence
         self.calls = []
         self.httpd.glimpse_client_factory = self.client
-        # The route no longer joins the whole store. Publish through its one production builder,
-        # and explicitly advance that fixture writer after each test's direct store edits.
+        # The route no longer joins the whole store. Publish through its one production builder;
+        # the fixture re-reads the typed card batch every lap so direct store edits are visible.
         observer = object.__new__(server.Handler)
         observer.server = self.httpd
-        self.builder = SnapshotBuilder(self.cards, self.pins, self.evidence, interval=3600,
+        self.builder = SnapshotBuilder(_TypedCards(self.cards), self.pins, self.evidence, interval=3600,
                                        programs=lambda: self.room_programs,
                                        pauses=lambda cores: observer._pauses(self.cards, self.httpd.session_pins, self.evidence),
                                        seals=observer._seal_block).start()
@@ -70,6 +99,7 @@ class CardsRoutes(unittest.TestCase):
         self.httpd.server_close()
         self.thread.join()
         self.builder.close()
+        self.engine.close()
         self.temp.cleanup()
 
     def client(self):
@@ -90,22 +120,44 @@ class CardsRoutes(unittest.TestCase):
         connection.close()
         return reply
 
-    def seed(self, core, result='done', owed=(), starred=True, progress=None, reports=None):
+    def seed(self, core, result='done', owed=(), starred=True, progress=None, reports=None, progress_at=None):
         at = time.time() - 1200
-        value = {'schemaVersion': 1, 'core': core, 'root': f'[ap:{core}]', 'card': '11111111-2222-4333-8444-555555555555',
-                 'title': 'Program ' + core, 'kind': 'quick',
-                  'purpose': {'text': 'A useful purpose 雪', 'at': at, 'by': 'fixture', 'rev': 1},
-                  'progress': {'text': progress, 'at': at, 'by': 'Conductor -001'} if progress is not None else None,
-                  'reports': {'items': reports, 'at': at, 'by': 'oc.sh html'} if reports is not None else None,
-                 'result': {'text': 'A useful result', 'at': at, 'by': 'fixture', 'state': result} if result else None,
-                 'owed': {'items': list(owed), 'at': at, 'by': 'fixture'} if owed is not None else None,
-                 'state_seen': None, 'resumed_at': None, 'workflowy_modified': at,
-                 'written_at': at, 'source': 'write'}
-        self.cards.folder.mkdir(parents=True, exist_ok=True)
-        (self.cards.folder / f'{core}.json').write_text(json.dumps(value), encoding='utf-8')
+        handle = f'[ap:{core}]'
+        self.cards_store.upsert_card(
+            handle, kind='quick',
+            purpose_text='A useful purpose 雪', purpose_rev=1, purpose_why='initial',
+            purpose_at=at, purpose_by='fixture',
+            progress_text=progress,
+            progress_at=(at if progress_at is None else progress_at) if progress is not None else None,
+            progress_by='Conductor -001' if progress is not None else None,
+            result_text='A useful result' if result else None,
+            result_state=result, result_at=at if result else None, result_by='fixture' if result else None,
+            updated_at=at)
+        for n, item in enumerate(owed or ()):
+            if isinstance(item, dict):
+                values = dict(item)
+            else:
+                owner, _, text = str(item).partition(':')
+                names = {'Dan': ('dan',), 'Manager': ('manager',), 'Conductor': ('conductor',)}
+                values = {'owed_id': f'ow-{n}', 'action_kind': 'action',
+                          'text': text.strip() or str(item), 'owners': names.get(owner.strip(), ('dan',))}
+            self.cards_store.put_owed(handle, values.pop('owed_id', f'ow-{n}'),
+                                      action_kind=values.pop('action_kind', 'action'),
+                                      text=values.pop('text'),
+                                      owners=values.pop('owners', ('dan',)),
+                                      state=values.pop('state', 'open'), now=at, **values)
+        for n, item in enumerate(reports or ()):
+            if 'id' not in item:
+                continue  # folded/hand-edited note lines have no typed row; the report index is typed-only now
+            report_ap = f"[ap:{item['id']}]"
+            self.reports_store.open_report(report_ap, title=item.get('name') or item['id'],
+                                           home_program=handle, now=at + n)
+            if item.get('address'):
+                self.reports_store.land_report(report_ap, artifact_path=f"reports/{item['id']}/index.html",
+                                               html_sha256='a' * 64, now=at + n)
         if starred:
             self.pins.set('program:' + core)
-        return value
+        return self.cards.load(core)
 
     def single(self, core='CARD01', fresh=False):
         code, data = self.request(f'/api/program-cards?core={core}' + ('&fresh=1' if fresh else ''))
@@ -114,22 +166,6 @@ class CardsRoutes(unittest.TestCase):
 
     def change(self, action, **args):
         return self.request('/api/program-cards/' + action, 'POST', {'schemaVersion': 1, **args})
-
-    def fake_workflowy(self, card, *, delay=0, fail=False):
-        calls = self.calls
-
-        class Client:
-            def call(self, family, verb, params):
-                calls.append((family, verb, params, self.timeout))
-                if delay:
-                    time.sleep(delay)
-                if fail:
-                    raise server.GlimpseError('offline')
-                return json.dumps({'root': {'id': 'root-id', 'name': '[ap:CARD01] ⚡ QUICK PROGRAM · Edited title', 'note': ''},
-                                   'children': [{'id': card['card'], 'name': '📇 Card #prog-card',
-                                                 'note': render_note(card), 'modifiedAt': card['workflowy_modified']}]})
-
-        self.httpd.glimpse_client_factory = Client
 
     def test_local_groups_and_order_include_every_favorite(self):
         self.seed('CARD01', 'halted')
@@ -155,18 +191,17 @@ class CardsRoutes(unittest.TestCase):
         self.evidence.publish_idle('claude', {'CARD01': 1}, time.time() * 1000)
         self.assertEqual(self.single()['program']['live'], None, 'slow activity alone is not liveness')
 
-    def test_progress_reads_only_listed_cores_without_stars_or_a_store_scan(self):
+    def test_progress_is_one_batched_typed_read_of_the_listed_cores(self):
         first = self.seed('CARD01', progress='~40% · the App')
         self.seed('CARD02', progress='two lines underway', starred=False)
         self.seed('CARD03', result=None)
         with patch.object(self.cards, 'all', side_effect=AssertionError('progress scanned all cards')), \
-             patch.object(self.cards, 'load', wraps=self.cards.load) as read:
+             patch.object(self.cards, 'load', side_effect=AssertionError('progress loaded a card')):
             code, answer = self.request('/api/program-cards/progress?cores=CARD01,CARD03,CARD04,%5Bap:CARD01%5D')
         self.assertEqual(code, 200, answer)
         self.assertEqual(answer['schemaVersion'], 1)
         self.assertIsInstance(answer['as_of'], float)
         self.assertEqual(answer['progress'], {'CARD01': first['progress']})
-        self.assertEqual([call.args[0] for call in read.call_args_list], ['CARD01', 'CARD03', 'CARD04'])
         code, answer = self.request('/api/program-cards/progress?cores=CARD02')
         self.assertEqual((code, answer['progress']['CARD02']['text']), (200, 'two lines underway'))
         code, answer = self.request('/api/program-cards/progress?cores=')
@@ -181,35 +216,39 @@ class CardsRoutes(unittest.TestCase):
             self.assertEqual((code, answer['status']), (400, 'schema'), query)
         self.assertEqual(self.request('/api/program-cards/progress?cores=CARD01', 'POST')[0], 405)
 
-    def test_reports_use_both_existing_answers_without_more_reads_or_writes(self):
-        items = [{'id': 'RPT001', 'name': 'The landed report 雪', 'address': 'https://example.invalid/r/RPT001/', 'created_at': 1784118896},
-                 {'id': 'RPT002', 'name': 'The next report', 'since': '05:45', 'created_at': 1768470896},
-                 {'earlier': 3}, {'text': 'A hand-edited report line stays whole.'}]
-        items[2:2] = [{'id': f'RPT{i:03d}', 'name': f'Report {i}', 'address': f'https://example.invalid/r/RPT{i:03d}/',
-                       'created_at': 1768470896 - i} for i in range(3, 11)]
+    def typed_snapshot(self):
+        return {table: [dict(row) for row in self.engine.read(f'SELECT * FROM {table}')]
+                for table in ('prog_cards', 'prog_owed', 'prog_reports')}
+
+    def test_reports_are_typed_and_share_both_answers_without_more_reads_or_writes(self):
+        items = [{'id': f'RPT{i:03d}', 'name': f'Report {i}',
+                  'address': f'https://example.invalid/r/RPT{i:03d}/',
+                  'created_at': 1768470896 + i} for i in range(1, 13)]
         first = self.seed('CARD01', result=None, progress='~40% · the App', reports=items)
-        old = self.seed('CARD02', result=None, starred=False, reports=items[:1])
+        old = self.seed('CARD02', result=None, starred=False,
+                        reports=[{**items[0], 'id': 'RPT900'}])
         self.seed('CARD03', result=None)
-        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.cards.folder.glob('*.json')}
+        typed_before = self.typed_snapshot()
         with patch.object(self.cards, 'all', wraps=self.cards.all) as scan:
             code, answer = self.request()
         self.assertEqual(code, 200, answer)
         self.assertEqual(scan.call_count, 1, 'the report index reuses the already loaded snapshot')
         entry = next(p for g in answer['groups'] for p in g['programs'] if p['core'] == 'CARD01')
         self.assertEqual(entry['reports'], first['reports'])
-        self.assertEqual(answer['reports'], {'CARD01': items, 'CARD02': items[:1]})
-        self.assertEqual(sum('id' in item for item in answer['reports']['CARD01']), 10)
+        self.assertEqual([item['id'] for item in answer['reports']['CARD01'][:10]],
+                         [f'RPT{i:03d}' for i in range(12, 2, -1)])
+        self.assertEqual(answer['reports']['CARD01'][-1], {'earlier': 2})
+        self.assertEqual([item['id'] for item in answer['reports']['CARD02']], ['RPT900'])
         self.assertEqual(self.single('CARD02')['program']['reports'], old['reports'])
         self.assertIsNone(self.single('CARD03')['program']['reports'])
         with patch.object(self.cards, 'all', side_effect=AssertionError('progress scanned all cards')), \
-             patch.object(self.cards, 'load', wraps=self.cards.load) as read:
+             patch.object(self.cards, 'load', side_effect=AssertionError('progress loaded a card')):
             code, answer = self.request('/api/program-cards/progress?cores=CARD01,CARD02,CARD03,GONE01')
         self.assertEqual(code, 200, answer)
-        self.assertEqual(answer['reports'], {'CARD01': items, 'CARD02': items[:1]})
+        self.assertEqual(answer['reports'], {'CARD01': first['reports']['items'], 'CARD02': old['reports']['items']})
         self.assertEqual(answer['progress'], {'CARD01': first['progress']})
-        self.assertEqual([call.args[0] for call in read.call_args_list], ['CARD01', 'CARD02', 'CARD03', 'GONE01'])
         self.assertEqual(self.request('/api/program-cards/progress?cores=')[1]['reports'], {})
-        self.assertEqual({p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.cards.folder.glob('*.json')}, before)
+        self.assertEqual(self.typed_snapshot(), typed_before)
         self.assertEqual(self.calls, [])
 
     def test_favorites_and_single_entries_carry_progress(self):
@@ -220,37 +259,37 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual(entry['progress'], card['progress'])
         self.assertEqual(self.single()['program']['progress'], card['progress'])
 
-    def test_old_finished_progress_is_done_in_both_routes_without_rewriting_history(self):
-        card = self.seed('CARD01', progress='~98% · report remains')
-        card['progress']['at'] -= 60
-        path = self.cards.folder / 'CARD01.json'
-        path.write_text(json.dumps(card), encoding='utf-8')
-        before, stamp = path.read_bytes(), path.stat().st_mtime_ns
+    def test_old_finished_progress_is_displayed_done_without_rewriting_typed_history(self):
+        progress_at = time.time() - 1260
+        card = self.seed('CARD01', progress='~98% · report remains', progress_at=progress_at)
+        raw_progress = {'text': '~98% · report remains', 'at': progress_at, 'by': 'Conductor -001'}
         expected = {'text': '100% · done — A useful result', 'at': card['result']['at'], 'by': card['result']['by']}
+        typed_before = self.typed_snapshot()
         code, answer = self.request('/api/program-cards/progress?cores=CARD01')
-        self.assertEqual((code, answer['progress']['CARD01']), (200, expected))
+        self.assertEqual((code, answer['progress']['CARD01']), (200, raw_progress))
         self.assertEqual(self.single()['program']['progress'], expected)
         code, answer = self.request()
         self.assertEqual(code, 200)
         self.assertEqual(next(p for g in answer['groups'] for p in g['programs'])['progress'], expected)
-        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), (before, stamp))
+        self.assertEqual(self.typed_snapshot(), typed_before)
         self.assertEqual(self.calls, [])
 
-        # The store's resume rule, not a route-specific override, exposes resumed work.
+        # The store's resume rule, not a route-specific override, exposes resumed work through the
+        # builder's typed ProgramCards.all merge; the progress route reads the typed row directly.
         self.cards.resume('CARD01', at=card['result']['at'] + 1)
-        self.assertEqual(self.single()['program']['progress'], card['progress'])
+        self.assertEqual(self.single()['program']['progress'], raw_progress)
         code, answer = self.request('/api/program-cards/progress?cores=CARD01')
-        self.assertEqual((code, answer['progress']['CARD01']), (200, card['progress']))
+        self.assertEqual((code, answer['progress']['CARD01']), (200, raw_progress))
 
-    def test_bare_done_progress_gets_a_result_excerpt_in_both_routes(self):
+    def test_bare_done_progress_gets_a_result_excerpt_in_the_cards_route(self):
         card = self.seed('CARD01', progress='100% · done')
-        path = self.cards.folder / 'CARD01.json'
-        before, stamp = path.read_bytes(), path.stat().st_mtime_ns
-        expected = {**card['progress'], 'text': '100% · done — A useful result'}
+        raw_progress = {'text': '100% · done', 'at': card['progress']['at'], 'by': card['progress']['by']}
+        expected = {**raw_progress, 'text': '100% · done — A useful result'}
+        typed_before = self.typed_snapshot()
         code, answer = self.request('/api/program-cards/progress?cores=CARD01')
-        self.assertEqual((code, answer['progress']['CARD01']), (200, expected))
+        self.assertEqual((code, answer['progress']['CARD01']), (200, raw_progress))
         self.assertEqual(self.single()['program']['progress'], expected)
-        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), (before, stamp))
+        self.assertEqual(self.typed_snapshot(), typed_before)
         self.assertEqual(self.calls, [])
 
     def test_known_quiet_grace_and_live_join_both_backends(self):
@@ -272,63 +311,47 @@ class CardsRoutes(unittest.TestCase):
                                         'lifecycle': {'sealed': 'completed'}}
         self.assertEqual(self.single('CARD02')['program']['group'], 'forgettable')
 
-    def test_fresh_heals_newer_workflowy_without_a_text_write(self):
-        value = self.seed('CARD01')
-        value['workflowy_modified'] += 600
-        value['purpose']['text'] = 'Hand edited 雪'
-        value['purpose']['at'] = value['workflowy_modified']
-        self.fake_workflowy(value)
+    def test_typed_card_seal_request_decides_the_passive_group_not_the_canonical_echo(self):
+        """The typed Card Seal part (and typed ledger line) own seal_requested; Room's lifecycle echoes nothing usable."""
+        at = time.time() - 100
+        self.cards_store.upsert_card(
+            '[ap:CARD01]', kind='quick', purpose_text='Work', purpose_rev=1, purpose_at=at, purpose_by='fixture',
+            result_text='A useful result', result_state='done', result_at=at, result_by='fixture', updated_at=at,
+            seal_request={'why': 'done and nothing owed: please seal', 'at': at, 'by': 'fixture'})
+        self.pins.set('program:CARD01')
+        # The canonical lifecycle's request is a stale mirror echo; here it says nothing was asked.
+        self.room_programs['CARD01'] = {'turn_live': False, 'quiet_since': None, 'pause': None, 'status': 'done',
+                                        'lifecycle': {'sealed': None, 'seal_requested': None}}
+        program = self.single()['program']
+        self.assertEqual((program['group'], program['reason']), ('forgettable', 'done; seal requested'))
+        # A seal line (a reopened one carries its sealed_at too) fulfils the unchanged typed request
+        # while `sealed` stays None, so the publication must reproject on the request alone.
+        self.ledger['CARD01'] = {'sealed_at': int((at + 1) * 1000), 'seal': '[ap:SEAL01]', 'state': 'reopened'}
+        program = self.single()['program']
+        self.assertEqual((program['group'], program['reason']), ('forgettable', 'done; nothing owed'))
+        self.ledger.pop('CARD01', None)
+        # Canonical Room proves the seal through its pointer while the typed ledger has no line: the
+        # overlay reads that outcome as the seal fact, so the unchanged request is fulfilled, never
+        # reported as still waiting for a seal.
+        self.room_programs['CARD01'] = {'turn_live': False, 'quiet_since': None, 'pause': None, 'status': 'done',
+                                        'lifecycle': {'sealed': 'completed', 'seal': '[ap:SEAL01]',
+                                                      'sealed_at': at + 1}}
+        program = self.single()['program']
+        self.assertEqual((program['group'], program['reason']), ('forgettable', 'done; nothing owed'))
+        # The typed request withdrawn, while the canonical echo still claims one: typed truth wins.
+        self.cards_store.upsert_card('[ap:CARD01]', kind='quick', seal_request=None, updated_at=time.time())
+        self.room_programs['CARD01'] = {'turn_live': False, 'quiet_since': None, 'pause': None, 'status': 'done',
+                                        'lifecycle': {'sealed': None, 'seal_requested': {
+                                            'by': 'stale mirror', 'at': at - 5000, 'why': 'old', 'fulfilled': False}}}
+        program = self.single()['program']
+        self.assertEqual((program['group'], program['reason']), ('forgettable', 'done; nothing owed'))
+
+    def test_fresh_is_a_typed_read_and_never_contacts_workflowy(self):
+        self.seed('CARD01', progress='~40% · typed truth')
         data = self.single(fresh=True)
         self.assertEqual(data['fresh_status'], 'checked')
-        self.assertEqual(data['program']['purpose']['text'], 'Hand edited 雪')
-        self.assertEqual(self.cards.load('CARD01')['source'], 'fresh')
-        self.assertEqual([(f, v) for f, v, _, _ in self.calls], [('node', 'scry')])
-        self.assertTrue(0 < self.calls[0][3] <= 2)
-        self.assertEqual(self.calls[0][2]['depth'], 1)
-
-    def test_older_workflowy_cannot_replace_newer_file(self):
-        value = self.seed('CARD01')
-        original = self.cards.load('CARD01')
-        value['workflowy_modified'] -= 600
-        value['purpose']['text'] = 'Older'
-        self.fake_workflowy(value)
-        self.assertEqual(self.single(fresh=True)['program']['purpose'], original['purpose'])
-        self.assertEqual(self.cards.load('CARD01'), original)
-
-    def test_failed_fresh_keeps_the_card_and_stamp_visible(self):
-        value = self.seed('CARD01')
-        self.fake_workflowy(value, fail=True)
-        data = self.single(fresh=True)
-        self.assertEqual(data['fresh_status'], 'unavailable')
-        self.assertEqual(data['program']['from_workflowy_at'], value['workflowy_modified'])
-        self.assertEqual(data['program']['purpose'], value['purpose'])
-
-    def test_slow_fresh_returns_in_two_seconds_and_never_heals_late(self):
-        value = self.seed('CARD01')
-        original = self.cards.load('CARD01')
-        value['workflowy_modified'] += 600
-        value['purpose']['text'] = 'Too late'
-        self.fake_workflowy(value, delay=2.3)
-        start = time.monotonic()
-        data = self.single(fresh=True)
-        self.assertLess(time.monotonic() - start, 2.2)
-        self.assertEqual(data['fresh_status'], 'unavailable')
-        time.sleep(.4)
-        self.assertEqual(self.cards.load('CARD01'), original)
-
-    def test_program_lock_wait_is_also_bounded(self):
-        value = self.seed('CARD01')
-        fd = self.cards._lock_fd('CARD01')
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            self.fake_workflowy(value)
-            start = time.monotonic()
-            self.assertEqual(self.single(fresh=True)['fresh_status'], 'unavailable')
-            self.assertLess(time.monotonic() - start, 2.2)
-            self.assertEqual(self.calls, [])
-        finally:
-            import os
-            os.close(fd)
+        self.assertEqual(data['program']['progress']['text'], '~40% · typed truth')
+        self.assertEqual(self.calls, [])
 
     def test_clear_group_clears_only_forgettable_never_seals(self):
         self.seed('CARD01')
@@ -379,15 +402,15 @@ class CardsRoutes(unittest.TestCase):
         code, reply = self.change('restore', cleared=cleared['cleared'])
         self.assertEqual((code, reply['pins']), (200, original))
         self.assertEqual(reply['restored'], cleared['cleared'])
-        self.assertEqual(json.loads(self.path.read_text()).get('retained', {}), {})
+        self.assertEqual(self.pins.retained(['program:CARD01']), {})
 
-    def test_off_on_and_clear_restar_return_card_order_and_leave_text_untouched(self):
+    def test_off_on_and_clear_restar_return_card_order_and_leave_typed_text_untouched(self):
         for core, at in [('CARD03', 30), ('CARD02', 10), ('CARD01', 10)]:
             self.pins.clock = lambda at=at: at
             self.seed(core)
             self.pins.mark('program:' + core, 'keep')
         original = self.pins.all()
-        text = {p.name: p.read_bytes() for p in self.cards.folder.glob('*.json')}
+        typed = self.typed_snapshot()
 
         def ordered():
             code, data = self.request()
@@ -410,7 +433,7 @@ class CardsRoutes(unittest.TestCase):
                 code, reply = self.request('/api/pins', 'POST', {'schemaVersion': 1, 'key': key, 'pinned': True})
                 self.assertEqual((code, reply['pins']), (200, original))
                 self.assertEqual(ordered(), expected)
-        self.assertEqual({p.name: p.read_bytes() for p in self.cards.folder.glob('*.json')}, text)
+        self.assertEqual(self.typed_snapshot(), typed)
         self.assertEqual(self.ledger, {})
 
     def test_malformed_queries_and_methods(self):
@@ -455,7 +478,7 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual(restored['operationId'], 'cards-op-7')
         self.assertEqual(restored['restored'], retry['reconciled'])
         self.assertEqual(self.pins.all(), original)
-        self.assertEqual(json.loads(self.path.read_text()).get('retained', {}), {})
+        self.assertEqual(self.pins.retained(['program:CARD01']), {})
 
     def test_clear_without_an_operation_id_gets_a_server_name(self):
         self.seed('CARD01')

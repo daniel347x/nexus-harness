@@ -42,10 +42,16 @@ from universe import UniverseEvidence  # noqa: E402
 
 
 def _migrate_rig(rig):
-    """Ensure mark_* and prog_* gates are open on the isolated room_app store."""
+    """Ensure mark_*, prog_* and typed card gates are open on the isolated room_app store."""
+    from engine.prog import cards as cards_mod
+    from engine.prog import reports as reports_mod
     MarkStore(rig.writer).admit_fresh(ts=T0)
     ProgRecords.ensure(rig.writer)
     ProgRecords(rig.writer).mark_migrated(at=T0)
+    cards_mod.CardsStore(rig.writer)
+    reports_mod.ReportsStore(rig.writer)
+    with rig.writer.write("prog") as tx:
+        tx.execute("INSERT OR REPLACE INTO prog_cards_meta(key, value) VALUES ('migrated_at', ?)", (str(T0),))
 
 
 def test_claude_list_fill_uses_drain_page_not_20(room_app):
@@ -562,23 +568,23 @@ def test_opencode_follower_ignores_claude_seat_events_and_trims_large_activity_p
     assert act2["projections"][live_sid]["turn_live"] is False
 
 
-def test_program_cards_progress_avoids_n_plus_1_store_reader_opens(room_app, monkeypatch):
+def test_program_cards_progress_is_one_batched_typed_read(room_app, monkeypatch):
     """pane_program_cards.progress opens at most one Store.reader() across many cores, not one per core."""
+    from engine.prog.cards import CardsStore
     from engine.store import Store
 
     rig = room_app
     _migrate_rig(rig)
-    rig.cards.folder.mkdir(parents=True, exist_ok=True)
     cores = [f"PRG00{i}" for i in range(6)]
+    writer = CardsStore(rig.writer)
     for core in cores:
-        (rig.cards.folder / f"{core}.json").write_text(
-            f'{{"core": "{core}", "progress": {{"text": "line {core}"}}, "reports": {{"items": []}}}}',
-            encoding="utf-8",
-        )
+        writer.upsert_card(f"[ap:{core}]", kind="full", purpose_text="Work",
+                           progress_text=f"line {core}", updated_at=1.0)
     opens = []
     real_reader = Store.reader
     monkeypatch.setattr(Store, "reader", classmethod(lambda cls, *a, **kw: (opens.append(1), real_reader(*a, **kw))[1]))
 
     reply = pane_program_cards.progress(rig.cards, cores)
     assert len(reply["progress"]) == 6
+    assert all(reply["progress"][core]["text"] == f"line {core}" for core in cores)
     assert len(opens) <= 1, f"progress opened Store.reader() {len(opens)} times for 6 cores"
