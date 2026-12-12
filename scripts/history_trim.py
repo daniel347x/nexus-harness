@@ -2245,11 +2245,12 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
 #   id=opc-history@_write_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The sole unchanged-format plan writer: only after success and with the shipped-off plan switch enabled remove older exact-name plans beyond the newest observed count while protecting this pass's own plan. Cleanup errors append through the permanent receipt owner and never fail the write; overlaps may leave surplus until a quiescent pass.,
+#   comment=The sole unchanged-format plan writer: after success with trim enabled and trim_plans_keep set remove older exact-name plans beyond the newest observed count independently of retention_rules_enabled while protecting this pass's own plan. Cleanup errors append through the permanent receipt owner and never fail the write; overlaps may leave surplus until a quiescent pass.,
 # ]
 def _write_plan(plan, settings):
-    """Write unchanged plan bytes/path, then optionally retain newest plan count.
+    """Write unchanged plan bytes/path, then retain newest plans when trim is on.
 
+    A configured trim_plans_keep is independent of retention_rules_enabled.
     Only exact-name regular files beside archive_path are candidates. Own P is
     protected even when superseded; overlap/error surplus is not a completed
     bound. No diagnostic, permanent receipt or legacy gzip is owned here.
@@ -2260,7 +2261,7 @@ def _write_plan(plan, settings):
     path = folder / f'prune-plan-{stamp}.json'
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as output:
         output.write(history.compact(plan) + '\n')
-    if getattr(settings, 'retention_rules_enabled', False):
+    if getattr(settings, 'trim_enabled', False) and getattr(settings, 'trim_plans_keep', None) is not None:
         keep = max(1, int(getattr(settings, 'trim_plans_keep', oc_history_settings.DEFAULTS['trim_plans_keep'])))
         try:
             with os.scandir(folder) as entries:

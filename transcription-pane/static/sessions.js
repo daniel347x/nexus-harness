@@ -41,10 +41,9 @@
   const FOCUS_POLL_MS = 700, FOCUS_FINAL = ['done','failed','expired','superseded'];
   // The session list's width (percent of the page), dragged on its divider and remembered in this browser.
   const SIDE_WIDTH = 'pane_sidebar_width', SIDE_DEFAULT = 34, SIDE_MIN = 16, SIDE_MAX = 70;
-  // The page's column dividers (sideDivider): the session list's width, and Rounds/Starred/View measured from the right.
+  // The page's column dividers (sideDivider): the session list's width, and Rounds/View measured from the right.
   const COLUMNS = Object.freeze({side: {divider: 'sessions-divider', property: '--side-width', key: SIDE_WIDTH, initial: SIDE_DEFAULT, min: SIDE_MIN, max: SIDE_MAX, state: 'sideWidth'},
     view: {divider: 'view-divider', property: '--view-width', key: 'pane_view_width_v1', initial: 40, min: 16, max: 70, state: 'viewWidth', fromRight: true},
-    stars: {divider: 'stars-divider', property: '--stars-width', key: 'pane_stars_width_v1', initial: 34, min: 16, max: 70, state: 'starsWidth', fromRight: true},
     rounds: {divider: 'rounds-divider', property: '--rounds-width', key: 'pane_rounds_width_v1', initial: 34, min: 16, max: 70, state: 'roundsWidth', fromRight: true}});
   // This tab's last accepted Inspect and the conversation it was clicked in (sessionStorage: survives a reload, not the tab).
   const HELD_CALL = 'pane_tool_held';
@@ -3206,13 +3205,12 @@
     // Hidden, View is only hidden, never reloaded; it never covers the conversation.
     function viewApi() { try{return $('desktop-view-frame')?.contentWindow?.opcGlimpseView || null;}catch(_){return null;} }
     function viewShown() { return !!doc.documentElement?.classList?.contains('view-on'); }
-    // A pane the editor's toggles hid ('view', 'stars', 'conversation') shown again through the editor, so its toggle and
-    // saved layout follow; a page on its own has only View and ★ Starred to show, by their own marks.
+    // A pane the editor's toggles hid ('view', 'rounds', 'conversation') shown again through the editor, so its toggle and
+    // saved layout follow; a page on its own has only View to show, by its own mark.
     function revealPane(pane) {
       let up=null;try{up=view?.parent && view.parent!==view?view.parent.opcRevealPane:null;}catch(_){up=null;}
       if(typeof up==='function')return void up(pane);
       if(pane==='view'){doc.documentElement?.classList?.add('view-on');viewChanged();}
-      if(pane==='stars'){doc.documentElement?.classList?.add('stars-on');starsChanged();}
     }
     // Called whenever view-on may have changed (the editor calls it after every pane toggle): View coming on screen loads
     // on first use, or a View already loaded picks up a history another desktop View changed (resume).
@@ -3365,7 +3363,6 @@
       const target=result.outcome==='landed'?paintedTarget(exactRow(published)):null;
       if(!target){
         if(result.outcome==='unavailable')notice('That turn could not be loaded. The last visible rows are still here.',true);
-        else if(key)starNotice('That starred item is not in this conversation any more; its saved copy stays in the ★ list.');
         else notice('That turn is not in this conversation any more.',true);
         return false;
       }
@@ -3374,7 +3371,6 @@
       rememberReading({landed:true,requested,intent});
       target.classList.remove('reveal-flash');void target.offsetWidth;target.classList.add('reveal-flash');
       setTimeout(()=>target.classList.remove('reveal-flash'),2600);
-      if(key)starNotice('');
       return true;
     }
     // ---- ★ Starred (item-stars.js): the conversation's canonical session key (starKey's grammar without 'session:', an
@@ -3390,122 +3386,15 @@
       const core=[listed,session.program,session.lineage?.program].find(v=>/^[A-Z0-9]{6}$/.test(v || ''));
       return core || null;
     }
-    // The list's here(): the conversation on screen in this viewer (a view-only one included), never the Send target, and
-    // its name as the ribbon shows it, for This conversation's second line (display only).
-    function starsHere() { return {session:conversationKey(),program:sessionProgram(),title:state.session?sessionName(state.session):null}; }
-    function starsShown() { return !!doc.documentElement?.classList?.contains('stars-on'); }
-    // @beacon[
-    //   id=opc-pane@desktopStarsPane,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=The desktop ★ Starred pane, a column of its own right of the conversation and left of View, shown while this page's root carries stars-on (the editor's ★ Starred pane toggle, app.js paneToggles, or on a page on its own its own button): called whenever that may have changed, it mounts the shared list (item-stars.js openList) on first show, in #stars-list under the pane's title (#stars-pane) with #item-stars as the large reader's overlay, and otherwise tells it the pane left or came back (listShown). Hidden, it is only hidden, never remounted. This conversation and This program are the conversation on screen (ribbon repaints the list as that changes); Show in conversation is showStar.,
-    // ]
-    function starsChanged() {
-      const on=starsShown(),was=!!state.starsOn,stars=globalThis.opcItemStars;
-      $('pane-stars')?.setAttribute('aria-pressed',String(on));
-      if(on && $('stars-list') && stars?.available && stars.openList && !stars.listOpen()) {
-        state.starsOn=on;
-        return void stars.openList({host:$('stars-list'),overlay:$('item-stars'),here:starsHere,show:(key,entry)=>showStar(key,entry)});
-      }
-      if(on===was)return;
-      state.starsOn=on;stars?.listShown?.(on);
-    }
+    // Phone /m Programs sidebar forwarder: the desktop ★ Starred panel is absorbed into V2 Rounds; /m keeps its own ★ tab.
     // @beacon[
     //   id=opc-pane@desktopOpenStars,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Opens ★ Starred on the desktop at This conversation from the ribbon or All from the global menu. On the phone's Programs page the global menu asks /m for its Starred view. The notes pill goes to Rounds instead.,
+    //   comment=On the phone's Programs page (sidebarOnly) the global menu asks /m for its Starred view. Desktop ★ Starred was absorbed into V2's unified Rounds pane.,
     // ]
-    function openStars(scope,kind='starred') {
-      if(sidebarOnly){try{view.parent?.opcStarredList?.('all');}catch(_){/* not this origin's page */}return false;}
-      if(!$('stars-pane') || !globalThis.opcItemStars?.available)return false;
-      if(!starsShown())revealPane('stars');
-      starsChanged();
-      return opcItemStars.aimList({scope,kind});
-    }
-    // Show feedback belongs to the Starred list even while Programs is hidden.
-    function starNotice(text) {
-      const line=$('star-notice');if(!line)return;
-      line.textContent=text;line.hidden=!text;
-    }
-    // @beacon[
-    //   id=opc-pane@desktopShowStar,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=One selection-owned starred Show: use a resident exact key without discovery, otherwise locate in the shown copy then the live OpenCode or exact Claude binding then History before opening read-only and landing through showTurn under the same intent. The live candidates are searched while Programs shows 📦 History too, so an exact star opens its live conversation instead of refusing for the list's mode. Saved program facts survive an unknown binding; no inventory walk or late Show can reopen a departed conversation. Failure reports under the Starred list; forget tombstones never open live and Send and drafts stay untouched.,
-    // ]
-    async function showStar(key,entry) {
-      let where,missing=false,failure=null;
-      const title=entry?.label?.title || null;
-      const savedProgram=/^[A-Z0-9]{6}$/.test(entry?.label?.program || '') ? entry.label.program : null;
-      const readerOf=(session,scope)=>archived(session)?{backend:'history',address:[session.key]}:
-        isOpenCode(session)?{backend:'opencode',address:[session.id]}:{backend:hostBackend(session),address:[session.sessionRef,scope?.scopeRef]};
-      const out=await selection.showItem({
-        resident:()=>state.session && model.lookupItem(key)?{session:state.session,scope:state.scope,seq:model.lookupItem(key).seq}:null,
-        locate:async intent=>{
-          const current=()=>selection.current(intent),attempted=new Set();
-          try{where=await opcItemStars.resolve(key);}catch(e){failure=e.message;return null;}
-          if(!current())return null;
-          const turn=async(session,scope=null)=>{
-            if(!current())return null;
-            scope=scope || session.scopes?.find(s=>s.label==='main') || session.scopes?.[0];
-            const reader=readerOf(session,scope),address=JSON.stringify(reader);if(attempted.has(address))return null;attempted.add(address);
-            let found;
-            try{found=await opcItemStars.resolve(key,reader);}catch(e){failure=e.message;return null;}
-            if(!current())return null;
-            if(!Number.isSafeInteger(found.seq)){
-              if(found.available && found.complete)missing=true;
-              else if(found.available || (found.error && !['missing','stale','stale-epoch','stale-generation'].includes(found.status)))failure=found.error || 'the conversation reader has not supplied its whole history';
-              return null;
-            }
-            return {session,scope,seq:found.seq};
-          };
-          let found;
-          if(where.session && where.session===conversationKey() && (!where.trimmed || archived(state.session)))
-            if(found=await turn(state.session,state.scope))return found;
-          const live=where.live;
-          if(current() && live?.backend==='opencode')
-            if(found=await turn({...openCodeSession(live.id),program:savedProgram}))return found;
-          if(current() && (live?.backend==='claude' || live?.backend==='antigravity')) {
-            const isAgy=live.backend==='antigravity';
-            const target={projection:isAgy || live.executionId?'host':'native',
-              sessionKey:isAgy?'antigravity:agy-'+live.uuid:'claude:cc-'+live.uuid+(live.agentId?'/agent-'+live.agentId:''),
-              scope:'main',facts:{program:savedProgram,...(isAgy?{backend:'antigravity'}:{})}};
-            try {
-              const r=await selection.resolveExact(target,{intent});
-              if(!current())return null;
-              if(r.outcome==='ok') {
-                if(found=await turn(sessionFromBinding(target,r.binding,r.descriptor)))return found;
-              } else if(r.outcome!=='missing' && r.error)failure=r.error;
-            } catch(e){failure=e.message;}
-          }
-          if(current() && where.history) {
-            try {
-              const data=await json('/api/history/sessions?'+new URLSearchParams({keys:where.history.key}),{},Infinity);
-              if(!current())return null;
-              const row=[...(data?.claude || []),...(data?.opencode || [])].find(r=>archived(r) && r.archived?.key===where.history.key && ref(r.sessionRef) && Array.isArray(r.scopes) && r.scopes.length);
-              if(row && (found=await turn({...historySession(row),program:sessionProgram(row) || savedProgram})))return found;
-            } catch(e){if(e.code!==404)failure=e.message;}
-          }
-          return null;
-        },
-        open:(found,intent)=>{
-          showPane('conversation');
-          // A host and its native transcript share a key but not addresses or row numbers.
-          if(JSON.stringify(readerOf(state.session || {},state.scope))!==JSON.stringify(readerOf(found.session,found.scope)))
-            return browse(found.session,found.scope,null,{readOnly:true,intent});
-        },
-        land:(found,intent)=>{
-          showPane('conversation');
-          return showTurn({session:{title,descriptor:{identity:identityOf(found.session),scopeLabel:found.scope?.label}},
-            seq:found.seq,key,readOnly:true},beginReadingNavigation(),intent);
-        }
-      });
-      if(out.outcome==='attached')return true;
-      if(out.outcome==='superseded')return false;
-      if(selection.current(out.intent))starNotice(failure?'Cannot find that starred item: '+failure:missing?
-        'That starred item is not in this conversation any more; its saved copy stays in the ★ list.':
-        'That conversation is not available any more; its saved copy stays in the ★ list.');
+    function openStars() {
+      if(sidebarOnly){try{view.parent?.opcStarredList?.('all');}catch(_){/* not this origin's page */}}
       return false;
     }
     function lineageOpen(key,fallback) { return state.foldOpen.has(key)?state.foldOpen.get(key):state.lineageOpen.has(key)?state.lineageOpen.get(key):fallback; }
@@ -6594,13 +6483,25 @@
     }
     // @beacon[
     //   id=opc-pane@roundsHost,
-    //   slice_labels=opc-rounds,opc-pane,
+    //   slice_labels=opc-rounds,opc-pane,opc-v2-toggle,
     //   kind=ast,
-    //   comment=Re-hosts the one desktop rounds element only on a toggle. Settles the existing width anchor and starts the existing outline when a new conversation's first rows arrive (History and non-Managers included); aims by the pop-up rule as outline/read state arrive until touched. Same-conversation resets and jumps keep nodes and scroll. Uses the existing changed bridge and rounds updates; no phone host or second feeder.,
+    //   comment=Re-hosts the one desktop rounds element only on a toggle; while V2 Rounds owns the docked pane (state.v2RoundsOn), skips V1 outline/panel work and lazily mounts + notifies the /v2/?embed=rounds iframe of pane visibility instead. When toggled back to V1, settles the width anchor and starts the existing outline when a new conversation's first rows arrive.,
     // ]
     function roundsHost(aim=true) {
       const panel=$('history-rounds'),pane=$('rounds-pane');if(!panel?.setAttribute || !pane?.append)return;
       const on=!!parentEditor && !sidebarOnly && !!doc.documentElement?.classList?.contains('rounds-on');
+      if(state.v2RoundsOn) {
+        const frame=$('v2-rounds-frame');
+        if(on && frame && !frame.getAttribute('src'))frame.setAttribute('src','/v2/?embed=rounds');
+        postToV2Frame('v2-rounds-frame',{type:'v2-visibility',visible:on});
+        if(on)syncV2Selection();
+        if(state.roundsDocked) {
+          state.roundsDocked=false;
+          $('history').append(panel);panel.setAttribute('role','dialog');
+          roundsPanel(false,false,false);
+        }
+        return;
+      }
       const key=state.session?roundsKey():null,changed=on!==!!state.roundsDocked,switched=on && key!==state.roundsHostKey;
       if(!changed && !switched) {
         // A conversation chosen before its first rows arrive lands once they do. A same-conversation reset never arms this.
@@ -6784,8 +6685,6 @@
       if(again){again.disabled=!!state.reconnecting;again.dataset.attention=String(stale);text(again,state.reconnecting?'⟳ Reconnecting …':'⟳ Reconnect');}
       const button=$('history-follow');if(!button)return;
       latestBadge();
-      // ★ Starred's This conversation (and the name under it) and This program follow the conversation on screen.
-      const here=Object.values(starsHere()).join('\n');if(here!==state.starsHere){state.starsHere=here;globalThis.opcItemStars?.repaintList?.();}
       // Following lit means pinned to the newest turn the server has: a view that stopped updating
       // (an expired handle, a refused read) never shows it, whatever the toggle was.
       button.setAttribute('aria-pressed',String(state.follow && !stale));
@@ -8020,16 +7919,20 @@
       $('sessions-refresh').onclick=()=>{if(state.archive){useSource(true);void historyPage();return;}void list();void ocList();void pollOpenCodeActivity(true);};
       if($('sessions-actions')){
         const cards=cardButton('📇','program-cards-open',()=>openProgramCards());cards.dataset.menuLabel='Favorite program cards';
-        // ★ Starred messages and tool calls: the pane at All (the phone's Programs page, /m's ★ view); shown once the server has them.
-        const stars=cardButton('★','item-stars-open',()=>openStars('all'));stars.dataset.menuLabel='★ Starred messages and tool calls';stars.hidden=true;
         $('sessions-refresh').dataset.menuLabel='Refresh the session list';
         // ☑ Select programs: selection mode (selectMode), live list only; paintSelectBar keeps its words and hides it in History.
         const choose=cardButton('☑','sessions-select-mode',()=>selectMode(!state.select.on));choose.id='sessions-select-mode';
         choose.title='Select several programs, then apply one action (Unstar, Pin, Seal, Seal and accept …) to all of them';
-        $('sessions-actions').append(overflowMenu([$('sessions-refresh'),cards,choose,stars],'Programs actions','global-menu'));
+        const menuItems=[$('sessions-refresh'),cards,choose];
+        // On phone /m (sidebarOnly), keep ★ Starred in the Programs actions menu; desktop ★ Starred lives in V2 Rounds.
+        if(sidebarOnly){
+          const stars=cardButton('★','item-stars-open',()=>openStars());stars.dataset.menuLabel='★ Starred messages and tool calls';stars.hidden=true;
+          menuItems.push(stars);
+        }
+        $('sessions-actions').append(overflowMenu(menuItems,'Programs actions','global-menu'));
         paintSelectBar();
       }
-      void globalThis.opcItemStars?.ready.then(ok=>{for(const node of doc.querySelectorAll('.item-stars-open, #ribbon-stars'))node.hidden=!ok;if(ok)starsChanged();});
+      if(sidebarOnly)void globalThis.opcItemStars?.ready.then(ok=>{for(const node of doc.querySelectorAll('.item-stars-open'))node.hidden=!ok;});
       $('sessions-load-history')?.addEventListener?.('click',()=>void list(true));
       $('sessions-native-history')?.addEventListener?.('toggle',()=>{if($('sessions-native-history').open && !state.nativeHistoryLoaded && !state.inventoryBusy)void list(true);});
       compactHeader(!sidebarOnly && storedOpen(COMPACT_HEADER));
@@ -8042,7 +7945,7 @@
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
       if($('sessions-favorites')){$('sessions-favorites').onclick=()=>foldFavorites();favoritesLabel();}
       if(sidebarOnly && $('sessions-pinned-fold'))$('sessions-pinned-fold').onclick=togglePinned;
-      sideDivider();sideDivider(COLUMNS.view);sideDivider(COLUMNS.stars);sideDivider(COLUMNS.rounds);
+      sideDivider();sideDivider(COLUMNS.view);sideDivider(COLUMNS.rounds);
       // Choosing a live seal filter reads the latest status scan once (loadSealScan); a change drops an open Seal all preview.
       $('sessions-role').onchange=()=>{state.seals.preview=null;if(!state.archive && ['seal:unfinished','seal:finished','seal:sealed'].includes($('sessions-role').value))void loadSealScan();inventory();};
       if($('sessions-view')){$('sessions-view').value=setView();$('sessions-view').onchange=()=>void setView($('sessions-view').value);}
@@ -8050,9 +7953,8 @@
       if(sidebarOnly)view?.addEventListener?.('opc-glare',()=>inventory(true));
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))tickGlanceTimes();},1000);
       if(sidebarOnly)return; // This page is the existing sidebar, not a second conversation/editor.
-      // 📄 View and ★ Starred on a page on its own (inside the editor its header's pane toggles do this, and the buttons are not shown).
+      // 📄 View on a page on its own (inside the editor its header's pane toggles do this, and the button is not shown).
       if($('pane-view'))$('pane-view').onclick=()=>{if(!viewShown())return void showPane('view');doc.documentElement.classList.remove('view-on');viewChanged();};
-      if($('pane-stars'))$('pane-stars').onclick=()=>{if(!starsShown())return void revealPane('stars');doc.documentElement.classList.remove('stars-on');starsChanged();};
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
       // Reload reads the conversation again and lands on its newest turn, Following.
@@ -8104,8 +8006,6 @@
       // A view that stopped updating has nothing to follow: the toggle reconnects it instead.
       if($('history-follow'))$('history-follow').onclick=()=>state.session && (state.blocked || state.resyncWarn)?void reconnect():setFollow(!state.follow);
       if($('ribbon-reconnect'))$('ribbon-reconnect').onclick=()=>void reconnect();
-      // The ★ Starred pane, at This conversation. (A star's display hints come from starContext.)
-      if($('ribbon-stars'))$('ribbon-stars').onclick=()=>openStars('conversation');
       if($('ribbon-subagents'))$('ribbon-subagents').onclick=()=>setActivityHidden(!state.activityHidden);
       if($('ribbon-tools'))$('ribbon-tools').onclick=()=>{$('history-tools').checked=!$('history-tools').checked;$('history-tools').onchange();};
       if($('ribbon-thinking'))$('ribbon-thinking').onclick=()=>{
@@ -8181,6 +8081,7 @@
       state.v2SelectedId=sid;
       postToV2Frame('v2-conversation-frame',{type:'v2-active-session',sessionId:sid});
       postToV2Frame('v2-programs-frame',{type:'v2-active-session',sessionId:sid});
+      postToV2Frame('v2-rounds-frame',{type:'v2-active-session',sessionId:sid});
     }
     async function selectFromV2(rawId, {forceReload=false}={}) {
       if(typeof rawId!=='string' || !rawId.trim())return;
@@ -8257,58 +8158,78 @@
     //   id=opc-v2@wireV2Toggles,
     //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
     //   kind=ast,
-    //   comment=Wires the tiny V1/V2 toggles on the Programs and Conversation panes, lazily mounts /v2/?embed=programs and /v2/?embed=conversation iframes, pauses V1 conversation event polling while V2 Conversation shows, cleanly resumes and repaints V1 (bypassing stale card-gating, reloading empty bindings, and pinning scroll) when toggling back to V1, forwards V2 new-session/sub-session clicks to V1's existing dialogs, and keeps V1's single session selection in lockstep with V2 so Dictation always targets the same conversation.,
+    //   comment=Wires the tiny V1/V2 toggles on the Programs, Conversation and Rounds panes, lazily mounts /v2/?embed={programs,conversation,rounds} iframes (Rounds defaults to V2 and absorbs the desktop Starred panel), pauses V1 conversation polling and V1 rounds outline while V2 owns those panes, cleanly resumes V1 on toggle back, relays v2-jump-turn/v2-jump-latest/v2-marks-changed across V2 iframes, forwards V2 new-session clicks to V1 dialogs, and keeps V1's single session selection in lockstep with V2 so Dictation always targets the same conversation.,
     // ]
     function wireV2Toggles() {
-      const progToggle=$('v2-programs-toggle'), convToggle=$('v2-conversation-toggle');
-      if(!progToggle && !convToggle)return;
+      const progToggle=$('v2-programs-toggle'), convToggle=$('v2-conversation-toggle'), roundsToggle=$('v2-rounds-toggle');
+      if(!progToggle && !convToggle && !roundsToggle)return;
+      const roundsPaneVisible=()=>!parentEditor || !!doc.documentElement?.classList?.contains('rounds-on');
       const applyMode=(kind, ver, save)=>{
         const on=ver==='v2';
-        const isProg=kind==='programs';
-        const toggle=isProg?progToggle:convToggle;
-        const container=isProg?doc.querySelector('aside'):$('history');
-        const frameId=isProg?'v2-programs-frame':'v2-conversation-frame';
+        const isProg=kind==='programs', isRounds=kind==='rounds';
+        const toggle=isProg?progToggle:isRounds?roundsToggle:convToggle;
+        const container=isProg?doc.querySelector('aside'):isRounds?$('rounds-pane'):$('history');
+        const frameId=isProg?'v2-programs-frame':isRounds?'v2-rounds-frame':'v2-conversation-frame';
         const frame=$(frameId);
         if(!toggle || !container || !frame)return;
-        const wasOn=isProg?!!state.v2ProgramsOn:!!state.v2ConversationOn;
-        if(isProg)state.v2ProgramsOn=on; else state.v2ConversationOn=on;
+        const wasOn=isProg?!!state.v2ProgramsOn:isRounds?!!state.v2RoundsOn:!!state.v2ConversationOn;
+        if(isProg)state.v2ProgramsOn=on; else if(isRounds)state.v2RoundsOn=on; else state.v2ConversationOn=on;
         container.classList.toggle('v2-active',on);
         frame.hidden=!on;
         for(const b of toggle.querySelectorAll('button[data-v2-ver]')) {
           b.setAttribute('aria-pressed', String(b.dataset.v2Ver===(on?'v2':'v1')));
         }
         if(save) {
-          try { doc.defaultView?.localStorage?.setItem(isProg?'opc_v2_programs':'opc_v2_conversation', on?'v2':'v1'); } catch(_) {}
+          const storageKey=isProg?'opc_v2_programs':isRounds?'opc_v2_rounds':'opc_v2_conversation';
+          try { doc.defaultView?.localStorage?.setItem(storageKey, on?'v2':'v1'); } catch(_) {}
         }
         if(on) {
-          if(!frame.getAttribute('src'))frame.setAttribute('src', `/v2/?embed=${kind}`);
-          postToV2Frame(frameId,{type:'v2-visibility',visible:true});
-          syncV2Selection();
+          const vis=isRounds?roundsPaneVisible():true;
+          if(vis && !frame.getAttribute('src'))frame.setAttribute('src', `/v2/?embed=${kind}`);
+          postToV2Frame(frameId,{type:'v2-visibility',visible:vis});
+          if(vis)syncV2Selection();
+          if(isRounds)roundsHost(false);
         } else {
           postToV2Frame(frameId,{type:'v2-visibility',visible:false});
-          if(!isProg && (wasOn || save))resumeV1Conversation();
+          if(isRounds && (wasOn || save))roundsHost(true);
+          else if(!isProg && !isRounds && (wasOn || save))resumeV1Conversation();
         }
       };
-      for(const [kind, toggle, key] of [['programs',progToggle,'opc_v2_programs'],['conversation',convToggle,'opc_v2_conversation']]) {
+      for(const [kind, toggle, key, defVer] of [['programs',progToggle,'opc_v2_programs','v1'],['conversation',convToggle,'opc_v2_conversation','v1'],['rounds',roundsToggle,'opc_v2_rounds','v2']]) {
         if(!toggle)continue;
         for(const b of toggle.querySelectorAll('button[data-v2-ver]')) {
           b.onclick=()=>applyMode(kind, b.dataset.v2Ver, true);
         }
-        let stored='v1';
-        try { stored=doc.defaultView?.localStorage?.getItem(key)==='v2'?'v2':'v1'; } catch(_) {}
+        let stored=defVer;
+        try {
+          const raw=doc.defaultView?.localStorage?.getItem(key);
+          if(raw==='v2' || raw==='v1')stored=raw;
+        } catch(_) {}
         applyMode(kind, stored, false);
       }
       view?.addEventListener?.('message', event=>{
         if(event.origin!==origin || !event.data || event.data.schemaVersion!==1)return;
-        const pWin=$('v2-programs-frame')?.contentWindow, cWin=$('v2-conversation-frame')?.contentWindow;
-        if(event.source!==pWin && event.source!==cWin)return;
+        const pWin=$('v2-programs-frame')?.contentWindow, cWin=$('v2-conversation-frame')?.contentWindow, rWin=$('v2-rounds-frame')?.contentWindow;
+        if(event.source!==pWin && event.source!==cWin && event.source!==rWin)return;
         if(event.data.type==='v2-ready') {
-          const id=event.data.embed==='programs'?'v2-programs-frame':'v2-conversation-frame';
-          const vis=event.data.embed==='programs'?!!state.v2ProgramsOn:!!state.v2ConversationOn;
+          const id=event.data.embed==='programs'?'v2-programs-frame':event.data.embed==='rounds'?'v2-rounds-frame':'v2-conversation-frame';
+          const vis=event.data.embed==='programs'?!!state.v2ProgramsOn:event.data.embed==='rounds'?(!!state.v2RoundsOn && roundsPaneVisible()):!!state.v2ConversationOn;
           postToV2Frame(id,{type:'v2-visibility',visible:vis});
           syncV2Selection(state.v2SelectedId || null);
         } else if(event.data.type==='v2-select-session' && typeof event.data.sessionId==='string') {
           void selectFromV2(event.data.sessionId);
+        } else if(event.data.type==='v2-jump-turn' && typeof event.data.sessionId==='string') {
+          showPane('conversation');
+          if(event.data.sessionId!==state.v2SelectedId)void selectFromV2(event.data.sessionId);
+          postToV2Frame('v2-conversation-frame',{type:'v2-jump-turn',sessionId:event.data.sessionId,subject:event.data.subject || null,seq:typeof event.data.seq==='number'?event.data.seq:null});
+        } else if(event.data.type==='v2-jump-latest') {
+          if(state.v2ConversationOn)postToV2Frame('v2-conversation-frame',{type:'v2-jump-latest',sessionId:event.data.sessionId || state.v2SelectedId || null});
+          else if(state.session)setFollow(true);
+        } else if(event.data.type==='v2-marks-changed') {
+          const payload={type:'v2-marks-changed',sessionId:event.data.sessionId || state.v2SelectedId || null};
+          for(const [fid, win] of [['v2-programs-frame',pWin],['v2-conversation-frame',cWin],['v2-rounds-frame',rWin]]) {
+            if(win && event.source!==win)postToV2Frame(fid,payload);
+          }
         } else if(event.data.type==='v2-new-session') {
           const btn=$(event.data.kind==='sub'?'history-new-sub':'history-new-manager');
           if(btn && typeof btn.onclick==='function') {
@@ -8342,8 +8263,8 @@
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,conversationSnapshot:snapshot,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,runningControls,runningSelection,
-      compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager,managerConversation,
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,runningControls,runningSelection,
+      compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,conversationKey,currentManager,openCurrentManager,managerConversation,
       openReports:(core,anchor)=>programReports(state.cards.reports ? state.cards.reports.get(core) : state.cards.byCore.get(core)?.reports?.items,anchor),programShape,
       selectMode,bulkPlan,bulkRun,startCards,stopCards,syncCards,watchComposer,paintReaping};
   }
@@ -8365,7 +8286,7 @@
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again, the current Manager (read, open) for the
     // editor's older-Manager banner; the editor around this frame
-    // opens handles in View here, tells it when its 📄 View or ★ Starred pane toggle changed (changed), and asks for the inspector's
+    // opens handles in View here, tells it when its 📄 View or 🔔 Rounds pane toggle changed (changed), and asks for the inspector's
     // held call's turn (turnOf) and ☆ star (starOf).
     if(document.body?.dataset?.view!=='programs') {
       globalThis.opcProgramPosition=(handle,active)=>history.positionWhenReady(handle,active);
@@ -8373,7 +8294,7 @@
       globalThis.opcShowTurn=turn=>history.showTurn(turn);
       globalThis.opcCurrentManager=Object.freeze({read:history.currentManager,open:history.openCurrentManager});
       globalThis.opcDesktopView=Object.freeze({open:(handle,origin)=>history.openView(handle,origin || {from:'outside'}),show:pane=>history.showPane(pane || 'view'),
-        changed:()=>{history.viewChanged();history.starsChanged();history.roundsHost();},turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef),
+        changed:()=>{history.viewChanged();history.roundsHost();},turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef),
         watchComposer:(id,listener)=>history.watchComposer(id,listener)});
     }
   }

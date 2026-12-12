@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import db as v2db
+import marks_bridge
 import parsers
 
 DEFAULT_CLAUDE_ROOTS = (
@@ -23,7 +24,6 @@ DEFAULT_CLAUDE_ROOTS = (
 DEFAULT_OPENCODE_DB = Path.home() / ".local/share/opencode/opencode.db"
 DEFAULT_AGY_BRAIN_ROOT = Path.home() / ".gemini/antigravity-cli/brain"
 DEFAULT_AGY_RUNS_ROOT = Path.home() / ".local/state/opencode-companion/claude-headless/antigravity"
-DEFAULT_ENGINE_DB = Path.home() / ".local/state/opencode-companion/engine/engine.sqlite3"
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -91,7 +91,7 @@ def _epoch_ms(val: Any) -> int | None:
 #   id=opc-v2@V2Updater,
 #   slice_labels=opc-v2,opc-v2-updater,
 #   kind=ast,
-#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts, realpath-deduplicated Claude JSONL roots, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl (zero host.sqlite3 reads), and Room (closed per tick, canonical status/turn_live/context, archived/sealed excluded), plus on-demand single-session ingest and daily 30-day archive pruning.,
+#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts, realpath-deduplicated Claude JSONL roots, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl (zero host.sqlite3 reads), and Room (closed per tick, canonical status/turn_live/context, archived/sealed excluded, bounded recent Managers via Room.tenures+Room.sessions, plus Room.marks/Room.notes program/session/turn snapshots refreshed on witness change), plus on-demand single-session ingest and daily 30-day archive pruning.,
 # ]
 class V2Updater:
     def __init__(
@@ -105,7 +105,7 @@ class V2Updater:
         opencode_db_path: Path | str = DEFAULT_OPENCODE_DB,
         agy_brain_root: Path | str = DEFAULT_AGY_BRAIN_ROOT,
         agy_runs_root: Path | str = DEFAULT_AGY_RUNS_ROOT,
-        engine_db_path: Path | str | None = DEFAULT_ENGINE_DB,
+        engine_db_path: Path | str | None | Any = marks_bridge.USE_DEFAULT_ENGINE_DB,
         archive_dir: Path | str = v2db.DEFAULT_ARCHIVE_DIR,
         prune_age_days: int = 30,
         log_error: Callable[..., None] | None = None,
@@ -118,7 +118,8 @@ class V2Updater:
         self.opencode_db_path = Path(opencode_db_path)
         self.agy_brain_root = Path(agy_brain_root)
         self.agy_runs_root = Path(agy_runs_root)
-        self.engine_db_path = Path(engine_db_path) if engine_db_path is not None else None
+        self._engine_db_arg = engine_db_path
+        self.engine_db_path = marks_bridge.resolve_engine_db_path(engine_db_path)
         self.archive_dir = Path(archive_dir)
         self.prune_age_days = int(prune_age_days)
         self._log_error = log_error
@@ -142,6 +143,10 @@ class V2Updater:
         # In-memory Room state (never persisted as a programs table).
         self._room_programs: list[dict[str, Any]] = []
         self._room_sessions: dict[str, dict[str, Any]] = {}
+        self._room_managers: list[dict[str, Any]] | None = None
+        self._room_marks: dict[str, Any] | None = None
+        self._room_turn_items: dict[str, Any] | None = None
+        self._room_marks_witness: tuple[tuple[str, str], ...] = ()
         self._room_cursor: int = 0
         self._room_initialized: bool = False
         self._room_last_full_refresh: float = 0.0
@@ -311,6 +316,9 @@ class V2Updater:
             changed_seqs,
             programs_snapshot=list(self._room_programs) if programs_changed else None,
             room_sessions=dict(self._room_sessions) if programs_changed else None,
+            marks_snapshot=self._room_marks if programs_changed else None,
+            recent_managers=list(self._room_managers) if (programs_changed and self._room_managers is not None) else None,
+            turn_items_snapshot=self._room_turn_items if programs_changed else None,
         )
 
     # ------------------------------------------------------------------ Claude Code
@@ -986,10 +994,12 @@ class V2Updater:
             return False
         return False
 
-    # ------------------------------------------------------------------ Room metadata (0 idle engine.sqlite3 FDs)
+    # ------------------------------------------------------------------ Room metadata (0 idle engine store FDs)
 
     def _sync_room(self, changed_seqs: dict[str, int]) -> bool:
-        if self.engine_db_path is None or not self.engine_db_path.is_file():
+        engine_path = marks_bridge.resolve_engine_db_path(self._engine_db_arg)
+        self.engine_db_path = engine_path
+        if engine_path is None or not engine_path.is_file():
             return False
         try:
             from engine.room import Room
@@ -998,11 +1008,12 @@ class V2Updater:
 
         room = None
         try:
-            room = Room.open(self.engine_db_path)
+            room = Room.open(None if self._engine_db_arg is marks_bridge.USE_DEFAULT_ENGINE_DB else engine_path)
             now_mono = time.monotonic()
             if not self._room_initialized:
                 head_ans = room.changes(since=0, limit=1)
                 self._room_cursor = int((head_ans.get("data") or {}).get("head") or 0)
+                self._load_room_marks(room)
                 self._load_room_full(room, changed_seqs)
                 self._room_initialized = True
                 self._room_last_full_refresh = now_mono
@@ -1015,26 +1026,44 @@ class V2Updater:
             head = int(data.get("head") or self._room_cursor)
             reset = bool(data.get("reset"))
             periodic = (now_mono - self._room_last_full_refresh) >= 60.0
+            marks_witness = marks_bridge.read_marks_witness(room)
+            marks_changed = marks_witness != self._room_marks_witness
 
-            if not items and not reset and not periodic:
+            if not items and not reset and not periodic and not marks_changed:
                 return False
 
-            self._room_cursor = int(ch.get("next_cursor") or head)
-            v2db.set_cursor(self._conn, "room:events", {"event_id": self._room_cursor})
+            if items or reset:
+                self._room_cursor = int(ch.get("next_cursor") or head)
+                v2db.set_cursor(self._conn, "room:events", {"event_id": self._room_cursor})
 
             if reset or periodic or any(ev.get("program") for ev in items):
+                self._load_room_marks(room)
                 self._load_room_full(room, changed_seqs)
                 self._room_last_full_refresh = now_mono
                 return True
 
+            changed_any = False
+            if marks_changed:
+                self._load_room_marks(room)
+                changed_any = True
+
             affected_sids = list({ev["session"] for ev in items if ev.get("session")})
             if affected_sids:
                 refreshed = room.sessions_by_id(affected_sids)
+                mgr_touched = False
                 for sid, sdata in refreshed.items():
-                    self._room_sessions[sid] = self._compact_room_session(sdata)
-                    self._apply_room_meta_to_db(sid, self._room_sessions[sid], changed_seqs)
-                return True
-            return False
+                    compact = self._compact_room_session(sdata)
+                    self._room_sessions[sid] = compact
+                    self._apply_room_meta_to_db(sid, compact, changed_seqs)
+                    if compact.get("kind") == "manager" or compact.get("role") == "manager":
+                        mgr_touched = True
+                if mgr_touched or any("tenure" in str(ev.get("kind") or "") for ev in items):
+                    self._load_room_managers(room)
+                changed_any = True
+            elif any("tenure" in str(ev.get("kind") or "") for ev in items):
+                self._load_room_managers(room)
+                changed_any = True
+            return changed_any
         except Exception:  # noqa: BLE001
             return False
         finally:
@@ -1092,6 +1121,19 @@ class V2Updater:
             compact = self._compact_room_session(sdata)
             self._room_sessions[sid] = compact
             self._apply_room_meta_to_db(sid, compact, changed_seqs)
+        self._load_room_managers(room)
+
+    def _load_room_managers(self, room: Any) -> None:
+        sess_names = (self._room_marks or {}).get("sessions") if isinstance(self._room_marks, dict) else None
+        mgr_ans = marks_bridge.read_recent_managers(self.engine_db_path, room=room, session_names=sess_names)
+        if mgr_ans.get("available"):
+            self._room_managers = list(mgr_ans.get("managers") or [])
+
+    def _load_room_marks(self, room: Any) -> None:
+        snap = marks_bridge.read_global_marks(self.engine_db_path, room=room)
+        self._room_marks = snap
+        self._room_marks_witness = tuple(snap.get("witness") or ())
+        self._room_turn_items = marks_bridge.read_turn_items(self.engine_db_path, room=room, session_names=snap.get("sessions"))
 
     @staticmethod
     def _compact_room_session(sdata: dict[str, Any]) -> dict[str, Any]:

@@ -68,6 +68,29 @@ class V2ProxyAndToggleTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _do_write(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length else b""
+                test.upstream_hits.append((self.command, self.path, raw.decode("utf-8", errors="replace")))
+                if self.path == "/api/v2/marks":
+                    parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                    body = json.dumps({
+                        "ok": True,
+                        "method": self.command,
+                        "body": parsed,
+                        "ct": self.headers.get("Content-Type"),
+                    }).encode()
+                    self.send_response(200)
+                else:
+                    body = json.dumps({"ok": False, "error": "method not allowed"}).encode()
+                    self.send_response(405)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_POST = do_PUT = do_DELETE = _do_write
+
         class FakeCerts(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -98,10 +121,15 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         self.httpd.v2_base = f"http://127.0.0.1:{self.v2_srv.server_port}"
         self.port = self.httpd.server_port
 
-    def _req(self, method: str, path: str, headers: dict | None = None):
+    def _req(self, method: str, path: str, headers: dict | None = None, body: bytes | None = None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
-            c.request(method, path, headers=headers or {"Host": f"127.0.0.1:{self.port}"})
+            hdrs = dict(headers) if headers is not None else {"Host": f"127.0.0.1:{self.port}"}
+            if "Host" not in hdrs:
+                hdrs["Host"] = f"127.0.0.1:{self.port}"
+            if body is not None and "Content-Length" not in hdrs:
+                hdrs["Content-Length"] = str(len(body))
+            c.request(method, path, body=body, headers=hdrs)
             r = c.getresponse()
             return r.status, dict(r.getheaders()), r.read()
         finally:
@@ -120,13 +148,42 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(body), {"ok": True, "service": "v2-fake"})
 
-        # Non-GET/HEAD refused; OPTIONS preflight refused.
-        st, _h, _ = self._req("POST", "/api/v2/health")
+        # Non-/api/v2 writes refused (405); OPTIONS preflight refused (403).
+        st, _h, _ = self._req("POST", "/v2/", headers={"Content-Type": "application/json"}, body=b"{}")
         self.assertEqual(st, 405)
         st, _h, _ = self._req("OPTIONS", "/api/v2/health")
         self.assertEqual(st, 403)
+        st, _h, _ = self._req("OPTIONS", "/api/v2/marks")
+        self.assertEqual(st, 403)
 
-        # Cross-origin blocked on loopback.
+        # /api/v2/* writes require Content-Type: application/json and same-origin!
+        before = len(self.upstream_hits)
+        st, _h, _ = self._req("POST", "/api/v2/marks", headers={"Content-Type": "text/plain"}, body=b'{"action":"toggle"}')
+        self.assertEqual(st, 403)
+        self.assertEqual(len(self.upstream_hits), before)
+
+        st, _h, _ = self._req(
+            "POST", "/api/v2/marks",
+            headers={"Host": f"127.0.0.1:{self.port}", "Origin": "https://evil.example", "Content-Type": "application/json"},
+            body=b'{"action":"toggle"}',
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(len(self.upstream_hits), before)
+
+        # Valid loopback JSON POST/PUT/DELETE on /api/v2/marks forward cleanly with body & Content-Type.
+        payload = json.dumps({"action": "set", "subject": "program:[ap:KHCNY3]", "kind": "star"}).encode()
+        for method in ("POST", "PUT", "DELETE"):
+            st, _h, body = self._req(method, "/api/v2/marks", headers={"Content-Type": "application/json"}, body=payload)
+            self.assertEqual(st, 200)
+            ans = json.loads(body)
+            self.assertEqual(ans["method"], method)
+            self.assertEqual(ans["body"]["subject"], "program:[ap:KHCNY3]")
+
+        # V2's own 405 on POST /api/v2/health passes through cleanly.
+        st, _h, _ = self._req("POST", "/api/v2/health", headers={"Content-Type": "application/json"}, body=b"{}")
+        self.assertEqual(st, 405)
+
+        # Cross-origin GET blocked on loopback.
         st, _h, _ = self._req("GET", "/api/v2/health", headers={"Host": f"127.0.0.1:{self.port}", "Origin": "https://evil.example"})
         self.assertEqual(st, 403)
 
@@ -152,9 +209,15 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         policy.cloudflare.verifier.certs_url = f"http://127.0.0.1:{self.certs_srv.server_port}/cdn-cgi/access/certs"
         self.httpd.remote_origin_policy = policy
 
-        # Missing Cloudflare JWT on /api/v2/health -> 403, never forwarded to V2.
+        # Missing Cloudflare JWT on /api/v2/health or POST /api/v2/marks -> 403, never forwarded to V2.
         before = len(self.upstream_hits)
         st, _h, _ = self._req("GET", "/api/v2/health", headers={"Host": CF_AUTHORITY})
+        self.assertEqual(st, 403)
+        st, _h, _ = self._req(
+            "POST", "/api/v2/marks",
+            headers={"Host": CF_AUTHORITY, "Content-Type": "application/json"},
+            body=b'{"action":"toggle","subject":"program:[ap:KHCNY3]","kind":"star"}',
+        )
         self.assertEqual(st, 403)
         self.assertEqual(len(self.upstream_hits), before)
 
@@ -162,11 +225,34 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         st, _h, _ = self._req("GET", "/api/v2/health", headers={"Host": f"127.0.0.1:{self.port}", "Cf-Ray": "abc"})
         self.assertEqual(st, 403)
 
-        # Valid signed Cloudflare Access JWT -> 200 forwarded cleanly!
+        # Valid signed Cloudflare Access JWT -> GET and JSON POST forwarded cleanly; non-JSON POST still refused!
         tok = _cf_token()
         st, _h, body = self._req("GET", "/api/v2/health", headers={"Host": CF_AUTHORITY, "Cf-Access-Jwt-Assertion": tok})
         self.assertEqual(st, 200)
         self.assertTrue(json.loads(body)["ok"])
+
+        before_bad = len(self.upstream_hits)
+        st, _h, _ = self._req(
+            "POST", "/api/v2/marks",
+            headers={"Host": CF_AUTHORITY, "Cf-Access-Jwt-Assertion": tok, "Content-Type": "text/plain"},
+            body=b'{"action":"toggle"}',
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(len(self.upstream_hits), before_bad)
+
+        st, _h, body = self._req(
+            "POST", "/api/v2/marks",
+            headers={
+                "Host": CF_AUTHORITY,
+                "Cf-Access-Jwt-Assertion": tok,
+                "Origin": CF_ORIGIN,
+                "Sec-Fetch-Site": "same-origin",
+                "Content-Type": "application/json",
+            },
+            body=b'{"action":"toggle","subject":"program:[ap:KHCNY3]","kind":"star"}',
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["body"]["kind"], "star")
 
         st, _h, body = self._req("GET", "/v2/", headers={
             "Host": CF_AUTHORITY, "Cf-Access-Jwt-Assertion": tok,
@@ -200,6 +286,45 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         self.assertIn("'history-new-sub':'history-new-manager'", sessions_js)
         # Overlay CSS lets V1's existing New Manager / Sub-session dialog render cleanly above V2 Conversation without moving DOM nodes.
         self.assertIn("#history.v2-active > #history-topbar:has(#history-new-slot", sessions_css)
+
+    def test_stage_a_rounds_toggle_and_desktop_starred_deprecation_keeps_phone_intact(self):
+        """Stage A: V1 Rounds pane exposes V1/V2 toggle defaulting to V2, desktop ★ Starred panel/toggle is removed,
+        and phone /m Starred markup & forwarder remain intact."""
+        index_html = (PANE_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        app_js = (PANE_DIR / "static" / "app.js").read_text(encoding="utf-8")
+        style_css = (PANE_DIR / "static" / "style.css").read_text(encoding="utf-8")
+        sessions_html = (PANE_DIR / "static" / "sessions.html").read_text(encoding="utf-8")
+        sessions_js = (PANE_DIR / "static" / "sessions.js").read_text(encoding="utf-8")
+        sessions_css = (PANE_DIR / "static" / "sessions.css").read_text(encoding="utf-8")
+        m_html = (PANE_DIR / "static" / "m.html").read_text(encoding="utf-8")
+        m_programs_html = (PANE_DIR / "static" / "m-programs.html").read_text(encoding="utf-8")
+
+        # Desktop V2 Rounds toggle & iframe present.
+        self.assertIn('id="v2-rounds-toggle"', sessions_html)
+        self.assertIn('id="v2-rounds-frame"', sessions_html)
+        self.assertIn("#rounds-pane.v2-active > :not(.pane-title):not(#v2-rounds-toggle):not(#v2-rounds-frame)", sessions_css)
+        self.assertIn("['rounds',roundsToggle,'opc_v2_rounds','v2']", sessions_js)
+        self.assertIn("event.data.type==='v2-jump-turn'", sessions_js)
+        self.assertIn("event.data.type==='v2-marks-changed'", sessions_js)
+        self.assertIn("if(state.v2RoundsOn)", sessions_js)
+
+        # Superseded desktop ★ Starred panel & toggle removed cleanly.
+        self.assertNotIn('data-pane-toggle="stars"', index_html)
+        self.assertNotIn("'stars'", app_js)
+        self.assertNotIn("stars-on", app_js)
+        self.assertNotIn("hide-stars", style_css)
+        for dead in ('id="stars-pane"', 'id="stars-divider"', 'id="pane-stars"', 'id="ribbon-stars"'):
+            self.assertNotIn(dead, sessions_html)
+        self.assertNotIn("function starsChanged(", sessions_js)
+        self.assertNotIn("function showStar(", sessions_js)
+        self.assertNotIn("#stars-pane", sessions_css)
+        self.assertNotIn("#ribbon-stars", sessions_css)
+
+        # Shared large overlay (#item-stars) and phone /m Starred view stay intact.
+        self.assertIn('id="item-stars"', sessions_html)
+        self.assertIn("if(sidebarOnly){try{view.parent?.opcStarredList?.('all');}", sessions_js)
+        self.assertIn('id="m-starred"', m_html)
+        self.assertIn("item-stars.js", m_programs_html)
 
     def test_compute_server_python_closure_singleflight_and_warm_precompute(self):
         """Concurrent post-push requests must compute _compute_server_python_closure once (zero ast.parse stampede)."""

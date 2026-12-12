@@ -291,10 +291,15 @@ def test_clean_server_keeps_pid_environment_and_lifecycle(service_pane, args):
     pid = int(pane.pidfile.read_text())
     facts = pane.record(pid)
     assert facts["pid"] == pid
-    assert facts["argv"] == [str(pane.pane / "server.py")]
+    expected_log = str(pane.home / ".local/state/opencode-companion/transcription-pane.log")
+    assert facts["argv"] == [str(pane.pane / "server.py"), "--log-file", expected_log]
     assert Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") == [
-        b"python3", str(pane.pane / "server.py").encode(), b"",
+        b"python3", str(pane.pane / "server.py").encode(), b"--log-file", expected_log.encode(), b"",
     ]
+    # Zero external pipe-logger subprocesses and zero pipe FDs on the detached server.
+    assert not any(row["helper"] == "logger" for row in pane.calls())
+    fd_targets = [os.readlink(e.path) for e in os.scandir(f"/proc/{pid}/fd")]
+    assert not any(t.startswith("pipe:") for t in fd_targets), fd_targets
     assert facts["cwd"] == str(pane.cwd)
     assert facts["kept"] == pane.kept        # the manager's HOME and the declared XDG_STATE_HOME
     assert facts["undeclared_present"] == []  # storage keys and fixture markers stay in the caller
@@ -356,3 +361,42 @@ def test_help_with_real_cleaner_staged_is_inert(service_pane):
     assert pane.calls() == []
     assert not (pane.home / ".local").exists() and not pane.pidfile.exists()
     assert list(pane.records.iterdir()) == []
+
+
+def test_detached_launch_closes_inherited_caller_fds_and_strips_bindings(service_pane, tmp_path):
+    """Detached start.sh launch closes caller FDs > 2 (e.g. owner.lock), strips CC/AGY bindings, and spawns zero pipes."""
+    pane = service_pane
+    lock_file = tmp_path / "caller-owner.lock"
+    lock_file.write_text("lock", encoding="utf-8")
+    raw_fd = os.open(str(lock_file), os.O_RDWR)
+    os.set_inheritable(raw_fd, True)
+    env = dict(pane.env)
+    env["CC_CONTEXT_BINDING"] = "fake-cc-binding-token"
+    env["AGY_CONTEXT_BINDING"] = "fake-agy-binding-token"
+    try:
+        child = subprocess.Popen(
+            ["bash", str(pane.script), "start"],
+            cwd=pane.cwd,
+            env=env,
+            pass_fds=(raw_fd,),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        pane.wrappers.append(child.pid)
+        try:
+            stdout, stderr = child.communicate(timeout=30)
+        finally:
+            pane.adopt_detached()
+        assert (child.returncode, stderr) == (0, ""), (stdout, stderr)
+        pid = int(pane.pidfile.read_text())
+        pane.record(pid)
+        proc_env = Path(f"/proc/{pid}/environ").read_bytes()
+        assert b"CC_CONTEXT_BINDING=" not in proc_env
+        assert b"AGY_CONTEXT_BINDING=" not in proc_env
+        fd_targets = [os.readlink(e.path) for e in os.scandir(f"/proc/{pid}/fd")]
+        assert not any("caller-owner.lock" in t for t in fd_targets), fd_targets
+        assert not any(t.startswith("pipe:") for t in fd_targets), fd_targets
+        assert not any(row["helper"] == "logger" for row in pane.calls())
+    finally:
+        os.close(raw_fd)

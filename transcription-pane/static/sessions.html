@@ -83,9 +83,8 @@
 <section id="history" aria-label="Stored conversation">
 <div class="pane-title">Conversation</div>
 <div id="v2-conversation-toggle" class="v2-pane-toggle" role="group" aria-label="Conversation view version"><button type="button" data-v2-ver="v1" aria-pressed="true" title="Show V1 Conversation pane">V1</button><button type="button" data-v2-ver="v2" aria-pressed="false" title="Show V2 Conversation pane">V2</button></div>
-<!-- Only on this page on its own (no editor around it, whose header has the ★ Starred and 📄 View pane toggles): show or hide them. -->
+<!-- Only on this page on its own (no editor around it, whose header has the 📄 View pane toggle): show or hide View. -->
 <div id="history-switch" class="pane-switch">
-<button id="pane-stars" type="button" aria-pressed="false" title="Show or hide ★ Starred, right of the conversation: the messages and tool calls you starred or noted">★ Starred</button>
 <button id="pane-view" type="button" aria-pressed="false" title="Show or hide View: NEXUS documents and their history, at the right. A handle clicked on this page opens there">📄 View</button>
 </div>
 <div id="history-topbar"><span id="context-gauge" class="context-gauge" data-known="false" role="img" aria-label="Context gauge: unknown" title="Context: no figure known yet"></span>
@@ -120,7 +119,6 @@
 <button id="ribbon-thinking" class="chip" type="button" aria-pressed="false" title="Open or close every thinking block on screen">Thinking</button>
 <button id="ribbon-tools" class="chip" type="button" aria-pressed="false" title="Show only turns with tool calls (same as Tools only under more info)">Tools only</button>
 <button id="ribbon-subagents" class="chip" type="button" aria-pressed="true" title="Show or fold subagent activity">Subagents</button>
-<button id="ribbon-stars" class="chip" type="button" hidden title="★ Starred: the ★ Starred pane at this conversation (This program and All one click away). Show in conversation opens one read-only.">★ Starred</button>
 <button id="history-reload" class="chip" disabled title="Read this conversation again from the server and land on its newest turn, Following">Reload</button>
 <button id="history-successor" hidden>Select live Manager</button>
 <span id="ribbon-session" class="ribbon-session"></span>
@@ -139,14 +137,9 @@
 </div>
 <iframe id="v2-conversation-frame" class="v2-pane-frame" title="Manager App v2 Conversation" hidden></iframe>
 </section>
-<!-- The second desktop host of the ONE #history-rounds element; sessions.js roundsHost moves it here only on a toggle. -->
+<!-- Desktop Rounds pane: V2 unified Rounds & Starred iframe (/v2/?embed=rounds) by default, with V1/V2 toggle. Desktop ★ Starred panel deprecated and absorbed here. -->
 <div id="rounds-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Rounds width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow Rounds; remembered in this browser"></div>
-<section id="rounds-pane" aria-label="Rounds"><div class="pane-title">Rounds</div></section>
-<!-- ★ Starred: its own column right of the conversation, left of View: under its title the ★ list (item-stars.js openList, mounted in
-     #stars-list on first show), shown only while this page's root carries stars-on: the editor around this frame sets it from its
-     ★ Starred pane toggle, a page on its own from ★ Starred above. -->
-<div id="stars-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="★ Starred width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow ★ Starred; remembered in this browser"></div>
-<section id="stars-pane" class="opc-stars-host" aria-label="Starred messages and tool calls"><div class="pane-title">Starred</div><div id="stars-list"></div><p id="star-notice" role="status" hidden></p></section>
+<section id="rounds-pane" aria-label="Rounds"><div class="pane-title">Rounds</div><div id="v2-rounds-toggle" class="v2-pane-toggle" role="group" aria-label="Rounds view version"><button type="button" data-v2-ver="v1" aria-pressed="false" title="Show V1 Rounds pane">V1</button><button type="button" data-v2-ver="v2" aria-pressed="true" title="Show V2 unified Rounds &amp; Starred pane">V2</button></div><iframe id="v2-rounds-frame" class="v2-pane-frame" title="Manager App v2 Rounds" hidden></iframe></section>
 <!-- 📄 View: its own column at the right (glimpse.html, loaded on first use), shown only while this page's root carries view-on:
      the editor around this frame sets it from its 📄 View pane toggle, a page on its own from 📄 View above. -->
 <div id="view-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="View width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow View; remembered in this browser"></div>

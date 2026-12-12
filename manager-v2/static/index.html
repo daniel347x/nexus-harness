@@ -14,27 +14,66 @@
                placeholder="Paste ID (cc-…, ses_…, agy-…, UUID, or v1 summary)">
         <button id="v2-paste-go" type="button">Go</button>
       </div>
-      <div class="v2-side-meta">
-        <span id="v2-programs-status">Loading…</span>
-        <button id="v2-programs-refresh" type="button" class="v2-mini" title="Refresh list">⟳</button>
+
+      <div id="v2-programs-list-view" class="v2-programs-view">
+        <div class="v2-side-meta">
+          <span id="v2-programs-status">Loading…</span>
+          <button id="v2-programs-refresh" type="button" class="v2-mini" title="Refresh list">⟳</button>
+        </div>
+        <div id="v2-prog-filters" class="v2-prog-filters" role="group" aria-label="Filter programs by mark">
+          <button type="button" class="v2-filter-btn active" data-filter="all">All</button>
+          <button type="button" class="v2-filter-btn" data-filter="starred" title="Starred programs">★</button>
+          <button type="button" class="v2-filter-btn" data-filter="pinned" title="Pinned programs">📌</button>
+          <button type="button" class="v2-filter-btn" data-filter="bookmarked" title="Bookmarked programs">🔖</button>
+        </div>
+        <div class="v2-prog-legend" title="A yellow border means Room reports an active turn (turn_live) on this program right now.">
+          <span class="v2-legend-swatch" aria-hidden="true"></span>
+          <span>Yellow border = active turn right now</span>
+        </div>
+        <div id="v2-programs-scroll" class="v2-programs-scroll">
+          <div class="v2-section-head">Programs</div>
+          <div id="v2-programs-list"></div>
+          <div class="v2-section-head">Recent / Freestanding</div>
+          <div id="v2-recent-list"></div>
+        </div>
       </div>
-      <div class="v2-prog-legend" title="A yellow border means Room reports an active turn (turn_live) on this program right now.">
-        <span class="v2-legend-swatch" aria-hidden="true"></span>
-        <span>Yellow border = active turn right now</span>
-      </div>
-      <div id="v2-programs-scroll" class="v2-programs-scroll">
-        <div class="v2-section-head">Programs</div>
-        <div id="v2-programs-list"></div>
-        <div class="v2-section-head">Recent / Freestanding</div>
-        <div id="v2-recent-list"></div>
+
+      <div id="v2-program-detail-view" class="v2-programs-view" hidden>
+        <div class="v2-detail-nav">
+          <button id="v2-program-back" type="button" class="v2-btn v2-back-btn" title="Back to Programs (Esc)">← Programs</button>
+          <span id="v2-detail-handle" class="v2-meta-chip"></span>
+          <span class="v2-spacer"></span>
+          <button id="v2-detail-refresh" type="button" class="v2-mini" title="Refresh">⟳</button>
+        </div>
+        <div id="v2-detail-header" class="v2-detail-header"></div>
+        <div id="v2-program-sessions-scroll" class="v2-programs-scroll">
+          <div id="v2-detail-sessions-head" class="v2-section-head">Sessions</div>
+          <div id="v2-program-sessions-list"></div>
+        </div>
       </div>
     </aside>
 
     <section id="v2-conv-pane" class="v2-conv-pane" aria-label="Conversation">
       <div class="v2-conv-head">
+        <div id="v2-mgr-bar" class="v2-mgr-bar" hidden>
+          <label for="v2-recent-managers" class="v2-mgr-label">Managers</label>
+          <select id="v2-recent-managers" class="v2-mgr-select" aria-label="Recent Managers"></select>
+        </div>
         <div class="v2-conv-title-row">
           <span id="v2-conv-runtime" class="v2-badge" hidden></span>
           <strong id="v2-conv-title" class="v2-conv-title">Select or paste a session</strong>
+          <form id="v2-conv-rename-form" class="v2-rename-form" hidden>
+            <input id="v2-conv-rename-input" type="text" maxlength="80" spellcheck="false" autocomplete="off"
+                   placeholder="Session display name (empty clears)">
+            <button type="submit" class="v2-mini">Save</button>
+            <button id="v2-conv-rename-cancel" type="button" class="v2-mini">✕</button>
+          </form>
+          <div id="v2-conv-session-marks" class="v2-session-marks" hidden>
+            <button id="v2-conv-rename-btn" type="button" class="v2-mark-btn" title="Rename session (shared with V1)">✎</button>
+            <button id="v2-conv-star-btn" type="button" class="v2-mark-btn" title="Star session">☆</button>
+            <button id="v2-conv-pin-btn" type="button" class="v2-mark-btn" title="Pin session (showcase)">📌</button>
+            <button id="v2-conv-tag-btn" type="button" class="v2-mark-btn" title="Tag session">🏷</button>
+          </div>
           <span id="v2-conv-context" class="v2-context-chip" hidden></span>
           <span id="v2-conv-program" class="v2-meta-chip" hidden></span>
           <span id="v2-conv-state" class="v2-meta-chip" hidden></span>
@@ -48,7 +87,11 @@
           <button id="v2-first-btn" type="button" class="v2-btn" title="Jump to first turn">⤒ First</button>
           <button id="v2-latest-btn" type="button" class="v2-btn" title="Jump to latest turn">↓ Latest</button>
           <button id="v2-thinking-all-btn" type="button" class="v2-btn" aria-pressed="false" title="Expand or collapse all thinking blocks">Thinking ▸</button>
+          <button id="v2-rounds-toggle-btn" type="button" class="v2-btn v2-standalone-only" aria-pressed="false" title="Show or hide unified Rounds &amp; Starred pane">🔔 Rounds</button>
+          <button id="v2-unread-pill" type="button" class="v2-btn v2-unread-pill" hidden title="Jump to first unread assistant round"></button>
+          <button id="v2-mark-all-read-btn" type="button" class="v2-btn v2-mark-all-btn" hidden title="Mark all unread assistant rounds read">✓ Mark all read</button>
           <span id="v2-conv-counts" class="v2-dim"></span>
+          <span id="v2-conv-tags" class="v2-tags-inline"></span>
           <span class="v2-spacer"></span>
           <form id="v2-conv-paste-form" class="v2-inline-paste">
             <input id="v2-conv-paste-input" type="text" spellcheck="false" autocomplete="off"
@@ -62,7 +105,64 @@
         <div id="v2-turns-list" class="v2-turns-list"></div>
       </div>
     </section>
+
+    <aside id="v2-rounds-pane" class="v2-rounds-pane" aria-label="Rounds and Starred" hidden>
+      <div class="v2-rounds-head">
+        <div class="v2-rounds-row">
+          <div id="v2-rounds-scopes" class="v2-rounds-scopes" role="radiogroup" aria-label="Rounds scope">
+            <button type="button" class="v2-scope-btn active" data-rounds-scope="conversation" role="radio" aria-checked="true" title="All prose rounds, stars, notes, and tags in the current conversation">This conv</button>
+            <button type="button" class="v2-scope-btn" data-rounds-scope="all" role="radio" aria-checked="false" title="All starred, noted, and tagged turns across every conversation">All</button>
+          </div>
+          <div class="v2-rounds-toggles" role="group" aria-label="Filter rounds">
+            <button id="v2-rounds-filter-star" type="button" class="v2-mini" aria-pressed="false" title="Show starred items (combinable with 📝)">★</button>
+            <button id="v2-rounds-filter-note" type="button" class="v2-mini" aria-pressed="false" title="Show items with notes (combinable with ★)">📝</button>
+            <button id="v2-rounds-filter-desk" type="button" class="v2-mini" aria-pressed="false" title="Show Desk decisions &amp; open cards from Room">⚖️</button>
+            <button id="v2-rounds-collapse-notes" type="button" class="v2-mini" aria-pressed="false" title="Collapse or expand all notes">Collapse notes</button>
+            <button id="v2-rounds-refresh" type="button" class="v2-mini" title="Refresh rounds">⟳</button>
+          </div>
+        </div>
+        <div class="v2-rounds-search-row">
+          <input id="v2-rounds-search" type="search" spellcheck="false" autocomplete="off" placeholder="Filter rounds, notes, sessions…" aria-label="Filter rounds and starred items">
+        </div>
+        <div id="v2-rounds-tags-bar" class="v2-rounds-tags-bar" role="group" aria-label="Tag filter (click to multi-select; right-click or hold for NOT)" hidden></div>
+        <div class="v2-rounds-meta">
+          <span id="v2-rounds-summary" class="v2-dim"></span>
+          <span class="v2-spacer"></span>
+          <button id="v2-rounds-mark-all" type="button" class="v2-mini v2-mark-all-btn" hidden title="Mark all unread assistant rounds in this conversation read">✓ Mark all read</button>
+          <button id="v2-rounds-latest" type="button" class="v2-mini" title="Jump to latest turn">↓ Latest</button>
+        </div>
+      </div>
+      <div id="v2-rounds-scroll" class="v2-rounds-scroll">
+        <div id="v2-rounds-desk-list" class="v2-rounds-desk-list" hidden></div>
+        <div id="v2-rounds-list" class="v2-rounds-list"></div>
+      </div>
+    </aside>
   </div>
+
+  <div id="v2-tag-popover" class="v2-tag-popover" role="dialog" aria-label="Tags" hidden>
+    <div class="v2-tag-pop-head">
+      <span id="v2-tag-pop-title">Tags</span>
+      <button id="v2-tag-pop-close" type="button" class="v2-mini" title="Close">✕</button>
+    </div>
+    <div id="v2-tag-pop-list" class="v2-tag-pop-list"></div>
+    <form id="v2-tag-create-form" class="v2-tag-create-form">
+      <input id="v2-tag-create-name" type="text" maxlength="40" placeholder="New tag…" autocomplete="off">
+      <select id="v2-tag-create-color" aria-label="Tag color">
+        <option value="blue">blue</option>
+        <option value="red">red</option>
+        <option value="orange">orange</option>
+        <option value="amber">amber</option>
+        <option value="green">green</option>
+        <option value="teal">teal</option>
+        <option value="cyan">cyan</option>
+        <option value="purple">purple</option>
+        <option value="pink">pink</option>
+        <option value="gray">gray</option>
+      </select>
+      <button type="submit" class="v2-mini">Add</button>
+    </form>
+  </div>
+
   <script src="markdown.js"></script>
   <script src="app.js"></script>
 </body>
