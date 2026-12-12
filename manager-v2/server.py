@@ -38,7 +38,16 @@ DEFAULT_REQUEST_QUEUE_SIZE = 128
 DEFAULT_SOCKET_TIMEOUT = 30.0
 GZIP_MIN_BYTES = 1024
 MARK_BODY_LIMIT = 256 * 1024
-ALLOWED_STATIC = frozenset(("index.html", "app.js", "markdown.js", "style.css"))
+ALLOWED_STATIC = frozenset((
+    "index.html",
+    "app.js",
+    "markdown.js",
+    "style.css",
+    "v2-marks-client.js",
+    "v2-conversation-core.js",
+    "v2-rounds-pane.js",
+    "v2-widgets.css",
+))
 _CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 
@@ -316,7 +325,7 @@ def inspect_process_fds(engine_db_path: Path | str | None = None) -> dict[str, i
 #   id=opc-v2@V2Handler,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, dynamic engine.store.default_path() FD health checks, and loud 500/error reporting serving / and /v2/ static UI plus /api/v2/{health,programs,managers,rounds,decisions,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, on-demand Room lookups (tenures, sessions, decisions, cards, marks, notes), and MarkStore writes.,
+#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, dynamic engine.store.default_path() FD health checks, and loud 500/error reporting serving universal /v2/<asset> direct-mount JS/CSS modules plus /api/v2/{health,programs,managers,rounds,decisions/<ruling_id>,notes/<kind>/<id>,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, on-demand Room lookups (tenures, sessions, decision, note, marks, notes), and MarkStore writes.,
 # ]
 class V2Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -475,8 +484,10 @@ class V2Handler(BaseHTTPRequestHandler):
             return self._handle_managers()
         if path == "/api/v2/rounds":
             return self._handle_rounds(query)
-        if path == "/api/v2/decisions":
-            return self._handle_decisions(query)
+        if path.startswith("/api/v2/decisions/"):
+            return self._handle_decision(unquote(path[len("/api/v2/decisions/"):]))
+        if path.startswith("/api/v2/notes/"):
+            return self._handle_note(path[len("/api/v2/notes/"):], query)
         if path.startswith("/api/v2/sessions/"):
             return self._handle_sessions(path[len("/api/v2/sessions/"):], query)
 
@@ -559,10 +570,36 @@ class V2Handler(BaseHTTPRequestHandler):
             return
         self._json(200, res)
 
-    def _handle_decisions(self, query: dict[str, list[str]]) -> None:
+    def _handle_decision(self, ruling_id: str) -> None:
         engine_db = self._engine_db_arg()
-        prog = (query.get("program") or [None])[0]
-        res = marks_bridge.read_desk_decisions(engine_db, program=prog)
+        try:
+            res = marks_bridge.read_decision(engine_db, ruling_id)
+        except marks_bridge.MarkBridgeError as exc:
+            self._json(exc.code, {"ok": False, "status": exc.status, "error": str(exc)})
+            return
+        self._json(200, res)
+
+    def _handle_note(self, tail: str, query: dict[str, list[str]]) -> None:
+        engine_db = self._engine_db_arg()
+        head, sep, rest = tail.partition("/")
+        subject_kind = unquote(head).strip()
+        subject_id = unquote(rest).strip() if sep else ""
+        if not subject_kind or not subject_id:
+            self._json(400, {"ok": False, "status": "schema", "error": "expected /api/v2/notes/<subject_kind>/<subject_id>"})
+            return
+        inc_parts = (query.get("include_parts") or ["1"])[0] not in ("0", "false", "no")
+        inc_cap = (query.get("include_captured") or ["1"])[0] not in ("0", "false", "no")
+        try:
+            res = marks_bridge.read_note(
+                engine_db,
+                subject_kind,
+                subject_id,
+                include_parts=inc_parts,
+                include_captured=inc_cap,
+            )
+        except marks_bridge.MarkBridgeError as exc:
+            self._json(exc.code, {"ok": False, "status": exc.status, "error": str(exc)})
+            return
         self._json(200, res)
 
     def _check_write_origin(self) -> tuple[int, str] | None:
@@ -619,6 +656,11 @@ class V2Handler(BaseHTTPRequestHandler):
                 if session_vals and session_vals[0]:
                     sid = v2db.extract_session_id(session_vals[0]) or session_vals[0]
                     data = marks_bridge.read_session_marks(engine_db, sid)
+                    self.server.v2_reader.overlay_session_turn_notes(
+                        sid,
+                        data,
+                        on_demand_turn_items=lambda: marks_bridge.read_turn_items(engine_db),
+                    )
                 else:
                     snap = marks_bridge.read_global_marks(engine_db)
                     data = {"ok": True, **{k: v for k, v in snap.items() if k != "witness"}}
@@ -660,7 +702,13 @@ class V2Handler(BaseHTTPRequestHandler):
                 if not sid and subj.startswith("turn:"):
                     sid = subj[len("turn:"):].partition("@")[0]
                 if sid:
-                    res["session_marks"] = marks_bridge.read_session_marks(engine_db, sid)
+                    smarks = marks_bridge.read_session_marks(engine_db, sid)
+                    self.server.v2_reader.overlay_session_turn_notes(
+                        sid,
+                        smarks,
+                        on_demand_turn_items=lambda: marks_bridge.read_turn_items(engine_db),
+                    )
+                    res["session_marks"] = smarks
         except marks_bridge.MarkBridgeError as exc:
             self._json(exc.code, {"ok": False, "status": exc.status, "error": str(exc)})
             return

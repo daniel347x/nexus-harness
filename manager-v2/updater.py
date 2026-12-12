@@ -1149,6 +1149,7 @@ class V2Updater:
             "state": sdata.get("state") or "unknown",
             "phase": sdata.get("phase"),
             "title": sdata.get("title"),
+            "manager_session": sdata.get("manager_session"),
             "created": sdata.get("created"),
             "recency": sdata.get("recency"),
             "updated_at": _epoch_ms(sdata.get("recency") or sdata.get("state_at") or sdata.get("created")) or 0,

@@ -187,8 +187,22 @@ def _valid_tag_name(value: Any) -> str:
 # --------------------------------------------------------------------------- Read via Room.marks (0 idle FDs)
 
 def read_marks_witness(room: Room) -> tuple[tuple[str, str], ...]:
-    """Cheap (~0.05 ms) read-only revision witness for global non-turn marks on an already-open Room."""
+    """Cheap (~0.05 ms) read-only revision witness for global/turn marks on an already-open Room.
+
+    Prefers Room.mark_revisions (Destination Ticket 1) once landed; falls back to the isolated
+    MarkStore(room.store) witness read until then.
+    """
     try:
+        if hasattr(room, "mark_revisions"):
+            ans = room.mark_revisions(list(_GLOBAL_REV_KINDS))
+            if isinstance(ans, dict) and ans.get("ok"):
+                data = ans.get("data") or {}
+                since = data.get("round_reads_since")
+                revs = data.get("revisions") if isinstance(data.get("revisions"), dict) else {}
+                return (
+                    ("round_reads_since", "" if since is None else str(since)),
+                    *tuple((f"rev:{k}", str(revs.get(k, 0))) for k in _GLOBAL_REV_KINDS),
+                )
         ms = MarkStore(room.store)
         since = ms.get_meta("round_reads_since") or ""
         return (
@@ -201,6 +215,11 @@ def read_marks_witness(room: Room) -> tuple[tuple[str, str], ...]:
 
 def _read_round_reads_since(room: Room) -> float | None:
     try:
+        if hasattr(room, "mark_revisions"):
+            ans = room.mark_revisions(())
+            if isinstance(ans, dict) and ans.get("ok"):
+                val = (ans.get("data") or {}).get("round_reads_since")
+                return None if val in (None, "") else float(val)
         val = MarkStore(room.store).get_meta("round_reads_since")
         if val in (None, ""):
             return None
@@ -215,6 +234,7 @@ def _drain_room_marks(
     kind: str | None = None,
     subject_prefix: str | None = None,
     subject: str | None = None,
+    include_cleared: bool = False,
     include_tag_defs: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Page Room.marks() to completion without keeping any store handle open past the caller's finally."""
@@ -227,6 +247,7 @@ def _drain_room_marks(
             kind=kind,
             subject_prefix=subject_prefix,
             subject=subject,
+            include_cleared=include_cleared,
             include_tag_defs=(include_tag_defs and first),
             limit=500,
             cursor=cursor,
@@ -549,7 +570,7 @@ def read_session_room_info(
 #   id=opc-v2@read_recent_managers,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Reads the most recent Manager sessions with legitimate canonical Room states (starting, open, closed; ended and unknown excluded) strictly through Room.tenures("primary"), Room.sessions(kind="manager"), and Room.marks(kind="name") via engine.store.default_path(), closing Room in finally for 0 idle FDs.,
+#   comment=Reads the most recent Manager sessions with legitimate canonical Room states (starting, open, closed; ended and unknown excluded) strictly through Room.tenures("primary"), Room.sessions(kind="manager"), and Room.marks(kind="name") via engine.store.default_path(), forwarding Room generation, manager_session, display, context, account, resumable, and can_receive_now fields and closing Room in finally for 0 idle FDs.,
 # ]
 def read_recent_managers(
     engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB,
@@ -597,12 +618,26 @@ def read_recent_managers(
             continue
         rec = row.get("recency") or row.get("state_at") or row.get("created") or 0
         rec_s = float(rec) / 1000.0 if isinstance(rec, (int, float)) and rec > 1e11 else (float(rec) if isinstance(rec, (int, float)) else 0.0)
+        assessment = row.get("assessment") if isinstance(row.get("assessment"), dict) else {}
+        lifecycle = assessment.get("lifecycle") if isinstance(assessment.get("lifecycle"), dict) else {}
+        work = assessment.get("work") if isinstance(assessment.get("work"), dict) else {}
+        disp = row.get("display")
+        ctx = row.get("context")
+        acct = row.get("account")
+        can_recv = work.get("can_receive_now")
         by_sid[sid] = {
             "id": sid,
             "runtime": str(row.get("backend") or ("opencode" if sid.startswith("ses_") else ("antigravity" if sid.startswith("agy-") else "claude"))),
             "state": state,
             "phase": row.get("phase"),
             "turn_live": bool(row.get("turn_live")),
+            "generation": row.get("generation"),
+            "manager_session": row.get("manager_session"),
+            "display": dict(disp) if isinstance(disp, dict) else None,
+            "context": dict(ctx) if isinstance(ctx, dict) else None,
+            "account": dict(acct) if isinstance(acct, dict) else None,
+            "resumable": lifecycle.get("resumable"),
+            "can_receive_now": dict(can_recv) if isinstance(can_recv, dict) else can_recv,
             "is_primary": False,
             "tenure_state": None,
             "tenure_number": None,
@@ -632,6 +667,13 @@ def read_recent_managers(
                 "state": state,
                 "phase": trow.get("phase"),
                 "turn_live": False,
+                "generation": None,
+                "manager_session": None,
+                "display": None,
+                "context": None,
+                "account": None,
+                "resumable": None,
+                "can_receive_now": None,
                 "is_primary": is_primary,
                 "tenure_state": trow.get("tenure_state"),
                 "tenure_number": trow.get("number"),
@@ -659,7 +701,7 @@ def read_recent_managers(
         mark_name = nm.get("name") if isinstance(nm, dict) and isinstance(nm.get("name"), str) and nm["name"].strip() else None
         ms_num = nm.get("manager_session") if isinstance(nm, dict) else None
         entry["display_name"] = mark_name or entry.get("tenure_title") or entry.get("title") or sid
-        entry["manager_session"] = ms_num
+        entry["manager_session"] = ms_num or entry.get("manager_session")
         managers.append(entry)
 
     managers.sort(
@@ -673,11 +715,27 @@ def read_recent_managers(
     return {"available": True, "managers": managers[:cap]}
 
 
+def _extract_turn_meta(meta: Any) -> dict[str, Any]:
+    if not isinstance(meta, dict):
+        return {}
+    out: dict[str, Any] = {
+        "role": meta.get("role"),
+        "time": meta.get("time"),
+        "excerpt": meta.get("excerpt") or "",
+        "seq": meta.get("seq"),
+        "backend": meta.get("backend"),
+        "label": dict(meta["label"]) if isinstance(meta.get("label"), dict) else {},
+    }
+    if any(out[k] for k in ("role", "time", "excerpt", "backend", "label")) or out["seq"] is not None:
+        return out
+    return {}
+
+
 # @beacon[
 #   id=opc-v2@read_turn_items,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Reads all active turn stars, turn tags, and live non-empty turn notes strictly through Room.marks and Room.notes via engine.store.default_path() (closing Room in finally for 0 idle FDs) to power V2's unified Rounds and Starred pane.,
+#   comment=Reads all active turn stars, turn tags, and live non-empty turn notes strictly through Room.marks (with include_cleared=True on turn stars so unstarred-but-noted/tagged turns recover retained metadata without creating fake star rows) and Room.notes via engine.store.default_path(), closing Room in finally for 0 idle FDs.,
 # ]
 def read_turn_items(
     engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB,
@@ -700,7 +758,13 @@ def read_turn_items(
             }
     assert room is not None
     try:
-        star_rows, tag_defs = _drain_room_marks(room, kind="star", subject_prefix="turn:", include_tag_defs=True)
+        star_rows, tag_defs = _drain_room_marks(
+            room,
+            kind="star",
+            subject_prefix="turn:",
+            include_cleared=True,
+            include_tag_defs=True,
+        )
         tag_rows, _ = _drain_room_marks(room, kind="tag", subject_prefix="turn:")
         note_rows = _drain_room_notes(room, subject_kind="turn", state="live", include_empty=False)
         names_map = session_names
@@ -727,6 +791,7 @@ def read_turn_items(
 
     valid_tag_ids = {d["tag_id"] for d in tag_defs}
     items: dict[str, dict[str, Any]] = {}
+    cleared_star_meta: dict[str, dict[str, Any]] = {}
 
     def ensure_item(subj: str) -> dict[str, Any] | None:
         if not subj.startswith("turn:") or "@" not in subj:
@@ -750,22 +815,21 @@ def read_turn_items(
         )
 
     for row in star_rows:
-        entry = ensure_item(str(row.get("subject") or ""))
+        subj = str(row.get("subject") or "")
+        extracted = _extract_turn_meta(row.get("meta"))
+        if row.get("cleared_at") is not None:
+            # Keep retained star metadata ONLY for subjects that carry a live note or active tag (never emit fake stars).
+            if extracted:
+                cleared_star_meta[subj] = extracted
+            continue
+        entry = ensure_item(subj)
         if entry is None:
             continue
         entry["starred"] = True
         if isinstance(row.get("set_at"), (int, float)):
             entry["set_at"] = float(row["set_at"])
-        meta = row.get("meta")
-        if isinstance(meta, dict):
-            entry["meta"] = {
-                "role": meta.get("role"),
-                "time": meta.get("time"),
-                "excerpt": meta.get("excerpt") or "",
-                "seq": meta.get("seq"),
-                "backend": meta.get("backend"),
-                "label": dict(meta["label"]) if isinstance(meta.get("label"), dict) else {},
-            }
+        if extracted:
+            entry["meta"] = extracted
 
     for row in note_rows:
         entry = ensure_item(str(row.get("subject") or ""))
@@ -778,6 +842,10 @@ def read_turn_items(
         nat = row.get("noted_at") or row.get("updated_at") or row.get("created_at")
         entry["noted_at"] = float(nat) if isinstance(nat, (int, float)) else None
         entry["note_version"] = int(row["version"]) if isinstance(row.get("version"), int) else None
+        if not entry["meta"]:
+            cap_meta = _extract_turn_meta(row.get("capture_meta"))
+            if cap_meta:
+                entry["meta"] = cap_meta
 
     for row in tag_rows:
         entry = ensure_item(str(row.get("subject") or ""))
@@ -786,6 +854,14 @@ def read_turn_items(
         tid = str(row.get("value") or "")
         if tid and (not valid_tag_ids or tid in valid_tag_ids) and tid not in entry["tags"]:
             entry["tags"].append(tid)
+        if not entry["meta"]:
+            tag_meta = _extract_turn_meta(row.get("meta"))
+            if tag_meta:
+                entry["meta"] = tag_meta
+
+    for subj, entry in items.items():
+        if not entry["meta"] and subj in cleared_star_meta:
+            entry["meta"] = cleared_star_meta[subj]
 
     return {
         "available": True,
@@ -797,96 +873,121 @@ def read_turn_items(
     }
 
 
+_DECISION_ID_RE = re.compile(r"^(?:D-\d+|DR-\d{8}-\d+)$", re.IGNORECASE)
+_NOTE_KIND_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+
+
 # @beacon[
-#   id=opc-v2@read_desk_decisions,
+#   id=opc-v2@read_decision,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=On-demand Room read for the V2 Rounds scale icon (⚖️): queries Room.cards() and Room.decisions(open_only=True) strictly through Room via engine.store.default_path() and closes Room immediately in finally for 0 idle FDs.,
+#   comment=On-demand Room.decision(ruling_id) lookup for clicking a DR-… or D-… badge in V2 Rounds/Conversation, resolving engine.store.default_path() and closing Room immediately in finally for 0 idle FDs.,
 # ]
-def read_desk_decisions(
-    engine_db_path: Path | str | None | Any = USE_DEFAULT_ENGINE_DB,
-    *,
-    program: str | None = None,
+def read_decision(
+    engine_db_path: Path | str | None | Any,
+    ruling_id: str,
 ) -> dict[str, Any]:
-    """Read open Desk cards and open Docket decisions strictly through Room."""
-    clean_prog: str | None = None
-    if isinstance(program, str) and program.strip():
-        m = _CORE_RE.fullmatch(program.strip())
-        if m:
-            clean_prog = f"[ap:{m.group(1)}]"
+    """Read one Desk ruling (DR-YYYYMMDD-NNN) or Docket decision (D-N) strictly through Room.decision()."""
+    clean_id = str(ruling_id or "").strip().upper()
+    if not _DECISION_ID_RE.fullmatch(clean_id):
+        raise MarkBridgeError(400, "schema", "expected decision id D-<n> or ruling id DR-YYYYMMDD-NNN")
     room = _open_room_for_path(engine_db_path)
     if room is None:
-        return {"ok": True, "available": False, "program": clean_prog, "cards": [], "decisions": []}
+        return {"ok": True, "available": False, "id": clean_id, "decision": None, "rulings": [], "fates": []}
     try:
-        cards_ans = room.cards(program=clean_prog, limit=100)
-        decs_ans = room.decisions(open_only=True, program=clean_prog, limit=100)
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": True, "available": False, "program": clean_prog, "error": str(exc), "cards": [], "decisions": []}
+        ans = room.decision(clean_id)
     finally:
         try:
             room.store.close()
         except Exception:  # noqa: BLE001
             pass
 
-    cards_ok = isinstance(cards_ans, dict) and bool(cards_ans.get("ok"))
-    decs_ok = isinstance(decs_ans, dict) and bool(decs_ans.get("ok"))
-    if not cards_ok and not decs_ok:
-        return {"ok": True, "available": False, "program": clean_prog, "cards": [], "decisions": []}
+    if not isinstance(ans, dict):
+        raise MarkBridgeError(502, "read_error", "Room.decision returned invalid response")
+    if not ans.get("ok"):
+        err = ans.get("error") if isinstance(ans.get("error"), dict) else {}
+        code = str(err.get("code") or "read_error")
+        msg = str(err.get("message") or f"decision lookup failed for {clean_id}")
+        if code == "not_found":
+            raise MarkBridgeError(404, "missing", msg)
+        if code == "unknown_coverage":
+            return {"ok": True, "available": False, "id": clean_id, "error": msg, "decision": None, "rulings": [], "fates": []}
+        raise MarkBridgeError(502, code, msg)
 
-    cards_out: list[dict[str, Any]] = []
-    bound_decision_ids: set[str] = set()
-    for c in (cards_ans.get("items") or []) if cards_ok else []:
-        if not isinstance(c, dict):
-            continue
-        did = c.get("decision_id")
-        if isinstance(did, str) and did:
-            bound_decision_ids.add(did)
-        item = c.get("item") if isinstance(c.get("item"), dict) else {}
-        written = c.get("written") if isinstance(c.get("written"), dict) else {}
-        cards_out.append({
-            "id": c.get("id"),
-            "decision_id": did,
-            "outcome": c.get("outcome"),
-            "state": c.get("state"),
-            "decider": c.get("decider"),
-            "program": item.get("program"),
-            "title": c.get("title") or "",
-            "question": c.get("question") or "",
-            "ruling": c.get("ruling") or "",
-            "recommend": c.get("recommend") or "",
-            "desk": written.get("desk"),
-            "written_at": written.get("at"),
-            "ref": item.get("ref"),
-        })
-
-    decs_out: list[dict[str, Any]] = []
-    for d in (decs_ans.get("items") or []) if decs_ok else []:
-        if not isinstance(d, dict):
-            continue
-        did = d.get("id")
-        decs_out.append({
-            "id": did,
-            "seq": d.get("seq"),
-            "program": d.get("program"),
-            "asker": d.get("asker"),
-            "decider": d.get("decider"),
-            "state": d.get("state"),
-            "effective_rev": d.get("effective_rev"),
-            "effective_authority": d.get("effective_authority"),
-            "applied_rev": d.get("applied_rev"),
-            "resume_owed": bool(d.get("resume_owed")),
-            "opened_at": d.get("opened_at"),
-            "refs": list(d.get("refs") or []),
-            "has_open_card": bool(did and did in bound_decision_ids),
-        })
-
+    data = ans.get("data") if isinstance(ans.get("data"), dict) else {}
     return {
         "ok": True,
         "available": True,
-        "program": clean_prog,
-        "cards": cards_out,
-        "decisions": decs_out,
+        "id": clean_id,
+        "decision": data.get("decision"),
+        "card_open": bool(data.get("card_open")),
+        "effective": data.get("effective"),
+        "instructions": list(data.get("instructions") or []),
+        "rulings": list(data.get("rulings") or []),
+        "fates": list(data.get("fates") or []),
+        "resume_owed": bool(data.get("resume_owed")),
+        "resume_paid_at": data.get("resume_paid_at"),
     }
+
+
+# @beacon[
+#   id=opc-v2@read_note,
+#   slice_labels=opc-v2,opc-v2-reader,opc-marks,
+#   kind=ast,
+#   comment=On-demand Room.note(subject_kind, subject_id, include_captured=True) lookup for expanding saved turn bodies in V2 Rounds All scope and Read Whole, resolving engine.store.default_path() and closing Room immediately in finally for 0 idle FDs.,
+# ]
+def read_note(
+    engine_db_path: Path | str | None | Any,
+    subject_kind: str,
+    subject_id: str,
+    *,
+    include_parts: bool = True,
+    include_captured: bool = True,
+) -> dict[str, Any]:
+    """Read one note plus its captured body strictly through Room.note()."""
+    kind = str(subject_kind or "").strip()
+    sid = str(subject_id or "").strip()
+    if not _NOTE_KIND_RE.fullmatch(kind):
+        raise MarkBridgeError(400, "schema", f"invalid note subject_kind: {subject_kind!r}")
+    if not sid or len(sid) > 512:
+        raise MarkBridgeError(400, "schema", "subject_id must be a non-empty string")
+    room = _open_room_for_path(engine_db_path)
+    if room is None:
+        raise MarkBridgeError(503, "unavailable", "engine mark store unavailable")
+    try:
+        ans = room.note(kind, sid, include_parts=include_parts, include_captured=include_captured)
+    except MarkNotFoundError as exc:
+        raise MarkBridgeError(404, "missing", str(exc)) from None
+    except MarkMigrationPendingError as exc:
+        raise MarkBridgeError(503, "mark_migration_pending", str(exc)) from None
+    finally:
+        try:
+            room.store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    if not isinstance(ans, dict) or not ans.get("ok"):
+        err = ans.get("error") if isinstance(ans, dict) and isinstance(ans.get("error"), dict) else {}
+        code = str(err.get("code") or "read_error")
+        msg = str(err.get("message") or f"Room.note failed for {kind}:{sid}")
+        if code == "mark_migration_pending":
+            raise MarkBridgeError(503, "mark_migration_pending", msg)
+        if code in ("not_found", "missing"):
+            raise MarkBridgeError(404, "missing", msg)
+        raise MarkBridgeError(502, code, msg)
+
+    data = dict(ans.get("data") or {})
+    raw_cap = data.get("captured")
+    captured_body: dict[str, Any] | None = None
+    if isinstance(raw_cap, str) and raw_cap.strip():
+        try:
+            parsed = json.loads(raw_cap)
+            if isinstance(parsed, dict):
+                captured_body = parsed
+        except ValueError:
+            captured_body = None
+    data["captured_body"] = captured_body
+    return {"ok": True, "available": True, "note": data}
 
 
 # --------------------------------------------------------------------------- Write via MarkStore (0 idle FDs)
@@ -1026,7 +1127,7 @@ def _star_program_or_session(marks: MarkStore, subject: str, on: bool) -> bool:
 #   id=opc-v2@mutate_mark,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Applies one validated V2 mark or turn-note write strictly through engine.mark.MarkStore (resolved via engine.store.default_path() and closed immediately in finally for 0 idle engine store FDs) using exact V1 subjects and semantics for read/unread, stars (+ turn captured note & program Keep/retention), turn notes (put_note/delete_note), showcase pins, bookmarks, shared tags, session names, batch_read, and create_tag.,
+#   comment=Applies one validated V2 mark or turn-note write strictly through engine.mark.MarkStore (resolved via engine.store.default_path() and closed immediately in finally for 0 idle engine store FDs) using exact V1 subjects and semantics for read/unread, stars (+ turn captured note & program Keep/retention), full C8 turn notes (put_note/delete_note forwarding base, operation_id, retry, parts, expected_version), showcase pins, bookmarks, shared tags (attaching compact turn meta on never-starred turns), session names, batch_read, and create_tag.,
 # ]
 def mutate_mark(
     engine_db_path: Path | str | None | Any,
@@ -1197,7 +1298,14 @@ def mutate_mark(
                 if value not in live_defs:
                     raise MarkBridgeError(404, "missing", f"unknown tag definition: {value}")
                 if cur is None:
-                    marks.set_mark(subject, "tag", value=value, preserve_set_at=False)
+                    tag_meta: dict[str, Any] = {}
+                    if subject.startswith("turn:"):
+                        try:
+                            fields, _body = _build_turn_star_capture(subject, reader, payload.get("capture"), now)
+                            tag_meta = _extract_turn_meta(fields)
+                        except MarkBridgeError:
+                            tag_meta = _extract_turn_meta(payload.get("meta"))
+                    marks.set_mark(subject, "tag", value=value, meta=tag_meta, preserve_set_at=False)
                 return {"ok": True, "subject": subject, "kind": "tag", "value": value, "active": True, "scope": scope, "turn_items_changed": scope == "turn"}
             marks.clear_mark(subject, "tag", value=value, retain=False)
             return {"ok": True, "subject": subject, "kind": "tag", "value": value, "active": False, "scope": scope, "turn_items_changed": scope == "turn"}
@@ -1206,13 +1314,28 @@ def mutate_mark(
             if not subject.startswith("turn:"):
                 raise MarkBridgeError(400, "schema", "turn notes apply to turn: subjects only")
             note_id = subject[len("turn:"):]
-            raw_text = "" if (action == "clear" or value is None) else str(value)
-            if not raw_text.strip():
-                marks.delete_note("turn", note_id)
-                return {"ok": True, "subject": subject, "kind": "note", "text": "", "active": False, "scope": "turn", "turn_items_changed": True}
+            raw_op = payload.get("operation_id") if "operation_id" in payload else payload.get("operationId")
+            operation_id = str(raw_op).strip() if isinstance(raw_op, str) and raw_op.strip() else None
+            raw_exp = payload.get("expected_version") if "expected_version" in payload else payload.get("expectedVersion")
+            expected_version: int | None = None
+            if raw_exp is not None:
+                if isinstance(raw_exp, bool) or not isinstance(raw_exp, int):
+                    raise MarkBridgeError(400, "schema", "expected_version must be an integer")
+                expected_version = raw_exp
+            raw_parts = payload.get("parts")
+            parts: list[Any] | None = None
+            if raw_parts is not None:
+                if not isinstance(raw_parts, list):
+                    raise MarkBridgeError(400, "schema", "parts must be a list")
+                parts = raw_parts
             base = payload.get("base")
             if base is not None and not isinstance(base, str):
                 base = None
+            retry = bool(payload.get("retry", False))
+            raw_text = "" if (action == "clear" or (value is None and parts is None)) else (None if (value is None and parts is not None) else str(value))
+            if action == "clear" or (base is None and parts is None and (raw_text is None or not raw_text.strip())):
+                marks.delete_note("turn", note_id, expected_version=expected_version, operation_id=operation_id)
+                return {"ok": True, "subject": subject, "kind": "note", "text": "", "active": False, "scope": "turn", "turn_items_changed": True}
             raw_cap: str | None = None
             cap_sha: str | None = None
             try:
@@ -1226,9 +1349,13 @@ def mutate_mark(
                 "turn",
                 note_id,
                 text=raw_text,
+                parts=parts,
                 captured=raw_cap,
                 captured_sha256=cap_sha,
                 base=base,
+                operation_id=operation_id,
+                retry=retry,
+                expected_version=expected_version,
             )
             return {
                 "ok": True,
@@ -1238,6 +1365,8 @@ def mutate_mark(
                 "noted_at": row.noted_at,
                 "version": row.version,
                 "outcome": outcome.outcome,
+                "kept_version_id": outcome.kept_version_id,
+                "revision": outcome.snapshot_revision,
                 "active": bool(row.text.strip()),
                 "scope": "turn",
                 "turn_items_changed": True,
