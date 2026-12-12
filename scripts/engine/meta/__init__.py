@@ -604,13 +604,19 @@ class Meta:
                 # truth row here (INSERT-only), so a program outside oc_quick.py's synchronous birth seed is never
                 # missing from meta_program_truth after one keeper pass. A store that has not admitted the records
                 # schema has no durable table to write: the step skips it rather than admitting a foreign schema.
-                if (self.store.table_exists("meta_program_truth")
-                        and record_kinds.program_truth(tx, row.get("handle")) is None):
-                    record_kinds.put_program_truth(tx, {
-                        "handle": row["handle"], "core": row.get("core") or ap_core(row["handle"]),
-                        "root_id": row.get("root_id"),
-                        "kind": row.get("kind") if row.get("kind") in ("quick", "full") else None,
-                        "sensitivity_class": "standard", "updated_at": now})
+                if self.store.table_exists("meta_program_truth"):
+                    existing_truth = record_kinds.program_truth(tx, row.get("handle"))
+                    if existing_truth is None:
+                        record_kinds.put_program_truth(tx, {
+                            "handle": row["handle"], "core": row.get("core") or ap_core(row["handle"]),
+                            "root_id": row.get("root_id"),
+                            "kind": row.get("kind") if row.get("kind") in ("quick", "full") else None,
+                            "sensitivity_class": "standard", "updated_at": now})
+                    elif not existing_truth.get("root_id") and row.get("root_id"):
+                        # W6-Engine-Typed: a row born without a root id (an adopted or hand-created root) gains it
+                        # here while every other durable field stays exactly as it was.
+                        record_kinds.put_program_truth(tx, {**existing_truth, "root_id": row["root_id"],
+                                                            "updated_at": now})
                 index.put_program(tx, row)
             for row in plan.legs.values():
                 index.put_leg(tx, row)
@@ -1741,26 +1747,24 @@ class Meta:
         return out
 
     def _program_row(self, handle: str, root: dict, out: "_Plan", now: float, *, first: bool = False) -> dict:
-        """A program's index row from its root read now: its registry and the records a ring reads (R7), Dan's pause
-        record among them (U03, ``rules.pause_record``: read here, decided only by ``rules.pause_now``). A re-read that
-        finds the pause record changed records ``pause.changed`` ({now, before}); never ``first`` (a program's first
-        sight, a fresh read). A record the root lost without an unpause stays named (``rules.pause_dropped``). Its
-        waits, milestones and stop (U04, ``rules.program_records``) come from the same card read, over the row's
-        earlier records."""
+        """A program's index row from its root read now: its registry and the records a ring reads (R7). Dan's pause
+        is NOT read from a root (W6-Engine-Typed): once ``prog_meta['engine_typed_migrated_at']`` is set
+        ``prog_records(kind='pause')`` is the one pause authority, its transitions emit ``prog.pause_changed`` from
+        ``ProgRecords.set_pause``/``clear_pause``, and ``records['pause']``/``records['pause_dropped']`` stay None
+        here, so a Workflowy block can never override SQLite truth. Its waits, milestones and stop (U04,
+        ``rules.program_records``) come from the same card read, over the row's earlier records."""
         note = root.get("note") or ""
         rows = _feeds.raw_mirror_rows(note)
         self.last_mirror_observations[handle] = rows
         old = index.program(self.store, handle) or {}
-        # held: the row's earlier records, the one previous state every keeper below reads. Its owners stay apart: this
-        # function keeps U03's resume (an unread card keeps the one last read) and pause (pause_dropped, pause.changed);
-        # rules.program_records keeps only U04's three readings (an unread card's last good reading, stale)
+        # held: the row's earlier records, the one previous state every keeper below reads. This function keeps U03's
+        # resume (an unread card keeps the one last read); rules.program_records keeps only U04's three readings (an
+        # unread card's last good reading, stale)
         held = old.get("records") or {}
-        pause = rules.pause_record(note)
         quick = rules.quick_records(note)
         card, raw = self._card(handle)                  # one card read: its Result part and resume, and the raw record
         records = {"quick": quick, "resumed_at": held.get("resumed_at"), **card, "seal": rules.seal_pointer(note),
-                   "pause": pause,
-                   "pause_dropped": rules.pause_dropped(held.get("pause"), pause, held.get("pause_dropped")),
+                   "pause": None, "pause_dropped": None,
                    "read_at": now}
         records.update(rules.program_records(quick, raw, card["why"], held, core=_core(handle), read_at=now))
         row = {**old, "handle": handle, "core": _core(handle), "root_id": root.get("id") or old.get("root_id"),
@@ -1770,10 +1774,8 @@ class Meta:
                "records": records}
         # W6-Engine-Typed: the typed policy authority is prog_records(kind='program_config'), seeded at launch and by
         # the one-time cutover; the keeper never reads policy YAML back into it (the legacy meta_programs cache columns
-        # are no longer written by index.put_program). The pause record above is the PRE-CUTOVER record only:
+        # are no longer written by index.put_program), and a Workflowy pause block is never read here at all:
         # Meta._program_view reads ProgRecords.pause the moment prog_meta['engine_typed_migrated_at'] is set.
-        if not first and old and held.get("pause") != pause:
-            out.events.append(("pause.changed", now, {"program": handle, "now": pause, "before": held.get("pause")}))
         tenures = self._read_seats_tenures(scope=f"program:{handle}", role="conductor")
         row["conductor"], row["conductor_n"] = self._remembered(old, tenures)
         if not first and (row["conductor"], row["conductor_n"]) != (old.get("conductor"), old.get("conductor_n")) \
@@ -1843,11 +1845,11 @@ class Meta:
             merged = dict(projection or {"handle": handle, "core": row["core"], "name": None,
                                          "registry": [], "version": 0})
             for column in index.PROGRAM_TYPED_COLUMNS:
-                if saved.get(column) is not None:
-                    merged[column] = saved[column]
+                merged[column] = ((saved.get(column) or "standard") if column == "sensitivity_class"
+                                  else saved.get(column))
             if saved.get("kind") is not None:
                 merged["kind"] = saved["kind"]
-            if merged.get("root_id") is None and saved.get("root_id") is not None:
+            if saved.get("root_id") is not None:
                 merged["root_id"] = saved["root_id"]
             merged.update(handle=handle, updated_at=now)
             index.put_program(tx, merged)
@@ -3314,41 +3316,58 @@ class Meta:
     #   id=engine-meta@_typed_program_authority,
     #   slice_labels=opc-program-core,opc-engine,
     #   kind=ast,
-    #   comment=W6-Engine-Typed read seam for the two typed program authorities: once prog_meta['engine_typed_migrated_at'] is set, ProgRecords.pause and ProgRecords.program_config are the sole pause and policy facts (an absent row is a clean absence, never a YAML read-back), and before the cutover the caller keeps the record its step read; a store without the program schema is simply not migrated.,
+    #   comment=W6-Engine-Typed read seam for the two typed program authorities: a store without prog_meta, or one whose engine_typed_migrated_at is cleanly unset, is simply not migrated (the caller keeps the record its step read); once the gate is set, ProgRecords.pause and ProgRecords.program_config are the sole pause and policy facts (an absent row is a clean absence, never a YAML read-back), read through a direct gate query so a locked or unreadable store raises instead of looking unmigrated, and any SQLite/file/not-migrated error answers a fail-closed {'problem': why} pause that rules.pause_now turns into unknown — never a silent fall-back to Workflowy records['pause'].,
     # ]
     def _typed_program_authority(self, handle: str) -> tuple[bool, dict | None, dict | None]:
-        """(migrated, the typed pause body or None, the typed program_config body or None); never a live read."""
+        """(migrated, the typed pause body or None, the typed program_config body or None); never a live read.
+
+        Cleanly unmigrated is ``(False, None, None)``: no ``prog_meta`` table, or its gate key unset. An error on an
+        admitted store is ``(True, {"problem": why}, None)``: ``rules.pause_now`` reads that as UNKNOWN, and the caller
+        never falls back to the Workflowy record."""
         try:
             from ..prog import ProgRecords
-            if ProgRecords.engine_typed_migrated_at(self.store) is None:
+            if not self.store.table_exists("prog_meta"):
                 return False, None, None
+            gate = self.store.read("SELECT value FROM prog_meta WHERE key = ?", ("engine_typed_migrated_at",))
+            if not gate or gate[0][0] is None:
+                return False, None, None
+            if not self.store.table_exists("prog_records"):
+                raise ProgNotMigrated("prog_records missing after engine_typed cutover")
             pause_row = ProgRecords.pause(self.store, handle)
             config_row = ProgRecords.program_config(self.store, handle)
             return (True, pause_row.body if pause_row is not None else None,
                     dict(config_row.body) if config_row is not None else None)
-        except (sqlite3.Error, ProgNotMigrated, OSError):   # a projection never fails a reader or a keeper pass
-            return False, None, None
+        except (sqlite3.Error, ProgNotMigrated, OSError) as error:
+            why = f"could not be read from the typed engine store ({type(error).__name__}: {str(error)[:120]})"
+            return True, {"problem": why}, None
 
     def _typed_authority_batch(self, handles: Sequence[str]) -> dict[str, tuple]:
         """One grouped read of the typed pause/config authorities for a bulk listing (constant SQL per page).
 
-        W4-E's bulk O(1) rule: never one ProgRecords read per program. A store without the program schema, or before
-        the engine_typed gate, answers the pre-cutover tuple for every handle.
+        W4-E's bulk O(1) rule: never one ProgRecords read per program. A store without the program schema, or one
+        whose engine_typed gate is cleanly unset, answers the pre-cutover tuple for every handle; an error on an
+        admitted store answers a fail-closed ``{'problem': why}`` pause for every handle (UNKNOWN), never ``{}``.
         """
         chosen = [handle for handle in handles if handle]
         if not chosen:
             return {}
         try:
             from ..prog import ProgRecords
-            if ProgRecords.engine_typed_migrated_at(self.store) is None or not self.store.table_exists("prog_records"):
+            if not self.store.table_exists("prog_meta"):
                 return {handle: (False, None, None) for handle in chosen}
+            gate = self.store.read("SELECT value FROM prog_meta WHERE key = ?", ("engine_typed_migrated_at",))
+            if not gate or gate[0][0] is None:
+                return {handle: (False, None, None) for handle in chosen}
+            if not self.store.table_exists("prog_records"):
+                raise ProgNotMigrated("prog_records missing after engine_typed cutover")
             pauses = ProgRecords.pauses(self.store, chosen)
             configs = {record.program: dict(record.body)
                        for record in ProgRecords.list_typed_records(self.store, "program_config")}
             return {handle: (True, (pauses[handle].body if handle in pauses else None), configs.get(handle))
                     for handle in chosen}
-        except (sqlite3.Error, ProgNotMigrated):
-            return {}
+        except (sqlite3.Error, ProgNotMigrated, OSError) as error:
+            why = f"could not be read from the typed engine store ({type(error).__name__}: {str(error)[:120]})"
+            return {handle: (True, {"problem": why}, None) for handle in chosen}
 
     # @beacon[
     #   id=engine-meta@_program_view,
@@ -3377,8 +3396,9 @@ class Meta:
         # metadata the durable table holds — never a projected default once truth exists.
         truth = (record_kinds.program_truth(self.store, handle) or {}) if "sensitivity_class" not in row else {}
         if truth:
-            row = {**row, **{column: truth[column] for column in index.PROGRAM_TYPED_COLUMNS
-                             if truth.get(column) is not None}}
+            row = {**row, **{column: ((truth.get(column) or "standard") if column == "sensitivity_class"
+                                      else truth.get(column))
+                             for column in index.PROGRAM_TYPED_COLUMNS}}
             if truth.get("kind") is not None:
                 row = {**row, "kind": truth["kind"]}
         # its Conductor now, decided here by the one rule (rules.conductor_now, R9 of [ap:IPTGJH]) over the tenures

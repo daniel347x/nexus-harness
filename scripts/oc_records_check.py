@@ -559,7 +559,7 @@ async def _mirror_policy(store, wf, prog, handle, root_note, cfg_rec, dry_run, f
         state_note = state_note or ""
         current_sc = _state_stage_configuration(state_note)
         current_sc_note = None
-        if current_sc and current_sc != body["stage_config_handle"]:
+        if current_sc:                            # always the live note: the digest is of what the tree holds
             _name, current_sc_note = await wf.read_note(current_sc)
         live_sha = policy_source_sha256(root_note, state_note, current_sc, current_sc_note)
         expected = last_sha or cutover.get("policy_sha256")
@@ -588,7 +588,10 @@ async def _mirror_policy(store, wf, prog, handle, root_note, cfg_rec, dry_run, f
                     raise RuntimeError(f"ConductorState {state_handle} has no conductor_state mapping")
                 await _write_note_edit(wf, state_handle, anchor, anchor + new)
                 new_state_note = state_note.replace(anchor, anchor + new, 1)
-        _name, config_note = await wf.read_note(body["stage_config_handle"])
+        if current_sc == body["stage_config_handle"] and current_sc_note is not None:
+            config_note = current_sc_note
+        else:
+            _name, config_note = await wf.read_note(body["stage_config_handle"])
         prog.set_mirror_digest(handle, "program_config",
                                policy_source_sha256(root_note, new_state_note, body["stage_config_handle"],
                                                     config_note))

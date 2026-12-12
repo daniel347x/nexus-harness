@@ -1356,6 +1356,33 @@ def pauses(meta, since=0) -> list:
     return [e for e in meta.changes(since).events if e.kind == "pause.changed"]
 
 
+def typed_pause(meta, *, at: float = PAUSED, lifted: float | None = None, **kw):
+    """Dan's pause as the TYPED authority on this fixture's own store, past both gates (W6-Engine-Typed: SQLite's
+    prog_records(kind='pause') is the one pause authority; a root note's block is never read)."""
+    from engine.prog import ProgRecords
+    ProgRecords.ensure(meta.store)
+    owner = ProgRecords(meta.store, clock=lambda: PAUSED)
+    owner.mark_migrated(at=PAUSED - 1)
+    owner.mark_engine_typed_migrated(at=PAUSED)
+    body = {"by": "Dan", "via": "app:desktop", "paused_at": at, "why": "coming back to it after the trial", **kw}
+    if lifted is not None:
+        owner.set_pause(P, **body)
+        return owner.clear_pause(P, by="Dan", via="app:desktop", unpaused_at=lifted)
+    return owner.set_pause(P, **body)
+
+
+def typed_unpause(meta, *, at: float = PAUSED + 300):
+    """Dan's unpause on the typed row (the record rules.pause_now reads as ended)."""
+    from engine.prog import ProgRecords
+    return ProgRecords(meta.store, clock=lambda: PAUSED + 400).clear_pause(
+        P, by="Dan", via="app:desktop", unpaused_at=at)
+
+
+def typed_events(meta) -> list:
+    """The typed pause transitions: prog_records' own journal events (never a Workflowy-sourced pause.changed)."""
+    return meta.store.events(kinds=["prog.pause_changed"], program=P)
+
+
 def test_u03_the_pause_record_is_read_as_written_and_a_block_that_cannot_be_read_is_a_problem():
     """§5.1, §5.2 pause_record: the root's block as written, its eight fields as JSON text (an unquoted time or handle
     YAML reads as a datetime or a list is kept as the writer spells it, so the index's JSON copy compares equal on a
@@ -1450,18 +1477,24 @@ def test_u03_program_status_reads_paused_in_its_order_and_without_a_pause_exactl
 
 
 def test_u03_a_paused_program_reads_paused_with_its_underlying_status_and_its_problems():
-    """§5.2 on the real Meta (index and fresh read alike): a root with the block reads paused, its pause carrying
-    underlying (a halted card keeps its question in view: underlying halted); the overview's card reads paused; a
-    member busy in a paused program is shown (the yet working problem), never treated either way; a doubled block reads
-    UNKNOWN with the block's problem."""
-    meta, f, _ = build(note=QUICK_NOTE + pause_block())
+    """§5.2 on the real Meta (index and fresh read alike): the TYPED pause (prog_records) makes it read paused, its pause
+    carrying underlying (a halted card keeps its question in view: underlying halted); the overview's card reads paused; a
+    member busy in a paused program is shown (the yet working problem), never treated either way; and a Workflowy
+    program_pause block, doubled or not, is never read: SQLite truth stands."""
+    meta, f, _ = build(note=QUICK_NOTE)
+    typed_pause(meta)
+    from engine.seats import tenures as seated
+    from fixtures.w1_fixtures import put_tenures
+    seated.ensure(meta.store)                                     # the tenure authority, so the Conductor is real
+    with meta.store.write("seats") as tx:
+        put_tenures(tx, P, [{"number": 1, "session": C1}], now=T0)
     f["records"].cards[P] = {"result": {"state": "halted", "at": T0, "text": "May I deploy?"}, "owed": {"items": []}}
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600, labels={"kind": "conductor"}))
     assert meta.step(T0 + 200)["errors"] == []
     for view in (meta.program(P), meta.program(P, fresh=True)):
         assert view.status == "paused" and view.pause["in_force"] is True and view.pause["underlying"] == "halted"
         assert (view.pause["since"], view.pause["by"], view.pause["via"]) == (PAUSED, "Dan", "app:desktop")
-        assert view.records["pause"] == pause_record() and not [p for p in view.problems if "paus" in p]
+        assert view.records["pause"] is None and not [p for p in view.problems if "paus" in p]
         assert view.activity == "resting"                     # its sessions are still read: activity is not status
     assert [(c.handle, c.status) for c in meta.overview().programs] == [(P, "paused")]
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600, labels={"kind": "conductor"}, busy=True,
@@ -1470,65 +1503,46 @@ def test_u03_a_paused_program_reads_paused_with_its_underlying_status_and_its_pr
     view = meta.program(P)
     assert view.status == "paused" and view.pause["underlying"] == "running" and view.activity == "working"
     assert f"paused since {iso(PAUSED)}, yet working: {C1}" in view.problems
-    f["records"].roots[P]["note"] = QUICK_NOTE + pause_block() + pause_block()
+    f["records"].roots[P]["note"] = QUICK_NOTE + pause_block() + pause_block()   # a hand-written doubled block
     f["journal"].append(dict(ROOT_EDIT))
     assert meta.step(T0 + 220)["errors"] == []
     view = meta.program(P)
-    assert view.status == "UNKNOWN" and set(view.pause) == {"unknown"}
-    assert "its program_pause block is doubled (2 blocks): a root holds one (oc.sh records_check names the fix)" \
-        in view.problems
+    assert view.status == "paused" and view.pause["in_force"] is True and set(view.pause) != {"unknown"}
+    assert not [p for p in view.problems if "program_pause" in p]     # the doubled block is never read at all
 
 
-def test_u03_a_root_re_read_records_pause_changed_never_at_first_sight_and_a_dropped_block_stays_named(tmp_path):
-    """§5.2's journal kind on the real Meta: a program first seen with the block records nothing; a root re-read that
-    changes the record records one pause.changed with {now, before} (an unpause, a new pause, a malformed block); a
-    re-read that changes nothing records none; a block dropped without an unpause records now None and the answer names
-    the disappearance (§7) while that pause would still be in force, the program reading unpaused; a block that comes
-    back clears it. The diary and the shape export it without error (the fold tolerates it)."""
-    meta, f, _ = build(note=QUICK_NOTE + pause_block(), library=tmp_path / "library")
+def test_u03_a_typed_pause_transition_emits_prog_pause_changed_and_a_root_edit_never_moves_it(tmp_path):
+    """§5.2: with the typed authority live, Dan's pause transitions are prog_records' own ``prog.pause_changed`` events,
+    one per write; a keeper re-read of the root (a block added, dropped or doubled) records no ``pause.changed`` and
+    never moves the pause — SQLite truth wins over Workflowy YAML."""
+    meta, f, _ = build(note=QUICK_NOTE, library=tmp_path / "library")
+    typed_pause(meta)
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600))
     assert meta.step(T0 + 200)["errors"] == []
     assert pauses(meta) == [] and meta.program(P).status == "paused"           # first sight: indexed, not announced
+    assert len(typed_events(meta)) == 1
     start = meta.changes().cursor
-    f["records"].roots[P]["note"] = QUICK_NOTE + pause_block(lifted=PAUSED + 300)
-    f["journal"].append(dict(ROOT_EDIT))
-    assert meta.step(T0 + 405)["errors"] == []
-    said = pauses(meta, start)
-    assert [(e.program, e.facts) for e in said] == [(P, {"now": pause_record(lifted=PAUSED + 300),
-                                                          "before": pause_record()})]
-    view = meta.program(P)
-    assert view.status == "running" and view.pause["ended"] == {"by": "unpause", "at": PAUSED + 300}
-    f["journal"].append(dict(ROOT_EDIT))                                        # a re-read that changes nothing
-    assert meta.step(T0 + 410)["errors"] == [] and len(pauses(meta, start)) == 1
-    f["records"].roots[P]["note"] = QUICK_NOTE + pause_block(T0 + 500)         # paused again
-    f["journal"].append(dict(ROOT_EDIT))
-    assert meta.step(T0 + 505)["errors"] == [] and meta.program(P).status == "paused"
-    f["records"].roots[P]["note"] = QUICK_NOTE                                  # a hand edit dropped the block
-    f["journal"].append(dict(ROOT_EDIT))
-    assert meta.step(T0 + 510)["errors"] == []
-    assert pauses(meta, start)[-1].facts == {"now": None, "before": pause_record(T0 + 500)}
-    dropped = (f"its program_pause block disappeared without an unpause (paused since {iso(T0 + 500)}): the program "
-               "reads unpaused")
-    view = meta.program(P)
-    assert view.pause is None and view.status == "running" and dropped in view.problems
-    f["journal"].append(dict(ROOT_EDIT))                                        # still named on the next re-read
-    assert meta.step(T0 + 515)["errors"] == [] and dropped in meta.program(P).problems
-    f["records"].roots[P]["note"] = QUICK_NOTE + pause_block(T0 + 600)         # a block back: nothing lost to name
-    f["journal"].append(dict(ROOT_EDIT))
-    assert meta.step(T0 + 605)["errors"] == []
-    assert not [p for p in meta.program(P).problems if "disappeared" in p] and meta.program(P).status == "paused"
-    assert [e.facts["now"] is None for e in pauses(meta, start)] == [False, False, True, False]
+    for at, note in ((T0 + 405, QUICK_NOTE + pause_block()), (T0 + 410, QUICK_NOTE),
+                     (T0 + 415, QUICK_NOTE + pause_block() + pause_block())):
+        f["records"].roots[P]["note"] = note
+        f["journal"].append(dict(ROOT_EDIT))
+        assert meta.step(at)["errors"] == []
+        assert pauses(meta, start) == []                                       # never a Workflowy-sourced pause.changed
+        assert meta.program(P).status == "paused"                              # nor a Workflowy-sourced pause
+    assert len(typed_events(meta)) == 1
+    typed_unpause(meta)
+    assert meta.program(P).status == "running" and meta.program(P).pause["ended"]["by"] == "unpause"
+    assert len(typed_events(meta)) == 2
     shape = meta.program(P, shape=True).shape
     assert shape["shape_version"] == 1 and shape["lanes"] == []
-    diary = (tmp_path / "library" / "PROG01" / "events.jsonl").read_text(encoding="utf-8")
-    assert diary.count('"k":"pause.changed"') == 4
 
 
 def test_u03_a_pause_ends_by_a_later_seal_and_stays_ended_after_an_unseal():
-    """§6.4 Seal, on the real Meta: a seal recorded in a later whole second than the pause ends it (sealed beats
+    """§6.4 Seal, on the real Meta: a seal recorded in a later whole second than the typed pause ends it (sealed beats
     paused while it stands) and keeps ending it after an Unseal (the reopen line keeps its sealed_at); a seal recorded
     before the pause, or in its own second, ends nothing."""
-    meta, f, _ = build(note=QUICK_NOTE + pause_block())
+    meta, f, _ = build(note=QUICK_NOTE)
+    typed_pause(meta)
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600))
     assert meta.step(T0 + 200)["errors"] == []
     f["records"].seals[P] = line(at=PAUSED + 10)
@@ -1543,10 +1557,11 @@ def test_u03_a_pause_ends_by_a_later_seal_and_stays_ended_after_an_unseal():
 
 
 def test_u03_a_resume_ends_a_pause_in_every_card_state_and_an_unread_card_keeps_the_last_resume():
-    """§6.4 Resume, on the real Meta: the 📇 card's resumed_at in a later whole second ends the pause, whether or not
-    the card holds a Result (oc.sh launch --resume stamps it in every card state: records' resumed_at); a card that
+    """§6.4 Resume, on the real Meta: the 📇 card's resumed_at in a later whole second ends the typed pause, whether or
+    not the card holds a Result (oc.sh launch --resume stamps it in every card state: records' resumed_at); a card that
     cannot be read keeps the resume last read (named in why), never a pause read back in force from nothing."""
-    meta, f, _ = build(note=QUICK_NOTE + pause_block())
+    meta, f, _ = build(note=QUICK_NOTE)
+    typed_pause(meta)
     f["records"].cards[P] = {"purpose": {"text": "the trial"}, "owed": {"items": []}}       # no Result part
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600))
     assert meta.step(T0 + 200)["errors"] == [] and meta.program(P).status == "paused"
@@ -1572,7 +1587,8 @@ def test_u03_worked_at_reads_record_times_never_the_keepers_clock():
     the root after the pause ends it by work at its node's created time, while one created in the pause's own second, or
     one whose created time the record does not give, does not."""
     children = [{"id": "sock-uuid", "name": socket_name("SOCK01", "build", 1, "done"), "created": T0}]
-    meta, f, clock = build(note=QUICK_NOTE + pause_block(), children=children)
+    meta, f, clock = build(note=QUICK_NOTE, children=children)
+    typed_pause(meta)
     f["records"].sockets["[ap:SOCK01]"] = {"id": "sock-uuid", "name": children[0]["name"], "note": "## Result\nDone."}
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600))
     assert meta.step(T0 + 200)["errors"] == []
@@ -1607,7 +1623,8 @@ def test_u03_worked_at_counts_a_program_session_started_never_one_that_only_read
     with no root-level leg whose worker session (the program's own stamp) starts after the pause reads ended by work,
     at that session's created time; a Conductor launched or a Conductor's fork counts alike."""
     B1, F2 = "cc-66666666-0000-0000-0000-000000000006", "cc-77777777-0000-0000-0000-000000000007"
-    meta, f, _ = build(note=QUICK_NOTE + pause_block())
+    meta, f, _ = build(note=QUICK_NOTE)
+    typed_pause(meta)
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600, labels={"kind": "conductor"}))
     assert meta.step(T0 + 200)["errors"] == [] and meta.program(P).status == "paused"
     readers = [
@@ -1666,7 +1683,8 @@ def test_u03_oc_meta_program_prints_the_paused_line(monkeypatch, capsys):
     underlying, why) and, once the pause has ended, what ended it; --json carries the pause."""
     import json
     import oc_meta
-    meta, f, _ = build(note=QUICK_NOTE + pause_block(ref='"[ap:VTBBAP]"'))
+    meta, f, _ = build(note=QUICK_NOTE)
+    typed_pause(meta, ref="[ap:VTBBAP]")
     f["records"].cards[P] = {"result": {"state": "halted", "at": T0, "text": "May I deploy?"}, "owed": {"items": []}}
     f["claude"].put(card(C1, title=f"{P}-001 · Demo", created=T0 - 3600))
     assert meta.step(T0 + 200)["errors"] == []
@@ -1679,9 +1697,7 @@ def test_u03_oc_meta_program_prints_the_paused_line(monkeypatch, capsys):
     assert oc_meta.main(["program", P, "--json"]) in (0, 3)
     said = json.loads(capsys.readouterr().out)
     assert said["status"] == "paused" and said["pause"]["underlying"] == "halted" and said["pause"]["since"] == PAUSED
-    f["records"].roots[P]["note"] = QUICK_NOTE + pause_block(lifted=PAUSED + 60)
-    f["journal"].append(dict(ROOT_EDIT))
-    assert meta.step(T0 + 300)["errors"] == []
+    typed_unpause(meta, at=PAUSED + 60)                          # Dan's unpause on the typed record
     assert oc_meta.main(["program", P]) in (0, 3)
     out = capsys.readouterr().out
     assert f"  Pause: ended by unpause {oc_meta._at(PAUSED + 60)} (paused since {oc_meta._at(PAUSED)} by Dan (via " \

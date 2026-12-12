@@ -667,3 +667,200 @@ def test_wo4_cmd_cards_excludes_wiped_in_text_and_json(cfg, desk, capsys):
     for state in ("active", "answered", "confirmed", "overruled"):
         assert rulings[state]["id"] in ids
     assert rulings["wiped"]["id"] not in ids
+
+
+# ---------------------------------------------------------------- Track 1C · WO-4/WO-5 proxy collect
+
+PROXY_RUN = "DK-20261210-120000"
+PROXY_CC = "cc-00000000-0000-4000-8000-0000000000c2"
+PROXY_SES = "ses_000000000001abcdefghijklmn"
+PROXY_MID = "msg_000000000001abcdefghijklmn"
+PROXY_QUESTION = {"n": 1, "q": "Which source is authoritative?", "recommended": "Use the typed store."}
+PROXY_PROMPT = "The original durable prompt.\nDo not recompose it."
+
+
+def proxy_mailbox(desk):
+    """The live mailbox a writable CLI Desk carries, on this fixture's own engine store."""
+    oc_desk.Mail.ensure(desk.store)
+    with desk.store.write("msg") as tx:
+        tx.execute("INSERT INTO msg_counters(key,value,text_value,updated_at)"
+                   " VALUES ('cutover_state',1,'live',?) ON CONFLICT(key) DO UPDATE SET"
+                   " value=1,text_value='live',updated_at=excluded.updated_at", (NOW,))
+    desk.mail = oc_desk.Mail(desk.store, oc_desk.Seats(desk.store))
+    return desk
+
+
+def proxy_claim(desk, run=PROXY_RUN, number=1, *, session=PROXY_SES, mid=PROXY_MID, claimant=None,
+                mail_body=None):
+    from proc_witness import proc_witness
+    return desk.claim_proxy_round(
+        run, number, [PROXY_QUESTION], proxy_session=session, round_input_uuid=mid,
+        claimant=claimant or proc_witness(os.getpid()), first_prompt_text=PROXY_PROMPT,
+        mail_body=mail_body, asked_at_ms=NOW)
+
+
+def proxy_collect(cfg, desk, *extra, run=PROXY_RUN, **hooks):
+    from memory import store as memory_store
+    index = memory_store.open_index(cfg["index_path"])
+    try:
+        parsed = oc_desk.build_parser().parse_args(["ask-proxy", "--run", run, *extra])
+        return oc_desk.cmd_ask_proxy(parsed, cfg, desk=desk, db=index, live_turns=lambda *a, **kw: [],
+                                     caller_details=caller(), **hooks)
+    finally:
+        index.close()
+
+
+def proxy_round_answers(desk, run=PROXY_RUN, number=2):
+    return desk.store.read(
+        "SELECT a.* FROM desk_proxy_answers a JOIN desk_proxy_rounds r ON r.round_id=a.round_id"
+        " WHERE r.run_id=? AND r.round_num=? ORDER BY r.question_num", (run, number))
+
+
+def proxy_first_round(desk, run=PROXY_RUN, *, session=PROXY_SES, mid=PROXY_MID,
+                      receipt="delivered"):
+    proxy_claim(desk, run, session=session, mid=mid)
+    desk.mark_proxy_dispatched(run, 1, proxy_session=session, round_input_uuid=mid,
+                               input_receipt_state=receipt)
+    desk.record_proxy_answers(run, 1, [{"n": 1, "status": "none"}], answered_at_ms=NOW + 1)
+
+
+def proxy_second_round(desk, run=PROXY_RUN, *, session=PROXY_SES, mid="msg_000000000002abcdefghijklmn"):
+    proxy_claim(desk, run, number=2, session=session, mid=mid, mail_body="The exact second round.")
+    return f"desk:proxy:{run}:r2"
+
+
+def test_t1c_wo4_collect_on_a_dispatched_first_round_collects_without_reclaiming(cfg, desk):
+    seed_run(desk, PROXY_RUN)
+    proxy_claim(desk)
+    desk.mark_proxy_dispatched(PROXY_RUN, 1, proxy_session=PROXY_SES, round_input_uuid=PROXY_MID,
+                               input_receipt_state="delivered")
+    calls = []
+
+    def waited(sid, *, max_s, result_text, out=None):
+        calls.append((sid, max_s))
+        result_text.append("```yaml\nanswers: [{n: 1, status: none, leads: []}]\n```")
+        return 0
+
+    assert proxy_collect(cfg, desk, "--collect", "--json", wait=waited) == 0
+    assert calls == [(PROXY_SES, 540)], "An already dispatched first round is collected, not reclaimed"
+    run = dict(desk.store.read("SELECT * FROM desk_runs WHERE run_id=?", (PROXY_RUN,))[0])
+    assert run["proxy_round_completed"] == 1
+    assert desk.store.read("SELECT state FROM desk_proxy_rounds WHERE run_id=?", (PROXY_RUN,))[0][
+        "state"] == "answered"
+    assert [row["answer_text"] for row in proxy_round_answers(desk, number=1)] == [""]
+
+
+def test_t1c_wo4_collect_on_a_crashed_claiming_first_round_still_recovers(cfg, desk, monkeypatch):
+    seed_run(desk, PROXY_RUN)
+    claimed = proxy_claim(desk, claimant={"pid": 999999999, "start_ticks": 0, "boot_id": None})
+    assert claimed["state"] == "claiming" and claimed["reclaimed"] is False
+    monkeypatch.setattr(oc_desk, "proxy_first_input_state", lambda *a, **kw: ("input_received", "delivered"))
+    seen = []
+
+    def waited(sid, *, max_s, result_text, out=None):
+        seen.append(dict(desk.store.read("SELECT state, claim_pid FROM desk_proxy_rounds"
+                                         " WHERE run_id=?", (PROXY_RUN,))[0]))
+        result_text.append("```yaml\nanswers: [{n: 1, status: none, leads: []}]\n```")
+        return 0
+
+    assert proxy_collect(cfg, desk, "--collect", "--json", wait=waited) == 0
+    assert seen == [{"state": "dispatched", "claim_pid": os.getpid()}]
+    assert desk.store.read("SELECT state FROM desk_proxy_rounds WHERE run_id=?", (PROXY_RUN,))[0][
+        "state"] == "answered"
+
+
+def test_t1c_wo5_pending_followup_mail_returns_two_and_commits_nothing(cfg, desk, monkeypatch):
+    import oc_seat
+    seed_run(desk, PROXY_RUN)
+    proxy_mailbox(desk)
+    proxy_first_round(desk)
+    key = proxy_second_round(desk)
+    assert dict(desk.store.read("SELECT * FROM msg_messages WHERE key=?", (key,))[0])["state"] == "pending"
+    monkeypatch.setattr(oc_seat, "wait_any", lambda *a, **kw: pytest.fail(
+        "A follow-up with a mail_key must never fall back to a bare wait_any"))
+    assert proxy_collect(cfg, desk, "--collect", "--max", "0") == 2
+    assert proxy_round_answers(desk) == []
+    assert desk.store.read("SELECT state FROM desk_proxy_rounds WHERE round_num=2")[0]["state"] == "dispatched"
+
+
+@pytest.mark.parametrize("state", ["returned", "held"])
+def test_t1c_wo5_terminal_followup_mail_states_fail_loudly(cfg, desk, monkeypatch, state):
+    import oc_seat
+    seed_run(desk, PROXY_RUN)
+    proxy_mailbox(desk)
+    proxy_first_round(desk)
+    key = proxy_second_round(desk)
+    with desk.store.write("msg") as tx:
+        tx.execute("UPDATE msg_messages SET state=?, why='fixture' WHERE key=?", (state, key))
+    monkeypatch.setattr(oc_seat, "wait_any", lambda *a, **kw: pytest.fail(
+        "A follow-up with a mail_key must never fall back to a bare wait_any"))
+    assert proxy_collect(cfg, desk, "--collect", "--max", "0") == 3
+    assert proxy_round_answers(desk) == []
+    assert desk.store.read("SELECT state FROM desk_proxy_rounds WHERE round_num=2")[0]["state"] == "dispatched"
+
+
+def test_t1c_wo5_delivered_followup_without_its_turn_never_collects_the_stale_round(cfg, desk, monkeypatch):
+    import oc_client
+    import oc_seat
+    import seat_turn
+    from types import SimpleNamespace
+    seed_run(desk, PROXY_RUN)
+    proxy_mailbox(desk)
+    proxy_first_round(desk)
+    key = proxy_second_round(desk)
+    with desk.store.write("msg") as tx:
+        tx.execute("UPDATE msg_messages SET state='delivered', native_message_id='msg_round2',"
+                   " delivered_at=? WHERE key=?", (NOW, key))
+    stale = {"id": "msg_a1", "type": "assistant", "content": [{"type": "text", "text": (
+        "```yaml\nanswers: [{n: 1, status: answered, answer: 'STALE ROUND ONE', leads: []}]\n```")}]}
+    fresh = {"id": "msg_a2", "type": "assistant", "content": [{"type": "text", "text": (
+        "```yaml\nanswers: [{n: 1, status: answered, answer: 'FRESH ROUND TWO', leads: []}]\n```")}]}
+    history = [{"id": "msg_u1", "type": "user", "text": "round one"}, stale,
+               {"id": "msg_round2", "type": "user", "text": "round two"}, fresh]
+    monkeypatch.setattr(seat_turn, "turn_end", lambda sid, **kw: SimpleNamespace(phase="done"))
+    monkeypatch.setattr(oc_seat, "wait_any", lambda *a, **kw: pytest.fail(
+        "A follow-up with a mail_key must never fall back to a bare wait_any"))
+    # Delivered in the mailbox but its own turn is not in the history yet: no stale Round 1 words.
+    monkeypatch.setattr(oc_client, "oc_messages", lambda sid, *a, **kw: history[:2])
+    assert proxy_collect(cfg, desk, "--collect", "--max", "0") == 2
+    assert proxy_round_answers(desk) == []
+    # The promoted turn appears: only its reply is recorded.
+    monkeypatch.setattr(oc_client, "oc_messages", lambda sid, *a, **kw: history)
+    assert proxy_collect(cfg, desk, "--collect", "--max", "0") == 0
+    stored = [row["answer_text"] for row in proxy_round_answers(desk)]
+    assert stored == ["FRESH ROUND TWO"] and "STALE ROUND ONE" not in " ".join(stored)
+    run = dict(desk.store.read("SELECT * FROM desk_runs WHERE run_id=?", (PROXY_RUN,))[0])
+    assert run["proxy_round_completed"] == 2
+
+
+def test_t1c_wo5_claude_followup_waits_for_its_own_receipt(cfg, desk, monkeypatch):
+    import oc_claude
+    run = PROXY_RUN + "-claude"
+    seed_run(desk, run)
+    proxy_mailbox(desk)
+    proxy_first_round(desk, run, session=PROXY_CC, mid="00000000-0000-4000-8000-0000000000c2",
+                      receipt="accepted")
+    key = proxy_second_round(desk, run, session=PROXY_CC, mid="mid-round-2")
+    with desk.store.write("msg") as tx:
+        tx.execute("UPDATE msg_messages SET state='delivered', native_message_id='mid-r2' WHERE key=?", (key,))
+
+    class Host:
+        completed = False
+        calls = []
+
+        def call(self, verb, **kwargs):
+            assert verb == "receipt"
+            self.calls.append(dict(kwargs))
+            return {"message_uuid": kwargs["message_uuid"], "completed": self.completed,
+                    "results": [{"origin": "user", "result": (
+                        "```yaml\nanswers: [{n: 1, status: answered, "
+                        "answer: 'FRESH CLAUDE ROUND TWO', leads: []}]\n```")}]}
+
+    host = Host()
+    monkeypatch.setattr(oc_claude, "connect", lambda *a, **kw: host)
+    assert proxy_collect(cfg, desk, "--collect", "--max", "0", run=run) == 2
+    assert host.calls[0] == {"execution_id": PROXY_CC, "message_uuid": "mid-r2", "wait": False}
+    assert proxy_round_answers(desk, run) == []
+    host.completed = True
+    assert proxy_collect(cfg, desk, "--collect", "--max", "0", run=run) == 0
+    assert [row["answer_text"] for row in proxy_round_answers(desk, run)] == ["FRESH CLAUDE ROUND TWO"]

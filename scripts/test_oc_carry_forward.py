@@ -30,6 +30,22 @@ def seed_mark_store(when=0.0):
         return MarkStore(store, clock=lambda: when).mark_migrated_for_test(ts=when)
 
 
+@pytest.fixture(autouse=True)
+def typed_store(tmp_path_factory, monkeypatch):
+    """Dan's pause authority here is the typed engine store (W6-Engine-Typed): every test runs on an isolated store
+    stamped past both cutover gates, so a program with no typed pause row reads 'no pause' — never an unmigrated
+    store, which fails closed as a pause in force (oc_seal_status._typed_pause_probe)."""
+    engine = tmp_path_factory.mktemp("engine")
+    monkeypatch.setenv("OC_ENGINE_DIR", str(engine))
+    import engine.prog as prog
+    from engine.store import Store
+    with Store.open() as store:
+        prog.ensure(store)
+        owner = prog.ProgRecords(store)
+        owner.mark_migrated()
+        owner.mark_engine_typed_migrated()
+
+
 def program_note(job=None, quick="done"):
     note = ('```yaml\nprogram_interface:\n  schema_version: 1\n  seed:\n    kind: full\n  seal: null\n  sessions:\n'
             '    - number: 1\n      opencode_session_id: "ses_x"\n      report: null\n```\n')
@@ -199,6 +215,14 @@ def room_now(state):
         def marks(self, *args, **kwargs):
             return marks_room.marks(*args, **kwargs)
 
+        def seal_queue(self, *args, **kwargs):
+            """The Seal Queue over this fixture's entries: the JSON these tests write (the file the retired
+            oc_carry_forward.seal_queue_path used to name), served in Room.seal_queue's answer shape."""
+            path = state.tmp / "seal-queue.json"
+            rows = json.loads(path.read_text(encoding="utf-8")).get("entries") if path.exists() else []
+            active = [row for row in (rows or []) if row.get("state") in ("queued", "running")]
+            return {"ok": True, "items": active, "has_more": False, "next_cursor": None}
+
     return _RoomNow()
 
 
@@ -215,7 +239,6 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(cf.cut, "workflowy_folder", lambda: PureWindowsPath("E:/library/workflowy"))
     monkeypatch.setattr(cf, "receipt_dir", lambda: tmp_path / "carry")
     monkeypatch.setattr(cf, "daily_dir", lambda: tmp_path / "daily")
-    monkeypatch.setattr(cf, "seal_queue_path", lambda: tmp_path / "seal-queue.json")
     monkeypatch.setattr(cf, "slot_state", lambda: {"next_due": "2999-01-01"})
     monkeypatch.setattr(cf, "service_active", lambda: False)
     monkeypatch.setattr(cf, "lock_paths", lambda: [str(tmp_path / "cut.lock")])
@@ -753,14 +776,37 @@ def test_a_daemon_refusing_verified_export_stops_keeps_the_file_and_never_retrie
 # ------------------------------------------ U03: Dan's pause keeps a silent program in the record (§6.5, §5.4)
 
 
-def pause_note(**kw):
-    from test_engine_meta import pause_block
-    return program_note() + pause_block(**kw)
+@pytest.fixture
+def engine():
+    """This test's own handle on the isolated engine store (the typed pause authority pause_hold probes)."""
+    from engine.store import Store
+    store = Store.open()
+    yield store
+    store.close()
 
 
-def core_over(env, monkeypatch, *, handles=("done",), claude=()):
+def seed_typed_pause(store, **kw):
+    """Dan's pause as the typed authority: prog_records(kind='pause') on this test's isolated store, past both gates
+    (the pattern of test_oc_seal_status's U03 fixtures)."""
+    import engine.prog as prog
+    from test_engine_meta import PAUSED
+    values = {"by": "Dan", "via": "app:desktop", "paused_at": PAUSED,
+              "why": "coming back to it after the trial", **kw}
+    return prog.ProgRecords(store, clock=lambda: PAUSED).set_pause("[ap:DONE01]", **values)
+
+
+def clear_typed_pause(store):
+    """Dan's unpause on the typed row: the record Program Core reads as ended."""
+    import engine.prog as prog
+    from test_engine_meta import PAUSED
+    return prog.ProgRecords(store, clock=lambda: PAUSED + 120).clear_pause(
+        "[ap:DONE01]", by="Dan", via="app:desktop", unpaused_at=PAUSED + 60)
+
+
+def core_over(env, monkeypatch, *, handles=("done",), claude=(), store=None):
     """The real Program Core (Meta) whose records read this fake daemon's nodes as they are NOW, handed to the sweep
-    and to program_core's Room.open, while Room's inventory stays the fixture's known programs."""
+    and to program_core's Room.open, while Room's inventory stays the fixture's known programs; a caller's own store
+    (the isolated engine) keeps the typed pause authority and Program Core on the same bytes."""
     import oc_meta
     from engine.meta import rules
     from engine.room import Room
@@ -777,7 +823,7 @@ def core_over(env, monkeypatch, *, handles=("done",), claude=()):
         core = cf.sealed.core_of(env.wf.nodes[handle])
         roots[f"[ap:{core}]"] = {"name": env.wf.nodes[handle]["name"],
                                  "note": env.wf.nodes[handle]["note"], "registry": []}
-    meta = meta_indexed(roots=roots, claude=list(claude))
+    meta = meta_indexed(roots=roots, claude=list(claude), store=store)
     meta.feeds["records"].cards = {f"[ap:{core}]": card for core, card in env.cards.items()}
 
     def root(handle):
@@ -791,6 +837,7 @@ def core_over(env, monkeypatch, *, handles=("done",), claude=()):
         program=lambda handle, **kw: Room.over(meta.store, meta=meta).program(handle, **kw),
         programs=lambda **kw: room_now(env).programs(**kw),
         marks=lambda **kw: room_now(env).marks(**kw),
+        seal_queue=lambda **kw: {"ok": True, "items": [], "has_more": False, "next_cursor": None},
         store=SimpleNamespace(close=lambda: None))))
 
     async def program_core(core, *, fresh):
@@ -801,13 +848,13 @@ def core_over(env, monkeypatch, *, handles=("done",), claude=()):
     return meta
 
 
-def test_u03_a_paused_finished_program_moves_forward_not_into_the_archive(env, monkeypatch):
-    """§6.5: judge_root sees Dan's pause after the seal checks and before the Finished verdict; a pause in force moves
-    a finished program forward with 'paused since …', never archives it as finished."""
+def test_u03_a_paused_finished_program_moves_forward_not_into_the_archive(env, monkeypatch, engine):
+    """§6.5: judge_root sees Dan's pause after the seal checks and before the Finished verdict; a typed pause in force
+    moves a finished program forward with 'paused since …', never archives it as finished."""
     import program_cards
     from test_engine_meta import PAUSED
-    env.wf.nodes["done"]["note"] = pause_note()
-    core_over(env, monkeypatch)
+    seed_typed_pause(engine)
+    core_over(env, monkeypatch, store=engine)
     assert run(env) == 0
     forward, archived = sides(receipt(env))
     assert "DONE01" in forward and "DONE01" not in archived
@@ -815,31 +862,34 @@ def test_u03_a_paused_finished_program_moves_forward_not_into_the_archive(env, m
     assert entry["reasons"] == ["paused since " + program_cards.since_day(PAUSED)]
 
 
-def test_u03_an_unreadable_pause_leaves_the_seal_read_unknown_and_moves_forward(env):
-    """§5.4's fail-closed rule in judge_root: a pause record Program Core reads as a problem (a doubled pause block)
-    makes the program's canonical status unknown, so its seal read cannot answer and it moves forward with an 'unsure'
-    reason naming the block — never archived as finished."""
-    from test_engine_meta import pause_block
-    env.wf.nodes["done"]["note"] = pause_note() + pause_block()
+def test_u03_a_typed_pause_the_program_core_does_not_confirm_moves_forward(env, engine, monkeypatch):
+    """§5.4's fail-closed rule in judge_root: SQLite holds a typed pause row while Program Core answers no pause for
+    it, so the pause cannot be told and counts as in force — a finished program moves forward with 'paused as far as
+    can be told', never archived as finished."""
+    from types import SimpleNamespace
+    seed_typed_pause(engine)
+
+    async def answer(core, *, fresh):
+        return SimpleNamespace(lifecycle={"sealed": None, "problems": []}, pause=None)
+    monkeypatch.setattr(cf.status, "program_core", answer)
     assert run(env) == 0
     forward, archived = sides(receipt(env))
     assert "DONE01" in forward and "DONE01" not in archived
     entry = next(e for e in receipt(env)["plan"]["forward"] if e["core"] == "DONE01")
-    assert entry["reasons"][0].startswith("unsure: Room could not answer the seal lifecycle")
-    assert "pause block is doubled" in entry["reasons"][0]
+    assert entry["reasons"] == [
+        "paused as far as can be told: Program Core read no pause despite a typed pause row in SQLite"]
 
 
-def test_u03_a_pause_that_ended_judges_the_program_as_before(env, monkeypatch):
-    """§6.5: a pause the record lifted holds nothing, while an in-force one moves the same finished program forward: the
-    lifted one archives with the block exactly as it did without one."""
-    from test_engine_meta import PAUSED
-    env.wf.nodes["done"]["note"] = pause_note()
-    core_over(env, monkeypatch)
+def test_u03_a_pause_that_ended_judges_the_program_as_before(env, monkeypatch, engine):
+    """§6.5: a typed pause Dan's unpause lifted holds nothing, while an in-force one moves the same finished program
+    forward: the lifted one archives exactly as it did without one."""
+    seed_typed_pause(engine)
+    core_over(env, monkeypatch, store=engine)
     assert run(env) == 0
     forward, _ = sides(receipt(env))
     assert "DONE01" in forward
-    env.wf.nodes["done"]["note"] = pause_note(lifted=PAUSED + 60)      # the same program, its pause lifted
-    core_over(env, monkeypatch)                                       # its index reread, as a later turn would
+    clear_typed_pause(engine)                                         # Dan's unpause on the typed row
+    core_over(env, monkeypatch, store=engine)                         # its index reread, as a later turn would
     assert run(env) == 0
     forward, archived = sides(receipt(env))
     assert "DONE01" in archived and "DONE01" not in forward
@@ -847,17 +897,17 @@ def test_u03_a_pause_that_ended_judges_the_program_as_before(env, monkeypatch):
     assert entry["reasons"] == ["Finished: done, only its seal is owed; its sessions are quiet"]
 
 
-def test_u03_a_root_without_a_block_is_judged_as_before_and_its_pause_is_never_read(env):
-    """§5.4: no block asks nothing; the finished program archives as before (pause_hold returns before any Program Core
-    pause read; its no-ask unit test is in test_oc_seal_status). The same program holding the block moves forward
-    instead."""
-    env.wf.nodes["done"]["note"] = pause_note()
-    assert run(env) == 0
-    assert "DONE01" in sides(receipt(env))[0]                         # a block: the pause moves it forward
-    env.wf.nodes["done"]["note"] = program_note()                     # no block: nothing to ask
+def test_u03_a_root_with_no_typed_pause_row_judges_as_before_and_a_typed_one_moves_it_forward(env, monkeypatch, engine):
+    """§5.4: no typed pause row, nothing holds it; the finished program archives as before. The same program with a
+    typed pause row — its note carrying no block at all — moves forward instead: SQLite, never the note, is the
+    authority."""
     assert run(env) == 0
     forward, archived = sides(receipt(env))
     assert "DONE01" in archived and "QUICK1" in archived and "DONE01" not in forward
+    seed_typed_pause(engine)
+    core_over(env, monkeypatch, store=engine)
+    assert run(env) == 0
+    assert "DONE01" in sides(receipt(env))[0]                         # a typed row: the pause moves it forward
 
 
 def test_the_carry_reads_room_programs_and_never_needs_known_cores(env):
