@@ -458,16 +458,39 @@ def _antigravity_acceptance(operation, result):
     return False
 
 
+# These read descriptors belong to the process, not to an individual fence or SQLite connection.
+# Closing ANY descriptor for a shm inode releases this process's SQLite POSIX locks on that inode.
+# Keep replaced inodes and rare concurrent first-open duplicates too; only process exit closes them.
+_SHM_POSITION_FDS = {}
+_SHM_POSITION_OWNED = []
+
+
+# @beacon[
+#   id=opc@syncer._shm_position,
+#   slice_labels=opc-host-store,opc-host-core,
+#   kind=ast,
+#   comment=Read one current WAL-index header through a process-owned descriptor cached by PID, device and inode; never close a shm descriptor under a live SQLite connection, since POSIX close would release its locks. Preserve the existing absent/torn/unreadable answer and non-blocking fence semantics; replaced inodes and racing first opens remain owned until process exit.,
+# ]
 def _shm_position(root):
-    """Read the WAL-index header once without waiting: ``(frames, page, salt)``, or None if absent/torn/unreadable."""
+    """Read ``(frames, page, salt)`` once, or None if absent/torn/unreadable, without releasing SQLite's locks.
+
+    A Reader owns its store for its process lifetime. Retaining these read descriptors until process exit also
+    covers core-side fence checks and multiple connections in one process: closing one connection's auxiliary
+    descriptor would otherwise release the locks of every other connection to that inode.
+    """
+    path = Path(root) / 'host.sqlite3-shm'
     try:
-        fd = os.open(Path(root) / 'host.sqlite3-shm', os.O_RDONLY | os.O_CLOEXEC)
+        stat = path.stat()
+        key = os.getpid(), stat.st_dev, stat.st_ino
+        fd = _SHM_POSITION_FDS.get(key)
+        if fd is None:
+            opened = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            _SHM_POSITION_OWNED.append(opened)
+            stat = os.fstat(opened)  # The path may have been replaced between stat and open.
+            fd = _SHM_POSITION_FDS.setdefault((key[0], stat.st_dev, stat.st_ino), opened)
     except OSError:
         return None
-    try:
-        frames, _, page, _, salt = _wal_header(fd)
-    finally:
-        os.close(fd)
+    frames, _, page, _, salt = _wal_header(fd)
     return (frames, page, salt) if frames is not None else None
 
 
