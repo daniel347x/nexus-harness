@@ -170,8 +170,7 @@ def seed_inbox_history(store, mail):
     return message, item
 
 
-def test_seats_address_deliver_once_cancelled_door_settle_deleted(tmp_path, monkeypatch):
-    import engine.door as door_module
+def test_seats_address_deliver_deleted_and_door_guard_restored(tmp_path, monkeypatch):
     import engine.seats as seats_module
     import engine.store as store_module
 
@@ -179,11 +178,14 @@ def test_seats_address_deliver_once_cancelled_door_settle_deleted(tmp_path, monk
     assert not hasattr(Seats, "prune_deliveries_step")
     assert not hasattr(address, "deliver") and not hasattr(address, "elsewhere")
     assert not hasattr(Door, "settle")
-    for module in (store_module, door_module, address, seats_module):
+    # W6-Engine-Typed P1 restores what W2-C removed for the caller's read-only guard: OnceCancelled on the store,
+    # Door._allowed and the guard parameter on the one retained keyed send; the delivery seam stays gone.
+    assert hasattr(store_module, "OnceCancelled") and issubclass(store_module.OnceCancelled, store_module.OnceRefused)
+    assert "guard" in inspect.signature(Door.send).parameters
+    assert callable(getattr(Door, "_allowed", None))
+    for module in (address, seats_module):
         assert not hasattr(module, "OnceCancelled"), module.__name__
-    assert "guard" not in inspect.signature(Door.send).parameters
     assert "attach" not in inspect.signature(Door).parameters
-    assert not hasattr(Door, "_allowed")
     for name in ("SCHEMA", "SCHEMA_NAME", "ensure", "_record", "_outcome"):
         assert not hasattr(address, name), f"P3 must retire address.{name}"
     with private_store(tmp_path, monkeypatch) as store:
@@ -220,7 +222,8 @@ def test_actions_wake_sb_retained_and_keeper_settle_narrowed(tmp_path, monkeypat
         return_actions.intend_once(store, start)
         return_actions.intend_once(store, owned)
         with store.once("a pending legacy message") as act:
-            act.intend({"session": SESSIONS["claude"], "message_id": "an unknown exact old id"})
+            act.intend({"session": SESSIONS["claude"], "message_id": "an unknown exact old id"},
+                       owner_module="msg", intent_kind="send", target_key="a pending legacy message")
         with store.write("engine") as tx:
             tx.execute("UPDATE engine_once SET intent_at=? WHERE outcome IS NULL", (T0 - 100,))
         keeper.switchboard.world.update(alive=lambda witness: True, sessions_on=lambda socket: [])

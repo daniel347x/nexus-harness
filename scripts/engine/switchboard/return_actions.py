@@ -252,7 +252,8 @@ def intend_once(store: Store, row: dict) -> dict:
                       "rule": row.get("rule"), "program": row.get("program"), "target": row.get("target")}
             if row["kind"] == "start_seat" and row.get("target"):
                 intent["socket"] = row["target"]
-            act.intend(intent)
+            key = row["key"]
+            act.intend(intent, owner_module="sb", intent_kind=row["kind"], target_key=key)
     return row
 
 
@@ -327,12 +328,16 @@ def run(action_id, *, store: Store | None = None, dispatch=None, settle_dispatch
         except Exception:  # noqa: BLE001 — projection publication is not this child's judgment
             pass
         said = f"{'settled' if settling else 'ran'}: "
-        with store.once(row["key"]) as act:
+        key = row["key"]
+        with store.once(key) as act:
             if act.outcome is not None:
                 return {"action": action_id, "did": f"its once key already holds an outcome ({act.outcome})"}
             if act.intent is None:
-                act.intend({"kind": row["kind"], "event": row.get("event"), "commitment": row.get("commitment"),
-                            "rule": row.get("rule"), "program": row.get("program"), "target": row.get("target")})
+                act.intend(
+                    {"kind": row["kind"], "event": row.get("event"), "commitment": row.get("commitment"),
+                     "rule": row.get("rule"), "program": row.get("program"), "target": row.get("target")},
+                    owner_module="sb", intent_kind=row["kind"], target_key=key,
+                )
             try:
                 said += handler(store, row, act, now=now, settle=settling) or "nothing said"
             except Exception as error:  # noqa: BLE001 — the intent stays pending; the settler reconciles it

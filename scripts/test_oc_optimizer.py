@@ -11,10 +11,13 @@ def step(start_min, end_min):
 LEG_SOCKET = "[name: not editable] [ap:SOCKAA] ⚖️ DISPATCHED · RESULT · Build the core · Leg 4 · contract #prog-result"
 
 
-def session(sid, role, spans, calls=None, side=None, row=None, socket_title=None, backend=None, socket=None):
+def session(sid, role, spans, calls=None, side=None, row=None, socket_title=None, backend=None, socket=None,
+            purpose=None):
+    """One digest session; `purpose` is the typed ``assignment_purpose`` a W6 store carries (absent: H04's row decides)."""
     return {"sid": sid, "role": role, "title": f"{sid} title", "wall_ms": 0, "active_ms": 0, "steps": len(spans),
             "step_details": [step(a, b) for a, b in spans], "step_calls": calls or [[] for _ in spans],
-            "test_side": side or {}, "row": row, "socket": socket, "socket_title": socket_title, "backend": backend}
+            "test_side": side or {}, "row": row, "socket": socket, "socket_title": socket_title, "backend": backend,
+            **({"assignment_purpose": purpose} if purpose else {})}
 
 
 def worker(sid, spans, **over):
@@ -159,25 +162,32 @@ def test_primary_socket_prefers_current_workflowy_cache_and_excludes_support():
                      socket="[ap:K0K62N]", socket_title=None, backend="antigravity")
     assert O.primary_socket(html_s, live) is False
     assert O.is_primary(html_s, None, live) is False
-    # Stale telemetry #prog-result overridden by current SUPPORT / #prog-recon socket (the [ap:EP3SES] regression).
+    # A support programme's work stays non-primary whatever a stale #prog-result title says (W6: the typed
+    # assignment_purpose decides, never the socket's title words).
     stale_ep = "[name: not editable] [ap:EP3SES] 🔎 SUPPORT · Conversation view sanity pass #prog-result"
-    ep = session("agy-ep", "UNKNOWN", [(0, 70)], row="RESEARCH.measure",
+    ep = session("agy-ep", "UNKNOWN", [(0, 70)], row="RESEARCH.measure", purpose="support",
                  socket="[ap:EP3SES]", socket_title=stale_ep, backend="antigravity")
     assert O.primary_socket(ep, live) is False
-    assert O.primary_reason(ep, None, live) == (False, "row RESEARCH.measure on a SUPPORT socket")
+    assert O.primary_reason(ep, None, live) == (False, "assignment_purpose support")
     # Stale telemetry #prog-result overridden when current live socket is retagged #prog-recon (even without SUPPORT).
     stale_recon = "[name: not editable] [ap:RECON1] 🔎 Proof preparation · Historical cut #prog-result"
     recon = session("agy-recon", "UNKNOWN", [(0, 15)], row="RESEARCH.design",
                     socket="[ap:RECON1]", socket_title=stale_recon)
     assert O.primary_socket(recon, live) is False
     assert O.primary_reason(recon, None, live) == (False, "row RESEARCH.design, not on a leg or unit RESULT socket")
-    # SUPPORT sockets are excluded even if still carrying #prog-result or an IMPL row.
-    sup_res = session("s-sup1", "UNKNOWN", [(0, 10)], row="RESEARCH.measure", socket="[ap:SUP001]", socket_title=None)
-    sup_q = session("s-sup2", "UNKNOWN", [(0, 10)], row=None, socket="[ap:SUP002]", socket_title=None)
-    sup_impl = session("s-sup3", "IMPLEMENTER", [(0, 10)], row="IMPL.repair", socket="[ap:SUP001]", socket_title=None)
-    assert O.primary_socket(sup_res, live) is False and O.is_primary(sup_res, None, live) is False
-    assert O.primary_socket(sup_q, live) is False and O.is_primary(sup_q, None, live) is False
-    assert O.primary_reason(sup_impl, None, live) == (False, "row IMPL.repair on a SUPPORT socket")
+    # W6 retires the ^SUPPORT title regex: a typed support purpose is what keeps a session out, even an IMPL row's.
+    sup_res = session("s-sup1", "UNKNOWN", [(0, 10)], row="RESEARCH.measure", purpose="support",
+                      socket="[ap:SUP001]", socket_title=None)
+    sup_q = session("s-sup2", "UNKNOWN", [(0, 10)], row=None, purpose="support", socket="[ap:SUP002]",
+                    socket_title=None)
+    sup_impl = session("s-sup3", "IMPLEMENTER", [(0, 10)], row="IMPL.repair", purpose="support",
+                       socket="[ap:SUP001]", socket_title=None)
+    assert O.primary_socket(sup_res, live) is True and O.is_primary(sup_res, None, live) is False
+    assert O.primary_socket(sup_q, live) is True and O.is_primary(sup_q, None, live) is False
+    assert O.primary_reason(sup_impl, None, live) == (False, "assignment_purpose support")
+    building = session("s-build1", "IMPLEMENTER", [(0, 10)], row="IMPL.repair", purpose="implementation",
+                       socket="[ap:SUP001]", socket_title=None)
+    assert O.primary_reason(building, None, live) == (True, "assignment_purpose implementation")
     # Ordinary lowercase "support" in a primary topic title is never mistaken for a SUPPORT socket.
     msmp = session("agy-msmp", "UNKNOWN", [(0, 10)], row="RESEARCH.measure", socket="[ap:MSMP9V]", socket_title=None)
     add_sup = session("s-add", "UNKNOWN", [(0, 10)], row="PROSE.docs", socket="[ap:ADD001]", socket_title=None)
@@ -199,12 +209,13 @@ def test_primary_socket_preserves_historical_fallback_and_excludes_support_witho
     rep = session("ses-rep", "UNKNOWN", [(0, 15)], row="RESEARCH.explain",
                   socket="[ap:REP001]", socket_title=REPORT_WRITER_SOCKET)
     assert O.primary_socket(rep, {}) is False and O.is_primary(rep, None, {}) is False
-    # Even without live cache, a SUPPORT socket carrying stale #prog-result is excluded on fallback.
+    # Even without live cache, a typed support purpose keeps the session out; the stale title still marks the socket.
     stale_support = "[name: not editable] [ap:EP3SES] 🔎 SUPPORT · Conversation view sanity pass #prog-result"
-    sup_fb = session("agy-ep", "UNKNOWN", [(0, 30)], row="RESEARCH.measure",
+    sup_fb = session("agy-ep", "UNKNOWN", [(0, 30)], row="RESEARCH.measure", purpose="support",
                      socket="[ap:EP3SES]", socket_title=stale_support)
-    assert O.primary_socket(sup_fb) is False
-    assert O.primary_reason(sup_fb, None) == (False, "row RESEARCH.measure on a SUPPORT socket")
+    assert O.primary_socket(sup_fb) is True          # the socket marker alone decides nothing any more
+    assert O.primary_reason(sup_fb, None) == (False, "assignment_purpose support")
+    assert O.is_primary(sup_fb, None) is False
     # Missing live socket AND missing telemetry title never fabricates a primary classification.
     absent = session("agy-miss", "UNKNOWN", [(0, 20)], row="PROSE.docs",
                      socket="[ap:MISS01]", socket_title=None)
@@ -243,7 +254,7 @@ def test_digest_uses_single_cache_read_and_falls_back_when_cache_unreadable(tmp_
     sessions = [
         session("agy-leg1", "DOCUMENTATION MAINTAINER", [(0, 20)], row="PROSE.docs",
                 socket="[ap:3RJMV2]", socket_title=None, side={"test_ms": 2 * MIN}, backend="antigravity"),
-        session("agy-ep", "UNKNOWN", [(20, 90)], row="RESEARCH.measure", socket="[ap:EP3SES]",
+        session("agy-ep", "UNKNOWN", [(20, 90)], row="RESEARCH.measure", purpose="support", socket="[ap:EP3SES]",
                 socket_title="[name: not editable] [ap:EP3SES] 🔎 SUPPORT · Conversation view #prog-result",
                 side={"test_ms": 10 * MIN}, backend="antigravity"),
         session("agy-recon", "RECON", [(30, 50)], row="RESEARCH.design", socket="[ap:3MNF2M]",
@@ -271,7 +282,7 @@ def test_digest_uses_single_cache_read_and_falls_back_when_cache_unreadable(tmp_
     assert d["primary_test_side"]["test_ms"] == 2 * MIN
     by_sid = {r["sid"]: r for r in d["sessions"]}
     assert by_sid["agy-leg1"]["primary"] is True
-    assert by_sid["agy-ep"]["primary"] is False and "SUPPORT socket" in by_sid["agy-ep"]["primary_by"]
+    assert by_sid["agy-ep"]["primary"] is False and "assignment_purpose support" in by_sid["agy-ep"]["primary_by"]
     assert by_sid["agy-recon"]["primary"] is False
     assert by_sid["ses-hist"]["primary"] is True
 

@@ -244,7 +244,7 @@ def test_sixty_second_wedged_close_frees_its_slot_and_projects_a_watch_item():
     assert all(for_session(store, sid)[0]["state"] == "close_stuck" for sid in ids[:4])
     assert for_session(store, ids[4])[0]["state"] == "terminating"
     assert health_summary(store)["closes_in_flight"]["claude"] == 1
-    assert any(row["item"]["reason"] == "close_stuck" for row in indexed(store))
+    assert any(row["item"]["reason"].get("code") == "close_stuck" for row in indexed(store))
     assert Room.over(store, meta=meta, clock=lambda: T0 + 60).health()["data"]["status"] == "degraded"
 
 
@@ -294,7 +294,7 @@ def test_seed_readback_is_one_shot_per_work_revision_with_all_slots_full():
     step(restarted, T0 + 15)
     assert len(door.seeds) == 2
     from engine.seats.watch import indexed
-    assert all(not row["item"]["reason"].startswith("stalled:") for row in indexed(store))
+    assert all(row["item"]["reason"].get("code") != "stalled" for row in indexed(store))
 
 
 def test_generation_isolation_restart_and_previous_release_witness(tmp_path):
@@ -364,7 +364,7 @@ def test_slow_and_unhealthy_syncer_witnesses_project_without_a_private_reaper():
         close.step(now=T0, host_health=health)
         answer = Room.over(store, meta=meta, clock=lambda: T0).health()["data"]
         assert answer["status"] == "degraded" and answer["closes"]["host_durability"]["status"] == status
-    assert any(r["item"]["reason"] == "host_durability_unhealthy" for r in indexed(store))
+    assert any(r["item"]["reason"].get("code") == "host_durability_unhealthy" for r in indexed(store))
     legacy = health_summary(store, host_health={"syncer": {"mode": "inline", "state": "fallen_back"}})
     assert legacy["host_durability"]["status"] == "unknown"
     assert legacy["host_durability"]["unhealthy"]
@@ -632,20 +632,24 @@ def test_collection_blocked_has_its_bound_and_clears_without_a_work_stall():
     card["work"]["advisories"] = ["background_level_unknown"]
     store, meta, close, door = closer([card])
     step(close)
-    assert not [r for r in indexed(store) if r["item"]["reason"].startswith("collection_blocked:")]
+    assert not [r for r in indexed(store) if r["item"]["reason"].get("code") == "collection_blocked"]
     step(close, T0 + sc.GRACE["job"])
-    blocked = [r for r in indexed(store) if r["item"]["reason"] == "collection_blocked:advisory"]
+    blocked = [r for r in indexed(store) if r["item"]["reason"].get("code") == "collection_blocked"
+               and r["item"]["reason"].get("subtype") == "advisory"]
     assert len(blocked) == 1 and blocked[0]["cleared_at"] is None
     assert blocked[0]["item"]["detail"]["advisory_detail"] == ["background_level_unknown"]
     card["work"]["advisories"] = []
     replace_card(store, card)
     step(close, T0 + sc.GRACE["job"] + 5)
-    blocked = [r for r in indexed(store) if r["item"]["reason"] == "collection_blocked:advisory"]
+    blocked = [r for r in indexed(store) if r["item"]["reason"].get("code") == "collection_blocked"
+               and r["item"]["reason"].get("subtype") == "advisory"]
     assert not blocked
     import json
     retained = [json.loads(r["body"]) for r in store.read("SELECT body FROM seats_items WHERE role='watch'")]
-    assert any(r["item"]["reason"] == "collection_blocked:advisory" and r["cleared_at"] is not None for r in retained)
-    assert all(not r["item"]["reason"].startswith("stalled:") for r in indexed(store))
+    assert any(r["item"]["reason"].get("code") == "collection_blocked"
+               and r["item"]["reason"].get("subtype") == "advisory"
+               and r["cleared_at"] is not None for r in retained)
+    assert all(r["item"]["reason"].get("code") != "stalled" for r in indexed(store))
 
 
 def test_close_page_cursors_do_not_hide_old_generations_or_starve_reconciliation():
@@ -1244,7 +1248,9 @@ def test_joined_cancelled_generation_reenters_automatic_close_after_new_turn(
                 await joined_pass(host, close, now=T0 + 2)
                 if unknown_work:
                     await joined_pass(host, close, now=T0 + 2 + grace)
-                    assert any(row["item"]["reason"] == "collection_blocked:work_unknown" for row in indexed(store))
+                    assert any(row["item"]["reason"].get("code") == "collection_blocked"
+                               and row["item"]["reason"].get("subtype") == "work_unknown"
+                               for row in indexed(store))
                     assert for_session(store, session.record["execution_id"])[0]["state"] == "cancelled"
                     session.record["background_unsettled"] = False
                     replace_card(store, host_card(host, session))
@@ -1385,7 +1391,7 @@ def test_joined_batch_11_finished_daily_absent_writer_never_reopens(tmp_path, mo
                 session.process.terminate()
                 await until(lambda: session.record.get("release", {}).get("released_at") is not None)
                 assert session.sid not in host.sessions and session.record["owner"] == "gone"
-                legacy = sc.item(alive["id"], session.generation, "stalled:advisory",
+                legacy = sc.item(alive["id"], session.generation, "stalled", subtype="advisory",
                                  raised_at=time.time() - 3600, detail={"code": "background_level_unknown"})
                 # Persist the real parked-reply shape: a pre-activation native cause
                 # and its stayed watch row, not merely a new empty watch inventory.
@@ -1420,7 +1426,7 @@ def test_joined_batch_11_finished_daily_absent_writer_never_reopens(tmp_path, mo
                 assert not close._pending
                 assert not [r for r in indexed(store) if r["item"]["key"][0] == alive["id"]]
                 assert not [i for i in gone.get("items", ()) if i.get("disposed") is None
-                            and i["reason"].startswith("stalled:")]
+                            and i["reason"].get("code") == "stalled"]
     asyncio.run(scenario())
 
 
@@ -1445,9 +1451,10 @@ def test_joined_batch_11_unknown_fork_work_is_collection_blocked_not_settled(
                 assert assessment["work"]["settled"] is False
                 assert assessment["collection"]["close_eligibility"]["code"] == "work_unknown"
                 [blocked] = [r for r in indexed(store) if r["item"]["key"][0] == card["id"]]
-                assert blocked["item"]["reason"] == "collection_blocked:work_unknown"
+                assert blocked["item"]["reason"].get("code") == "collection_blocked"
+                assert blocked["item"]["reason"].get("subtype") == "work_unknown"
                 assert not for_session(store, card["id"]) and not close._pending
-                assert all(not r["item"]["reason"].startswith("stalled:") for r in indexed(store))
+                assert all(r["item"]["reason"].get("code") != "stalled" for r in indexed(store))
                 session.record["background_unsettled"] = False
                 replace_card(store, host_card(host, session))
                 await joined_pass(host, close, now=T0 + sc.GRACE["job"] + 5)
@@ -1797,7 +1804,7 @@ def test_joined_seed_readback_crosses_real_socket_with_four_terminating_rows(tmp
                 await joined_pass(host, close, now=T0 + 5)
                 assert room.health()["data"]["closes"]["closes_in_flight"]["claude"] == 4
                 assert not for_session(store, card["id"])
-                assert not [r for r in indexed(store) if r["item"]["reason"].startswith("stalled:")]
+                assert not [r for r in indexed(store) if r["item"]["reason"].get("code") == "stalled"]
     asyncio.run(scenario())
 
 

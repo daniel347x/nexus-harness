@@ -9,7 +9,7 @@ The authority table (§4), and the function that decides each row:
 | Fact | Decided by, in order | Here |
 |---|---|---|
 | a program exists | its root in Workflowy (the registry note) | ``Meta.program`` through its records |
-| its kind and promotion | the root note's ``policy.profile`` (``oc_common.quick_policy``, kept) | ``program_kind`` |
+| its kind and promotion | the root note's ``policy.profile``, read locally (no shared reader) | ``program_kind`` |
 | its Conductor now | the registry rows by number: the newest row bound to a session, if its backend reports that session live; never an older row; that backend unreadable → UNKNOWN; a row's closed state does not enter it; a sealed program has none (R9 as amended, [ap:S0QDQS]) | ``conductor_now`` |
 | its lifecycle | the Program Seal record: the Library's seal index line (its outcome, completed or stopped; a reopen unseals), the root's ``program_interface.seal`` pointer (with no index line, the note it names, when read: a seal to finish), and the 📇 card's typed seal request (its Seal part), fulfilled once a seal record exists (R8, [ap:R8L9XH]); a pointer the index lacks and no one read is a problem, never a pick | ``lifecycle``, ``seal_pointer`` |
 | its status and activity | sealed from the lifecycle; paused from the root's ``program_pause`` record while no unpause, later seal, resume or real work has ended it (U03, [ap:2UPBBM] §5.2; a record that cannot be read: UNKNOWN); running while a leg is open or a member busy; halted or done from the card's current Result (a resume after it supersedes it), else ``quick_state``; activity read over these, its Conductor and their sessions' readings ([ap:JRXE4M]); the seal's outcome when none is named (done and nothing owed: completed) | ``program_status``, ``pause_record``, ``pause_now``, ``worked_at``, ``result_now``, ``card_verdict``, ``auto_outcome``, ``program_activity`` |
@@ -18,7 +18,7 @@ The authority table (§4), and the function that decides each row:
 | a session's Conductor number | its own tenure, its stamp's ``conductor_n``/``registry_n``, its stamped Conductor's tenure | ``conductor_number`` |
 | a session's program | the ownership ladder: registry binding, launch stamp, parent link | ``RunningOwners`` |
 | who started it | the send stamp's sender, then the parent link | ``started_by`` |
-| its role | the launch stamp's codebook row (else the taxonomy's read row), one map to each display (posture's groups, the allocator's blocks); unstamped history: one derived reading of the ledger's typed role or agent | ``role_reading``, ``ROLE_GROUPS``, ``ROLE_BLOCKS`` |
+| its role | the launch stamp's codebook row (else the taxonomy's read row), one map to each display (posture's groups through ``oc_stamp.display_group``, the allocator's blocks through ``oc_stamp.allocator_block``); unstamped history: one derived reading of the ledger's typed role or agent | ``role_reading``, ``role_group``, ``role_block`` |
 | its place | the Manager test (``oc_running.is_manager_session``, kept), standing tenures, fork, forklift and boom stamps | ``place`` |
 | its socket, line and leg | the launch stamp's socket; the line its start stamped, then each follow-up's send stamp (M2) | ``session_socket``, ``vocab.line_of``, ``vocab.sent_line`` |
 | a leg's status | the socket's newest marker heading through ``oc_landing.read_landing`` | ``leg_status`` |
@@ -35,11 +35,11 @@ stays re-exported for the Claude host, which imports the name, and ``oc_running`
 (``brief``, ``metadata``, ``program_handle`` …) to their callers. M1a Leg 2 replaced the moved ``newest_live_row`` by
 ``conductor_now`` (R9): Meta's answer, ``acting_conductor`` and ``current_conductor`` all decide through it.
 
-Imports: the standard library, ``oc_binding`` and ``session_card`` (both stdlib only, import-free) at the top;
-``oc_common`` and ``oc_running`` only inside the two functions that read through them, so the old modules can re-export
-from here without an import cycle; PyYAML only inside ``pause_record``; ``program_cards``' stamp parser only inside
-``_quick_updated`` (quick_state's ``updated`` read as the card writer reads it, never a copy). Nothing here writes,
-sends, starts or stops anything (spec §9).
+Imports: the standard library, ``oc_binding``, ``session_card`` and ``session_ids`` (all stdlib only, import-free) at
+the top; ``oc_common`` and ``oc_running`` only inside the two functions that read through them, so the old modules can
+re-export from here without an import cycle; PyYAML only inside ``pause_record``; ``program_cards``' stamp parser only
+inside ``_quick_updated`` (quick_state's ``updated`` read as the card writer reads it, never a copy). Nothing here
+writes, sends, starts or stops anything (spec §9).
 """
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ from typing import Mapping
 
 from oc_binding import row_binding, row_session_id
 import session_card
+import session_ids
 import session_kinds
 from session_kinds import has_trait
 from .views import UNKNOWN, format_coverage, is_silent
@@ -638,9 +639,16 @@ def card_session(card: dict) -> dict:
 
 def backend_of(session: str | None) -> str:
     """The backend a session id names: ``cc-…`` is Claude Code, ``agy-…`` Antigravity (the host's native seats, Neon
-    Piece 1), every other id OpenCode."""
+    Piece 1), every other id OpenCode. H19 P5: the shared runtime-id codec decides first; only a synthetic prefixed
+    fixture id the codec refuses (it is not a canonical UUID or ``ses_`` token) falls back to its closed prefix."""
     text = str(session or "")
-    return "claude" if text.startswith("cc-") else "antigravity" if text.startswith("agy-") else "opencode"
+    known = session_ids.backend_of_or_none(text)
+    if known is not None:
+        return known
+    for prefix, backend in session_ids.PREFIX_TO_BACKEND.items():
+        if text.startswith(prefix):
+            return backend
+    return "opencode"
 
 
 # @beacon[
@@ -941,57 +949,24 @@ def stamp_who(stamp) -> dict:
 
 # ------------------------------------------------------------------------------ the other duplicated questions (§5)
 
-# A codebook row's family (oc_stamp ROWS, the text before the first dot) → its display group: posture's five groups
-# (oc_posture.role_group reads it over role_reading's row); the allocator's blocks are ROLE_BLOCKS, below.
-ROLE_GROUPS: dict[str, str] = {
-    "CONDUCTOR": "conductor", "MANAGER": "manager",
-    "PROMPT_AUTHOR": "authors", "PREPASS": "authors", "SPEC_AUTHOR": "authors",
-    "AUDIT_IMPL": "auditors", "AUDIT_REMED": "auditors", "AUDIT_SPEC": "auditors", "AUDIT_WAVE": "auditors",
-    "AUDIT_CONSOL": "auditors", "AUDIT_OTHER": "auditors",
-    "IMPL": "doing",
-}
-
-
 def role_group(row) -> str:
     """The display group of one codebook row (``IMPL.primary`` → ``doing``); a row no family names → ``other``.
-    An ``AUDIT…`` family the table does not list yet is still an auditor (posture's prefix rule)."""
-    code = str(row or "").strip().upper()
-    if not code:
-        return "other"
-    family = code.split(".", 1)[0]
-    if family in ROLE_GROUPS:
-        return ROLE_GROUPS[family]
-    return "auditors" if family.startswith("AUDIT") else "other"
+    oc_stamp's live registry projection keeps the family rule and still calls any ``AUDIT…`` family an auditor."""
+    import oc_stamp
+    return oc_stamp.display_group(row)
 
 
-# The allocator's seven blocks (allocator_telemetry's rates, speed and costs), keyed by row beside ROLE_GROUPS: a full
-# code first, then its family; an audit row by its position (an adjudicator or a verdict writer decides, every other
-# audit finds). A row no key names has no block (``unknown``): Managers, the Manager's tools, forklifts, experiment
-# subjects, housekeeping and parked bases.
+# The allocator's seven blocks (allocator_telemetry's rates, speed and costs), in the solver's order. Each row's block
+# comes from oc_stamp's live registry (allocator_block): a full code first, then its family; an audit row by its
+# position (an adjudicator or a verdict writer decides, every other audit finds); a row no family names is unknown.
 BLOCKS = ("implementers", "authors", "findings", "deciding", "conductor", "support", "helpers")
-ROLE_BLOCKS: dict[str, str] = {
-    "IMPL": "implementers", "PROSE": "implementers", "RESEARCH": "implementers",
-    "SPEC_AUTHOR": "authors", "PROMPT_AUTHOR": "authors", "READER.planner": "authors",
-    "CONDUCTOR": "conductor",
-    "CONSOLIDATOR": "support", "READER.navigator": "support", "RECON_FALLBACK": "support", "SURVEY": "support",
-    "ANALYST": "support", "PREPASS": "support",
-    "HELPER": "helpers", "MEASURE_HELPER": "helpers",
-}
-DECIDING_POSITIONS = ("adjudicator", "verdict_writer")
 
 
 def role_block(row) -> str:
-    """The allocator's block of one codebook row (``ROLE_BLOCKS``): ``IMPL.repair`` → ``implementers``,
-    ``AUDIT_SPEC.adjudicator`` → ``deciding``; no row, ``unknown`` or a row no key names → ``unknown``."""
-    code = str(row or "").strip()
-    if not code or code == "unknown":
-        return "unknown"
-    if code in ROLE_BLOCKS:
-        return ROLE_BLOCKS[code]
-    family, _, position = code.partition(".")
-    if family.upper().startswith("AUDIT"):
-        return "deciding" if position.lower() in DECIDING_POSITIONS else "findings"
-    return ROLE_BLOCKS.get(family.upper(), "unknown")
+    """The allocator's block of one codebook row (``oc_stamp.allocator_block``): ``IMPL.repair`` → ``implementers``,
+    ``AUDIT_SPEC.adjudicator`` → ``deciding``; no row, ``unknown`` or a row no family names → ``unknown``."""
+    import oc_stamp
+    return oc_stamp.allocator_block(row)
 
 
 # ------------------------------------------------------------------------------ a session's role (§4 "its role")
@@ -1063,7 +1038,7 @@ def word_row(word) -> str | None:
 #   id=engine-meta@role_reading,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A session's role as a codebook row (§4 its role; ruling 72T3YU item 3): its own row (the launch stamp's, else the taxonomy's read row: session_rows.row_code) as given; with none, the ledger's typed seat_role through word_row, else AGENT_ROWS for conductor/manager agents; never parses titles; what still has none reads unknown. → (row, derived); the display tables (ROLE_GROUPS, ROLE_BLOCKS) read the row.,
+#   comment=A session's role as a codebook row (§4 its role; ruling 72T3YU item 3): its own row (the launch stamp's, else the taxonomy's read row: session_rows.row_code) as given; with none, the ledger's typed seat_role through word_row, else AGENT_ROWS for conductor/manager agents; never parses titles; what still has none reads unknown. → (row, derived); its display group and allocator block read the row through oc_stamp.display_group / allocator_block.,
 # ]
 def role_reading(row=None, seat_role=None, *, title=None, agent=None) -> tuple[str, bool]:
     """A session's role as a codebook row (§4 "its role"): its own row (the launch stamp's, else the taxonomy's read
@@ -1237,10 +1212,30 @@ def marker_status(marker: str | None) -> tuple[str | None, str | None]:
     return ("partial" if heading.startswith("## PARTIAL") else "done"), heading
 
 
+def _quick_block(root_note: str | None) -> tuple[dict, dict] | None:
+    """A quick program's root ``policy`` block as (policy, quick_state), read here from the note's own fences: None
+    unless the block's ``profile`` is ``quick`` (the one quick test; another program's policy block is not one)."""
+    import yaml
+    for info, body in _yaml_fences(root_note or ""):
+        if info not in ("", "yaml", "yml") or not re.search(r"(?m)^[ \t]*policy[ \t]*:", body):
+            continue
+        try:
+            parsed = yaml.safe_load(body)
+        except yaml.YAMLError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        pol = parsed.get("policy")
+        if not isinstance(pol, dict) or str(pol.get("profile") or "").strip() != "quick":
+            continue
+        state = parsed.get("quick_state")
+        return pol, (state if isinstance(state, dict) else {})
+    return None
+
+
 def program_kind(root_note: str | None) -> str:
-    """quick · full, from the root note's ``policy.profile`` (``oc_common.quick_policy``, the one test kept)."""
-    from oc_common import quick_policy
-    return "quick" if quick_policy(root_note or "") else "full"
+    """quick · full, from the root note's ``policy.profile`` (read here, one local YAML test, no shared reader)."""
+    return "quick" if _quick_block(root_note) is not None else "full"
 
 
 # ------------------------------------------------------------------------------ a socket's marks, a root's records (R7)
@@ -1294,9 +1289,8 @@ def _section_human(lines: list[str], at: int) -> str | None:
 def quick_records(root_note: str | None) -> dict | None:
     """A quick program's ``quick_state`` as a ring reads it: ``{state, result, question, updated}`` (``result`` the
     Result socket's handle; ``updated`` its time in epoch seconds, U04 [ap:06TT8A] §6.3: null when absent or
-    unparseable); None for a full program (``oc_common.quick_policy``, the one test)."""
-    from oc_common import quick_policy
-    found = quick_policy(root_note or "")
+    unparseable); None for a full program (the same local quick test ``program_kind`` reads)."""
+    found = _quick_block(root_note)
     if not found:
         return None
     st = found[1] or {}
@@ -1416,10 +1410,13 @@ def auto_outcome(card: dict | None) -> str:
 # ------------------------------------------------------------------------------ a program's pause (U03, [ap:2UPBBM] §5)
 
 # The program_pause block (§5.1): Dan's acts only (when he paused the program, by whom, through which door, why; when he
-# unpaused it), written only by oc.sh pause (scripts/oc_pause.py) into the root note. It never asserts a state: whether
-# a pause is in force is pause_now's answer. This file is the only reader Program Core has (§2.1, guard: the block's
-# words appear nowhere else but the writer and oc_records_check).
-PAUSE_KEYS = ("paused_at", "by", "via", "why", "ref", "unpaused_at", "unpaused_by", "unpaused_via")
+# unpaused it; an optional timed expiry), written only by oc.sh pause (scripts/oc_pause.py) into the root note. It never
+# asserts a state: whether a pause is in force is pause_now's answer. This file is the only reader Program Core has
+# (§2.1, guard: the block's words appear nowhere else but the writer and oc_records_check).
+_CORE_PAUSE_KEYS = ("paused_at", "by", "via", "why", "ref", "unpaused_at", "unpaused_by", "unpaused_via")
+# W6-Engine-Typed (LG-197): the optional `until` is admitted beside the eight U03 keys, so a timed pause can be written
+# and re-read from the record (pause_now ends it at its time); a record without it answers exactly as before.
+PAUSE_KEYS = (*_CORE_PAUSE_KEYS, "until")
 PAUSE_ENDS = ("unpause", "seal", "resume", "work", "until")   # what ends a pause; the earliest wins, a tie in this order
 # The scheduled-wait grace (W4-E §6.2): the second boundary after a wait's due_at, matching program_cards.QUIET_GRACE = 600
 # without importing it — due_at + this is when an unmarked due wait reads overdue.
@@ -1505,7 +1502,7 @@ def _pause_value(key: str, value):
 #   id=engine-meta@pause_record,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U03 (2UPBBM §5.1, §5.2): the root note's program_pause block as written, the only reader Program Core has: None with no block; the record (paused_at, by, via, why, ref, unpaused_at, unpaused_by, unpaused_via) normalized to JSON text, so the index's copy compares equal on a re-read; {problem: why} for a block that cannot be read (doubled, not fenced YAML, unparseable, not a mapping, an unknown key, no readable UTC paused_at, by other than Dan, half an unpause, an unpause before the pause). It decides nothing: whether a pause is in force is pause_now's.,
+#   comment=U03 (2UPBBM §5.1, §5.2) with W6's optional timed until (LG-197): the root note's program_pause block as written, the only reader Program Core has: None with no block; the record (paused_at, by, via, why, ref, unpaused_at, unpaused_by, unpaused_via, and until only when the block carries a valid one) normalized to JSON text, so the index's copy compares equal on a re-read; {problem: why} for a block that cannot be read (doubled, not fenced YAML, unparseable, not a mapping, an unknown key, no readable UTC paused_at, by other than Dan, half an unpause, an unpause before the pause, an until that is not a UTC instant or not after its paused_at). It decides nothing: whether a pause is in force is pause_now's.,
 # ]
 def pause_record(root_note: str | None) -> dict | None:
     """The root's ``program_pause`` block as written (§5.1), its eight fields normalized to JSON text (a missing field
@@ -1533,11 +1530,18 @@ def pause_record(root_note: str | None) -> dict | None:
     if extra:
         return {"problem": f"has a key the record does not hold: {', '.join(extra)}"}
     try:
-        record = {key: _pause_value(key, block.get(key)) for key in PAUSE_KEYS}
+        record = {key: _pause_value(key, block.get(key)) for key in _CORE_PAUSE_KEYS}
     except ValueError as error:
         return {"problem": str(error)}
     if _utc_seconds(record["paused_at"]) is None:
         return {"problem": "has no paused_at as a UTC time (ISO 8601, …Z)"}
+    if block.get("until") is not None:
+        until = _epoch_or_utc(block["until"])
+        if until is None:
+            return {"problem": "has no until as a UTC time (ISO 8601, …Z)"}
+        if until <= _utc_seconds(record["paused_at"]):
+            return {"problem": "has its until not after its paused_at"}
+        record["until"] = _utc_text(until)
     if record["by"] != "Dan":
         return {"problem": f"says by: {record['by'] or 'nobody'}: a pause is Dan's word only"}
     lifted = [record[k] for k in ("unpaused_at", "unpaused_by", "unpaused_via")]

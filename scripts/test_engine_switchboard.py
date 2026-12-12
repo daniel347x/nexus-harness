@@ -297,7 +297,8 @@ def test_a_crash_between_intent_and_outcome_settles_a_start_by_the_sockets_sessi
     for on, outcome in ((["ses_started"], "done"), ([], "failed")):
         row = actions.intend(store, "start_seat", event=len(runs) + 1, commitment=7, program=P, target=S)
         with store.once(row["key"]) as act:                     # the intent, then the crash
-            act.intend({"socket": S, "command": ["quick"]})
+            act.intend({"socket": S, "command": ["quick"]},
+                       owner_module="sb", intent_kind="start_seat", target_key=row["key"])
         said = actions.settle_start(store, row["key"], sessions_on=lambda s: on)
         assert outcome in said
         assert store.read("SELECT state FROM sb_actions WHERE id=?", (row["id"],))[0]["state"] == outcome

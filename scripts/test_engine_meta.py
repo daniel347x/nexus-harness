@@ -782,7 +782,9 @@ def test_sources_that_disagree_become_a_problem_never_a_silent_pick():
     assert "conflicting registry bindings" in " ".join(meta.session(C1).problems)
     assert meta.session(C1).program is None                      # never a pick between the two
     sock = meta.socket("[ap:SOCKX1]")
-    assert sock.program is None and "name different programs" in sock.problems[0]
+    assert sock.program is None
+    assert sock.problems[0]["code"] == "conflicting_programs"
+    assert "name different programs" in sock.problems[0]["detail"]["message"]
 
 
 def test_one_ladder_on_both_paths_an_unstamped_registry_bound_session_is_a_member():
@@ -1374,7 +1376,7 @@ def test_u03_the_pause_record_is_read_as_written_and_a_block_that_cannot_be_read
         "is not in a fenced yaml block": "program_pause:\n  paused_at: x\n",
         "does not parse as YAML": "```yaml\nprogram_pause:\n  paused_at: [unclosed\n  by: Dan\n```\n",
         "is not a mapping of its fields": "```yaml\nprogram_pause: yes\n```\n",
-        "has a key the record does not hold: until": pause_block(extra="  until: tomorrow\n"),
+        "has no until as a UTC time (ISO 8601, …Z)": pause_block(extra="  until: tomorrow\n"),
         "has no paused_at as a UTC time": pause_block().replace(f'  paused_at: "{iso(PAUSED)}"\n', ""),
         "has no paused_at as a UTC time (": pause_block().replace(iso(PAUSED), iso(PAUSED)[:-1]),   # no zone
         "says by: Manager: a pause is Dan's word only": pause_block(by="Manager"),

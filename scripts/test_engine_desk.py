@@ -153,7 +153,8 @@ def test_intent_falsy_guard_rolls_back(snapshot_store, guard):
     store = snapshot_store
     with store.once("intent") as act:
         with pytest.raises(OnceCancelled):
-            act.intend({"hello": "world"}, guard=guard)
+            act.intend({"hello": "world"}, owner_module="desk", intent_kind="test",
+                       target_key="intent", guard=guard)
         assert act.intent is None
     assert store.read("SELECT * FROM engine_once") == []
     assert not store.db.in_transaction
@@ -164,7 +165,8 @@ def test_intent_guard_is_read_only_and_inside_writer_lock(snapshot_store):
     kept = []
     with store.once("intent") as act:
         with pytest.raises(WriteRefused):
-            act.intend({}, guard=lambda snap: snap.read("INSERT INTO desk_probe VALUES (1, 'bad')"))
+            act.intend({}, owner_module="desk", intent_kind="test", target_key="intent",
+                       guard=lambda snap: snap.read("INSERT INTO desk_probe VALUES (1, 'bad')"))
         assert act.intent is None and store.read("SELECT * FROM engine_once") == []
 
         def guard(snap):
@@ -176,7 +178,8 @@ def test_intent_guard_is_read_only_and_inside_writer_lock(snapshot_store):
                     pass
             return True
 
-        assert act.intend({"hello": "world"}, guard=guard) == {"hello": "world"}
+        assert act.intend({"hello": "world"}, owner_module="desk", intent_kind="test",
+                           target_key="intent", guard=guard) == {"hello": "world"}
     assert len(store.read("SELECT * FROM engine_once")) == 1
     with pytest.raises(StoreError, match="ended"):
         kept[0].read("SELECT 1")

@@ -8,6 +8,25 @@
 
 ## 1. Unified engine address resolution
 
+### Five stdlib identity codecs (H19)
+
+Five zero-dependency codecs are the only parsers and formatters for every identity the engine stores, sends or
+reads; each exposes a JSON-serializable `grammar_descriptor()` for the App's metadata route (`H20 / H-Surface`).
+Nothing else spells an AP handle, a runtime session id, a Manager-Session id, a Desk/Memory id or a logical
+address with its own regex.
+
+| Codec | Sole authority for | Exports |
+|---|---|---|
+| `scripts/anchor_ids.py` | Workflowy / Anchor Point handles | `HANDLE_KINDS` (`ap`, `uuid`, `uuid8`), `Handle`, `parse_handle`, `try_parse_handle`, `ap_core`, `find_ap_citations`, `own_ap`, `grammar_descriptor` |
+| `scripts/session_ids.py` | runtime session and execution ids (`cc-`, `agy-`, `ses_`) | `BACKENDS`, `SessionRef`, `parse_session_id` (a bare UUID is refused), host-ingress-only `prefix_claude_host_uuid`, `parse_agy_id`, `parse_agy_prefix`, `parse_input_id`, `backend_of`, `grammar_descriptor` |
+| `scripts/engine/seats/address.py` | the eight logical addresses (`program`, `socket`, `role`, `manager`, `dan`, `session`, `turn`, `view`) | `AddressKind`, `Address`, `parse_address`, `format_address`, `RESOLVE_REASON_CODES`, `Resolved.reason_code`, `resolve` |
+| `scripts/manager_session_ids.py` | Manager-Session ids (`Manager-Session-390-b`) | `ManagerSessionId`, `parse_manager_session`, `extract_from_dock_name`, `import_historical_title`, `grammar_descriptor` |
+| `scripts/memory/ids.py` | Desk / Memory ids (`DR`, `CLM`, `DK`, `CW`) | `MEMORY_ID_KINDS`, `parse_id`, `find_ids`, `format_id`, `format_run_id`, calendar-day validation, unbounded `\d{3,}` suffixes, `grammar_descriptor` |
+
+`engine/msg/vocab.py:parse_recipient` and `engine/mark/addresses.py:validate_subject` keep their own error types
+(`InvalidRecipient`, `MarkAddressError`) and delegate the grammar to `address.parse_address`, so every producer and
+consumer admits exactly the same address spellings.
+
 Every stored or sent target is an **address** (`manager`, `role:<r>`, `program:[ap:P]`, `socket:[ap:S]`, or `session:<id>` with fallback), resolved in **one** engine module (`engine.seats.address.resolve`, backed by `Seats` + `Meta`). Instance IDs and old pages are accepted at the door only as records that resolve visibly to their current holder or Conductor. `Switchboard._resolve`, `oc_steer`, `oc_ask`, `batch`, and `oc_desk` all consume this one resolver.
 
 W1-A's branch adds defaulted `Resolved.holder_state`, `holder_phase`,
@@ -36,19 +55,19 @@ flowchart TD
         STEER["oc_steer.run (oc.sh steer)<br/>positional manager/role:primary/role:inbox -> run_manager (policy.py);<br/>non-Manager targets -> Seats.resolve(..., meta, fresh=True) then _enqueue_target.<br/>W2-B: every target commits ONE Mail row (Mail.send; when='now' default, --queue/--when idle = 'idle')<br/>behind Mail.require_live() (exit 75 before the cutover flip); ZERO native send, zero CLI queue loop"]
         ASK["oc_ask.ask -> oc_ask.resolve (oc.sh ask)<br/>--wait-on bypasses resolve (exact receipt sid+mid);<br/>fresh ask uses Seats.resolve(..., meta, fresh=True) then Mail.send(kind='ask', when='now') behind require_live;<br/>answer is Mail.answer(M) or the own-turn boundary, first settlement wins, QA in msg_records;<br/>send_claude/send_agy/send_opencode, ask_dir and ledger_save are retired<br/>(Case 1 CLOSED: raw cc- or session:cc- of retired Allocator-127 redirects visibly)"]
         DESK["oc_desk.target_of -> steer_argv<br/>accepts socket:[ap:S] and offered role:allocator; carries fallback_program<br/>NO --sid --force branch.<br/>W2-B: desk rule/finish commit their Desk rows + msg_messages (kind='ruling') in ONE ('desk','msg') tx;<br/>delivery reads engine.desk.{message_key,delivery_valid,project_delivery_state,mirror_mail};<br/>DeliverySeam, cmd_deliver and desk-wakes/*.sh retired (--when idle opt-in; oc.sh desk wake --at)"]
-        SB["Switchboard._resolve + an INJECTED mail.send wake (zero engine.msg import here, Guard 2) + Watches.step;<br/>_deferred_wakes and the Digest writes are retired; sb_unsettled_episodes carries a durable idle-unsettled<br/>escalation (QUIET_GRACE 600 s, +1800 s Conductor notice in ('sb','msg'), +3600 s or absent holder -> Manager)"]
+        SB["Switchboard._resolve + an INJECTED mail.send wake (zero engine.msg import here, Guard 2) + Watches.step;<br/>typed sb_watches owner/target, typed sb_switch after_kind/return_source, typed sb_commitments seat/model pins; _deferred_wakes and the Digest writes retired; sb_unsettled_episodes carries a durable idle-unsettled<br/>escalation (QUIET_GRACE 600 s, +1800 s Conductor notice in ('sb','msg'), +3600 s or absent holder -> Manager)"]
         DOCK["Docket [ap:T10QLX] (EXTERNAL SEAM)<br/>owns durable deferred rows + seal/handover transfer (Case 2)<br/>calls Seats.resolve + Meta at execution time"]
         ROOM["Room.resolve / holder / program (W1-A branch)<br/>oc.sh room: read-only facade over existing owners<br/>uniform coverage, as_of and stale reasons; UNKNOWN exits 5"]
     end
 
     subgraph ONE["ONE Engine Address Resolver (engine/seats/address.py)"]
-        RES["Seats.resolve(address, meta=..., fresh=..., index_only=..., fallback_program=...) -> Resolved<br/>Real ResolveStatus Enum (default UNRESOLVED; LIVE iff session is not None)<br/>1. manager -> role inbox/primary (delivery gated by policy.py)<br/>2. role:R / bare role -> Seats.holder(R)<br/>3. strip session: prefix -> tenure_of(page/session) -> standing holder + .redirect<br/>4. program:[ap:P] / conductor:[ap:P] -> Meta.program(fresh/index_only) acting_conductor (3 backends, newest only)<br/>5. socket:[ap:S] -> Meta.socket(fresh/index_only, fresh overlaid onto indexed rows so ended/tombstoned B never revives A):<br/>any silent backend -> UNKNOWN (subset never routes to potentially superseded A); conflicting programs -> CONFLICT;<br/>newest session ONLY -> LIVE / UNKNOWN / ended fallback to program Conductor<br/>6. session:ID / bare id -> Meta.session(fresh/index_only): socket set -> delegate to Step 5;<br/>program set + unreadable registry/UNKNOWN -> UNKNOWN (never falls through to LIVE sid);<br/>Conductor (current or retired) -> Step 4 canonicalized to program:[ap:P];<br/>socketless non-Conductor ended -> program Conductor (or fallback_program); live standalone -> session:ID"]
+        RES["parse_address -> AddressKind (program, socket, role, manager, dan, session, turn, view), zero bare UUIDs; format_address round-trips<br/>Seats.resolve(address, meta=..., fresh=..., index_only=..., fallback_program=...) -> Resolved; every non-LIVE branch carries one closed Resolved.reason_code (RESOLVE_REASON_CODES, 22)<br/>Real ResolveStatus Enum (default UNRESOLVED; LIVE iff session is not None)<br/>1. manager -> role inbox/primary (delivery gated by policy.py)<br/>2. role:R / bare role -> Seats.holder(R)<br/>3. strip session: prefix -> tenure_of(page/session) -> standing holder + .redirect<br/>4. program:[ap:P] / conductor:[ap:P] -> Meta.program(fresh/index_only) acting_conductor (3 backends, newest only)<br/>5. socket:[ap:S] -> Meta.socket(fresh/index_only, fresh overlaid onto indexed rows so ended/tombstoned B never revives A):<br/>any silent backend -> UNKNOWN (subset never routes to potentially superseded A); conflicting programs -> CONFLICT from the structured problem['code'] == 'conflicting_programs' (zero English-prose match);<br/>newest session ONLY -> LIVE / UNKNOWN / ended fallback to program Conductor<br/>6. session:ID / bare id -> Meta.session(fresh/index_only): socket set -> delegate to Step 5;<br/>program set + unreadable registry/UNKNOWN -> UNKNOWN (never falls through to LIVE sid);<br/>Conductor (current or retired) -> Step 4 canonicalized to program:[ap:P];<br/>socketless non-Conductor ended -> program Conductor (or fallback_program); live standalone -> session:ID"]
     end
 
     subgraph DEL["Policy Gate & the Mail Custody Edge"]
         POL["engine/seats/policy.py (config/delivery.toml)<br/>gates manager ingress (at once / batch / log only)"]
         MAILC["engine.msg.Mail + MailWorker<br/>one durable msg_messages row per send, require_live (exit 75 pre-flip)<br/>MailWorker is the only native sender; Door.send_prepared / Door.look"]
-        DOOR["engine/door.py (send_prepared / look / receipt)<br/>+ runtime gates (claude_gate, agy_gate, OpenCode)<br/>3-backend exact receipts & handover re-delivery.<br/>W2-C: Door.send survives ONLY for the retained sb: wake act (actions.py:161, settled by Switchboard.settle);<br/>Door.settle, guard=, Seats.deliver and address.deliver/elsewhere are deleted"]
+        DOOR["engine/door.py (send_prepared / look / receipt)<br/>+ runtime gates (claude_gate, agy_gate, OpenCode)<br/>3-backend exact receipts & handover re-delivery.<br/>W2-C: Door.send survives ONLY for the retained sb: wake act (actions.py:161, settled by Switchboard.settle);<br/>Door.settle, guard=, Seats.deliver and address.deliver/elsewhere are deleted<br/>engine_once carries typed owner_module / intent_kind / target_key (Step 8 trigger)"]
     end
 
     M_LINE --> ASK
@@ -109,10 +128,10 @@ flowchart TD
     end
 
     subgraph META["Program Core / Meta + Room Facade (Sole 3-Backend Authority)"]
-        M_PROG["Meta.program / Meta.socket / Meta.session (*, fresh=False, index_only=False)<br/>H02 dynamic TOML roles (stdlib tomllib, zero Seats import);<br/>fresh=True overlays native reads on indexed rows; index_only=True is strict SQLite-only"]
+        M_PROG["Meta.program / Meta.socket / Meta.session (*, fresh=False, index_only=False)<br/>H02 dynamic TOML roles (stdlib tomllib, zero Seats import);<br/>fresh=True overlays native reads on indexed rows; index_only=True is strict SQLite-only;<br/>durable meta_program_truth overlays the program row, meta_leg_landings the leg"]
         M_ACT["rules.acting_conductor -> rules.conductor_now<br/>LIVE / NOT_LIVE / SEALED / NO_ROW / UNKNOWN<br/>(deferred P6 current_conductor shims have zero production callers)"]
         M_ST["card/1 session_card.phase -> rules.session_state<br/>closed is resumable (never running), ended is not, silent or missing card is UNKNOWN"]
-        M_ROOM["Room (scripts/engine/room.py) via oc_meta.open_room / room_holder<br/>paged sessions / program / socket / tenures / holder / session<br/>+ policy(P) and active_conductor_blocker(P, caller);<br/>uniform typed coverage, as_of, stale reasons & one-way Room.turns -> oc_claude_view.conversation"]
+        M_ROOM["Room (scripts/engine/room.py) via oc_meta.open_room / room_holder<br/>paged sessions / program / socket / tenures / holder / session<br/>+ policy(P) over prog_records(program_config), program_sensitivity over meta_program_truth,<br/>leg over meta_leg_landings, and active_conductor_blocker(P, caller);<br/>uniform typed coverage, as_of, stale reasons & one-way Room.turns -> oc_claude_view.conversation"]
     end
 
     subgraph READERS["Room-Backed CLI & Host Readers (P1–P4; Native Supplements by Exact SID)"]
@@ -137,10 +156,13 @@ flowchart TD
     M_ROOM --> P4
 ```
 
-W1-F3 moves program policy and the launch blocker behind the same facade. `Room.policy(P, fresh=,
-index_only=)` serves the indexed `meta_programs` cache, a read-only `_fresh_policy` fallback when unindexed, and a
-fail-closed `unknown` under `fresh=True` when Workflowy or the StageConfiguration cannot be read; nothing falls back
-to a root stub or a historical seed, and `lines_cap` stays on `Room.allocator(P)`. `Room.active_conductor_blocker(P,
+W1-F3 moves program policy and the launch blocker behind the same facade; W6-Engine-Typed makes the typed
+`prog_records(kind='program_config')` row the policy authority. `Room.policy(P, fresh=,
+index_only=)` reads that row alone — zero live Workflowy HTTP in every mode — and fails closed (`not_indexed`
+before `prog_meta['engine_typed_migrated_at']`, `stage_config_missing` when the migrated store has no config row);
+`oc_policy` and `oc_records_check --sync-mirrors` write only the one-way StageConfiguration pointer or root
+`policy` island. Nothing falls back to a root stub or a historical seed, and `lines_cap` stays on
+`Room.allocator(P)`. `Room.active_conductor_blocker(P,
 caller_session)` is the one launch predicate (7 rules over 36 cells; retired tenures drain, unknown coverage fails
 closed), replacing `oc_preflight`'s private `oc_agy.state`/`socket_occupied`/`oc_claude.status` busy probes and
 `oc_launch`'s `agy_busy_rows`/`claude_busy_rows`/`stopped_background_warning`. Groups 1–7 read policy through
@@ -284,9 +306,15 @@ flowchart LR
 | Remaining 2-backend lookup, parentage, cache & caller-identity splits (`oc_common.children_of`, `oc_telemetry.cache_sources` / `cache_source_removed` / `short_sid`, `oc_seat.cmd_fork` / `fork_claude` / `quick_result` / `own_session_id` / `--then-start`, `oc_doorbells:714`, `AGY_CONTEXT_EXECUTION_ID` in `oc_view_run` / `oc_view_find` / `oc_session` / `oc_tripwire` / `oc_managers:943`) | two-backend (`cc-` / OpenCode only) | P3 E4 (engine `[ap:KAGHVA]`) |
 | `oc_relay` (`find_session`, `first_input_witness`) | **migrated to 3-backend Room + Neon durable multi-candidate receipts** (`W1-D` P4) | none (other relay/bookkeeping/profiler sites stay tracked separately) |
 | Out-of-E4 bookkeeping & profiler sites (`conductor_bookkeeping`, `claude_headless/observations.py`) | two-backend | explicitly tracked follow-ups (allowlisted in E4) |
-| A new prefix split elsewhere | nothing forbids it yet: no static parity guard or behavioral parity arrival line | P3 E4 (NP8/NP9 static guard) & Design §11 arrival line 9 |
+| A new prefix split elsewhere | H19's C23 static guards in `scripts/test_engine_guards.py` forbid a local AP, session, Manager-Session or Desk/Memory id regex in every H19-migrated file and `prefix_claude_host_uuid` outside `scripts/claude_headless/`; a split outside those files is still unguarded | P3 E4 (NP8/NP9 static guard) & Design §11 arrival line 9 |
 
-Sources: `scripts/engine/room.py`; `scripts/engine/meta/__init__.py`; `scripts/oc_meta.py`;
+Sources: `scripts/anchor_ids.py:HANDLE_KINDS,Handle,parse_handle,try_parse_handle,ap_core,find_ap_citations,grammar_descriptor`;
+`scripts/session_ids.py:BACKENDS,SessionRef,parse_session_id,prefix_claude_host_uuid,parse_agy_id,parse_agy_prefix,parse_input_id,backend_of,grammar_descriptor`;
+`scripts/manager_session_ids.py:ManagerSessionId,parse_manager_session,extract_from_dock_name,import_historical_title,grammar_descriptor`;
+`scripts/memory/ids.py:MEMORY_ID_KINDS,parse_id,find_ids,format_id,format_run_id,grammar_descriptor`;
+`scripts/engine/seats/address.py:AddressKind,Address,parse_address,format_address,RESOLVE_REASON_CODES,resolve`;
+`scripts/engine/msg/vocab.py:parse_recipient`; `scripts/engine/mark/addresses.py:validate_subject`;
+`scripts/engine/room.py`; `scripts/engine/meta/__init__.py`; `scripts/oc_meta.py`;
 `scripts/claude_headless/observer_recovery.py`; `scripts/claude_headless/conductor_notice.py`;
 `scripts/oc_engage.py:conductor_card,build_card`; `scripts/oc_view_now.py:window_inventory,program_sessions,agy_inventory,program_rows,newest_messages`;
 `scripts/oc_running.py:collect_running`; `scripts/oc_preflight.py`; `scripts/oc_steer.py:run,run_manager,run_note,_enqueue_target` (`agy_queue`/`claude_queue` retired onto `Mail`/`MailWorker` by W2-B);

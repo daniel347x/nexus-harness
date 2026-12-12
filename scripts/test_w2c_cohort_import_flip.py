@@ -498,7 +498,8 @@ def test_engine_once_f6_rows_never_bulk_resent(tmp_path, monkeypatch):
         for number in range(10):
             with world.store.once(f"historical-message:{number}") as act:
                 act.intend({"session": SESSIONS["opencode"], "message_id": f"msg_old_{number}",
-                            "text": "A stored pending transport outcome is not a Mail obligation."})
+                            "text": "A stored pending transport outcome is not a Mail obligation."},
+                           owner_module="msg", intent_kind="send", target_key=f"historical-message:{number}")
                 act.done("pending", {"native_state": "pending"})
         before = rows(world.store, "SELECT * FROM engine_once ORDER BY key")
         api = cutover_api()

@@ -62,6 +62,30 @@ W4-E ([ap:HO3JKL] §6.5) adds the constant-SQL rule and the four App backdoor gu
     ``_seals_ledger_stamp``, ``change_witness``) never return to production code;
 19. ``PRAGMA data_version`` belongs to ``pane_tokens.py``'s own ``usage.sqlite`` connection, never the engine store;
 20. only the background followers (and ``pane_room``'s own definitions) drain sessions or programs.
+
+H19 (H-IDs, [ap:WQO4VR] §6/§7, C23) adds five more, each planted and shown to bite: a duplicate AP, session,
+Manager-Session or Desk/Memory id regex in an H19-migrated file, a live ``normalize_legacy_*`` call, a
+``prefix_claude_host_uuid`` use outside ``claude_headless/``, a colon-packed item reason or colon-string equality,
+and the English ``"different programs"`` socket-conflict match.
+
+H04 (UnitBrief [ap:JAXQOI] rev 2, §1 item 4) adds the C23 guards for its one row-code registry, each planted and shown
+to bite:
+
+16. no private row-code table comes back to its former consumer: ``ROW_SEAT_ROLES`` and ``EXTRA_SEAT_ROLES`` in
+    ``usage_db_sources.py``, ``ROW_KINDS`` and ``SEAT_KINDS`` in ``usage_db_lines.py``, ``_STAMP_ROW_ROLES`` or
+    ``SUPPORTED`` in ``oc_telemetry.py``, ``SEAT_KINDS`` in ``oc_allocator.py``, and ``ROLE_GROUPS`` or
+    ``ROLE_BLOCKS`` in ``engine/meta/rules.py``;
+17. ``oc_stamp.py`` imports neither ``session_kinds``, ``engine`` nor ``tomllib``, deferred imports included;
+18. ``config/role_codes.toml`` neither exists nor is named by any production file: one registry, no projection twin;
+19. ``config/session_kinds.toml`` and ``config/standing_roles.toml`` name only live ``oc_stamp.ROWS`` codes and
+    declare none of the registry's own tables (A5 separation).
+
+W6-Engine-Typed P8 (LOCKED [ap:L7WER9] rev 6 §9) adds its ten C23 guards, each planted and shown to bite: a SQL
+``json_extract`` under ``scripts/engine/`` outside the two one-time schema backfills, a returned
+``NO_CHINESE_PROGRAMS``, a resurrected ``seats_deliveries``, an excluded ``prog_records`` kind, a live
+``parse_grill_note``, a ``^SUPPORT`` title regex, a ``seats_findings`` ``LIKE`` scan or ``startswith('workflowy')``,
+a ``CONDUCTOR PAGE`` line or CLI argv sniff, a ``quick_policy``/``pause_record`` reader outside its closed allowlist,
+and a shadow ``profile``/``leg_status``/``cursor_state`` column.
 """
 from __future__ import annotations
 
@@ -102,21 +126,7 @@ OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
     ("prog", "msg"),
     ("prog", "seats"),
     ("prog", "dk"),
-})
-OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
-    ("strand", "msg"),
-    ("dk", "msg"),
-    ("dk", "desk"),
-    ("desk", "dk"),
-    ("desk", "msg"),
-    ("msg", "desk"),
-    ("seats", "msg"),
-    ("msg", "seats"),
-    ("sb", "msg"),
-    ("alloc", "msg"),
-    ("prog", "msg"),
-    ("prog", "seats"),
-    ("prog", "dk"),
+    ("meta", "prog"),   # W6-Engine-Typed typed_migrate.py's one atomic cutover commit only
 })
 
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
@@ -508,6 +518,15 @@ META_IMPORT_SEAMS = {
         # VXED27 section 18, stage 2; P3 E2.1: Meta applies the watch owner's read-only batch count, never its actions.
         "engine.switchboard": {"owned_watch_counts"},
     },
+    # W6-Engine-Typed P2/P7: typed_migrate.py is the one-time operator migrator, never a live runtime module. Its whole
+    # preflight IS the seal subsystem's: `oc_seal.program_lock` over the sorted program set before it commits.
+    "meta/typed_migrate.py": {
+        "oc_seal": {"program_lock"},
+    },
+}
+# A bare `import <module>` (no names) has no name to match a seam: these exact files may import these whole modules.
+META_BARE_IMPORTS = {
+    "meta/typed_migrate.py": frozenset({"oc_seal"}),
 }
 WRITE_VERBS = {"edit", "etch", "capture", "point.capture", "append_note", "prepend_note", "move", "delete", "complete",
                "uncomplete", "freeze", "unfreeze", "prompt", "send", "steer", "launch", "follow_up", "close",
@@ -520,6 +539,8 @@ META_TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs",
 
 def _meta_import_seam(path: str, module: str, name: str | None) -> bool:
     """One exact P3 import, including the fully qualified alias the scanner also examines for a from import."""
+    if name is None and module in META_BARE_IMPORTS.get(path, frozenset()):
+        return True
     for owner, names in META_IMPORT_SEAMS.get(path, {}).items():
         if module == owner and name in names:
             return True
@@ -721,7 +742,10 @@ def test_r1_the_door_never_imports_the_switchboard_or_meta(planted, line):
 # ------------------------------------------------------------------ U03: a program's paused state ([ap:2UPBBM] §9 P1)
 
 PAUSE_WORDS = ("program_pause", "paused_at")
-PAUSE_HOMES = ("scripts/engine/meta/rules.py", "scripts/oc_pause.py", "scripts/oc_records_check.py")   # §6.11
+PAUSE_HOMES = ("scripts/engine/meta/rules.py", "scripts/oc_pause.py", "scripts/oc_records_check.py",
+               # W6-Engine-Typed's four canonical owners: the typed ProgRecords pause record and its one-way mirror
+               "scripts/engine/prog/schema.py", "scripts/engine/prog/store.py",
+               "scripts/engine/meta/islands.py", "scripts/engine/meta/typed_migrate.py")   # §6.11
 
 
 def _is_test(rel: str) -> bool:
@@ -1315,14 +1339,14 @@ def test_w2a_msg_and_strand_never_use_json_extract(tmp_path):
 
 
 def test_w2a_closed_outbox_owners_and_allowlist():
-    """§6.1 with W2-B P1, W3-A P1, W4-A P8 and W4-B P1: each package owns its code, and the outbox is exactly the
-    thirteen declared pairs."""
+    """§6.1 with W2-B P1, W3-A P1, W4-A P8, W4-B P1 and W6-P1: each package owns its code, and the outbox is
+    exactly the fourteen declared pairs."""
     assert (OWNERS["msg"] == "msg" and OWNERS["strand"] == "strand" and OWNERS["dk"] == "dk"
             and OWNERS["prog"] == "prog")
     assert OUTBOX_WRITES == frozenset({
         ("strand", "msg"), ("dk", "msg"), ("dk", "desk"), ("desk", "dk"), ("desk", "msg"),
         ("msg", "desk"), ("seats", "msg"), ("msg", "seats"), ("sb", "msg"), ("alloc", "msg"),
-        ("prog", "msg"), ("prog", "seats"), ("prog", "dk"),
+        ("prog", "msg"), ("prog", "seats"), ("prog", "dk"), ("meta", "prog"),
     })
 
 
@@ -1362,11 +1386,11 @@ def w1f3_production(scripts: Path):
 
 
 def w1f3_quick_policy_callers(scripts: Path) -> list[str]:
-    """A production ``quick_policy(...)`` call or import outside its three sanctioned homes."""
+    """A production ``quick_policy(...)`` call or import outside its five sanctioned homes (W6 Guard 9: the definition,
+    the one-time migrator's legacy import, and the three W7 callers; no other module reads the quick policy)."""
     found = []
     for rel, path in w1f3_production(scripts):
-        if (rel == "oc_common.py" or rel.startswith("engine/meta/")
-                or rel.rsplit("/", 1)[-1] in W1F3_W7_QUICK_POLICY):
+        if rel == "oc_common.py" or rel == "engine/meta/typed_migrate.py" or rel.rsplit("/", 1)[-1] in W1F3_W7_QUICK_POLICY:
             continue
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Call):
@@ -1538,10 +1562,14 @@ def w1f3_collector_clean(text: str) -> list[str]:
 def test_w1f3_external_quick_policy_retired_except_w7_allowlist(tmp_path):
     scripts = tmp_path / "scripts"
     (scripts / "engine" / "meta").mkdir(parents=True)
-    (scripts / "engine" / "meta" / "policy.py").write_text("def f(n):\n    return quick_policy(n)\n")
+    (scripts / "engine" / "meta" / "typed_migrate.py").write_text("def f(n):\n    return quick_policy(n)\n")
     (scripts / "oc_common.py").write_text("def quick_policy(n):\n    return None\n")
     (scripts / "oc_archive_daily.py").write_text("quick_policy('x')\n")
     assert w1f3_quick_policy_callers(scripts) == []
+    # W6 Guard 9 narrows the engine/meta home to the one-time migrator: another module there now bites.
+    (scripts / "engine" / "meta" / "views.py").write_text("def f(n):\n    return quick_policy(n)\n")
+    assert w1f3_quick_policy_callers(scripts) == ["engine/meta/views.py:2 calls quick_policy("]
+    (scripts / "engine" / "meta" / "views.py").unlink()
     (scripts / "oc_planted.py").write_text(
         "from oc_common import quick_policy\ndef f(n):\n    return quick_policy(n)\n")
     assert w1f3_quick_policy_callers(scripts) == ["oc_planted.py:1 imports quick_policy",
@@ -2012,7 +2040,7 @@ def test_w2b_a2_a4_no_bypass_sends_and_exact_door_seats_remainder(tmp_path):
     assert not [site for site in sites if site[2] == "Seats.deliver"], "Seats.deliver is deleted at W2-C"
     assert hashlib.sha256(
         (SCRIPTS / "engine" / "switchboard" / "actions.py").read_bytes()).hexdigest() == (
-        "ca82a43f805fde97a1c972e51044cf83e872befa4890af4780f5e65e398d98f5")
+        "e7887a7c98a552bcb29521b8bab8b53fc47207bdb43ba7b3370db7882028c320")
     assert w2b_run_manager_native_calls((SCRIPTS / "oc_steer.py").read_text(encoding="utf-8")) == []
     assert w2b_queue_delivery_calls(SCRIPTS) == []
 
@@ -2916,7 +2944,8 @@ def _w2c_assert_no_new_findings(findings, baseline, label):
 # ------------------------------------------------------------------ W2-C P5 ([ap:8VYPIQ] §6.7, §8 P5): post-W2-C seams
 
 W2C_RETIRED_TABLES = ("desk_deliveries", "seats_deliveries", "sb_digest")
-W2C_RETIRED_SQL_EXEMPT = ("engine/msg/cutover.py", "engine/store.py")
+W2C_RETIRED_SQL_EXEMPT = ("engine/msg/cutover.py", "engine/store.py",
+                          "engine/meta/typed_migrate.py")   # W6: its cutover closure gate reads the retired names
 W2C_ENGINE_UNIT_PATTERNS = ("oc-engine", "oc-desk-sweep", "oc-mail-")
 W2C_TRIPWIRE_UNITS = ("oc-engine", "oc-desk-sweep", "oc-mail-claude", "oc-mail-opencode", "oc-mail-antigravity")
 W2C_RETIRED_FILE_TOKENS = (
@@ -2981,6 +3010,11 @@ def _w2c_write_calls(tree):
                 yield node
 
 
+# W6-Engine-Typed P1 restores the caller's read-only guard, and with it OnceCancelled: the store defines it and the
+# Door's own module names it, while every other production module stays free of it.
+W2C_ONCE_CANCELLED_HOMES = frozenset({"engine/store.py", "engine/door.py"})
+
+
 def w2c_legacy_delivery_seam_findings(scripts: Path) -> list[str]:
     """Every executable trace of a W2-C retired delivery seam, and any ``Door.send`` outside ``actions.py:wake``."""
     findings: list[str] = []
@@ -2989,17 +3023,18 @@ def w2c_legacy_delivery_seam_findings(scripts: Path) -> list[str]:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         owners = _w2c_owners(tree)
         for node in ast.walk(tree):
-            if isinstance(node, ast.Name) and node.id == "OnceCancelled":
-                findings.append(f"{rel}:{node.lineno} OnceCancelled")
-            if isinstance(node, ast.ClassDef) and node.name == "OnceCancelled":
-                findings.append(f"{rel}:{node.lineno} OnceCancelled definition")
-            if isinstance(node, ast.ImportFrom) and any(a.name == "OnceCancelled" for a in node.names):
-                findings.append(f"{rel}:{node.lineno} OnceCancelled import")
+            if rel not in W2C_ONCE_CANCELLED_HOMES:
+                if isinstance(node, ast.Name) and node.id == "OnceCancelled":
+                    findings.append(f"{rel}:{node.lineno} OnceCancelled")
+                if isinstance(node, ast.ClassDef) and node.name == "OnceCancelled":
+                    findings.append(f"{rel}:{node.lineno} OnceCancelled definition")
+                if isinstance(node, ast.ImportFrom) and any(a.name == "OnceCancelled" for a in node.names):
+                    findings.append(f"{rel}:{node.lineno} OnceCancelled import")
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 retired = (
                     rel == "engine/seats/__init__.py" and node.name in ("deliver", "prune_deliveries_step")
                     or rel == "engine/seats/address.py" and node.name in ("deliver", "elsewhere", "_record", "_outcome")
-                    or rel == "engine/door.py" and node.name in ("settle", "_allowed")
+                    or rel == "engine/door.py" and node.name == "settle"   # W6-P1 restores _allowed for the guard
                     or rel == "engine/keeper.py" and node.name == "_prune_deliveries_step"
                 )
                 if retired:
@@ -3257,7 +3292,6 @@ def test_w2c_engine_systemd_units_and_tripwire_coverage(tmp_path):
     assert len(w2c_engine_tripwire_io(engine)) == 2
 
 
-
 # ------------------------------------------------------------------ W4-E: constant SQL and retired backdoors
 
 
@@ -3302,11 +3336,18 @@ def test_w4e_bulk_room_listings_are_o1_sql(tmp_path, monkeypatch):
             assert_read_only(sql_small)
             assert_read_only(sql_large)
             _assert_constant(sql_small, sql_large, label)
-        # The unmaterialized fallback is a bulk listing too: no summaries, no cursor.
+        # The unmaterialized fallback is a bulk listing too: no summaries, no cursor. Since W6-Engine-Typed's
+        # meta.index Step 11 the materialization cursor is the ONE typed singleton's summaries_* columns, not the
+        # packed meta_cursors row a pre-Step-11 store carried, so the fixture clears both and the listing really
+        # takes the fallback on both worlds (it is a constant number of statements either way; only the branch
+        # differed while the typed cursor survived the old delete).
         for world in (small, large):
             with world.store.write("meta") as tx:
                 tx.execute("DELETE FROM meta_program_summaries")
                 tx.execute("DELETE FROM meta_cursors WHERE feed=?", (index.PROGRAM_SUMMARIES_CURSOR,))
+                if world.store.table_exists("meta_index_meta"):
+                    tx.execute("UPDATE meta_index_meta SET summaries_event_id=0, summaries_schema_version=0, "
+                               "summaries_coverage_fingerprint=NULL WHERE id=1")
         _, sql_small = trace_sql_count(small.room, calls_small["programs"])
         _, sql_large = trace_sql_count(large.room, calls_large["programs"])
         assert_read_only(sql_small)
@@ -3334,6 +3375,12 @@ def test_w4e_bulk_room_listings_are_o1_sql(tmp_path, monkeypatch):
 
 W4E_RETIRED_SYMBOLS = ("_EnginePauseCache", "_engine_pause_cache", "_seals_ledger_stamp", "change_witness",
                        "listing_revision", "LISTING_PROGRAMS", "LISTING_SESSIONS", "LISTING_FEEDS")
+# W6-Engine-Typed P2/P7 moved the listings' revision witnesses onto the typed singleton ``meta_index_meta``: the two
+# names live in that index's own module, and in the one-time migrator that bumps both after its commit, nowhere else.
+W4E_LISTING_WITNESS_HOMES = {
+    "scripts/engine/meta/index.py": frozenset({"LISTING_PROGRAMS", "LISTING_SESSIONS"}),
+    "scripts/engine/meta/typed_migrate.py": frozenset({"LISTING_PROGRAMS", "LISTING_SESSIONS"}),
+}
 W4E_DATA_VERSION_HOME = "transcription-pane/pane_tokens.py"
 W4E_DRAIN_ALLOWED = {
     "transcription-pane/claude_live.py": frozenset({("ClaudeList", "_fill"), ("ClaudeList", "follow")}),
@@ -3425,6 +3472,7 @@ def retired_w4e_symbols(repo: Path) -> list[str]:
     retired = set(W4E_RETIRED_SYMBOLS)
     for path in _w4e_production_files(repo):
         rel = path.relative_to(repo).as_posix()
+        retired = set(W4E_RETIRED_SYMBOLS) - W4E_LISTING_WITNESS_HOMES.get(rel, frozenset())
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in retired:
@@ -3519,7 +3567,7 @@ def test_w4e2_retired_w4e_symbols_live_and_planted(tmp_path):
         ("transcription-pane/pane_program_cards.py", "def _seals_ledger_stamp():\n    return None\n"),
         ("transcription-pane/claude_live.py", "pane_room.listing_revision(room)\n"),
         ("scripts/engine/room.py", "class Room:\n    def listing_revision(self):\n        return 0\n"),
-        ("scripts/engine/meta/index.py",
+        ("scripts/engine/room.py",
          "LISTING_PROGRAMS = 'listing.programs'\nLISTING_SESSIONS = 'listing.sessions'\n"),
         ("scripts/engine/prog/store.py", "class ProgRecords:\n    def change_witness(self):\n        return ()\n"),
         ("transcription-pane/pane_program_cards.py", "ProgRecords.change_witness(store)\n"),
@@ -3919,3 +3967,952 @@ def test_w4d_handoff_facts_pointer_only_and_no_duplicate_baton_columns(tmp_path)
         encoding="utf-8")
     found = w4d_handoff_facts_pointer_only(sample)
     assert any("duplicate baton column last_operation_key" in item for item in found), found
+
+
+# ------------------------------------------------------------------ H19 (H-IDs, [ap:WQO4VR] §6/§7, C23): single-source codecs & structured codes
+
+H19_AP_MIGRATED = (
+    "scripts/engine/seats/address.py", "scripts/engine/msg/vocab.py", "scripts/engine/meta/__init__.py",
+    "scripts/oc_stamp.py", "scripts/session_kinds.py", "scripts/usage_db_sources.py", "scripts/oc_managers.py",
+)
+H19_AP_REGEX = re.compile(r"ap:\(?\[(?:A-Za-z0-9|A-Z0-9|a-zA-Z0-9)")
+# oc_common.py:742's _SUB_PAGE_RE reads a whole page-name grammar (an optional leading [ap:CORE], the state word and
+# the session number) and predates H19 in a file H19 does not own; it is not a standalone AP parser.
+H19_AP_REGEX_EXEMPT = {"scripts/oc_common.py": ("_SUB_PAGE_RE",)}
+H19_SESSION_MIGRATED = (
+    "scripts/engine/seats/address.py", "scripts/engine/seats/tenures.py", "scripts/engine/msg/vocab.py",
+    "scripts/engine/mark/addresses.py", "scripts/engine/meta/closes.py", "scripts/engine/room.py",
+    "scripts/claude_headless/antigravity.py", "scripts/claude_headless/agy_reads.py", "scripts/oc_binding.py",
+    "scripts/oc_launch.py", "scripts/oc_doorbell.py",
+)
+H19_SESSION_TOKENS = ("cc-", "agy-", "ses_")
+H19_UUID_SHAPE = re.compile(r"\{8\}-.*\{4\}-.*\{12\}")
+H19_MANAGER_SESSION_MIGRATED = ("scripts/oc_common.py", "scripts/oc_managers.py", "scripts/engine/seats/batch.py")
+H19_MEMORY_ID_MIGRATED = (
+    "scripts/oc_desk.py", "scripts/engine/desk/store.py", "scripts/memory/labels.py", "scripts/memory/claims.py",
+    "transcription-pane/desk_history.py",
+)
+H19_MEMORY_ID_TOKEN = re.compile(r"(?:DR|CLM|DK|CW)-")
+H19_MEMORY_FIXED3_SCOPE = (
+    "scripts/memory/formats.py", "scripts/memory/labels.py", "scripts/memory/edges.py", "scripts/memory/claims.py",
+    "scripts/oc_desk.py", "scripts/engine/desk/store.py", "transcription-pane/desk_history.py",
+)
+H19_MEMORY_FIXED3 = re.compile(r"(?:DR|CLM|DK|CW).*\\d\{3\}(?!,)")
+H19_RETIRED_REGEX_NAMES = ("AP_RE", "CLAIM_ID_RE", "RULING_ID_RE", "_SESSION_DOCK_RE", "_SESSION_ID_RE", "_REASON")
+
+
+def _h19_regex_literals(tree):
+    """(node, source) for every literal regex passed to ``re``/``_re``'s compile, search, match, fullmatch or find*."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr not in ("compile", "search", "match", "fullmatch", "findall", "finditer"):
+            continue
+        receiver = node.func.value
+        if not (isinstance(receiver, ast.Name) and receiver.id in ("re", "_re")):
+            continue
+        arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "pattern"), None)
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            yield arg, arg.value
+
+
+def _h19_module_assignment_owner(tree) -> dict[int, str]:
+    """node id -> the module-level constant one node is part of (a regex literal's constant name)."""
+    owners: dict[int, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names = [node.target.id]
+        else:
+            names = []
+        if names:
+            for child in ast.walk(node.value):
+                owners[id(child)] = names[0]
+    return owners
+
+
+def _h19_module_assignments(tree):
+    """(node, target name) for every module-level constant assignment."""
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    yield node, target.id
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            yield node, node.target.id
+
+
+def h19_migrated_id_regex_findings(repo: Path) -> list[str]:
+    """Every local AP, session, Manager-Session or Desk/Memory id regex (or retired regex constant) left in an
+    H19-migrated file: each family's one codec is the only parser (C23)."""
+    findings: list[str] = []
+    seen: set[str] = set()
+
+    def add(rel: str, line: int, why: str) -> None:
+        entry = f"{rel}:{line} {why}"
+        if entry not in seen:
+            seen.add(entry)
+            findings.append(entry)
+
+    files = sorted({*H19_AP_MIGRATED, *H19_SESSION_MIGRATED, *H19_MANAGER_SESSION_MIGRATED,
+                    *H19_MEMORY_ID_MIGRATED, *H19_MEMORY_FIXED3_SCOPE, "scripts/oc_agy.py", "scripts/oc_common.py"})
+    for rel in files:
+        path = repo / rel
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owners = _w2c_owners(tree)
+        retired = set()
+        if rel in H19_AP_MIGRATED or rel == "scripts/oc_common.py":
+            retired.add("AP_RE")
+        if rel in H19_MANAGER_SESSION_MIGRATED:
+            retired.update(("_SESSION_DOCK_RE", "_SESSION_ID_RE"))
+        if rel in ("scripts/memory/formats.py", "scripts/oc_desk.py"):
+            retired.update(("CLAIM_ID_RE", "RULING_ID_RE"))
+        for node, name in _h19_module_assignments(tree):
+            if name in retired and name in H19_RETIRED_REGEX_NAMES:
+                add(rel, node.lineno, f"retired regex constant {name}")
+        constants = _h19_module_assignment_owner(tree)
+        for argnode, pattern in _h19_regex_literals(tree):
+            line = argnode.lineno
+            if rel in H19_AP_MIGRATED and H19_AP_REGEX.search(pattern):
+                add(rel, line, "local AP id regex")
+            if rel == "scripts/oc_common.py" and "\\[ap:" in pattern:
+                if constants.get(id(argnode)) not in H19_AP_REGEX_EXEMPT.get(rel, ()):
+                    add(rel, line, "local bracketed AP regex")
+            if rel in H19_SESSION_MIGRATED:
+                if any(token in pattern for token in H19_SESSION_TOKENS) or H19_UUID_SHAPE.search(pattern):
+                    add(rel, line, "local session id regex")
+            if rel == "scripts/oc_agy.py" and owners.get(id(argnode)) in ("exact_id", "resolve_id"):
+                if "agy-" in pattern or H19_UUID_SHAPE.search(pattern):
+                    add(rel, line, "local agy id regex")
+            if rel in H19_MANAGER_SESSION_MIGRATED and "Manager-Session" in pattern:
+                add(rel, line, "local Manager-Session id regex")
+            if rel in H19_MEMORY_ID_MIGRATED and H19_MEMORY_ID_TOKEN.search(pattern):
+                add(rel, line, "local Desk/Memory id regex")
+            if rel in H19_MEMORY_FIXED3_SCOPE and H19_MEMORY_FIXED3.search(pattern):
+                add(rel, line, "fixed-width Desk/Memory id regex")
+    return sorted(findings)
+
+
+def test_h19_c23_no_local_id_regexes_in_migrated_files(tmp_path):
+    """H19 (a): one codec per id family; a local regex or retired constant in a migrated file fails, and the
+    repository as it is has none."""
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "memory").mkdir(parents=True)
+    (scripts / "oc_stamp.py").write_text("import re\n_AP = re.compile(r'\\[ap:([A-Za-z0-9]{3,})\\]')\n")
+    (scripts / "oc_binding.py").write_text("import re\n_SID = re.compile(r'cc-[0-9a-f-]{36}')\n")
+    (scripts / "engine" / "seats" / "batch.py").write_text(
+        "import re\n_DOCK = re.compile(r'Manager-Session-(\\d{3})')\n")
+    (scripts / "oc_desk.py").write_text("import re\n_RULING = re.compile(r'\\bDR-\\d{8}')\n")
+    (scripts / "memory" / "edges.py").write_text("import re\n_STAMP = re.compile(r'DR-\\d{8}-\\d{3}')\n")
+    assert len(h19_migrated_id_regex_findings(tmp_path)) == 5      # one violation planted per id family
+    assert h19_migrated_id_regex_findings(REPO) == []              # the repository as it is
+
+
+H19_PREFIX_NAME = "prefix_claude_host_uuid"
+
+
+def h19_prefix_claude_host_uuid_callers(repo: Path) -> list[str]:
+    """Every production ``scripts/`` or ``transcription-pane/`` use of the host-ingress-only Claude UUID prefixer
+    outside ``session_ids.py`` and the Claude host package (C23)."""
+    findings: list[str] = []
+    for top in ("scripts", "transcription-pane"):
+        root = repo / top
+        if not root.exists():
+            continue
+        for path in python_files(root):
+            rel = path.relative_to(repo).as_posix()
+            if _is_test(rel) or rel == "scripts/session_ids.py" or rel.startswith("scripts/claude_headless/"):
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            for node in ast.walk(tree):
+                hit = ((isinstance(node, ast.ImportFrom)
+                        and any(a.name == H19_PREFIX_NAME for a in node.names))
+                       or (isinstance(node, ast.Name) and node.id == H19_PREFIX_NAME)
+                       or (isinstance(node, ast.Attribute) and node.attr == H19_PREFIX_NAME))
+                if hit:
+                    findings.append(f"{rel}:{node.lineno} {H19_PREFIX_NAME}")
+    return sorted(findings)
+
+
+def test_h19_c23_prefix_claude_host_uuid_restricted_to_claude_headless(tmp_path):
+    """H19 (b): the bare Claude host UUID is prefixed only at the host ingress; a use anywhere else fails."""
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "claude_headless").mkdir(parents=True)
+    (scripts / "oc_planted.py").write_text("from session_ids import prefix_claude_host_uuid\n")
+    (scripts / "engine" / "seats" / "planted.py").write_text(
+        "def f(session_ids, u):\n    return session_ids.prefix_claude_host_uuid(u)\n")
+    (scripts / "claude_headless" / "planted_ingress.py").write_text(
+        "from session_ids import prefix_claude_host_uuid\n")
+    found = h19_prefix_claude_host_uuid_callers(tmp_path)
+    assert len(found) == 2 and not any("claude_headless" in row for row in found), found
+    assert h19_prefix_claude_host_uuid_callers(REPO) == []         # the repository as it is
+
+
+H19_LIVE_LEGACY_NAMES = frozenset({"normalize_legacy_reason", "normalize_legacy_item"})
+H19_LIVE_SESSION_CARD_FUNCS = ("assess", "item", "phase_reason_codes", "phase_reasons", "_settlement_blockers",
+                               "_close_eligibility", "may_send", "may_close")
+H19_LIVE_LEGACY_FILES = (
+    "engine/meta/items.py", "engine/meta/closes.py", "engine/seats/watch.py", "engine/meta/__init__.py",
+    "engine/room.py", "seat_turn.py", "claude_headless/host.py", "claude_headless/antigravity.py",
+)
+
+
+def _h19_names_legacy(node) -> bool:
+    """Whether one AST node imports, names or calls a legacy reason normalizer."""
+    if isinstance(node, ast.ImportFrom) and any(a.name in H19_LIVE_LEGACY_NAMES for a in node.names):
+        return True
+    if isinstance(node, ast.Name) and node.id in H19_LIVE_LEGACY_NAMES:
+        return True
+    if isinstance(node, ast.Attribute) and node.attr in H19_LIVE_LEGACY_NAMES:
+        return True
+    if isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in H19_LIVE_LEGACY_NAMES:
+            return True
+        if isinstance(func, ast.Attribute) and func.attr in H19_LIVE_LEGACY_NAMES:
+            return True
+    return False
+
+
+def h19_live_legacy_reason_normalizer_calls(scripts_dir: Path) -> list[str]:
+    """Every live ``normalize_legacy_reason``/``normalize_legacy_item`` call: forbidden inside ``session_card``'s
+    live assessment, item, close and Send functions and anywhere in the eight live meta/host files (C23)."""
+    findings: list[str] = []
+    card = scripts_dir / "session_card.py"
+    if card.exists():
+        tree = ast.parse(card.read_text(encoding="utf-8"))
+        owners = _w2c_owners(tree)
+        for node in ast.walk(tree):
+            if owners.get(id(node)) in H19_LIVE_SESSION_CARD_FUNCS and _h19_names_legacy(node):
+                findings.append(f"session_card.py:{node.lineno} legacy normalizer in {owners[id(node)]}")
+    for rel in H19_LIVE_LEGACY_FILES:
+        path = scripts_dir / rel
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if _h19_names_legacy(node):
+                findings.append(f"{rel}:{node.lineno} names a legacy normalizer")
+    return sorted(set(findings))
+
+
+def test_h19_c23_no_legacy_reason_normalizers_on_live_paths(tmp_path):
+    """H19 (c): the legacy colon normalizers stay historical-archive only; a live call in any named path fails."""
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "meta").mkdir(parents=True)
+    (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "session_card.py").write_text("def assess(card):\n    return normalize_legacy_reason('a:b')\n")
+    (scripts / "engine" / "meta" / "items.py").write_text("from session_card import normalize_legacy_item\n")
+    (scripts / "engine" / "meta" / "closes.py").write_text("def f(row):\n    return normalize_legacy_reason(row)\n")
+    (scripts / "engine" / "seats" / "watch.py").write_text(
+        "def f(entry):\n    return entry.normalize_legacy_item()\n")
+    assert len(h19_live_legacy_reason_normalizer_calls(scripts)) == 4   # the four planted live paths
+    assert h19_live_legacy_reason_normalizer_calls(SCRIPTS) == []       # the repository as it is
+
+
+def _h19_colon_string(node) -> bool:
+    """Whether an argument packs a colon string: a literal, a joined string's literal part, or a concatenation."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return ":" in node.value
+    if isinstance(node, ast.JoinedStr):
+        return any(isinstance(part, ast.Constant) and isinstance(part.value, str) and ":" in part.value
+                   for part in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _h19_colon_string(node.left) or _h19_colon_string(node.right)
+    return False
+
+
+H19_COLON_LITERAL_FILES = ("engine/meta/closes.py", "engine/meta/items.py", "engine/seats/watch.py",
+                           "claude_headless/host.py", "claude_headless/antigravity.py")
+H19_COLON_LITERALS = ("advisory:background_level_unknown", "collection_blocked:", "stalled:")
+H19_COLON_SPLIT_FILES = ("engine/meta/items.py", "engine/seats/watch.py")
+
+
+def h19_colon_packed_reason_findings(scripts_dir: Path) -> list[str]:
+    """Every live colon-packed reason: an ``item(..., 'a:b')`` third argument, a retired ``_REASON`` regex, a
+    colon-string reason literal or equality, or a reason/key ``.partition(':')``/``.split(':')`` (C23)."""
+    findings: list[str] = []
+    for path in _w2c_production_python(scripts_dir):
+        rel = path.relative_to(scripts_dir).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        prose = _w2c_docstrings(tree)
+        if rel == "session_card.py":
+            for node, name in _h19_module_assignments(tree):
+                if name == "_REASON":
+                    findings.append(f"{rel}:{node.lineno} retired _REASON regex")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                called = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+                if called == "item":
+                    packed = node.args[2] if len(node.args) >= 3 else None
+                    if packed is None:
+                        packed = next((k.value for k in node.keywords if k.arg == "reason"), None)
+                    if packed is not None and _h19_colon_string(packed):
+                        findings.append(f"{rel}:{node.lineno} colon-packed item reason")
+                if (isinstance(func, ast.Attribute) and func.attr in ("partition", "split")
+                        and len(node.args) == 1 and not node.keywords
+                        and isinstance(node.args[0], ast.Constant) and node.args[0].value == ":"):
+                    receiver = ast.unparse(func.value).lower()
+                    if rel in H19_COLON_SPLIT_FILES and ("reason" in receiver or "key" in receiver):
+                        findings.append(f"{rel}:{node.lineno} colon split of a reason or key")
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose:
+                if rel in H19_COLON_LITERAL_FILES and any(token in node.value for token in H19_COLON_LITERALS):
+                    findings.append(f"{rel}:{node.lineno} colon-packed reason literal")
+            if (isinstance(node, ast.Compare) and rel == "engine/meta/closes.py"
+                    and any(isinstance(part, ast.Constant) and part.value == "advisory:background_level_unknown"
+                            for part in [*node.comparators, node.left])):
+                findings.append(f"{rel}:{node.lineno} colon-string equality")
+    return sorted(set(findings))
+
+
+def test_h19_c23_no_colon_packed_item_reasons_or_closes_string_equality(tmp_path):
+    """H19 (d): a reason is a closed object, never a colon string; every planted packing fails, as does the runtime
+    ``item()``, and the repository as it is has none."""
+    import session_card
+
+    with pytest.raises(ValueError):
+        session_card.item("cc-00000000-0000-4000-8000-000000000001", 1, "collection_blocked:own_turn", raised_at=1.0)
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "meta").mkdir(parents=True)
+    (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "oc_planted.py").write_text(
+        "def f(sid, session_card):\n"
+        "    return session_card.item(sid, 1, 'collection_blocked:own_turn', raised_at=1.0)\n")
+    (scripts / "engine" / "meta" / "closes.py").write_text(
+        "def f(blockers):\n    if blockers != ['advisory:background_level_unknown']:\n        pass\n")
+    (scripts / "engine" / "seats" / "watch.py").write_text(
+        "def f(entry):\n    code = entry['item']['reason'].partition(':')[0]\n    return code\n")
+    (scripts / "session_card.py").write_text("import re\n_REASON = re.compile(r'a:b')\n")
+    assert len(h19_colon_packed_reason_findings(scripts)) == 4      # the four planted live paths
+    assert h19_colon_packed_reason_findings(SCRIPTS) == []          # the repository as it is
+
+
+def h19_english_conflict_match_findings(engine_dir: Path) -> list[str]:
+    """Every non-docstring English ``"different programs"`` match in the socket resolver: the conflict is the
+    structured ``problem['code'] == 'conflicting_programs'``, never prose (C23)."""
+    path = engine_dir / "seats" / "address.py"
+    if not path.exists():
+        return []
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    prose = _w2c_docstrings(tree)
+    findings = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose
+                and "different programs" in node.value.lower()):
+            findings.append(f"engine/seats/address.py:{node.lineno} English conflict match")
+    return sorted(findings)
+
+
+def test_h19_c23_no_english_conflict_substring_in_address(tmp_path):
+    """H19 (e): the socket conflict is decided by its structured code; an English substring match fails."""
+    seats = tmp_path / "engine" / "seats"
+    seats.mkdir(parents=True)
+    (seats / "address.py").write_text(
+        "def f(p):\n    if \"different programs\" in str(p):\n        return 'conflict'\n")
+    assert len(h19_english_conflict_match_findings(tmp_path / "engine")) == 1
+    assert h19_english_conflict_match_findings(ENGINE) == []        # the repository as it is
+
+
+# ------------------------------------------------------------------ H04: one row-code registry (UnitBrief [ap:JAXQOI])
+
+# The five consumers' private tables are deleted; each name may never come back to its former home (guard 16).
+H04_RETIRED_ROLE_TABLES: dict[str, tuple[str, ...]] = {
+    "scripts/usage_db_sources.py": ("ROW_SEAT_ROLES", "EXTRA_SEAT_ROLES"),
+    "scripts/usage_db_lines.py": ("ROW_KINDS", "SEAT_KINDS"),
+    "scripts/oc_telemetry.py": ("_STAMP_ROW_ROLES", "SUPPORTED"),
+    "scripts/oc_allocator.py": ("SEAT_KINDS",),
+    "scripts/engine/meta/rules.py": ("ROLE_GROUPS", "ROLE_BLOCKS"),
+}
+# The one registry file and the projection twin it retires, spelled apart so this guard never finds itself (guard 18).
+H04_TWIN = "role_codes" + ".toml"
+H04_TEXT_ROOTS = ("scripts", "proxy", "plugins", "transcription-pane", "config")
+H04_TEXT_SUFFIXES = frozenset({".py", ".ts", ".js", ".mjs", ".sh", ".toml"})
+# The registry's own top-level tables: a row-code declaration is one of these appearing in a vault TOML (guard 19).
+H04_REGISTRY_TABLES = ("schema_version", "families", "rows", "t3_row_order", "role_words", "audit_roles",
+                       "seat_role_aliases")
+
+
+def h04_retired_role_tables(root: Path) -> list[str]:
+    """Every definition, name, attribute, import or string of a retired H04 role-code table, in its former consumer."""
+    found = []
+    for rel, names in sorted(H04_RETIRED_ROLE_TABLES.items()):
+        path = root / rel
+        if not path.exists():
+            found.append(f"{rel} is missing")
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        prose = _w2b_docstrings(tree)
+        for node in ast.walk(tree):
+            said = None
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in names:
+                said = f"defines {node.name}"
+            elif isinstance(node, ast.Name) and node.id in names:
+                said = f"names {node.id}"
+            elif isinstance(node, ast.Attribute) and node.attr in names:
+                said = f"reads .{node.attr}"
+            elif isinstance(node, ast.alias) and node.name in names:
+                said = f"imports {node.name}"
+            elif (isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in names
+                  and id(node) not in prose):
+                said = f"spells {node.value!r}"
+            if said:
+                found.append(f"{rel}:{node.lineno} {said}")
+    return found
+
+
+def h04_stamp_imports(scripts: Path) -> list[str]:
+    """``oc_stamp.py`` importing ``session_kinds``, ``engine`` or ``tomllib``, deferred imports included."""
+    path = scripts / "oc_stamp.py"
+    if not path.exists():
+        return ["oc_stamp.py is missing"]
+    found = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or ""]
+        else:
+            continue
+        for name in names:
+            if name.split(".", 1)[0] in ("session_kinds", "engine", "tomllib"):
+                found.append(f"oc_stamp.py:{node.lineno} imports {name}")
+    return sorted(found)
+
+
+def h04_role_codes_twin(repo: Path) -> list[str]:
+    """``config/role_codes.toml`` existing, or named by a production file: one registry, no projection twin."""
+    found = []
+    if (repo / "config" / H04_TWIN).exists():
+        found.append(f"config/{H04_TWIN} exists")
+    for top in H04_TEXT_ROOTS:
+        for path in sorted((repo / top).rglob("*")):
+            if not path.is_file() or path.suffix not in H04_TEXT_SUFFIXES:
+                continue
+            rel = path.relative_to(repo).as_posix()
+            if (_is_test(rel) or "fixtures" in path.parts
+                    or path == repo / "scripts" / "test_engine_guards.py"):
+                continue
+            if H04_TWIN in path.read_text(encoding="utf-8", errors="replace"):
+                found.append(f"{rel} names {H04_TWIN}")
+    return sorted(found)
+
+
+def h04_toml_alignment(repo: Path) -> list[str]:
+    """The vault TOMLs name only live ``oc_stamp.ROWS`` codes and declare none of the registry's own tables."""
+    import oc_stamp
+    import tomllib
+
+    found = []
+    kinds = tomllib.loads((repo / "config" / "session_kinds.toml").read_text(encoding="utf-8"))
+    roles = tomllib.loads((repo / "config" / "standing_roles.toml").read_text(encoding="utf-8"))
+    if set(kinds) != {"list_version", "kinds"}:
+        found.append(f"session_kinds.toml top-level tables are {sorted(kinds)}")
+    if set(roles) != {"role", "address"}:
+        found.append(f"standing_roles.toml top-level tables are {sorted(roles)}")
+    for name, data in (("session_kinds.toml", kinds), ("standing_roles.toml", roles)):
+        for table in H04_REGISTRY_TABLES:
+            if table in data:
+                found.append(f"{name} declares the registry table {table!r}")
+        for section in ("kinds", "role"):
+            for entry, body in data.get(section, {}).items():
+                if isinstance(body, dict):
+                    for table in H04_REGISTRY_TABLES:
+                        if table in body:
+                            found.append(f"{name} [{section}.{entry}] declares {table!r}")
+    for name, body in kinds.get("kinds", {}).items():
+        row = body.get("default_row") if isinstance(body, dict) else None
+        if row is not None and row not in oc_stamp.ROWS:
+            found.append(f"session_kinds.toml [kinds.{name}] default_row {row!r} is not in oc_stamp.ROWS")
+    for name, body in roles.get("role", {}).items():
+        row = body.get("row") if isinstance(body, dict) else None
+        if row is not None and row not in oc_stamp.ROWS:
+            found.append(f"standing_roles.toml [role.{name}] row {row!r} is not in oc_stamp.ROWS")
+    return found
+
+
+def test_h04_private_role_code_tables_stay_gone(tmp_path):
+    """(a)–(e): every retired table bites in its former consumer, and none is in the repository as it is."""
+    originals = {}
+    for rel in H04_RETIRED_ROLE_TABLES:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        originals[rel] = (SCRIPTS.parent / rel).read_text(encoding="utf-8")
+        path.write_text(originals[rel], encoding="utf-8")
+    assert h04_retired_role_tables(tmp_path) == []          # the real consumers are clean
+    for rel, names in sorted(H04_RETIRED_ROLE_TABLES.items()):
+        for name in names:
+            value = '{"IMPLEMENTER", "STEP UP IMPLEMENTER"}' if name == "SUPPORTED" else "{'planted': 'value'}"
+            planted = f"{originals[rel]}\n{name} = {value}\n"
+            (tmp_path / rel).write_text(planted, encoding="utf-8")
+            assert h04_retired_role_tables(tmp_path) == [f"{rel}:{len(planted.splitlines())} names {name}"], name
+            (tmp_path / rel).write_text(originals[rel], encoding="utf-8")
+    assert h04_retired_role_tables(SCRIPTS.parent) == []    # the repository as it is
+
+
+def test_h04_oc_stamp_never_imports_its_consumers(tmp_path):
+    """(f): the producer imports no consumer, no engine and no TOML reader, a deferred import included."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    original = (SCRIPTS / "oc_stamp.py").read_text(encoding="utf-8")
+    path = scripts / "oc_stamp.py"
+    path.write_text(original, encoding="utf-8")
+    assert h04_stamp_imports(scripts) == []
+    cases = (
+        ("import session_kinds\n", "imports session_kinds"),
+        ("from engine.meta import rules\n", "imports engine.meta"),
+        ("import tomllib\n", "imports tomllib"),
+        ("def read(path):\n    import engine.store\n    return path\n", "imports engine.store"),
+        ("from session_kinds import catalog\n", "imports session_kinds"),
+    )
+    for text, said in cases:
+        path.write_text(f"{original}\n{text}", encoding="utf-8")
+        found = h04_stamp_imports(scripts)
+        assert len(found) == 1 and found[0].endswith(said), (said, found)
+    assert h04_stamp_imports(SCRIPTS) == []                 # the repository as it is
+
+
+def test_h04_one_registry_file_and_no_role_codes_twin(tmp_path):
+    """(g): no role_codes.toml on disk, and no production file naming the retired twin."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "config").mkdir()
+    assert h04_role_codes_twin(tmp_path) == []
+    (tmp_path / "scripts" / "oc_planted.py").write_text(f"SOURCE = {H04_TWIN!r}\n", encoding="utf-8")
+    assert h04_role_codes_twin(tmp_path) == [f"scripts/oc_planted.py names {H04_TWIN}"]
+    (tmp_path / "scripts" / "test_planted.py").write_text(f"SOURCE = {H04_TWIN!r}\n", encoding="utf-8")
+    assert h04_role_codes_twin(tmp_path) == [f"scripts/oc_planted.py names {H04_TWIN}"]   # a test is not production
+    (tmp_path / "scripts" / "oc_planted.py").unlink()
+    (tmp_path / "config" / H04_TWIN).write_text("", encoding="utf-8")
+    assert h04_role_codes_twin(tmp_path) == [f"config/{H04_TWIN} exists"]
+    assert h04_role_codes_twin(REPO) == []                  # the repository as it is
+
+
+def test_h04_session_kinds_and_standing_roles_name_only_live_registry_codes(tmp_path):
+    """(h): the two vault TOMLs reference live ``oc_stamp.ROWS`` codes and declare none of the registry's tables."""
+    config = tmp_path / "config"
+    config.mkdir()
+    kinds = (REPO / "config" / "session_kinds.toml").read_text(encoding="utf-8")
+    roles = (REPO / "config" / "standing_roles.toml").read_text(encoding="utf-8")
+    (config / "session_kinds.toml").write_text(kinds, encoding="utf-8")
+    (config / "standing_roles.toml").write_text(roles, encoding="utf-8")
+    assert h04_toml_alignment(tmp_path) == []
+    (config / "session_kinds.toml").write_text(
+        kinds.replace('default_row = "CONDUCTOR"', 'default_row = "CONDUCTOR.missing"', 1), encoding="utf-8")
+    assert h04_toml_alignment(tmp_path) == [
+        "session_kinds.toml [kinds.conductor] default_row 'CONDUCTOR.missing' is not in oc_stamp.ROWS"]
+    (config / "session_kinds.toml").write_text(
+        kinds + '\n[rows]\nIMPL.primary = "builds something new"\n', encoding="utf-8")
+    found = h04_toml_alignment(tmp_path)
+    assert "session_kinds.toml declares the registry table 'rows'" in found, found
+    (config / "session_kinds.toml").write_text(kinds, encoding="utf-8")
+    (config / "standing_roles.toml").write_text(
+        roles + '\n[role.planted]\nrow = "IMPL.missing"\n', encoding="utf-8")
+    assert h04_toml_alignment(tmp_path) == [
+        "standing_roles.toml [role.planted] row 'IMPL.missing' is not in oc_stamp.ROWS"]
+    assert h04_toml_alignment(REPO) == []                   # the repository as it is
+
+
+# ------------------------------------------------------------------ W6-Engine-Typed P8 ([ap:L7WER9] rev 6 §9): C23
+
+
+W6_JSON_BACKFILL_HOMES = {
+    "scripts/engine/store.py": frozenset({"ENGINE_SCHEMA"}),
+    "scripts/engine/meta/index.py": frozenset({"SCHEMA"}),
+}
+W6_SENSITIVITY_MIGRATOR = "scripts/engine/meta/typed_migrate.py"
+W6_SEATS_DELIVERIES_HOMES = frozenset({
+    "scripts/engine/store.py",               # RETIRED_TABLES: the one constant that still names it
+    "scripts/engine/msg/cutover.py",         # the one-time importer's historical constants
+    "scripts/engine/meta/typed_migrate.py",  # the cutover closure gate that proves it stayed retired
+})
+W6_PROG_RECORD_EXCLUSIONS = ("boom_run", "conductor_state", "record_home")
+W6_GRILL_NOTE_HOMES = frozenset({"scripts/memory/formats.py", "scripts/engine/desk/migrate.py"})
+W6_QUICK_POLICY_HOMES = frozenset({
+    "scripts/oc_common.py",                  # the one definition
+    "scripts/engine/meta/typed_migrate.py",  # the one-time cutover's legacy import
+    "scripts/oc_archive_alerts.py", "scripts/oc_archive_daily.py", "scripts/oc_export.py",   # W7-Backup-Archive
+})
+W6_PAUSE_RECORD_HOMES = frozenset({
+    "scripts/engine/meta/rules.py",          # the one definition
+    "scripts/engine/meta/typed_migrate.py",  # the cutover's legacy read
+    "scripts/engine/meta/__init__.py",       # Program Core's own index read (the pause.changed fact)
+    "scripts/oc_records_check.py", "scripts/oc_seal_status.py",
+})
+W6_CONDUCTOR_PAGE_FILES = ("engine/switchboard/conductor_forks.py", "conductor_fork_return.py", "oc_seat.py")
+W6_ADMISSION_ARGV = ("--parent-seat", "--helper", "--model")
+
+
+def _w6_rel(path: Path, root: Path) -> str:
+    return path.relative_to(root).as_posix()
+
+
+def _w6_prose(tree) -> set:
+    """The ``id()`` of every docstring constant: prose, never an executable reference."""
+    prose = set()
+    for parent in ast.walk(tree):
+        if not isinstance(parent, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        first = parent.body[0] if parent.body else None
+        if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)):
+            prose.add(id(first.value))
+    return prose
+
+
+def _w6_prose_free_constants(tree):
+    prose = _w6_prose(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose:
+            yield node
+
+
+def _w6_enclosing_assignment(node, parents) -> str:
+    """The name of the nearest enclosing ``NAME = …`` / ``NAME: T = …``, else ``""``."""
+    current = parents.get(id(node))
+    while current is not None:
+        if isinstance(current, ast.Assign):
+            names = [target.id for target in current.targets if isinstance(target, ast.Name)]
+            return names[0] if names else ""
+        if isinstance(current, ast.AnnAssign) and isinstance(current.target, ast.Name):
+            return current.target.id
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
+            return ""
+        current = parents.get(id(current))
+    return ""
+
+
+def w6_engine_sql_json_extract(scripts: Path) -> list[str]:
+    """W6-G1: no SQL ``json_extract`` under ``scripts/engine/`` outside the two one-time schema backfills."""
+    found = []
+    for path in python_files(scripts / "engine"):
+        rel = _w6_rel(path, scripts.parent)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        parents = _w4e_parents(tree)
+        allowed = W6_JSON_BACKFILL_HOMES.get(rel, frozenset())
+        for node in _w6_prose_free_constants(tree):
+            if "json_extract" not in node.value.lower():
+                continue
+            if _w6_enclosing_assignment(node, parents) in allowed:
+                continue
+            found.append(f"{rel}:{node.lineno} SQL json_extract")
+    return sorted(found)
+
+
+def w6_no_chinese_programs(repo: Path) -> list[str]:
+    """W6-G2: ``NO_CHINESE_PROGRAMS`` is deleted from production code; durable ``meta_program_truth`` replaced it."""
+    found = []
+    for path in _w4e_production_files(repo):
+        rel = _w6_rel(path, repo)
+        if rel == W6_SENSITIVITY_MIGRATOR:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "NO_CHINESE_PROGRAMS":
+                found.append(f"{rel}:{node.lineno} names NO_CHINESE_PROGRAMS")
+            elif isinstance(node, ast.Attribute) and node.attr == "NO_CHINESE_PROGRAMS":
+                found.append(f"{rel}:{node.lineno} names NO_CHINESE_PROGRAMS")
+            elif isinstance(node, ast.ImportFrom) and any(a.name == "NO_CHINESE_PROGRAMS" for a in node.names):
+                found.append(f"{rel}:{node.lineno} imports NO_CHINESE_PROGRAMS")
+        for node in _w6_prose_free_constants(tree):
+            if "NO_CHINESE_PROGRAMS" in node.value:
+                found.append(f"{rel}:{node.lineno} names NO_CHINESE_PROGRAMS")
+    return sorted(found)
+
+
+def w6_seats_deliveries_retired(repo: Path) -> list[str]:
+    """W6-G3: ``seats_deliveries`` never returns to production code outside the closed retirement allowlist."""
+    found = []
+    for path in _w4e_production_files(repo):
+        rel = _w6_rel(path, repo)
+        if rel in W6_SEATS_DELIVERIES_HOMES:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and "seats_deliveries" in node.id:
+                found.append(f"{rel}:{node.lineno} names {node.id}")
+            elif isinstance(node, ast.Attribute) and "seats_deliveries" in node.attr:
+                found.append(f"{rel}:{node.lineno} names {node.attr}")
+        for node in _w6_prose_free_constants(tree):
+            if "seats_deliveries" in node.value:
+                found.append(f"{rel}:{node.lineno} names seats_deliveries")
+    return sorted(found)
+
+
+def w6_prog_records_exclusions(scripts: Path) -> list[str]:
+    """W6-G4: ``prog_records`` admits none of the three retired record kinds."""
+    path = scripts / "engine" / "prog" / "schema.py"
+    if not path.exists():
+        return []
+    rel = _w6_rel(path, scripts.parent)
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in W6_PROG_RECORD_EXCLUSIONS:
+            found.append(f"{rel}:{node.lineno} names {node.id}")
+        elif isinstance(node, ast.Attribute) and node.attr in W6_PROG_RECORD_EXCLUSIONS:
+            found.append(f"{rel}:{node.lineno} names {node.attr}")
+    for node in _w6_prose_free_constants(tree):
+        for name in W6_PROG_RECORD_EXCLUSIONS:
+            if name in node.value:
+                found.append(f"{rel}:{node.lineno} names {name}")
+    return sorted(found)
+
+
+def w6_parse_grill_note_quarantined(repo: Path) -> list[str]:
+    """W6-G5: ``parse_grill_note`` is reachable only from its formatter and the historical Desk importer."""
+    found = []
+    for path in _w4e_production_files(repo):
+        rel = _w6_rel(path, repo)
+        if rel in W6_GRILL_NOTE_HOMES:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "parse_grill_note":
+                found.append(f"{rel}:{node.lineno} names parse_grill_note")
+            elif isinstance(node, ast.Attribute) and node.attr == "parse_grill_note":
+                found.append(f"{rel}:{node.lineno} names parse_grill_note")
+            elif isinstance(node, ast.ImportFrom) and any(a.name == "parse_grill_note" for a in node.names):
+                found.append(f"{rel}:{node.lineno} imports parse_grill_note")
+    return sorted(found)
+
+
+def w6_optimizer_support_title_deleted(repo: Path) -> list[str]:
+    """W6-G6: ``oc_optimizer`` classifies on ``assignment_purpose``; no support-title regex survives."""
+    rel = "scripts/oc_optimizer.py"
+    path = repo / "scripts" / "oc_optimizer.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "_is_support_title":
+            found.append(f"{rel}:{node.lineno} names _is_support_title")
+        elif isinstance(node, ast.Attribute) and node.attr == "_is_support_title":
+            found.append(f"{rel}:{node.lineno} names _is_support_title")
+    for node in _w6_prose_free_constants(tree):
+        if "^SUPPORT" in node.value:
+            found.append(f"{rel}:{node.lineno} holds the ^SUPPORT regex")
+    return sorted(found)
+
+
+def w6_seats_watch_query_deleted(scripts: Path) -> list[str]:
+    """W6-G7: no ``seats_findings … LIKE`` scan and no ``startswith('workflowy')`` in ``engine/seats/``."""
+    found = []
+    for path in python_files(scripts / "engine" / "seats"):
+        rel = _w6_rel(path, scripts.parent)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in _w6_prose_free_constants(tree):
+            if "seats_findings" in node.value and re.search(r"\bLIKE\b", node.value, re.IGNORECASE):
+                found.append(f"{rel}:{node.lineno} scans seats_findings with LIKE")
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "startswith" and node.args
+                    and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+                    and node.args[0].value.startswith("workflowy")):
+                found.append(f"{rel}:{node.lineno} tests startswith('workflowy')")
+    return sorted(found)
+
+
+def w6_conductor_page_and_admission_argv_deleted(scripts: Path) -> list[str]:
+    """W6-G8: the ``CONDUCTOR PAGE`` line and the admission argv sniff are gone."""
+    found = []
+    for rel in W6_CONDUCTOR_PAGE_FILES:
+        path = scripts / rel
+        if not path.exists():
+            continue
+        for node in _w6_prose_free_constants(ast.parse(path.read_text(encoding="utf-8"))):
+            if "CONDUCTOR PAGE" in node.value:
+                found.append(f"scripts/{rel}:{node.lineno} writes CONDUCTOR PAGE")
+    admission = scripts / "engine" / "switchboard" / "admission.py"
+    if admission.exists():
+        for node in _w6_prose_free_constants(ast.parse(admission.read_text(encoding="utf-8"))):
+            for flag in W6_ADMISSION_ARGV:
+                if flag in node.value:
+                    found.append(f"scripts/engine/switchboard/admission.py:{node.lineno} sniffs {flag}")
+    return sorted(found)
+
+
+def w6_quick_policy_and_pause_record_allowlist(repo: Path) -> list[str]:
+    """W6-G9: ``quick_policy`` and ``rules.pause_record`` are read only by their closed allowlists."""
+    found = []
+    for path in _w4e_production_files(repo):
+        rel = _w6_rel(path, repo)
+        quick_allowed, pause_allowed = rel in W6_QUICK_POLICY_HOMES, rel in W6_PAUSE_RECORD_HOMES
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                called = (func.id if isinstance(func, ast.Name)
+                          else func.attr if isinstance(func, ast.Attribute) else "")
+                if called == "quick_policy" and not quick_allowed:
+                    found.append(f"{rel}:{node.lineno} calls quick_policy")
+                if called == "pause_record" and not pause_allowed:
+                    found.append(f"{rel}:{node.lineno} calls pause_record")
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "quick_policy" and not quick_allowed:
+                        found.append(f"{rel}:{node.lineno} imports quick_policy")
+                    if alias.name == "pause_record" and not pause_allowed:
+                        found.append(f"{rel}:{node.lineno} imports pause_record")
+    return sorted(found)
+
+
+def w6_no_shadow_meta_columns(repo: Path) -> list[str]:
+    """W6-G10: no ``meta_programs.profile`` column, no ``leg_status`` SQL column, no ``meta_cursors.cursor_state``."""
+    found = []
+    for path in python_files(repo / "scripts" / "engine" / "meta"):
+        rel = _w6_rel(path, repo)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in _w6_prose_free_constants(tree):
+            if re.search(r"\bADD COLUMN\s+profile\b", node.value, re.IGNORECASE):
+                found.append(f"{rel}:{node.lineno} adds a profile column")
+            if "leg_status" in node.value and rel in ("scripts/engine/meta/index.py",
+                                                     "scripts/engine/meta/__init__.py"):
+                found.append(f"{rel}:{node.lineno} names leg_status in SQL")
+            if "cursor_state" in node.value:
+                found.append(f"{rel}:{node.lineno} names cursor_state")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "cursor_state":
+                found.append(f"{rel}:{node.lineno} names cursor_state")
+            elif isinstance(node, ast.Attribute) and node.attr == "cursor_state":
+                found.append(f"{rel}:{node.lineno} names cursor_state")
+    return sorted(found)
+
+
+def test_w6_g1_zero_sql_json_extract_outside_the_two_backfills(tmp_path):
+    assert w6_engine_sql_json_extract(SCRIPTS) == []
+    meta = tmp_path / "scripts" / "engine" / "meta"
+    meta.mkdir(parents=True)
+    path = meta / "planted.py"
+    path.write_text("SQL = \"SELECT json_extract(body, '$.kind') FROM prog_records\"\n", encoding="utf-8")
+    assert w6_engine_sql_json_extract(tmp_path / "scripts") == [
+        "scripts/engine/meta/planted.py:1 SQL json_extract"]
+    path.write_text("\"\"\"A docstring may still say json_extract.\"\"\"\nSQL = 'SELECT 1'\n", encoding="utf-8")
+    assert w6_engine_sql_json_extract(tmp_path / "scripts") == []       # prose is not SQL
+
+
+def test_w6_g2_no_chinese_programs_deleted(tmp_path):
+    assert w6_no_chinese_programs(REPO) == []
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    path = scripts / "oc_planted.py"
+    path.write_text("from oc_view_research import NO_CHINESE_PROGRAMS\n"
+                    "SWARM = NO_CHINESE_PROGRAMS['SWSMP1']\n", encoding="utf-8")
+    found = w6_no_chinese_programs(tmp_path)
+    assert [line for line in found if "imports NO_CHINESE_PROGRAMS" in line], found
+    assert [line for line in found if "names NO_CHINESE_PROGRAMS" in line], found
+    path.write_text("\"\"\"oc_view_research.NO_CHINESE_PROGRAMS is gone.\"\"\"\nSWARM = '8b4e2f91'\n",
+                    encoding="utf-8")
+    assert w6_no_chinese_programs(tmp_path) == []                       # prose is not a reference
+
+
+def test_w6_g3_seats_deliveries_never_resurrected(tmp_path):
+    assert w6_seats_deliveries_retired(REPO) == []
+    seats = tmp_path / "scripts" / "engine" / "seats"
+    seats.mkdir(parents=True)
+    path = seats / "planted.py"
+    path.write_text("SQL = 'SELECT * FROM seats_deliveries WHERE state=?'\n", encoding="utf-8")
+    assert w6_seats_deliveries_retired(tmp_path) == [
+        "scripts/engine/seats/planted.py:1 names seats_deliveries"]
+    path.write_text("\"\"\"seats_deliveries is retired.\"\"\"\nSQL = 'SELECT 1'\n", encoding="utf-8")
+    assert w6_seats_deliveries_retired(tmp_path) == []                  # prose is not a reference
+
+
+def test_w6_g4_prog_records_admits_none_of_the_three_retired_kinds(tmp_path):
+    assert w6_prog_records_exclusions(SCRIPTS) == []
+    schema = tmp_path / "scripts" / "engine" / "prog"
+    schema.mkdir(parents=True)
+    path = schema / "schema.py"
+    path.write_text("RECORD_KINDS = ('pause',)\n", encoding="utf-8")
+    assert w6_prog_records_exclusions(tmp_path / "scripts") == []
+    path.write_text("RECORD_KINDS = ('pause', 'boom_run', 'conductor_state', 'record_home')\n", encoding="utf-8")
+    found = w6_prog_records_exclusions(tmp_path / "scripts")
+    assert sorted({line.rsplit(" ", 1)[-1] for line in found}) == [
+        "boom_run", "conductor_state", "record_home"], found
+
+
+def test_w6_g5_parse_grill_note_quarantined(tmp_path):
+    assert w6_parse_grill_note_quarantined(REPO) == []
+    seats = tmp_path / "scripts" / "engine" / "seats"
+    seats.mkdir(parents=True)
+    (seats / "planted.py").write_text(
+        "def f(formats, line):\n    return formats.parse_grill_note(line)\n", encoding="utf-8")
+    assert w6_parse_grill_note_quarantined(tmp_path) == [
+        "scripts/engine/seats/planted.py:2 names parse_grill_note"]
+
+
+def test_w6_g6_optimizer_support_title_deleted(tmp_path):
+    assert w6_optimizer_support_title_deleted(REPO) == []
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    path = scripts / "oc_optimizer.py"
+    path.write_text("PATTERN = '^SUPPORT\\b'\n", encoding="utf-8")
+    assert w6_optimizer_support_title_deleted(tmp_path) == [
+        "scripts/oc_optimizer.py:1 holds the ^SUPPORT regex"]
+    path.write_text("def f(name):\n    return _is_support_title(name)\n", encoding="utf-8")
+    assert w6_optimizer_support_title_deleted(tmp_path) == [
+        "scripts/oc_optimizer.py:2 names _is_support_title"]
+
+
+def test_w6_g7_no_seats_findings_like_or_workflowy_prefix(tmp_path):
+    assert w6_seats_watch_query_deleted(SCRIPTS) == []
+    seats = tmp_path / "scripts" / "engine" / "seats"
+    seats.mkdir(parents=True)
+    path = seats / "planted.py"
+    path.write_text("SQL = 'SELECT * FROM seats_findings WHERE key LIKE ?'\n", encoding="utf-8")
+    assert w6_seats_watch_query_deleted(tmp_path / "scripts") == [
+        "scripts/engine/seats/planted.py:1 scans seats_findings with LIKE"]
+    path.write_text("def f(note):\n    return note.startswith('workflowy')\n", encoding="utf-8")
+    assert w6_seats_watch_query_deleted(tmp_path / "scripts") == [
+        "scripts/engine/seats/planted.py:2 tests startswith('workflowy')"]
+
+
+def test_w6_g8_no_conductor_page_line_and_no_admission_argv_sniff(tmp_path):
+    assert w6_conductor_page_and_admission_argv_deleted(SCRIPTS) == []
+    switchboard = tmp_path / "scripts" / "engine" / "switchboard"
+    switchboard.mkdir(parents=True)
+    forks = switchboard / "conductor_forks.py"
+    forks.write_text("LINE = 'CONDUCTOR PAGE · [ap:PAGE]'\n", encoding="utf-8")
+    assert w6_conductor_page_and_admission_argv_deleted(tmp_path / "scripts") == [
+        "scripts/engine/switchboard/conductor_forks.py:1 writes CONDUCTOR PAGE"]
+    forks.write_text("LINE = 'fork'\n", encoding="utf-8")
+    (switchboard / "admission.py").write_text(
+        "FLAGS = ('--parent-seat', '--helper', '--model')\n", encoding="utf-8")
+    found = w6_conductor_page_and_admission_argv_deleted(tmp_path / "scripts")
+    assert len(found) == 3 and all("sniffs --" in line for line in found), found
+
+
+def test_w6_g9_quick_policy_and_pause_record_closed_allowlists(tmp_path):
+    assert w6_quick_policy_and_pause_record_allowlist(REPO) == []
+    scripts = tmp_path / "scripts"
+    meta = scripts / "engine" / "meta"
+    meta.mkdir(parents=True)
+    (scripts / "oc_common.py").write_text("def quick_policy(note):\n    return None\n", encoding="utf-8")
+    (meta / "typed_migrate.py").write_text(
+        "from oc_common import quick_policy\nQUICK = quick_policy('x')\n", encoding="utf-8")
+    assert w6_quick_policy_and_pause_record_allowlist(tmp_path) == []     # the sanctioned homes
+    planted = meta / "planted.py"
+    planted.write_text("from oc_common import quick_policy\n\n\ndef f(note):\n    return quick_policy(note)\n",
+                       encoding="utf-8")
+    found = w6_quick_policy_and_pause_record_allowlist(tmp_path)
+    assert "scripts/engine/meta/planted.py:1 imports quick_policy" in found, found
+    assert "scripts/engine/meta/planted.py:5 calls quick_policy" in found, found
+    planted.write_text("def f(rules, note):\n    return rules.pause_record(note)\n", encoding="utf-8")
+    assert w6_quick_policy_and_pause_record_allowlist(tmp_path) == [
+        "scripts/engine/meta/planted.py:2 calls pause_record"]
+
+
+def test_w6_g10_no_shadow_meta_columns(tmp_path):
+    assert w6_no_shadow_meta_columns(REPO) == []
+    meta = tmp_path / "scripts" / "engine" / "meta"
+    meta.mkdir(parents=True)
+    path = meta / "index.py"
+    path.write_text("STEPS = ('ALTER TABLE meta_programs ADD COLUMN profile TEXT',)\n", encoding="utf-8")
+    assert w6_no_shadow_meta_columns(tmp_path) == ["scripts/engine/meta/index.py:1 adds a profile column"]
+    path.write_text("SQL = 'SELECT leg_status FROM meta_legs'\n", encoding="utf-8")
+    assert w6_no_shadow_meta_columns(tmp_path) == ["scripts/engine/meta/index.py:1 names leg_status in SQL"]
+    path.write_text("SQL = 'SELECT cursor_state FROM meta_cursors'\n", encoding="utf-8")
+    assert w6_no_shadow_meta_columns(tmp_path) == ["scripts/engine/meta/index.py:1 names cursor_state"]

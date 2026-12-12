@@ -47,8 +47,21 @@ from .watches import cause
 __all__ = ["Switchboard", "cause", "SwitchboardError", "owned_watch_counts", "owned_watches", "waiting"]
 
 CURSOR_SCHEMA = ("sb.cursor", (("CREATE TABLE sb_cursor(name TEXT PRIMARY KEY, value TEXT, at REAL NOT NULL)",),))
-SWITCH_SCHEMA = ("sb.switch", (("CREATE TABLE sb_switch(scope TEXT PRIMARY KEY, off INTEGER NOT NULL DEFAULT 0, "
-                                "opted_in INTEGER NOT NULL DEFAULT 0, by TEXT, at REAL, why TEXT)",),))
+SWITCH_SCHEMA = (
+    "sb.switch",
+    (
+        ("CREATE TABLE sb_switch(scope TEXT PRIMARY KEY, off INTEGER NOT NULL DEFAULT 0, "
+         "opted_in INTEGER NOT NULL DEFAULT 0, by TEXT, at REAL, why TEXT)",),
+        # 2 · W6-Engine-Typed P6: typed after/return columns + canonical program:[ap:P] / manager scope
+        ("ALTER TABLE sb_switch ADD COLUMN after_kind TEXT NULL "
+         "CHECK(after_kind IS NULL OR after_kind IN ('job','wait','rule'))",
+         "ALTER TABLE sb_switch ADD COLUMN return_source TEXT NULL "
+         "CHECK(return_source IS NULL OR return_source IN ('verdict_record','gate_record','wait','clock'))",
+         "UPDATE sb_switch SET scope = 'manager' WHERE scope = '*'",
+         "UPDATE sb_switch SET scope = 'program:[ap:' || scope || ']' "
+         "WHERE scope <> 'manager' AND scope NOT LIKE 'program:%'"),
+    ),
+)
 EVENTS_PER_PASS = 500
 LABEL = "Switchboard"
 
@@ -65,6 +78,28 @@ def _ap(value) -> str | None:
     """One ``[ap:CORE]`` handle for a mailbox program field (None when the value names no core)."""
     core = _core(value)
     return f"[ap:{core}]" if core else None
+
+
+def _switch_scope(program: str | None) -> str:
+    """The row a program's switch lives on: canonical ``program:[ap:P]``, or ``manager`` for the global row."""
+    core = _core(program)
+    return f"program:[ap:{core}]" if core else "manager"
+
+
+def _norm_scope(raw) -> str:
+    """One stored scope in its canonical spelling: ``*``/``manager`` is manager, a program spelling becomes
+    ``program:[ap:P]``, and anything else (a pre-P6 bare core row) is kept as it reads."""
+    text = str(raw or "").strip()
+    if text in ("*", "manager"):
+        return "manager"
+    core = _core(text)
+    return f"program:[ap:{core}]" if core else text
+
+
+def _switch_row(rows: dict, program: str | None) -> dict:
+    """One program's switch row from a canonicalized scope map: the canonical program row, else a legacy bare-core row,
+    else nothing."""
+    return rows.get(_switch_scope(program)) or rows.get(_core(program) or "") or {}
 
 
 def _canonical_owner(owner) -> str:
@@ -192,6 +227,7 @@ class Switchboard:
         try:
             c = commitments.make(self.store, program=program, socket=socket, watch=w["id"], agent=agent, command=argv,
                                  made_by=by, rule=rule, fingerprint=self._fingerprint(socket), now=now,
+                                 seat_kind="seat", model_pinned=False,
                                  body={"after": after, "author_socket": author})
         except commitments.CommitmentError as refused:
             self._release({"id": None, "watch": w["id"]}, now)
@@ -259,6 +295,16 @@ class Switchboard:
     def resume(self, cid, *, ruling: str, by: str | None = None, now: float | None = None) -> dict:
         return self._verb(commitments.resume, cid, ruling=ruling, by=by, now=now)
 
+    def register_fork_page(self, action_id: int, page_ap: str, *, attempt: int | None = None,
+                           session: str | None = None, now: float | None = None) -> dict:
+        """Register the page one fork wrote for its action (``actions.register_fork_page``'s own beacon): idempotent on
+        the same page, a CAS refusal on a different one (never an overwrite)."""
+        ensure(self.store)
+        try:
+            return actions.register_fork_page(self.store, action_id, page_ap, attempt=attempt, session=session, now=now)
+        except ValueError as refused:
+            raise SwitchboardError(str(refused)) from None
+
     def status(self, program: str | None = None, *, since: float | None = None, mirror: bool = False) -> dict:
         ensure(self.store)
         c = _core(program)
@@ -293,8 +339,8 @@ class Switchboard:
     def switch(self, program: str | None = None) -> dict:
         """The switch as it reads for a program: off globally or for it, and whether it is opted in."""
         ensure(self.store)
-        rows = {r["scope"]: dict(r) for r in self.store.read("SELECT * FROM sb_switch")}
-        glob, mine = rows.get("*") or {}, rows.get(_core(program) or "") or {}
+        rows = {_norm_scope(r["scope"]): dict(r) for r in self.store.read("SELECT * FROM sb_switch")}
+        glob, mine = rows.get("manager") or {}, (_switch_row(rows, program) if program else {})
         return {"off": bool(glob.get("off") or mine.get("off")), "opted_in": bool(mine.get("opted_in")),
                 "why": (mine if mine.get("off") else glob).get("why"), "by": (mine if mine.get("off") else glob).get("by")}
 
@@ -948,7 +994,7 @@ class Switchboard:
     def _set_switch(self, program, *, off: int, by: str, why: str, now: float | None,
                     opted_in: int | None = None) -> dict:
         ensure(self.store)
-        scope = _core(program) or "*"
+        scope = _switch_scope(program)
         with self.store.write("sb") as tx:
             tx.execute("INSERT INTO sb_switch(scope, off, opted_in, by, at, why) VALUES (?,?,?,?,?,?) "
                        "ON CONFLICT(scope) DO UPDATE SET off=excluded.off, opted_in=COALESCE(?, sb_switch.opted_in), "
@@ -957,8 +1003,15 @@ class Switchboard:
         return self.switch(program)
 
     def _opted_in(self) -> list[str]:
-        return [f"[ap:{r['scope']}]" for r in self.store.read("SELECT scope FROM sb_switch WHERE opted_in=1 AND "
-                                                              "scope <> '*' ORDER BY scope")]
+        out = []
+        for r in self.store.read("SELECT scope FROM sb_switch WHERE opted_in=1 ORDER BY scope"):
+            scope = _norm_scope(r["scope"])
+            if scope == "manager":
+                continue
+            core = _core(scope)
+            if core:
+                out.append(f"[ap:{core}]")
+        return out
 
     def _cursor(self, name: str):
         rows = self.store.read("SELECT value FROM sb_cursor WHERE name=?", (name,))
@@ -1040,14 +1093,15 @@ def owned_watch_counts(*, store: Store | None = None, meta=None, session: str | 
                               (f"session:{session}",) if session else ())
             if not rows:
                 return {}
-            switch = {r["scope"]: (r["off"], r["opted_in"]) for r in store.read("SELECT * FROM sb_switch")}
+            switch = {_norm_scope(r["scope"]): (r["off"], r["opted_in"])
+                      for r in store.read("SELECT * FROM sb_switch")}
             armed = {r["watch"] for r in store.read("SELECT watch FROM sb_commitments WHERE state='armed'")}
             conductors: dict = {}
             counts: dict[str, int] = {}
             for r in rows:
                 core = _core(r["program"])
-                off, opted = switch.get(core or "", (0, 0))
-                if not opted or off or (switch.get("*") or (0, 0))[0]:
+                off, opted = switch.get(_switch_scope(r["program"])) or switch.get(core or "") or (0, 0)
+                if not opted or off or (switch.get("manager") or (0, 0))[0]:
                     continue
                 if r["rule"] not in (None, "doorbell", return_lanes.RETURN_WATCH_RULE) and r["id"] not in armed:
                     continue   # a custom-rule row only while an armed commitment references it; U2's open return

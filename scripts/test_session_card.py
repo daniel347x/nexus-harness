@@ -404,17 +404,19 @@ def test_w1_f1_assessment_advisory_watch_and_automatic_close():
     advisory = sc.assess(neon_card(work={'advisories': ['background_level_unknown']}))
     assert advisory['work']['phase'] == 'done' and advisory['work']['turn_live'] is False
     assert advisory['work']['settled'] is False
-    assert advisory['work']['settlement_blockers'] == ['advisory:background_level_unknown']
+    assert advisory['work']['settlement_blockers'] == [
+        {'code': 'advisory', 'subtype': 'background_level_unknown', 'detail': None}]
     assert advisory['collection']['close_eligibility']['code'] == 'advisory'
     assert advisory['collection']['close_eligibility']['advisory_detail'] == ['background_level_unknown']
     assert advisory['collection']['collection_bound'] == sc.GRACE['job']
-    assert 'collection_blocked:advisory' in advisory['diagnostics']['codes']
-    assert not any(code.startswith('stalled:') for code in advisory['diagnostics']['codes'])
+    assert {'code': 'collection_blocked', 'subtype': 'advisory', 'detail': None} in advisory['diagnostics']['codes']
+    assert not any(reason['code'] == 'stalled' for reason in advisory['diagnostics']['codes'])
     for context in ({'watched_count': 2}, {'watched_count': 2, 'now_mono': 10000, 'boot_id': BOOT}):
         watched = sc.assess(neon_card(), context=context)
         assert sc.effective_phase(neon_card(), watched_count=2) == 'waiting'
         assert watched['work']['phase'] == 'waiting' and watched['work']['turn_live'] is True
-        assert watched['work']['settled'] is False and watched['work']['settlement_blockers'] == ['watched']
+        assert watched['work']['settled'] is False and watched['work']['settlement_blockers'] == [
+            {'code': 'watched', 'subtype': None, 'detail': None}]
         assert watched['collection']['close_eligibility']['code'] == 'watched'
     assert sc.assess(neon_card(), context={'now_mono': 10000, 'boot_id': BOOT})[
         'collection']['close_eligibility']['eligible'] is True
@@ -441,11 +443,12 @@ def test_w1_f1_assessment_unknown_is_not_idle_or_authorized(coverage, writer):
     assert result['lifecycle']['process_kept'] is None
     assert result['work']['phase'] == 'unknown' and result['work']['turn_live'] is None
     assert result['work']['settled'] is None
-    assert result['work']['settlement_blockers'] == ['observation_unknown']
+    assert result['work']['settlement_blockers'] == [
+        {'code': 'observation_unknown', 'subtype': None, 'detail': None}]
     assert result['work']['can_receive_now']['ok'] is False
     assert result['collection']['close_eligibility']['eligible'] is None
     for flag in writer:
-        assert f'writer_{flag}' in result['diagnostics']['codes']
+        assert any(reason['code'] == f'writer_{flag}' for reason in result['diagnostics']['codes'])
 
 
 @pytest.mark.parametrize('coverage', ['silent', 'not_offered', 'not_indexed', 'unknown'])
@@ -804,10 +807,11 @@ def test_the_decider():
 
 
 def test_the_item_and_its_one_disposition():
-    raised = sc.item(AGY, 1, 'collection_refused:no_settings_readback', raised_at=10.0, detail={'pid': 1})
-    assert raised == {'key': [AGY, 1, 'collection_refused:no_settings_readback'],
-                      'reason': 'collection_refused:no_settings_readback', 'raised_at': 10.0,
-                      'detail': {'pid': 1}, 'disposed': None}
+    raised = sc.item(AGY, 1, 'collection_refused', subtype='no_settings_readback',
+                     raised_at=10.0, detail={'pid': 1})
+    assert raised == {'key': [AGY, 1, {'code': 'collection_refused', 'subtype': 'no_settings_readback'}],
+                      'reason': {'code': 'collection_refused', 'subtype': 'no_settings_readback', 'detail': None},
+                      'raised_at': 10.0, 'detail': {'pid': 1}, 'disposed': None}
     ended = sc.end_item(raised, at=20.0)
     assert ended['disposed'] == {'by': {'kind': 'collector', 'ref': 'cause_gone', 'attested': True},
                                  'how': 'cause_gone', 'at': 20.0}
@@ -890,29 +894,33 @@ def test_lists_are_capped_with_their_full_length():
     calls = [{'key': f'hook:{n}', 'generation': 1, 'source': 'hook'} for n in range(21)]
     holds = [sc.hold('stays', f'item:{n}', admitted_at=float(n), admitted_by=sc.decider('watch_seat'))
              for n in range(22)]
-    items = [sc.end_item(sc.item(AGY, 1, f'work_unknown:{n}', raised_at=float(n)), at=float(n) + 0.5)
-             for n in range(30)] + [sc.item(AGY, 1, f'owner_uncertain:{n}', raised_at=100.0 + n) for n in range(5)]
+    items = [sc.end_item(sc.item(AGY, 1, 'work_unknown', subtype=f'x{n}', raised_at=float(n)),
+                         at=float(n) + 0.5)
+             for n in range(30)] + [sc.item(AGY, 1, 'owner_uncertain', subtype=f'x{n}', raised_at=100.0 + n)
+                                    for n in range(5)]
     built = neon_card(work={'tasks': tasks, 'running': 25}, schedule={'calls': calls}, holds=holds, items=items)
     assert (len(built['work']['tasks']), built['work']['tasks_count']) == (20, 25)
     assert (len(built['schedule']['calls']), built['schedule']['calls_count']) == (20, 21)
     assert (len(built['holds']), built['holds_count']) == (20, 22)
     assert (len(built['items']), built['items_count']) == (32, 35)
-    kept = [row['reason'] for row in built['items']]
-    assert all(f'owner_uncertain:{n}' in kept for n in range(5))                 # open items are kept
-    assert not any(f'work_unknown:{n}' in kept for n in range(3))               # the oldest ended go first
+    kept = [(row['reason']['code'], row['reason']['subtype']) for row in built['items']]
+    assert all(('owner_uncertain', f'x{n}') in kept for n in range(5))          # open items are kept
+    assert not any(('work_unknown', f'x{n}') in kept for n in range(3))        # the oldest ended go first
     assert 'tasks_count' not in neon_card()['work']
 
 
 def test_a_card_is_at_most_16_kib():
     detail = {'text': 'x' * 1900}
-    ended = [sc.end_item(sc.item(AGY, 1, f'work_unknown:{n}', raised_at=float(n), detail=detail), at=n + 0.5)
+    ended = [sc.end_item(sc.item(AGY, 1, 'work_unknown', subtype=f'x{n}', raised_at=float(n), detail=detail),
+                         at=n + 0.5)
              for n in range(12)]
     built = neon_card(items=ended)
     assert len(json.dumps(built, ensure_ascii=False, separators=(',', ':')).encode()) <= sc.CARD_MAX_BYTES
     assert built['items_count'] == 12 and len(built['items']) < 12
     assert [row['raised_at'] for row in built['items']] == sorted(row['raised_at'] for row in built['items'])
     assert built['items'][-1]['raised_at'] == 11.0                               # the newest history stays
-    opened = [sc.item(AGY, 1, f'work_unknown:{n}', raised_at=float(n), detail=detail) for n in range(12)]
+    opened = [sc.item(AGY, 1, 'work_unknown', subtype=f'x{n}', raised_at=float(n), detail=detail)
+              for n in range(12)]
     with pytest.raises(ValueError):
         neon_card(items=opened)                                                  # open causes are never shed
     long_fault = neon_card(faults=[{'code': 'terminal_error', 'detail': 'y' * 5000}])

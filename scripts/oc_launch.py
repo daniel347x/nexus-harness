@@ -109,6 +109,7 @@ from oc_common import (
     today,
 )
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the Claude host, exit codes
+import session_ids  # noqa: E402  — the one runtime-session codec
 import oc_claude  # noqa: E402  — start / status of a Claude Code Conductor
 import oc_kimi_seats  # noqa: E402 — Kimi Code open-seat admission, separate from Claude quota
 import conductor_handoff_facts  # noqa: E402 — the optional typed hand-over facts appendix (U1 P4, §6.10)
@@ -577,10 +578,6 @@ def rerun_command(args: argparse.Namespace) -> str:
     return shlex.join(parts)
 
 
-_CC_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-_AGY_ID = re.compile(r"agy-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-
-
 # @beacon[
 #   id=oc-launch@launched_by,
 #   slice_labels=opc-claude-seats,
@@ -597,12 +594,12 @@ def launched_by(environ: dict | None = None) -> str | None:
     aid = str(env.get("AGY_CONTEXT_EXECUTION_ID") or "")
     sid = str(env.get("OPENCODE_SESSION_ID") or "")
     candidates: dict[str, str] = {}
-    if _CC_ID.fullmatch(eid):
-        candidates["claude"] = eid
-    if _AGY_ID.fullmatch(aid):
-        candidates["antigravity"] = aid
-    if sid.startswith("ses_"):
-        candidates["opencode"] = sid
+    for iid in (eid, aid, sid):
+        try:
+            ref = session_ids.parse_session_id(iid, allow_subagent=False, min_opencode_len=1)
+        except ValueError:
+            continue
+        candidates[ref.backend] = ref.canonical_id
     if not candidates:
         return None
     if len(candidates) > 1:
@@ -890,24 +887,48 @@ def _retarget_handoff(program: str, successor_n: int, *, store=None) -> dict | N
         return None
 
 
+def _birth_sensitivity() -> str:
+    """company_restricted when the no-Chinese rule is requested; else standard (a birth with no parent program)."""
+    try:
+        import oc_view_research
+        return "company_restricted" if oc_view_research.no_chinese_requested() else "standard"
+    except Exception:  # noqa: BLE001 — an unreadable decision seeds standard; every reader stays fail-closed
+        return "standard"
+
+
 # @beacon[
-#   id=oc-launch@seed_program_policy,
+#   id=oc-launch@seed_program_birth,
 #   slice_labels=opc-program-core,opc-room-api,
 #   kind=ast,
-#   comment=Seed a launched or adopted root's authoritative policy into the engine through Meta's sole policy writer, so Room.policy answers before the keeper's next pass; an unreadable engine is one warning on stderr, never a failed launch.,
+#   comment=W6-Engine-Typed synchronous birth seed for a launched or adopted root: durable meta_program_truth (kind and sensitivity, never downgrading an existing restriction) plus the typed policy authority prog_records(kind='program_config') resolved by policy.resolve_policy_docs; an unreadable engine is one warning on stderr, never a failed launch and never a bind unsaid.,
 # ]
-def seed_program_policy(program: str, *, kind: str, root_note: str) -> None:
-    """Cache this root's policy now (SQLite only; no Workflowy write); a failure never unsets the bind."""
+def seed_program_birth(program: str, *, kind: str | None = None, root_note: str | None = None,
+                       sensitivity_class: str | None = None) -> None:
+    """Seed this root's typed birth now (SQLite only; no Workflowy write); a failure never unsets the bind."""
     try:
-        from engine.meta import Meta
+        from engine.meta import Meta, policy as meta_policy
+        from engine.prog import ProgRecords
         from engine.store import Store
         store = Store.open()
         try:
-            Meta(store).seed_program_policy(program, kind=kind, root_note=root_note)
+            ProgRecords.ensure(store)
+            if kind is not None and root_note is not None:
+                resolved = meta_policy.resolve_policy_docs(program_handle=program, root_note=root_note,
+                                                           kind_hint=kind)
+                if resolved.get("policy_coverage") == "ok" and isinstance(resolved.get("policy"), dict):
+                    ProgRecords(store).set_program_config(
+                        program, kind=resolved.get("kind") or kind,
+                        stage_config_handle=resolved.get("stage_config_handle"),
+                        policy_source=resolved.get("policy_source") or "quick_policy",
+                        policy=resolved["policy"],
+                        superseded_root_policy=int(bool(resolved.get("superseded_root_policy"))))
+            fields = {key: value for key, value in (("kind", kind), ("sensitivity_class", sensitivity_class))
+                      if value is not None}
+            Meta(store).set_program_meta(program, **fields)
         finally:
             store.close()
-    except Exception as error:  # noqa: BLE001 — the Conductor is already bound; the policy row is bookkeeping
-        print(f"⚠️ {program}: the program policy row was not seeded "
+    except Exception as error:  # noqa: BLE001 — the Conductor is already bound; the typed birth is bookkeeping
+        print(f"⚠️ {program}: the typed program birth was not seeded "
               f"({' '.join(str(error).split())[:160]}); the launch stands", file=sys.stderr)
 
 
@@ -1696,8 +1717,11 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             except Exception as error:  # noqa: BLE001 — the bind is committed; the keeper retries the stub
                 print(f"⚠️ the superseded root policy stub waits for the keeper: {transport_problem(error)}")
         elif args.seeded and pdata.get("policy_source") != "stage_config":
-            seed_program_policy(f'[ap:{core.upper()}]', kind="quick" if is_quick else "full",
-                                root_note=root_note)
+            _sensitivity = _birth_sensitivity()
+            seed_program_birth(f'[ap:{core.upper()}]', kind="quick" if is_quick else "full",
+                               root_note=root_note,
+                               sensitivity_class=(_sensitivity if _sensitivity == "company_restricted"
+                                                  else None))
         from oc_allocator_queue import event
         await event(f'[ap:{core.upper()}]', args, words=short, ensure=not is_quick,
                     resume=args.resume and not args.self_resume)

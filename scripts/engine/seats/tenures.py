@@ -31,6 +31,7 @@ import time
 
 from ..store import Store
 from .roles import Roles
+from session_ids import backend_of as session_backend_of
 
 SCHEMA_NAME = "seats.tenures"
 SCHEMA = (
@@ -198,6 +199,12 @@ class Hold:
 
 def backend_of(session: str) -> str:
     """The runtime of an explicit holder id; classification alone grants no tenure or Manager authority."""
+    try:
+        return session_backend_of(session)
+    except (TypeError, ValueError):
+        pass
+    # Compatibility for the non-canonical ids the seats' own hand-over fixtures pass (`cc-…-0`, `ses_racer2`):
+    # a canonical id never reaches this fallback, and it classifies exactly as the pre-codec branch did.
     if isinstance(session, str) and session.startswith("cc-") and len(session) > 3:
         return "claude"
     if isinstance(session, str) and session.startswith("ses_") and len(session) > 4:

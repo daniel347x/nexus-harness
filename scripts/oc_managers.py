@@ -53,8 +53,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (  # noqa: E402
     CONFIG_SOURCE, MANAGER_SESSIONS_DOCK, SUB_SESSIONS_CONTAINER, WorkflowyHTTP, cached_children,
-    newest_session_row, normalize_session_id, parse_session_id, sub_session_pages,
+    newest_session_row, parse_session_id, sub_session_pages,
 )
+import anchor_ids  # noqa: E402  — the one AP codec
+from manager_session_ids import format_short_stamp, parse_manager_session  # noqa: E402
 
 OC_SH = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh"
 REPO = Path(__file__).resolve().parent.parent
@@ -72,7 +74,7 @@ UNREACHED_MANAGER = "nothing was sent: keep the message, say it in your own chat
 def norm(raw) -> str | None:
     """'260' · '258-a' (zero-padded, as the stamps are), or None for anything that is not a Manager-Session number."""
     try:
-        return normalize_session_id(raw)
+        return format_short_stamp(parse_manager_session(raw, allow_bare=True))
     except ValueError:
         return None
 
@@ -358,8 +360,16 @@ def short_id(cid: str) -> str:
 
 def _ap(handle) -> str | None:
     """'[ap:X]' for an AP handle or a bare AP core; None for anything else (a UUID, nothing)."""
-    m = re.fullmatch(r"\s*(?:\[ap:)?([A-Z0-9]{4,})\]?\s*", str(handle or ""))
-    return f"[ap:{m.group(1)}]" if m else None
+    text = str(handle or "").strip()
+    if text.startswith("["):
+        text = text[1:]
+    if text.endswith("]"):
+        text = text[:-1]
+    if text[:3].lower() == "ap:":
+        text = text[3:].strip()
+    if len(text) >= 4 and text.isascii() and text.isalnum() and text.isupper():
+        return anchor_ids.canonical_ap(text)
+    return None
 
 
 def kind_of(who: dict | None) -> str:

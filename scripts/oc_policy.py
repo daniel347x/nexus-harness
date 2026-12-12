@@ -6,19 +6,24 @@ separate ``StageConfiguration``:
 * ``adopt_stage_configuration`` — the explicit ``oc.sh room policy set`` command;
 * ``cleanup_superseded_root_stub`` — the shared, idempotent removal of an obsolete root ``policy:`` fence.
 
-Nothing here names a ``meta_*`` table or opens a SQLite transaction: the cache is written only through
-``Meta.upsert_program_policy``.  The pure resolution and the exact edit calculation live in
+Nothing here names a ``meta_*`` table: the policy authority is ``prog_records(kind='program_config')``, written
+through ``ProgRecords.set_program_config`` (SQLite FIRST, under ``oc_seal.program_lock``), and Workflowy holds only the
+one-way mirror the same call then refreshes.  The pure resolution and the exact edit calculation live in
 ``engine.meta.policy``; this module is the transport layer around them.
 """
 from __future__ import annotations
 
 import json
 import re
-import time
 
-from engine.meta import Meta, rules
 from engine.meta import policy as authority
+from engine.meta import rules
+from engine.prog.store import (EngineTypedNotMigrated, ProgRecords, pause_source_sha256,
+                               policy_source_sha256)
 from engine.room import Room
+from oc_records_check import MirrorDriftConflict
+
+import oc_seal
 
 
 def _canonical(value) -> str | None:
@@ -28,6 +33,15 @@ def _canonical(value) -> str | None:
 def _core(value) -> str | None:
     found = _canonical(value)
     return found[4:-1] if found else None
+
+
+def _state_configuration(state_note: str | None) -> str | None:
+    """The StageConfiguration handle a ConductorState note's own mapping names, canonical or None."""
+    from engine.meta.policy import _extract_block_status
+    status, parsed = _extract_block_status(state_note or "", "conductor_state")
+    if status == "ok" and isinstance(parsed, dict) and isinstance(parsed.get("conductor_state"), dict):
+        return _canonical(parsed["conductor_state"].get("stage_configuration"))
+    return None
 
 
 async def _note(wf, handle: str) -> str:
@@ -124,7 +138,7 @@ async def cleanup_superseded_root_stub(wf, program: str, stage_config_handle: st
 #   id=oc-policy@adopt_stage_configuration,
 #   slice_labels=opc-program-core,opc-room-api,
 #   kind=ast,
-#   comment=The hold-fenced explicit policy adoption: refuse a quick program, a self-handle, or any non-stage_config resolution with zero writes, validate the live StageConfiguration, set ConductorState.stage_configuration, cache the resolved policy through Meta.upsert_program_policy, then remove only the superseded root stub; never opens a meta table or falls back to the historical seed pointer.,
+#   comment=The hold-fenced explicit policy adoption, all live Workflowy reads and writes under oc_seal.program_lock: refuse a quick program, a self-handle, an unmigrated store (EngineTypedNotMigrated) or any non-stage_config resolution with zero writes; while engine_typed_verified_at is NULL refuse fail-closed (MirrorDriftConflict) when the live external policy or pause digest drifted from the cutover baseline; commit ProgRecords.set_program_config FIRST, then rewrite only the ConductorState pointer, the optional state pointer and the superseded root stub one-way, recording the mirror digest -- never a SQLite rollback on a mirror failure and never a Workflowy-authority fallback.,
 # ]
 async def adopt_stage_configuration(store, wf, program: str, stage_config_handle: str, *,
                                     caller: str | None = None) -> dict:
@@ -145,51 +159,99 @@ async def adopt_stage_configuration(store, wf, program: str, stage_config_handle
         refusal = (held.get("data") or {}).get("refusal") or (held.get("error") or {}).get("message")
         raise PermissionError(f"the caller does not hold program {program}: {refusal or 'refused'}")
 
-    root_note = await _note(wf, program)
-    if authority.resolve_policy_docs(program_handle=program, root_note=root_note).get("kind") == "quick":
-        raise RuntimeError(f"{program} is a quick program: it has no separate StageConfiguration policy")
-    state_handle, pinned = await _state_handle(wf, program, root_note)
-    if not state_handle:
-        raise RuntimeError(f"program {program} has no single ConductorState")
-    state_note = await _note(wf, state_handle)
+    prog = ProgRecords(store)
+    async with oc_seal.program_lock(_core(program), oc_seal.LOCK_SECONDS):
+        ProgRecords.ensure(store)
+        if ProgRecords.engine_typed_migrated_at(store) is None:
+            raise EngineTypedNotMigrated(
+                "engine_typed cutover pending (prog_meta['engine_typed_migrated_at'] unset); nothing written")
 
-    try:
-        config_note = await _note(wf, config)
-    except Exception as error:  # noqa: BLE001 — a missing/unreadable authority is a refusal, never a fallback
-        raise RuntimeError(f"StageConfiguration {config} could not be read: {error}") from error
-    resolved = authority.resolve_policy_docs(
-        program_handle=program, root_note=root_note,
-        conductor_state_doc={"stage_configuration": config}, stage_config_handle=config,
-        stage_config_note=config_note)
-    if resolved.get("policy_coverage") != "ok":
-        raise RuntimeError(resolved.get("policy_last_error") or
-                           f"StageConfiguration {config} is not authoritative")
-    if resolved.get("kind") == "quick":
-        raise RuntimeError(f"{program} is a quick program: it has no separate StageConfiguration policy")
-    if _core(config) != _core(program) and resolved.get("policy_source") != "stage_config":
-        raise RuntimeError(f"StageConfiguration {config} did not resolve as the program's stage_config source")
+        root_note = await _note(wf, program)
+        if authority.resolve_policy_docs(program_handle=program, root_note=root_note).get("kind") == "quick":
+            raise RuntimeError(f"{program} is a quick program: it has no separate StageConfiguration policy")
+        state_handle, pinned = await _state_handle(wf, program, root_note)
+        if not state_handle:
+            raise RuntimeError(f"program {program} has no single ConductorState")
+        state_note = await _note(wf, state_handle)
+        try:
+            config_note = await _note(wf, config)
+        except Exception as error:  # noqa: BLE001 — a missing/unreadable authority is a refusal, never a fallback
+            raise RuntimeError(f"StageConfiguration {config} could not be read: {error}") from error
+        resolved = authority.resolve_policy_docs(
+            program_handle=program, root_note=root_note,
+            conductor_state_doc={"stage_configuration": config}, stage_config_handle=config,
+            stage_config_note=config_note)
+        if resolved.get("policy_coverage") != "ok":
+            raise RuntimeError(resolved.get("policy_last_error") or
+                               f"StageConfiguration {config} is not authoritative")
+        if resolved.get("kind") == "quick":
+            raise RuntimeError(f"{program} is a quick program: it has no separate StageConfiguration policy")
+        if _core(config) != _core(program) and resolved.get("policy_source") != "stage_config":
+            raise RuntimeError(f"StageConfiguration {config} did not resolve as the program's stage_config source")
 
-    edit = _stage_configuration_edit(state_note, config)
-    if edit is not None:
-        old, new = edit
-        if old:
-            await _edit(wf, state_handle, old, new)
-        else:   # no stage_configuration line yet: insert it inside the conductor_state mapping
-            anchor = next((line for line in state_note.splitlines(keepends=True)
-                           if re.match(r"^conductor_state\s*:\s*$", line.rstrip("\r\n"))), None)
-            if anchor is None:
-                raise RuntimeError(f"ConductorState {state_handle} has no conductor_state mapping")
-            await _edit(wf, state_handle, anchor, anchor + new)
-    if not pinned:
-        from oc_registry import _state_edit
+        # The external digests the cutover baseline pinned, from the ALREADY-READ live notes.
+        existing_sc = _state_configuration(state_note)
+        if existing_sc == config:
+            existing_sc_note = config_note
+        elif existing_sc:
+            existing_sc_note = await _note(wf, existing_sc)
+        else:
+            existing_sc_note = None
+        live_policy_sha = policy_source_sha256(root_note, state_note, existing_sc, existing_sc_note)
+        live_pause_sha = pause_source_sha256(root_note)
+        verified_at = ProgRecords.engine_typed_verified_at(store)
+        cutover = ProgRecords.cutover_digests(store).get(program) or {}
+        if verified_at is None and (
+                ("policy_sha256" in cutover and live_policy_sha != cutover["policy_sha256"])
+                or ("pause_sha256" in cutover and live_pause_sha != cutover["pause_sha256"])):
+            raise MirrorDriftConflict(
+                f"{program}'s external Workflowy policy or pause record drifted from the typed cutover baseline "
+                "before --verify; run `oc.sh room typed-migrate --verify` / `--adopt-late-external`. Nothing written.")
 
-        pointer = _state_edit(root_note, state_handle)
-        if pointer is not None:
-            await _edit(wf, program, *pointer)
+        # SQLite FIRST: the one authority commits before any Workflowy edit.
+        saved = prog.set_program_config(
+            program, kind=resolved["kind"], stage_config_handle=config,
+            policy_source=resolved["policy_source"], policy=resolved["policy"],
+            superseded_root_policy=int(resolved.get("superseded_root_policy") or 0))
 
-    Meta(store).upsert_program_policy(program, resolved=resolved, superseded_root_policy=0,
-                                      now=time.time())
-    cleanup = await cleanup_superseded_root_stub(wf, program, config, stage_config_note=config_note)
-    return {"program": program, "stage_config_handle": config,
-            "policy_source": resolved.get("policy_source"),
-            "policy": resolved.get("policy"), "cleanup": cleanup}
+        cleanup: dict = {"program": program, "changed": False, "reason": "mirror_skipped"}
+        mirror_warning = None
+        last_sha = ProgRecords.mirror_digest(store, program, "program_config")
+        if verified_at is not None and last_sha is not None and live_policy_sha != last_sha:
+            mirror_warning = ("MirrorDriftConflict: Workflowy policy sources diverged from the last mirrored "
+                              "digest; SQLite truth kept and the external witness preserved")
+        else:
+            try:
+                new_state_note = state_note
+                edit = _stage_configuration_edit(state_note, config)
+                if edit is not None:
+                    old, new = edit
+                    if old:
+                        await _edit(wf, state_handle, old, new)
+                        new_state_note = state_note.replace(old, new, 1)
+                    else:   # no stage_configuration line yet: insert it inside the conductor_state mapping
+                        anchor = next((line for line in state_note.splitlines(keepends=True)
+                                       if re.match(r"^conductor_state\s*:\s*$", line.rstrip("\r\n"))), None)
+                        if anchor is None:
+                            raise RuntimeError(f"ConductorState {state_handle} has no conductor_state mapping")
+                        await _edit(wf, state_handle, anchor, anchor + new)
+                        new_state_note = state_note.replace(anchor, anchor + new, 1)
+                if not pinned:
+                    from oc_registry import _state_edit
+                    pointer = _state_edit(root_note, state_handle)
+                    if pointer is not None:
+                        await _edit(wf, program, *pointer)
+                cleanup = await cleanup_superseded_root_stub(wf, program, config, stage_config_note=config_note)
+                try:
+                    mirror_sha = policy_source_sha256(await _note(wf, program), await _note(wf, state_handle),
+                                                      config, config_note)
+                except Exception:  # noqa: BLE001 — a read-back failure never invents a digest
+                    mirror_sha = policy_source_sha256(root_note, new_state_note, config, config_note)
+                prog.set_mirror_digest(program, "program_config", mirror_sha)
+            except Exception as error:  # noqa: BLE001 — FM-3: SQLite truth stands, the external witness is kept
+                mirror_warning = (f"SQLite policy committed; Workflowy mirror failed: "
+                                  f"{type(error).__name__}: {' '.join(str(error).split())[:200]}")
+        return {"program": program, "stage_config_handle": config,
+                "policy_source": saved.body["policy_source"], "policy": saved.body["policy"],
+                "version": saved.version, "cleanup": cleanup,
+                **({"mirror_warning": mirror_warning} if mirror_warning else {})}

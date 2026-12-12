@@ -17,11 +17,15 @@ import re
 import sqlite3
 import time
 from typing import Sequence
+import uuid
 
 from proc_witness import boot_id, witness_matches
 import session_card
+import session_ids
+from anchor_ids import ap_core
 from .meta import (Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, _SEALS_FAILED, calling_session, index,
-                   program_data, rules, semantic_coverage_fingerprint)
+                   program_data, records as record_kinds, rules, semantic_coverage_fingerprint,
+                   sensitivity_program)
 from .meta import closes as close_state
 from .meta.holds import decider as make_decider, is_decider
 from .meta.views import coverage_entry, coverage_state, format_coverage
@@ -66,6 +70,21 @@ SESSION_EVENT_KINDS: tuple[str, ...] = (
     "session.changed",
     "tenure.changed",
     "program.changed",
+)
+
+
+# H19 P5: Room's closed machine vocabularies. An error code, a hold refusal and a policy error are one of these
+# codes on every failure path; the answer's display prose is never the machine identity.
+ROOM_ERROR_CODES: tuple[str, ...] = (
+    "invalid_argument", "not_found", "unknown_coverage", "copy_unavailable", "operation_failed",
+    "mark_migration_pending", "mail_not_live", "conflict", "unauthorized", "invalid_transition",
+)
+HOLD_REFUSAL_CODES: tuple[str, ...] = (
+    "unknown_coverage", "sealed", "retired", "not_live", "unheld", "not_holder",
+)
+POLICY_ERROR_CODES: tuple[str, ...] = (
+    "not_indexed", "workflowy_unreadable", "stage_config_missing", "stage_config_unparseable",
+    "root_policy_unparseable", "stale_workflowy_unreadable",
 )
 
 
@@ -144,10 +163,16 @@ def _handle(value):
 
 
 def _sid(value):
+    """One prefixed runtime session id (H19 P5): the shared codec canonicalizes a real id; a synthetic prefixed
+    fixture id it refuses is kept, while a bare UUID or an unknown prefix is refused."""
     text = str(value or "").removeprefix("session:")
-    if not text.startswith(("cc-", "ses_", "agy-")) or text in ("cc-", "ses_", "agy-"):
-        raise ValueError("expected a prefixed session ID")
-    return text
+    try:
+        return session_ids.parse_session_id(text, min_opencode_len=1).canonical_id
+    except ValueError:
+        if not any(text.startswith(prefix) and len(text) > len(prefix)
+                   for prefix in session_ids.PREFIX_TO_BACKEND):
+            raise ValueError("expected a prefixed session ID") from None
+        return text
 
 
 def _cursor(kind, value):
@@ -259,7 +284,15 @@ def _session_data(view):
             "display": dict(view.display) if isinstance(view.display, dict) else None,
             "prompt_drift": list(view.prompt_drift) if isinstance(view.prompt_drift, (list, tuple)) else None,
             "context": copy.deepcopy(view.context) if isinstance(view.context, dict) else None,
-            "fork_at": getattr(view, "fork_at", None)}
+            "fork_at": getattr(view, "fork_at", None),
+            # W6-Engine-Typed (§6.3): the seven typed session columns every reader projects
+            "has_card1": int(getattr(view, "has_card1", 0) or 0),
+            "job_root_ap": getattr(view, "job_root_ap", None),
+            "worktree_path": getattr(view, "worktree_path", None),
+            "repo_root": getattr(view, "repo_root", None),
+            "seat_role_id": getattr(view, "seat_role_id", None),
+            "record_dock_uuid": getattr(view, "record_dock_uuid", None),
+            "assignment_purpose": getattr(view, "assignment_purpose", None)}
 
 
 def _program_data(view):
@@ -274,6 +307,21 @@ def _program_data(view):
     data = program_data(view)
     data.pop("scheduled_wait", None)
     return data
+
+
+def _program_typed_data(view) -> dict:
+    """W6-Engine-Typed (§6.2): the eight typed program columns and the typed policy body, detail answers only.
+
+    ``Room.programs`` listing rows keep their exact W4-E key set (a materialized summary is not the detail answer);
+    ``Room.program(P)`` adds these beside its canonical projection.
+    """
+    return {"sensitivity_class": getattr(view, "sensitivity_class", "standard") or "standard",
+            "job_ap": getattr(view, "job_ap", None), "card_node_uuid": getattr(view, "card_node_uuid", None),
+            "working_notes_uuid": getattr(view, "working_notes_uuid", None),
+            "skyview_ap": getattr(view, "skyview_ap", None), "brief_ap": getattr(view, "brief_ap", None),
+            "project_map_ap": getattr(view, "project_map_ap", None),
+            "source_commit": getattr(view, "source_commit", None),
+            "config": copy.deepcopy(getattr(view, "config", None))}
 
 
 def _policy_record(row: dict) -> dict:
@@ -296,7 +344,32 @@ def _policy_data(program: str, record: dict, *, status: str, coverage: dict) -> 
             "superseded_root_policy_present": bool(record.get("superseded_root_policy")),
             "policy_revision": record.get("policy_revision"), "policy_as_of": record.get("policy_as_of"),
             "policy_coverage": record.get("policy_coverage"), "policy_last_error": error,
+            "policy_error_code": (cov if (cov := record.get("policy_coverage")) in POLICY_ERROR_CODES else None),
             "observation": {"status": status, "as_of": record.get("policy_as_of"), "coverage": coverage}}
+
+# W6-Engine-Typed: the handle shapes a company-facing question may carry (`[ap:CORE]`, a bare 6-char core, a 36-char
+# UUID or an 8–32 hex root_id prefix). Every other string — a directory slug, prose — names no program and is ignored.
+# The shapes are read through the shared codecs and the stdlib's own UUID parser, never a local id regex (H19, C23).
+_HEX = frozenset("0123456789abcdef")
+
+
+def _sensitivity_kind(token: str) -> str | None:
+    """One token's handle shape (``ap`` · ``uuid`` · ``prefix`` · ``core``), or None for a non-handle."""
+    if token[:4].lower() == "[ap:" and token.endswith("]") and ap_core(token) == token[4:-1].upper():
+        return "ap"
+    if len(token) == 36 and token[8] == token[13] == token[18] == token[23] == "-":
+        try:
+            uuid.UUID(token)
+        except ValueError:
+            pass
+        else:
+            return "uuid"
+    if 8 <= len(token) <= 32 and all(character in _HEX for character in token.lower()):
+        return "prefix"
+    if len(token) == 6 and token.isascii() and token.isalnum():
+        return "core"
+    return None
+
 
 # ----------------------------------------------------------------------------- Boom read facade (W4-C §5.4)
 
@@ -456,7 +529,7 @@ def _read_permanent_questions(program_uuid: str) -> list[dict]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,opc-data-questions,opc-mail,
 #   kind=ast,
-#   comment=Canonical read-only Room questions over Meta facts, the seats_tenures tenure authority, SQLite allocator policy and the prog_boom_* Boom facade (resolve_boom_program, boom, boom_run, boom_runs; strictly Store.read_snapshot, retry eligibility and owner/waiter witnesses projected, boom_migration_pending before migrated_v2_at) and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; Room.changes is the one change feed App followers page; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting, inherited_reviews, open_decisions and resume_owed. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists. The docket questions (decisions, decision, cards) read the decision facts and Desk cards fail-closed with zero writes: a store without the docket's or Desk's tables answers unknown coverage and never admits a schema.,
+#   comment=Canonical read-only Room questions over Meta facts, the seats_tenures tenure authority, SQLite allocator policy and the prog_boom_* Boom facade (resolve_boom_program, boom, boom_run, boom_runs; strictly Store.read_snapshot, retry eligibility and owner/waiter witnesses projected, boom_migration_pending before migrated_v2_at) and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; Room.changes is the one change feed App followers page; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id and the resolver's reason_code, and Store.reader never migrates. H19 P5: every failure carries one closed code from ROOM_ERROR_CODES (an unregistered error code is refused), Room.holds answers a closed refusal_code from HOLD_REFUSAL_CODES, and Room.policy exposes policy_error_code from POLICY_ERROR_CODES. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting, inherited_reviews, open_decisions and resume_owed. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists. The docket questions (decisions, decision, cards) read the decision facts and Desk cards fail-closed with zero writes: a store without the docket's or Desk's tables answers unknown coverage and never admits a schema.,
 
 # ]
 class Room:
@@ -550,7 +623,8 @@ class Room:
             answer = command.door.hold_session(sid, ref=ref, hold_class=hold_class, expiry=expiry, decider=told)
             command.meta.record_hold_command(sid, ref=ref, action="hold", answer=answer, decider=told)
             return command._answer(data=answer, error=None if answer.get("ok", True) else
-                                   (answer.get("code") or "operation_failed", str(answer.get("error"))))
+                                   (answer.get("code") if answer.get("code") in ROOM_ERROR_CODES
+                                    else "operation_failed", str(answer.get("error"))))
 
     # @beacon[
     #   id=engine-room@Room.release_hold,
@@ -565,7 +639,8 @@ class Room:
             answer = command.door.release_session_hold(sid, ref=ref, decider=told)
             command.meta.record_hold_command(sid, ref=ref, action="release", answer=answer, decider=told)
             return command._answer(data=answer, error=None if answer.get("ok", True) else
-                                   (answer.get("code") or "operation_failed", str(answer.get("error"))))
+                                   (answer.get("code") if answer.get("code") in ROOM_ERROR_CODES
+                                    else "operation_failed", str(answer.get("error"))))
 
     def _answer(self, *, data=None, items=None, coverage=None, stale=(), more=False, cursor=None, error=None):
         raw = self.meta._coverage() if coverage is None else coverage
@@ -587,6 +662,8 @@ class Room:
                     isinstance(entry, dict) and entry.get("incomplete")):
                 reasons.append(f"{source}: {format_coverage(entry)}")
         code, message = error if error else (None, None)
+        if code is not None and code not in ROOM_ERROR_CODES:
+            raise ValueError(f"unregistered Room error code: {code!r}")
         return {"ok": code in (None, "unknown_coverage"), "as_of": float(self.clock()), "coverage": cov,
                 "stale": list(dict.fromkeys(reasons)), "data": data, "items": items, "has_more": bool(more),
                 "next_cursor": cursor, "error": {"code": code, "message": message} if code else None}
@@ -703,6 +780,7 @@ class Room:
                     "session": held["session"] if held else None, "state": state or "unknown",
                     "phase": ph or "unknown", "role": role, "program": None, "socket": None,
                     "leg_id": None,
+                    "reason_code": "holder_unknown" if status == "unknown" else None if held else "unheld",
                     "redirect": f"{address} → role:{role}" if low == "manager" else None,
                     "reason": "holder lifecycle is unknown" if status == "unknown" else "" if held else
                     f"nobody holds the {role}", "state_at": view.state_at if view else None,
@@ -733,6 +811,7 @@ class Room:
                 "status": resolved.status.value, "session": resolved.session, "state": state or "unknown",
                 "phase": phase or "unknown", "role": resolved.role, "program": resolved.program,
                 "socket": resolved.socket, "leg_id": resolved.leg_id,
+                "reason_code": resolved.reason_code,
                 "redirect": resolved.redirect, "reason": resolved.reason,
                 "state_at": resolved.holder_state_at, "state_source": resolved.holder_state_source,
                 "end_reason": resolved.end_reason}
@@ -769,6 +848,7 @@ class Room:
                                  sessions=sessions and (fresh or include_history or not index_only))
         reading = rules.acting_conductor(view)
         data = _program_data(view)
+        data.update(_program_typed_data(view))
         allocator = self.allocator(p)
         data.update(allocator=allocator["data"] if allocator["ok"] and not allocator["error"] else None,
                     work_facts=view.work_facts, clock_passes=view.clock_passes, records=view.records,
@@ -869,10 +949,10 @@ class Room:
     #   id=engine-room@Room.policy,
     #   slice_labels=opc-room-api,opc-program-core,opc-engine,
     #   kind=ast,
-    #   comment=The one authoritative program policy read: index-only, default cache-first with zero Workflowy HTTP on an indexed read, or explicit fresh; strictly read-only, strips allocator line caps, preserves a valid cached policy as stale across transient outages, and fails closed on an unindexed, missing or unparseable authority.,
+    #   comment=W6-Engine-Typed: the one authoritative program policy read over typed prog_records(kind='program_config') ALONE — strictly read-only with ZERO live Workflowy HTTP in every mode (default, fresh and index_only read the same typed row); fail-closed in Room's stable policy shape with policy_error_code not_indexed while prog_meta['engine_typed_migrated_at'] is unset and stage_config_missing when the migrated store holds no config row.,
     # ]
     def policy(self, program: str, *, fresh: bool = False, index_only: bool = False) -> dict:
-        """Read policy in three strictly read-only modes (cache, cold fallback, or explicit fresh)."""
+        """Read the typed policy authority; fresh/index_only stay accepted and never change the reading."""
         try:
             return self._policy(program, fresh=fresh, index_only=index_only)
         except ValueError:
@@ -884,56 +964,125 @@ class Room:
     def _policy(self, program: str, *, fresh: bool, index_only: bool) -> dict:
         _modes(fresh, index_only)
         p = _handle(program)
-        if not fresh:
-            row = index.program(self.store, p)
-            if row is not None and row.get("policy_as_of") is not None:
-                record = _policy_record(row)
-                indexed = {"index": coverage_entry("ok")}
-                if (row.get("policy_coverage") == "stale_workflowy_unreadable"
-                        and record.get("policy") is not None):
-                    return self._policy_answer(p, record, status="stale", coverage=indexed)
-                if record.get("policy") is None:
-                    reason = (record.get("policy_last_error") or record.get("policy_coverage")
-                              or "program policy is unavailable")
-                    return self._policy_answer(p, record, status="unknown", coverage=indexed, reason=reason)
-                return self._policy_answer(p, record, status="current", coverage=indexed)
-            missing = {"kind": (row or {}).get("kind"), "policy": None, "policy_coverage": "not_indexed",
-                       "policy_last_error": "program policy is not indexed", "policy_as_of": None,
-                       "stage_config_handle": None, "policy_source": None, "policy_revision": None,
-                       "superseded_root_policy": 0}
-            if index_only:
-                return self._policy_answer(p, missing, status="unknown",
-                                           coverage={"index": coverage_entry("not_indexed")},
-                                           reason="program policy is not indexed")
+        missing = {"program": p, "kind": None, "stage_config_handle": None, "policy_source": None, "policy": None,
+                   "superseded_root_policy": 0, "policy_revision": None, "policy_as_of": None}
         try:
-            record = self.meta._fresh_policy(p)
-        except Exception as error:  # noqa: BLE001 — a failed read is typed coverage, never an exception
-            record = {"program": p, "kind": None, "stage_config_handle": None, "policy_source": None,
-                      "policy": None, "superseded_root_policy": 0, "policy_revision": None,
-                      "policy_coverage": "workflowy_unreadable", "policy_as_of": None,
-                      "policy_last_error": f"{type(error).__name__}: {error}"}
-        fresh_state = "silent" if record.get("policy_coverage") == "workflowy_unreadable" else "ok"
-        if fresh:
-            coverage = {"workflowy": coverage_entry(fresh_state, why=record.get("policy_last_error"),
-                                                    fresh=True)}
-        else:
-            coverage = {"index": coverage_entry("not_indexed"),
-                        "workflowy": coverage_entry(fresh_state, why=record.get("policy_last_error"),
-                                                    fresh=True)}
-        if record.get("policy") is None:
-            reason = (record.get("policy_last_error") or record.get("policy_coverage")
-                      or "program policy is unavailable")
-            return self._policy_answer(p, record, status="unknown", coverage=coverage, reason=reason)
-        return self._policy_answer(p, record, status="current", coverage=coverage)
+            migrated = ProgRecords.engine_typed_migrated_at(self.store)
+            record = ProgRecords.program_config(self.store, p) if migrated is not None else None
+        except (sqlite3.Error, StoreError) as error:
+            return self._typed_policy_answer(
+                {**missing, "policy_coverage": "workflowy_unreadable",
+                 "policy_last_error": f"{type(error).__name__}: {error}"},
+                status="unknown", coverage={"index": coverage_entry("silent")}, reason=str(error))
+        if migrated is None:
+            return self._typed_policy_answer(
+                {**missing, "policy_coverage": "not_indexed", "policy_last_error": "engine_typed migration pending"},
+                status="unknown", coverage={"index": coverage_entry("not_indexed")},
+                reason="engine_typed migration pending")
+        if record is None:
+            return self._typed_policy_answer(
+                {**missing, "policy_coverage": "stage_config_missing",
+                 "policy_last_error": "stage configuration missing"},
+                status="unknown", coverage={"index": coverage_entry("ok")},
+                reason="stage configuration missing")
+        return self._typed_policy_answer(
+            {**record.body, "program": p, "policy_coverage": "ok", "policy_last_error": None,
+             "policy_as_of": record.updated_at, "version": record.version},
+            status="current", coverage={"index": coverage_entry("ok")})
 
-    def _policy_answer(self, program: str, record: dict, *, status: str, coverage: dict,
-                       reason: str | None = None) -> dict:
-        data = _policy_data(program, record, status=status, coverage=coverage)
+    def _typed_policy_answer(self, record: dict, *, status: str, coverage: dict,
+                             reason: str | None = None) -> dict:
+        """Room.policy's stable data shape over the one typed authority (or its fail-closed absence)."""
+        data = {"program": (record.get("program") or ""), "kind": record.get("kind"),
+                "stage_config_handle": record.get("stage_config_handle"),
+                "policy_source": record.get("policy_source"),
+                "policy": copy.deepcopy(record.get("policy")),
+                "policy_revision": record.get("policy_revision"),
+                "superseded_root_policy": int(bool(record.get("superseded_root_policy"))),
+                "policy_error_code": (code if (code := record.get("policy_coverage")) in POLICY_ERROR_CODES else None),
+                "observation": {"status": status, "source": "prog_records" if status == "current" else "none",
+                                "version": record.get("version"),
+                                "as_of": record.get("policy_as_of") or record.get("updated_at"),
+                                "coverage": coverage}}
         stale = [reason] if status == "unknown" and reason else []
-        answer = self._answer(data=data, coverage=data["observation"]["coverage"], stale=stale,
+        answer = self._answer(data=data, coverage=coverage, stale=stale,
                               error=("unknown_coverage", reason) if status == "unknown" else None)
         answer["ok"] = status in ("current", "stale") and record.get("policy") is not None
         return answer
+
+    # @beacon[
+    #   id=engine-room@program_sensitivity,
+    #   slice_labels=opc-room-api,opc-program-core,opc-engine,
+    #   kind=ast,
+    #   comment=W6-Engine-Typed fail-closed company-facing answer over the DURABLE meta_program_truth (never a projected default): empty/None handles answer False without a read; a handle-shaped token ([ap:CORE], 6-char core, UUID, 8–32 hex root_id prefix) resolves exactly or by ONE prefix, else through a durable record kind or a leg's program; an unmigrated gate, an ambiguous prefix, a known indexed program without truth and (under the default strict_program=True) any unresolved handle are typed unknown_coverage errors, and only a distinct non-program target may opt out with strict_program=False.,
+    # ]
+    def program_sensitivity(self, *handles: str, strict_program: bool = True) -> dict:
+        """Whether any of these handles names a company-facing program; strictly read-only over durable truth."""
+        tokens = [(str(handle).strip(),) for handle in handles if handle is not None and str(handle).strip()]
+        shaped = [(token, kind) for (token,) in tokens if (kind := _sensitivity_kind(token)) is not None]
+        empty = {"company_facing": False, "sensitivity_class": "standard", "matched": []}
+        if not shaped:
+            return self._answer(data=dict(empty))
+        failed = {"company_facing": None, "sensitivity_class": None, "matched": []}
+        try:
+            migrated = ProgRecords.engine_typed_migrated_at(self.store)
+        except (sqlite3.Error, StoreError) as error:
+            return self._answer(data=dict(failed),
+                                error=("unknown_coverage", f"engine_typed migration pending: {error}"))
+        if migrated is None:
+            return self._answer(data=dict(failed), error=("unknown_coverage", "engine_typed migration pending"))
+        matched: list[str] = []
+        for token, kind in shaped:
+            try:
+                state, program = sensitivity_program(self.store, token, kind)
+            except (sqlite3.Error, StoreError) as error:
+                return self._answer(data=dict(failed), error=("unknown_coverage", str(error)))
+            if state == "ambiguous":
+                return self._answer(data=dict(failed),
+                                    error=("unknown_coverage", f"ambiguous UUID prefix: {token}"))
+            if state == "unseeded":
+                return self._answer(data=dict(failed), error=(
+                    "unknown_coverage", f"unknown or unseeded program handle: {token}"))
+            if state == "unknown":
+                if strict_program:
+                    return self._answer(data=dict(failed), error=(
+                        "unknown_coverage", f"unknown or unseeded program handle: {token}"))
+                continue
+            if program not in matched:
+                matched.append(program)
+        restricted = []
+        for program in matched:
+            truth = record_kinds.program_truth(self.store, program) or {}
+            if truth.get("sensitivity_class") == "company_restricted":
+                restricted.append(program)
+        data = {"company_facing": bool(restricted),
+                "sensitivity_class": "company_restricted" if restricted else "standard",
+                "matched": matched}
+        return self._answer(data=data)
+
+    # @beacon[
+    #   id=engine-room@leg,
+    #   slice_labels=opc-room-api,opc-program-core,
+    #   kind=ast,
+    #   comment=W6-Engine-Typed one socket's landing truth: the DURABLE meta_leg_landings row (status, outcome, landing source and sequence, heading, episode ids, the reopened episode, note revision, landed time) overlaid onto the rebuildable leg projection, so a rebuild's empty index answers the same truth; not_found when neither holds the socket.,
+    # ]
+    def leg(self, socket: str) -> dict:
+        """Read one socket's durable landing truth over its index projection; never a write."""
+        canonical = index.socket_handle(socket)
+        if not canonical:
+            raise ValueError("expected a socket handle ([ap:CORE])")
+        durable = record_kinds.leg_landing(self.store, canonical)
+        projected = index.leg(self.store, canonical)
+        if durable is None and projected is None:
+            return self._answer(error=("not_found", f"no leg holds the socket {canonical}"))
+        data = {key: None for key in ("socket", "program", "status", "outcome", "landing_source", "landing_seq",
+                                      "landing_heading_line", "landing_heading_text", "human_ap",
+                                      "result_execution_id", "result_input_uuid", "reopened_from_execution_id",
+                                      "reopened_from_input_uuid", "reopened_at", "note_revision", "landed_at")}
+        data.update(projected or {})
+        data.update(durable or {})
+        data["socket"] = canonical
+        return self._answer(data=data)
 
     #   id=engine-room@Room.prog_records,
     #   slice_labels=opc-room-api,opc-engine,opc-program-core,
@@ -1646,7 +1795,8 @@ class Room:
             raise ValueError("session is required when this process names no calling session")
         sid = _sid(caller)
         data = {"ok": None, "scope": "", "role": role, "session": sid, "holder_session": None,
-                "holder_number": None, "ended_reason": None, "coverage": {}, "refusal": None}
+                "holder_number": None, "ended_reason": None, "coverage": {}, "refusal": None,
+                "refusal_code": None}
         coverage = {"store": "silent"}
         try:
             coverage = self.meta._coverage()
@@ -1669,6 +1819,15 @@ class Room:
                             ended_reason=None if hold.ok else (mine.get("ending") if mine else
                                                                "not_holder" if current else "unheld"),
                             refusal=hold.refusal)
+                if hold.ok:
+                    data["refusal_code"] = None
+                elif mine is not None and current is not None and (
+                        mine.get("session") != current.get("session") or mine.get("ending")):
+                    data["refusal_code"] = "retired"
+                elif current is not None:
+                    data["refusal_code"] = "not_holder"
+                else:
+                    data["refusal_code"] = "unheld"
             else:
                 if role != "conductor":
                     raise ValueError("program scopes check the conductor role")
@@ -1684,19 +1843,21 @@ class Room:
                     return self._holds_unknown(data, coverage, reading.why)
                 data.update(holder_session=holder.get("session") if holder else None, holder_number=number)
                 if reading.status == rules.ConductorStatus.SEALED:
-                    data.update(ok=False, ended_reason="sealed", refusal=f"Program {p} is sealed; end your turn.")
+                    data.update(ok=False, ended_reason="sealed", refusal_code="sealed",
+                                refusal=f"Program {p} is sealed; end your turn.")
                 elif holder and holder.get("session") == sid:
                     data["ok"] = True
                 elif holder and self.meta._read_seats_tenures(scope=f"program:{p}", role="conductor", session=sid):
-                    data.update(ok=False, ended_reason="handed_over",
+                    data.update(ok=False, ended_reason="handed_over", refusal_code="retired",
                                 refusal=f"You are retired: Conductor -{number:03d} holds {p}; end your turn.")
                 elif reading.status == rules.ConductorStatus.NOT_LIVE:
-                    data.update(ok=False, ended_reason="not_live",
+                    data.update(ok=False, ended_reason="not_live", refusal_code="not_live",
                                 refusal=f"Conductor authority is not live for {p} ({reading.why}); nothing changed.")
                 elif reading.status == rules.ConductorStatus.NO_ROW:
-                    data.update(ok=False, ended_reason="unheld", refusal=f"No Conductor holds {p}; nothing changed.")
+                    data.update(ok=False, ended_reason="unheld", refusal_code="unheld",
+                                refusal=f"No Conductor holds {p}; nothing changed.")
                 else:
-                    data.update(ok=False, ended_reason="not_holder",
+                    data.update(ok=False, ended_reason="not_holder", refusal_code="not_holder",
                                 refusal=f"You do not hold Conductor for {p} (Conductor -{number:03d} holds {p}); nothing changed.")
             answer = self._answer(data=data, coverage=coverage)
             data["coverage"] = dict(answer["coverage"])
@@ -1705,7 +1866,8 @@ class Room:
             return self._holds_unknown(data, {"store": "silent"}, str(error))
 
     def _holds_unknown(self, data, coverage, why):
-        data.update(ok=None, holder_session=None, holder_number=None, ended_reason=None)
+        data.update(ok=None, holder_session=None, holder_number=None, ended_reason=None,
+                    refusal_code="unknown_coverage")
         data["refusal"] = data["refusal"] or f"holder authority unknown: {why}"
         answer = self._answer(data=data, coverage=coverage, stale=[why], error=("unknown_coverage", why))
         data["coverage"] = dict(answer["coverage"])

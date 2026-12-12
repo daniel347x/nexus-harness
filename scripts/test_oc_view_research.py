@@ -800,7 +800,35 @@ def test_gathering_action_names_whole_approval_or_a_selection(tmp_path):
     assert research._gathering_action({}, {**prepared, "delta": True}, [{"kind": "ap", "locator": "[ap:X]", "status": "rendered"}]) == "delta-select"
 
 
-SAMPLE_SWARM = research.NO_CHINESE_PROGRAMS["SWSMP1"]
+SAMPLE_SWARM = "8b4e2f91-a3c7-4d62-9e51-3f7a8c2d6b44"     # Sample Swarm's root id (W6: durable truth, no dict)
+RUN_PROGRAM = "01234567-89ab-cdef-0123-456789abcdef"      # run_record's default program (see below)
+
+
+@pytest.fixture(autouse=True)
+def _typed_program_truth(_private_engine_store):
+    """W6-Engine-Typed: ``company_facing`` reads the durable ``meta_program_truth`` through Room, so this file's own
+    engine store carries the run's program, its target and Sample Swarm, and the cutover gate is stamped."""
+    from engine.meta import records
+    from engine.prog.store import ProgRecords
+    from engine.store import Store
+
+    store = Store.open()
+    try:
+        records.ensure(store)
+        ProgRecords.ensure(store)
+        owner = ProgRecords(store, clock=lambda: 1_800_000_000.0)
+        owner.mark_migrated()
+        owner.mark_engine_typed_migrated()
+        with store.write("meta") as tx:
+            for handle, core, root_id, sensitivity in (
+                    ("[ap:SWSMP1]", "SWSMP1", SAMPLE_SWARM, "company_restricted"),
+                    ("[ap:TARGET]", "TARGET", "b2c3d4e5-0000-4000-8000-0000000000ff", "standard"),
+                    ("[ap:DFLTP1]", "DFLTP1", RUN_PROGRAM, "standard")):
+                records.put_program_truth(tx, {"handle": handle, "core": core, "root_id": root_id,
+                                               "sensitivity_class": sensitivity, "kind": "full",
+                                               "updated_at": 1_800_000_000.0})
+    finally:
+        store.close()
 CHINESE_AGENTS = ("quick-glm53sub-high", "quick-glm54sub-high", "quick-glm54sub-max", "quick-glm53sub-flash-high",
                   "quick-glm53-openrouter-prime", "quick-ds41-flash", "quick-kimi31-high", "quick-kimi-k3-or")
 
@@ -818,7 +846,9 @@ def test_the_allow_list_classifies_every_registered_agent_and_sample_swarm_by_an
     assert not research.non_chinese_model(None) and not research.non_chinese_model("glm-5.3")
     for handle in ("[ap:SWSMP1]", "swsmp1", SAMPLE_SWARM[:8], SAMPLE_SWARM, SAMPLE_SWARM.upper()):
         assert research.company_facing(handle), handle
-    assert not research.company_facing("[ap:TARGET]", None, "", "782f70")
+    assert not research.company_facing("[ap:TARGET]", None, "", "not-a-handle")
+    with pytest.raises(research.SensitivityUnreadableError):        # FM-1: a handle-shaped token never reads standard
+        research.company_facing("782f70")
     monkeypatch.delenv(research.NO_CHINESE_ENV, raising=False)
     assert not research.no_chinese_requested(False) and research.no_chinese_requested(True)
     for value, wanted in (("1", True), ("yes", True), ("0", False), ("off", False), ("", False)):

@@ -10,9 +10,11 @@ What a caller learns: ``make`` · ``confirm`` · ``cancel`` · ``resume`` · ``c
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 import time
 
+import session_ids
 from ..store import Store
 
 SCHEMA_NAME = "sb.commitments"
@@ -22,12 +24,31 @@ SCHEMA = (
      "fingerprint TEXT, state TEXT NOT NULL, reason TEXT, changed_at REAL, ruling TEXT, body TEXT NOT NULL)",
      "CREATE UNIQUE INDEX sb_commitments_live ON sb_commitments(socket) WHERE state IN ('armed','held','suspended')",
      "CREATE INDEX sb_commitments_program ON sb_commitments(program, state)"),
+    # 2 · W6-Engine-Typed P6: typed seat/helper/model-pin commitment columns
+    ("ALTER TABLE sb_commitments ADD COLUMN seat_kind TEXT NULL",
+     "ALTER TABLE sb_commitments ADD COLUMN parent_seat TEXT NULL",
+     "ALTER TABLE sb_commitments ADD COLUMN model_pinned INTEGER NOT NULL DEFAULT 0 "
+     "CHECK(model_pinned IN (0, 1))",
+     "ALTER TABLE sb_commitments ADD COLUMN pinned_model TEXT NULL"),
 )
 LIVE = ("armed", "held", "suspended")
 ENDED = ("fired", "cancelled", "closed", "failed")
 STATES = LIVE + ENDED
 ENV = "OC_SB_COMMITMENT"   # set on the commitment's own start (actions.start_seat): oc_seat's guard lets it through
 _ID = re.compile(r"^(?:C-)?0*(\d+)$", re.I)
+_KINDS: frozenset[str] | None = None
+
+
+def _valid_seat_kinds() -> frozenset[str]:
+    """The closed seat kinds ``config/session_kinds.toml`` declares, read once and cached."""
+    global _KINDS
+    if _KINDS is None:
+        import tomllib
+        path = Path(__file__).resolve().parents[3] / "config" / "session_kinds.toml"
+        with path.open("rb") as stream:
+            data = tomllib.load(stream)
+        _KINDS = frozenset((data.get("kinds") or {}).keys())
+    return _KINDS
 
 
 class CommitmentError(ValueError):
@@ -88,9 +109,32 @@ def armed_on(store: Store, socket: str) -> dict | None:
 
 def make(store: Store, *, program: str, socket: str, watch: int | None, agent: str | None, command: list | None,
          made_by: str | None, rule: str = "author_to_worker", fingerprint: str | None = None, body: dict | None = None,
-         now: float | None = None) -> dict:
-    """Arm one commitment (one live per target socket: a second is refused, naming the first)."""
+         now: float | None = None, seat_kind: str | None = None, parent_seat: str | None = None,
+         model_pinned: bool | int = False, pinned_model: str | None = None) -> dict:
+    """Arm one commitment (one live per target socket: a second is refused, naming the first). The typed seat facts
+    (``seat_kind``, ``parent_seat``, ``model_pinned``, ``pinned_model``) land on their own columns, falling back to the
+    same fields in ``body`` when the caller did not name them; an unknown seat kind or an unparseable parent is
+    refused before anything is written."""
     ensure(store)
+    if isinstance(body, dict):
+        if seat_kind is None:
+            seat_kind = body.get("seat_kind")
+        if parent_seat is None:
+            parent_seat = body.get("parent_seat")
+        if not model_pinned:
+            model_pinned = body.get("model_pinned", False)
+        if pinned_model is None:
+            pinned_model = body.get("pinned_model")
+    if seat_kind is not None and seat_kind not in _valid_seat_kinds():
+        raise CommitmentError(f"unknown seat_kind {seat_kind!r}")
+    parent = None
+    if parent_seat is not None:
+        try:
+            parent = session_ids.parse_session_id(parent_seat).canonical_id
+        except (TypeError, ValueError):
+            raise CommitmentError(f"{parent_seat!r} is not a parent session id") from None
+    pinned_flag = 1 if model_pinned else 0
+    pinned_str = str(pinned_model).strip() if pinned_model else None
     now = time.time() if now is None else now
     target = core(socket)
     if not target:
@@ -101,9 +145,11 @@ def make(store: Store, *, program: str, socket: str, watch: int | None, agent: s
                               f"(oc.sh switchboard cancel {held['id']})")
     with store.write("sb") as tx:
         cid = tx.execute("INSERT INTO sb_commitments(program, rule, watch, socket, agent, command, made_by, made_at, "
-                         "fingerprint, state, changed_at, body) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                         "fingerprint, state, changed_at, body, seat_kind, parent_seat, model_pinned, pinned_model) "
+                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                          (program, rule, watch, target, agent, json.dumps(command) if command else None, made_by, now,
-                          fingerprint, "armed", now, json.dumps(body or {}, sort_keys=True))).lastrowid
+                          fingerprint, "armed", now, json.dumps(body or {}, sort_keys=True),
+                          seat_kind, parent, pinned_flag, pinned_str)).lastrowid
         tx.event("commitment.changed", at=now, program=program, subject=label(cid), state="armed", by=made_by,
                  socket=f"[ap:{target}]", rule=rule)
     return get(store, cid)

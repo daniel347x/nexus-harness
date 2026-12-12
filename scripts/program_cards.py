@@ -525,26 +525,28 @@ def _paused_reason(card, pause) -> str:
 #   id=program-cards@pauses,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Program Core's pause for each of these programs it reads paused (U03 2UPBBM §5.4, the card rule's one source of pause=): one read of its index (overview(): every program's status), then program(p).pause for the paused ones only, never a fresh read, never the root note. → {core: pause} (since, by, via, why, ref, underlying; epoch seconds); Program Core unreadable → {} (no pause shown, never a guess; a pause written since the keeper's last pass shows at its next).,
+#   comment=Program Core's pause for each of these programs it reads paused (U03 2UPBBM §5.4, the card rule's one source of pause=): one read of its index (overview(): every program's status), then program(p).pause for the paused ones only, never a fresh read, never the root note. cores=None reads every program and an optional now is accepted for a one-snapshot caller. → {core: pause} (since, by, via, why, ref, underlying; epoch seconds); Program Core unreadable → {} (no pause shown, never a guess; a pause written since the keeper's last pass shows at its next).,
 # ]
-def pauses(cores, *, meta=None) -> dict:
+def pauses(cores=None, *, meta=None, now=None) -> dict:
     """{core: Program Core's pause} for each of ``cores`` whose status Program Core's index reads ``paused`` (an
     in-force pause, with its ``underlying`` status), from ``meta`` (default: ``oc_meta.open_meta()``, the live store
-    read-only); none asked, none read. Many programs at once, as [ap:2UPBBM] §5.4 says: ``overview()`` for their
-    statuses, then ``program(p)`` for the paused. Program Core unreadable → {}."""
+    read-only). ``cores=None`` reads every program; none asked, none read. Many programs at once, as [ap:2UPBBM] §5.4
+    says: ``overview()`` for their statuses, then ``program(p)`` for the paused. Program Core unreadable → {}. ``now``
+    is accepted for a caller reading one snapshot (the typed pause/until exits are evaluated by Program Core's clock)."""
     def core(handle):
         try:
             return core_of(handle)
         except ValueError:
             return None
-    wanted = {c for c in map(core, cores or ()) if c}
-    if not wanted:
+    wanted = None if cores is None else {c for c in map(core, cores or ()) if c}
+    if cores is not None and not wanted:
         return {}
     try:
         if meta is None:
             import oc_meta
             meta = oc_meta.open_meta()
-        paused = [c.handle for c in meta.overview().programs if c.status == 'paused' and core(c.handle) in wanted]
+        paused = [c.handle for c in meta.overview().programs
+                  if c.status == 'paused' and (wanted is None or core(c.handle) in wanted)]
     except Exception:  # noqa: BLE001 — Program Core unreadable: no pause is shown, never one guessed
         return {}
     found = {}

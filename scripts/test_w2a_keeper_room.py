@@ -278,7 +278,7 @@ def test_keeper_preserves_legacy_door_intent_settlement_until_w2c(tmp_path):
             act.intend({
                 "session": ADMIN, "backend": "claude", "message_id": "11111111-2222-4333-8444-555555555555",
                 "message": "An exact legacy input", "base": "An exact legacy input", "when": "now",
-            })
+            }, owner_module="msg", intent_kind="send", target_key="legacy:pending")
         said = k._settle(time.time() + 61.0)
         assert any("legacy:pending: released" in line for line in said)
         assert store.intents_pending() == []

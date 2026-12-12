@@ -11,11 +11,35 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import json
 from typing import Any
 
 UNKNOWN = "UNKNOWN"
 INCOMPLETE = "backfill incomplete"   # display prefix for an OpenCode coverage reading whose backfill has not finished
 BACKENDS = ("claude", "opencode", "antigravity")
+# H19 P5: Meta's closed machine vocabularies. A session's end, and a view's problem, is one of these codes; the
+# English sentence beside it is display text and never a decision.
+END_REASONS: tuple[str, ...] = (
+    "fresh_socket_gone", "force_closed", "trimmed", "forgotten", "archived", "launch_failed", "no_native_id",
+)
+PROBLEM_CODES: tuple[str, ...] = (
+    "conflicting_programs", "invalid_socket_handle", "invalid_program_handle", "duplicate_session_id",
+    "missing_card", "card_unreadable", "registry_mismatch", "stale_source", "unknown_backend",
+)
+
+
+def problem_obj(code: str, detail: Any = None) -> dict[str, Any]:
+    """One closed structured problem: ``{code, detail}`` and nothing else (H19 P5).
+
+    ``code`` is one of ``PROBLEM_CODES`` (``ValueError`` otherwise); ``detail`` is an optional JSON value, held to a
+    finite ``json.dumps`` (``TypeError``/``ValueError`` from an unserializable or NaN detail). A view's English problem
+    sentence lives in ``detail['message']``; it is display text, never the machine identity.
+    """
+    if not isinstance(code, str) or code not in PROBLEM_CODES:
+        raise ValueError(f"unknown problem code: {code!r}")
+    if detail is not None:
+        json.dumps(detail, allow_nan=False)
+    return {"code": code, "detail": detail}
 
 
 def _iso_utc(ts: Any) -> str:
@@ -240,6 +264,15 @@ class SessionView:
     context: dict | None = None
     # the typed fork birth boundary Room projects from the session row (W4-E); None unless a fork stamp names it
     fork_at: float | None = None
+    # W6-Engine-Typed (§6.3): the seven typed meta_sessions columns every Room/SessionView reader projects, all with
+    # safe defaults for a row read before the cutover (0/None: no card, no job root, no location, no seat role)
+    has_card1: int = 0
+    job_root_ap: str | None = None
+    worktree_path: str | None = None
+    repo_root: str | None = None
+    seat_role_id: str | None = None
+    record_dock_uuid: str | None = None
+    assignment_purpose: str | None = None
 
 
 @dataclass(frozen=True)
@@ -320,6 +353,17 @@ class ProgramView:
         "qualifying_units": [], "latest_at": None, "active_qualifying": False, "coverage": "unknown"})
     clock_passes: dict = field(default_factory=lambda: {
         "passes": [], "latest": None, "running": None, "excluded_towers": [], "coverage": "unknown"})
+    # W6-Engine-Typed (§6.2): the eight typed meta_programs columns (durable meta_program_truth overlaid by index
+    # put_program) and the program's typed policy authority row's body, read only after the engine_typed cutover
+    sensitivity_class: str = "standard"
+    job_ap: str | None = None
+    card_node_uuid: str | None = None
+    working_notes_uuid: str | None = None
+    skyview_ap: str | None = None
+    brief_ap: str | None = None
+    project_map_ap: str | None = None
+    source_commit: str | None = None
+    config: dict | None = None
 
 
 @dataclass(frozen=True)

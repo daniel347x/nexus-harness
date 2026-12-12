@@ -12,8 +12,9 @@ import json
 import time
 
 import session_card
+import session_ids
 
-from . import index
+from . import index, rules
 from .holds import decider as make_decider, is_decider
 from .views import coverage_state
 
@@ -89,7 +90,9 @@ def _row(value):
 
 
 def _runtime(sid):
-    return "claude" if sid.startswith("cc-") else "neon" if sid.startswith("agy-") else "opencode"
+    """The close engine's runtime name, decided by the shared id codec (P5: no local prefix sniff)."""
+    backend = session_ids.backend_of_or_none(sid) or rules.backend_of(sid)
+    return "neon" if backend == "antigravity" else backend
 
 
 def _generation(card):
@@ -455,10 +458,13 @@ class Close:
                 changes["last_error"] = None
             else:
                 if absent:
+                    # W6-Engine-Typed (§6.3): the typed session row's end time is read before the card's or the
+                    # facts' copy (both are the same fact, the typed column is the authority once the index holds it).
                     changes.update(absence_proved=1, state="process_absent", last_error=None,
                                    process_absent_at=row["process_absent_at"] or now,
                                    exited_at=row["exited_at"] or (release or {}).get("exited_at") or
-                                   card.get("exited_at") or facts.get("exited_at") or now)
+                                   (source or {}).get("ended_at") or card.get("exited_at") or
+                                   facts.get("exited_at") or now)
                 elif same and row["state"] == "admitted" and (card.get("close") or {}).get("state") == "closing":
                     close = card.get("close") or {}
                     if (close.get("close_id") == row["close_id"] and type(requested_at) in (int, float)
@@ -541,9 +547,17 @@ class Close:
     def _seed(self, row, card, assessment, now):
         work = card.get("work") or {}
         blockers = assessment["work"]["settlement_blockers"]
+        # H19 P5: the one advisory is a structured reason (code 'advisory', subtype 'background_level_unknown');
+        # its identity is never a colon-packed string and is never rebuilt from one.
+        single_advisory = (
+            isinstance(blockers, builtins.list) and len(blockers) == 1
+            and isinstance(blockers[0], dict)
+            and blockers[0].get("code") == "advisory"
+            and blockers[0].get("subtype") == "background_level_unknown"
+        )
         if (card.get("runtime") != "claude" or (card.get("episode") or {}).get("state") != "none"
                 or work.get("advisories") != ["background_level_unknown"]
-                or blockers != ["advisory:background_level_unknown"]):
+                or not single_advisory):
             return False
         generation = _generation(card)
         revision = card.get("work_revision", work.get("revision", card.get("version")))

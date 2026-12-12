@@ -7,11 +7,13 @@ Core records about a session (its lifetime class, its claims, its close and its
 forgetting). Native execution and reaping remain separate: see
 [seat lifecycle](opc-seat-lifecycle.md) and [durable conversation rows](opc-rows.md).
 
-Grounded against committed companion `origin/main` `a0cbe1d4` (including the lifecycle
-projection, orthogonal assessment, fail-closed `Room.holds`, read-only `Room` facade,
-`opc-room-api` caller migrations, and NEXUS birth metadata). These are source facts, not
+Grounded against committed companion `erd/post-flip-train-s1` at `ef083cd7` (2026-12-10): the
+`origin/main` `a0cbe1d4` baseline plus the W3-A, W4-A, W4-B and W4-C train, including the
+lifecycle projection, orthogonal assessment, fail-closed `Room.holds`, read-only `Room` facade,
+`opc-room-api` caller migrations, NEXUS birth metadata, `seats_tenures` as the one tenure
+authority, and the landed W1-F3 policy and launch-blocker readers. These are source facts, not
 an attestation of the code loaded by resident services. The [data map](opc-data-map.md)
-reflects the same `a0cbe1d4` baseline.
+reflects the same `ef083cd7` baseline.
 
 ## The independent facts
 
@@ -37,7 +39,7 @@ flowchart TD
     FLIGHT -. "not a runtime phase feed" .-> SESSION
     SOCKET["Assigned socket note"] --> LAND["read_landing: Result / PARTIAL / Continuation"]
     LAND --> ATTR["_judge_landing: the landing's episode, named or observed, and the note revision"]
-    ATTR --> LEG["Meta leg status and socket landing marks"]
+    ATTR --> LEG["Meta leg status: durable meta_leg_landings over the index projection;<br/>socket landing marks"]
     TITLE["Socket title: DISPATCHED / RESULT words"] -. "not used for Meta landing status" .-> LEG
     KIND["Stored AP record kind: socket"] -->|"finds the leg; never completion"| LEG
 
@@ -51,21 +53,23 @@ flowchart TD
     OC --> CLOCK["rules.clock_passes<br/>ANALYST.wallclock only; Tower birth/title/history excluded"]
     CC --> CLOCK
     AGY --> CLOCK
-    NATIVE --> ASSESS["session_card.assess: 13 orthogonal facts in six groups<br/>LIVE_PHASES is the sole live-phase set"]
+    NATIVE --> ASSESS["session_card.assess: 13 orthogonal facts in six groups<br/>LIVE_PHASES is the sole live-phase set<br/>closed structured ReasonObj {code, subtype, detail}; lifecycle_state fails closed on unknown ownership"]
     ASSESS --> LIFE["session_card.lifecycle_state over card/1 (rules.session_state delegates):<br/>starting / open / closed / ended<br/>unknown is a reading, never a stored state"]
     LIFE --> FACTS["session.closed / forgotten / captured, each with a typed decider"]
     LC --> CLAIMS["Meta.claims: tenure, base, watch; admitted False"]
     SESSION --> CLAIMS
-    SESSION --> VIEW["Meta views with source coverage"]
+    SESSION --> VIEW["Meta views with source coverage<br/>closed END_REASONS (7) and PROBLEM_CODES (9) via problem_obj"]
     LEG --> VIEW
     NOW --> VIEW
     NATIVE --> VIEW
     ASSESS --> VIEW
-    VIEW --> PAUSE["oc.sh pause --status: fresh program view"]
-    VIEW --> ROOM["Room: read-only facade, Store.reader for file opens<br/>closed holder is resumable; silent or unknown card is unknown<br/>programs, program --running, holds (fail-closed), health"]
+    VIEW --> ROOM["Room: read-only facade, Store.reader for file opens<br/>closed holder is resumable; silent or unknown card is unknown<br/>programs, program --running, holds (fail-closed), health<br/>policy(P) -> prog_records(program_config) · program_sensitivity -> meta_program_truth · leg -> meta_leg_landings<br/>closed ROOM_ERROR_CODES (10) · HOLD_REFUSAL_CODES (6) · POLICY_ERROR_CODES (6) · RESOLVE_REASON_CODES (22)"]
     WORK --> VIEW
     CLOCK --> VIEW
     ALLOC["alloc_program_policy + alloc_look_state<br/>Allocator sole writer"] --> ROOM
+    PROG["engine.sqlite3 prog_records (15 closed kinds)<br/>program_config = sole policy authority · pause until→due_at · seal queue"] --> ROOM
+    PROG -->|"rules.pause_now"| PAUSE["oc.sh pause --status: typed prog_records(kind='pause') through rules.pause_now<br/>SQLite-first; Workflowy is a one-way program_pause island"]
+    TRUTH["engine.sqlite3 meta_program_truth + meta_leg_landings<br/>(durable, outside meta.index.TABLES: survives oc.sh meta rebuild)"] --> ROOM
     ROOM --> CLIROOM["oc.sh room: compact questions plus explicit allocator writes<br/>program.work_facts / clock_passes / allocator"]
 ```
 
@@ -151,6 +155,8 @@ and report retention resets. Explicit larger limits have no ceiling; message bod
 require `body=True` or `--body`. Every answer carries `as_of`, coverage and stale reasons.
 K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses without resume, and Meta reads `ended` / `force_closed` with the latch decider until explicit operator reopen clears it.
 
+**Closed structured codes (H19).** Every machine reason, error and problem is one closed, non-English code, never an English substring or a colon-packed string. `session_card.reason_obj` builds `{'code', 'subtype', 'detail'}` against `SEND_CODES`, `CLOSE_CODES`, `CLOSE_ELIGIBILITY_CODES`, `BLOCK_CODES` and `DIAG_CODES`, and `phase_reason_codes` backs the display `phase_reasons`, so `lifecycle_state` can fail closed on unknown ownership without a prose test. `views.END_REASONS` (7) and `views.PROBLEM_CODES` (9) are validated by `views.problem_obj`, and `Meta.socket` emits `conflicting_programs` as that structured problem. `room.ROOM_ERROR_CODES` (10, validated in `Room._answer`), `room.HOLD_REFUSAL_CODES` (6 as `refusal_code`), `room.POLICY_ERROR_CODES` (6 as `policy_error_code`) and `address.RESOLVE_REASON_CODES` (22 as `reason_code`) close every refusal path. No live colon-splitting remains in `meta/items.py`, `meta/closes.py:_seed` or `seats/watch.py`: a watch item carries its 3-slot key and `watch.key_text(..., sort_keys=True)` canonicalizes slot 3's reason object without adding a slot, while `meta/__init__.py:_core` delegates AP cores to `anchor_ids.ap_core`.
+
 ## What each signal proves
 
 | Signal | Written by / stored at | Read by | Typed or text | What it proves |
@@ -176,9 +182,9 @@ K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses w
 | `session.closed`, `session.forgotten`, `session.captured` | `Meta._plan`, `_forgotten_outside_history`, hourly `_history_facts` | `engine_events` readers | Typed event with `holds.decider` `{kind, ref}` | Who closed or forgot a session, as the card or History records it; `unknown` when neither does |
 | Claims: tenure, base, watch | `holds.claims_of` over index rows, Seats' holders and owned watches | `Meta.claims` | Typed claim, `admitted: False` | That a session should stay; not a hold until its owner admits it |
 | Feed cursor, source coverage and program version | `Meta.step` / `index`; keeper heartbeat | Meta readers | Typed database / coverage fields | What feeds were observed; not a per-session, all-stores completion receipt |
-| Orthogonal assessment (13 facts) | `session_card.assess` over `card/1` plus explicit context | `Room.session.assessment`, `Room` callers | One pure dict in six groups | Each fact separately; never a coarse boolean or a second FSM |
+| Orthogonal assessment (13 facts) | `session_card.assess` over `card/1` plus explicit context | `Room.session.assessment`, `Room` callers | One pure dict in six groups, with closed structured `ReasonObj`s (`reason_obj`, `phase_reason_codes`) | Each fact separately; never a coarse boolean or a second FSM |
 | Live-phase membership | `session_card.LIVE_PHASES` | `Room.sessions(running=True)`, `Room.program(running=True)` | Frozen set | Which phases are live; an unknown card is never live |
-| Holder authority | `Room.holds`: `rules.acting_conductor` for a program, standing tenures for a role | `oc.sh room holds`, mutating callers adopting Room | Typed `{ok: True/False/None, holder, refusal}` | Whether a session still holds the scope; `None` when unreadable |
+| Holder authority | `Room.holds`: `rules.acting_conductor` for a program, standing tenures for a role | `oc.sh room holds`, mutating callers adopting Room | Typed `{ok: True/False/None, holder, refusal_code}` with `HOLD_REFUSAL_CODES` on every refusal | Whether a session still holds the scope; `None` when unreadable |
 | Pause, seal and card Result | Their existing owners; root, seal index, local card | Program Core status rules; `oc_pause.current` | Structured records and existing card grammar | Program-level intent / verdict; neither closes a native worker nor proves its report ingestion |
 
 Sources: `scripts/oc_binding.py:row_binding`;
@@ -190,7 +196,10 @@ Sources: `scripts/oc_binding.py:row_binding`;
 `scripts/engine/meta/holds.py:decider,claims_of`; `scripts/engine/meta/opencode.py:observe`;
 `scripts/conductor_bookkeeping.py:state_adapter,project_state,_record_start_id,_Tree.record_row`;
 `scripts/oc_steer.py:find_worker_socket`; `scripts/oc_landing.py:read_landing`;
-`scripts/session_card.py:assess,effective_phase,lifecycle_state,collection_bound`.
+`scripts/session_card.py:assess,effective_phase,lifecycle_state,collection_bound,reason_obj,phase_reason_codes`;
+`scripts/engine/meta/views.py:END_REASONS,PROBLEM_CODES,problem_obj`;
+`scripts/engine/room.py:ROOM_ERROR_CODES,HOLD_REFUSAL_CODES,POLICY_ERROR_CODES`;
+`scripts/engine/seats/address.py:RESOLVE_REASON_CODES`; `scripts/engine/seats/watch.py:key_text`.
 
 ## Conductor bookkeeping, O(1) reads & bounded Conductor history Dock (W4-D)
 
@@ -263,12 +272,12 @@ flowchart LR
     READ --> KINDS["_read_children: a child is a leg when its stored kind, else this pass's judgment, is socket"]
     READ --> JUDGE["_read_socket and _judge_landing: marker plus attributed episode, against the episodes A committed"]
     PB --> REATTR["_rebind and _reattribute: A's and B's sessions in the same pass"]
-    PB --> TXB["meta tx B: Claude and Neon rows and events, legs with attributed landings,<br/>programs (A's touched ones bumped), tenures, kinds, every other cursor,<br/>the listing witnesses (listing.programs / listing.sessions)"]
+    PB --> TXB["meta tx B: Claude and Neon rows and events, legs with attributed landings,<br/>programs (A's touched ones bumped), tenures, kinds, every other cursor,<br/>the listing witnesses (listing.programs / listing.sessions),<br/>durable meta_program_truth and meta_leg_landings"]
     KINDS --> TXB
     JUDGE --> TXB
     REATTR --> TXB
-    TXB --> RK["Durable meta_records and meta_retypes"]
-    TXA --> IDX["Rebuildable meta_sessions with version / programs / tenures / legs / cursors"]
+    TXB --> RK["Durable meta_records (+10 typed cols) and meta_retypes,<br/>meta_program_truth and meta_leg_landings (outside meta.index.TABLES)"]
+    TXA --> IDX["Rebuildable meta_sessions (+7 typed cols, has_card1) with version /<br/>meta_programs (+8 typed cols) / meta_legs (status reused) /<br/>meta_cursors (typed) / meta_index_meta"]
     TXB --> IDX
     TXA --> EVENTS["engine_events: observed transitions, session lifecycle facts, hold.* records"]
     TXB --> EVENTS
@@ -297,7 +306,7 @@ flowchart LR
     WQ -->|"new for 24 h, default close or owner: keeper, undisposed:24h"| OWN
     WQ -->|"new for 24 h, default dan (close_stuck, release_stuck)"| DAN
     WQ -->|"new for 24 h, hold_orphaned: keeper, orphaned:24h"| HOST
-    WQ -->|"OpenCode item at its deadline: OpenCode's own abort, keeper final:reason"| OC["OpenCode service"]
+    WQ -->|"OpenCode item at its deadline: OpenCode's own abort, keeper's final structured reason"| OC["OpenCode service"]
     WQ -->|"stay ends or dan / owner / steer / todo reaches 7 days<br/>cause still indexed"| WQ
     K --> HOUR["Stepped housekeeping: one step or piece per pass (P3 E3.2)"]
     HOUR --> PRUNE["index.prune_step: <=500 of <=2,000 indexed quiet sessions"]
@@ -320,19 +329,24 @@ and asks the host for tenure and base holds (both Claude and Neon hosts now impl
 advertise `hold` and `release`; it stays inert only against an older resident host that does
 not list `hold`, re-checking once a minute).
 
-W1-F3 adds the program policy cache and the card-fact fingerprint. `Meta.seed_program_policy` inserts a
-born-full program's `meta_programs` row at launch (`policy_source='seed_stub'`, `kind='full'`) so
-`Room.policy(P, index_only=True)` answers before the first step; `Meta.upsert_program_policy` is the only
-writer of Migration #8's eight policy columns; `Meta.step` preserves a cached policy across a transient
-Workflowy error (`observation.status='stale'`, `policy_coverage='stale_workflowy_unreadable'`) and switches
-authority to a directly edited `ConductorState.stage_configuration` at the next 5 s pass
-(`superseded_root_policy=1`). `Meta._plan` compares the full 12-field `_card_context_fingerprint` and emits ONE
+`meta_program_truth` and `meta_leg_landings` live in `meta.records`, outside `meta.index.TABLES`: `oc.sh meta
+rebuild` drops only the rebuildable index, and the next pass projects the durable row back onto the `meta_programs`,
+`meta_legs` and `Room.leg` answers.
+
+W1-F3 adds the card-fact fingerprint, and W6-Engine-Typed moves the policy authority to SQLite. `Room.policy(P)`
+reads `prog_records(kind='program_config')` alone — zero live Workflowy HTTP in every mode — and fails closed
+(`not_indexed` before `prog_meta['engine_typed_migrated_at']`, `stage_config_missing` when the migrated store has
+no config row); `oc_policy` and `oc_records_check --sync-mirrors` write only the one-way StageConfiguration pointer
+or root `policy` island from that row, and `meta_programs`' pinned policy columns (`stage_config_handle`, `policy_source`,
+`policy_json`, `policy_revision`, `policy_as_of`) are frozen by the post-cutover triggers. `Meta._plan` compares the full 12-field `_card_context_fingerprint` and emits ONE
 coalesced `session.context` (`META_KINDS` + `oc_inbox_agent.RECORD_ONLY`) when any field changes, suppressing it
 when `seat.ended` already fires in the same transaction while committing `facts['card1']` atomically;
 `AGY_FACTS['context']` is deleted. `rules.conductor_now` carries the four typed `unknown_reason` values
 (`backend_unreadable`, `session_not_indexed`, `card_missing`, `lifecycle_unknown`), and `Room._session_data`
 promotes `generation`, `account`, `manager_session`, `display`, `prompt_drift` and `context` beside the W1-F2b
-Conductor tenure fields.
+Conductor tenure fields. A primary-role tenure is the authority for `manager_session`: its title's
+`Manager-Session-N` (else its `number`, with the tenure's `sub_ordinal`) wins over a card label, and the tenures
+of an index-only or cold program read come from `seats_tenures` (`index.tenures_for`) rather than an empty list.
 
 The watch intake follows each commit in a short `seats` transaction, using
 `index.session_changes` and a cursor in the role's existing findings. Its cursor,
@@ -345,7 +359,8 @@ card proves it ended. Stale, pending or absent item evidence leaves the indexed
 cause, original age and disposition unchanged; an unknown-work lifecycle can still
 carry current item and hold evidence.
 The intake also raises Program Core's `socket_unresolved`, OpenCode's bounded
-`work_unknown` and `never_started`, and the hold step's `hold_orphaned`.
+`work_unknown` and `never_started`, and the hold step's `hold_orphaned`; every raised item carries its structured
+`{'code', 'subtype', 'detail'}` reason and the 3-slot key, never a colon-packed string.
 
 `engine.seats.watch` owns the queue's dispositions and their terms. A `stay` ends at
 its expiry or when current hold evidence proves its hold no longer stands; a
@@ -476,7 +491,7 @@ flowchart LR
     end
     subgraph STORE["engine.sqlite3 (Indexed O(1) Query Surface)"]
         SUM[("meta_program_summaries<br/>PK handle · idx(is_running DESC, handle)<br/>coverage_fingerprint (semantic only)<br/>partial idx(next_transition_at)<br/>summary_json (0 json_extract)")]
-        EV[("engine_events<br/>idx(kind, id) · RECORD_ONLY<br/>program.changed · prog.* · tenure.changed · seat.*")]
+        EV[("engine_events<br/>idx(kind, id) · RECORD_ONLY<br/>program.changed · prog.* (incl. pause_changed, config_changed) · tenure.changed · seat.*")]
         MS --> SUM & EV
         PR & ST --> EV
     end
@@ -674,26 +689,30 @@ waiter's `oc_seat.wait_phase` shares) and stored as the row's `facts.card1`. Eve
 fresh starts, dispatches and forks keep it with their first-input record, and a
 follow-up stamps its own input; a Result carrying its line is attributed `named`.
 
-Built and committed on `a0cbe1d4`:
+Built and committed at `ef083cd7`:
 
 - **Host holds and typed deciders:** Both the Claude host (`scripts/claude_headless/host.py`:
   `hold`, `release`, `close_input`) and Neon (`scripts/claude_headless/antigravity.py`:
-  `hold`, `release`, `close`) now implement and advertise `hold`/`release` and write typed
+  `hold`, `release`, `close`) implement and advertise `hold`/`release` and write typed
   `decider` objects onto closes and cards (`card_writer.py`).
 - **Read-only Room and change-following callers:** `Room` (`scripts/engine/room.py`, 13
   read-only verbs over `Store.reader()`), `oc.sh room`, `ClaudeList.follow` (draining
   `Room.changes`), and `seat_turn.follow` (following `card/1` versions) are landed.
 - **Host items:** Built on the host and projected through `engine/meta/items.py` into the
   watch queue.
+- **`Room.health` close, release and durability slots:** answered, not reserved: `Room.health`
+  reads `Meta.close_health` (per-generation `close_stuck` and `release_stuck`, the host
+  durability status) beside the keeper heartbeat, role coverage and the watch backlog,
+  strictly read-only.
+- **`Room.policy` and `Room.active_conductor_blocker`:** landed. `Room.policy(P)` is the one
+  policy reader (typed `prog_records(kind='program_config')`, zero live Workflowy HTTP, fail-closed `unknown`) and
+  `Room.active_conductor_blocker` is the one active-Conductor launch guard, fail-closed
+  `None` while coverage or holder authority is unknown and with retired tenures drained;
+  `oc_launch`/`oc_preflight` ask both and run no private native busy or occupancy probe.
+- **`proc_witness` adoption:** `proc_witness` is the shared stdlib `/proc/<pid>/stat` witness
+  the W1-F2 consumers use; `host.witness` delegates to it too.
 
-Not built yet on `a0cbe1d4`, and so not drawn above as behaviour:
-
-- **Reserved `Room.health` close/release/durability slots:** still `None` pending close-loop
-  and durability wiring.
-- **Unified `Room.policy` and `Room.active_conductor_blocker`:** program policy reads and
-  launch/preflight busy checks still live with their callers rather than on `Room`.
-- **`proc_witness` caller adoption:** `scripts/proc_witness.py` is committed, not yet wired
-  into launch/preflight consumers.
+Not built at `ef083cd7`, and so not drawn above as behaviour:
 - **Joint per-session completion receipt:** the existing source still does not join exact
   native completion, a complete socket Result revision, Program Core ingestion and
   conversation archive / row durability into one per-session receipt. A socket kind proves

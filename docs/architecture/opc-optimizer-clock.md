@@ -125,6 +125,11 @@ a session locally; it reads `excluded_towers`. Both Tower forms therefore never 
 `last`, never hold the slot and never reset clock cadence, and the Tower prompt never
 asks for `oc.sh optimizer done`.
 
+Both rows and their reply policy are registry entries, not code: `config/stamp_rows.json` (through
+`scripts/oc_stamp.py`) owns `ANALYST.wallclock` — the clock pass, `reply_to_program` true — and `ANALYST.tower` —
+architecture clearance, `reply_to_program` false. `rules.clock_passes` separates them by those exact row codes on a
+launch stamp the producer validated against `oc_stamp.ROWS`, never by a local table or a title.
+
 ## The one-time backfill
 
 `oc.sh optimizer backfill-state [--dry-run | --apply]` seeds a missing file for every
@@ -173,4 +178,5 @@ unchanged.
 Sources: `scripts/oc_optimizer.py:program_facts,pass_timing,mutate_state,cmd_start,cmd_done,cmd_skip,cmd_release,sweep,backfill_state,doorbell`;
 `scripts/engine/meta/rules.py:qualifying_optimizer_work,clock_passes,program_status`;
 `scripts/engine/meta/__init__.py:Meta._plan,_program_view`; `scripts/engine/meta/views.py:ProgramView`;
-`scripts/engine/room.py:Room.program,allocator`; `scripts/oc_stamp.py:ROWS`.
+`scripts/engine/room.py:Room.program,allocator`; `scripts/oc_stamp.py:ROWS`;
+`config/stamp_rows.json:ANALYST.wallclock,ANALYST.tower`.

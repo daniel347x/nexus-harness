@@ -302,7 +302,7 @@ def test_hourly_failures_are_named_on_the_heartbeat_and_other_work_runs(part, mo
     monkeypatch.setattr(records, "reconcile_carriers_step", carriers)
     k = keeper(seats, meta={"feeds": memory_feeds(), "snapshot": snapshot})
     with seats.store.once("old:settled") as act:
-        act.intend({})
+        act.intend({}, owner_module="msg", intent_kind="send", target_key="old:settled")
         act.done("delivered", {})
     with seats.store.write("engine") as tx:
         tx.execute("UPDATE engine_once SET outcome_at=?", (T0 - 8 * 86400,))

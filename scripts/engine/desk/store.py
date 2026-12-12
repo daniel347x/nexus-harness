@@ -1,7 +1,9 @@
-"""Desk's normalized ruling authority and indexed snapshot reads, inactive on live command paths until D-4.
+"""Desk's normalized ruling authority and indexed snapshot reads, live on the Desk's command paths since D-4.
 
 Desk tables are written directly as module desk; dk and msg rows only through the injected Docket and Mail
-seams inside the same declared transaction. Offer acceptance crosses the Seats ownership seam before, never inside,
+seams inside the same declared transaction. A delivering ruling or a card notice commits its desk rows and its one
+Mail outbox message together, and ``mirror_mail`` projects the settlement back onto ``desk_rulings``: no delivery
+seam runs after that commit. Offer acceptance crosses the Seats ownership seam before, never inside,
 a desk transaction. The sequence witness has no pruning here: import Phase 2 may rebuild it before
 phase4_moving; thereafter it is append-only, including after the exact (1, live) protocol flip.
 """
@@ -20,9 +22,15 @@ from typing import Any, Callable, Mapping, Sequence
 
 from ..store import Store, StoreError
 from .schema import DESK_SCHEMA, PROTOCOL_VERSION, ensure
+from memory import ids  # the one Desk/Memory id codec (stdlib-only)
 
 FATE_STATES = {"close": "answered", "confirm": "confirmed", "overrule": "overruled", "wipe": "wiped"}
 MAX_AUTO_RETRIES = 3   # the sweep's own retry ceiling (imported by desk/sweep.py)
+# A proxy round may become 'dispatched' only on one of these verified first-input receipt states. The proxy's
+# native owner reports 'delivered'/'pending' on OpenCode and 'acknowledged'/'accepted' on Claude; anything else
+# (missing, uncertain, withheld, session_exists) is not proof that the durable prompt reached the session.
+VERIFIED_PROXY_RECEIPT_STATES = frozenset({"delivered", "pending", "acknowledged", "accepted"})
+_MEMORY_ID_PREFIXES = ("DR-", "CLM-", "DK-", "CW-")
 
 CARDS_OR_SHOWN_SQL = """SELECT 1 FROM desk_rulings WHERE run_id = ? AND (
     (outcome = 'to-dan' AND state = 'active') OR
@@ -55,6 +63,14 @@ class CutoverNotLive(RuntimeError):
 
 class CutoverBlocked(RuntimeError):
     """The offline importer cannot proceed under its named cutover preconditions."""
+
+
+class DeskError(StoreError):
+    """Base domain error for Desk operations."""
+
+
+class DeskProxyInFlight(DeskError):
+    """A Desk proxy round is already claimed by a live process or already dispatched."""
 
 
 def _now(now_ms=None) -> int:
@@ -131,6 +147,39 @@ def _delivery_text(delivery: dict, ruling_id: str) -> str:
     if not isinstance(text, str):
         raise ValueError("a delivery needs message_builder or message_text")
     return text
+
+
+def _normalize_evidence_refs(raw) -> str:
+    """Validate the closed evidence array one proxy answer carries → its canonical JSON text.
+
+    A JSON array text, a list or a tuple is admitted; each item is a non-empty string. An ``[ap:…]`` handle, a
+    Desk/Memory id and a session id are parsed by their one codec, so a malformed one is refused before the row
+    is written; a citation or chunk pointer (``h:…``, ``…¶N``) is stored as written."""
+    if raw is None:
+        return "[]"
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    if isinstance(raw, tuple):
+        raw = list(raw)
+    if not isinstance(raw, list):
+        raise ValueError("evidence_refs must be a JSON array of strings")
+    items = []
+    for value in raw:
+        if isinstance(value, Mapping):
+            raise ValueError(f"an evidence ref is one string, not {type(value).__name__}")
+        text = "" if value is None else str(value).strip()
+        if not text:
+            continue
+        if text.startswith("[ap:"):
+            from anchor_ids import parse_handle
+            parse_handle(text)
+        elif text.startswith(_MEMORY_ID_PREFIXES):
+            ids.parse_id(text)
+        elif text.startswith(("ses_", "cc-", "agy-")):
+            from session_ids import parse_session_id
+            parse_session_id(text)
+        items.append(text)
+    return _json(items)
 
 
 def _insert(tx, table: str, row: dict):
@@ -396,9 +445,9 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
 
 # @beacon[
 #   id=engine-desk@Desk,
-#   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
+#   slice_labels=opc-desk-rulings,opc-engine,opc-memory,opc-data-map,
 #   kind=ast,
-#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot that also projects each ruling's Mail delivery — its one msg_messages row and that message's latest msg_attempts receipt — into sent.to/label/at/state/receipt, with zero SQL against any retired delivery table; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. A delivering ruling or a card notice requires a live Mail authority before any write and then commits its Desk rows and its one outbox message in a single (desk, msg) transaction, composed with the allocated ruling id inside that transaction when a caller supplies a builder, so no ruling exists without its message and no message without its ruling, and a caller voice label the run did not name is kept in the ruling's own sent metadata; run-state updates can be held monotonic to their current state; all-card reads exclude wiped cards. Finish is idempotent for an already-finished run (no offer check, gate or run rewrite) and its notice is idempotent by Mail key, never a second row; explicit legacy resolution can clear standing alerts through an injected hook after commit. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. W3-A P3 binds accepted run items and new rulings to their Docket decisions inside the same literal write set (desk+dk, plus msg when a Mail is wired): an instructing ruling's Mail body carries the docket revision header, a fenced revision and superseded pending instructions are withdrawn and the docket's supersedes notice sent in that transaction, a card's decider is updated, and record_fate runs on a caller's outer dk+desk+msg transaction without narrowing it while mirroring direct fates through docket.on_desk_fate. Current live Desk commands remain untouched until D-4.,
+#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot that also projects each ruling's Mail delivery — its one msg_messages row and that message's latest msg_attempts receipt — into sent.to/label/at/state/receipt, with zero SQL against any retired delivery table; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. A delivering ruling or a card notice requires a live Mail authority before any write and then commits its Desk rows and its one outbox message in a single (desk, msg) transaction, composed with the allocated ruling id inside that transaction when a caller supplies a builder, so no ruling exists without its message and no message without its ruling, and a caller voice label the run did not name is kept in the ruling's own sent metadata; run-state updates can be held monotonic to their current state; all-card reads exclude wiped cards. Finish is idempotent for an already-finished run (no offer check, gate or run rewrite) and its notice is idempotent by Mail key, never a second row; explicit legacy resolution can clear standing alerts through an injected hook after commit. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. W3-A P3 binds accepted run items and new rulings to their Docket decisions inside the same literal write set (desk+dk, plus msg when a Mail is wired): an instructing ruling's Mail body carries the docket revision header, a fenced revision and superseded pending instructions are withdrawn and the docket's supersedes notice sent in that transaction, a card's decider is updated, and record_fate runs on a caller's outer dk+desk+msg transaction without narrowing it while mirroring direct fates through docket.on_desk_fate. Since the D-4 cutover the live Desk commands run on this module (`oc_desk.cmd_run`/`cmd_rule`/`cmd_finish`/`cmd_fate`/`cmd_mode`/`cmd_explain`, the card and history readers), and `cmd_sweep` reconciles offers without touching a delivery.,
 # ]
 class Desk:
     """Normalized Desk state. Reads return legacy ruling dictionaries; raw delivery rows retain SQL column names."""
@@ -813,7 +862,7 @@ class Desk:
                 tx.execute("UPDATE desk_run_items SET decision_id=? WHERE run_id=? AND item_ref=?",
                            (did, run_id, item_ref))
             day = datetime.fromtimestamp(at / 1000, timezone.utc).strftime("%Y%m%d")
-            rid = f"DR-{day}-{self._counter(tx, 'DR-' + day, at):03d}"
+            rid = ids.format_id("DR", day, self._counter(tx, 'DR-' + day, at))
             seq = tx.execute("SELECT value FROM desk_counters WHERE key='ruling_seq'").fetchone()[0] + 1
             p = ruling_payload
             _insert(tx, "desk_rulings", dict(ruling_id=rid, run_id=run_id, item_ref=item_ref,
@@ -1074,4 +1123,294 @@ class Desk:
             return [dict(r) for r in snap.read(
                 "SELECT * FROM msg_messages WHERE sender='desk' AND legacy=1"
                 " AND state IN ('pending','delivering','uncertain','held') ORDER BY state, created_at")]
+
+    # ---------------------------------------------------------------- typed Grill Me proxy rounds
+
+    @staticmethod
+    def _proxy_rows(tx, run_id: str, round_num: int) -> list[dict]:
+        return [dict(r) for r in tx.execute(
+            "SELECT * FROM desk_proxy_rounds WHERE run_id=? AND round_num=? ORDER BY question_num",
+            (run_id, round_num)).fetchall()]
+
+    @staticmethod
+    def _proxy_summary(run_id: str, round_num: int, rows: list[dict], **extra) -> dict:
+        first = rows[0]
+        return {"run_id": run_id, "round_num": round_num, "state": first["state"],
+                "proxy_session": first["proxy_session"], "round_input_uuid": first["round_input_uuid"],
+                "first_prompt_text": first["first_prompt_text"], "mail_key": first["mail_key"], "rows": rows,
+                **extra}
+
+    # @beacon[
+    #   id=engine-desk@claim_proxy_round,
+    #   slice_labels=opc-desk-rulings,opc-memory,opc-engine,
+    #   kind=ast,
+    #   comment=Claims one Grill Me proxy round before any host contact inside one BEGIN IMMEDIATE: a first round writes its durable prompt text, the pre-minted native input identity and the claimant's process witness as state claiming, a later round with a mail body commits its round rows and the caller's steer message in the same desk+msg transaction so a crash leaves neither, and a retry either reclaims a proved-dead claimant's witness or rotates a proved-gone session, refusing DeskProxyInFlight while a live or unprovable claimant holds it.,
+    # ]
+    def claim_proxy_round(
+        self, run_id: str, round_num: int, questions: Sequence[Mapping[str, Any]], *,
+        proxy_session: str, round_input_uuid: str, claimant: Mapping[str, Any],
+        first_prompt_text: str | None = None, asked_at_ms: int | None = None,
+        mail_body: str | None = None, replace_gone_session: str | None = None,
+    ) -> dict:
+        """Claim a proxy round for this caller, or recover the claim of one that died.
+
+        Round 1 writes ``state='claiming'`` with the durable prompt and input identity; the caller launches only
+        after the claim commits and marks it dispatched on a verified receipt. A later round with ``mail_body``
+        commits its rows and the steer message together, already dispatched, so a crash cannot send twice. An
+        existing claim is reclaimed only when its recorded witness is proved dead; a live or unprovable one raises
+        ``DeskProxyInFlight`` with zero writes. ``replace_gone_session`` rotates the session of a round the host
+        positively proved never received its prompt."""
+        round_num = int(round_num)
+        if round_num < 1:
+            raise ValueError("a proxy round number is at least 1")
+        prepared = []
+        for question in questions or ():
+            qnum = int(question["n"] if "n" in question else question["question_num"])
+            qtext = str(question["q"] if "q" in question else question["question_text"]).strip()
+            if qnum < 1 or not qtext:
+                raise ValueError("each proxy question needs a number of at least 1 and a question")
+            prepared.append({"qnum": qnum, "qtext": qtext, "item_ref": question.get("item_ref"),
+                             "ruling_id": question.get("ruling_id"),
+                             "round_id": str(question.get("round_id") or f"{run_id}:r{round_num}:q{qnum}")})
+        if not prepared:
+            raise ValueError("a proxy round needs at least one question")
+        if not str(proxy_session or "").strip() or not str(round_input_uuid or "").strip():
+            raise ValueError("a proxy round needs its session and first-input identities")
+        if not (isinstance(claimant, Mapping) and type(claimant.get("pid")) is int and claimant["pid"] > 0
+                and type(claimant.get("start_ticks")) is int):
+            raise ValueError("a proxy claim needs the claimant's pid and start ticks")
+        at = _now(asked_at_ms)
+        pid, ticks, boot = int(claimant["pid"]), int(claimant["start_ticks"]), claimant.get("boot_id")
+
+        if round_num > 1 and mail_body is not None:
+            # Zero-gap outbox: the round rows and its one steer message commit together, or neither does.
+            mail = self._mail()
+            mail.require_live()
+            mail_key = f"desk:proxy:{run_id}:r{round_num}"
+            with self.store.write(("desk", "msg")) as tx:
+                run = self._run_row(tx, run_id)
+                if self._proxy_rows(tx, run_id, round_num):
+                    raise DeskProxyInFlight(
+                        f"Desk proxy round {run_id} r{round_num} is already in flight")
+                session = run["proxy_session"] or proxy_session
+                for item in prepared:
+                    _insert(tx, "desk_proxy_rounds", dict(
+                        round_id=item["round_id"], run_id=run_id, round_num=round_num,
+                        ruling_id=item["ruling_id"], item_ref=item["item_ref"], question_num=item["qnum"],
+                        question_text=item["qtext"], state="dispatched", proxy_session=session,
+                        round_input_uuid=round_input_uuid, first_prompt_text=None, mail_key=mail_key,
+                        claim_pid=pid, claim_start_ticks=ticks, claim_boot_id=boot, asked_at_ms=at,
+                        dispatched_at_ms=at))
+                tx.execute("UPDATE desk_runs SET proxy_round=MAX(proxy_round,?) WHERE run_id=?",
+                           (round_num, run_id))
+                message = mail.send(
+                    key=mail_key, kind="steer", when="now", sender="desk",
+                    recipient=f"session:{session}", body=mail_body,
+                    authority="desk", sender_actor="desk", sender_class="standing_role",
+                    author_kind="agent_steer", about=f"run:{run_id}",
+                    policy_kinds=("steer",), wake_landed=False, tx=tx,
+                )
+                rows = self._proxy_rows(tx, run_id, round_num)
+                return self._proxy_summary(run_id, round_num, rows, reclaimed=False, rotated=False,
+                                           message=message)
+
+        with self.store.write("desk") as tx:
+            self._run_row(tx, run_id)
+            existing = self._proxy_rows(tx, run_id, round_num)
+            if not existing:
+                if replace_gone_session is not None:
+                    raise ValueError(f"cannot rotate absent proxy round {run_id} r{round_num}")
+                for item in prepared:
+                    _insert(tx, "desk_proxy_rounds", dict(
+                        round_id=item["round_id"], run_id=run_id, round_num=round_num,
+                        ruling_id=item["ruling_id"], item_ref=item["item_ref"], question_num=item["qnum"],
+                        question_text=item["qtext"], state="claiming", proxy_session=proxy_session,
+                        round_input_uuid=round_input_uuid, first_prompt_text=first_prompt_text, mail_key=None,
+                        claim_pid=pid, claim_start_ticks=ticks, claim_boot_id=boot, asked_at_ms=at))
+                if round_num == 1:
+                    tx.execute("UPDATE desk_runs SET proxy_session=?, proxy_round=MAX(proxy_round,?)"
+                               " WHERE run_id=?", (proxy_session, round_num, run_id))
+                else:
+                    tx.execute("UPDATE desk_runs SET proxy_session=COALESCE(proxy_session,?),"
+                               " proxy_round=MAX(proxy_round,?) WHERE run_id=?",
+                               (proxy_session, round_num, run_id))
+                rows = self._proxy_rows(tx, run_id, round_num)
+                return self._proxy_summary(run_id, round_num, rows, reclaimed=False, rotated=False,
+                                           message=None)
+            first_row = existing[0]
+            if first_row["state"] != "claiming":
+                raise DeskProxyInFlight(
+                    f"Desk proxy round {run_id} r{round_num} is {first_row['state']}")
+            from proc_witness import witness_matches
+            recorded = {"pid": first_row["claim_pid"], "start_ticks": first_row["claim_start_ticks"],
+                        "boot_id": first_row["claim_boot_id"]}
+            same_claimant = (first_row["claim_pid"] == pid and first_row["claim_start_ticks"] == ticks
+                             and first_row["claim_boot_id"] == boot)
+            alive = witness_matches(recorded)
+            if replace_gone_session is not None:
+                if first_row["proxy_session"] != replace_gone_session or not (same_claimant or alive is False):
+                    raise DeskProxyInFlight(
+                        f"Desk proxy round {run_id} r{round_num} cannot rotate session "
+                        f"{first_row['proxy_session']}")
+                tx.execute("UPDATE desk_proxy_rounds SET proxy_session=?, round_input_uuid=?, claim_pid=?,"
+                           " claim_start_ticks=?, claim_boot_id=? WHERE run_id=? AND round_num=?",
+                           (proxy_session, round_input_uuid, pid, ticks, boot, run_id, round_num))
+                tx.execute("UPDATE desk_runs SET proxy_session=? WHERE run_id=?", (proxy_session, run_id))
+                rows = self._proxy_rows(tx, run_id, round_num)
+                return self._proxy_summary(run_id, round_num, rows, reclaimed=False, rotated=True,
+                                           message=None)
+            if alive is not False:
+                raise DeskProxyInFlight(
+                    f"Desk proxy round {run_id} r{round_num} is claimed by live pid {first_row['claim_pid']}")
+            tx.execute("UPDATE desk_proxy_rounds SET claim_pid=?, claim_start_ticks=?, claim_boot_id=?"
+                       " WHERE run_id=? AND round_num=?", (pid, ticks, boot, run_id, round_num))
+            rows = self._proxy_rows(tx, run_id, round_num)
+            return self._proxy_summary(run_id, round_num, rows, reclaimed=True, rotated=False, message=None)
+
+    def mark_proxy_dispatched(
+        self, run_id: str, round_num: int, *, proxy_session: str,
+        round_input_uuid: str, input_receipt_state: str, dispatched_at_ms: int | None = None,
+    ) -> dict:
+        """Move a claimed round to ``dispatched`` on a verified first-input receipt, never on session existence.
+
+        ``input_receipt_state`` must be one of ``VERIFIED_PROXY_RECEIPT_STATES``; anything else is refused before
+        a transaction opens. The transition is idempotent for an already-dispatched round and refused for any
+        other state."""
+        if input_receipt_state not in VERIFIED_PROXY_RECEIPT_STATES:
+            raise ValueError(f"mark_proxy_dispatched requires verified input_receipt_state in "
+                             f"{sorted(VERIFIED_PROXY_RECEIPT_STATES)}, got {input_receipt_state!r}")
+        with self.store.write("desk") as tx:
+            rows = self._proxy_rows(tx, run_id, int(round_num))
+            if not rows:
+                raise ValueError(f"Desk proxy round not found: {run_id} r{round_num}")
+            for row in rows:
+                if row["proxy_session"] != proxy_session or row["round_input_uuid"] != round_input_uuid:
+                    raise ValueError(
+                        f"Desk proxy round {run_id} r{round_num} does not belong to {proxy_session} {round_input_uuid}")
+            if all(row["state"] == "dispatched" for row in rows):
+                return self._proxy_summary(run_id, int(round_num), rows,
+                                           input_receipt_state=input_receipt_state, dispatched_at_ms=None)
+            if any(row["state"] != "claiming" for row in rows):
+                raise ValueError(f"Desk proxy round {run_id} r{round_num} is {rows[0]['state']}")
+            at = _now(dispatched_at_ms)
+            tx.execute("UPDATE desk_proxy_rounds SET state='dispatched', dispatched_at_ms=?"
+                       " WHERE run_id=? AND round_num=? AND state='claiming'", (at, run_id, int(round_num)))
+            rows = self._proxy_rows(tx, run_id, int(round_num))
+            return self._proxy_summary(run_id, int(round_num), rows,
+                                       input_receipt_state=input_receipt_state, dispatched_at_ms=at)
+
+    @staticmethod
+    def _proxy_answers(source, run_id: str, round_num: int) -> list[dict]:
+        sql = ("SELECT a.*, r.question_num, r.round_num, r.run_id, r.ruling_id, r.item_ref"
+               " FROM desk_proxy_answers a JOIN desk_proxy_rounds r ON r.round_id=a.round_id"
+               " WHERE r.run_id=? AND r.round_num=? ORDER BY r.question_num")
+        rows = (source.read(sql, (run_id, round_num)) if hasattr(source, "read")
+                else source.execute(sql, (run_id, round_num)).fetchall())
+        return [dict(r) for r in rows]
+
+    # @beacon[
+    #   id=engine-desk@record_proxy_answers,
+    #   slice_labels=opc-desk-rulings,opc-memory,opc-engine,
+    #   kind=ast,
+    #   comment=Commits one round of Grill Me proxy answers in one desk transaction: one answer row per round question (status, basis, level, load-bearing and verified flags, evidence array, why and needs-fact), the round rows answered with their completion time, and desk_runs.proxy_round_completed advanced; an already answered round returns its committed rows with zero writes so a repeated collect never rewrites history.,
+    # ]
+    def record_proxy_answers(
+        self, run_id: str, round_num: int, answers: Sequence[Mapping[str, Any]], *,
+        answered_at_ms: int | None = None,
+    ) -> list[dict]:
+        """Record every answer of one round and complete it; a repeat returns the committed rows unwritten."""
+        round_num = int(round_num)
+
+        def completed(tx) -> bool:
+            run = self._run_row(tx, run_id)
+            rows = self._proxy_rows(tx, run_id, round_num)
+            return (int(run["proxy_round_completed"] or 0) >= round_num and bool(rows)
+                    and all(row["state"] == "answered" for row in rows))
+
+        with self.store.read_snapshot() as snap:
+            run = dict(snap.read("SELECT * FROM desk_runs WHERE run_id=?", (run_id,))[0])
+            rows = [dict(r) for r in snap.read(
+                "SELECT * FROM desk_proxy_rounds WHERE run_id=? AND round_num=? ORDER BY question_num",
+                (run_id, round_num))]
+            if (int(run["proxy_round_completed"] or 0) >= round_num and rows
+                    and all(row["state"] == "answered" for row in rows)):
+                return self._proxy_answers(snap, run_id, round_num)
+        by_number = {}
+        for answer in answers or ():
+            number = answer.get("n", answer.get("question_num"))
+            by_number[str(number)] = answer
+        at = _now(answered_at_ms)
+        with self.store.write("desk") as tx:
+            if completed(tx):
+                return self._proxy_answers(tx, run_id, round_num)
+            for row in self._proxy_rows(tx, run_id, round_num):
+                answer = by_number.get(str(row["question_num"]), {})
+                status = str(answer.get("status") or "none")
+                if status not in ("answered", "below-bar", "none"):
+                    raise ValueError(f"proxy answer status {status!r} is not one of answered, below-bar, none")
+                basis = answer.get("basis")
+                if basis is not None and basis not in ("quoted", "fact", "inferred", "none"):
+                    raise ValueError(f"proxy answer basis {basis!r} is not one of quoted, fact, inferred, none")
+                level = answer.get("level") if answer.get("level") is not None else answer.get("effective_level")
+                if "evidence_refs_json" in answer:
+                    refs = _normalize_evidence_refs(answer["evidence_refs_json"])
+                else:
+                    raw = answer.get("evidence_refs")
+                    if raw is None:
+                        raw = [ref for ref in [answer.get("ref")] + list(answer.get("leads") or []) if ref]
+                    refs = _normalize_evidence_refs(raw)
+                answer_text = answer["answer_text"] if "answer_text" in answer and answer["answer_text"] is not None \
+                    else (answer.get("answer") or "")
+                _insert(tx, "desk_proxy_answers", dict(
+                    round_id=row["round_id"], status=status, basis=basis,
+                    level=int(level) if level is not None else None,
+                    load_bearing=1 if answer.get("load_bearing") else 0,
+                    verified=1 if answer.get("verified") else 0,
+                    answer_text=str(answer_text),
+                    quote_text=answer.get("quote_text") if "quote_text" in answer else answer.get("quote"),
+                    pointer=answer.get("pointer"), date_text=answer.get("date_text"),
+                    checked_at=answer.get("checked_at"), evidence_refs_json=refs,
+                    why=answer.get("why"), needs_fact=answer.get("needs_fact"), answered_at_ms=at))
+            tx.execute("UPDATE desk_proxy_rounds SET state='answered', completed_at_ms=?"
+                       " WHERE run_id=? AND round_num=?", (at, run_id, round_num))
+            tx.execute("UPDATE desk_runs SET proxy_round_completed=MAX(proxy_round_completed,?) WHERE run_id=?",
+                       (round_num, run_id))
+            return self._proxy_answers(tx, run_id, round_num)
+
+    def proxy_rounds(self, run_id: str, *, ruling_id: str | None = None) -> list[dict]:
+        """The run's typed proxy rounds in question order, each with its committed answer row or ``None``."""
+        sql = ("SELECT r.*, a.answer_id, a.status AS answer_status, a.basis AS answer_basis,"
+               " a.level AS answer_level, a.load_bearing AS answer_load_bearing,"
+               " a.verified AS answer_verified, a.answer_text, a.quote_text, a.pointer, a.date_text,"
+               " a.checked_at, a.evidence_refs_json, a.why, a.needs_fact, a.answered_at_ms"
+               " FROM desk_proxy_rounds r LEFT JOIN desk_proxy_answers a ON a.round_id=r.round_id"
+               " WHERE r.run_id=?")
+        args = [run_id]
+        if ruling_id is not None:
+            sql += " AND r.ruling_id=?"
+            args.append(ruling_id)
+        sql += " ORDER BY r.round_num, r.question_num"
+        with self.store.read_snapshot() as snap:
+            out = []
+            for row in snap.read(sql, tuple(args)):
+                row = dict(row)
+                answer = None
+                if row.pop("answer_id") is not None:
+                    answer = {"round_id": row["round_id"], "answered_at_ms": row.pop("answered_at_ms"),
+                              "status": row.pop("answer_status"), "basis": row.pop("answer_basis"),
+                              "level": row.pop("answer_level"), "load_bearing": row.pop("answer_load_bearing"),
+                              "verified": row.pop("answer_verified"), "answer_text": row.pop("answer_text"),
+                              "quote_text": row.pop("quote_text"), "pointer": row.pop("pointer"),
+                              "date_text": row.pop("date_text"), "checked_at": row.pop("checked_at"),
+                              "evidence_refs_json": row.pop("evidence_refs_json"), "why": row.pop("why"),
+                              "needs_fact": row.pop("needs_fact")}
+                else:
+                    for key in ("answered_at_ms", "answer_status", "answer_basis", "answer_level",
+                                "answer_load_bearing", "answer_verified", "answer_text", "quote_text",
+                                "pointer", "date_text", "checked_at", "evidence_refs_json", "why",
+                                "needs_fact"):
+                        row.pop(key, None)
+                row["answer"] = answer
+                out.append(row)
+            return out
 
