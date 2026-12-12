@@ -783,3 +783,61 @@ def test_retired_from_guards_never_waives_a_duplicate_definition(new_repo):
     assert duplicates, data
     assert duplicates[0]["symbol"] == "change_witness"
     assert "waived_by" not in duplicates[0]
+
+
+def test_check_1c_catches_a_reverted_guard_whose_lines_already_exist_in_base(new_repo):
+    """WO-C2-2: a reverted hunk made only of lines base already has is caught by multiset count, not presence.
+
+    ``P1`` replaces ``return rows`` in ``load(rows)`` with a three-line guard ending in ``return None`` — a line
+    ``other(x)`` already carries, so it exists everywhere by presence alone. The merge reverts ``load(rows)`` to
+    ``return rows`` while keeping ``P2``'s ``tail(n)`` edit, so neither 1B check fires and only Check 1C can see it.
+    """
+    repo = new_repo()
+    base = """\
+def other(x):
+    if x is None:
+        return None
+    return x
+
+
+def load(rows):
+    return rows
+
+
+def tail(n):
+    return n
+"""
+    load_base = "def load(rows):\n    return rows\n"
+    load_guard = "def load(rows):\n    if not rows:\n        return []\n    return None\n"
+    tail_base = "def tail(n):\n    return n\n"
+    tail_clamped = "def tail(n):\n    return max(n, 0)\n"
+    write(repo, "scripts/oc_room.py", base)
+    commit(repo, "base")
+    git(repo, "checkout", "-q", "-b", "p1")
+    write(repo, "scripts/oc_room.py", base.replace(load_base, load_guard))
+    commit(repo, "guard an empty load")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "checkout", "-q", "-b", "p2")
+    write(repo, "scripts/oc_room.py",
+          base.replace(load_base, "def load(rows):\n    # the caller already checked\n    return rows\n")
+          .replace(tail_base, tail_clamped))
+    commit(repo, "comment the load and clamp the tail")
+    git(repo, "checkout", "-q", "p1")
+    merge(repo, "p2", {"scripts/oc_room.py":
+                       base.replace(tail_base, tail_clamped) + "\n# merge resolution\n"})
+
+    result = run_gate(repo, "--json")
+    assert_gate(result, 1)
+    data = payload(result)
+    assert data["ok"] is False
+    assert ("1C", "reverted_merge_hunk", None) in found(result)
+    assert {(finding["check"], finding["code"]) for finding in data["findings"]} == {
+        ("1C", "reverted_merge_hunk")}, data["findings"]
+
+    # The fix-forward commit restores P1's guard at HEAD: Check 1C clears, the gate is clean again.
+    write(repo, "scripts/oc_room.py", base.replace(load_base, load_guard).replace(tail_base, tail_clamped))
+    commit(repo, "restore the guard at HEAD")
+    restored = run_gate(repo, "--json")
+    assert_gate(restored, 0)
+    assert payload(restored)["ok"] is True
+    assert ("1C", "reverted_merge_hunk", None) not in found(restored)

@@ -993,13 +993,28 @@ class Gate:
             _added, _deleted, replaces = self.lines(old_sha, new_sha)
             if not replaces:
                 continue
-            merge_lines = self.line_set(self.tree(merge).get(path))
-            head_lines = self.line_set(head_tree.get(path))
+            merge_sha = self.tree(merge).get(path)
+            head_sha = head_tree.get(path)
+            merge_lines = self.line_set(merge_sha)
+            head_lines = self.line_set(head_sha)
+            old_counts = self.line_counts(old_sha)
+            merge_counts = self.line_counts(merge_sha)
+            head_counts = self.line_counts(head_sha)
             for old_hunk, new_hunk in replaces:
-                # A boilerplate line that already existed in base proves nothing was kept;
-                # test disappearance on the lines the side genuinely introduced.
-                probe = self.net_new_lines(old_sha, new_sha, new_hunk) or new_hunk
-                if not all(line not in merge_lines and line not in head_lines for line in probe):
+                # A boilerplate line that already existed in base proves nothing was kept, and presence alone cannot
+                # tell a base copy elsewhere from the copy this hunk added. Test the lines the side genuinely
+                # introduced: by presence while any is brand new, by multiset count when every one already existed.
+                brand_new = [line for line in new_hunk if old_counts.get(line, 0) == 0]
+                if brand_new:
+                    gone = all(line not in merge_lines and line not in head_lines for line in brand_new)
+                else:
+                    net_new = self.net_new_lines(old_sha, new_sha, new_hunk)
+                    if net_new:
+                        gone = all(max(merge_counts.get(line, 0), head_counts.get(line, 0))
+                                   <= old_counts.get(line, 0) for line in net_new)
+                    else:
+                        gone = all(line not in merge_lines and line not in head_lines for line in new_hunk)
+                if not gone:
                     continue
                 if not all(line in merge_lines and line in head_lines for line in old_hunk):
                     continue
