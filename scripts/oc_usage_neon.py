@@ -23,6 +23,7 @@ import time
 from urllib.parse import quote
 
 import oc_usage_api as api
+import model_catalog
 
 HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
 SOURCE = "estimated · native transcripts referenced by the host, corroborated by host invocation rows"
@@ -45,12 +46,6 @@ NOTES = [
     "count; an in-flight call, an unfinished trailing line, or a call stamped slightly after the clock is pending.",
     "Native compaction records are not planner invocations and are excluded; their quota debit is not calibrated.",
 ]
-# The native transcript names each planner invocation by its applied model and thinking level, so Neon is one
-# model under several strings. The levels are those the Manager App offers a Neon Manager
-# (transcription-pane AGY_EFFORTS) and the native thought_level menu advertises; every level prices the same.
-MODELS = {"gemini-4-neon", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high",
-          "gemini-4-neon-xhigh"}
-
 # Scalar usage inputs only. These memos never hold transcript text or lifecycle decisions.
 _NATIVE_SCALARS = {}
 _NATIVE_LOCK = threading.Lock()
@@ -788,7 +783,7 @@ def _moment(value):
 #   id=oc-usage-neon@_call,
 #   slice_labels=opc-agents-prompts,
 #   kind=ast,
-#   comment=Extracts Neon transcript invocation identity, timestamp and disjoint token counts while validating non-checkpoint model names against the hardcoded five-item MODELS set.,
+#   comment=Extracts Neon transcript invocation identity, timestamp and disjoint token counts while validating non-checkpoint model names dynamically against model_catalog.neon_transcript_models.,
 # ]
 def _call(row, native, *, include_checkpoints=False):
     """Extract only invocation identity, time and disjoint counts; never retain content."""
@@ -803,7 +798,8 @@ def _call(row, native, *, include_checkpoints=False):
     if any(row.get(key) is True for key in ("partial", "truncated", "content_truncated", "is_truncated")):
         raise api.ProviderError("Neon invocation explicitly reports incomplete data")
     errored = not checkpoint and status == "ERROR"
-    if (status != "DONE" and not errored) or (not checkpoint and row.get("model") not in MODELS):
+    if ((status != "DONE" and not errored)
+            or (not checkpoint and row.get("model") not in model_catalog.neon_transcript_models())):
         raise api.ProviderError("Neon invocation has an unknown completion or model")
     step, stamp = row.get("step_index"), _moment(row.get("created_at"))
     counts = [row.get(key) for key in ("input_tokens", "cache_read_tokens", "output_tokens")]
@@ -1136,7 +1132,7 @@ def read_history(*, path=None, cache_dir=api._CACHE_DEFAULT, force=False, partia
 #   id=oc-usage-neon@calibrate_reading,
 #   slice_labels=opc-neon-usage,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validate a dated hand reading; fit the pooled host calibration only when calls are supplied (filtering calls against hardcoded MODELS) and keep named observations independent of pooled history.,
+#   comment=Validate a dated hand reading; fit the pooled host calibration only when calls are supplied, filtering calls against model_catalog.neon_transcript_models, and keep named observations independent of pooled history.,
 # ]
 def calibrate_reading(payload, calls=None):
     """Validate hand evidence; only the legacy host path fits an API-value allowance."""
@@ -1160,7 +1156,8 @@ def calibrate_reading(payload, calls=None):
             continue
         if remaining == 1:
             raise api.ProviderError("A full remaining fraction cannot fit the pooled allowance")
-        members = [call for call in calls if reset - seconds <= call["at"] <= observed and call["model"] in MODELS]
+        models = model_catalog.neon_transcript_models()
+        members = [call for call in calls if reset - seconds <= call["at"] <= observed and call["model"] in models]
         counts = [sum(call["tokens"][i] for call in members) for i in range(3)]
         value = sum(n * rate for n, rate in zip(counts, PRICES)) / 1_000_000
         if not members or value <= 0:

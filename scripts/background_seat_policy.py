@@ -8,6 +8,7 @@ Manager conversations.
 """
 from __future__ import annotations
 
+import agent_catalog
 
 BACKGROUND_ROLES = frozenset({
     "inbox", "inbox agent", "allocator", "allocator agent", "watch", "desk", "proxy", "claim-writer", "desk-proxy",
@@ -18,7 +19,7 @@ BACKGROUND_ROLES = frozenset({
 
 
 def is_neon(*, agent: str | None = None, model=None) -> bool:
-    """Recognize native aliases and actual model references without any live reads."""
+    """Recognize native aliases and model references through the local agent catalog."""
     if isinstance(model, dict):
         model = f"{model.get('providerID', '')}/{model.get('id', '')}"
     ref = str(model or "").strip().lower().split("#", 1)[0]
@@ -27,15 +28,14 @@ def is_neon(*, agent: str | None = None, model=None) -> bool:
     }:
         return True
     if agent:
-        from oc_backend import SeatError, agent_front_matter, native_quick_worker
+        from oc_backend import native_quick_worker
         native = native_quick_worker(agent)
         if native and native.get("backend") == "antigravity":
             return True
         if not ref:
-            try:
-                return is_neon(model=agent_front_matter(agent).get("model"))
-            except (SeatError, OSError, UnicodeError):
-                return False  # Existing agent admission still owns an unreadable or unknown name.
+            spec = agent_catalog.get_agent(agent)
+            if spec is not None:
+                return spec.backend == "antigravity" or is_neon(model=spec.model_ref)
     return False
 
 
@@ -64,7 +64,7 @@ def background_role(*, standing_role=None, row=None, launcher=None, role=None) -
 #   id=background-seat-policy@check_launch,
 #   slice_labels=opc-basic,opc-allocator,opc-agents-prompts,
 #   kind=ast,
-#   comment=Refuse Neon aliases and actual Antigravity models for standing and background role row or launcher stamps (inbox, allocator, watch, Desk/memory, automatic Desk report, boom finder/helper, sealed writer) before any launch effects; independent of posture closures and editable ladders. Boom gatherers and boom answerers (MGR_TOOL.boom, oc_view.research, oc_view.answer), wall-clock optimizers and Towers (ANALYST.wallclock, ANALYST.tower), ordinary program workers, Conductors and human Managers are allowed on Neon.,
+#   comment=Refuse Neon aliases and actual Antigravity models for standing and background role row or launcher stamps using agent_catalog routing facts, before any launch effects and independent of posture closures and editable ladders. Boom gatherers and boom answerers (MGR_TOOL.boom, oc_view.research, oc_view.answer), wall-clock optimizers and Towers (ANALYST.wallclock, ANALYST.tower), ordinary program workers, Conductors and human Managers remain allowed on Neon.,
 # ]
 def check_launch(*, agent=None, model=None, standing_role=None, row=None, launcher=None, role=None) -> None:
     """Raise before starting Neon background work; no override or posture bypass."""

@@ -41,13 +41,14 @@ for _stream in (sys.stdout, sys.stderr):
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from allocator_providers import load_provider_data, model_family as _shared_model_family, resolve_pool_group
+import agent_catalog
 
 _PROVIDERS = load_provider_data()
 
 SCHEMA_IN = "seat-allocation-problem/1"
 SCHEMA_OUT = "seat-allocation-solution/1"
 SOLVER_VERSION = "1.0"
-AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents" / "agent"
+AGENTS_DIR = agent_catalog.DEFAULT_PATH
 DEFAULT_NODE_LIMIT = 2_000_000
 DEFAULT_TIME_LIMIT = 20.0
 DEFAULT_HORIZON = 24.0
@@ -155,7 +156,6 @@ def _count(value: float):
 
 # ----------------------------------------------------------------------------------------------- agents and clocks
 
-_MODEL_LINE = re.compile(r"^model:\s*(\S+)\s*$", re.M)
 _AGENT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
 
@@ -163,25 +163,35 @@ _AGENT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 #   id=oc-allocator@Agents,
 #   slice_labels=opc-agents-prompts,
 #   kind=ast,
-#   comment=Caches agent-to-model lookups for the allocator across oc_backend.native_quick_worker and regex-scraped YAML frontmatter in agents/agent/<name>.md.,
+#   comment=Read live agent-to-model routing from agent_catalog and the native quick projection without stale model caches; preserve cached frontmatter reads only for an explicitly supplied legacy fixture directory.,
 # ]
 class Agents:
-    """Agent name → model from its file or the shared native quick registry, read once per name."""
+    """Agent name → catalog model, or a cached model from an explicit legacy fixture."""
 
-    def __init__(self, directory: Path | str = AGENTS_DIR):
-        self.directory = Path(directory)
+    def __init__(self, directory: Path | str | None = None):
+        self.directory = Path(directory) if directory is not None else None
+        self.live = self.directory is None or self.directory == AGENTS_DIR
         self._models: dict[str, str] = {}
 
     def model(self, name, where: str) -> str:
-        if isinstance(name, str) and name in self._models:
+        if not self.live and isinstance(name, str) and name in self._models:
             return self._models[name]
         if not isinstance(name, str) or not _AGENT_NAME.fullmatch(name):
             raise _fail(where, f"{_show(name)} is not an agent name")
         from oc_backend import native_quick_worker
         native = native_quick_worker(name)
         if native:
-            self._models[name] = f"{native['backend']}/{native['model']}"
-            return self._models[name]
+            model = f"{native['backend']}/{native['model']}"
+            if not self.live:
+                self._models[name] = model
+            return model
+        if self.live:
+            spec = agent_catalog.get_agent(name)
+            if spec is None:
+                raise _fail(where, f"unknown agent {name!r}: there is no catalog entry")
+            if not spec.model:
+                raise _fail(where, f"agent {name!r} has no model: in the catalog")
+            return spec.model
         path = self.directory / f"{name}.md"
         try:
             text = path.read_text(encoding="utf-8")
@@ -191,10 +201,11 @@ class Agents:
         if text.startswith("---"):
             end = text.find("\n---", 3)
             front = text[3:end] if end > 0 else text
-        found = _MODEL_LINE.search(front)
-        if not found:
+        ref = next((line.partition(":")[2].strip().strip("'\"") for line in front.splitlines()
+                    if line.startswith("model:")), None)
+        if not ref:
             raise _fail(where, f"agent {name!r} has no model: line in {path}")
-        self._models[name] = found.group(1).split("#", 1)[0]
+        self._models[name] = ref.split("#", 1)[0]
         return self._models[name]
 
 
@@ -2018,12 +2029,20 @@ def _ledger_dollars(acc: dict, window: dict, five: dict | None, settings: dict |
     return _sig(limit), _sig(used), five_hour, note
 
 
+# @beacon[
+#   id=oc-allocator@_agent_models,
+#   slice_labels=opc-agents-prompts,opc-allocator,
+#   kind=ast,
+#   comment=Enumerate catalog agents for live ledger allowance models through the existing Agents reader, preserving explicit legacy-directory enumeration and skipping only agents without a routable model.,
+# ]
 def _agent_models(agents: Agents) -> dict:
-    """{agent name: model id} for every agent file, read once (the ledger's allowance needs the models it serves)."""
+    """Return allowance model identities from the catalog or an explicit legacy directory."""
     out = {}
-    for path in sorted(agents.directory.glob("*.md")):
+    names = (sorted(agent_catalog.load_catalog()) if agents.live else
+             sorted(path.stem for path in agents.directory.glob("*.md")))
+    for name in names:
         try:
-            out[path.stem] = agents.model(path.stem, "agents")
+            out[name] = agents.model(name, "agents")
         except ProblemError:
             continue
     return out

@@ -6,9 +6,9 @@ ROUTING (decision D1, build plan [ap:0OP1FK]). An agent or model whose provider 
 `openrouter/anthropic/…` (the `-or` twins are the per-row "Claude through OpenCode" choice). One global emergency
 switch sends anthropic/* back to OpenCode (Anthropic API billing): `"claude_backend": "opencode"` in
 scripts/.oc_config.json, or env OC_CLAUDE_BACKEND=opencode (env wins). It is printed loudly whenever it changes a route.
-An agent file whose front matter says `backend: claude-code` exists only for Claude Code: the switch refuses it loudly
+An agent whose catalog entry says `backend: claude-code` exists only for Claude Code: the switch refuses it loudly
 instead of sending it to OpenCode, where it is not installed.
-Host-only aliases in config/native-quick-workers.json route first, without installing an OpenCode agent or provider.
+Host-only aliases in config/agents.toml route first, without installing an OpenCode agent or provider.
 Only explicit agy- handles select Antigravity; native UUIDs never become host ids by inference.
 
 IDS. A Claude session's id is `cc-<uuid>`, the host's execution id. `resolve_claude_id` accepts the exact id, a bare
@@ -58,9 +58,10 @@ from typing import Any, Callable
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import agent_catalog
+import model_catalog
+
 REPO = HERE.parent
-AGENT_DIR = REPO / "agents" / "agent"
-NATIVE_QUICK_WORKERS = REPO / "config" / "native-quick-workers.json"
 CONFIG_PATH = HERE / ".oc_config.json"          # the same file oc_common.load_config reads
 DEFAULT_SOCKET = Path(f"/tmp/opencode/cc-{os.getuid()}/host.sock")   # = claude_headless.host.SOCKET_PATH
 SOCKET_ENV = "OC_CLAUDE_HOST_SOCKET"
@@ -240,22 +241,17 @@ def load_settings(config: dict | None = None, environ: dict | None = None) -> di
 #   id=oc-backend@agent_front_matter,
 #   slice_labels=opc-agents-prompts,
 #   kind=ast,
-#   comment=Scrapes model and backend fields from agents/agent/<agent>.md YAML frontmatter using regex matching; raises SeatError on invalid or missing agent files.,
+#   comment=Projects exactly model and backend from agent_catalog.get_agent, preserving model effort and backend pins; raises SeatError on invalid or unknown agent names without reading Markdown frontmatter.,
 # ]
 def agent_front_matter(agent: str) -> dict:
-    """`model:` and `backend:` from agents/agent/<agent>.md's front matter → {"model": "p/m#v" | None, "backend": …}."""
+    """Project the catalog's routing fields as {"model": "p/m#v" | None, "backend": …}."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", agent or ""):
         raise SeatError(f"❌ {agent!r} is not an agent name")
-    path = AGENT_DIR / f"{agent}.md"
-    if not path.exists():
-        raise SeatError(f"❌ no agent file {path} — give --model, or use a registered agent name (CAST [ap:DDXU5A])")
-    text = path.read_text(encoding="utf-8")
-    head = text.split("\n---", 1)[0] if text.startswith("---") else ""
-    fields = {}
-    for key in ("model", "backend"):
-        m = re.search(rf"^{key}:\s*(\S+)\s*$", head, re.M)
-        fields[key] = m.group(1).strip("'\"") if m else None
-    return fields
+    spec = agent_catalog.get_agent(agent)
+    if spec is None:
+        raise SeatError(f"❌ no registered agent {agent!r} — give --model, or use a registered agent name "
+                        "(CAST [ap:DDXU5A])")
+    return {"model": spec.model_ref, "backend": spec.backend}
 
 
 def model_parts(spec: str | dict) -> dict:
@@ -279,11 +275,11 @@ _announced: set = set()
 #   id=oc-backend@native_quick_workers,
 #   slice_labels=opc-basic,opc-allocator,opc-agents-prompts,
 #   kind=ast,
-#   comment=Read config/native-quick-workers.json (the sole file reader for host-only Antigravity quick aliases, their quota_note, doctrine_source and context_reference); these entries are not installed provider routes or dispatched agents.,
+#   comment=Project host-only Antigravity aliases through agent_catalog.native_quick_workers_projection with the exact eight legacy keys, bare model ids and catalog context references; these entries are not installed provider routes or dispatched agents.,
 # ]
 def native_quick_workers() -> dict:
     """The shared native quick alias registry, including its unmetered family descriptions."""
-    return json.loads(NATIVE_QUICK_WORKERS.read_text(encoding="utf-8"))
+    return agent_catalog.native_quick_workers_projection()
 
 
 def native_quick_worker(agent: str | None) -> dict | None:
@@ -301,21 +297,24 @@ def is_agy_handle(handle: str | None) -> bool:
 
 
 def _antigravity_entries() -> list[tuple[str, dict]]:
-    """Host-registered Antigravity (alias, definition) pairs from config/native-quick-workers.json."""
-    return [(alias, entry) for alias, entry in native_quick_workers().items()
-            if isinstance(entry, dict) and entry.get("backend") == "antigravity" and entry.get("model")]
+    """Project native pairs with the catalog launch default first, independent of agent ordering."""
+    entries = [(alias, entry) for alias, entry in native_quick_workers().items()
+               if isinstance(entry, dict) and entry.get("backend") == "antigravity" and entry.get("model")]
+    default = model_catalog.antigravity_launch_descriptor()["launch_default"]
+    return sorted(entries, key=lambda pair: not (
+        pair[1]["model"] == default["model"] and pair[1].get("effort") == default["effort"]))
 
 
 # @beacon[
 #   id=oc-backend@backend_for,
 #   slice_labels=opc-basic,opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Route host-only native quick aliases first; route antigravity provider references whose model is registered in config/native-quick-workers.json to antigravity; preserve anthropic to Claude and all other provider routes to OpenCode with the existing loud Claude backend switch.,
+#   comment=Route catalog-projected native quick aliases first and registered Antigravity provider references to antigravity; preserve agent_catalog backend pins, anthropic to Claude and all other provider routes to OpenCode with the existing loud Claude backend switch and D6 isolation.,
 # ]
 def backend_for(agent_or_model: str | dict, *, settings: dict | None = None, announce: bool = True,
                 stream=None) -> str:
     """'antigravity', 'claude' or 'opencode' for a host alias, agent or provider/model reference.
-    An agent file without a `model:` line cannot be routed (pass its model ref instead). The Claude settings (the
+    An agent without a catalog model cannot be routed (pass its model ref instead). The Claude settings (the
     switch) are read only for an anthropic/* route, so an OpenCode or Antigravity route never depends on them."""
     if isinstance(agent_or_model, str) and (native := native_quick_worker(agent_or_model)):
         return native["backend"]
@@ -368,13 +367,14 @@ def backend_for(agent_or_model: str | dict, *, settings: dict | None = None, ann
 #   id=oc-backend@claude_launch_choice,
 #   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Model and effort for a Claude launch from --model / --variant / the agent file (precedence and conflicts as oc_seat), validated by the host's own admission rule (haiku/sonnet/opus/fable; Fable 5.1 and 5.2 run on Max like Opus).,
+#   comment=Model and effort for a Claude launch from --model, --variant and agent_catalog routing fields with unchanged precedence and conflicts; validate efforts and native Max model ids dynamically through model_catalog without consulting display pricing.,
 # ]
 def claude_launch_choice(agent: str | None = None, model: str | None = None, variant: str | None = None) -> dict:
     """{"model": host model name, "effort": level, "model_ref": "anthropic/…#level"} for a Claude launch.
-    Precedence as in oc_seat: --model beats the agent file's model; --variant beats the model's #variant, which beats
-    the agent file's. An explicit --variant that differs from an explicit --model#variant is a conflict."""
-    from claude_headless.launch import EFFORT_LEVELS, _validated_model
+    Precedence as in oc_seat: --model beats the catalog model; --variant beats the model's #variant, which beats
+    the agent effort. An explicit --variant that differs from an explicit --model#variant is a conflict."""
+    from claude_headless.launch import _validated_model
+    efforts = model_catalog.canonical_efforts()
     fields = agent_front_matter(agent) if agent else {"model": None, "backend": None}
     spec = model or fields["model"]
     if not spec:
@@ -387,11 +387,13 @@ def claude_launch_choice(agent: str | None = None, model: str | None = None, var
     file_variant = model_parts(fields["model"])["variant"] if fields["model"] else None
     effort = variant or parts["variant"] or file_variant
     if not effort:
-        raise SeatError(f"❌ no thinking level for {spec}: give --variant ({'|'.join(EFFORT_LEVELS)})")
-    if effort not in EFFORT_LEVELS:
-        raise SeatError(f"❌ thinking level {effort!r} is not a Claude Code effort ({'|'.join(EFFORT_LEVELS)})")
+        raise SeatError(f"❌ no thinking level for {spec}: give --variant ({'|'.join(efforts)})")
+    if effort not in efforts:
+        raise SeatError(f"❌ thinking level {effort!r} is not a Claude Code effort ({'|'.join(efforts)})")
     try:
         _validated_model(parts["model"])
+    except model_catalog.InvalidModelsConfig:
+        raise
     except ValueError:
         raise SeatError(f"❌ {parts['model']}: the Claude host admits haiku/sonnet/opus/fable or "
                         "claude-(haiku|sonnet|opus|fable)-N names only") from None
@@ -402,7 +404,7 @@ def claude_launch_choice(agent: str | None = None, model: str | None = None, var
 #   id=oc-backend@agy_launch_choice,
 #   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Resolve Antigravity model and thinking level against the native registry. Explicit unsupported levels refuse; an unsupported inherited level uses the model's registered default with one explanation line. Return the same normalized launch choice for fresh, fork and resume callers.,
+#   comment=Resolve Antigravity model and thinking level against agent_catalog's native projection with bare model ids and model_catalog's launch default first, independent of TOML ordering. Explicit unsupported levels refuse; an unsupported inherited level uses the registered default with one explanation line. Return the same normalized launch choice for fresh, fork and resume callers.,
 # ]
 def agy_launch_choice(model: str, variant: str | None = None, *, inherited_variant: str | None = None) -> dict:
     """Resolve explicit model/variant first, then a supported inherited level, then the registered default.

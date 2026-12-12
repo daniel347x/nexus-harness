@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-AGENTS = HERE.parent / "agents" / "agent"
+AGENTS = None
 POSTURE = HERE / "oc_posture.py"
 LADDERS_PAGE = "[ap:UM3CSW]"
 SHORT = ("hot", "wall")
@@ -76,8 +76,8 @@ def call_families() -> dict[str, str]:
     return dict(CALL_FAMILIES)
 
 
-def seat_model(seat: str, agents: Path = AGENTS) -> str | None:
-    """A file-backed seat or its quick twin, including a registered host-only quick alias."""
+def seat_model(seat: str, agents: Path | None = AGENTS) -> str | None:
+    """A catalog seat or its quick twin, with an optional legacy fixture directory."""
     for name in (seat, f"quick-{seat}"):
         model = model_of_agent(name, agents)
         if model:
@@ -378,21 +378,27 @@ def posture_lines(seats: list[tuple[str, str, str | None]], *, flag: str = "--ag
 #   id=oc-seat-posture@model_of_agent,
 #   slice_labels=opc-agents-prompts,
 #   kind=ast,
-#   comment=Resolves an agent's provider/model#effort reference from oc_backend.native_quick_worker first, else regex-scrapes ^model: from agents/agent/<agent>.md; reused by posture step_down and oc_view_research._registered_quick.,
+#   comment=Resolve an agent's provider/model#effort from the native quick projection or agent_catalog, preserving an explicit legacy fixture directory without scraping the live Markdown tree; reused by posture step_down and oc_view_research._registered_quick.,
 # ]
-def model_of_agent(agent: str | None, agents: Path = AGENTS) -> str | None:
-    """A quick agent's file or native registry model identity, never an invented installed agent."""
+def model_of_agent(agent: str | None, agents: Path | None = None) -> str | None:
+    """A catalog or native model identity, with an explicit legacy fixture override."""
     if not agent:
         return None
     from oc_backend import native_quick_worker
     native = native_quick_worker(agent)
     if native:
         return f"{native['backend']}/{native['model']}#{native['effort']}"
-    f = agents / f"{agent}.md"
+    import agent_catalog
+    if agents is None or Path(agents) == agent_catalog.DEFAULT_PATH:
+        spec = agent_catalog.get_agent(agent)
+        return spec.model_ref if spec is not None else None
+    f = Path(agents) / f"{agent}.md"
     if not f.exists():
         return None
-    m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
-    return m.group(1) if m else None
+    text = f.read_text(encoding="utf-8")
+    front = text.split("\n---", 1)[0] if text.startswith("---") else text
+    return next((line.partition(":")[2].strip().strip("'\"") for line in front.splitlines()
+                 if line.startswith("model:")), None)
 
 
 # ---------------------------------------------------------------------------------------------- closed families

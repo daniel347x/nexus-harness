@@ -50,6 +50,10 @@ import sys
 import uuid as uuid_module
 from urllib.parse import urlsplit
 
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import model_catalog
 from memory_cap_exec import CLAUDE_ID, CLAUDE_PREVIOUS, CLAUDE_SHELL, INSTALL_DIR, REAL_SHELL
 import native_surface
 import service_env
@@ -108,8 +112,13 @@ WORKFLOWY_PATH = "/mcp"
 MCP_SERVER_TIMEOUT_MS = 3600000
 """One-hour per-server MCP timeout, for the ``timeout`` key of the per-run MCP config."""
 
-EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultracode")
-"""The effort levels the installed CLI documents; anything else is refused, not silently altered."""
+def __getattr__(name: str):
+    """Keep the public catalog tuple views current across in-process catalog reloads."""
+    if name == "EFFORT_LEVELS":
+        return model_catalog.canonical_efforts()
+    if name == "MAX_MODEL_FAMILIES":
+        return model_catalog.claude_max_families()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 FORCED_LAUNCH_ENV = {
     "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1",
@@ -953,31 +962,23 @@ def _validated_directory(value: str, what: str) -> str:
     return str(path)
 
 
-_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+\-\[\]]{0,127}")
-
-MAX_MODEL_FAMILIES = ('haiku', 'sonnet', 'opus', 'fable')
-"""Claude Code's family aliases on Dan's Max subscription (2.1.299 offers `fable` → claude-fable-5-1, effort
-low..max); an explicit name must be `claude-‹family›-N…`. A newer release the CLI does not know yet (2.1.300 and
-claude-fable-5-2) runs by its full id, never by the alias: see :data:`UNRECOGNIZED_MODEL_ENV`."""
-
-
 # @beacon[
 #   id=claude-headless@_validated_model,
 #   slice_labels=opc-agents-prompts,
 #   kind=ast,
-#   comment=Validates native Claude Max model aliases (hardcoded MAX_MODEL_FAMILIES: haiku, sonnet, opus, fable) and explicit claude-family-N names beside module-level EFFORT_LEVELS validation.,
+#   comment=Validates native Claude Max model ids and family aliases dynamically through model_catalog.is_valid_claude_max_model; the same catalog owns canonical effort validation with no local model or effort table.,
 # ]
 def _validated_model(model: str) -> str:
-    if not isinstance(model, str) or not _MODEL_RE.fullmatch(model):
-        raise ValueError(f"model must be a plain model name or alias: {model!r}")
-    if model not in MAX_MODEL_FAMILIES and not re.fullmatch(r'claude-(?:haiku|sonnet|opus|fable)-[0-9][0-9.-]*', model):
-        raise ValueError('native Max host requires haiku/sonnet/opus/fable or an explicit matching Claude model; provider/paid-context routes are unqualified')
+    if not model_catalog.is_valid_claude_max_model(model, allow_family_alias=True):
+        raise ValueError(f"native Max host requires a catalog Claude model name or family alias: {model!r}; "
+                         "provider/paid-context routes are unqualified")
     return model
 
 
 def _validated_effort(effort: str) -> str:
-    if effort not in EFFORT_LEVELS:
-        raise ValueError(f"effort must be one of {', '.join(EFFORT_LEVELS)}: {effort!r}")
+    levels = model_catalog.canonical_efforts()
+    if effort not in levels:
+        raise ValueError(f"effort must be one of {', '.join(levels)}: {effort!r}")
     return effort
 
 
@@ -1044,7 +1045,7 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Builds fixed native launches from bound settings and role policy; validates model and effort via _validated_model and _validated_effort; resumes and forks retain primary snapshots while migrating both the Workflowy URL and the context-tool script path in mcp.json to the running host's own tree, Manager agents regenerate per generation, and forks retain base agent/request bytes and original source provenance. The child environment starts from the host's own os.environ through sanitize_environment (service_env.child_environment: every runtime's inventory names dropped, then the Max-only removals), then takes the profile env, the forced gates, the request environment, the chosen login and the Workflowy bearer.,
+#   comment=Builds fixed native launches from bound settings and role policy; validates model and effort dynamically through model_catalog via _validated_model and _validated_effort; resumes and forks retain primary snapshots while migrating both the Workflowy URL and the context-tool script path in mcp.json to the running host's own tree, Manager agents regenerate per generation, and forks retain base agent/request bytes and original source provenance. The child environment starts from the host's own os.environ through sanitize_environment (service_env.child_environment: every runtime's inventory names dropped, then the Max-only removals), then takes the profile env, the forced gates, the request environment, the chosen login and the Workflowy bearer.,
 # ]
 def build_launch(
     run_dir: Path,

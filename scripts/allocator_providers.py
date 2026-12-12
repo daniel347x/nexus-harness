@@ -29,8 +29,10 @@ import time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import agent_catalog
+
 DATA_PATH = Path(__file__).resolve().parent.parent / "config" / "allocator-providers.json"
-AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents" / "agent"
+AGENTS_DIR = agent_catalog.DEFAULT_PATH
 SCHEMA = "allocator-providers/2"
 _METADATA = ("basis", "source")   # a conversion row's keys that are not conversions
 _REQUIRED = (
@@ -48,7 +50,6 @@ _BODY_FIELD_RE = {
     "code": re.compile(r'"code"\s*:\s*"([a-z0-9_.:-]+)"', re.I),
     "type": re.compile(r'"type"\s*:\s*"([a-z0-9_.:-]+)"', re.I),
 }
-_MODEL_LINE_RE = re.compile(r"^model:\s*(\S+)\s*$", re.M)
 _GENERIC_ERROR_TYPES = frozenset({"error", "api_error", "invalid_request_error", "server_error"})
 _WINDOW_KIND_HOURS = {
     "rolling_5h": 5.0,
@@ -1163,14 +1164,17 @@ def model_family(model: str) -> str:
 #   id=allocator-providers@agent_model,
 #   slice_labels=opc-agents-prompts,
 #   kind=ast,
-#   comment=LRU-cached regex scraper reading the declared model: line from agents/agent/<agent>.md to feed allocator agent_model_family lookups.,
+#   comment=Read the declared model dynamically from agent_catalog for live allocator family lookups; an explicit legacy fixture directory reads only its model frontmatter line without caching live catalog values.,
 # ]
-@lru_cache(maxsize=256)
 def agent_model(agent: str, agents_dir: str | Path | None = None) -> str | None:
-    """Read an agent file's declared model: line (or None when absent or no file exists)."""
+    """Read a catalog model, preserving an explicit legacy-directory fixture override."""
     if not agent or not isinstance(agent, str):
         return None
     directory = Path(agents_dir) if agents_dir is not None else AGENTS_DIR
+    if (agents_dir is None or directory == AGENTS_DIR or not directory.is_dir()
+            or directory == DATA_PATH.parent.parent / "agents" / "agent"):
+        spec = agent_catalog.get_agent(agent)
+        return spec.model if spec is not None else None
     path = directory / f"{agent}.md"
     try:
         text = path.read_text(encoding="utf-8")
@@ -1180,12 +1184,15 @@ def agent_model(agent: str, agents_dir: str | Path | None = None) -> str | None:
     if text.startswith("---"):
         end = text.find("\n---", 3)
         front = text[3:end] if end > 0 else text
-    found = _MODEL_LINE_RE.search(front)
-    return found.group(1).split("#", 1)[0] if found else None
+    for line in front.splitlines():
+        if line.startswith("model:"):
+            value = line.partition(":")[2].strip().strip("'\"")
+            return value.split("#", 1)[0] or None
+    return None
 
 
 def agent_model_family(agent: str | None, *, agents_dir: str | Path | None = None) -> str | None:
-    """The maker family of an agent's declared model from agents/agent/<agent>.md, or None."""
+    """The maker family of an agent's catalog model or explicit legacy fixture, or None."""
     if not agent:
         return None
     model = agent_model(agent, agents_dir)

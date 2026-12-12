@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 
+import agent_catalog
 from allocator_providers import model_twin
 from oc_client import model_ref_str, parse_model_ref
 
@@ -26,7 +27,7 @@ def gpt61_twin(model: str | dict | None) -> str | None:
 #   id=oc-gpt62-guard@check_launch,
 #   slice_labels=opc-basic,opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Check only a newly resolved GPT-6.2 launch on OpenAI or OpenRouter and name its exact older model twin plus hardcoded four-prefix agent twin (quick-sol62, sol62, quick-astra62, astra62); explicit replay flags or environment override it. Warn while WARNING_ONLY is true and otherwise refuse without touching existing sessions.,
+#   comment=Check only a newly resolved GPT-6.2 launch on OpenAI or OpenRouter and name its exact older model twin plus agent_catalog.twin_agent when registered; explicit replay flags or environment override it. Warn while WARNING_ONLY is true and otherwise refuse without touching existing sessions.,
 # ]
 def check_launch(model: str | dict | None, *, agent: str | None = None,
                  allow_gpt62: bool = False, environ=None) -> None:
@@ -38,11 +39,10 @@ def check_launch(model: str | dict | None, *, agent: str | None = None,
     ref = parse_model_ref(model) if isinstance(model, str) else model
     agent_twin = None
     if agent:
-        for old, new in (("quick-sol62", "quick-sol61"), ("sol62", "sol61"),
-                         ("quick-astra62", "quick-astra"), ("astra62", "astra")):
-            if agent == old or agent.startswith(old + "-"):
-                agent_twin = new + agent[len(old):]
-                break
+        try:
+            agent_twin = agent_catalog.twin_agent(agent)
+        except agent_catalog.UnknownAgentError:
+            pass  # Ad-hoc model launches need no registered agent twin.
     message = (
         f"GPT-6.2 launch {model_ref_str(ref)}: Dan, Manager-Session-330 [ap:TP7NN2], ruled "
         "\"We're not going to be using GPT-6.2 under any circumstances, for any role, period.\" "
