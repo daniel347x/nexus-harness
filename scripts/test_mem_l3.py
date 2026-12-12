@@ -604,6 +604,65 @@ def test_ruling_refresh_preserves_stamps_owned_by_other_pages(tmp_path):
     desk.close()
 
 
+@pytest.mark.parametrize("legacy_meta", ["{}", "", '{"legacy": true}'])
+@pytest.mark.parametrize("verifiable", [True, False])
+def test_legacy_ruling_quote_metadata_rebuilds_once_without_vector_churn(
+        tmp_path, monkeypatch, legacy_meta, verifiable):
+    """Structured Desk rows repair old edges once; unchanged L5 text keeps its exact stored vectors."""
+    from memory.codec import index_sizes
+    from memory.spaces import SPACES
+    monkeypatch.setattr(formats, "parse_grill_note",
+                        lambda text: pytest.fail("Structured L5 ingest must not parse note prose"))
+    db = store.open_index(tmp_path / "index.sqlite3")
+    seed_l1(db)
+    desk = live_desk(tmp_path)
+    notes = ruling_fixture()["notes"]
+    if not verifiable:
+        notes[0]["quote"] = "This invented quotation was never said by Dan."
+    ruling = issue_ruling(desk, notes=notes)
+    cfg = {"engine_store_path": str(desk.store.path)}
+    l45.ingest_rulings(args(db), cfg, desk=desk)
+    key = "ruling:" + ruling["id"]
+    before_doc = db.execute("SELECT * FROM docs WHERE key=?", (key,)).fetchone()
+    built = l45.ruling_document(db, ruling, modified=before_doc["modified_ts"])
+    old_doc = {k: v for k, v in built[0].items() if k not in ("content_sha", "page_sha")}
+    old_doc["meta_json"]["rests_on"][0]["verified"] = True
+    old_edges = [{**edge, "how": "verified", "meta_json": legacy_meta}
+                 if edge["rel"] == "rests_on" else edge for edge in built[2]]
+    l45.replace_document(db, l45.pages.finish_doc(old_doc, built[1], old_edges))
+    chunk_id = db.execute("SELECT c.chunk_id FROM chunks c JOIN docs d USING(doc_id) "
+                          "WHERE d.key=? AND c.class='ruling'", (key,)).fetchone()[0]
+    space = SPACES["pplx-ctx-2048"]
+    db.execute("INSERT INTO vec(chunk_id,space,model,v,page_sha) VALUES(?,?,?,?,?)",
+               (chunk_id, space.name, space.model, b"\0" * index_sizes(db, space.dimensions)[0],
+                before_doc["page_sha"]))
+    db.commit()
+    vectors = [tuple(row) for row in db.execute("SELECT space,model,v,page_sha FROM vec")]
+    authority = desk.seq_witness(0)
+    captured = []
+    db.set_trace_callback(captured.append)
+    try:
+        repaired = l45.ingest_rulings(args(db), cfg, desk=desk)
+    finally:
+        db.set_trace_callback(None)
+    assert repaired["mode"] == "rebuild" and repaired["documents"] == 1
+    checks = [sql for sql in captured if 'meta_json NOT LIKE' in sql]
+    assert len(checks) == 1
+    stored = db.execute("SELECT how,meta_json FROM edges WHERE src=? AND rel='rests_on'", (key,)).fetchone()
+    assert stored["how"] == ("verified" if verifiable else "declared")
+    if verifiable:
+        assert json.loads(stored["meta_json"])["quote"] == notes[0]["quote"]
+    assert db.execute("SELECT page_sha FROM docs WHERE key=?", (key,)).fetchone()[0] == before_doc["page_sha"]
+    assert [tuple(row) for row in db.execute("SELECT space,model,v,page_sha FROM vec")] == vectors
+    assert desk.seq_witness(0) == authority
+    changes = db.total_changes
+    again = l45.ingest_rulings(args(db), cfg, desk=desk)
+    assert again["mode"] == "incremental" and again["documents"] == 0
+    assert db.total_changes == changes
+    db.close()
+    desk.close()
+
+
 def test_claim_quotation_cannot_verify_pasted_words_in_the_named_turn(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     text = "These are copied agent words, not Dan's own words."

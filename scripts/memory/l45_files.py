@@ -398,10 +398,10 @@ def _rebuild_rulings(db, desk, cutoff):
 #   id=opc-memory@l5_ingest_rulings,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Requires the live Desk protocol and reads only short read-only snapshot pages with SQL update clocks; incrementally commits nonce-chained witnesses per page or reconciles the full 730-day eligible L5 population in four phases after restore skew, reading and writing ingest_watermarks('l5_desk'). Never reads Git or falls back to a second ruling store and never prunes authoritative rows.,
+#   comment=Requires the live Desk protocol and reads only structured Desk snapshot pages with SQL update clocks. Checks once for pre-fix verified ruling rests_on edges missing quote metadata and uses the existing four-phase L5 rebuild to repair them from structured notes or downgrade unverifiable edges, so later runs stay incremental and L1 can clear pending references without parsing prose. Otherwise commits nonce-chained incremental pages or reconciles restore skew through the same watermark path; never reads Git or a second ruling store and never prunes authoritative rows.,
 # ]
 def ingest_rulings(args, cfg, *, desk=None, repo=None):
-    """Ingest the sole Desk authority; repo is ignored, never a fallback source."""
+    """Ingest the sole structured Desk authority and repair pre-fix quote metadata in one rebuild."""
     owned = desk is None
     if owned:
         desk = Desk.reader(cfg.get("engine_store_path"))
@@ -415,9 +415,13 @@ def ingest_rulings(args, cfg, *, desk=None, repo=None):
         seq = int(wm.get("cursor_int") or 0)
         chain = wm.get("chain_hash")
         rebuild = bool(wm.get("rebuild_in_progress"))
+        missing_quotes = db.execute("""SELECT 1 FROM edges
+            WHERE src LIKE 'ruling:%' AND rel='rests_on' AND how='verified'
+              AND (meta_json IS NULL OR meta_json='' OR meta_json='{}'
+                   OR meta_json NOT LIKE '%"quote"%') LIMIT 1""").fetchone() is not None
         identity, maximum, witness, _ = desk.seq_witness(seq)
         incremental = (
-            not getattr(args, "full", False) and not rebuild and previous_id == identity
+            not getattr(args, "full", False) and not rebuild and not missing_quotes and previous_id == identity
             and seq <= maximum and (seq == 0 or witness is not None and witness == chain))
         if not incremental:
             return _rebuild_rulings(db, desk, cutoff)

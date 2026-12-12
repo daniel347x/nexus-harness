@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 
-from memory import formats, quote, store
+from memory import quote, store
 
 
 class UnclearReference(Exception):
@@ -26,10 +26,10 @@ def _prefix_bounds(key):
 #   id=opc-memory@quoted_span,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads exact edge quotation metadata and existing source quotes from the same index. For a verified ruling rests_on edge whose metadata is empty, decodes only that ruling's own load-bearing note chunks with the existing grill-note codec and selects the matching exact quotation through quote.find; never opens another store or source reader.,
+#   comment=Reads exact quotation metadata only from an indexed edge or its source's structured quotes. Missing ruling edge quotes are repaired by the existing structured L5 ingest before a later L1 pass; never parses rendered notes or opens another source reader.,
 # ]
 def quoted_span(db, edge):
-    """Resolve one indexed edge's exact span, including its own pre-fix ruling note representation."""
+    """Resolve an exact indexed quotation; rendered note prose is never a quotation source."""
     meta = json.loads(edge.get("meta_json") or "{}")
     if meta.get("quote"):
         return meta["quote"]
@@ -38,25 +38,6 @@ def quoted_span(db, edge):
         for item in source.get("meta", {}).get("quotes", []):
             if isinstance(item, dict) and item.get("ref") == edge["dst"] and item.get("text"):
                 return item["text"]
-        if (not meta and edge["src"].startswith("ruling:") and source["kind"] == "ruling"
-                and edge["rel"] == "rests_on" and edge["how"] == "verified"):
-            quotations = []
-            for row in db.execute(
-                    "SELECT text FROM chunks WHERE doc_id=? AND class='note' ORDER BY seq",
-                    (source["doc_id"],)):
-                try:
-                    note = formats.parse_grill_note(row["text"])
-                except formats.FormatError:
-                    continue
-                if (note.get("basis") == "quoted" and note.get("load_bearing")
-                        and note.get("ref") == edge["dst"] and note.get("quote")):
-                    quotations.append(note["quote"])
-            if quotations:
-                # The original edge may have verified a later note sharing the same ref.
-                # If none survives, return its exact span for replace_doc to invalidate normally.
-                key = edge["dst"].rsplit("¶", 1)[0]
-                return next((text for text in quotations if quote.find(
-                    db, text, source_ref=key, classes=("said",)).found), quotations[0])
     return None
 
 
@@ -113,7 +94,7 @@ def remove_doc(db, key, *, report_revoked=False):
 #   id=opc-memory@replace_l1_references,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Replaces corrected L1 chunks using indexed edge ranges and rechecks exact quotations and references. Persists recovered ruling quotes on their remapped edges so later corrections need no legacy note decode. History retains unclear old paragraphs with database-owned chunk identities removed before hashing and upsert, so a second pass writes nothing; strict note rebuilds revoke unmappable edges instead.,
+#   comment=Replaces corrected L1 chunks using indexed edge ranges and rechecks exact quotation metadata and references. History retains unclear old paragraphs with database-owned chunk identities removed before hashing and upsert, so a second pass writes nothing; a later pass can clear pending ruling references after structured L5 repair, while strict note rebuilds revoke unmappable edges instead.,
 # ]
 def replace_doc(db, doc, *, retain_unclear=True):
     """Rebuild L1 with indexed exact edge migration and stable pending chunks; strict notes revoke."""
@@ -180,8 +161,6 @@ def replace_doc(db, doc, *, retain_unclear=True):
                     continue
                 target = found.ref
                 edge["ts"] = found.turn_ts
-                if edge["src"].startswith("ruling:") and not json.loads(edge.get("meta_json") or "{}"):
-                    edge["meta_json"] = store.json_text({"quote": span})
             else:
                 target = key if edge["dst"] == key else exact_map.get(edge["dst"])
                 if not target:

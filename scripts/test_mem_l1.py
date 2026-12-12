@@ -271,9 +271,13 @@ SECOND = ("This second paragraph is also deliberately long enough to stand alone
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_ruling_rests_on_quote_remaps_and_clears_pending(tmp_path, monkeypatch, legacy):
-    """A ruling edge recovers its exact span from metadata, or from its rendered notes for legacy edges."""
+    """Structured L5 repair supplies missing edge metadata before a later L1 pass clears pending."""
+    from memory import formats
+    from test_mem_l3 import live_desk, issue_ruling
     db = store.open_index(tmp_path / "index.sqlite3")
     monkeypatch.setattr(l1, "live_turns", lambda *a, **kw: [])
+    monkeypatch.setattr(formats, "parse_grill_note",
+                        lambda text: pytest.fail("Ingest must never parse rendered grill notes"))
     key = "h:claude:cc-fixture#turn"
     old_text = FIRST + "\n\n" + SECOND + QUOTED
     new_text = SECOND + QUOTED + "\n\n" + FIRST
@@ -281,8 +285,7 @@ def test_ruling_rests_on_quote_remaps_and_clears_pending(tmp_path, monkeypatch, 
     l1.ingest(args, {}, sessions=[_turn_session(old_text)])
     old_ref = key + "¶3"
     assert db.chunk_by_ref(old_ref)["text"].endswith(QUOTED)
-    ruling = {"id": "DR-20261209-001", "title": "A quoted basis", "outcome": "settled",
-              "state": "active", "item": {"ref": "B0001.1", "program": "[ap:TE5SN4]"},
+    payload = {"title": "A quoted basis", "outcome": "settled", "state": "active",
               "question": "Did he ask for live operation?", "ruling": "Yes.",
               "written": {"by": "desk fixture", "at": "2026-12-02T07:00:00Z"},
               "rests_on": [{"ref": old_ref, "level": 1, "verified": True}],
@@ -292,28 +295,44 @@ def test_ruling_rests_on_quote_remaps_and_clears_pending(tmp_path, monkeypatch, 
                         {"n": 2, "basis": "quoted", "level": 1, "load_bearing": True,
                          "q": "Did he ask for live operation?", "a": "Yes.",
                          "quote": QUOTED, "ref": old_ref}]}
-    l45.replace_document(db, l45.ruling_document(db, ruling))
+    desk = live_desk(tmp_path)
+    ruling = issue_ruling(desk, **payload)
+    l5_args = SimpleNamespace(store=db, full=False)
+    l5_cfg = {"engine_store_path": str(desk.store.path)}
+    l45.ingest_rulings(l5_args, l5_cfg, desk=desk)
     stored = db.execute("SELECT * FROM edges WHERE rel='rests_on'").fetchone()
     assert stored["how"] == "verified" and json.loads(stored["meta_json"])["quote"] == QUOTED
     if legacy:
-        db.execute("UPDATE edges SET meta_json='{}' WHERE rel='rests_on'")
+        modified = db.execute("SELECT modified_ts FROM docs WHERE key=?", (stored["src"],)).fetchone()[0]
+        built = l45.ruling_document(db, ruling, modified=modified)
+        old_edges = [{**edge, "meta_json": {}} if edge["rel"] == "rests_on" else edge
+                     for edge in built[2]]
+        old = l45.pages.finish_doc({k: v for k, v in built[0].items()
+                                   if k not in ("content_sha", "page_sha")}, built[1], old_edges)
+        l45.replace_document(db, old)
     store.update_manifest(db, l1_reply_version="0",
                           l1_reply_pending_json=json.dumps([{"ref": key, "reason": "fixture"}]))
     db.commit()
+    if legacy:
+        pending = l1.ingest(args, {}, sessions=[_turn_session(new_text)])
+        assert pending["migration"]["pending"]
+        assert json.loads(store.get_manifest(db)["l1_reply_pending_json"])
+        repaired = l45.ingest_rulings(l5_args, l5_cfg, desk=desk)
+        assert repaired["mode"] == "rebuild"
+        assert l45.ingest_rulings(l5_args, l5_cfg, desk=desk)["mode"] == "incremental"
     result = l1.ingest(args, {}, sessions=[_turn_session(new_text)])
     assert result["migration"]["reverified"] == 1 and result["migration"]["remapped"] == 1
     assert json.loads(store.get_manifest(db)["l1_reply_pending_json"]) == []
     remapped = db.execute("SELECT dst,how,meta_json FROM edges WHERE rel='rests_on'").fetchone()
     assert (remapped["dst"], remapped["how"]) == (key + "¶2", "verified")
     assert json.loads(remapped["meta_json"])["quote"] == QUOTED
-    # Notes retain their old ref; subsequent corrections must use the recovered edge metadata.
-    monkeypatch.setattr(l1_migration.formats, "parse_grill_note",
-                        lambda text: pytest.fail("A recovered edge must not decode legacy notes twice"))
+    # Subsequent corrections continue to use the structured edge metadata, never note prose.
     again = l1.ingest(args, {}, sessions=[_turn_session(old_text)])
     assert again["migration"]["reverified"] == 1 and not again["migration"]["pending"]
     assert json.loads(store.get_manifest(db)["l1_reply_pending_json"]) == []
     assert db.execute("SELECT dst FROM edges WHERE rel='rests_on'").fetchone()[0] == old_ref
     db.close()
+    desk.close()
 
 
 def test_migration_edge_queries_plan_as_indexed_searches(tmp_path):
