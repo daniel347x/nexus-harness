@@ -18,6 +18,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1591,11 +1592,117 @@ def _proxy_round_from_rows(path, rows, desk) -> dict:
     return round_
 
 
+def _wait_for_proxy_mail(store, mail_key: str, *, deadline: float,
+                         poll_s: float = 0.5) -> tuple[str, str | None, str | None]:
+    """Wait for one follow-up round's steer message to reach a delivery that names its native input.
+
+    ``("delivered", native_message_id, None)`` once a settled row carries the native identity (or one of its
+    admitted or resolved attempts does); ``("timeout", None, detail)`` while the row is still pending or
+    delivering at the deadline, with zero sleep when the deadline has already passed; ``("failed", None, detail)``
+    for a missing row, a delivery without a native identity, or any state that can never complete."""
+    while True:
+        with store.read_snapshot() as snap:
+            rows = snap.read("SELECT id, state, native_message_id, consumed_state, why FROM msg_messages"
+                             " WHERE key=?", (mail_key,))
+        if not rows:
+            return "failed", None, f"mail message {mail_key!r} is missing from msg_messages"
+        row = dict(rows[0])
+        if row["state"] == "delivered" or row["consumed_state"] == "consumed":
+            native_mid = row["native_message_id"]
+            if not native_mid:
+                with store.read_snapshot() as snap:
+                    attempts = snap.read(
+                        "SELECT native_message_id FROM msg_attempts WHERE message=?"
+                        " AND state IN ('admitted', 'resolved') ORDER BY n DESC LIMIT 1", (row["id"],))
+                if attempts:
+                    native_mid = attempts[0]["native_message_id"]
+            if not native_mid:
+                return "failed", None, f"mail {mail_key!r} is delivered without a native_message_id"
+            return "delivered", str(native_mid), None
+        if row["state"] in ("pending", "delivering"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "timeout", None, f"mail {mail_key!r} is still {row['state']}"
+            time.sleep(min(poll_s, remaining))
+            continue
+        return "failed", None, (f"mail {mail_key!r} cannot be delivered (state={row['state']!r}"
+                                + (f": {row['why']}" if row["why"] else "") + ")")
+
+
+def _wait_for_proxy_turn_input(session: str, native_mid: str, *, deadline: float,
+                               result_text: list[str], poll_s: float = 0.5) -> int:
+    """Wait for the turn answering ``native_mid`` and append only that turn's assistant reply text.
+
+    A later round never collects the previous round's words: the reply is taken strictly after the delivered
+    input and the turn is done only when the native owner says so (an unknown card falls back to the session's
+    active status, and running or waiting is never done). Returns 0 with the text appended, 2 at the deadline,
+    4 on attention, and raises ``oc_claude.SeatError`` when the session is gone."""
+    import oc_backend
+    import oc_claude
+    if oc_backend.is_agy_handle(session):
+        import oc_agy
+        remaining = max(0.0, deadline - time.monotonic())
+        with contextlib.redirect_stdout(io.StringIO()):
+            return oc_agy.wait_turn(session, max_s=remaining, result_text=result_text,
+                                    message_uuid=native_mid)
+    if oc_backend.is_claude_handle(session):
+        host = oc_claude.connect(require_seats=False, wait=False)
+        while True:
+            receipt = host.call("receipt", execution_id=session, message_uuid=native_mid, wait=False)
+            turn = oc_claude._input_turn(receipt) if receipt is not None else None
+            if turn is not None:
+                if turn.phase == "attention":
+                    return oc_backend.EXIT_ATTENTION
+                if turn.phase == "done":
+                    final = str((turn.evidence.get("result") or {}).get("result") or "").strip()
+                    result_text.append(final)
+                    return 0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 2
+            time.sleep(min(poll_s, remaining))
+    import oc_client
+    import seat_turn
+    while True:
+        msgs = oc_client.oc_messages(session)
+        idx = next((i for i, message in enumerate(msgs)
+                    if isinstance(message, Mapping) and message.get("id") == native_mid), None)
+        if idx is not None:
+            turn_asst = []
+            for message in msgs[idx + 1:]:
+                if oc_client.msg_type(message) == "user":
+                    break
+                if oc_client.msg_type(message) == "assistant":
+                    turn_asst.append(message)
+            try:
+                turn = seat_turn.turn_end(session)
+            except Exception:  # an unreadable card is unknown, never done
+                turn = None
+            phase = getattr(turn, "phase", "unknown") if turn is not None else "unknown"
+            if phase == "unknown":
+                active = oc_client.oc_get("/api/session/active") or {}
+                busy = isinstance(active, Mapping) and session in active
+                phase = "running" if busy or not turn_asst else "done"
+            if phase == "gone":
+                raise oc_claude.SeatError(f"proxy session {session} is gone")
+            if phase == "attention":
+                return oc_backend.EXIT_ATTENTION
+            if phase == "done" and turn_asst:
+                final = (oc_client.msg_text(turn_asst[-1])
+                         or _extract_oc_message_text(turn_asst[-1]) or "").strip()
+                result_text.append(final)
+                return 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 2
+        time.sleep(min(poll_s, remaining))
+
+
 # @beacon[
 #   id=opc-memory@desk_ask_proxy,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Start or collect the run's Grill Me proxy from the typed desk_proxy_rounds and desk_proxy_answers rows through the existing memory launcher and backend-neutral wait owner: an exclusive claim commits the durable prompt text and the pre-minted native input identity before any host contact, a first round becomes dispatched only on a verified exact first-input receipt (a create-to-send kill is finished by oc_seat.finish_first_input and re-verified, an uncertain or unreadable receipt never resends), a later round commits its rows and its one steer message in the same desk+msg transaction, and collect records the answers idempotently with zero writes on a repeat while every round scratch file stays display only.,
+#   comment=Start or collect the run's Grill Me proxy from the typed desk_proxy_rounds and desk_proxy_answers rows through the existing memory launcher and backend-neutral wait owner: an exclusive claim commits the durable prompt text and the pre-minted native input identity before any host contact, a first round becomes dispatched only on a verified exact first-input receipt (a create-to-send kill is finished by oc_seat.finish_first_input and re-verified, an uncertain or unreadable receipt never resends), a collect on an already dispatched first round skips the claim and the launch and collects, a later round commits its rows and its one steer message in the same desk+msg transaction and its collect waits for that message's delivery and the turn answering its native input id so only that round's reply is recorded, and collect records the answers idempotently with zero writes on a repeat while every round scratch file stays display only.,
 # ]
 def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=None, wait=None,
                   db=None, live_turns=None, desk=None):
@@ -1684,15 +1791,22 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
                     else:
                         if not rows:
                             raise ValueError("no proxy round to collect")
-                        claimed = d.claim_proxy_round(
-                            run_id, 1, round_["questions"], proxy_session=rows[0]["proxy_session"],
-                            round_input_uuid=rows[0]["round_input_uuid"], claimant=claimant,
-                            first_prompt_text=rows[0]["first_prompt_text"])
-                    session, round_input = claimed["proxy_session"], claimed["round_input_uuid"]
-                    prompt_body = claimed["first_prompt_text"]
+                        if all(row["state"] == "dispatched" for row in rows):
+                            session, round_input = rows[0]["proxy_session"], rows[0]["round_input_uuid"]
+                            prompt_body = rows[0]["first_prompt_text"]
+                            claimed = None
+                        else:
+                            claimed = d.claim_proxy_round(
+                                run_id, 1, round_["questions"], proxy_session=rows[0]["proxy_session"],
+                                round_input_uuid=rows[0]["round_input_uuid"], claimant=claimant,
+                                first_prompt_text=rows[0]["first_prompt_text"])
+                    if claimed is not None:
+                        session, round_input = claimed["proxy_session"], claimed["round_input_uuid"]
+                        prompt_body = claimed["first_prompt_text"]
                     backend = _proxy_backend(session, agent)
                     expected = expected_for(session, prompt_body)
-                    if not args.collect and not claimed["reclaimed"] and not claimed["rotated"]:
+                    if (claimed is not None and not args.collect
+                            and not claimed["reclaimed"] and not claimed["rotated"]):
                         launch(session, round_input, prompt_body)
                         kind, detail = proxy_first_input_state(backend, session, round_input, expected)
                         if kind == "input_received":
@@ -1704,7 +1818,7 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
                             print(f"Proxy first input is {kind}: {detail}")
                             collect_hint()
                             return 2
-                    else:
+                    elif claimed is not None:
                         kind, detail = proxy_first_input_state(backend, session, round_input, expected)
                         if kind == "input_received":
                             dispatch(session, round_input, detail)
@@ -1782,15 +1896,43 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
                                                     input_receipt_state="accepted")
                         session = claimed["proxy_session"]
                 with d.store.read_snapshot() as snap:
-                    states = [row["state"] for row in snap.read(
-                        "SELECT state FROM desk_proxy_rounds WHERE run_id=? AND round_num=?",
-                        (run_id, round_num))]
+                    round_rows = [dict(row) for row in snap.read(
+                        "SELECT state, mail_key, proxy_session FROM desk_proxy_rounds"
+                        " WHERE run_id=? AND round_num=?", (run_id, round_num))]
+                states = [row["state"] for row in round_rows]
                 if not states or any(state != "dispatched" for state in states):
                     print(f"Proxy round {round_num} is {', '.join(sorted(set(states))) or 'absent'}: not dispatched")
                     collect_hint()
                     return 2
+                mail_key = next((row["mail_key"] for row in round_rows if row["mail_key"]), None)
+                session = session or round_rows[0]["proxy_session"]
+                deadline = time.monotonic() + max(0.0, float(args.max or 0))
                 buf = []
-                if wait:
+                if round_num > 1 and mail_key:
+                    mail_state, native_mid, mail_detail = _wait_for_proxy_mail(
+                        d.store, mail_key, deadline=deadline)
+                    if mail_state == "timeout":
+                        print(f"Proxy follow-up {mail_detail}.")
+                        collect_hint()
+                        return 2
+                    if mail_state != "delivered":
+                        print(f"Proxy follow-up delivery failed: {mail_detail}")
+                        return 3
+                    if wait:
+                        import inspect
+                        remaining = max(0, int(math.ceil(deadline - time.monotonic())))
+                        parameters = inspect.signature(wait).parameters
+                        if "message_uuid" in parameters or any(
+                                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                                for parameter in parameters.values()):
+                            rc = wait(session, max_s=remaining, result_text=buf, out=lambda *_: None,
+                                      message_uuid=native_mid)
+                        else:
+                            rc = wait(session, max_s=remaining, result_text=buf, out=lambda *_: None)
+                    else:
+                        rc = _wait_for_proxy_turn_input(session, native_mid, deadline=deadline,
+                                                        result_text=buf)
+                elif wait:
                     rc = wait(session, max_s=args.max, result_text=buf, out=lambda *_: None)
                 else:
                     import oc_seat
