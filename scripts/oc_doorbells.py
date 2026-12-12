@@ -184,10 +184,52 @@ def related_claude(call, records, bells, registry=(), now=None):
 
 
 # @beacon[
+#   id=oc-doorbells@_room_names,
+#   slice_labels=opc-manager,opc-room-api,
+#   kind=ast,
+#   comment=Shared CLI display names and typed Manager numbers through read-only Room.marks(kind="name"), draining every page and closing the store on success or refusal. Native cc-/agy- prefixes drop and ses_ keys stay; empty names retain their typed numbers. No AppRoomHub is imported or started.,
+# ]
+def _room_names():
+    """Active name marks and typed Manager stamps by native key, without an in-process App Hub."""
+    from engine.room import Room
+    room = Room.open()
+    try:
+        names, session_numbers = {}, {}
+        cursor = None
+        while True:
+            page = room.marks(kind="name", limit=100, cursor=cursor)
+            if page.get("ok") is False or page.get("error"):
+                error = page.get("error") or {}
+                raise ValueError(f"{error.get('code') or 'name marks unavailable'}: "
+                                 f"{error.get('message') or 'Room refused the name marks read'}")
+            for row in page.get("items") or ():
+                subject = row.get("subject") or ""
+                if subject.startswith("session:cc-"):
+                    native = subject[len("session:cc-"):]
+                elif subject.startswith("session:agy-"):
+                    native = subject[len("session:agy-"):]
+                elif subject.startswith("session:ses_"):
+                    native = subject[len("session:"):]
+                else:
+                    continue
+                value = row.get("value")
+                if isinstance(value, str) and value:
+                    names[native] = value
+                stamped = (row.get("meta") or {}).get("manager_session")
+                if stamped:
+                    session_numbers[native] = str(stamped)
+            if not page.get("has_more"):
+                return names, session_numbers
+            cursor = page["next_cursor"]
+    finally:
+        room.store.close()
+
+
+# @beacon[
 #   id=oc-doorbells@manager_number,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=One typed Manager number reader for either native runtime: immutable labels.manager_session, record.manager_session, then SessionNames by the Claude native UUID or Antigravity host UUID; never display titles or transcript prose.,
+#   comment=One typed Manager number reader for either native runtime: immutable labels.manager_session, record.manager_session, then Room name-mark metadata by the Claude native UUID or Antigravity host UUID; never display titles or transcript prose.,
 # ]
 def manager_number(record, session_numbers=None):
     """Typed Manager number for a native Manager, using host identity rather than Antigravity conversation identity."""
@@ -1045,10 +1087,10 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
 #   id=oc-doorbells@main,
 #   slice_labels=opc-basic,opc-claude-seats,opc-room-api,
 #   kind=ast,
-#   comment=Read-only Manager doorbell inventory across all three runtimes: fully paged Room phases supply display state and Room's running inventory alone proves work. Preserve native role parent and task provenance independent coverage recorded watches concise projections and lock-free waiter proof without registering sending or re-arming anything.,
+#   comment=Read-only Manager doorbell inventory across all three runtimes: paged Room name marks supply display names and typed numbers without an App Hub; unavailable names are explicit and retain host-label provenance. Fully paged Room phases supply display state and Room's running inventory alone proves work. Preserve native roles tasks and lock-free waiter proof without registering sending or re-arming anything.,
 # ]
 def main(argv=None, *, environ=None):
-    """List selected typed Managers and their existing task or waiter evidence on each runtime."""
+    """List typed Managers and existing task evidence, reading names through Room rather than the App Hub."""
     parser = argparse.ArgumentParser(prog="oc.sh doorbells", description=__doc__)
     selectors = parser.add_mutually_exclusive_group()
     selectors.add_argument("--manager", help="a cc-, agy- or ses_ Manager id (a unique prefix works)")
@@ -1085,23 +1127,20 @@ def main(argv=None, *, environ=None):
         except Exception as e:  # noqa: BLE001 — an unavailable backend is not an empty inventory
             opencode, opencode_ok = [], False
             notes.append("OpenCode sessions UNKNOWN: " + (plain(e) or type(e).__name__))
-        # Reuse the pane's display names and typed manager_session numbers (never the shared current config stamp).
-        sys.path.append(str(REPO / "transcription-pane"))
-        from claude_launch import SessionNames
-        from claude_reader import ClaudeReader
-        def read_label(path):
-            reader = ClaudeReader([{"id": "host", "root": str(path.parent)}])
-            return reader.session_label("host", path)
-        session_names = SessionNames()
-        scopes = manager_scopes(records, session_names.all(), read_label,
-                                session_numbers=session_names.manager_sessions())
+        # CLI processes have no App Hub: ask the same Room mark authority directly.
+        try:
+            names, session_numbers = _room_names()
+        except Exception as error:  # noqa: BLE001 — unavailable names never erase known host-label provenance
+            names, session_numbers = {}, {}
+            notes.append("Room session names UNKNOWN: " + plain(error)
+                         + "; Manager numbers come from host labels only")
+        scopes = manager_scopes(records, names, session_numbers=session_numbers)
         agy_host, agy_records, agy_scopes = None, [], {}
         try:
             import oc_agy
             agy_host = oc_agy.connect(env.get("AGY_CONTEXT_HOST_SOCKET") or None, wait=False)
             agy_records = oc_agy.select(agy_host, "role", "Manager")
-            agy_scopes = manager_scopes(agy_records, session_names.all(),
-                                        session_numbers=session_names.manager_sessions())
+            agy_scopes = manager_scopes(agy_records, names, session_numbers=session_numbers)
         except (oc_backend.SeatError, OSError, ValueError) as error:
             if ((args.manager and str(args.manager).strip().startswith("agy-"))
                     or (not args.manager and not args.all and args.session is None

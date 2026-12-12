@@ -76,6 +76,32 @@ def scopes(*rows):
     return db.manager_scopes(rows, {M[3:]: "Manager-Session-226", OTHER[3:]: "Manager-Session-225"})
 
 
+def _name_marks(names, numbers=None):
+    """Seed the actual private name authority, not SessionNames or a Hub snapshot."""
+    from engine.mark import MarkStore
+    marks = MarkStore.open()
+    try:
+        for native, title in names.items():
+            stamp = (numbers or {}).get(native)
+            marks.set_mark("session:cc-" + native, "name", value=title,
+                           meta={"manager_session": stamp} if stamp else {})
+    finally:
+        marks.close()
+
+
+@pytest.fixture(autouse=True)
+def private_name_marks(tmp_path, _private_engine_store):
+    """Prove isolation before opening the deployed, migrated name-mark fixture."""
+    from engine.store import default_path
+    from engine.mark import MarkStore
+    assert default_path().resolve().is_relative_to(tmp_path.resolve())
+    marks = MarkStore.open()
+    try:
+        marks.mark_migrated_for_test(100.0)
+    finally:
+        marks.close()
+
+
 class Host:
     socket_path = "/not-a-host/socket"
     health = {"seat_interface": 1, "antigravity_interface": 1, "antigravity_operations": ["select"]}
@@ -232,27 +258,23 @@ def test_renamed_manager_number_uses_typed_stamp_never_transcript_prose():
 
 
 def test_manager_scopes_read_typed_session_numbers_without_parsing_display_names(monkeypatch, capsys):
-    # App-launched Manager: host record has labels=None, typed number lives in SessionNames.manager_sessions().
+    # App-launched Manager: host record has labels=None, typed number lives in name-mark metadata.
     app_row = record(labels=None)
     actual = db.manager_scopes([app_row], {M[3:]: "Renamed display title"}, session_numbers={M[3:]: "0363"})
     assert actual[M]["numbers"] == {"363"} and actual[M]["title"] == "Renamed display title"
-    # Sub-session letters normalize too; host labels.manager_session still wins over SessionNames.
+    # Sub-session letters normalize too; host labels.manager_session still wins over name marks.
     sub_row = record(OTHER, labels=None)
     stamped_row = record(labels={"manager_session": "364"})
     both = db.manager_scopes([stamped_row, sub_row], {}, session_numbers={M[3:]: "363", OTHER[3:]: "363-A"})
     assert both[M]["numbers"] == {"364"} and both[OTHER]["numbers"] == {"363-a"}
     # A display name alone with no typed entry stays unknown (no title regex).
     assert db.manager_scopes([app_row], {M[3:]: "Manager-Session-363"}, session_numbers={})[M]["numbers"] == set()
-    # End-to-end through db.main(): SessionNames().manager_sessions() wires into --session lookup.
+    # End-to-end through db.main(): real Room name marks wire into --session lookup without a Hub.
     host = Host([record(labels=None)])
     monkeypatch.setattr(db.oc_backend, "connect", lambda *a, **k: host)
     monkeypatch.setattr(db, "oc_list", lambda path, **kw: [])
     monkeypatch.setattr(db, "oc_get", lambda path, **kw: {})
-    import sys
-    sys.path.append(str(db.REPO / "transcription-pane"))
-    from claude_launch import SessionNames
-    monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Manager-Session-363"})
-    monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {M[3:]: "363"})
+    _name_marks({M[3:]: "Manager-Session-363"}, {M[3:]: "363"})
     _room_evidence(monkeypatch, host.rows)
     assert db.main(["--session", "363"], environ={}) == 0
     assert M in capsys.readouterr().out
@@ -504,11 +526,7 @@ def test_main_only_uses_read_rpc_and_gets(monkeypatch, capsys):
     monkeypatch.setattr(db, "oc_get", lambda path, **kw: {SEAT: {}} if path == "/api/session/active" else pytest.fail(path))
     import oc_seat
     monkeypatch.setattr(oc_seat, "live_manager_forks", lambda *a: [])
-    # main uses the same pane names class as production; replace its read only.
-    import sys
-    sys.path.append(str(db.REPO / "transcription-pane"))
-    from claude_launch import SessionNames
-    monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Manager-Session-226"})
+    _name_marks({M[3:]: "Manager-Session-226"})
     _room_evidence(monkeypatch, rows, [session(SEAT, kind="seat", quick=True, manager_session="226")], {SEAT})
     assert db.main([], environ={"CC_CONTEXT_EXECUTION_ID": M}) == 0
     output = capsys.readouterr().out
@@ -534,10 +552,7 @@ def test_main_renamed_manager_uses_typed_stamp_and_missing_stamp_is_unknown(monk
     monkeypatch.setattr(db.oc_backend, "connect", lambda *a, **k: host)
     monkeypatch.setattr(db, "oc_list", lambda *a, **k: [session(SEAT, kind="seat", quick=True, manager_session="226")])
     monkeypatch.setattr(db, "oc_get", lambda *a, **k: {SEAT: {}})
-    import sys
-    sys.path.append(str(db.REPO / "transcription-pane"))
-    from claude_launch import SessionNames
-    monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Renamed conversation"})
+    _name_marks({M[3:]: "Renamed conversation"})
     _room_evidence(monkeypatch, rows, [session(SEAT, kind="seat", quick=True, manager_session="226")], {SEAT})
     assert db.main([], environ={"CC_CONTEXT_EXECUTION_ID": M}) == 0
     assert f"{SEAT} · quick seat · unwatched" in capsys.readouterr().out
@@ -857,11 +872,8 @@ def test_main_refuses_a_calling_opencode_manager_when_the_session_list_is_unread
 
 
 def test_session_and_manager_modes_collapse_engine_watches_to_one_cap_line(monkeypatch, capsys):
-    import sys
     import oc_inbox_agent
     import oc_seat
-    sys.path.append(str(db.REPO / "transcription-pane"))
-    from claude_launch import SessionNames
 
     watched_prog = "cc-66666666-6666-4666-8666-666666666666"
     rows = [
@@ -891,8 +903,7 @@ def test_session_and_manager_modes_collapse_engine_watches_to_one_cap_line(monke
     monkeypatch.setattr(oc_seat, "live_manager_forks", lambda *a: [])
     monkeypatch.setattr(oc_seat, "launched_conductors", lambda *a, **k: ([], None))
     monkeypatch.setattr(oc_inbox_agent, "watch_report", lambda: inbox)
-    monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Manager-Session-375"})
-    monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {M[3:]: "375"})
+    _name_marks({M[3:]: "Manager-Session-375"}, {M[3:]: "375"})
     _room_evidence(monkeypatch, rows)
 
     for argv in (["--session", "375"], ["--manager", M]):
@@ -911,11 +922,8 @@ def test_session_and_manager_modes_collapse_engine_watches_to_one_cap_line(monke
 
 
 def test_bare_doorbells_shows_active_watches_and_collapses_rang_and_idle_watches(monkeypatch, capsys):
-    import sys
     import oc_inbox_agent
     import oc_seat
-    sys.path.append(str(db.REPO / "transcription-pane"))
-    from claude_launch import SessionNames
 
     resumed_cond = "cc-66666666-6666-4666-8666-666666666666"
     rows = [
@@ -942,8 +950,7 @@ def test_bare_doorbells_shows_active_watches_and_collapses_rang_and_idle_watches
     monkeypatch.setattr(db, "oc_get", lambda *a, **k: {})
     monkeypatch.setattr(oc_seat, "live_manager_forks", lambda *a: [])
     monkeypatch.setattr(oc_inbox_agent, "watch_report", lambda: inbox)
-    monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Manager-Session-376"})
-    monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {M[3:]: "376"})
+    _name_marks({M[3:]: "Manager-Session-376"}, {M[3:]: "376"})
     _room_evidence(monkeypatch, rows)
 
     assert db.main([], environ={"CC_CONTEXT_EXECUTION_ID": M}) == 0
@@ -956,11 +963,8 @@ def test_bare_doorbells_shows_active_watches_and_collapses_rang_and_idle_watches
 
 
 def test_all_mode_collapses_quiet_managers_with_cap_line(monkeypatch, capsys):
-    import sys
     import oc_inbox_agent
     import oc_seat
-    sys.path.append(str(db.REPO / "transcription-pane"))
-    from claude_launch import SessionNames
 
     third = "cc-99999999-9999-4999-8999-999999999999"
     rows = [
@@ -974,10 +978,7 @@ def test_all_mode_collapses_quiet_managers_with_cap_line(monkeypatch, capsys):
     monkeypatch.setattr(db, "oc_get", lambda *a, **k: {})
     monkeypatch.setattr(oc_seat, "live_manager_forks", lambda *a: [])
     monkeypatch.setattr(oc_inbox_agent, "watch_report", lambda: {})
-    monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Manager-Session-376",
-                                                        OTHER[3:]: "Manager-Session-375",
-                                                        third[3:]: "Manager-Session-374"})
-    monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {})
+    _name_marks({M[3:]: "Manager-Session-376", OTHER[3:]: "Manager-Session-375", third[3:]: "Manager-Session-374"})
     _room_evidence(monkeypatch, rows)
 
     assert db.main(["--all"], environ={}) == 0
