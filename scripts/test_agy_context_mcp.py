@@ -115,7 +115,7 @@ def test_c1b_mcp_bytes_and_host_views_unchanged(host_case, pending, retained, re
     assert {k: v for k, v in projected.items() if k not in ('source', 'delivery')} == {
         k: v for k, v in original.items() if k not in ('source', 'delivery')}
     omitted = {'path', 'artifact_root', 'capture_path', 'file_identity', 'prefix_sha256', 'tail_sha256',
-               'native_session_id', 'generation', 'context_epoch'}
+               'native_session_id', 'generation', 'context_epoch', 'last_model_invocation_json'}
     assert not omitted.intersection(projected['source'])
     assert projected['source'] == {k: v for k, v in original['source'].items() if k not in omitted}
     d = projected['delivery']

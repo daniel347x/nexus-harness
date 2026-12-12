@@ -5,6 +5,7 @@ import concurrent.futures
 import gzip
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 import socket
@@ -25,7 +26,31 @@ if str(V2_DIR) not in sys.path:
 
 import db as v2db
 import reader as v2reader
-import server as v2server
+
+
+def _load_v2_server():
+    """Load manager-v2/server.py under a test-private module name.
+
+    A plain ``import server`` claims the process-global ``server`` name, so a batched run with
+    the transcription pane's tests hands them this V2 server (no LaunchRows/Handler/ItemStars)
+    instead of their own. The unique name leaves their ``server`` binding untouched whichever
+    file pytest imports first. Loading it here also keeps server.py's scripts-path setup ahead
+    of the imports that rely on it (tool_fetch -> adapters).
+    """
+    name = "manager_v2_server_under_test"
+    spec = importlib.util.spec_from_file_location(name, V2_DIR / "server.py")
+    assert spec is not None and spec.loader is not None, f"cannot load {V2_DIR / 'server.py'}"
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+v2server = _load_v2_server()
 import tool_fetch
 import updater as v2updater
 from claude_headless.agy_result_codec import partition_utf8, render_chunks

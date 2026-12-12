@@ -181,7 +181,12 @@ class Fixture:
             store.db.close()
         mine, pin = normalized(stored), normalized(legacy)
         compared = {result['result_id'] for result in mine['context']['delivery']['results']}
-        assert self.owed <= compared, (boundary, self.owed - compared)  # the owed facts are in the comparison
+        # Delivered facts were compared directly above; the compact view keeps only required incomplete facts.
+        pending = mine['context']['delivery'].get('observation_pending')
+        incomplete = {rid for rid in self.owed
+                      if (self.store.agy_get('result', self.native.sid, rid) or {}).get('state') != 'delivered'
+                      or pending}
+        assert incomplete <= compared, (boundary, incomplete - compared)
         for answer in (mine, pin):
             for result in answer['context']['delivery']['results']:
                 if result['result_id'] in handled:

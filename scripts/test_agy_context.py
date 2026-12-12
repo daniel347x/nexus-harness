@@ -200,7 +200,7 @@ def test_background_admission_keeps_strict_prefix_continuity(tmp_path, outcome):
         lost = observer.observe(payload)
         assert lost['continuity_lost'] and not lost['ok']
         assert 'prefix continuity' in lost['reason']
-        assert observer.rows()[17]['status'] == 'RUNNING'
+        assert observer.rows() == []  # An invalid live prefix never falls back to copied native bodies.
         source_at(tmp_path, record, background_rows())
         assert observer.observe(payload)['continuity_lost']  # No silent new parse origin.
     finally:

@@ -205,7 +205,8 @@ def test_attach_writes_o1_native_rows_at_n_and_10n_and_checks_full_prefix_chain(
             src1 = store.agy_get('source', session.sid, 1)
             if label == '10N':
                 assert src1['offset'] > TAIL_WINDOW
-                assert src1['prefix_sha256'] is None  # H3.2 dropped full hash past 64 KiB
+                # Phase 4b keeps the exact full-prefix witness at every committed offset.
+                assert isinstance(src1['prefix_sha256'], str) and len(src1['prefix_sha256']) == 64
 
             # Transition to generation 2
             gen2_dir = Path(session.record['run_dir']).parent / 'generation-2'
@@ -286,11 +287,11 @@ def test_attach_writes_o1_native_rows_at_n_and_10n_and_checks_full_prefix_chain(
             assert cap2.stat().st_size == tpath.stat().st_size - src1['offset']
 
             # Attach gen 3 across the 2-segment capture chain; then tamper with byte 0 (outside 64 KiB tail)
-            # and verify full-prefix check catches it even when gen 2's prefix_sha256 is None!
+            # and verify the full-prefix check catches it.
             src2_after = store.agy_get('source', session.sid, 2)
             assert src2_after['last_step'] == next_step + 1
             if label == '10N':
-                assert src2_after['prefix_sha256'] is None
+                assert isinstance(src2_after['prefix_sha256'], str) and len(src2_after['prefix_sha256']) == 64
                 # First: clean gen 3 attach succeeds across transcript-1.bin + transcript-2.bin
                 gen3_dir = gen2_dir.parent / 'generation-3'
                 gen3_dir.mkdir()
@@ -462,9 +463,9 @@ def test_attach_rebuilds_order_pending_in_worker_thread_before_input(tmp_path, m
         store.db.close()
 
 
-def test_out_of_order_fallback_counted_in_health_until_backfill_reorders(tmp_path):
-    """An out-of-order row (ordered == 0) makes range reads fall back to full decode without refusal and
-    increments health.antigravity.order_fallbacks until backfill_tick reorders it."""
+def test_order_pending_range_reads_do_not_consult_the_kept_order(tmp_path):
+    """A pending kept order (ordered == 0) never changes source-verified range reads or context, and no
+    range path increments health.antigravity.order_fallbacks; backfill still reorders the execution."""
     native = str(uuid.uuid4())
     store, runtime, session, payload, rows = _setup_gen1_session(
         tmp_path / 'fallback', turns=4, native=native, pad_bytes=100, include_bg_task=False)
@@ -477,15 +478,13 @@ def test_out_of_order_fallback_counted_in_health_until_backfill_reorders(tmp_pat
         before = runtime.health()['antigravity']['order_fallbacks']
         got = session.transcript.rows(start_step=2, end_step=5)
         assert [r['step_index'] for r in got] == [2, 3, 4, 5]
-        after_rows = runtime.health()['antigravity']['order_fallbacks']
-        assert after_rows == before + 1
+        assert runtime.health()['antigravity']['order_fallbacks'] == before
 
         report = context_report(store, session.record, session.delivery)
         assert report['ok'] is True and report['occupancy'] is not None
-        after_ctx = runtime.health()['antigravity']['order_fallbacks']
-        assert after_ctx == after_rows + 1
+        assert runtime.health()['antigravity']['order_fallbacks'] == before
 
-        # Backfill reorders the execution; subsequent range reads stay on kept order (no fallback increment)
+        # Backfill still reorders the execution independently of the file-backed range owner.
         async def drive_backfill():
             from concurrent.futures import ThreadPoolExecutor
             runtime.card_pool = ThreadPoolExecutor(max_workers=1)
@@ -503,9 +502,8 @@ def test_out_of_order_fallback_counted_in_health_until_backfill_reorders(tmp_pat
 
         asyncio.run(drive_backfill())
         assert agy_reads.order_state(store.db, sid)[0] == 1
-        stable_before = runtime.health()['antigravity']['order_fallbacks']
         got2 = session.transcript.rows(start_step=2, end_step=5)
         assert [r['step_index'] for r in got2] == [2, 3, 4, 5]
-        assert runtime.health()['antigravity']['order_fallbacks'] == stable_before
+        assert runtime.health()['antigravity']['order_fallbacks'] == before
     finally:
         store.db.close()

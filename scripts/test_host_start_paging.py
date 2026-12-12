@@ -329,7 +329,7 @@ def test_adopted_live_session_full_prefix_check_runs_off_loop_and_catches_corrup
 
             src = store.agy_get('source', session.sid, 1)
             assert src['offset'] > TAIL_WINDOW
-            assert src['prefix_sha256'] is None
+            assert isinstance(src['prefix_sha256'], str) and len(src['prefix_sha256']) == 64
 
             if tamper:
                 tpath = Path(payload['transcriptPath'])

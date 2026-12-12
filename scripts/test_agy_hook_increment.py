@@ -372,7 +372,8 @@ def test_completed_open_call_reads_only_its_native_step_range(tmp_path, monkeypa
         fx.runtime.missing_hooks(view, 99)
         assert counts['walk:call'] == 0
         assert counts['walk:native'] == 0
-        assert counts['get:native'] == 2
+        assert counts['get:native'] == 0  # Phase 4b proves the range from the verified file, not native bodies
+        assert counts['get:source'] >= 1
         assert view.record['open_calls'] == []
         assert view.store.agy_get('call', fx.sid, call['tool_call_id'])['native_verified_without_post_hook']
         assert view.store.agy_get('result', fx.sid, expected['result_id']) == expected
