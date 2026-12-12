@@ -20,11 +20,12 @@ strictly one-way displays written after a commit.
 ```mermaid
 flowchart TD
     Keeper["engine keeper (oc-engine.service, 5 s)<br/>standing Allocator-NNN 50 m wake · Allocator.reconcile_step<br/>_RetentionSlot alloc:retention (SQLite only) · detached reclaim-artifacts"]
-    Agent["standing Allocator-NNN & Dan CLI<br/>oc.sh room allocator queue|holds|spikes|ladders|directive|actuation|set"]
+    Agent["standing Allocator-NNN & Dan CLI<br/>oc.sh room allocator queue|holds|spikes|ladders|directive commit|actuation|set<br/>one path: optional --message-file · deterministic ids · zero-DDL dry run"]
     QueueCLI["oc_allocator_queue (thin CLI/lifecycle adapter)<br/>checks Room.holds pre-flight + inside BEGIN IMMEDIATE"]
-    Writer["scripts/engine/alloc/ (SOLE WRITER: Allocator)<br/>writer-only DDL · idempotency-first commit_directive_and_notify<br/>3-phase external actuation + resolve · SPEND_OVERLAP checkpoint"]
+    Writer["scripts/engine/alloc/ (SOLE WRITER: Allocator)<br/>writer-only DDL · idempotency-first commit_directive_and_notify<br/>(atomic (alloc,msg) · policy-first in-tx · in-tx compose_steer)<br/>3-phase external actuation + resolve · SPEND_OVERLAP checkpoint"]
     DB[("engine.sqlite3 (17 alloc_* tables)<br/>policy · look_state (+loop/spend_seen/ladders_rev/budget_rev)<br/>queue (+ledgers) · holds+blockers · spikes+programs+families<br/>ladders+rungs (tier+company_facing) · directives (ON DELETE SET NULL)<br/>actuations (policy_committed|mail_delivered|mail_failed|applied)<br/>price_runs+cells · artifacts · notices")]
     Mail[("engine.sqlite3 msg_* outbox<br/>ONE (alloc, msg) transaction")]
+    Steer["oc.sh steer [ap:PROG] --allocator<br/>REFUSED exit 2 (program targets blocked;<br/>--manager --allocator kept for inbox notices)"]
     Mirrors["Workflowy [ap:153CP4] & [ap:UM3CSW]<br/>STRICTLY ONE-WAY post-commit mirrors<br/>(per-page flock re-reads latest WAL generation)"]
     Ledger[("usage.sqlite + meters<br/>(read-only)")]
     Room["Room.allocator* (ONE WAL read generation)<br/>present_core for closure · present_extended for 15 tables"]
@@ -38,6 +39,7 @@ flowchart TD
     Keeper -->|"reconcile_step + prune_step"| Writer
     Keeper --> Agent
     Agent --> Writer
+    Agent -. "refused · exit 2" .-> Steer
     QueueCLI --> Writer
     Migrate -.->|"one-time --apply"| Writer
     Writer --> DB
@@ -73,6 +75,37 @@ statement from the `alloc` module alone, so no script, App path or agent can rea
 Every mutation is a `BEGIN IMMEDIATE` transaction that carries its own witnesses: row `version` CAS
 for CLI writers, the monotonic `ladders_revision` / `budget_revision` for ladder and budget edits, and
 `expected_queue_version` / `expected_hold_id` (with `None` meaning "no active hold") for the loop.
+
+### The standing directive command
+
+`oc.sh room allocator directive commit "[ap:P]"` is the one command path for a standing allocator
+steer: the `room allocator send` alias, `--lines` and raw `--close` replacement are retired.
+`--message-file F` (or `-`) is optional: when `message_body is None` the writer composes the steer
+in the same transaction from the committed directive and its seat rows (`compose_steer`), while an
+explicit empty body still fails closed in `Mail.send`. Omitted `--lines-cap` and `--expect-version`
+reach the writer as `UNSET`, never `None`: an omitted `--lines-cap` never clears `lines_cap`, and an
+omitted `--expect-version` never CASes against `None`.
+
+Ids are deterministic and hashed over caller input alone:
+`directive_id = dir:<core>:<sha256(canonical_payload)[:12]>`,
+`actuation_id = act:<directive_id>`, `message_key = alloc-dir:<directive_id>`, with `policy_extras`
+taken exactly as supplied and never re-read from the store, so a retried identical command stays
+idempotent and a deliberate `MailNotLive` fails closed (exit 75) with zero writes to any table. One
+`Store.write(("alloc", "msg"))` transaction commits the directive, its seats, the actuation and the
+Mail message, applying the policy change first inside it (`_apply_policy_in_tx` →
+`alloc_program_policy`), so a committed steer and its effective policy never disagree.
+`_preflight_conductor` runs before any store open, live or dry.
+
+`--dry-run` is strictly read-only and zero-DDL: it executes before and outside `with _alloc_store(room)`,
+never constructs `Allocator` (whose `__init__` creates schema), and previews policy, admission and
+Mail liveness on read-only `Room.open()`. `oc.sh steer [ap:PROG] --allocator` is refused with exit 2,
+closing the program-target route into the allocator, while `oc.sh steer --manager --allocator` remains
+allowed for its inbox notices.
+
+Private-branch code does not activate this route. After integration and the Manager's engine restart
+with loaded-source ancestry readback, activation updates `[ap:51IP7G]` to this command, prunes the
+`CAP0..CAP5` look rows and refreshes all program policies using each live `policy_version`, never a
+hardcoded version.
 
 ### Reads
 

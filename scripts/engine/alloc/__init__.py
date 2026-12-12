@@ -6,7 +6,7 @@ from .models import (ActuationRecord, AllocatorReport, ArtifactRecord, Cap, Cons
 from .schema import (ALLOC_CORE_TABLES, ALLOC_TABLES, ensure, missing_tables, present, present_core,
                      present_extended)
 from .store import (Allocator, ConductorRetiredError, ConflictError, CoverageError, UNSET, canonical_program,
-                    import_legacy, read_look, read_policy)
+                    import_legacy, preview_policy, read_look, read_policy)
 from .migrate import import_w6
 
 __all__ = ["ALLOC_CORE_TABLES", "ALLOC_TABLES", "ActuationRecord", "Allocator", "AllocatorReport",
@@ -15,4 +15,4 @@ __all__ = ["ALLOC_CORE_TABLES", "ALLOC_TABLES", "ActuationRecord", "Allocator", 
            "LadderRung", "Lookback", "NoticeRecord", "PriceCell", "PriceRun", "QueueEntry", "SpikeRecord", "UNSET",
            "VariableRef", "VariableRefKind", "canonical_program", "cap_limit_amount", "ensure", "format_lookback",
            "import_legacy", "import_w6", "missing_tables", "parse_cap", "parse_lookback", "present", "present_core",
-           "present_extended", "read_look", "read_policy"]
+           "present_extended", "preview_policy", "read_look", "read_policy"]
