@@ -6,6 +6,7 @@ import gzip
 import http.client
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -839,33 +840,54 @@ def test_room_context_returned_on_session_and_turns_polls(tmp_path: Path):
 def test_v2_static_ui_includes_legend_context_and_new_session_buttons():
     html = (V2_DIR / "static" / "index.html").read_text(encoding="utf-8")
     css = (V2_DIR / "static" / "style.css").read_text(encoding="utf-8")
-    js = (V2_DIR / "static" / "app.js").read_text(encoding="utf-8")
+    widgets_css = (V2_DIR / "static" / "v2-widgets.css").read_text(encoding="utf-8")
+    app_js = (V2_DIR / "static" / "app.js").read_text(encoding="utf-8")
+    marks_js = (V2_DIR / "static" / "v2-marks-client.js").read_text(encoding="utf-8")
+    conv_js = (V2_DIR / "static" / "v2-conversation-core.js").read_text(encoding="utf-8")
+    rounds_js = (V2_DIR / "static" / "v2-rounds-pane.js").read_text(encoding="utf-8")
 
+    # Standalone index.html mounts the exact shared direct-mount modules.
     assert "Yellow border = active turn right now" in html
-    assert 'id="v2-conv-context"' in html
-    assert 'id="v2-new-manager-btn"' in html
-    assert 'id="v2-new-sub-btn"' in html
+    assert 'href="v2-widgets.css"' in html
+    assert 'src="v2-marks-client.js"' in html
+    assert 'src="v2-conversation-core.js"' in html
+    assert 'src="v2-rounds-pane.js"' in html
+    assert 'id="v2-conv-host"' in html
+    assert 'id="v2-rounds-host"' in html
     assert 'id="v2-program-detail-view"' in html
     assert 'id="v2-program-back"' in html
     assert 'id="v2-prog-filters"' in html
-    assert 'id="v2-conv-session-marks"' in html
-    assert 'id="v2-unread-pill"' in html
-    assert 'id="v2-mark-all-read-btn"' in html
-    assert 'id="v2-tag-popover"' in html
+    assert 'id="v2-tag-popover"' not in html  # owned by v2-marks-client.js
+
+    # ALLOWED_STATIC registers every universal /v2/<filename> direct-mount asset.
+    for asset in ("v2-widgets.css", "v2-marks-client.js", "v2-conversation-core.js", "v2-rounds-pane.js", "markdown.js"):
+        assert asset in v2server.ALLOWED_STATIC
+
+    # Strictly scoped v2-widgets.css: ZERO top-level element resets outside .v2-mount!
+    stripped_css = re.sub(r"/\*[\s\S]*?\*/", "", widgets_css)
+    for raw_line in stripped_css.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("@", "}", "from", "to")) or "{" not in line:
+            continue
+        selector_part = line.split("{", 1)[0].strip()
+        for sel in selector_part.split(","):
+            s = sel.strip()
+            assert s.startswith((".v2-mount", ".v2-conv-mount", ".v2-rounds-mount")), f"Unscoped rule in v2-widgets.css: {s!r}"
+            assert not re.match(r"^(?::root|html|body|\*|a|button|input|select)\b", s)
+
     assert 'data-turn-live="true"' in css
     assert 'data-running="true"' not in css
-    assert "v2-new-session" in js
-    assert "paintConvContext" in js
-    assert "fmtMeasuredAt" in js
-    assert "ctx.measured_at" in js
-    assert "typeof ctx.occupancy_tokens === 'number'" in js
-    assert "used · " in js and "left (" in js
-    assert "card.dataset.turnLive" in js
-    assert "openProgramDetail" in js
-    assert "closeProgramDetail" in js
-    assert "postMark" in js
-    assert "isTurnRead" in js
-    assert 'document.createElement("details")' not in js or 'className = "v2-prog"' not in js
+    assert "mountV2Conversation" in app_js and "mountV2Rounds" in app_js
+    assert "embed-conversation" not in app_js and "embed-rounds" not in app_js
+    assert "openProgramDetail" in app_js and "closeProgramDetail" in app_js
+    assert "card.dataset.turnLive" in app_js
+    assert "fmtMeasuredAt" in marks_js and "deskMessageEntries" in marks_js
+    assert "patchTurnNode" in conv_js and "opc-glare" in conv_js
+    assert "used · " in conv_js and "left (" in conv_js and "ctx.measured_at" in conv_js
+    assert "v2-mark-btn" in conv_js and "v2-read-btn" in conv_js and "v2-reply-btn" in conv_js
+    assert "dataset.excluded" in rounds_js and "contextmenu" in rounds_js and "pointerdown" in rounds_js
+    assert "fetchDecision" in rounds_js and "fetchNote" in rounds_js
+    assert "v2-undo-inline" in rounds_js
 
 
 def _init_isolated_engine_marks_db(path: Path) -> None:
@@ -1434,8 +1456,8 @@ def test_stage_a_recent_managers_room_only_filtering(tmp_path: Path, monkeypatch
             meta_index.put_sessions(
                 tx,
                 [
-                    {"id": mgr_open, "backend": "claude", "kind": "manager", "role": "Manager", "title": "Raw 399", "state": "open", "phase": "done", "created": now_s - 60, "recency": now_s - 2, "updated_at": now_s, "facts": {"card1": {"format": "card/1", "runtime": "claude", "process": {"state": "alive"}, "turn": {"state": "idle"}}}},
-                    {"id": mgr_closed, "backend": "claude", "kind": "manager", "role": "Manager", "title": "Raw 398", "state": "closed", "phase": "done", "created": now_s - 2000, "recency": now_s - 100, "updated_at": now_s, "facts": {"card1": {"format": "card/1", "runtime": "claude", "process": {"state": "absent"}, "turn": {"state": "idle"}}}},
+                    {"id": mgr_open, "backend": "claude", "kind": "manager", "role": "Manager", "title": "Raw 399", "state": "open", "phase": "done", "created": now_s - 60, "recency": now_s - 2, "updated_at": now_s, "facts": {"card1": {"format": "card/1", "runtime": "claude", "generation": 4, "process": {"state": "alive"}, "turn": {"state": "idle"}, "display": {"actual_model": "claude-opus-5-5", "actual_effort": "xhigh", "cwd": "/tmp/mgr", "workflowy_ready": True}, "context": {"state": "measured", "occupancy_tokens": 210000, "window_tokens": 1000000, "measured_at": now_s - 5, "model": "claude-opus-5-5"}, "account": {"label": "dan-personal", "identity": "acct-1", "epoch": 2}}}},
+                    {"id": mgr_closed, "backend": "claude", "kind": "manager", "role": "Manager", "title": "Raw 398", "state": "closed", "phase": "done", "created": now_s - 2000, "recency": now_s - 100, "updated_at": now_s, "facts": {"card1": {"format": "card/1", "runtime": "claude", "generation": 2, "process": {"state": "absent"}, "turn": {"state": "idle"}}}},
                     {"id": mgr_starting, "backend": "claude", "kind": "manager", "role": "Manager", "title": "Non-primary starting", "state": "starting", "phase": "starting", "created": now_s - 30, "recency": now_s - 5, "updated_at": now_s, "facts": {"card1": {"format": "card/1", "runtime": "claude", "process": {"state": "starting"}, "turn": {"state": "starting"}}}},
                     {"id": mgr_ended, "backend": "claude", "kind": "manager", "role": "Manager", "title": "Ended 396", "state": "ended", "phase": "done", "created": now_s - 4000, "recency": now_s - 3000, "updated_at": now_s, "facts": {"card1": {"format": "card/1", "runtime": "claude", "operator_force_closed": True, "process": {"state": "absent"}}}},
                     {"id": mgr_unknown, "backend": "claude", "kind": "manager", "role": "Manager", "title": "Unknown Mgr", "state": "unknown", "phase": "unknown", "created": now_s - 10, "recency": now_s - 1, "updated_at": now_s, "facts": {"card1": {"format": "card/1", "runtime": "claude", "process": {"state": "unknown"}}}},
@@ -1485,6 +1507,13 @@ def test_stage_a_recent_managers_room_only_filtering(tmp_path: Path, monkeypatch
         assert body["managers"][0]["is_primary"] is True
         assert body["managers"][0]["tenure_state"] == "open"
         assert body["managers"][0]["display_name"] == "Manager-Session-399"
+        assert body["managers"][0]["manager_session"] == "399"
+        assert body["managers"][0]["display"]["actual_model"] == "claude-opus-5-5"
+        assert body["managers"][0]["display"]["actual_effort"] == "xhigh"
+        assert body["managers"][0]["display"]["workflowy_ready"] is True
+        assert body["managers"][0]["context"]["occupancy_tokens"] == 210000
+        assert body["managers"][0]["account"]["label"] == "dan-personal"
+        assert "resumable" in body["managers"][0] and "can_receive_now" in body["managers"][0]
         assert body["managers"][1]["is_primary"] is False
         assert body["managers"][1]["state"] == "starting"
         assert body["managers"][2]["tenure_state"] == "ended"
@@ -1501,9 +1530,11 @@ def test_stage_a_recent_managers_room_only_filtering(tmp_path: Path, monkeypatch
 
 
 def test_stage_a_unified_rounds_notes_tags_decisions_and_ui_wiring(tmp_path: Path, monkeypatch):
-    """Part A2: Unified V2 Rounds + Starred (/api/v2/rounds?scope=conversation|all,
-    POST /api/v2/marks kind=note via MarkStore, GET /api/v2/decisions via Room.cards + Room.decisions),
-    zero idle FDs, and static UI + engine-guard checks."""
+    """Leg 9 Stage A alignment: unified Rounds+Starred (/api/v2/rounds?scope=conversation|all),
+    include_cleared=True unstarred-but-noted recovery (without leaking unnoted/untagged cleared stars),
+    tag meta on never-starred turns, full C8 note fields via MarkStore.put_note, on-demand
+    GET /api/v2/notes/<kind>/<id> (Room.note include_captured=True) and GET /api/v2/decisions/<ruling_id>
+    (Room.decision), deletion of unused GET /api/v2/decisions list, and zero idle engine FDs."""
     scripts_dir = str(V2_DIR.parent / "scripts")
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
@@ -1527,7 +1558,8 @@ def test_stage_a_unified_rounds_notes_tags_decisions_and_ui_wiring(tmp_path: Pat
         Docket.ensure(store)
         desk_schema.ensure(store)
         docket = Docket(store)
-        docket.open(asker="program:[ap:KHCNY3]", decider="dan", program="[ap:KHCNY3]", refs=[{"kind": "page", "ref": "[ap:OEGSMU]"}])
+        opened = docket.open(asker="program:[ap:KHCNY3]", decider="dan", program="[ap:KHCNY3]", refs=[{"kind": "page", "ref": "[ap:OEGSMU]"}])
+        dec_id = opened["id"]
 
     ms = MarkStore.open(engine_db)
     try:
@@ -1539,9 +1571,30 @@ def test_stage_a_unified_rounds_notes_tags_decisions_and_ui_wiring(tmp_path: Pat
         ms.set_mark(f"session:{other_sid}", "name", value="Other-Session", meta={})
         ms.set_mark(f"turn:{sid}@m2", "star", value="1", meta={"excerpt": "Assistant answer text", "speaker": "Assistant"})
         ms.set_mark(f"turn:{sid}@m2", "tag", value="tbug1")
-        ms.put_note("turn", f"{sid}@m2", text="Existing note body")
+        cap_json = json.dumps({"schemaVersion": 1, "text": "Full captured body for m2", "kind": "message"})
+        ms.put_note("turn", f"{sid}@m2", text="Existing note body", captured=cap_json)
         ms.set_mark(f"turn:{other_sid}@m9", "star", value="1", meta={"excerpt": "Cross-conv starred item", "speaker": "Assistant"})
         ms.set_mark(f"turn:{other_sid}@m9", "tag", value="tarch1")
+
+        # Unstarred-but-noted turn: star was set with rich meta, note added, then star cleared (retain=True)!
+        ms.set_mark(
+            f"turn:{other_sid}@m_unstarred_noted",
+            "star",
+            value="1",
+            meta={
+                "excerpt": "[desk:DR-20261212-001]\nTitle: Keep shared core\nProgram: [ap:KHCNY3]\n[/desk:DR-20261212-001]",
+                "speaker": "Assistant",
+                "role": "assistant",
+                "seq": 14,
+                "backend": "claude",
+            },
+        )
+        ms.put_note("turn", f"{other_sid}@m_unstarred_noted", text="Follow up after Tower")
+        ms.clear_mark(f"turn:{other_sid}@m_unstarred_noted", "star", retain=True)
+
+        # Cleared star with NO note and NO tag: MUST NOT appear in All scope!
+        ms.set_mark(f"turn:{other_sid}@m_cleared_only", "star", value="1", meta={"excerpt": "Should stay hidden"})
+        ms.clear_mark(f"turn:{other_sid}@m_cleared_only", "star", retain=True)
     finally:
         ms.close()
 
@@ -1555,11 +1608,11 @@ def test_stage_a_unified_rounds_notes_tags_decisions_and_ui_wiring(tmp_path: Pat
     finally:
         conn.close()
 
-    dec_spy: list[str] = []
-    orig_cards = Room.cards
-    orig_decs = Room.decisions
-    monkeypatch.setattr(Room, "cards", lambda self, *a, **kw: (dec_spy.append("cards"), orig_cards(self, *a, **kw))[1])
-    monkeypatch.setattr(Room, "decisions", lambda self, *a, **kw: (dec_spy.append("decisions"), orig_decs(self, *a, **kw))[1])
+    room_spy: list[str] = []
+    orig_decision = Room.decision
+    orig_note = Room.note
+    monkeypatch.setattr(Room, "decision", lambda self, *a, **kw: (room_spy.append("decision"), orig_decision(self, *a, **kw))[1])
+    monkeypatch.setattr(Room, "note", lambda self, *a, **kw: (room_spy.append("note"), orig_note(self, *a, **kw))[1])
 
     httpd = v2server.build_server(host="127.0.0.1", port=0, db_path=db_path, start_updater=False, history_db_path=None, quiet_logs=True)
     port = httpd.server_address[1]
@@ -1573,11 +1626,25 @@ def test_stage_a_unified_rounds_notes_tags_decisions_and_ui_wiring(tmp_path: Pat
                 hdrs = {"Content-Type": "application/json"} if payload is not None else {}
                 c.request(method, path, body=body, headers=hdrs)
                 r = c.getresponse()
-                return r.status, json.loads(r.read().decode("utf-8"))
+                raw = r.read().decode("utf-8")
+                return r.status, json.loads(raw) if raw.startswith("{") else {"raw": raw}
             finally:
                 c.close()
 
-        # 1. Conversation scope returns turns joined with Room stars, notes, tags, and read state.
+        # 0. Universal /v2/<filename> static serving + Cache-Control: no-cache + nosniff.
+        c_static = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            for asset in ("/v2/v2-widgets.css", "/v2/v2-marks-client.js", "/v2/v2-conversation-core.js", "/v2/v2-rounds-pane.js"):
+                c_static.request("GET", asset)
+                r_s = c_static.getresponse()
+                _ = r_s.read()
+                assert r_s.status == 200, f"expected 200 for {asset}, got {r_s.status}"
+                assert r_s.getheader("Cache-Control") == "no-cache"
+                assert r_s.getheader("X-Content-Type-Options") == "nosniff"
+        finally:
+            c_static.close()
+
+        # 1. Conversation scope returns turns joined with Room stars, notes, tags, read state, and session marks overlay.
         st, conv_r = req_json("GET", f"/api/v2/rounds?scope=conversation&session={sid}")
         assert st == 200 and conv_r["ok"] is True and conv_r["scope"] == "conversation"
         assert len(conv_r["items"]) == 2
@@ -1590,29 +1657,77 @@ def test_stage_a_unified_rounds_notes_tags_decisions_and_ui_wiring(tmp_path: Pat
         tag_ids = {td["tag_id"] for td in conv_r["tag_defs"]}
         assert "tbug1" in tag_ids and "tarch1" in tag_ids
 
-        # 2. All scope returns Room-backed starred/noted/tagged items across conversations with no per-turn read scan.
+        # GET /api/v2/marks?session=<sid> overlays inline turn notes from RAM snapshot!
+        st, sm_r = req_json("GET", f"/api/v2/marks?session={sid}")
+        assert st == 200 and sm_r["turns"][f"turn:{sid}@m2"]["note"] == "Existing note body"
+
+        # 2. All scope restores unstarred-but-noted metadata via include_cleared=True and NEVER leaks unnoted/untagged cleared stars!
         st, all_r = req_json("GET", "/api/v2/rounds?scope=all")
         assert st == 200 and all_r["ok"] is True and all_r["scope"] == "all"
         all_subs = {it["subject"]: it for it in all_r["items"]}
         assert f"turn:{sid}@m2" in all_subs and f"turn:{other_sid}@m9" in all_subs
+        assert f"turn:{other_sid}@m_unstarred_noted" in all_subs
+        assert f"turn:{other_sid}@m_cleared_only" not in all_subs
+        unstarred_noted = all_subs[f"turn:{other_sid}@m_unstarred_noted"]
+        assert unstarred_noted["starred"] is False
+        assert unstarred_noted["note"] == "Follow up after Tower"
+        assert "DR-20261212-001" in unstarred_noted["excerpt"]
+        assert unstarred_noted["seq"] == 14
+        assert unstarred_noted["role"] == "assistant"
         assert all_subs[f"turn:{other_sid}@m9"]["session_name"] == "Other-Session"
         assert all_subs[f"turn:{other_sid}@m9"]["tags"] == ["tarch1"]
         assert all_subs[f"turn:{other_sid}@m9"]["read"] is None
 
-        # 3. Write & delete turn note via POST /api/v2/marks kind="note" -> MarkStore + instant RAM refresh!
+        # 3. Tagging a never-starred turn persists compact turn metadata so All scope displays its excerpt.
+        st, t_tag = req_json("POST", "/api/v2/marks", {
+            "action": "set",
+            "subject": f"turn:{sid}@m1",
+            "kind": "tag",
+            "value": "tarch1",
+        })
+        assert st == 200 and t_tag["ok"] is True
+        st, all_after_tag = req_json("GET", "/api/v2/rounds?scope=all")
+        m1_all = next(it for it in all_after_tag["items"] if it["subject"] == f"turn:{sid}@m1")
+        assert m1_all["starred"] is False and m1_all["tags"] == ["tarch1"]
+        assert "Please check architecture" in m1_all["excerpt"]
+
+        # 4. Full C8 note writes: base, operation_id, retry, parts, expected_version forwarded to MarkStore.put_note!
         st, w_note = req_json("POST", "/api/v2/marks", {
             "action": "set",
             "subject": f"turn:{sid}@m1",
             "kind": "note",
-            "value": "User turn annotation",
-            "meta": {"excerpt": "Please check architecture", "speaker": "You"},
+            "value": "Line A\nLine B",
+            "base": "",
+            "operation_id": "op-leg9-1",
+            "parts": [{"kind": "dan", "authorship_source": "human_typed", "text": "Line A\nLine B", "source_refs": []}],
         })
-        assert st == 200 and w_note["ok"] is True and w_note["text"] == "User turn annotation"
+        assert st == 200 and w_note["ok"] is True and w_note["outcome"] == "saved"
+        v1 = w_note["version"]
+        assert isinstance(v1, int) and v1 >= 1
 
-        st, conv_r2 = req_json("GET", f"/api/v2/rounds?scope=conversation&session={sid}")
-        u_item = next(it for it in conv_r2["items"] if it["subject"] == f"turn:{sid}@m1")
-        assert u_item["note"] == "User turn annotation"
+        # Stale expected_version returns HTTP 409 conflict!
+        st, bad_cas = req_json("POST", "/api/v2/marks", {
+            "action": "set",
+            "subject": f"turn:{sid}@m1",
+            "kind": "note",
+            "value": "Stale edit",
+            "expected_version": v1 + 99,
+        })
+        assert st == 409 and bad_cas["ok"] is False
 
+        # Concurrent edit with stale base triggers C8 displaced/merged outcome with kept_version_id!
+        st, c8_conflict = req_json("POST", "/api/v2/marks", {
+            "action": "set",
+            "subject": f"turn:{sid}@m1",
+            "kind": "note",
+            "value": "Different line",
+            "base": "Old divergent base",
+            "operation_id": "op-leg9-2",
+            "retry": True,
+        })
+        assert st == 200 and c8_conflict["outcome"] == "displaced" and c8_conflict["kept_version_id"]
+
+        # Clear note cleanly.
         st, d_note = req_json("POST", "/api/v2/marks", {
             "action": "clear",
             "subject": f"turn:{sid}@m1",
@@ -1620,11 +1735,14 @@ def test_stage_a_unified_rounds_notes_tags_decisions_and_ui_wiring(tmp_path: Pat
         })
         assert st == 200 and d_note["ok"] is True and d_note["text"] == "" and d_note["active"] is False
 
-        st, conv_r3 = req_json("GET", f"/api/v2/rounds?scope=conversation&session={sid}")
-        u_item3 = next(it for it in conv_r3["items"] if it["subject"] == f"turn:{sid}@m1")
-        assert not u_item3["note"]
+        # 5. On-demand saved note body via GET /api/v2/notes/<kind>/<id> -> Room.note(..., include_captured=True).
+        st, note_r = req_json("GET", f"/api/v2/notes/turn/{sid}@m2?include_captured=1")
+        assert st == 200 and note_r["ok"] is True and note_r["available"] is True
+        assert "note" in room_spy
+        assert note_r["note"]["text"] == "Existing note body"
+        assert note_r["note"]["captured_body"]["text"] == "Full captured body for m2"
 
-        # 4. Mark turn read via POST /api/v2/marks kind="read" updates unread_count cleanly.
+        # 6. Mark turn read via POST /api/v2/marks kind="read" updates unread_count cleanly.
         st, w_read = req_json("POST", "/api/v2/marks", {
             "action": "set",
             "subject": f"turn:{sid}@m2",
@@ -1635,13 +1753,15 @@ def test_stage_a_unified_rounds_notes_tags_decisions_and_ui_wiring(tmp_path: Pat
         st, conv_r4 = req_json("GET", f"/api/v2/rounds?scope=conversation&session={sid}")
         assert conv_r4["unread_count"] == 0
 
-        # 5. Desk decisions endpoint reads strictly from Room.cards() + Room.decisions(open_only=True).
-        st, dec_r = req_json("GET", "/api/v2/decisions?program=[ap:KHCNY3]")
-        assert st == 200 and dec_r["ok"] is True and dec_r["available"] is True
-        assert "cards" in dec_spy and "decisions" in dec_spy
-        assert len(dec_r["decisions"]) == 1 and dec_r["decisions"][0]["program"] == "[ap:KHCNY3]"
+        # 7. On-demand GET /api/v2/decisions/<ruling_id> calls Room.decision; old list /api/v2/decisions deleted (404)!
+        st_old, _ = req_json("GET", "/api/v2/decisions")
+        assert st_old == 404
+        st_dec, dec_r = req_json("GET", f"/api/v2/decisions/{dec_id}")
+        assert st_dec == 200 and dec_r["ok"] is True and dec_r["available"] is True
+        assert "decision" in room_spy
+        assert dec_r["decision"]["id"] == dec_id
 
-        # 6. Zero idle engine FDs after all reads and writes!
+        # 8. Zero idle engine FDs after all reads and writes!
         st, health = req_json("GET", "/api/v2/health")
         assert st == 200 and health["engine_fds"] == 0
     finally:
@@ -1650,16 +1770,198 @@ def test_stage_a_unified_rounds_notes_tags_decisions_and_ui_wiring(tmp_path: Pat
         httpd.v2_reader.close()
         thread.join(timeout=2)
 
-    # 7. Static checks on V2 UI wiring + zero hardcoded engine DB filename in production manager-v2/*.py.
-    v2_html = (V2_DIR / "static" / "index.html").read_text(encoding="utf-8")
-    v2_js = (V2_DIR / "static" / "app.js").read_text(encoding="utf-8")
-    assert 'id="v2-recent-managers"' in v2_html
-    assert 'id="v2-rounds-pane"' in v2_html
-    assert 'id="v2-rounds-collapse-notes"' in v2_html
-    assert "roundsTagSel" in v2_js and "dataset.excluded" in v2_js
-    assert "contextmenu" in v2_js and "pointerdown" in v2_js
-    assert "embedMode === 'rounds'" in v2_js
-    assert "v2-jump-turn" in v2_js and "v2-marks-changed" in v2_js
     forbidden = "engine" + ".sqlite3"
     for py_file in V2_DIR.glob("*.py"):
         assert forbidden not in py_file.read_text(encoding="utf-8"), f"hardcoded engine DB name in {py_file.name}"
+
+
+def test_v2_js_in_place_turn_patcher_and_desk_filter():
+    """Node unit test: patchTurnNode patches turns in place (preserving node identity, open thinking <details>,
+    open tool drawers, and active text selection), and deskEntriesFor parses Desk stamps in both scopes."""
+    import subprocess
+
+    script = r"""
+const fs = require('fs');
+const vm = require('vm');
+
+class FakeClassList {
+  constructor() { this._set = new Set(); }
+  add(...xs) { xs.forEach(x => x && this._set.add(x)); }
+  remove(...xs) { xs.forEach(x => this._set.delete(x)); }
+  contains(x) { return this._set.has(x); }
+  toggle(x, force) {
+    if (force === undefined) { if (this._set.has(x)) { this._set.delete(x); return false; } this._set.add(x); return true; }
+    if (force) { this._set.add(x); return true; }
+    this._set.delete(x); return false;
+  }
+}
+
+class FakeNode {
+  constructor(tag, doc) {
+    this.tagName = tag.toUpperCase();
+    this.ownerDocument = doc;
+    this.children = [];
+    this.parentNode = null;
+    this.dataset = {};
+    this.style = {};
+    this.hidden = false;
+    this.open = false;
+    this.classList = new FakeClassList();
+    this._attrs = {};
+    this._text = '';
+    this._html = '';
+  }
+  get className() { return [...this.classList._set].join(' '); }
+  set className(v) { this.classList._set = new Set(String(v || '').split(/\s+/).filter(Boolean)); }
+  get textContent() { return this._text; }
+  set textContent(v) { this._text = String(v ?? ''); this.children = []; }
+  get innerHTML() { return this._html; }
+  set innerHTML(v) { this._html = String(v ?? ''); }
+  get firstChild() { return this.children[0] || null; }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.children.indexOf(this);
+    return i >= 0 ? (this.parentNode.children[i + 1] || null) : null;
+  }
+  setAttribute(k, v) { this._attrs[k] = String(v); }
+  getAttribute(k) { return this._attrs[k] ?? null; }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === 'string') { this._text += n; continue; }
+      if (n.tagName === '#FRAGMENT') { this.append(...n.children); continue; }
+      if (n.parentNode) n.remove();
+      n.parentNode = this;
+      this.children.push(n);
+    }
+  }
+  insertBefore(n, ref) {
+    if (n.parentNode) n.remove();
+    n.parentNode = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx < 0) this.children.push(n);
+    else this.children.splice(idx, 0, n);
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+    this.append(...nodes);
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const i = this.parentNode.children.indexOf(this);
+    if (i >= 0) this.parentNode.children.splice(i, 1);
+    this.parentNode = null;
+  }
+  contains(other) {
+    let cur = other;
+    while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+    return false;
+  }
+  closest(sel) {
+    const cls = sel.startsWith('.') ? sel.slice(1) : null;
+    let cur = this;
+    while (cur) { if (cls && cur.classList.contains(cls)) return cur; cur = cur.parentNode; }
+    return null;
+  }
+  querySelector(sel) {
+    const cls = sel.startsWith('.') ? sel.slice(1) : null;
+    for (const c of this.children) {
+      if (cls && c.classList.contains(cls)) return c;
+      const deep = c.querySelector(sel);
+      if (deep) return deep;
+    }
+    return null;
+  }
+}
+
+let activeSelection = { isCollapsed: true, anchorNode: null, focusNode: null };
+const fakeDoc = {
+  createElement(tag) { return new FakeNode(tag, fakeDoc); },
+  createDocumentFragment() { return new FakeNode('#fragment', fakeDoc); },
+  getSelection() { return activeSelection; },
+};
+
+const sandbox = {
+  console,
+  globalThis: null,
+  document: fakeDoc,
+  window: { addEventListener() {}, removeEventListener() {} },
+  setTimeout, clearTimeout, setInterval, clearInterval,
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+for (const file of ['markdown.js', 'v2-marks-client.js', 'v2-conversation-core.js', 'v2-rounds-pane.js']) {
+  vm.runInContext(fs.readFileSync(process.argv[1] + '/' + file, 'utf8'), sandbox, { filename: file });
+}
+
+// 1. Test patchTurnNode in-place preservation of DOM node identity, open thinking <details>, open tool drawer, and selection!
+const ctx = {
+  doc: fakeDoc,
+  thinkingAllOpen: () => false,
+  isMarkableTurn: () => true,
+  isProseRound: t => t.role === 'assistant',
+  isTurnRead: () => false,
+  postMark: async () => ({}),
+  setStatus: () => {},
+  openNoteForTurn: () => {},
+  openTagPopover: () => {},
+  toggleInlineToolDetail: async () => {},
+  paintTurnMarkControls: () => {},
+};
+const turn1 = {
+  seq: 1, role: 'assistant', subject: 'turn:cc-1@m1', ts: 1000,
+  text: 'Initial streaming text', thinking: 'Thought 1',
+  tools: [{ id: 'call-1', name: 'read_file', status: 'running', in_preview: 'a.py', in_bytes: 10, out_bytes: 0 }],
+};
+const node = sandbox.opcV2Conversation.patchTurnNode(null, 'cc-1', turn1, ctx);
+// Simulate user opening thinking <details> and opening inline tool detail drawer:
+node._v2Slots.thinkDet.open = true;
+const toolCard = node._v2Slots.toolCards.get('call-1');
+const fakeDrawer = fakeDoc.createElement('div');
+fakeDrawer.className = 'v2-tool-detail';
+toolCard.append(fakeDrawer);
+
+// Patch streaming update in place:
+const turn2 = {
+  ...turn1,
+  text: 'Updated final text',
+  thinking: 'Thought 1 + more',
+  tools: [{ id: 'call-1', name: 'read_file', status: 'ok', in_preview: 'a.py', in_bytes: 10, out_bytes: 42 }],
+};
+const patched = sandbox.opcV2Conversation.patchTurnNode(node, 'cc-1', turn2, ctx);
+if (patched !== node) throw new Error('Expected exact same turn DOM node (in-place patch)');
+if (node._v2Slots.thinkDet.open !== true) throw new Error('Thinking <details> open state was destroyed');
+if (node._v2Slots.toolCards.get('call-1') !== toolCard) throw new Error('Tool card node was replaced');
+if (!toolCard.querySelector('.v2-tool-detail')) throw new Error('Open tool detail drawer was destroyed');
+if (node._v2Slots.proseEl._v2RawText !== 'Updated final text') throw new Error('Prose text did not update');
+
+// Simulate active selection inside proseEl: patchTurnNode MUST defer prose replacement!
+activeSelection = { isCollapsed: false, anchorNode: node._v2Slots.proseEl, focusNode: node._v2Slots.proseEl };
+const turn3 = { ...turn2, text: 'Third update while selected' };
+sandbox.opcV2Conversation.patchTurnNode(node, 'cc-1', turn3, ctx);
+if (node._v2Slots.proseEl._v2RawText !== 'Updated final text') throw new Error('Prose was clobbered during active selection');
+if (node._v2Slots.proseEl._v2DeferredText !== 'Third update while selected') throw new Error('Deferred prose text not recorded');
+
+// 2. Test Desk-stamped turn filter (deskEntriesFor) on stamped, legacy, and incidental mentions!
+const stamped = sandbox.opcV2Rounds.deskEntriesFor({
+  desk_source: 'Desk-030 writes:\n[desk:DR-20261212-001]\nTitle: Adopt direct-mount V2\nProgram: [ap:KHCNY3]\nOutcome: to-dan\nState: active\n[/desk:DR-20261212-001]',
+});
+if (stamped.length !== 1 || stamped[0].id !== 'DR-20261212-001' || stamped[0].program !== '[ap:KHCNY3]') {
+  throw new Error('Failed to parse stamped Desk entry: ' + JSON.stringify(stamped));
+}
+const incidental = sandbox.opcV2Rounds.deskEntriesFor({ excerpt: 'Dan mentioned DR-20261212-001 in plain prose' });
+if (incidental.length !== 0) {
+  throw new Error('Incidental DR mention must not match Desk filter: ' + JSON.stringify(incidental));
+}
+console.log('JS_OK');
+"""
+    res = subprocess.run(
+        ["node", "-e", script, str(V2_DIR / "static")],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert res.returncode == 0, f"Node JS test failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+    assert "JS_OK" in res.stdout
+

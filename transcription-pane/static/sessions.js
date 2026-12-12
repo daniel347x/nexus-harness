@@ -100,6 +100,8 @@
       cancelAnimationFrame=timers ? timers.cancelAnimationFrame?.bind(timers) : (...args)=>globalThis.cancelAnimationFrame(...args);
     const $ = name => doc.getElementById(name), clientId = id();
     const sidebarOnly=doc.body?.dataset?.view === 'programs';
+    const v2Direct=!sidebarOnly && (!!$('v2-conv-host') || !!$('v2-rounds-host'));
+    let v2MarksClient=null, v2ConvCtrl=null, v2RoundsCtrl=null, v2BootTimer=null;
     // Retain these actual controls when a redraw moves them out of the empty child footer into row metadata.
     const childControls={refresh:$('subagents-refresh'),more:$('subagents-more')};
     const view = doc.defaultView, parentEditor = view?.frameElement?.id === 'claude-sessions-frame' && view.parent !== view ? view.parent : null;
@@ -201,7 +203,7 @@
     Object.defineProperties(state,{rows:{get:()=>views},used:{get:()=>snapshot().accounting.residentBytes},
       readError:{get:()=>snapshot().lastError},reading:{get:()=>readingGeometry.get(snapshot().reading) ?? null},follow:{get:()=>snapshot().follow.on},
       followPaused:{get:()=>snapshot().follow.paused},selectionPause:{get:()=>snapshot().follow.selection}});
-    function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
+    function message(name, text, error=false) { const n=$(name); if(!n)return; n.textContent = text; n.dataset.error = String(error); }
     // @beacon[
     //   id=opc-pane@paintHostLoad,
     //   slice_labels=opc-pane,
@@ -3232,6 +3234,18 @@
     //   comment=One read-only Show adapter for View, Find the writer, Rounds and stars. Reject older press stamps before beginning either intent, leaving a newer pending jump current, and fence every continuation with the selection and navigation intents. Resident rows open without discovery; a cold Claude or History target uses its exact binding, never an inventory gate. Only a current landing scrolls and flashes; failed acquisition keeps the current view and reports why. Send and drafts stay untouched.,
     // ]
     async function showTurn(turn, intent=null, viewIntent=null) {
+      if(v2Direct) {
+        const d=turn?.session?.descriptor;
+        const sid=d?(d.backend==='opencode'?d.id:(d.backend==='antigravity' || String(d.executionId || '').startsWith('agy-'))?(d.executionId || (d.uuid?'agy-'+d.uuid:null)):(d.uuid?'cc-'+d.uuid:null)):null;
+        if(!sid)return false;
+        if(doc.documentElement?.classList?.contains('hide-conversation'))revealPane('conversation');
+        void selectFromV2(sid);
+        const subj=typeof turn.key==='string' && turn.key.startsWith('turn:')?turn.key:null;
+        const seq=Number.isSafeInteger(turn.seq)?turn.seq:null;
+        if(v2ConvCtrl)v2ConvCtrl.jumpToTurn(sid,subj,seq);
+        else state.v2PendingJump={sessionId:sid,subject:subj,seq};
+        return true;
+      }
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
       if(Number.isFinite(turn.pressedAt) && turn.pressedAt<selection.snapshot().lastPressAt)return false;
       intent ??= beginReadingNavigation();
@@ -5168,7 +5182,7 @@
           } catch(e) {notice('Rename failed: '+e.message+' · the name is unchanged',true);}
         }
         state.renaming=null;inventory();
-        if(state.session?.uuid===row.uuid){$('history-title').textContent=sessionName(state.session)+(state.session.uuid?' · '+state.session.uuid:'');ribbon();}
+        if(state.session?.uuid===row.uuid){if($('history-title'))$('history-title').textContent=sessionName(state.session)+(state.session.uuid?' · '+state.session.uuid:'');ribbon();}
       };
       input.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault?.();void finish(true);}else if(event.key==='Escape'){event.preventDefault?.();void finish(false);}event.stopPropagation?.();};
       input.onblur=()=>void finish(true);
@@ -5230,6 +5244,7 @@
         for(const key of ['agent','model','directory','parentId'])if(fact(info[key]))s[key]=info[key];
       }
       const model=openCodeManagerModel(manager?.model) || s.model || 'unknown';
+      if(v2Direct){activity();return;}
       $('history-title').textContent=(manager?'OpenCode Manager · ':'OpenCode · ')+sessionName(s)+(sessionName(s)!==s.id?' · '+s.id:'');
       $('history-source').textContent=`${manager?'OpenCode Manager':'OpenCode'} · ${roleLabel(s)} · ${s.id} · ${s.directory || 'folder unknown'} · agent ${s.agent || 'unknown'} · model ${model}${s.parentId?' · started by '+s.parentId:''}`;
       if(manager) {
@@ -5256,6 +5271,7 @@
         if(typeof info[key]==='string' && info[key] && !(key==='title' && info.title===s.id && s.title))s[key]=info[key];
       header();
       const id=oc?s.id:s.uuid,label=oc?ROLE_BADGE[s.ocRole] || 'OpenCode session':roleLabel(s);
+      if(v2Direct){activity();return;}
       $('history-title').textContent='📦 '+sessionName(s)+(id && sessionName(s)!==id?' · '+id:'');
       $('history-source').textContent=`📦 History · ${oc?'OpenCode':'Claude'} · ${label} · ${id || name} · ${(oc?s.directory:s.cwd) || 'folder not recorded'}`+
         (s.archived?.archivedAt?' · archived '+clock(s.archived.archivedAt):'');
@@ -5291,6 +5307,7 @@
         state.incidentOverflow ||= seen.size>100;state.incidents=[...seen.values()].slice(-100);state.incidentsKnown=true;
       }
       const row=state.session || {},info=state.targetInfo || row,host=row.source==='host';
+      if(v2Direct){activity();return;}
       $('history-source').textContent=`${isAntigravity(row)?'Neon (Antigravity)':'Claude'} · ${roleLabel(row)} · ${row.uuid || 'unknown'} · ${row.source || 'unknown'} · ${row.cwd || 'unknown'}${host?` · ${info.executionId || row.executionId || 'execution unknown'} · generation ${info.generation ?? row.generation ?? 'unknown'}`:''}`;
       $('history-capabilities').textContent=(ended(row)?endedText(row)+' Archived, fully witnessed prose can still be used for Refine.'+(reconnectable(row)?' Send reconnects the conversation.':''):writable(info)?
         (parentEditor?'Live Manager · selecting this row targets Send/Refine in the editor. ':'Live Manager · open the integrated pane to select it for Send. '):host && role(row)==='manager'?
@@ -5313,7 +5330,7 @@
       return state.target;
     }
     function controls() {
-      if(sidebarOnly)return;
+      if(sidebarOnly || v2Direct)return;
       $('history-target').disabled=!selectionTarget() || state.blocked;
       $('history-reload').disabled=!state.session;
       const run=snapshot();
@@ -5577,9 +5594,11 @@
       state.renewalSince=null;state.resyncWarn=null;state.catchingUp=null;state.rowsUnreadable=false;
       state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;roundsPanel(false);
       state.readingWidth=0;state.readingOwnTop=null;pendingReadingWrite=null; // model.close already discarded the old reading point
-      if(anchorResidual){anchorResidual=0;$('history-events').style.marginTop='';}
+      if(anchorResidual){anchorResidual=0;if($('history-events'))$('history-events').style.marginTop='';}
       state.scrollIntent=0;
-      $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
+      if($('history-events'))$('history-events').replaceChildren();
+      if($('history-viewport'))$('history-viewport').scrollTop=0;
+      controls();
     }
     function viewIdOfSession(session,scope,leaf) {
       return globalThis.opcConversationSelection.viewIdOf(bindingIdentity(session,scope,leaf));
@@ -5709,12 +5728,20 @@
       syncCards();
       if(switched)model.setFollow(true);
       leaveHeld(); // the tool pane's call belongs to the conversation it was clicked in
-      $('history-title').textContent=sessionName(session)+(session.uuid && sessionName(session)!==session.uuid?' · '+session.uuid:'');ribbon();
+      if($('history-title'))$('history-title').textContent=sessionName(session)+(session.uuid && sessionName(session)!==session.uuid?' · '+session.uuid:'');
+      if(!v2Direct)ribbon();
       if(isManagerRow(session))state.topManager=session;
       if(childGeneration!==state.childGeneration){state.childError=null;state.childLoaded=false;message('subagents-status','');}
       reveal(session);disclosure();inventory();renderChildren();
       if(isManagerRow(session) && globalThis.opcManagerOrder?.parse(...managerNames(session)))void loadManagerFamily();
       syncV2Selection();
+      if(v2Direct) {
+        state.leaf=leaf;
+        const managerCheck=isOpenCode(session) && !!session.managerClaim ? validateOpenCodeManager(session,state.generation,{autoTarget:!viewOnly,intent}) : null;
+        if(managerCheck)await managerCheck;
+        if(!selection.current(intent))return {outcome:'superseded'};
+        return;
+      }
       const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
       $('history-scope').replaceChildren(scopes);$('history-scope').value=state.scope?.scopeRef || '';
       if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return {outcome:'unavailable'};}
@@ -6391,6 +6418,7 @@
     //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. The pill's total reaches its Programs row only when the owner says it is complete; the owner's outline notification recounts it at once, with new rows or none. Each stage runs only when its own inputs changed — the ledger recount on a new window, outline, read or cue revision or the viewport's scroll, content height, size and visibility, the dots on that or a ☆, the pill on that or a hidden change, the notes on their own window, epoch, outline, star revision, geometry and hidden key, the open list on its rounds' version, membership, stars, opened round, staleness, the outline's own state, the conversation or the list's own width and height — so a pass whose inputs all equal the last one's touches no conversation row and no list entry. Repaints the one rounds list only then and reconciles roundsHost, which aims only when the list itself ran.,
     // ]
     function latestBadge() {
+      if(v2Direct)return;
       const keys=state.passKeys || (state.passKeys={});
       // The geometry every stage shares: the viewport's scroll, content height and size, and whether the view is on the screen at all.
       const v=$('history-viewport');
@@ -6442,25 +6470,18 @@
     }
     // @beacon[
     //   id=opc-pane@roundsHost,
-    //   slice_labels=opc-rounds,opc-pane,opc-v2-toggle,
+    //   slice_labels=opc-rounds,opc-pane,opc-v2,
     //   kind=ast,
-    //   comment=Re-hosts the one desktop rounds element only on a toggle; while V2 Rounds owns the docked pane (state.v2RoundsOn), skips V1 outline/panel work and lazily mounts + notifies the /v2/?embed=rounds iframe of pane visibility instead. When toggled back to V1, settles the width anchor and starts the existing outline when a new conversation's first rows arrive.,
+    //   comment=Updates direct-mounted V2 Rounds pane visibility on desktop pane toggles (zero iframe, zero V1 rounds outline work); retains legacy synthetic-DOM re-hosting only when #history-rounds exists in unit test fixtures.,
     // ]
     function roundsHost(aim=true) {
-      const panel=$('history-rounds'),pane=$('rounds-pane');if(!panel?.setAttribute || !pane?.append)return;
       const on=!!parentEditor && !sidebarOnly && !!doc.documentElement?.classList?.contains('rounds-on');
-      if(state.v2RoundsOn) {
-        const frame=$('v2-rounds-frame');
-        if(on && frame && !frame.getAttribute('src'))frame.setAttribute('src','/v2/?embed=rounds');
-        postToV2Frame('v2-rounds-frame',{type:'v2-visibility',visible:on});
+      if(v2Direct) {
+        if(v2RoundsCtrl)v2RoundsCtrl.setVisible(on);
         if(on)syncV2Selection();
-        if(state.roundsDocked) {
-          state.roundsDocked=false;
-          $('history').append(panel);panel.setAttribute('role','dialog');
-          roundsPanel(false,false,false);
-        }
         return;
       }
+      const panel=$('history-rounds'),pane=$('rounds-pane');if(!panel?.setAttribute || !pane?.append)return;
       const key=state.session?roundsKey():null,changed=on!==!!state.roundsDocked,switched=on && key!==state.roundsHostKey;
       if(!changed && !switched) {
         // A conversation chosen before its first rows arrive lands once they do. A same-conversation reset never arms this.
@@ -7258,7 +7279,7 @@
         ...(patch.hostFacts?.generation != null && {generation: patch.hostFacts.generation})};
       syncCards();
       state.scope = {...state.scope, scopeRef: patch.binding.scopeRef}; state.leaf = null; state.target = null;
-      $('history-title').textContent=sessionName(state.session)+(state.session.uuid && sessionName(state.session)!==state.session.uuid?' · '+state.session.uuid:'');
+      if($('history-title'))$('history-title').textContent=sessionName(state.session)+(state.session.uuid && sessionName(state.session)!==state.session.uuid?' · '+state.session.uuid:'');
       if(state.childParent){const fresh=identityOf(state.childParent)===identityOf(was)?state.session:state.inventory.find(r=>role(r)!=='subagent' && identityOf(r)===identityOf(state.childParent));if(fresh){state.childParent=fresh;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;}}
       // The old binding's activity keys and anchors are void: empty the store, then take every page of this one commit
       // for the rows in its committed span (the source start included), through the one ordinary ingest.
@@ -7724,8 +7745,7 @@
         if(live && state.glances.size && !state.glancePolling && Date.now()>=state.glanceNextPoll)void pollGlances();
         detailFlush();
         sidebarFreshness();
-        if(sidebarOnly)return;
-        if(state.v2ConversationOn)return;
+        if(sidebarOnly || v2Direct)return;
         if(state.focus && Date.now()>=state.focusNextPoll)void focusPoll();
         if(!state.childPaged && state.childParent?.capabilities?.subagents===true && Date.now()>=state.childNextPoll)await children();
         if(state.accepted)try{await mailbox();}catch(e){state.accepted=null;mark();message('inspect-status','Mailbox unavailable; accepted highlight withheld: '+e.message,true);}
@@ -7754,7 +7774,7 @@
               !doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'),
             onStalled:()=>{warn('indexing cursor did not advance');state.nextPoll=Date.now()+3000;}});
         }
-      } finally {state.pollBusy=false;if(!sidebarOnly)enforceFollow();if(state.v2ResumePending && !state.v2ConversationOn){state.v2ResumePending=false;setTimeout(()=>void poll(),0);}}
+      } finally {state.pollBusy=false;if(!sidebarOnly && !v2Direct)enforceFollow();}
     }
     // @beacon[
     //   id=opc-pane@sideDivider,
@@ -7805,40 +7825,11 @@
         'Expand the list area: hide header extras and keep the Show row; list sections, filters and folds stay unchanged';
       if(save)try{doc.defaultView?.localStorage?.setItem(COMPACT_HEADER,String(compact));}catch(_){/* display preference only */}
     }
-    // Shared by the viewer and wire's V2 controls. These helpers capture only createClaudeHistory state.
-    function v2CanonicalId(session) {
-      if(!session)return null;
-      if(session.backend==='history' && typeof session.key==='string') {
-        const idx=session.key.indexOf(':');
-        return idx>=0?session.key.slice(idx+1):session.key;
-      }
-      if(isOpenCode(session) && typeof session.id==='string')return session.id;
-      if(isAntigravity(session)) {
-        if(typeof session.executionId==='string' && session.executionId.startsWith('agy-'))return session.executionId;
-        if(typeof session.uuid==='string' && session.uuid)return 'agy-'+session.uuid;
-      }
-      if(typeof session.executionId==='string' && /^(cc-|agy-)/.test(session.executionId))return session.executionId;
-      if(typeof session.uuid==='string' && session.uuid)return 'cc-'+session.uuid;
-      return null;
-    }
-    function postToV2Frame(frameId, msg) {
-      const frame=$(frameId);
-      if(!frame?.getAttribute?.('src'))return;
-      try { frame.contentWindow?.postMessage({schemaVersion:1,...msg}, origin); } catch(_) {}
-    }
-    function syncV2Selection(explicitId=null) {
-      const sid=explicitId || v2CanonicalId(state.session);
-      if(!sid)return;
-      state.v2SelectedId=sid;
-      postToV2Frame('v2-conversation-frame',{type:'v2-active-session',sessionId:sid});
-      postToV2Frame('v2-programs-frame',{type:'v2-active-session',sessionId:sid});
-      postToV2Frame('v2-rounds-frame',{type:'v2-active-session',sessionId:sid});
-    }
     // @beacon[
     //   id=opc-pane@wireHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Connect the existing desktop Programs and Conversation controls to the viewer, including Desk star and note Rounds toggles. Shared V2 bridge helpers live in createClaudeHistory scope so viewer selection and rounds visibility use the same existing behavior. Reload uses the selection owner; scroll input, Rounds pills, badges and edge policy retain their handlers.,
+    //   comment=Connect the existing desktop Programs and Conversation controls to the viewer, including Desk star and note Rounds toggles and direct-mounted V2 Conversation/Rounds via wireV2Direct. Shared V2 bridge helpers live in createClaudeHistory scope so viewer selection and rounds visibility stay in lockstep. Reload uses the selection owner; scroll input, Rounds pills, badges and edge policy retain their handlers.,
     // ]
     function wire() {
       programsShown();
@@ -7943,6 +7934,7 @@
       if(sidebarOnly)return; // This page is the existing sidebar, not a second conversation/editor.
       // 📄 View on a page on its own (inside the editor its header's pane toggles do this, and the button is not shown).
       if($('pane-view'))$('pane-view').onclick=()=>{if(!viewShown())return void showPane('view');doc.documentElement.classList.remove('view-on');viewChanged();};
+      if(!v2Direct && $('history-events')) {
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
       // Reload reads the conversation again and lands on its newest turn, Following.
@@ -7963,35 +7955,21 @@
       if($('history-rounds')){
         $('history-rounds-close').onclick=()=>roundsPanel(false,true);
         $('history-rounds-latest').onclick=()=>{roundsPanel(false);if(state.session && (state.blocked || state.resyncWarn))void reconnect();else setFollow(true);};
-        // Mark all read keeps the panel open (Dan, 2026-11-21): its Undo stays beside the button while the operation
-        // runs and about ten seconds after its last change — no floating toast over the conversation.
         $('history-rounds-seen').onclick=()=>{if(state.session){seen()?.quiet?.();void roundsOwner?.markAllRead({button:$('history-rounds-seen')});}};
-        // Play unread: the earliest unread completed reply in the ledger (never the filter's or the list's order), then
-        // Next unread; with nothing unread it opens and writes nothing, and the head already reads "Nothing unread".
         $('history-rounds-play').onclick=()=>{if(state.session)void roundsOwner?.playUnread();};
-        // The ★-only filter (shown only with an item-stars store): the open list starts over with the starred rounds (and
-        // every unseen round, which the filter never hides), or all, placed again as it opened: at the earliest unread
-        // round while any is unread, else at your place (seen-latest.js placeOpening).
         for(const [id,key] of [['starred','roundsStarred'],['desk','roundsDesk'],['noted','roundsNoted']]) if($('history-rounds-'+id))$('history-rounds-'+id).onclick=()=>{state[key]=!state[key];
           if(state.roundsPlace==='note')state.roundsPlace=readingPlace();
           if(state.roundsShown){state.roundsShown=new Set();$('history-rounds-list').replaceChildren();paintRoundsPanel();
             globalThis.opcSeenLatest?.placeOpening?.($('history-rounds-list'),state.roundsPlace);roundsHead();state.roundsAim=true;}};
-        // Your own hand in the list (a press, the wheel, a key, a touch) ends the opening's aim: an outline arriving later
-        // never moves the list from where you took it (aimRounds).
         for(const kind of ['pointerdown','wheel','keydown','touchstart'])$('history-rounds').addEventListener?.(kind,()=>{state.roundsAim=false;},{passive:true,capture:true});
-        // The head's red "N unseen": a click (or Enter / Space on it) brings the first unseen round into the list's view.
-        // The head counts the list itself, so it follows the list's own scroll.
         $('history-rounds-list').addEventListener?.('scroll',()=>{if(state.roundsShown)roundsHead();},{passive:true});
         if($('history-rounds-summary')){$('history-rounds-summary').onclick=firstUnseen;
           $('history-rounds-summary').onkeydown=event=>{if(event.key==='Enter' || event.key===' '){event.preventDefault?.();firstUnseen();}};}
-        // A press in a row's whole-message reader (#item-stars, lent while the panel is open) or the Edit Note window over
-        // it is not outside: the panel stays as it was under them.
         doc.addEventListener?.('pointerdown',event=>{if(state.roundsShown && !$('history-rounds').contains(event.target) && !$('history-latest-badge').contains(event.target) &&
           !(globalThis.opcItemStars?.readerOpen?.() && $('item-stars')?.contains(event.target)) && !event.target?.closest?.('.opc-note-editor'))roundsPanel(false);},true);
         doc.addEventListener?.('keydown',event=>{if(state.roundsShown && event.key==='Escape' && roundsPanel(false,true))event.preventDefault?.();});
       }
       $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();};
-      // A view that stopped updating has nothing to follow: the toggle reconnects it instead.
       if($('history-follow'))$('history-follow').onclick=()=>state.session && (state.blocked || state.resyncWarn)?void reconnect():setFollow(!state.follow);
       if($('ribbon-reconnect'))$('ribbon-reconnect').onclick=()=>void reconnect();
       if($('ribbon-subagents'))$('ribbon-subagents').onclick=()=>setActivityHidden(!state.activityHidden);
@@ -8004,26 +7982,17 @@
       for(const [id,kind,direction] of [['nav-user-prev','turn-user',-1],['nav-user-next','turn-user',1],['nav-final-prev','turn-final',-1],['nav-final-next','turn-final',1]])
         if($(id))$(id).onclick=()=>void navigate(intent=>jumpLoading(kind,direction,intent));
       if($('nav-start'))$('nav-start').onclick=()=>void navigate(toFirst);
-      // Only a deliberate user scroll (wheel, touch, keys, scrollbar drag) pauses or resumes
-      // following; the viewer's own scroll writes never do.
       const viewport=$('history-viewport'),intent=()=>{pendingReadingWrite=null;state.scrollIntent=Date.now();};
       viewport.addEventListener?.('wheel',intent,{passive:true});viewport.addEventListener?.('touchmove',intent,{passive:true});
       viewport.addEventListener?.('pointerdown',intent);viewport.addEventListener?.('keydown',e=>{if(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(e.key))intent();});
       globalThis.opcSeenLatest?.wireMessageDoubleTap?.(viewport,'.history-event','.event-prose',jumpToProse,
         row=>row.matches('.turn-final,.turn-mid,.turn-tools') ? row : null);
-      // The view changes height when the expander opens or the window resizes: keep following.
-      // So does the content itself: any growth (a new row, a streaming row, a subagent group
-      // gaining entries, a disclosure opening) re-pins while following, whatever path caused it.
-      // Not following, a new width keeps what was being read (readingPoint); nothing else moves.
       if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{roundsPillRoom();if(state.follow && state.session)stickToLatest();readingResized();});
         observer.observe(viewport);observer.observe($('history-events'));}
       viewport.addEventListener?.('scroll',()=>{
-        // The floating Rounds pill (and the notes badge) follows every scroll, the viewer's own included (a few unseen rows measured).
         const note=state.roundsNote;latestBadge();if(state.roundsNote!==note)ribbon();
         if(!readingScrolled() || Date.now()-state.scrollIntent>1500)return;
         followReadingScroll();
-        // Like any long page: near the top the earlier messages load, near the bottom the later
-        // ones (when the newest are not loaded), keeping the reading position where it is.
         if(viewport.scrollTop<EDGE_PX && !atStart())void edgeLoad(-1);
         else if(!state.follow && state.next && viewport.scrollHeight-viewport.scrollTop-viewport.clientHeight<EDGE_PX)void edgeLoad(1);
       });
@@ -8033,6 +8002,7 @@
       $('history-events').classList.toggle('tools-only',$('history-tools').checked);
       doc.addEventListener?.('selectionchange',flushRepaints);
       doc.addEventListener?.('focusout',()=>setTimeout(flushRepaints,0));
+      }
       try{if(typeof BroadcastChannel==='function'){state.channel=new BroadcastChannel('pane-target-v1');state.channel.onmessage=targetMessage;}}catch(_){/* visible failure on deliberate action */}
       view?.addEventListener?.('message',targetMessage);
       view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 && event.data?.type==='host-launch')state.inventoryNextPoll=0;});
@@ -8043,6 +8013,61 @@
       // validated again here, GET only) so an empty/new Manager is readable without CodeNomad.
       view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 &&
         event.data?.type==='browse-opencode' && typeof event.data.sessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(event.data.sessionId)){showPane('conversation');void openOpenCode(event.data.sessionId);}});
+      controls();activity();wireV2Direct();
+      // Clock-only; polling remains independently throttled and pauses when hidden.
+      setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]')){if(!v2Direct){activity();enforceFollow();tickCallTimers();}}},1000);
+      // Observe selected/watched-parent mark inputs between list reads; every rebuild derives
+      // all sidebar marks from a fresh activity map, never from streamed activity or an age guess.
+      setInterval(()=>{
+        if(doc.hidden || !state.session)return;
+        const marks=JSON.stringify([activeNow(state.session),backgroundCount(state.session),[...runningAgents(state.childParent || state.session)]]);
+        if(marks!==state.sidebarMarks){state.sidebarMarks=marks;inventory();renderChildren();}
+      },2000);
+    }
+    function v2CanonicalId(session) {
+      if(!session)return null;
+      if(session.backend==='history' && typeof session.key==='string') {
+        const idx=session.key.indexOf(':');
+        return idx>=0?session.key.slice(idx+1):session.key;
+      }
+      if(isOpenCode(session) && typeof session.id==='string')return session.id;
+      if(isAntigravity(session)) {
+        if(typeof session.executionId==='string' && session.executionId.startsWith('agy-'))return session.executionId;
+        if(typeof session.uuid==='string' && session.uuid)return 'agy-'+session.uuid;
+      }
+      if(typeof session.executionId==='string' && /^(cc-|agy-)/.test(session.executionId))return session.executionId;
+      if(typeof session.uuid==='string' && session.uuid)return 'cc-'+session.uuid;
+      return null;
+    }
+    function postToV2Frame(frameId, msg) {
+      const frame=$(frameId);
+      if(!frame?.getAttribute?.('src'))return;
+      try { frame.contentWindow?.postMessage({schemaVersion:1,...msg}, origin); } catch(_) {}
+    }
+    function syncV2Selection(explicitId=null) {
+      const sid=explicitId || v2CanonicalId(state.session);
+      if(!sid)return;
+      state.v2SelectedId=sid;
+      if(v2ConvCtrl)v2ConvCtrl.setSession(sid);
+      if(v2RoundsCtrl)v2RoundsCtrl.setSession(sid);
+      postToV2Frame('v2-programs-frame',{type:'v2-active-session',sessionId:sid});
+    }
+    function v2SubjectToItemKey(subject) {
+      if(typeof subject!=='string' || !subject.startsWith('turn:'))return null;
+      const rest=subject.slice(5), at=rest.indexOf('@');
+      if(at<=0)return null;
+      const sid=rest.slice(0,at), msg=rest.slice(at+1);
+      if(sid.startsWith('cc-'))return 'item:claude:'+sid+'@'+msg;
+      if(sid.startsWith('agy-'))return 'item:antigravity:'+sid+'@'+msg;
+      if(sid.startsWith('ses_'))return 'item:opencode:'+sid+'@'+msg;
+      return null;
+    }
+    function v2SessionBackend(sid) {
+      if(typeof sid!=='string')return 'claude';
+      if(sid.startsWith('ses_'))return 'opencode';
+      if(sid.startsWith('agy-'))return 'antigravity';
+      return 'claude';
+    }
     async function selectFromV2(rawId, {forceReload=false}={}) {
       if(typeof rawId!=='string' || !rawId.trim())return;
       const sid=rawId.trim();
@@ -8063,7 +8088,7 @@
         if(!row) {
           try { row=await hostListRow({executionId:sid}); } catch(_) { row=null; }
         }
-        if(row && (forceReload || state.session?.sessionRef!==row.sessionRef || (!snapshot().order.length && !state.loading))) {
+        if(row && (forceReload || state.session?.sessionRef!==row.sessionRef)) {
           void browse(row,null,null,{reload:forceReload || state.session?.sessionRef===row.sessionRef});
         }
         return;
@@ -8078,139 +8103,286 @@
           if(!selection.current(intent))return;
         }
         if(!row)row=state.inventory.find(r=>r.uuid===uuid && role(r)!=='subagent');
-        if(row && (forceReload || state.session?.sessionRef!==row.sessionRef || (!snapshot().order.length && !state.loading))) {
+        if(row && (forceReload || state.session?.sessionRef!==row.sessionRef)) {
           await browse(row,null,null,{intent,reload:forceReload || state.session?.sessionRef===row.sessionRef});
         }
       }
     }
-    function resumeV1Conversation() {
-      if(state.v2SelectedId && (!state.session || v2CanonicalId(state.session)!==state.v2SelectedId)) {
-        void selectFromV2(state.v2SelectedId,{forceReload:true});
-        return;
-      }
-      if(!state.session) {
-        activity();
-        return;
-      }
-      state.cardEventsDue=true;
-      state.nextPoll=0;
-      state.childNextPoll=0;
-      if(isOpenCode(state.session) && state.session.manager)state.ocManagerNextPoll=0;
-      flushRepaints();
-      ribbon();controls();activity();contextGauge();
-      const snap=snapshot();
-      if(snap.renewal) {
-        void resync();
-        return;
-      }
-      if(!snap.binding || (!snap.order.length && !state.loading)) {
-        void browse(state.session,state.scope,state.leaf,{readOnly:state.viewOnly===identityOf(state.session),reload:true});
-        return;
-      }
-      if(state.follow) {
-        stickToLatest();
-        view?.requestAnimationFrame?.(()=>{if(state.follow && state.session && !state.v2ConversationOn)stickToLatest();});
-      }
-      if(state.pollBusy)state.v2ResumePending=true;
-      else void poll();
-    }
-    // @beacon[
-    //   id=opc-v2@wireV2Toggles,
-    //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
-    //   kind=ast,
-    //   comment=Wires the tiny V1/V2 toggles on the Programs, Conversation and Rounds panes, lazily mounts /v2/?embed={programs,conversation,rounds} iframes (Rounds defaults to V2 and absorbs the desktop Starred panel), pauses V1 conversation polling and V1 rounds outline while V2 owns those panes, cleanly resumes V1 on toggle back, relays v2-jump-turn/v2-jump-latest/v2-marks-changed across V2 iframes, forwards V2 new-session clicks to V1 dialogs, and keeps V1's single session selection in lockstep with V2 so Dictation always targets the same conversation.,
-    // ]
-    function wireV2Toggles() {
-      const progToggle=$('v2-programs-toggle'), convToggle=$('v2-conversation-toggle'), roundsToggle=$('v2-rounds-toggle');
-      if(!progToggle && !convToggle && !roundsToggle)return;
-      const roundsPaneVisible=()=>!parentEditor || !!doc.documentElement?.classList?.contains('rounds-on');
-      const applyMode=(kind, ver, save)=>{
-        const on=ver==='v2';
-        const isProg=kind==='programs', isRounds=kind==='rounds';
-        const toggle=isProg?progToggle:isRounds?roundsToggle:convToggle;
-        const container=isProg?doc.querySelector('aside'):isRounds?$('rounds-pane'):$('history');
-        const frameId=isProg?'v2-programs-frame':isRounds?'v2-rounds-frame':'v2-conversation-frame';
-        const frame=$(frameId);
-        if(!toggle || !container || !frame)return;
-        const wasOn=isProg?!!state.v2ProgramsOn:isRounds?!!state.v2RoundsOn:!!state.v2ConversationOn;
-        if(isProg)state.v2ProgramsOn=on; else if(isRounds)state.v2RoundsOn=on; else state.v2ConversationOn=on;
-        container.classList.toggle('v2-active',on);
-        frame.hidden=!on;
-        for(const b of toggle.querySelectorAll('button[data-v2-ver]')) {
-          b.setAttribute('aria-pressed', String(b.dataset.v2Ver===(on?'v2':'v1')));
-        }
-        if(save) {
-          const storageKey=isProg?'opc_v2_programs':isRounds?'opc_v2_rounds':'opc_v2_conversation';
-          try { doc.defaultView?.localStorage?.setItem(storageKey, on?'v2':'v1'); } catch(_) {}
-        }
-        if(on) {
-          const vis=isRounds?roundsPaneVisible():true;
-          if(vis && !frame.getAttribute('src'))frame.setAttribute('src', `/v2/?embed=${kind}`);
-          postToV2Frame(frameId,{type:'v2-visibility',visible:vis});
-          if(vis)syncV2Selection();
-          if(isRounds)roundsHost(false);
-        } else {
-          postToV2Frame(frameId,{type:'v2-visibility',visible:false});
-          if(isRounds && (wasOn || save))roundsHost(true);
-          else if(!isProg && !isRounds && (wasOn || save))resumeV1Conversation();
-        }
-      };
-      for(const [kind, toggle, key, defVer] of [['programs',progToggle,'opc_v2_programs','v1'],['conversation',convToggle,'opc_v2_conversation','v1'],['rounds',roundsToggle,'opc_v2_rounds','v2']]) {
-        if(!toggle)continue;
-        for(const b of toggle.querySelectorAll('button[data-v2-ver]')) {
-          b.onclick=()=>applyMode(kind, b.dataset.v2Ver, true);
-        }
-        let stored=defVer;
-        try {
-          const raw=doc.defaultView?.localStorage?.getItem(key);
-          if(raw==='v2' || raw==='v1')stored=raw;
-        } catch(_) {}
-        applyMode(kind, stored, false);
-      }
-      view?.addEventListener?.('message', event=>{
-        if(event.origin!==origin || !event.data || event.data.schemaVersion!==1)return;
-        const pWin=$('v2-programs-frame')?.contentWindow, cWin=$('v2-conversation-frame')?.contentWindow, rWin=$('v2-rounds-frame')?.contentWindow;
-        if(event.source!==pWin && event.source!==cWin && event.source!==rWin)return;
-        if(event.data.type==='v2-ready') {
-          const id=event.data.embed==='programs'?'v2-programs-frame':event.data.embed==='rounds'?'v2-rounds-frame':'v2-conversation-frame';
-          const vis=event.data.embed==='programs'?!!state.v2ProgramsOn:event.data.embed==='rounds'?(!!state.v2RoundsOn && roundsPaneVisible()):!!state.v2ConversationOn;
-          postToV2Frame(id,{type:'v2-visibility',visible:vis});
-          syncV2Selection(state.v2SelectedId || null);
-        } else if(event.data.type==='v2-select-session' && typeof event.data.sessionId==='string') {
-          void selectFromV2(event.data.sessionId);
-        } else if(event.data.type==='v2-jump-turn' && typeof event.data.sessionId==='string') {
-          showPane('conversation');
-          if(event.data.sessionId!==state.v2SelectedId)void selectFromV2(event.data.sessionId);
-          postToV2Frame('v2-conversation-frame',{type:'v2-jump-turn',sessionId:event.data.sessionId,subject:event.data.subject || null,seq:typeof event.data.seq==='number'?event.data.seq:null});
-        } else if(event.data.type==='v2-jump-latest') {
-          if(state.v2ConversationOn)postToV2Frame('v2-conversation-frame',{type:'v2-jump-latest',sessionId:event.data.sessionId || state.v2SelectedId || null});
-          else if(state.session)setFollow(true);
-        } else if(event.data.type==='v2-marks-changed') {
-          const payload={type:'v2-marks-changed',sessionId:event.data.sessionId || state.v2SelectedId || null};
-          for(const [fid, win] of [['v2-programs-frame',pWin],['v2-conversation-frame',cWin],['v2-rounds-frame',rWin]]) {
-            if(win && event.source!==win)postToV2Frame(fid,payload);
+    function desktopV2EditNote(item) {
+      const editor=noteEditor();
+      if(!editor || !item?.subject || !v2MarksClient)return false;
+      const itemKey=v2SubjectToItemKey(item.subject);
+      const existingNote=typeof item.note==='string'?item.note:'';
+      const title='📝 Note · '+(item.role==='user'?'You':'Assistant')+(item.session_name?' · '+item.session_name:'');
+      const subtitle=item.session_name || item.session_id || item.subject;
+      const versions=itemKey && globalThis.opcMarks?.kind?.('item-favorites')?.lookup
+        ? ()=>globalThis.opcMarks.kind('item-favorites').lookup({key:itemKey,versions:'1'}).then(r=>r?.ok?r.data:Promise.reject(Error(r?.error || 'versions unavailable')))
+        : undefined;
+      if(itemKey && versions)editor.registerVersions?.(itemKey,versions);
+      return editor.open({
+        title,
+        subtitle,
+        text:existingNote,
+        base:existingNote,
+        key:itemKey || item.subject,
+        context:itemKey?{item:itemKey}:null,
+        message:{text:item.text || '',excerpt:item.excerpt || ''},
+        save:async (noteText,capture)=>{
+          const cap=(capture && typeof capture==='object' && typeof capture.text==='string')
+            ? capture
+            : {text:String(noteText ?? ''),base:existingNote};
+          const bodyText=String(cap.text ?? '');
+          const hasBase=typeof cap.base==='string';
+          const payload={
+            subject:item.subject,
+            kind:'note',
+            action:(!bodyText.trim() && !hasBase)?'clear':'set',
+            value:bodyText,
+            ...(hasBase?{base:cap.base}:{}),
+            ...(typeof cap.operationId==='string' && cap.operationId?{operation_id:cap.operationId}:{}),
+            ...(cap.retry===true?{retry:true}:{}),
+            ...(Array.isArray(cap.parts) && cap.parts.length?{parts:cap.parts}:{}),
+            ...(typeof item.note_version==='number'?{expected_version:item.note_version}:{}),
+          };
+          const res=await v2MarksClient.postMark(payload);
+          if(itemKey && (res?.kept_version_id || res?.outcome==='keptBoth' || res?.outcome==='merged')) {
+            globalThis.opcNoteEditor?.noteAvailability?.(itemKey);
+            void globalThis.opcNoteEditor?.loadVersions?.(itemKey);
           }
-        } else if(event.data.type==='v2-new-session') {
-          const btn=$(event.data.kind==='sub'?'history-new-sub':'history-new-manager');
-          if(btn && typeof btn.onclick==='function') {
-            btn.click();
-          } else {
-            postToV2Frame('v2-conversation-frame',{type:'v2-new-session-error',message:'New session controls require the Manager App editor (:9911).'});
-          }
-        }
+          return res || true;
+        },
+        ...(versions?{versions}:{}),
       });
     }
-      controls();activity();wireV2Toggles();
-      // Clock-only; polling remains independently throttled and pauses when hidden. The call timers
-      // repaint their own time cell in place once a second, never the row bodies.
-      setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]')){activity();enforceFollow();tickCallTimers();}},1000);
-      // Observe selected/watched-parent mark inputs between list reads; every rebuild derives
-      // all sidebar marks from a fresh activity map, never from streamed activity or an age guess.
-      setInterval(()=>{
-        if(doc.hidden || !state.session)return;
-        const marks=JSON.stringify([activeNow(state.session),backgroundCount(state.session),[...runningAgents(state.childParent || state.session)]]);
-        if(marks!==state.sidebarMarks){state.sidebarMarks=marks;inventory();renderChildren();}
-      },2000);
+    function desktopV2Reply(turn) {
+      const rv=replyView();
+      if(!rv || !turn?.subject)return false;
+      const itemKey=v2SubjectToItemKey(turn.subject);
+      if(!itemKey)return false;
+      const sid=turn.session_id || state.v2SelectedId || '';
+      const backend=v2SessionBackend(sid);
+      const refObj=backend==='opencode'?{backend,id:sid}:{backend,uuid:sid.replace(/^(?:cc-|agy-)/,'')};
+      return rv.open({
+        star:{key:itemKey,ref:refObj},
+        archived:archived(state.session),
+        who:turn.role==='user'?'user':'assistant',
+        speaker:turn.role==='user'?'You':'Assistant',
+        time:turn.ts?new Date(turn.ts).toISOString():null,
+        title:state.session?sessionName(state.session):(turn.session_name || sid),
+        text:turn.text || turn.excerpt || '',
+      });
+    }
+    function desktopV2ReadAloud(turnOrItem) {
+      if(!globalThis.opcReadAloud?.open || !turnOrItem)return false;
+      const textBody=String(turnOrItem.text || turnOrItem.excerpt || '').trim();
+      if(!textBody)return false;
+      const sid=turnOrItem.session_id || state.v2SelectedId || '';
+      const backend=v2SessionBackend(sid);
+      const convId=backend==='opencode'?sid:sid.replace(/^(?:cc-|agy-)/,'');
+      const msgId=(typeof turnOrItem.subject==='string' && turnOrItem.subject.includes('@'))?turnOrItem.subject.split('@').slice(1).join('@'):String(turnOrItem.seq ?? '');
+      const contextQuery=backend==='opencode'?{backend:'opencode',id:sid}:ref(state.target)?{backend:hostBackend(state.session),targetRef:state.target}:null;
+      const who=turnOrItem.role==='user'?'user':'assistant';
+      const title=[state.session?sessionName(state.session):(turnOrItem.session_name || sid),who==='user'?'You':'Assistant',turnOrItem.ts?fullTime(new Date(turnOrItem.ts).toISOString()):''].filter(Boolean).join(' · ');
+      return globalThis.opcReadAloud.open({
+        doc,
+        backend,
+        conversation:convId || backend,
+        message:msgId,
+        part:'text',
+        text:textBody,
+        time:turnOrItem.ts?new Date(turnOrItem.ts).toISOString():null,
+        speaker:who==='user'?'the user':'the assistant',
+        title,
+        contextQuery,
+        contextNote:contextQuery?'':'no conversation context (this view is not a main conversation path)',
+        settings:readAloudSettings,
+      });
+    }
+    function desktopV2InspectTool({sessionId,turn,tool}) {
+      const insp=parentEditor?.opcToolInspector;
+      if(!insp || typeof insp.showV2Tool!=='function' || !v2MarksClient || !sessionId || !tool?.id)return false;
+      const sessionTitle=state.session?sessionName(state.session):sessionId;
+      const runtime=v2SessionBackend(sessionId);
+      insp.showV2Tool({
+        sessionId,
+        sessionTitle,
+        runtime,
+        turn,
+        tool,
+        fetchDetail:()=>v2MarksClient.fetchJson(`/api/v2/sessions/${encodeURIComponent(sessionId)}/tools/${encodeURIComponent(tool.id)}`),
+      });
+      return true;
+    }
+    // @beacon[
+    //   id=opc-v2@wireV2Direct,
+    //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,opc-v2-rounds,
+    //   kind=ast,
+    //   comment=Direct-mounts shared V2 Conversation and unified Rounds+Starred modules into desktop #v2-conv-host and #v2-rounds-host (zero iframes) sharing one opcV2Marks client, wires desktop callbacks (onInspectTool, onEditNote -> opcNoteEditor, onReply -> reply.js, onReadAloud -> read-aloud.js, onOpenView -> View, onSelectSession -> Dictation target sync, onNewSession -> V1 dialog overlay), handles :9912-down HTTP 503 bootstrap recovery via /api/v2/health retry + dynamic asset injection, and preserves desktop's narrow #v2-programs-toggle/#v2-programs-frame bridge until Stage B.,
+    // ]
+    function wireV2Direct() {
+      const convHost=$('v2-conv-host'), roundsHostEl=$('v2-rounds-host');
+      const roundsPaneVisible=()=>!parentEditor || !!doc.documentElement?.classList?.contains('rounds-on');
+
+      const showBootUnavailable=(msg)=>{
+        const textMsg=msg || 'Manager App V2 unavailable (restarting?) — retrying…';
+        for(const host of [convHost,roundsHostEl]) {
+          if(!host)continue;
+          let box=host.querySelector('.v2-boot-unavail');
+          if(!box){box=doc.createElement('div');box.className='v2-boot-unavail';box.setAttribute('role','status');host.replaceChildren(box);}
+          box.textContent=textMsg;
+        }
+      };
+
+      const loadScriptSequential=(src)=>new Promise((resolve,reject)=>{
+        const s=doc.createElement('script');
+        s.src=src;
+        s.onload=()=>resolve();
+        s.onerror=()=>reject(new Error('Failed to load '+src));
+        (doc.head || doc.body || doc.documentElement).append(s);
+      });
+
+      const ensureV2Stylesheet=()=>{
+        const href='/v2/v2-widgets.css';
+        const existing=[...doc.querySelectorAll('link[rel="stylesheet"]')].find(l=>(l.getAttribute('href') || '').split('?')[0]===href);
+        if(existing)existing.remove();
+        const link=doc.createElement('link');
+        link.rel='stylesheet';
+        link.href=href+'?r='+Date.now();
+        (doc.head || doc.documentElement).append(link);
+      };
+
+      const mountDirectModules=()=>{
+        if(!v2Direct || !globalThis.opcV2Marks || !globalThis.opcV2Conversation || !globalThis.opcV2Rounds)return false;
+        if(v2BootTimer){clearInterval(v2BootTimer);v2BootTimer=null;}
+        if(!v2MarksClient) {
+          v2MarksClient=globalThis.opcV2Marks.createMarksClient({doc});
+          v2MarksClient.subscribe(ev=>{
+            if(ev.type==='marks') {
+              postToV2Frame('v2-programs-frame',{type:'v2-marks-changed',sessionId:state.v2SelectedId || null});
+            }
+          });
+        }
+        if(convHost && !v2ConvCtrl) {
+          convHost.replaceChildren();
+          v2ConvCtrl=globalThis.opcV2Conversation.mountV2Conversation(convHost,{
+            marksClient:v2MarksClient,
+            sessionId:state.v2SelectedId || v2CanonicalId(state.session) || null,
+            showManagersDropdown:true,
+            showPasteForm:true,
+            showNewButtons:true,
+            showRoundsToggle:false,
+            callbacks:{
+              onSelectSession:sid=>void selectFromV2(sid),
+              onNewSession:kind=>{
+                const btn=$(kind==='sub'?'history-new-sub':'history-new-manager');
+                if(btn && typeof btn.onclick==='function')btn.click();
+                else v2ConvCtrl?.setStatus('New session controls require the Manager App editor (:9911).');
+              },
+              onInspectTool:desktopV2InspectTool,
+              onEditNote:desktopV2EditNote,
+              onReply:replyView()?desktopV2Reply:null,
+              onReadAloud:globalThis.opcReadAloud?.open?desktopV2ReadAloud:null,
+              onOpenView:(handle,orig)=>openView(handle,orig || {from:'conversation'}),
+            },
+          });
+          if(state.v2PendingJump) {
+            const pj=state.v2PendingJump;state.v2PendingJump=null;
+            v2ConvCtrl.jumpToTurn(pj.sessionId,pj.subject,pj.seq);
+          }
+        }
+        if(roundsHostEl && !v2RoundsCtrl) {
+          roundsHostEl.replaceChildren();
+          v2RoundsCtrl=globalThis.opcV2Rounds.mountV2Rounds(roundsHostEl,{
+            marksClient:v2MarksClient,
+            sessionId:state.v2SelectedId || v2CanonicalId(state.session) || null,
+            visible:roundsPaneVisible(),
+            callbacks:{
+              onJumpTurn:({sessionId,subject,seq})=>{
+                if(doc.documentElement?.classList?.contains('hide-conversation'))revealPane('conversation');
+                if(sessionId && sessionId!==state.v2SelectedId)void selectFromV2(sessionId);
+                v2ConvCtrl?.jumpToTurn(sessionId || state.v2SelectedId,subject || null,typeof seq==='number'?seq:null);
+              },
+              onJumpLatest:()=>v2ConvCtrl?.jumpLatest(),
+              onEditNote:desktopV2EditNote,
+              onReadAloud:globalThis.opcReadAloud?.open?desktopV2ReadAloud:null,
+              onOpenView:(handle,orig)=>openView(handle,orig || {from:'rounds'}),
+            },
+          });
+        }
+        return true;
+      };
+
+      if(v2Direct) {
+        if(!mountDirectModules()) {
+          showBootUnavailable();
+          let loadingAssets=false;
+          v2BootTimer=setInterval(async ()=>{
+            if(loadingAssets || doc.hidden)return;
+            try {
+              const resp=await fetch('/api/v2/health',{cache:'no-store'});
+              if(!resp.ok)return;
+              loadingAssets=true;
+              ensureV2Stylesheet();
+              const bust='?r='+Date.now();
+              for(const path of ['/v2/markdown.js','/v2/v2-marks-client.js','/v2/v2-conversation-core.js','/v2/v2-rounds-pane.js']) {
+                await loadScriptSequential(path+bust);
+              }
+              mountDirectModules();
+            } catch(_) {
+              showBootUnavailable();
+            } finally {
+              loadingAssets=false;
+            }
+          },3000);
+        }
+      }
+
+      // Narrow V1/V2 toggle for desktop Programs sidebar only (retired in Stage B).
+      const progToggle=$('v2-programs-toggle');
+      if(progToggle) {
+        const applyPrograms=(ver,save)=>{
+          const on=ver==='v2';
+          const container=doc.querySelector('aside'), frame=$('v2-programs-frame');
+          if(!container || !frame)return;
+          state.v2ProgramsOn=on;
+          container.classList.toggle('v2-active',on);
+          frame.hidden=!on;
+          for(const b of progToggle.querySelectorAll('button[data-v2-ver]')) {
+            b.setAttribute('aria-pressed',String(b.dataset.v2Ver===(on?'v2':'v1')));
+          }
+          if(save){try{doc.defaultView?.localStorage?.setItem('opc_v2_programs',on?'v2':'v1');}catch(_){}}
+          if(on) {
+            if(!frame.getAttribute('src'))frame.setAttribute('src','/v2/?embed=programs');
+            postToV2Frame('v2-programs-frame',{type:'v2-visibility',visible:true});
+            syncV2Selection();
+          } else {
+            postToV2Frame('v2-programs-frame',{type:'v2-visibility',visible:false});
+          }
+        };
+        for(const b of progToggle.querySelectorAll('button[data-v2-ver]')) {
+          b.onclick=()=>applyPrograms(b.dataset.v2Ver,true);
+        }
+        let stored='v1';
+        try{const raw=doc.defaultView?.localStorage?.getItem('opc_v2_programs');if(raw==='v2' || raw==='v1')stored=raw;}catch(_){}
+        applyPrograms(stored,false);
+
+        view?.addEventListener?.('message',event=>{
+          if(event.origin!==origin || !event.data || event.data.schemaVersion!==1)return;
+          const pWin=$('v2-programs-frame')?.contentWindow;
+          if(!pWin || event.source!==pWin)return;
+          if(event.data.type==='v2-ready') {
+            postToV2Frame('v2-programs-frame',{type:'v2-visibility',visible:!!state.v2ProgramsOn});
+            syncV2Selection(state.v2SelectedId || null);
+          } else if(event.data.type==='v2-select-session' && typeof event.data.sessionId==='string') {
+            void selectFromV2(event.data.sessionId);
+          } else if(event.data.type==='v2-marks-changed') {
+            if(v2MarksClient) {
+              if(state.v2SelectedId)void v2MarksClient.fetchSessionMarks(state.v2SelectedId);
+              v2MarksClient.notify({type:'marks'});
+            }
+          }
+        });
+      }
     }
     globalThis.opcItemStars?.setContext?.(starContext);
     // Read/unread changes (here, on the other device, a rollback) repaint the pill, the open panel and the dots.
