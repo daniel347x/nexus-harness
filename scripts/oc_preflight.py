@@ -44,11 +44,11 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              seat gets which entry (several entries), and helpers that `seats` leaves open. An unknown key is a ❌.
              The earlier one-clause form (`seat_clause` + `helpers`) still reads as a one-entry list with a global
              helpers block. --no-seats skips the check.
-  cast     every `cast` row (and every helpers block in `seats`) names a registered agent FILE or a registered host-only
-             native quick alias (`config/native-quick-workers.json`, e.g. `quick-neon-xhigh`) and its THINKING LEVEL
-             (`variant`, Manager-Session-089-a): for agent-file rows, a level not named is a note (the agent file's
-             applies) and a level that differs from the agent file's is a note (fine for a seat via `oc_seat create
-             --variant`; a plain subagent worker runs at the agent file's level, so it needs the suffixed agent, e.g.
+  cast     every `cast` row (and every helpers block in `seats`) names a registered agent in `config/agents.toml`
+             (or a catalog-projected host-only native quick alias, e.g. `quick-neon-xhigh`) and its THINKING LEVEL
+             (`variant`, Manager-Session-089-a): for catalog rows, a level not named is a note (the registered level
+             applies) and a level that differs from the registered one is a note (fine for a seat via `oc_seat create
+             --variant`; a plain subagent worker runs at its registered level, so it needs the suffixed agent, e.g.
              sol61-max); for registered native quick aliases, model/variant are validated through
              `oc_backend.agy_launch_choice` against the registered alias and the Antigravity host is checked.
   attach   every attachment is where the worker will look ([ap:Y4DHSH] §Attachment reads · Manager-Session-040;
@@ -115,11 +115,11 @@ from oc_common import (
     oc_request,
     oc_sessions,
     oc_status,
-    parse_model_ref,
     row_binding,
     sessions_by_id,
 )
 from engine.room import Room
+import agent_catalog
 import oc_backend
 import oc_claude
 import oc_managers
@@ -406,22 +406,13 @@ _PARCEL_KEYS = {"handle", "group", "dock", "node", "subtree", "tags", "symbols",
 
 
 VARIANTS = ("low", "medium", "high", "xhigh", "max")   # OpenCode thinking levels (Manager-Session-089-a)
-AGENT_DIR = Path(__file__).resolve().parents[1] / "agents" / "agent"
 
 
 def agent_file_variant(agent: str) -> tuple[bool, str | None]:
-    """(agent file exists?, its thinking level or None): the `#variant` of its `model: provider/model#variant` line.
-    The file is the registered identity (CAST [ap:DDXU5A])."""
-    f = AGENT_DIR / f"{agent}.md"
-    if not f.exists():
-        return False, None
-    m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
-    if not m:
-        return True, None
-    try:
-        return True, parse_model_ref(m.group(1)).get("variant")
-    except ValueError:
-        return True, None
+    """(registered in config/agents.toml?, its thinking level or None). The catalog entry is the registered identity
+    (CAST [ap:DDXU5A])."""
+    spec = agent_catalog.get_agent(agent)
+    return (False, None) if spec is None else (True, spec.effort)
 
 
 def cast_from_note(note: str) -> list[dict] | None:
@@ -520,17 +511,18 @@ def claude_route(agent: str) -> tuple[str, str]:
 #   id=oc-preflight@thinking_level_check,
 #   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validate each cast or seat level on its existing backend against agents/agent/<agent>.md (agent_file_variant, local five-item VARIANTS) or config/native-quick-workers.json; native aliases inherit their registered effort when no level is supplied and explicit model or variant levels must still match that alias.,
+#   comment=Validate each cast or seat level on its existing backend against its config/agents.toml entry (agent_file_variant, local five-item VARIANTS) or the catalog's host-only native quick projection; native aliases inherit their registered effort when no level is supplied and explicit model or variant levels must still match that alias.,
 # ]
 def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool, model: str = "") -> None:
-    """One cast/seat row's thinking level against its agent file or registered host-only native quick alias
-    (config/native-quick-workers.json). Never fatal unless registration is missing or the model/level is invalid: a
-    defaulted OpenCode level is a NOTE (Dan: defaults only when it obviously does not matter). A row whose agent runs
-    on CLAUDE CODE (anthropic/*) is recorded in r.claude (the host and quota are then checked), and its level must be
-    named (❌ otherwise: a Claude seat's level is fixed at launch) and admitted by the Claude launch. A registered
-    host-only native quick alias (e.g. quick-neon-xhigh) requires no agents/agent/<agent>.md file: it is recorded in
-    r.antigravity (so the Antigravity host capability is checked) and its model and level are validated through
-    oc_backend.agy_launch_choice against the alias's registered pair, inheriting its effort when no level is named."""
+    """One cast/seat row's thinking level against its config/agents.toml entry or a registered host-only native quick
+    alias (agent_catalog.native_quick_workers_projection). Never fatal unless registration is missing or the
+    model/level is invalid: a defaulted OpenCode level is a NOTE (Dan: defaults only when it obviously does not
+    matter). A row whose agent runs on CLAUDE CODE (anthropic/*) is recorded in r.claude (the host and quota are then
+    checked), and its level must be named (❌ otherwise: a Claude seat's level is fixed at launch) and admitted by the
+    Claude launch. A registered host-only native quick alias (e.g. quick-neon-xhigh) requires no separate agent entry:
+    it is recorded in r.antigravity (so the Antigravity host capability is checked) and its model and level are
+    validated through oc_backend.agy_launch_choice against the alias's registered pair, inheriting its effort when no
+    level is named."""
     try:
         native = oc_backend.native_quick_worker(agent)
     except (OSError, ValueError, TypeError, AttributeError) as e:
@@ -538,13 +530,13 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool,
         return
     if native is not None:
         if not isinstance(native, dict):
-            r.bad(f"{label} native quick alias", f"{agent} has an invalid config/native-quick-workers.json entry")
+            r.bad(f"{label} native quick alias", f"{agent} has an invalid native quick projection from config/agents.toml")
             return
         backend = str(native.get("backend") or "").strip()
         reg_model = str(native.get("model") or "").strip()
         reg_effort = str(native.get("effort") or "").strip()
         if not backend or not reg_model or not reg_effort:
-            r.bad(f"{label} native quick alias", f"{agent} has an incomplete config/native-quick-workers.json entry")
+            r.bad(f"{label} native quick alias", f"{agent} has an incomplete native quick projection from config/agents.toml")
             return
         if backend != "antigravity":
             r.bad(f"{label} native quick backend", f"{agent} declares unsupported native backend {backend!r}")
@@ -568,7 +560,7 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool,
         return
     exists, fv = agent_file_variant(agent)
     if not exists:
-        r.bad(f"{label} agent file", f"no agents/agent/{agent}.md: not a registered agent (CAST [ap:DDXU5A])")
+        r.bad(f"{label} agent", f"{agent} is not a registered agent in config/agents.toml (CAST [ap:DDXU5A])")
         return
     if variant and variant not in VARIANTS:
         r.bad(f"{label} thinking level", f"'{variant}' is not one of {'|'.join(VARIANTS)}")
@@ -582,7 +574,7 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool,
         if not variant:
             r.bad(f"{label} thinking level NOT NAMED (Claude Code)",
                   f"a Claude Code seat's level is fixed at launch and never changed afterwards: name `variant` "
-                  f"(the agent file says {fv or 'none'})")
+                  f"(its registered level is {fv or 'none'})")
             return
         try:
             choice = oc_backend.claude_launch_choice(agent=agent, variant=variant)
@@ -590,20 +582,20 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool,
             r.bad(f"{label} Claude Code launch", str(e).lstrip("❌ ").splitlines()[0][:220])
             return
         r.ok(f"{label} → Claude Code on Max", f"{choice['model']} · {choice['effort']}"
-             + (f" (≠ the agent file's {fv}: the dispatch passes the level)" if fv and variant != fv else ""))
+             + (f" (≠ its registered {fv}: the dispatch passes the level)" if fv and variant != fv else ""))
         return
     r.opencode.append(label)
     if not variant:
         r.note(f"{label} thinking level NOT NAMED",
-               f"the agent file's level applies ({fv or 'none in the file: a config pin, e.g. GLM max, or the provider default'}); "
+               f"its registered level applies ({fv or 'none registered: a config pin, e.g. GLM max, or the provider default'}); "
                "name `variant` unless that is obviously fine")
     elif fv and variant != fv:
-        r.note(f"{label} thinking level {variant} ≠ agent file's {fv}",
-               "fine for a SEAT (oc_seat create --variant); a plain subagent worker runs at the agent file's level, "
+        r.note(f"{label} thinking level {variant} ≠ registered {fv}",
+               "fine for a SEAT (oc_seat create --variant); a plain subagent worker runs at its registered level, "
                "so name the suffixed agent (e.g. sol61-max) for it" if seat else
-               "a plain subagent worker runs at the AGENT FILE's level: name the suffixed agent (e.g. sol61-max) instead")
+               "a plain subagent worker runs at its REGISTERED level: name the suffixed agent (e.g. sol61-max) instead")
     else:
-        r.ok(f"{label} thinking level {variant}", "matches the agent file" if fv else "explicit (agent file names none)")
+        r.ok(f"{label} thinking level {variant}", "matches the registered level" if fv else "explicit (none registered)")
 
 
 # @beacon[

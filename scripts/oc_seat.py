@@ -24,6 +24,7 @@ from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session
                      render_items, run_ended, send, set_model, tok, warm)
 from oc_client import (OpenCodeError, confirm_prompt, new_message_id, oc_get, oc_inbox, oc_models,  # noqa: E402
                        oc_recent_messages, prompt_evidence)
+import agent_catalog  # noqa: E402 — the one config/agents.toml reader for agent identity
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the cc- router, exit codes
 import oc_kimi_seats  # noqa: E402 — the Kimi Code count and shared launch admission
 import gpt62_launch_guard  # noqa: E402 — Dan's model ruling, applied only to new sessions
@@ -217,28 +218,24 @@ def unknown_base(bid: str | None) -> SystemExit:
 #   id=oc-seat@agent_model,
 #   slice_labels=opc-agents-prompts,
 #   kind=ast,
-#   comment=Scrapes the provider/model line from agents/agent/<agent>.md directly (beside agent_variant, cast_agent, and QUICK_DIR pointing OpenCode quick workers at external quick-worker/AGENTS.md).,
+#   comment=Returns the registered agent's provider/model from agent_catalog (config/agents.toml), never a Markdown scan (beside agent_variant, cast_agent, and QUICK_DIR pointing OpenCode quick workers at external quick-worker/AGENTS.md).,
 # ]
 def agent_model(agent: str) -> str:
-    """The model pinned in the agent's definition file (agents/agent/<agent>.md) as `provider/model`, without its level:
+    """The model registered for this agent in config/agents.toml (`provider/model`), without its level:
     seats must use exactly it."""
-    f = REPO / "agents" / "agent" / f"{agent}.md"
-    if not f.exists():
-        raise SystemExit(f"❌ no agent file {f} — give --model, or use a registered agent name (CAST [ap:DDXU5A])")
-    m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
-    if not m:
-        raise SystemExit(f"❌ {f} has no `model:` line — give --model")
-    return m.group(1).partition("#")[0]
+    spec = agent_catalog.get_agent(agent)
+    if spec is None:
+        raise SystemExit(f"❌ unregistered agent {agent!r} — give --model, or use a registered agent name (CAST [ap:DDXU5A])")
+    if not spec.model:
+        raise SystemExit(f"❌ agent {agent!r} has no model in config/agents.toml — give --model")
+    return spec.model
 
 
 def agent_variant(agent: str) -> str | None:
-    """The thinking level in the agent's definition file (the `#variant` of its `model: provider/model#variant` line),
-    or None (then a config pin, e.g. GLM's max, or the provider default applies)."""
-    f = REPO / "agents" / "agent" / f"{agent}.md"
-    if not f.exists():
-        return None
-    m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
-    return (m.group(1).partition("#")[2] or None) if m else None
+    """The thinking level registered for this agent in config/agents.toml, or None (then a config pin, e.g. GLM's
+    max, or the provider default applies)."""
+    spec = agent_catalog.get_agent(agent)
+    return spec.effort if spec else None
 
 
 def level_label(explicit: str | None, agent: str | None) -> str:

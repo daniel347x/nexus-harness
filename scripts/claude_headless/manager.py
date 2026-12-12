@@ -1,12 +1,11 @@
 """Shared body-only Manager doctrine with native runtime prompt composition.
 
-The Manager's doctrine is the body of ``agents/agent/manager.md`` — the OpenCode primary agent whose
-body is the whole Manager system prompt. The persistent headless host needs the same doctrine as a
+The Manager's doctrine is ``agents/prompts/manager.md`` — the frontmatter-free body shared with the
+catalog-rendered OpenCode primary agent. The persistent headless host needs the same doctrine as a
 plain prompt body for Claude Code, with OpenCode-only mechanics replaced by the native harness's,
 terminal-only guidance dropped, and the doctrine itself otherwise untouched:
 
-- the YAML frontmatter is removed, so no ``mode``/``model``/``permissions`` lines reach a native
-  prompt;
+- the source is already body-only, so no ``mode``/``model``/``permissions`` metadata reaches a native prompt;
 - the exact doctrine passages that describe OpenCode-only mechanics are replaced (see
   :data:`BODY_OVERRIDES`) with native equivalents: the native Workflowy tool names and connection
   reporting, launch-bound measured context, Claude Code's own oversight of oversized results, and its
@@ -29,10 +28,8 @@ from pathlib import Path
 import re
 import tempfile
 
-MANAGER_PATH = Path(__file__).resolve().parents[2] / "agents" / "agent" / "manager.md"
-"""The Manager doctrine source; its frontmatter-stripped body is the whole system prompt."""
-
-_FRONTMATTER = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n", re.DOTALL)
+MANAGER_PATH = Path(__file__).resolve().parents[2] / "agents" / "prompts" / "manager.md"
+"""The frontmatter-free Manager doctrine source shared with the catalog renderer."""
 
 NATIVE_RUNTIME = """\
 ---
@@ -432,13 +429,6 @@ the Manager doctrine above and wins over its OpenCode or Claude-specific mechani
 """
 
 
-def _without_frontmatter(source: str, path: Path) -> str:
-    match = _FRONTMATTER.match(source)
-    if match is None:
-        raise ValueError(f"the Manager source has no YAML frontmatter to strip: {path}")
-    return source[match.end():]
-
-
 def _apply_overrides(body: str, path: Path) -> tuple[str, list[str], list[str], list[str]]:
     """(body, applied names, skipped names, drift warnings): a drifted anchor skips only its own override."""
     applied: list[str] = []
@@ -506,12 +496,12 @@ def publish_manager_prompt(text: str, path: Path | None = None) -> str:
 #   id=opc@compose_manager_prompt,
 #   slice_labels=opc-basic,opc-manager,opc-runtime-code,opc-agents-prompts,
 #   kind=ast,
-#   comment=Composes native Manager doctrine from agents/agent/manager.md (startup-pinned MANAGER_PATH in the caller process's snapshot, including in-process Manager App launches, due to exact-anchor BODY_OVERRIDES and in-code NATIVE_RUNTIME coupling); a drifted anchor skips its override with a loud DOCTRINE DRIFT warning (never a refusal), surviving explicit opencode-only doctrine markers warn; strict mode rejects both.,
+#   comment=Composes native Manager doctrine directly from frontmatter-free agents/prompts/manager.md (startup-pinned MANAGER_PATH in the caller process's snapshot due to BODY_OVERRIDES and NATIVE_RUNTIME coupling); empty doctrine raises ValueError, drift skips its override with a loud warning, surviving opencode-only markers warn and strict mode rejects warnings.,
 # ]
 def compose_manager_prompt(*, strict: bool = False) -> dict:
     """Compose the body-only native Manager prompt; doctrine drift warns loudly, never refuses.
 
-    Reads :data:`MANAGER_PATH`, strips its frontmatter, applies every :data:`BODY_OVERRIDES`
+    Reads the frontmatter-free :data:`MANAGER_PATH`, applies every :data:`BODY_OVERRIDES`
     replacement whose anchor still matches exactly once, :data:`NATIVE_RUNTIME`, and the shared
     native context overlay.
 
@@ -519,13 +509,14 @@ def compose_manager_prompt(*, strict: bool = False) -> dict:
     "drifted", "drift"}``: the composed system prompt as text, the doctrine file's path and byte SHA-256,
     the composed text's byte SHA-256 and size, the names of the overrides that were applied, every warning
     (drift first, then residual OpenCode text), the override names a drift skipped and their DOCTRINE DRIFT
-    lines. Raises ``ValueError`` for a missing frontmatter, or for any warning in strict mode; it never
+    lines. Raises ``ValueError`` for an empty doctrine, or for any warning in strict mode; it never
     writes, launches or infers anything. The intentional NATIVE_RUNTIME is excluded from the residual
     scan; adapted doctrine and the context overlay are checked.
     """
     raw_bytes = MANAGER_PATH.read_bytes()
-    source = raw_bytes.decode("utf-8")
-    body = _without_frontmatter(source, MANAGER_PATH)
+    body = raw_bytes.decode("utf-8")
+    if not body.strip():
+        raise ValueError(f'the Manager source is empty: {MANAGER_PATH}')
     body, applied, skipped, drift = _apply_overrides(body, MANAGER_PATH)
     # Restart's mandatory composition preflight catches a missing/invalid quick doctrine
     # BEFORE contacting or closing the host. The actual launch regenerates its snapshot.
@@ -554,14 +545,16 @@ def compose_manager_prompt(*, strict: bool = False) -> dict:
 #   id=opc-manager@compose_agy_manager_prompt,
 #   slice_labels=opc-manager,opc-claude-seats,opc-runtime-code,opc-agents-prompts,
 #   kind=ast,
-#   comment=Compose the existing Manager doctrine from agents/agent/manager.md (startup-pinned MANAGER_PATH in the caller process's snapshot due to exact-anchor AGY_MANAGER_OVERRIDES and in-code AGY_MANAGER_RUNTIME coupling) for native systemPrompt.append using the shared exact-anchor override machinery; native tools, isolated absolute paths, script workers, self-fork and qualified advisory context replace runtime mechanics without another persona source.,
+#   comment=Compose frontmatter-free agents/prompts/manager.md (startup-pinned MANAGER_PATH due to AGY_MANAGER_OVERRIDES and AGY_MANAGER_RUNTIME coupling) for native systemPrompt.append; empty doctrine raises ValueError and existing exact-anchor overrides adapt tools, isolated paths, script workers, self-fork and advisory context without another persona source.,
 # ]
 def compose_agy_manager_prompt(*, strict: bool = False, source: Path | None = None) -> dict:
     """Return the native Manager overlay and source hashes; no launch, account change or global install."""
     from .seat_prompt import apply_overrides
     path = Path(source) if source is not None else MANAGER_PATH
     raw = path.read_bytes()
-    body = _without_frontmatter(raw.decode('utf-8'), path)
+    body = raw.decode('utf-8')
+    if not body.strip():
+        raise ValueError(f'the Manager source is empty: {path}')
     body, applied, skipped, drift = apply_overrides(
         body, AGY_MANAGER_OVERRIDES, what='Antigravity Manager', path=path)
     warnings = drift + residual_opencode_warnings(body)

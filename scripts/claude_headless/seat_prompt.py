@@ -46,6 +46,8 @@ import re
 import sys
 from pathlib import Path
 
+import agent_catalog
+
 from .context import RUNTIME
 from .quick_agent import SOURCE as QUICK_SOURCE
 
@@ -62,7 +64,6 @@ def _stable_entry(relative_path: str) -> str:
 
 
 REPO = Path(__file__).resolve().parents[2]
-AGENT_DIR = REPO / 'agents' / 'agent'
 CAST_SOURCE = REPO / 'agents' / 'AGENTS.md'
 OC_SCRIPTS = _stable_entry('scripts')
 OC_SEAT = _stable_entry('scripts/oc_seat.sh')
@@ -70,7 +71,6 @@ OC_SEAT = _stable_entry('scripts/oc_seat.sh')
 OC_SELF_RESUME = _stable_entry('scripts/oc_self_resume.sh')
 CONDUCTOR_AGENT = 'conductor'
 
-_FRONTMATTER = re.compile(r'\A---\r?\n.*?\r?\n---\r?\n', re.DOTALL)
 SEPARATOR = '\n\n---\n\n'
 
 QUICK_PREAMBLE = """\
@@ -595,13 +595,6 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def without_frontmatter(source: str, path: Path) -> str:
-    match = _FRONTMATTER.match(source)
-    if match is None:
-        raise ValueError(f'{path} has no YAML frontmatter to strip')
-    return source[match.end():]
-
-
 def drift_warning(what: str, name: str, path: Path, found: int | None = None, *, problem: str = '',
                   composer: str = 'scripts/claude_headless/seat_prompt.py') -> str:
     """The loud line for one doctrine drift, in one of two kinds that never read alike. ``problem`` empty: the ``what``
@@ -736,14 +729,14 @@ def adapt(path: Path, overrides: tuple, *, what: str,
 
 
 def agent_body(agent: str) -> tuple[str, str, Path]:
-    """(the agent file's body without its frontmatter, the file's SHA-256, its path)."""
+    """Return the catalog's frontmatter-free body, source SHA-256 and source path."""
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', agent or ''):
         raise ValueError(f'{agent!r} is not an agent name')
-    path = AGENT_DIR / f'{agent}.md'
-    if not path.is_file():
-        raise ValueError(f'no agent file {path}')
-    raw = path.read_bytes()
-    return without_frontmatter(raw.decode('utf-8'), path).strip(), _sha256(raw), path
+    try:
+        body, sha256, path = agent_catalog.agent_body_text(agent)
+    except agent_catalog.UnknownAgentError as error:
+        raise ValueError(f'unregistered agent {agent!r} in config/agents.toml') from error
+    return body.strip(), sha256, path
 
 
 def residual_opencode_warnings(text: str, markers: tuple = RESIDUAL_OPENCODE_MARKERS) -> list[str]:
@@ -782,7 +775,7 @@ def drift_label(composed: dict) -> str | None:
 #   id=seat-prompt@compose_quick_worker_prompt,
 #   slice_labels=opc-claude-seats,opc-runtime-code,opc-agents-prompts,
 #   kind=ast,
-#   comment=Composes fresh Claude quick-worker prompts from the bound snapshot's agent body (frontmatter stripped), live external quick-worker/AGENTS.md with six exact-anchor QUICK_OVERRIDES (hash recorded) and canonical stable_entry launcher paths; never rewrites existing native launch snapshots.,
+#   comment=Composes fresh Claude quick-worker prompts from the catalog's frontmatter-free agent body, live external quick-worker/AGENTS.md with six exact-anchor QUICK_OVERRIDES (hash recorded) and canonical stable_entry launcher paths; never rewrites existing native launch snapshots.,
 # ]
 def compose_quick_worker_prompt(agent: str, *, strict: bool = False, source: Path | None = None) -> dict:
     """The system prompt appended to Claude Code's own for one quick worker or helper.
@@ -826,7 +819,7 @@ def compose_cast_worker_prompt(agent: str, *, strict: bool = False, source: Path
 #   id=seat-prompt@compose_conductor_prompt,
 #   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=The Claude Conductor system prompt (role policy replace): preamble · conductor agent body · agents/AGENTS.md with the worker-only spans marked in the doctrine itself removed (strip_worker_only_spans) and OpenCode-only passages replaced · deduplicated native CONDUCTOR runtime · context binding. A malformed marker or a missing or repeated override anchor skips with a loud DOCTRINE DRIFT warning.,
+#   comment=The Claude Conductor system prompt (role policy replace): preamble · frontmatter-free conductor body from agent_catalog · agents/AGENTS.md with marked worker-only spans removed and OpenCode-only passages replaced · deduplicated native CONDUCTOR runtime · context binding. Explicit body fixtures are plain Markdown; doctrine drift keeps its existing loud warning.,
 # ]
 def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None,
                              agent_source: Path | None = None) -> dict:
@@ -836,9 +829,12 @@ def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None
     (:func:`strip_worker_only_spans`) and the one surviving cast override applied (:data:`CONDUCTOR_CAST_OVERRIDES`).
     Same record and refusals as :func:`compose_quick_worker_prompt`; ``source`` / ``agent_source`` substitute the two
     doctrine files (tests). The Conductor's own id is never in it: it is bound into the registry."""
-    body_path = Path(agent_source) if agent_source else AGENT_DIR / f'{CONDUCTOR_AGENT}.md'
-    raw = body_path.read_bytes()
-    body = without_frontmatter(raw.decode('utf-8'), body_path)
+    if agent_source is None:
+        body, body_sha, body_path = agent_catalog.agent_body_text(CONDUCTOR_AGENT)
+    else:
+        body_path = Path(agent_source)
+        raw = body_path.read_bytes()
+        body, body_sha = raw.decode('utf-8'), _sha256(raw)
     body, applied, skipped, drift = apply_overrides(body, CONDUCTOR_OVERRIDES, what='conductor', path=body_path,
                                                     prefix='conductor:')
     path = Path(source) if source else CAST_SOURCE
@@ -848,7 +844,7 @@ def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None
                     runtime=NATIVE_CONDUCTOR_RUNTIME, overrides=applied + doctrine_applied, strict=strict,
                     markers=CONDUCTOR_RESIDUAL_MARKERS, drifted=skipped + doctrine_skipped,
                     drift=drift + doctrine_drift,
-                    sources=[{'path': str(body_path), 'sha256': _sha256(raw)},
+                    sources=[{'path': str(body_path), 'sha256': body_sha},
                              {'path': str(path), 'sha256': doctrine_sha}])
 
 
@@ -856,22 +852,26 @@ def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None
 #   id=seat-prompt@compose_agy_conductor_prompt,
 #   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=The native Antigravity Conductor systemPrompt.append overlay: concise coding-persona override preamble · conductor agent body · agents/AGENTS.md with the worker-only spans marked in the doctrine itself removed (strip_worker_only_spans) and Antigravity overrides applied · deduplicated Antigravity CONDUCTOR runtime. A malformed marker or a missing or repeated override anchor skips with a loud DOCTRINE DRIFT warning.,
+#   comment=The native Antigravity Conductor systemPrompt.append overlay: coding-persona override preamble · frontmatter-free conductor body from agent_catalog · agents/AGENTS.md with marked worker-only spans removed and Antigravity overrides applied · deduplicated CONDUCTOR runtime. Explicit body fixtures are plain Markdown; doctrine drift keeps its existing loud warning.,
 # ]
 def compose_agy_conductor_prompt(*, strict: bool = False, source: Path | None = None,
                                  agent_source: Path | None = None) -> dict:
     """The ``systemPrompt.append`` overlay of a native Antigravity Conductor (``oc_launch``; host ``role: worker``,
     labels ``standing_role: conductor`` + ``result_required: 'false'``, never reusing ``kind``).
 
-    Reuses ``agents/agent/conductor.md``, the one ``agents/AGENTS.md`` with its marked worker-only spans removed
+    Reuses ``agents/prompts/conductor.md`` through the catalog, the one ``agents/AGENTS.md`` with its marked worker-only
+    spans removed
     (:func:`strip_worker_only_spans`) and the one surviving Antigravity cast override applied
     (:data:`AGY_CONDUCTOR_CAST_OVERRIDES`), the shared body overrides and the Conductor dispatch/message doctrine, so
     one doctrine serves both Claude Code and Antigravity. Because Antigravity exposes only ``systemPrompt.append``
     (no replace mode), the preamble explicitly overrides the built-in coding persona by instruction. Returns the same
     composition shape as :func:`compose_conductor_prompt` plus ``doctrine_source`` for ``antigravity.Runtime.launch``."""
-    body_path = Path(agent_source) if agent_source else AGENT_DIR / f'{CONDUCTOR_AGENT}.md'
-    raw = body_path.read_bytes()
-    body = without_frontmatter(raw.decode('utf-8'), body_path)
+    if agent_source is None:
+        body, body_sha, body_path = agent_catalog.agent_body_text(CONDUCTOR_AGENT)
+    else:
+        body_path = Path(agent_source)
+        raw = body_path.read_bytes()
+        body, body_sha = raw.decode('utf-8'), _sha256(raw)
     body, applied, skipped, drift = apply_overrides(body, AGY_CONDUCTOR_OVERRIDES, what='Antigravity conductor',
                                                     path=body_path, prefix='conductor:')
     path = Path(source) if source else CAST_SOURCE
@@ -890,7 +890,7 @@ def compose_agy_conductor_prompt(*, strict: bool = False, source: Path | None = 
         'agent': CONDUCTOR_AGENT,
         'doctrine_source': str(body_path),
         'sources': [
-            {'path': str(body_path), 'sha256': _sha256(raw)},
+            {'path': str(body_path), 'sha256': body_sha},
             {'path': str(path), 'sha256': doctrine_sha},
         ],
         'overrides': applied + doctrine_applied,
