@@ -156,6 +156,39 @@ def _sealed_program_busy(rows_by_core, adapters):
     return busy
 
 
+def _observe_and_mark(con, settings, pairs, adapters, result, pending_reason, *, chunk_size=50):
+    """Observe completed forgets and stamp pruned_at in bounded batches (avoiding one 1.1 GB scan per row)."""
+    ready: list[tuple[str, list[str]]] = []
+    for row, removed in pairs:
+        try:
+            if adapters[row['backend']].observe(row):
+                ready.append((row['key'], removed))
+            else:
+                result['pending'].append({'key': row['key'], 'reason': pending_reason})
+        except Exception as error:
+            result['failures'].append({'key': row['key'], 'reason': str(error)})
+    for idx in range(0, len(ready), chunk_size):
+        chunk = ready[idx:idx + chunk_size]
+        keys = [k for _root, rem in chunk for k in rem]
+        try:
+            with history.history_session_locks(settings, keys, 'host-prune', wait_seconds=0):
+                result['deleted'].extend(trim._mark_pruned(con, keys))
+        except history.HistoryBusy:
+            for root_key, rem in chunk:
+                try:
+                    with history.history_session_locks(settings, rem, 'host-prune', wait_seconds=0):
+                        result['deleted'].extend(trim._mark_pruned(con, rem))
+                except history.HistoryBusy:
+                    result['pending'].append({'key': root_key, 'reason': 'session lock busy during observe'})
+                except Exception as error:
+                    result['failures'].append({'key': root_key, 'reason': str(error)})
+        except Exception as error:
+            for root_key, _rem in chunk:
+                result['failures'].append({'key': root_key, 'reason': str(error)})
+        if idx + chunk_size < len(ready):
+            time.sleep(0.05)
+
+
 # @beacon[
 #   id=history-host-prune@prune_host,
 #   slice_labels=opc-history,opc-host-store,opc-stores,
@@ -231,6 +264,7 @@ def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, l
 
         # Observe any previously admitted tombstones whose completion was not yet stamped in History.
         if not dry_run:
+            prior_pairs = []
             for row in all_rows:
                 if row.get('delete_with') or not row.get('already_archived') or row.get('pruned_at') is not None:
                     continue
@@ -238,16 +272,9 @@ def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, l
                     continue
                 removed = trim._trim_descendants(
                     {k: r for k, r in live_by_key.items() if r['backend'] == row['backend']}, row['key'])
-                try:
-                    with history.history_session_locks(settings, removed, 'host-prune', wait_seconds=0):
-                        if adapters[row['backend']].observe(row):
-                            result['deleted'].extend(trim._mark_pruned(con, removed))
-                        else:
-                            result['pending'].append({'key': row['key'], 'reason': 'forget still pending'})
-                except history.HistoryBusy:
-                    result['pending'].append({'key': row['key'], 'reason': 'session lock busy'})
-                except Exception as error:
-                    result['failures'].append({'key': row['key'], 'reason': str(error)})
+                prior_pairs.append((row, removed))
+            if prior_pairs:
+                _observe_and_mark(con, settings, prior_pairs, adapters, result, 'forget still pending')
 
         # Collect active structural parent/base references across unforgotten host sessions.
         fork_bases = set()
@@ -486,17 +513,8 @@ def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, l
                                         and not fhealth.get('queued') and not fhealth.get('current'))):
                         break
                     time.sleep(0.5)
-            for row, removed in admitted_rows:
-                try:
-                    with history.history_session_locks(settings, removed, 'host-prune', wait_seconds=0):
-                        if adapters[row['backend']].observe(row):
-                            result['deleted'].extend(trim._mark_pruned(con, removed))
-                        else:
-                            result['pending'].append({'key': row['key'], 'reason': 'forget accepted; completion observed next run'})
-                except history.HistoryBusy:
-                    result['pending'].append({'key': row['key'], 'reason': 'session lock busy during observe'})
-                except Exception as error:
-                    result['failures'].append({'key': row['key'], 'reason': str(error)})
+            _observe_and_mark(con, settings, admitted_rows, adapters, result,
+                              'forget accepted; completion observed next run')
 
         result['duration_seconds'] = time.monotonic() - started
         if result['failures']:

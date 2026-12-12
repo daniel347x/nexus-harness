@@ -303,3 +303,30 @@ def test_capture_invokes_host_prune_only_when_trim_enabled_and_run_after_capture
     monkeypatch.setattr(hp, 'prune_host', lambda **kw: (_ for _ in ()).throw(busy_err))
     skipped_busy = hp.run_after_capture(settings)
     assert skipped_busy['state'] == 'skipped' and 'holds the History lock' in skipped_busy['reason']
+
+
+def test_observe_and_mark_batches_mark_pruned_into_single_transaction(archive_env, monkeypatch):
+    e = archive_env
+    settings = h.oc_history_settings.load()
+    h.archive(e.con, h.Selection(), sources=e.sources, telemetry=e.telemetry, settings=settings)
+    calls = []
+    real_mark = hp.trim._mark_pruned
+
+    def spy_mark(con, keys):
+        calls.append(list(keys))
+        return real_mark(con, keys)
+
+    monkeypatch.setattr(hp.trim, '_mark_pruned', spy_mark)
+    adapter = type('A', (), {'observe': staticmethod(lambda row: True)})()
+    result = {'deleted': [], 'pending': [], 'failures': []}
+    pairs = [
+        ({'key': CC, 'backend': 'claude'}, [CC]),
+        ({'key': 'claude:cc-22222222-2222-4333-8444-555555555555', 'backend': 'claude'},
+         ['claude:cc-22222222-2222-4333-8444-555555555555']),
+    ]
+    hp._observe_and_mark(e.con, settings, pairs, {'claude': adapter}, result, 'pending')
+    assert len(calls) == 1
+    assert calls[0] == [CC, 'claude:cc-22222222-2222-4333-8444-555555555555']
+    assert result['deleted'] == [CC]
+    assert not result['failures'] and not result['pending']
+
