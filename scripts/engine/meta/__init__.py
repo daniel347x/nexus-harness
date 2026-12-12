@@ -553,7 +553,7 @@ class Meta:
                 report["errors"].append("workflowy: the journal's lines wait for the next pass (a record read could "
                                         "not reach Workflowy)")
         plan.merge(self._first_seen_programs(plan, now, report, infer=infer_record))
-        self._observe_mirror_roots(report)
+        step_seals = self._observe_mirror_roots(report)
         self._rehydrate(plan, now, report)
         watch_items.sockets(self, plan, now, report)
         self._rebind(plan, now)
@@ -605,7 +605,8 @@ class Meta:
                     changed_session_programs={row.get("program") for row in plan.sessions.values()
                                               if row.get("program")},
                     changed_leg_programs={row.get("program") for row in plan.legs.values() if row.get("program")},
-                    changed_tenure_programs=set(plan.tenures))
+                    changed_tenure_programs=set(plan.tenures),
+                    seals=step_seals)
             except ProgNotMigrated:
                 raise
             except Exception as error:  # noqa: BLE001 — a projection failure is reported, never a failed keeper pass
@@ -657,17 +658,20 @@ class Meta:
     #   id=engine-meta@Meta._materialize_program_summaries,
     #   slice_labels=opc-program-core,opc-engine,
     #   kind=ast,
-    #   comment=W4-E incremental materialization inside Meta.step's ONE Part B meta transaction: reuses one seals probe and one semantic coverage_fingerprint, deletes orphan summaries with deleted program.changed events, rebuilds from scratch when the cursor is ahead of the engine_events head (a truncated, even empty, journal) and folds only dirty/due/coverage-mismatched/missing-summary handles from cross-module prog and tenure events plus this pass's changed sets, upserts a summary only when its sha256, fingerprint or next_transition_at moves (integers come from counts; wire lists stay lists), emits program.changed strictly on a changed sha256, and advances the cursor to the post-write event head.,
+    #   comment=W4-E incremental materialization inside Meta.step's ONE Part B meta transaction: reuses the step's one seals batch probe (made by _observe_mirror_roots; a direct caller probes once here) and one semantic coverage_fingerprint, deletes orphan summaries with deleted program.changed events, rebuilds from scratch when the cursor is ahead of the engine_events head (a truncated, even empty, journal) and folds only dirty/due/coverage-mismatched/missing-summary handles from cross-module prog and tenure events plus this pass's changed sets, upserts a summary only when its sha256, fingerprint or next_transition_at moves (integers come from counts; wire lists stay lists), emits program.changed strictly on a changed sha256, and advances the cursor to the post-write event head.,
     # ]
     def _materialize_program_summaries(self, tx, now: float, *, changed_programs: set[str],
                                        changed_session_programs: set[str], changed_leg_programs: set[str],
-                                       changed_tenure_programs: set[str]) -> dict[str, int]:
-        """W4-E §6.2 Steps 1–7, all inside the caller's ``Store.write("meta")`` transaction."""
+                                       changed_tenure_programs: set[str], seals=_UNSET) -> dict[str, int]:
+        """W4-E §6.2 Steps 1–7, all inside the caller's ``Store.write("meta")`` transaction.
+
+        ``seals``: the step's one batch probe, already made by ``_observe_mirror_roots`` and reused here so a pass
+        reads the seal index once; ``_UNSET`` probes it now (a caller outside the step)."""
         cur = index.program_summary_cursor(tx.store)
         bounds = tx.store.read("SELECT MIN(id) AS floor, MAX(id) AS head FROM engine_events")[0]
         floor_id, head_id = bounds["floor"], bounds["head"]
         current_coverage = self._listing(self._coverage(now=now))
-        seals = self._seals()
+        seals = self._seals() if seals is _UNSET else seals
         records_state = "silent" if seals is _SEALS_FAILED else "ok"
         fp = semantic_coverage_fingerprint(current_coverage, records_state=records_state, index_present=True)
         cur_event_id = int(cur.get("event_id", 0)) if cur is not None else 0
@@ -1405,24 +1409,28 @@ class Meta:
                 out.setdefault(row["session"], dict(row))
         return out
 
-    def _observe_mirror_roots(self, report: dict) -> None:
+    def _observe_mirror_roots(self, report: dict, *, seals=_UNSET):
         """Observe raw root mirrors for active unsealed programs with an open conductor tenure, bounded per pass.
 
         Roots whose writes appear in the NEXUS write journal are already fed into ``last_mirror_observations`` by
         ``_records``; this pass polls at most ``MIRROR_OBSERVE_PER_PASS`` remaining active unsealed roots round-robin
         so hand edits in Workflowy are noticed without crawling sealed, archived, ended, or finished history.
+        ``seals``: the pass's one batch probe when the caller already made it (``_UNSET``: this call makes it); the
+        probe (``_UNSET`` when none was needed) is returned so the pass's program-summary materialization reuses the
+        same batch instead of probing a second time.
         """
         if not self.store.table_exists("seats_tenures"):
-            return
+            return seals
         open_scopes = self.store.read(
             "SELECT DISTINCT scope FROM seats_tenures "
             "WHERE scope LIKE 'program:%' AND role='conductor' AND state='open' ORDER BY scope"
         )
         if not open_scopes:
-            return
-        seals = self._seals()
+            return seals
+        if seals is _UNSET:
+            seals = self._seals()
         if seals is _SEALS_FAILED:
-            return   # fail closed: never treat sealed programs as unsealed when seals cannot be read
+            return seals   # fail closed: never treat sealed programs as unsealed when seals cannot be read
         candidates = [str(row["scope"])[len("program:"):] for row in open_scopes]
         progs = {p["handle"]: p for p in index.programs(self.store)}
         summaries = index.program_summaries_by_handles(self.store, candidates)
@@ -1451,7 +1459,7 @@ class Meta:
             eligible.append(handle)
         if not eligible:
             self._mirror_observe_cursor = None
-            return
+            return seals
         if len(eligible) <= MIRROR_OBSERVE_PER_PASS:
             batch = eligible
             self._mirror_observe_cursor = None
@@ -1477,29 +1485,46 @@ class Meta:
                 continue
             if root is not None:
                 self.last_mirror_observations[handle] = _feeds.raw_mirror_rows(root.get("note") or "")
+        return seals
 
-    def ineligible_mirror_conflict_scopes(self) -> list[str]:
+    def ineligible_mirror_conflict_scopes(self, extra_scopes=None) -> list[str]:
         """The ``program:<handle>`` scopes whose stored mirror conflicts can never clear: sealed or archived programs.
 
         A sealed or archived program's root keeps its last mirror as history, so a conflict recorded there is stale
-        residue forever (the live failure this answers: a sealed program warned about on every listing). Archived is
-        read from the ⚠️ node name alone, which is safe even when the seal index cannot be read; sealed is read only
-        when ``self._seals()`` answered (``_SEALS_FAILED`` fails CLOSED: no scope is called sealed on an unread seal
-        index, so a live program is never pruned). Read-only: the caller (``seats.mirror.reconcile_mirror``) owns the
-        one delete, and that module never imports Meta or names a ``meta_*`` table (Guard #1–#2)."""
-        if not self.store.table_exists("seats_mirror_conflicts"):
+        residue forever (the live failure this answers: a sealed program warned about on every listing). The answer
+        covers the union of the stored ``seats_mirror_conflicts`` scopes and the caller's ``extra_scopes`` — a
+        ``program:<handle>`` scope or a bare handle — so the Keeper can also skip a sealed program whose root was
+        never observed and which carries no conflict row at all. Archived is read from the ⚠️ node name alone, which
+        is safe even when the seal index cannot be read; sealed is read only when ``self._seals()`` answered
+        (``_SEALS_FAILED`` fails CLOSED: no scope is called sealed on an unread seal index, so a live program is
+        never pruned; a store whose seal index is not migrated yet — ``ProgNotMigrated`` — fails closed the same way
+        and never crashes the keeper's mirror step). Every candidate is looked up by handle (``index.program``) with
+        one batched summary read, so a five-second pass never scans the whole ``meta_programs`` table. Read-only:
+        the caller
+        (``seats.mirror.reconcile_mirror``) owns the one delete, and that module never imports Meta or names a
+        ``meta_*`` table (Guard #1–#2)."""
+        stored: list[str] = []
+        if self.store.table_exists("seats_mirror_conflicts"):
+            stored = [str(row["scope"]) for row in self.store.read(
+                "SELECT scope FROM seats_mirror_conflicts WHERE scope LIKE 'program:%' ORDER BY scope")]
+        handles: list[str] = []
+        seen: set[str] = set()
+        for raw in (*stored, *(extra_scopes or ())):
+            handle = _mirror_scope_handle(raw)
+            if handle and handle not in seen:
+                seen.add(handle)
+                handles.append(handle)
+        if not handles:
             return []
-        rows = self.store.read("SELECT scope FROM seats_mirror_conflicts WHERE scope LIKE 'program:%' ORDER BY scope")
-        if not rows:
-            return []
-        handles = [str(r["scope"])[len("program:"):] for r in rows]
-        progs = {p["handle"]: p for p in index.programs(self.store)}
         summaries = index.program_summaries_by_handles(self.store, handles)
-        seals = self._seals()
+        try:
+            seals = self._seals()
+        except ProgNotMigrated:
+            seals = _SEALS_FAILED   # the seal index is not readable yet: fail CLOSED, never "not sealed"
         port = self.feeds.get("records")
         out = []
         for handle in handles:
-            prog = progs.get(handle) or {}
+            prog = index.program(self.store, handle) or {}
             summary = summaries.get(handle) or {}
             archived = (str(prog.get("name") or "").lstrip().startswith("⚠️")
                         or str(summary.get("name") or "").lstrip().startswith("⚠️"))
@@ -4216,6 +4241,21 @@ def calling_session() -> str | None:
 def _core(value) -> str | None:
     m = _re.search(r"\[?ap:([A-Za-z0-9]+)\]?", str(value or ""))
     return m.group(1).upper() if m else None
+
+
+def _mirror_scope_handle(value) -> str | None:
+    """Normalize a ``program:<handle>`` scope or a bare program handle to the index's ``[ap:CORE]`` handle form."""
+    text = str(value or "").strip()
+    if text.lower().startswith("program:"):
+        text = text.split(":", 1)[1].strip()
+    if not text:
+        return None
+    core = _core(text)
+    if core:
+        return f"[ap:{core}]"
+    if _re.fullmatch(r"[A-Za-z0-9]{2,}", text):
+        return f"[ap:{text.upper()}]"
+    return text
 
 
 _POLICY_COLUMNS = ("stage_config_handle", "policy_source", "policy_json", "policy_revision",

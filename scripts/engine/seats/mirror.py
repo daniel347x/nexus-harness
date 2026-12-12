@@ -13,7 +13,10 @@ and reconciles them with SQLite:
   ``sessions_archive`` part is never read or edited, and an already canonical mirror costs zero edits.
 
 The conflict table is the single cross-track surface with Meta/Room (P3): this module owns
-``seats_mirror_conflicts`` (``SCHEMA_NAME = "seats.mirror"``), and readers only ever SELECT from it.
+``seats_mirror_conflicts`` (``SCHEMA_NAME = "seats.mirror"``), and readers only ever SELECT from it. A conflict row
+that is newly written, changes, or is cleared journals ONE ``tenure.changed`` in that same ``seats`` transaction, so
+Meta's materialized program summaries and Room's zero-lag overlay drop a pruned ``mirror_conflict`` at once; an
+unchanged refresh and a clean pass journal nothing.
 """
 from __future__ import annotations
 
@@ -338,16 +341,39 @@ def _synced_state(store, scope: str) -> dict | None:
 
 
 def _persist(store, scope: str, program: str, detail: str, at: float) -> None:
+    """Record (or refresh) one scope's conflict and invalidate its program summary when the conflict is news.
+
+    The ``tenure.changed`` event rides the SAME ``seats`` transaction as the row write, so Meta's next summary
+    materialization (and Room's zero-lag overlay over dirty handles) recomputes the program's problems. An unchanged
+    ``detail`` refreshes only ``observed_at`` and emits no event: an idle pass never churns the journal.
+    """
     with store.write("seats") as tx:
+        row = tx.execute("SELECT detail FROM seats_mirror_conflicts WHERE scope=?", (scope,)).fetchone()
+        changed = row is None or row["detail"] != detail
         tx.execute("INSERT OR REPLACE INTO seats_mirror_conflicts(scope, program, detail, observed_at) "
                    "VALUES (?,?,?,?)", (scope, program, detail, at))
+        if changed and scope.startswith("program:"):
+            tx.event("tenure.changed", at=at, program=program, scope=scope, reason="mirror_conflict")
 
 
-def _clear(store, scope: str) -> None:
+def _clear(store, scope: str, *, at: float | None = None) -> None:
+    """Delete one scope's conflict row, and invalidate its program summary only when a row was really removed.
+
+    The delete and its one ``tenure.changed`` event commit together in one ``seats`` transaction; a scope with no
+    row changes nothing and emits nothing (a clean pass writes no event). The cheap pre-read keeps an idle pass out
+    of the write lock entirely.
+    """
     if not store.read("SELECT 1 FROM seats_mirror_conflicts WHERE scope=?", (scope,)):
         return
     with store.write("seats") as tx:
+        row = tx.execute("SELECT program FROM seats_mirror_conflicts WHERE scope=?", (scope,)).fetchone()
+        if row is None:
+            return
         tx.execute("DELETE FROM seats_mirror_conflicts WHERE scope=?", (scope,))
+        if scope.startswith("program:"):
+            program = str(row["program"] or "").strip() or scope[len("program:"):]
+            tx.event("tenure.changed", at=(time.time() if at is None else float(at)), program=program,
+                     scope=scope, reason="mirror_conflict_cleared")
 
 
 def _latest_tenure(stored):
@@ -450,11 +476,15 @@ def _observed(observations, program: str, scope: str) -> list[dict]:
 #   id=engine-seats@reconcile_mirror,
 #   slice_labels=opc-engine,opc-program-core,
 #   kind=ast,
-#   comment=The Keeper's one-way reconciliation of program root human mirrors: prune seats_mirror_conflicts for sealed and archived scopes the caller names (Meta computes them; this module neither imports Meta nor names one of its tables) so their stale residue never re-persists, then inspect only observed programs plus scopes with an unsynced post-backfill tenure mutation (never untouched backfilled history), adopt unmirrored bound rows strictly above MAX(number) through tenures.bind(source='workflowy_adopted') with the injected four-list notice builder (none when absent or empty), persist 'mirror_conflict' in seats_mirror_conflicts and leave every tenure unchanged when a row at or below MAX disagrees (tolerating only handoff predecessor lag and an unsynced latest ended row, never reviving a row already synced as stopped), and repair only roots whose observed rows disagree with render_mirror_rows(stored) or whose post-backfill tenure differs from seats_mirror_synced — running all repairs for the pass inside ONE asyncio event loop and ONE Workflowy client session under PassDeadline (zero Workflowy calls when already canonical), recording seats_mirror_synced after verified sync and never touching frozen sessions_archive parts.,
+#   comment=The Keeper's one-way reconciliation of program root human mirrors: compute the pass's candidates first (observed programs plus scopes with an unsynced post-backfill tenure mutation, never untouched backfilled history) and ask Meta for sealed and archived scopes over the union of those candidates and the stored conflict scopes (this module neither imports Meta nor names one of its tables), prune those scopes' seats_mirror_conflicts so stale residue never re-persists and skip them entirely (zero reads, zero edits), journal ONE tenure.changed in the same seats transaction whenever a conflict row is newly written, its detail changes, or an existing row is deleted (never on an unchanged observed_at refresh or a clean pass), adopt unmirrored bound rows strictly above MAX(number) through tenures.bind(source='workflowy_adopted') with the injected four-list notice builder (none when absent or empty), persist 'mirror_conflict' and leave every tenure unchanged when a row at or below MAX disagrees (tolerating only handoff predecessor lag and an unsynced latest ended row, never reviving a row already synced as stopped), and repair only roots whose observed rows disagree with render_mirror_rows(stored) or whose post-backfill tenure differs from seats_mirror_synced — running all repairs for the pass inside ONE asyncio event loop and ONE Workflowy client session under PassDeadline (zero Workflowy calls when already canonical), recording seats_mirror_synced after verified sync and never touching frozen sessions_archive parts.,
 # ]
 def reconcile_mirror(store, roles, meta=None, wf=None, observations=None, *, mail_send=None,
                      notice_builder=None, now=None, prune_scopes=None) -> MirrorResult:
-    """Adopt forward, refuse revival, persist conflicts, and repair only roots that need it in one async batch."""
+    """Adopt forward, refuse revival, persist conflicts, and repair only roots that need it in one async batch.
+
+    ``meta`` is asked for the sealed/archived scopes the pass must prune and skip, over the union of the stored
+    conflict scopes and this pass's candidates (``ineligible_mirror_conflict_scopes(extra_scopes=...)``; a
+    pre-``extra_scopes`` test double is called with no arguments)."""
     tenures.ensure(store)
     ensure(store)
     at = time.time() if now is None else float(now)
@@ -462,16 +492,23 @@ def reconcile_mirror(store, roles, meta=None, wf=None, observations=None, *, mai
     # A sealed or archived program's root keeps its last mirror as history, so a conflict recorded there can never
     # clear: its stored rows are pruned before the pass and its scope is skipped below. The scopes are the caller's
     # (Meta owns the seal index and the program index; this module neither imports Meta nor names one of its tables).
+    # The pass's candidates are computed FIRST: Meta inspects them together with the stored conflict scopes, so a
+    # sealed program with a post-backfill tenure but no conflict row is skipped too (zero reads, zero edits), never
+    # repaired against a frozen history root.
+    programs = _programs(store, observations)
     raw_prune = prune_scopes
     if raw_prune is None and meta is not None:
         finder = getattr(meta, "ineligible_mirror_conflict_scopes", None)
         if callable(finder):
-            raw_prune = finder()
+            try:
+                raw_prune = finder(extra_scopes=[_scope_of(program) for program in programs])
+            except TypeError:      # a test double with the pre-extra_scopes 0-argument shape
+                raw_prune = finder()
     pruned = {_scope_of(item) for item in (raw_prune or ()) if item}
     for scope in sorted(pruned):
-        _clear(store, scope)
+        _clear(store, scope, at=at)
     pending_repairs: list[tuple[str, str, list]] = []
-    for program in _programs(store, observations):
+    for program in programs:
         scope = _scope_of(program)
         if scope in pruned:
             continue
@@ -531,7 +568,7 @@ def reconcile_mirror(store, roles, meta=None, wf=None, observations=None, *, mai
             result.conflicts.extend(local)
             _persist(store, scope, canonical_program, "; ".join(local), at)
             continue
-        _clear(store, scope)
+        _clear(store, scope, at=at)
         if wf is not None and stored:
             target = render_mirror_rows(stored)
             latest = _latest_tenure(stored)
