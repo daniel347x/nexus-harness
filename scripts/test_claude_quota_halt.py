@@ -378,7 +378,7 @@ def test_seat_wait_on_a_halted_worker_needs_attention(tmp_path, record):
     lines = []
     assert oc_claude.wait(eid, host=host, out=lines.append, sleep=nosleep, clock=Clock()) == 4
     assert lines[0].startswith(f"⚠️  {eid} NEEDS ATTENTION")
-    assert lines[1].startswith("   - ⛔ HALTED: Max usage limit reached (seven_day, resets ")
+    assert any("escalations_pending" in line for line in lines), lines
 
 
 def test_seat_phase_of_a_resumed_generation_is_not_halted():

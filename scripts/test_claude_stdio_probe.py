@@ -406,6 +406,22 @@ def test_one_warning_owner_reaches_claude_and_seat_info_and_wait(tmp_path, monke
     record = live(channels_off_reason='fixture failure\nnot a second line')
     host = FakeHost(tmp_path, record)
     monkeypatch.setattr(oc_claude, 'connect', lambda **kwargs: host)
+    import seat_turn
+    from engine.meta import Meta, index
+    from engine.meta.feeds import HostClaude, MemoryHistory, MemoryRecords
+    from engine.room import Room
+    from engine.store import Store
+
+    def private_room(cls, path=None):
+        """Canonical info and seat readers see only this fixture's native host and private in-memory index."""
+        store = Store.memory()
+        index.ensure(store)
+        source = HostClaude()
+        source._call = host.call
+        meta = Meta(store, feeds={'claude': source, 'records': MemoryRecords(), 'history': MemoryHistory()})
+        return cls.over(store, meta=meta)
+    monkeypatch.setattr(Room, 'open', classmethod(private_room))
+    monkeypatch.setattr(seat_turn, '_host_client', lambda: host)
     eid = record['execution_id']
     for call in (lambda: oc_claude.info(eid, host=host),
                  lambda: oc_claude.wait(eid, host=host, max_s=0),

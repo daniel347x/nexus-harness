@@ -86,9 +86,9 @@ def build(tmp_path, seed, n=80, enrich=None):
     if enrich is not None:
         enrich(records, rng)
     for value in records:
-        db.execute('INSERT INTO sessions VALUES (?,?)', (value['native_uuid'], json.dumps(value)))
-    db.execute('INSERT INTO sessions VALUES (?,?)', (str(uuid.UUID(int=rng.getrandbits(128))), b'\xff\xfe'))
-    db.execute('INSERT INTO sessions VALUES (?,?)', (str(uuid.UUID(int=rng.getrandbits(128))), '[1, 2]'))
+        db.execute('INSERT INTO sessions(sid,record) VALUES (?,?)', (value['native_uuid'], json.dumps(value)))
+    db.execute('INSERT INTO sessions(sid,record) VALUES (?,?)', (str(uuid.UUID(int=rng.getrandbits(128))), b'\xff\xfe'))
+    db.execute('INSERT INTO sessions(sid,record) VALUES (?,?)', (str(uuid.UUID(int=rng.getrandbits(128))), '[1, 2]'))
     db.commit()
     db.close()
     host = Host(root, tmp_path / 'h.sock', launch_builder=builder, auth_check=auth, clock=Clock(NOW),
