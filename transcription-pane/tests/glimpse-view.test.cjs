@@ -1714,7 +1714,8 @@ test('Recent roots: estate handles backfill their node name; other parcels show 
   seg.fire('click',{target:{closest:()=>({dataset:{kind:'parcel'}})}});
   for(const text of ['{"tags":["screenshots"],"root":"25a49a99"}','{"symbols":["render","paint"],"root":"25a49a99"}','{"lens":{"kind":"merge","operation":"union","inputs":[{"group":"Views"}]}}']){
     p.el('g-spec').value=text;p.el('g-spec-render').click();await flush();await p.api.history().settled();p.api.history().openRoots();await flush();
-    const words=cardText(p,p.win.opcViewHistory.rootKey(p.api.history().root()));assert.equal(words[0],text);assert.match(words[2],/picked in View · Parcel/);
+    // The typed descriptor preserves its full user-facing title, including the Parcel prefix.
+    const words=cardText(p,p.win.opcViewHistory.rootKey(p.api.history().root()));assert.equal(words[0],'Parcel · '+text);assert.match(words[2],/picked in View · Parcel/);
   }
   for(const q of ['Grouped screenshots','Three comparison']){
     p.el('g-roots-filter').value=q;p.el('g-roots-filter').fire('input');
