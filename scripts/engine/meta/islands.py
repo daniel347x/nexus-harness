@@ -97,10 +97,11 @@ def _compose(body: str) -> tuple[Any, str]:
             return None, body
 
 
-def _block_span(body: str, block_key: str, parsed_text: str) -> tuple[int, int] | str | None:
+def _block_span(body: str, block_key: str) -> tuple[int, int] | str | None:
     """Where the ``block_key`` mapping sits in a fence body: ``'sole'`` when it is the only top-level key, else its
-    ``(start, end)`` character span, or ``None`` when this body does not carry it."""
-    node, _ = _compose(body)
+    ``(start, end)`` character span, or ``None`` when this body does not carry it. The span never includes the
+    newline(s) that separate the mapping from a sibling top-level key or end the body."""
+    node, parsed_text = _compose(body)
     if not isinstance(node, yaml.MappingNode):
         return None
     keys = [str(key.value) for key, _value in node.value
@@ -113,7 +114,11 @@ def _block_span(body: str, block_key: str, parsed_text: str) -> tuple[int, int] 
                 if isinstance(key, yaml.ScalarNode) and str(key.value) == block_key)
     key_node, value_node = pair
     if parsed_text is body:
-        return key_node.start_mark.index, value_node.end_mark.index
+        start = key_node.start_mark.index
+        end = value_node.end_mark.index
+        while end > start and body[end - 1] in "\r\n":
+            end -= 1
+        return start, end
     # Only an HTML-unescaped retry parsed: the marks count its characters, not the body's, so locate the block by
     # its own top-level line and end it at the next top-level key (or the body's end), without the separator newline.
     start = re.search(rf"(?m)^{re.escape(block_key)}[ \t]*:", body)
@@ -149,7 +154,7 @@ def replace_fenced_island(note: str, block_key: str, rendered_yaml: str) -> str:
         if (fence.group("info") or "").strip().lower() not in _YAML_INFO:
             continue
         inner = fence.group("body")
-        span = _block_span(inner, block_key, inner)
+        span = _block_span(inner, block_key)
         if span is None:
             continue
         if span == "sole":

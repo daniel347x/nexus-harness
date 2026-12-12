@@ -900,10 +900,10 @@ def _birth_sensitivity() -> str:
 #   id=oc-launch@seed_program_birth,
 #   slice_labels=opc-program-core,opc-room-api,
 #   kind=ast,
-#   comment=W6-Engine-Typed synchronous birth seed for a launched or adopted root: durable meta_program_truth (kind and sensitivity, never downgrading an existing restriction) plus the typed policy authority prog_records(kind='program_config') resolved by policy.resolve_policy_docs; an unreadable engine is one warning on stderr, never a failed launch and never a bind unsaid.,
+#   comment=W6-Engine-Typed synchronous birth seed for a launched or adopted root: durable meta_program_truth (kind, root_id and sensitivity, never downgrading an existing restriction) plus the typed policy authority prog_records(kind='program_config') resolved by policy.resolve_policy_docs; an unreadable engine is one warning on stderr, never a failed launch and never a bind unsaid.,
 # ]
 def seed_program_birth(program: str, *, kind: str | None = None, root_note: str | None = None,
-                       sensitivity_class: str | None = None) -> None:
+                       sensitivity_class: str | None = None, root_id: str | None = None) -> None:
     """Seed this root's typed birth now (SQLite only; no Workflowy write); a failure never unsets the bind."""
     try:
         from engine.meta import Meta, policy as meta_policy
@@ -922,8 +922,8 @@ def seed_program_birth(program: str, *, kind: str | None = None, root_note: str 
                         policy_source=resolved.get("policy_source") or "quick_policy",
                         policy=resolved["policy"],
                         superseded_root_policy=int(bool(resolved.get("superseded_root_policy"))))
-            fields = {key: value for key, value in (("kind", kind), ("sensitivity_class", sensitivity_class))
-                      if value is not None}
+            fields = {key: value for key, value in (("kind", kind), ("sensitivity_class", sensitivity_class),
+                                                    ("root_id", root_id)) if value is not None}
             Meta(store).set_program_meta(program, **fields)
         finally:
             store.close()
@@ -1004,6 +1004,20 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             pol_ans, prog_ans = {}, {"error": {"code": "unknown_coverage", "message": str(error)}}
         pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
         prog_data = (prog_ans.get("data") or {}) if isinstance(prog_ans, dict) else {}
+        # W6-Engine-Typed WO-6: the durable root id for this root's birth seed, best effort while this Workflowy
+        # session is still open (a mock daemon without node.resolve leaves it None and never breaks the launch).
+        root_uuid = prog_data.get("root_id") or None
+        if not root_uuid and args.seeded:
+            try:
+                raw = await wf.call("node", "resolve", {"node_handle": program})
+                reply = json.loads(raw) if isinstance(raw, str) else (raw or {})
+                if isinstance(reply, dict):
+                    found = reply.get("uuid") or next(
+                        (row.get("uuid") for key in ("matches", "candidates", "results")
+                         for row in (reply.get(key) or []) if isinstance(row, dict)), None)
+                    root_uuid = str(found) if found else None
+            except Exception:  # noqa: BLE001 — an identity read is bookkeeping, never a launch precondition
+                root_uuid = None
         prog_kind = pdata.get("kind") or prog_data.get("kind")
         is_quick = (pdata.get("kind") == "quick") or (prog_data.get("kind") == "quick")
         pol_dict = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else {}
@@ -1721,7 +1735,8 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             seed_program_birth(f'[ap:{core.upper()}]', kind="quick" if is_quick else "full",
                                root_note=root_note,
                                sensitivity_class=(_sensitivity if _sensitivity == "company_restricted"
-                                                  else None))
+                                                  else None),
+                               root_id=root_uuid)
         from oc_allocator_queue import event
         await event(f'[ap:{core.upper()}]', args, words=short, ensure=not is_quick,
                     resume=args.resume and not args.self_resume)

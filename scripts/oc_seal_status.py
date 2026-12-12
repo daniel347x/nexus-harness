@@ -15,8 +15,10 @@ Notes are HTML-unescaped before parsing (some cached roots store `&quot;`). Neve
   Development-artifact readers; `program_cores()` is its core set.
 - `sealed_now()` reads Room.program's canonical lifecycle for resume refusals, warnings and `oc.sh view`.
 - `pause_hold()` is the one "is Dan's pause holding it?" answer for a script about to act on a program (the automatic
-  seal, the old-session sweep, the daily notice's facts; U03 [ap:2UPBBM] §5.4): a root whose note holds no pause block
-  asks nothing; one that does asks Program Core fresh, and an answer it cannot give counts as a pause in force.
+  seal, the old-session sweep, the daily notice's facts; U03 [ap:2UPBBM] §5.4): the typed engine store decides first
+  (`ProgRecords.pause` behind the `engine_typed_migrated_at` gate), so a migrated store with no pause row asks nothing
+  and an unreadable or unmigrated store fails closed; a typed pause row asks Program Core fresh, and an answer it
+  cannot give counts as a pause in force.
 
 The words read Program Core's one reading (R8 (e) of [ap:R8L9XH]), never a copy of it: `card_verdict` is
 `rules.card_verdict`, `status_word` and `record_finished` are `rules.program_status` in the scan's words (with
@@ -101,7 +103,7 @@ def marked_quick(text: str, iface: dict | None = None) -> bool:
 #   id=oc-seal-status@parse_root,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=One root reader for status and automatic quick sealing: identity diagnostics plus Room policy's kind/policy when a program handle is supplied (else the note's own policy fence) and the note's quick_state (marked_quick via program_interface.seed.kind or YAML policy.profile) determine a supported done quick program for discovery admission and seal alike. Promotion is never automatic completion. Registry rows are live only; a seal hydrates history separately. It exposes Dan's pause record as written (pause: engine.meta.rules.pause_record, None with no block), so a caller knows whether to ask Program Core, never deciding a pause from it.,
+#   comment=One root reader for status and automatic quick sealing: identity diagnostics plus Room policy's kind/policy when a program handle is supplied (else the note's own policy fence) and the note's quick_state (marked_quick via program_interface.seed.kind or YAML policy.profile) determine a supported done quick program for discovery admission and seal alike. Promotion is never automatic completion. Registry rows are live only; a seal hydrates history separately. It never parses Dan's pause record: `pause` stays None, because the pause authority is the typed engine store (``_typed_pause_probe``, then Program Core), never Workflowy YAML.,
 # ]
 def parse_root(note: str | None, *, program: str | None = None) -> dict:
     """Root identity and lifecycle, shared by pick, admission and seal.
@@ -112,11 +114,10 @@ def parse_root(note: str | None, *, program: str | None = None) -> dict:
     invitation to invent authorization. quick_candidate includes broken quick records so discovery reports them
     before admission, rather than silently dropping them or promising a seal. With a `program` handle Room.policy is
     the one kind/policy authority (cold-reading Workflowy when unindexed, with no root fallback); without one, a
-    note-only caller reads the note's own `policy:` fence. `pause` is Dan's pause record as the root holds it
-    (``rules.pause_record``: None with no block), only so a caller knows to ask Program Core
-    (``pause_hold``, the scan): whether it is in force is Program Core's answer, never this reader's."""
+    note-only caller reads the note's own `policy:` fence. `pause` is ALWAYS None: the pause authority is the typed
+    engine store (``_typed_pause_probe``: an absent SQLite row is no pause, an unreadable or unmigrated store is
+    unknown) and Program Core's answer (``pause_hold``, the scan), never a Workflowy YAML block."""
     from oc_common import extract_yaml_block
-    from engine.meta import rules
     import oc_records_check as records
     text = unescape(note)
     block = extract_yaml_block(text, "program_interface")
@@ -168,7 +169,7 @@ def parse_root(note: str | None, *, program: str | None = None) -> dict:
             'rows': rows, 'policy': pol if is_quick else None, 'identity_error': identity_error,
             'quick_candidate': candidate, 'done_quick': done,
             'quick_error': quick_error or (None if done else "the root is not a done quick program"),
-            'pause': rules.pause_record(text)}
+            'pause': None}
 
 
 def card_verdict(card: dict | None) -> str | None:
@@ -271,8 +272,9 @@ async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time
     """One row per core. cards: {core: card}; live: {core: bool|None}; latest: oc_seal_ledger.latest() snapshot.
     `accepts`: an App press (auto) would seal it completed (Program Core's ``auto_outcome``), never for a program
     Program Core reads paused. `paused`: Program Core's pause while in force (since, by, via, why, ref, underlying), or
-    ``{'unknown': why}`` while it cannot tell, for a root holding Dan's pause block (only such a root asks it: the
-    index, a display reader's read); else None. ``roots``, when supplied, is the child's input/output cache of
+    ``{'unknown': why}`` while it cannot tell, for a program whose typed engine store holds a pause row or cannot be
+    read (only such a program asks it: the index, a display reader's read); else None. ``roots``, when supplied, is the
+    child's input/output cache of
     revision-matched root reads, not judgments: a missing core is read and a successful root is stamped with
     ``versions[core]`` and ``read_at``; every core still goes through the whole status calculation."""
     from engine.meta import rules
@@ -292,11 +294,15 @@ async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time
         pause = None
         if programs is not None:
             pause = (programs.get(core) or {}).get('pause')
-        elif parsed and parsed['pause'] is not None:       # Other callers ask Room for the canonical pause.
-            try:
-                pause = (await program_core(core, fresh=False)).pause
-            except Exception as error:  # noqa: BLE001 — its pause cannot be told: never read unpaused, never Finished
-                pause = {'unknown': f'Program Core could not answer ({type(error).__name__}: {str(error)[:120]})'}
+        elif parsed is not None:      # The typed store says whether Program Core has a pause to decide at all.
+            state, detail = await asyncio.to_thread(_typed_pause_probe, core)
+            if state == "present":
+                try:
+                    pause = (await program_core(core, fresh=False)).pause
+                except Exception as error:  # noqa: BLE001 — its pause cannot be told: never read unpaused
+                    pause = {'unknown': f'Program Core could not answer ({type(error).__name__}: {str(error)[:120]})'}
+            elif state in ("unmigrated", "error"):
+                pause = {'unknown': str(detail)}
         held = bool(pause and (pause.get('in_force') or 'unknown' in pause))
         word = status_word(parsed, card, live.get(core), root['error'], pause=pause)
         line = latest.get(core)
@@ -401,24 +407,52 @@ async def program_core(core: str, *, fresh: bool):
     return SimpleNamespace(**data)
 
 
+def _typed_pause_probe(core: str) -> tuple[str, str | None]:
+    """Whether the typed engine store holds this program's pause row, read fail-closed (W6-Engine-Typed).
+
+    → ``("present" | "absent", None)``; ``("unmigrated", why)`` while ``prog_meta['engine_typed_migrated_at']`` is
+    unset; ``("error", why)`` when the store cannot be opened or read at all. Workflowy is never read: once the
+    cutover gate is stamped the typed ``ProgRecords.pause`` row is the one pause authority, and no row is a clean
+    "no pause", never a fallback to a note."""
+    try:
+        from engine.prog import ProgRecords
+        from engine.store import Store
+        reader = Store.reader()
+        try:
+            if ProgRecords.engine_typed_migrated_at(reader) is None:
+                return ("unmigrated", "engine_typed cutover pending (prog_meta['engine_typed_migrated_at'] unset)")
+            if ProgRecords.pause(reader, f"[ap:{core}]") is not None:
+                return ("present", None)
+            return ("absent", None)
+        finally:
+            reader.close()
+    except Exception as error:  # noqa: BLE001 — an unreadable store is unknown, never "unpaused"
+        return ("error", f"engine store unreadable ({type(error).__name__}: {str(error)[:120]})")
+
+
 # @beacon[
 #   id=oc-seal-status@pause_hold,
 #   slice_labels=opc-history,opc-engine,
 #   kind=ast,
-#   comment=Is Dan's pause holding this program, for a script about to act on it (the automatic seal's admission and its lock recheck, quick_evidence, the old-session sweep's judge_root, the daily run's full-program row; U03 2UPBBM §5.4)? A root whose note holds no pause block asks nothing (None); one that does asks Program Core fresh (meta.program(p, fresh=True), on a thread): in force → paused since Dec 5; ended or lifted → None; an answer it cannot give (unreadable, a record it cannot read, a block its read did not see) counts as in force. Never decides a pause from the note itself.,
+#   comment=Is Dan's pause holding this program, for a script about to act on it (the automatic seal's admission and its lock recheck, quick_evidence, the old-session sweep's judge_root, the daily run's full-program row; U03 2UPBBM §5.4)? The typed engine store decides first (ProgRecords.pause behind prog_meta['engine_typed_migrated_at']): a readable, migrated store with no pause row answers None and Program Core is never asked; an unreadable or unmigrated store fails closed; a typed pause row asks Program Core fresh (meta.program(p, fresh=True), on a thread): in force → paused since Dec 5; ended or lifted → None; an answer it cannot give counts as in force. Never decides a pause from the note.,
 # ]
 async def pause_hold(core: str, note: str | None) -> dict | None:
-    """→ None: the root's note holds no pause block (Program Core is not asked), or Program Core reads the pause ended
-    (unpaused, sealed, resumed or worked since); else ``{'since': epoch seconds or None, 'why': words}`` (``why``
-    begins 'paused'): a pause in force, or one Program Core cannot answer for, which counts as in force."""
-    from engine.meta import rules
-    if rules.pause_record(unescape(note)) is None:
+    """→ None: the typed engine store is readable, past the cutover gate and holds no pause row for this program
+    (Program Core is not asked), or Program Core reads the pause ended (unpaused, sealed, resumed or worked since);
+    else ``{'since': epoch seconds or None, 'why': words}`` (``why`` begins 'paused'): a pause in force, or one the
+    store or Program Core cannot answer for, which counts as in force. ``note`` is accepted for its callers and never
+    parsed for a pause."""
+    state, detail = await asyncio.to_thread(_typed_pause_probe, core)
+    if state == "absent":
         return None
+    if state in ("unmigrated", "error"):
+        return {'since': None, 'by': None, 'confirmed': False,
+                'why': 'paused as far as can be told: ' + str(detail)}
     from program_cards import since_day
     try:
         pause = (await program_core(core, fresh=True)).pause or {}
         why = (f"its pause block {pause['unknown']}" if 'unknown' in pause else   # rules' problem follows those words
-               'Program Core read no pause in a root that holds one')
+               'Program Core read no pause despite a typed pause row in SQLite')
     except Exception as error:  # noqa: BLE001 — no answer: the pause counts as in force (§5.4)
         pause, why = {}, f'Program Core could not answer ({type(error).__name__}: {str(error)[:120]})'
     if pause.get('in_force'):

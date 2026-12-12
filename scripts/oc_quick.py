@@ -590,12 +590,12 @@ def _birth_sensitivity(parent: str | None) -> str:
 #   id=oc-quick@seed_program_birth,
 #   slice_labels=opc-program-core,opc-room-api,
 #   kind=ast,
-#   comment=W6-Engine-Typed synchronous birth seed: writes the new root's durable meta_program_truth (kind, job/SkyView/Brief/Project Map pointers, sensitivity_class) and, once the root note exists, its typed policy authority prog_records(kind='program_config') resolved by policy.resolve_policy_docs — BEFORE any seat starts, so company_facing(root) and Room.policy are authoritative from birth; an unreadable engine is one warning on stderr, never a failed launch.,
+#   comment=W6-Engine-Typed synchronous birth seed: writes the new root's durable meta_program_truth (kind, root_id, job/SkyView/Brief/Project Map pointers, sensitivity_class) and, once the root note exists, its typed policy authority prog_records(kind='program_config') resolved by policy.resolve_policy_docs — BEFORE any seat starts, so company_facing(root) and Room.policy are authoritative from birth; an unreadable engine is one warning on stderr, never a failed launch.,
 # ]
 def seed_program_birth(program: str, *, kind: str | None = None, root_note: str | None = None,
                        job_ap: str | None = None, skyview_ap: str | None = None, brief_ap: str | None = None,
                        project_map_ap: str | None = None,
-                       sensitivity_class: str | None = None) -> None:
+                       sensitivity_class: str | None = None, root_id: str | None = None) -> None:
     """Seed this root's typed birth now (durable truth, and its policy once the note exists); never a Workflowy write."""
     try:
         from engine.meta import Meta, policy as meta_policy
@@ -617,7 +617,8 @@ def seed_program_birth(program: str, *, kind: str | None = None, root_note: str 
             fields = {key: value for key, value in (("kind", kind), ("sensitivity_class", sensitivity_class),
                                                     ("job_ap", job_ap), ("skyview_ap", skyview_ap),
                                                     ("brief_ap", brief_ap),
-                                                    ("project_map_ap", project_map_ap)) if value is not None}
+                                                    ("project_map_ap", project_map_ap),
+                                                    ("root_id", root_id)) if value is not None}
             Meta(store).set_program_meta(program, **fields)
         finally:
             store.close()
@@ -906,7 +907,7 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
     # ---- 3a. the typed birth truth, BEFORE any seat starts (company_facing(root) is authoritative from here)
     seed_program_birth(root, kind="full" if a.full else "quick", job_ap=job, skyview_ap=skyview,
                        brief_ap=a.brief_handle, project_map_ap=(map_handles[0] if map_handles else None),
-                       sensitivity_class=_birth_sensitivity(a.parent))
+                       sensitivity_class=_birth_sensitivity(a.parent), root_id=root_uuid)
 
     # ---- 3. the worker, before the Conductor (fork and fresh)
     worker_sid, record, state, worker_limit = None, None, "seeded", False
@@ -939,7 +940,7 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
                           **({"full": True, "brief": a.brief_handle, "launcher": launcher} if a.full else {}))
     asyncio.run(write_root(root, note, purpose=a.purpose, owed=a.owed, by=a.card_by, full=a.full))
     # The keeper's first pass is seconds away; the new root's policy is answerable from this moment on.
-    seed_program_birth(root, kind="full" if a.full else "quick", root_note=note)
+    seed_program_birth(root, kind="full" if a.full else "quick", root_note=note, root_id=root_uuid)
     if worker_limit:
         import oc_receipt
         rec.update(outcome="failed", bound=False, ignited=False,

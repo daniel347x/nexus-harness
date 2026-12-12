@@ -750,10 +750,12 @@ def put_program(tx, row: dict) -> None:
     durable = _durable_truth(tx, values.get("handle"))
     if durable is not None:
         for column in PROGRAM_TYPED_COLUMNS:
-            if durable.get(column) is not None:
-                values[column] = durable[column]
+            values[column] = ((durable.get(column) or "standard") if column == "sensitivity_class"
+                              else durable.get(column))
         if durable.get("kind") is not None:
             values["kind"] = durable["kind"]
+        if values.get("root_id") is None and durable.get("root_id") is not None:
+            values["root_id"] = durable["root_id"]
     values["sensitivity_class"] = values.get("sensitivity_class") or "standard"
     cols = ",".join(PROGRAM_WRITE_COLUMNS)
     updates = ",".join(f"{column}=excluded.{column}" for column in PROGRAM_WRITE_COLUMNS if column != "handle")

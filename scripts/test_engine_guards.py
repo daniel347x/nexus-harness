@@ -4540,8 +4540,7 @@ W6_QUICK_POLICY_HOMES = frozenset({
 W6_PAUSE_RECORD_HOMES = frozenset({
     "scripts/engine/meta/rules.py",          # the one definition
     "scripts/engine/meta/typed_migrate.py",  # the cutover's legacy read
-    "scripts/engine/meta/__init__.py",       # Program Core's own index read (the pause.changed fact)
-    "scripts/oc_records_check.py", "scripts/oc_seal_status.py",
+    "scripts/oc_records_check.py",           # the strict check / drift reader
 })
 W6_CONDUCTOR_PAGE_FILES = ("engine/switchboard/conductor_forks.py", "conductor_fork_return.py", "oc_seat.py")
 W6_ADMISSION_ARGV = ("--parent-seat", "--helper", "--model")
@@ -4903,6 +4902,14 @@ def test_w6_g9_quick_policy_and_pause_record_closed_allowlists(tmp_path):
     planted.write_text("def f(rules, note):\n    return rules.pause_record(note)\n", encoding="utf-8")
     assert w6_quick_policy_and_pause_record_allowlist(tmp_path) == [
         "scripts/engine/meta/planted.py:2 calls pause_record"]
+    # W6-Engine-Typed Guard #9: the two retired live pause readers are OUTSIDE the closed allowlist, so a
+    # `rules.pause_record` that creeps back into either one is reported.
+    for rel, path in (("scripts/engine/meta/__init__.py", meta / "__init__.py"),
+                      ("scripts/oc_seal_status.py", scripts / "oc_seal_status.py")):
+        path.write_text("def f(rules, note):\n    return rules.pause_record(note)\n", encoding="utf-8")
+        found = w6_quick_policy_and_pause_record_allowlist(tmp_path)
+        assert f"{rel}:2 calls pause_record" in found, found
+        path.unlink()
 
 
 def test_w6_g10_no_shadow_meta_columns(tmp_path):
