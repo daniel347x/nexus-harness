@@ -20,10 +20,9 @@ Each source is read once; one that cannot be read shows `unknown` with its reaso
   root      one cache-only node.scry (oc_seal_status.read_root): title, note, UUID and whether it is archived; the
             note's live registry rows, quick_state, seal pointer and policy.job (oc_seal_status.parse_root).
   seal      oc_seal_status.sealed_now: the seal index, else the note the root pointer names.
-  card      the root's 📇 Card child (cache-only), else the Library's local copy (program_cards).
+  card      typed Room.card and Dan-owned open Room.owed rows, never the Workflowy or JSON mirror.
   docket    the program's open formal decisions (Room.decisions, read-only, cache-free): its first decision is the
-            question a halted state names, ahead of the card's stale Dan: prose; an unreadable docket says unknown,
-            never the prose. No engine store at all (an offline run) leaves the card's prose as before.
+             question a halted state names, ahead of typed Owed; an unreadable docket says unknown.
   sessions  which sessions are the program's: Meta's members (program(p).members, from its index, as the Conductor
             below), each read from the NOW inventory, once for every program (oc_view_now.window_inventory: both
             backends, any age, one fast Claude host attempt). Workers are the members still there other than its
@@ -92,27 +91,28 @@ def normal_handle(handle: str) -> str:
 # ----------------------------------------------------------------------------- the reads
 
 async def read_card(wf, root: str, core: str | None) -> dict:
-    """{"parts", "source", "error"}: the root's 📇 Card child, cache-only; else the Library's local copy; else why not."""
-    from oc_common import cached_children, cached_note
-    from program_cards import ProgramCards, find_card, parse_note
-    why = None
+    """Typed Card display, Dan-owned Owed and report opening history from one strict reader; no mirror fallback."""
+    from engine.room import Room
+    from engine.prog.cards import CardsNotMigrated
+    from program_cards import room_data, room_items, typed_card
+    reader = None
     try:
-        _, children = await cached_children(wf, root)
-        found = find_card([{"id": c.get("uuid"), "name": c.get("name") or ""} for c in children], warn=lambda _: None)
-        if found is None:
+        reader = Room.open()
+        program = f"[ap:{core}]" if core else root
+        raw = room_data(reader.card(program), missing=True)
+        if raw is None:
             return {"parts": None, "source": "none", "error": None}
-        _, note = await cached_note(wf, found["id"])
-        return {"parts": parse_note(html.unescape(note)), "source": "workflowy", "error": None, "id": found["id"]}
-    except Exception as error:  # noqa: BLE001 — fall back to the local copy, and say so
-        why = crop(error, 160)
-    try:
-        local = ProgramCards().load(core) if core else None
-    except Exception as error:  # noqa: BLE001
-        local, why = None, f"{why}; the local copy: {crop(error, 120)}"
-    if local:
-        return {"parts": {k: local.get(k) for k in ("purpose", "result", "owed")}, "source": "local copy",
-                "error": why}
-    return {"parts": None, "source": "unknown", "error": why}
+        owed = room_items(reader.owed(program=program, state="open", actor="dan", limit=2**63 - 1))
+        reports = room_items(reader.reports(program=program, include_briefs=True, limit=2**63 - 1))
+        return {"parts": typed_card(raw, owed=owed, reports=reports), "source": "room",
+                "error": None, "id": raw.get("card_ap")}
+    except CardsNotMigrated:
+        raise
+    except Exception as error:  # noqa: BLE001 — unread truth is unknown, never a mirror read
+        return {"parts": None, "source": "unknown", "error": crop(error, 160)}
+    finally:
+        if reader is not None:
+            reader.store.close()
 
 
 def _tenure_row(item: dict) -> dict:
@@ -454,29 +454,30 @@ def workers_of(look: dict, window, sessions: list[dict], rooms: Rooms, *, limit:
 #   id=oc-engage@owed_question,
 #   slice_labels=opc-cards-reports,opc-engage,
 #   kind=ast,
-#   comment=Return a program's waiting question from its first open formal Room decision, falling back to stripping ^Dan: prose from card Owed items.,
+#   comment=Return the first open formal Room decision ahead of open typed Owed items containing Dan; labels and prose never supply ownership or question extraction.,
 # ]
 def owed_question(card: dict | None, *, decisions: list[dict] | None = None) -> str | None:
-    """The one question the program waits on: its first open formal decision, else the card's `Dan:` prose.
-
-    ``decisions`` is the program's open docket (``Room.decisions(open_only=True)``): a formal question is answered
-    from the facts, ahead of any prose on the card. An empty list is a genuinely empty docket, so the prose stands;
-    ``None`` (no docket read at all) keeps the legacy prose answer.
-    """
+    """The first formal decision, otherwise the text of a Dan-owned open typed item."""
     if decisions:
         first = decisions[0]
         summary = first.get("summary") or first.get("body_summary")
         detail = f" · {crop(str(summary), 160)}" if summary else ""
         return f"{first.get('id')} · decider {first.get('decider')}{detail}"
     for item in ((card or {}).get("owed") or {}).get("items") or []:
-        if str(item).startswith("Dan:"):
-            return re.sub(r"^Dan:\s*(?:answer\s*[—-]\s*)?", "", str(item)).strip() or None
+        if isinstance(item, dict) and item.get("state") == "open" and "dan" in (item.get("owners") or ()):
+            return item.get("text") or None
     return None
 
 
+# @beacon[
+#   id=oc-engage@state_of,
+#   slice_labels=opc-engage,opc-cards-reports,
+#   kind=ast,
+#   comment=Keep existing archived sealed quick-state and Conductor status precedence while presenting waiting questions only from formal decisions or Dan-owned open typed Owed; an absent item never authorizes a root-prose question fallback.,
+# ]
 def state_of(look: dict, conductor: dict, *, decisions: list[dict] | None = None,
-             decisions_error: str | None = None) -> dict:
-    """{"word": running | waiting | done | sealed | archived | unknown, "text"} ([ap:NO3P6I] §2.8's state line)."""
+              decisions_error: str | None = None) -> dict:
+    """Existing state words with formal or typed Owed questions, never a root-prose fallback."""
     seal, card = look["seal"], (look.get("card") or {}).get("parts") or {}
     if look["archived"]:
         return {"word": "archived", "text": "archived" + (" · sealed" if seal["state"] == "sealed" else "")}
@@ -486,6 +487,8 @@ def state_of(look: dict, conductor: dict, *, decisions: list[dict] | None = None
         # An unread docket is not an empty one: say so, never fall back to prose that may be stale.
         return {"word": "unknown", "question": None, "decisions_error": decisions_error,
                 "text": f"unknown (the formal docket could not be read: {decisions_error})"}
+    if (look.get("card") or {}).get("error"):
+        return {"word": "unknown", "text": f'unknown (the typed card could not be read: {look["card"]["error"]})'}
     busy = conductor["status"] in ("mid-turn", "background")
     is_live = conductor.get("live") if isinstance(conductor.get("live"), bool) else (conductor["status"] in LIVE)
     stopped = "" if is_live else " · no live Conductor"
@@ -495,10 +498,7 @@ def state_of(look: dict, conductor: dict, *, decisions: list[dict] | None = None
     word = None
     if look["kind"] == "quick" and quick.get("state"):
         word = {"halted": "waiting", "done": "done", "running": "running", "seeded": "running"}.get(quick["state"])
-        if decisions:
-            question = owed_question(card, decisions=decisions)
-        else:
-            question = quick.get("question") or owed_question(card, decisions=decisions)
+        question = owed_question(card, decisions=decisions)
     else:
         word = {"halted": "waiting", "done": "done"}.get(result, "running")
         question = owed_question(card, decisions=decisions)
@@ -702,11 +702,11 @@ def _open_decisions(look: dict, window) -> tuple[list[dict] | None, str | None]:
 #   id=oc-engage@build_card,
 #   slice_labels=opc-engage,opc-addressing,opc-room-api,opc-cards-reports,
 #   kind=ast,
-#   comment=Build the existing engagement card from a Workflowy look, fully paged Room program evidence, exact-ID NOW metadata and the program's open formal docket (Room.decisions read-only, ahead of card prose; the leading decision carries its linked Desk card's question as summary; an unread docket is unknown, never prose). Preserve legacy ProgramView callers, context readings, worker projections, the exact 17-key card, state and open moves.,
+#   comment=Build engagement from the typed Room Card and Dan-owned Owed look plus paged program evidence NOW metadata and formal decisions; decisions keep precedence and existing state moves and worker context rules stay unchanged, with no Card mirror fallback.,
 # ]
 def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: str | None = None,
                questions=None, view=None, view_error: str | None = None, all_workers: bool = False) -> dict:
-    """The card for one resolved look (read_program) → the --json object; `questions(uuid)` → slim records; `view` is
+    """The typed Card look from read_program → the --json object; `questions(uuid)` → slim records; `view` is
     a paged Room envelope or legacy ProgramView (None, with `view_error`, when unavailable)."""
     from oc_view_research import company_facing
     rooms = rooms or Rooms()
@@ -754,8 +754,9 @@ def part_line(name: str, part: dict | None) -> str:
     stamp = datetime.fromtimestamp(part["at"], EASTERN).strftime("%Y-%m-%d %H:%M") if part.get("at") else "?"
     head = f"  {name} · {stamp} · {part.get('by') or '?'}" + (f" · {part['state']}" if part.get("state") else "")
     if name == "Owed":
+        from program_cards import owed_line
         items = part.get("items") or []
-        return f"{head}: " + ("none" if not items else " | ".join(crop(i, 300) for i in items))
+        return f"{head}: " + ("none" if not items else " | ".join(crop(owed_line(i), 300) for i in items))
     return f"{head}: {crop(part.get('text'), 1400)}"
 
 

@@ -71,8 +71,6 @@ SLOT_UTC_HOUR = 19
 SESSION_DOCK = re.compile(r"Manager-Session-(\d+)(?:-([a-z]))?(?=$|\s+[—–·-]\s)")   # a sub-session may carry a topic
 CHECKPOINT = re.compile(r"🔖\s*curated\s*·\s*(\d{4}-\d{2}-\d{2})")
 RECORD_LINE = re.compile(r"^\s*(?:[-*+]\s+)?(?:\*\*)?\s*🧵")
-SEAL_ONLY = re.compile(r"^\W*(?:dan\s*[:—–-]\s*)?(?:please\s+)?(?:the\s+)?seal(?:\s+it)?"
-                       r"(?:\s*[,—–-]?\s*(?:in|from)\s+the\s+(?:manager\s+)?app)?(?:\s*\([^()]*\))?\W*$", re.I)
 TETHER = re.compile(r"\btether\s+(\[ap:[A-Z0-9]{6}\]|`?[a-f0-9]{8}`?)", re.I)
 UUID_HEX = re.compile(r"(?<![\w-])[a-f0-9]{8}(?:-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?(?![\w-])")
 AP_TOKEN = re.compile(r"\[ap:([A-Z0-9]{6})\]")
@@ -293,16 +291,6 @@ def cited_lines(note):
     return out
 
 
-# @beacon[
-#   id=oc-carry-forward@seal_only,
-#   slice_labels=opc-cards-reports,opc-archive,
-#   kind=ast,
-#   comment=Match an Owed prose string against SEAL_ONLY regex so carry_forward distinguishes seal-only obligations from archival blockers.,
-# ]
-def seal_only(item):
-    return bool(SEAL_ONLY.match(str(item or "").strip()))
-
-
 def keep_targets(block, root_id):
     """The live ConductorState's keep_writable handles (MasterSpec §9.2: the root's program_interface.state pointer,
     else the one root child titled `⚙️ ConductorState ·`; never another page) → (ids, problem or None)."""
@@ -332,7 +320,7 @@ def keep_targets(block, root_id):
 #   id=oc-carry-forward@Planner,
 #   slice_labels=opc-basic,opc-cards-reports,
 #   kind=ast,
-#   comment=The carry_forward plan from one witness export: roots by #prog-root, program_interface or a known core; forward when not Finished, owing anything but the seal, Keep-marked, a quick follow-up owed, a session possibly live, Residue (outside 🧵 record lines) pointing at or into it, or unjudgeable; pages Residue cites, Board-named tethers, keep-list targets and the newest checkpoint follow; everything else archives (Board-followed marked).,
+#   comment=Plan carry_forward from one witness export while selecting Dan-owned open non-seal Owed blockers through Room; preserve independent Keep pause seal follow-up liveness Residue Board and checkpoint policies.,
 # ]
 class Planner:
     """Judge every root and page of the block; the result is one plan dictionary (also the receipt's core)."""
@@ -390,10 +378,16 @@ class Planner:
         if word != status.FINISHED:
             return "forward", [f"not Finished: {word}"]
         reasons = []
-        owed = ((card or {}).get("owed") or {}).get("items") or []
-        others = [item for item in owed if not seal_only(item)]
-        if others:
-            reasons.append("owes Dan: " + "; ".join(str(i) for i in others))
+        from engine.room import Room
+        from program_cards import room_items
+        reader = Room.open()
+        try:
+            owed = room_items(reader.owed(program=f"[ap:{core}]", state="open", actor="dan",
+                                          exclude_action_kinds=("seal_only",), limit=2**63 - 1))
+        finally:
+            reader.store.close()
+        if owed:
+            reasons.append("owes Dan: " + "; ".join(i["text"] for i in owed))
         if (self.marks.get(f"program:{core}") or {}).get("mark") == "keep":
             reasons.append("a Keep mark")
         quick = sealed.done_quick(note)
@@ -411,8 +405,7 @@ class Planner:
             blockers = await self.live_check(core, note)
             if blockers:
                 return "forward", ["a session may be live: " + "; ".join(blockers)]
-        done = "only its seal is owed" if owed else "nothing owed"
-        return "archive", [f"Finished: done, {done}; its sessions are quiet"]
+        return "archive", ["Finished: done, no open Dan obligations beyond sealing; its sessions are quiet"]
 
     async def plan(self):
         block = self.block
@@ -1045,7 +1038,7 @@ def _room_marks():
 #   id=oc-carry-forward@carry,
 #   slice_labels=opc-basic,opc-archive,opc-cards-reports,
 #   kind=ast,
-#   comment=One carry_forward run: preconditions (--to is the current primary's Dock, --from holds only older session Docks under Manager Sessions and no protected node; with --apply the daily's slot window, Seal all, the cut lock and a recent unchanged dry run), one witness export of the block, the plan (Planner) with its red flags (red_flags: large programs moving forward that the daily is not slimming, printed first), then with --apply the moves into one container and the verified archive; one receipt per run. The plan's active stars and Keeps come only from Room.marks and fail closed pre-migration.,
+#   comment=Carry forward with the existing preconditions witness plan moves and verified archive; typed Cards and Dan-owned non-seal Owed blockers come from Room without prose fallback, preserving W7 primary Dock live blockers and export handling unchanged.,
 # ]
 async def carry(args, wf, started, report, out=print):
     """The whole run, filling `report` as it goes (so a stop keeps every confirmed move); raises Stop for a plain
