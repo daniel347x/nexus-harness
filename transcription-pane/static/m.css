@@ -39,7 +39,7 @@ button:disabled { opacity: .5; cursor: default; }
 #m-page { max-width: 900px; margin: auto; padding: 0 var(--m-page-right) max(12px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
 #m-app { height: 100vh; height: 100svh; min-height: 460px; display: flex; flex-direction: column; gap: 8px;
   padding: max(8px, env(safe-area-inset-top)) 0 max(8px, env(safe-area-inset-bottom)); }
-#m-chat-view, #m-programs, #m-running, #m-context, #m-glimpse, #m-starred { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+#m-chat-view, #m-programs, #m-running, #m-context, #m-glimpse { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 /* Primary views: a switch whose buttons share the row but never shrink below a thumb's width;
    past three or four they slide sideways instead of squeezing. The ☀ glare switch sits at the row's end. */
 #m-top { display: flex; flex-direction: column; gap: 6px; }
@@ -49,12 +49,10 @@ button:disabled { opacity: .5; cursor: default; }
 #m-views::-webkit-scrollbar { display: none; }
 #m-views button { flex: 1 0 96px; scroll-snap-align: start; padding: 5px 8px; font-size: 15px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); white-space: nowrap; }
 #m-views button[aria-pressed="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
-#m-views #m-view-starred { flex: 0 0 48px; padding-inline: 0; font-size: 18px; line-height: 1; color: #ffd75e; }
-/* Six phone views use two rows rather than squeezed labels or sideways navigation. Wider screens keep the old row. */
+/* Five phone views use two rows on narrow screens rather than squeezed labels or sideways navigation. Wider screens keep the old row. */
 @media (max-width: 440px) {
   #m-views { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow-x: hidden; }
   #m-views button { min-width: 0; padding: 5px 4px; }
-  #m-views #m-view-starred { padding-inline: 0; }
   #m-glare, #m-help { align-self: center; min-height: 44px; }
 }
 /* Outdoor glare mode (glare.js, glare.css): one tap, on every view; lit, it is the sun itself. */
@@ -196,18 +194,21 @@ button:disabled { opacity: .5; cursor: default; }
 .running-tool-name,.running-tool-time { color:var(--running-text); }
 .running-tool-time { text-align:right; font-variant-numeric:tabular-nums; }
 .running-tool-preview { grid-column:1/-1; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--dim); max-height:3.9em; overflow:auto; }
-#m-conversation { flex: 1 1 0; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
-  padding: 8px 8px 2px; border: 1px solid var(--line); border-radius: 10px; background: #12161e; }
-/* The Rounds pill is always on screen (m.js offerLatest): grey "Rounds" while nothing is new, lit below when something
-   is; the yellow notes badge sits left of it while the conversation has noted entries (outlined in the notes' yellow,
-   never filled, so it never reads as the amber of new rows). The conversation ends in room for them, so at the newest
-   message they cover nothing. */
-#m-pills { position: absolute; right: 12px; bottom: 10px; display: flex; align-items: center; gap: 8px; pointer-events: none; }
+#m-conversation { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+  border: 1px solid var(--line); border-radius: 10px; background: #12161e; touch-action: manipulation; }
+#m-messages { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+#m-messages .v2-turns-viewport { overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: manipulation; }
+#m-messages .v2-turns-list { padding-bottom: 54px; }
+.v2-boot-unavail { margin: 10px; padding: 10px 12px; border: 1px solid #6b5328; border-radius: 8px; background: #2b2316; color: #f3d59c; font-size: 13px; line-height: 1.45; }
+.v2-phone-tool-details { border-top: 1px solid var(--v2-tool-border, #384a68); background: #121722; }
+.v2-phone-tool-details > summary { padding: 4px 8px; font-size: 11.5px; color: var(--v2-dim, var(--dim)); cursor: pointer; user-select: none; }
+.v2-phone-tool-details .v2-tool-detail { border-top: 1px solid var(--v2-line, var(--line)); }
+/* The Rounds pill is always on screen: grey "Rounds" while nothing is new, lit below when unread rounds exist. */
+#m-pills { position: absolute; right: 12px; bottom: 10px; z-index: 4; display: flex; align-items: center; gap: 8px; pointer-events: none; }
 :is(#m-latest, #m-notes) { pointer-events: auto; padding: 8px 15px; font-size: 15px; font-weight: 600; border-radius: 999px; white-space: nowrap; box-shadow: 0 2px 10px rgba(0,0,0,.45); }
 #m-latest { background: #2a313d; border-color: #6b778b; color: #d3dae5; }
 #m-notes { background: #3a3218; border-color: #ffd75e; color: #ffe3a3; }
 :is(#m-latest, #m-notes)[hidden] { display: none; }
-#m-messages::after { content: ''; display: block; height: 50px; }
 /* The maximized text box's own rounds pill (m.js offerLatest), the conversation not on screen there: the same rounds
    counted without layout ("2 new", ⋯ while one is under way, grey Rounds otherwise), over the editor's top right corner
    beside the thumb margin. */
@@ -232,10 +233,9 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 .m-user, .m-final, .m-mid { padding: 5px 10px 7px; border-left: 4px solid; border-radius: 0 8px 8px 0; }
 .m-user { margin-top: 14px; background: var(--you-bg); border-left-color: var(--you-accent); box-shadow: inset 0 0 0 1px var(--you-border); }
 /* The same Desk presentation as the desktop; the unread round ring remains its existing red. */
-.m-user:has(> .m-prose[data-rendering="desk"]), #m-rounds-list [data-desk="true"] {
+.m-user:has(> .m-prose[data-rendering="desk"]) {
   --you-bg: var(--desk-bg); --you-accent: var(--desk-accent); --you-border: var(--desk-border); --you-label: var(--desk-label);
 }
-:is(#m-stars,#m-starred) .opc-stars-item[data-desk="true"] { background: var(--desk-bg); border-left-color: var(--desk-accent); }
 .m-final { background: var(--message-bg, var(--final-bg)); border-left-color: var(--message-accent, var(--final-accent)); box-shadow: inset 0 0 0 1px var(--message-border, var(--final-border)); }
 .m-mid { background: var(--message-bg, var(--mid-bg)); border-left-width: 3px; border-left-color: var(--message-accent, var(--mid-accent)); }
 /* Existing marks, projected by paintRead; same palette as sessions.css. Read stays saturated and active.
@@ -671,10 +671,10 @@ body.m-program-cards #m-programs-frame { border:0; border-radius:0; }
    reusing its mounted DOM; the same button restores the combined view. */
 body.m-maximized { overflow: hidden; }
 body.m-maximized #m-top, body.m-maximized #m-extras { display: none; }
-/* Maximized Chat, Programs, ★ Starred and View's image lightbox cover the composer (View's own maximize keeps it, below); the text
+/* Maximized Chat, Programs and View's image lightbox cover the composer (View's own maximize keeps it, below); the text
    box's own maximize works from every view. */
 body[data-maximized="draft"] #m-chat, body.m-maximized:not([data-maximized="draft"]) #m-composer { display: none; }
-#m-chat.m-maximized-panel, #m-composer.m-maximized-panel, #m-programs.m-maximized-panel, #m-glimpse.m-maximized-panel, #m-starred.m-maximized-panel {
+#m-chat.m-maximized-panel, #m-composer.m-maximized-panel, #m-programs.m-maximized-panel, #m-glimpse.m-maximized-panel {
   position: fixed; z-index: 10; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh);
   padding: max(8px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
   min-height: 0; background: #151922; }
@@ -749,7 +749,7 @@ body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-pa
 body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-draft { padding-right: var(--m-slot); }
 body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-thumb { display: none; }
 body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-kbd-hide { display: grid; }
-body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) :is(#m-programs, #m-glimpse, #m-context, #m-starred) {
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) :is(#m-programs, #m-glimpse, #m-context) {
   flex: none; height: calc(var(--m-viewport-height, 100svh) - var(--m-composer-block, 0px)); }
 body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-programs > .m-bar { display: none; }
 /* A deliberate diagnostics snapshot, outside the refreshing composer and its hidden setup panels. */
@@ -833,237 +833,15 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds { position: fixed; z-index: 35; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh);
   display: flex; flex-direction: column; justify-content: flex-end; touch-action: none; }
 #m-rounds-backdrop { position: absolute; inset: 0; background: rgba(5,8,14,.62); }
-#m-rounds-panel { position: relative; width: 100%; max-width: 560px; max-height: 88%; margin: 0 auto; display: flex; flex-direction: column; gap: 8px;
-  padding: 12px max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+#m-rounds-panel { position: relative; width: 100%; max-width: 600px; height: 82%; max-height: 88%; margin: 0 auto; display: flex; flex-direction: column; gap: 6px;
+  padding: 10px max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
   border: 1px solid var(--control-border); border-bottom: 0; border-radius: 16px 16px 0 0; background: #1d2431; box-shadow: 0 -10px 30px rgba(0,0,0,.5); }
-.m-rounds-head { flex: none; display: flex; align-items: flex-start; gap: 10px; }
+.m-rounds-head { flex: none; display: flex; align-items: center; gap: 10px; }
 .m-rounds-head > div { flex: 1; min-width: 0; }
 #m-rounds-title { margin: 0; font-size: 17px; font-weight: 650; }
-#m-rounds-summary { display: block; font-size: 13px; color: var(--dim); }
-/* Red while any round is unseen, and then a tap target: it brings the first unseen round into the list's view. */
-#m-rounds-summary[data-unseen="true"] { color: #ff9a92; font-weight: 650; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
 #m-rounds-close { flex: none; padding: 7px 14px; font-size: 15px; }
-#m-rounds-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px;
-  overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
-/* A row: [read dot] [the jump] [☆], and under the jump its item's note (and under the ☆ its 📝), placed in a grid so the
-   note and the 📝 coming and going never move the dot, the jump or the ☆ sideways. */
-#m-rounds-list > li { flex: none; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
-#m-rounds-list > li > .round-read { grid-column: 1; grid-row: 1 / span 2; margin-right: 4px; }
-#m-rounds-list > li > .round-jump { grid-column: 2; grid-row: 1; }
-#m-rounds-list > li > .round-star { grid-column: 3; grid-row: 1; margin-left: 4px; }
-#m-rounds-list > li > .round-note-fold { grid-column: 2 / span 2; grid-row: 2; margin: 3px 0 1px 8px; }
-#m-rounds-list > li > .round-note-add { grid-column: 3; grid-row: 2; margin: 2px 0 0 4px; min-height: 34px; padding: 0; font-size: 17px; border: 0; border-radius: 10px; background: #151a24; }
-/* The row's ⋯ (item-stars.js itemMenu: the ★ list's own entry menu for its item), over the jump's top right: a sibling,
-   never inside it (a press on it is never the row's hold or jump), in the room its head keeps (padding-right), so the
-   preview, the dot and the ☆ never move; 40 × 28 px, the head's line tall, over no preview text. */
-#m-rounds-list > li > .round-more { grid-column: 2; grid-row: 1; justify-self: end; align-self: start; z-index: 1; width: 40px; height: 28px; margin: 0; padding: 2px 0 0;
-  border: 0; border-radius: 0 10px 0 10px; background: transparent; color: var(--dim); font-size: 20px; line-height: 1; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
-#m-rounds-list > li > .round-more:is(:active, [aria-expanded="true"]) { background: rgba(255,255,255,.1); color: #e4e8ef; }
-/* A press-and-hold on a row (seen-latest.js wireHold) turns off text selection and the iOS callout on it for that press only. */
-#m-rounds-list .round-jump[data-round-press] { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
-/* Your message's row sits close above the reply row of its round. */
-#m-rounds-list > li[data-wake="you"] + li { margin-top: -3px; }
-#m-rounds-list .round-jump { display: block; flex: 1 1 0; min-width: 0; width: 100%; min-height: 48px; padding: 7px 10px 8px; text-align: left; font-size: 15px;
-  border: 0; border-left: 4px solid var(--line); border-radius: 0 10px 10px 0; background: #151a24; }
-#m-rounds-list .round-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding-right: 30px; }
-#m-rounds-list .round-wake { flex: 1; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#m-rounds-list .round-meta { flex: none; font-size: 12.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
-/* A row's preview (seen-latest.js fill): a short message whole (six lines at most), else its first three lines, a very
-   small ⋯ row and its last three (the end box bottom-aligned, so what does not fit is cut at its top). The line keeps
-   the width it has when the document's classic scrollbar is not taking space (paintRounds pins --round-bar and
-   --round-line-cap on the phone list only), so that scrollbar coming or going does not add or drop a line. Unset, the
-   width is the column's own: a real phone's overlay scrollbar takes none, and nothing is pinned. */
-#m-rounds-list .round-text { display: block; margin-top: 2px; font-size: 14px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; white-space: pre-line; }
-#m-rounds-list .round-line { display: block; max-height: calc(6 * 1.35em); overflow: hidden;
-  width: calc(100% + var(--round-bar, 0px)); max-width: var(--round-line-cap, none); }
-#m-rounds-list .round-text:is([data-clip="split"], [data-clip="open"]) .round-line { max-height: calc(3 * 1.35em); }
-#m-rounds-list .round-gap { display: none; height: 10px; font-size: 13px; line-height: 8px; color: var(--faint); }
-#m-rounds-list .round-text:is([data-clip="split"], [data-clip="open"]) .round-gap { display: block; }
-#m-rounds-list .round-end { display: none; max-height: calc(3 * 1.35em); overflow: hidden; flex-direction: column; justify-content: flex-end; }
-#m-rounds-list .round-text[data-clip="split"] .round-end { display: flex; }
-/* An UNREAD round (seen-latest.js paintRounds; Dan's own marks) must stand out at arm's length and never read as an
-   answer's faint red: its reply row a full red ring and a deep red ground (the first unread: a thicker, brighter ring);
-   each of your messages in it keeps its green but wears the same ring, so the round reads as one. Its ● is the read dot. */
-#m-rounds-list :is([data-state="unread"], [data-state="first"]) .round-jump { border-left-color: var(--final-accent); background: rgba(255,107,97,.24);
-  box-shadow: inset 0 0 0 2px var(--final-accent); }
-#m-rounds-list :is([data-state="unread"], [data-state="first"]) .round-text { color: #f4f6fa; }
-#m-rounds-list [data-state="first"] .round-jump { box-shadow: inset 0 0 0 3px #ff8f87; background: rgba(255,107,97,.3); }
-#m-rounds-list [data-state="live"] .round-jump { border-left-color: var(--running-border); background: var(--running-bg); }
-#m-rounds-list [data-wake="you"] .round-jump { border-left-color: var(--you-accent); background: var(--you-bg); box-shadow: inset 0 0 0 1px var(--you-border); }
-#m-rounds-list [data-wake="you"][data-unread] .round-jump { box-shadow: inset 0 0 0 2px var(--final-accent); }
-#m-rounds-list [data-wake="you"][data-unread="first"] .round-jump { box-shadow: inset 0 0 0 3px #ff8f87; }
-/* The same four message states, starting from this list's own stronger unread red. Its rings and dots stay unchanged. */
-#m-rounds-list [data-message-read="true"] .round-jump { background: #362127; border-left-color: #d6534b; }
-#m-rounds-list [data-message-starred] .round-jump { background: linear-gradient(105deg,#432532,#36263f 56%,#2c2747); border-left-color: #c494f5; }
-#m-rounds-list [data-message-starred][data-message-read="false"] .round-jump { background: linear-gradient(105deg,#62303b,#4d2b42 56%,#392b52); border-left-color: #ff718d; }
-#m-rounds-list [data-message-starred][data-state="first"] .round-jump { background: linear-gradient(105deg,#6b343d,#532d45 56%,#392b52); }
-/* The read dot (seen-latest.js toggleRead): a 36 px gutter before the row, the row's full height (a thumb-sized target
-   for a three-to-six-line row), its dot on the first line; ● red while unread, ○ dim while read; rows without one keep
-   the gutter empty, so every row stays aligned. */
-#m-rounds-list .round-read { flex: none; width: 36px; padding: 9px 0 0; font-size: 20px; line-height: 1.2; text-align: center; border: 0; border-radius: 10px;
-  background: none; color: var(--faint); -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
-#m-rounds-list button.round-read[aria-pressed="false"] { color: var(--final-accent); }
-#m-rounds-list button.round-read:active { background: #151a24; }
-/* The round last jumped to (page memory): a thin accent edge, ↩ before its time. */
-#m-rounds-list [data-opened="true"] .round-jump { outline: 2px solid #91baff; outline-offset: -2px; }
-#m-rounds-list [data-wake="you"] .round-wake { color: var(--you-label); }
-#m-rounds-list .round-jump:active { filter: brightness(1.25); }
-/* A row's ☆ (seen-latest.js toggleStar, opcItemStars): its own item's, beside its button, thumb-sized; gold once starred. */
-#m-rounds-list .round-star { flex: none; width: 44px; padding: 0; font-size: 21px; border: 0; border-radius: 10px; background: #151a24; color: var(--dim); }
-#m-rounds-list .round-star[aria-pressed="true"], #m-rounds-starred[aria-pressed="true"] { color: #ffd75e; }
-#m-rounds-starred { flex: none; padding: 7px 12px; font-size: 15px; }
-#m-rounds-desk, #m-rounds-noted { flex: none; padding: 7px 10px; font-size: 15px; }
-#m-rounds-desk[aria-pressed="true"] { color: var(--desk-accent); border-color: var(--desk-border); }
-#m-rounds-noted[aria-pressed="true"] { color: #ffd75e; }
-#m-rounds-list > li > .round-desk-links { grid-column: 2; grid-row: 1; justify-self: end; align-self: end; z-index: 1; display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 2px 8px 5px; color: #b8d7ff; font-size: 13px; }
-#m-rounds-list > li[data-desk="true"] > .round-jump { padding-bottom: 28px; }
-.opc-stars-desk-links { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 4px 0; color: #b8d7ff; }
-.opc-stars-desk-filter[aria-pressed="true"] { color: var(--desk-accent); border-color: var(--desk-border); }
-#m-rounds-empty { margin: 2px; font-size: 14px; color: var(--dim); }
-#m-rounds-panel .round-note-actions button { min-height: 36px; padding: 4px 8px; font-size: 14px; }
-#m-rounds-list .round-note-fold, #m-starred .opc-stars-note-fold { font-size: 14px; line-height: 1.4; }
-.m-rounds-foot { flex: none; display: flex; gap: 8px; }
-.m-rounds-foot button { flex: 1 1 0; min-width: 0; height: 46px; font-size: 15.5px; font-weight: 650; border-radius: 12px; }
-.m-rounds-foot button[hidden] { display: none; }
-/* Mark all read's Undo (seen-latest.js armUndoRow): an inline control beside the button in the sheet's own foot, about 10 s; the sheet stays open for it. */
-.m-rounds-foot .rounds-undo-row { flex: none; display: inline-flex; align-items: center; gap: 10px; padding: 3px 6px 3px 14px; border: 1px solid #3a4558; border-radius: 12px; background: #1b212c; color: #e8ecf3; font-size: 15px; }
-.m-rounds-foot .rounds-undo-row button { flex: none; min-width: 76px; height: 38px; font-size: 15.5px; font-weight: 650; border-radius: 10px; border-color: #91baff; background: #283d5b; }
-#m-rounds-latest { border-color: #91baff; background: #283d5b; }
-/* A turn jumped to (phoneShowTurn: the rounds sheet, View's conversation-turn root, the ★ list): a short flash that keeps the
-   row's own colour. A role row brightens in its own hue (more of the same colour: an answer stays red, Dan's message green)
-   with a ring in its light label colour; a tool bar brightens its own blue. No 100% keyframe, so each pass eases down into
-   the row's own background, border and corners. Literal colours: WebKit (Chrome on iOS) resolves var() in @keyframes unreliably. */
-@keyframes m-turn-flash { 0%, 40% { box-shadow: inset 0 0 0 2px #9ac3ff; background-color: rgba(154,195,255,.16); } }
-@keyframes m-you-flash { 0%, 40% { box-shadow: inset 0 0 0 2px #7ee2a6; background-color: rgba(63,207,122,.3); } }
-@keyframes m-final-flash { 0%, 40% { box-shadow: inset 0 0 0 2px #ff9a92; background-color: rgba(255,107,97,.3); } }
-@keyframes m-mid-flash { 0%, 40% { box-shadow: inset 0 0 0 2px #d9a27c; background-color: #493632; } }
-@keyframes m-tool-flash { 0%, 40% { box-shadow: inset 0 0 0 2px #9ac3ff; background-color: #394456; } }
-@keyframes m-running-flash { 0%, 40% { box-shadow: inset 0 0 0 2px #e9c479; background-color: rgba(233,196,121,.34); } }
-.m-row.m-flash, .m-tool.m-flash { animation: m-turn-flash 1.2s ease-out 2; }
-.m-row.m-flash:not(.m-user, .m-final, .m-mid) { border-radius: 10px; }
-.m-user.m-flash { animation-name: m-you-flash; } .m-final.m-flash { animation-name: m-final-flash; } .m-mid.m-flash { animation-name: m-mid-flash; }
-.m-tool.m-flash { animation-name: m-tool-flash; } .m-tool.running.m-flash { animation-name: m-running-flash; }
-/* ★ Starred (⋯, or Programs' global ⋯): the shared list as a full-screen sheet over every view (m.js phoneStarred). */
-#m-stars { position: fixed; z-index: 45; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh); display: flex; flex-direction: column; background: #151922;
-  padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
-:is(#m-stars, #m-starred) .opc-stars-panel { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
-:is(#m-stars, #m-starred) .opc-stars-top { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-:is(#m-stars, #m-starred) .opc-stars-title { font-size: 17px; font-weight: 650; }
-:is(#m-stars, #m-starred) .opc-stars-count { flex: 1; min-width: 0; font-size: 13px; color: var(--dim); }
-#m-starred .opc-stars-top .m-max { width: 38px; height: 34px; }
-#m-starred .opc-stars-scopes { flex: 1 1 100%; display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #1b212c; }
-#m-starred .opc-stars-kinds { flex: 1 1 auto; display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #1b212c; }
-#m-starred .opc-stars-kinds button { flex: 1 0 auto; min-height: 40px; padding: 5px 8px; font-size: 14.5px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); }
-#m-starred .opc-stars-kinds button[aria-pressed="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
-#m-starred .opc-stars-filter { flex: 1 1 120px; width: auto; min-height: 46px; }
-#m-starred .opc-stars-sort { flex: 0 1 auto; width: auto; max-width: 100%; min-height: 40px; font-size: 13px; padding: 5px; }
-#m-starred .opc-stars-scopes button { flex: 1 1 0; min-width: 0; min-height: 40px; padding: 5px 4px; font-size: 14.5px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); }
-#m-starred .opc-stars-scopes button[aria-checked="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
-/* This conversation names it on a very small second line (item-stars.js paintHere), within its own third of the switch:
-   the name's start gives way with an ellipsis, its last characters never do, so 248 never reads as 251. */
-#m-starred .opc-stars-scopes .opc-stars-scope-here { padding-block: 3px; line-height: 1.15; }
-#m-starred .opc-stars-scope-label { display: block; font-size: 13px; }
-#m-starred .opc-stars-scope-name { display: flex; justify-content: center; width: 0; min-width: 100%; margin-top: 1px; font-size: 10.5px; font-weight: 400; color: var(--dim); }
-#m-starred .opc-stars-scope-name[hidden] { display: none; }
-#m-starred .opc-stars-scopes button[aria-checked="true"] .opc-stars-scope-name { color: #c9d3e2; }
-#m-starred .opc-stars-scope-name-head { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
-#m-starred .opc-stars-scope-name-tail { flex: none; white-space: pre; }
-:is(#m-stars, #m-starred) .opc-stars-items { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0 0 40px; list-style: none; display: flex; flex-direction: column; gap: 8px;
-  overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; overflow-anchor: none; } /* paintList owns the reading anchor. */
-:is(#m-stars, #m-starred) .opc-stars-item { flex: none; padding: 8px 10px 10px; border: 1px solid var(--line); border-left: 4px solid #ffd75e; border-radius: 0 10px 10px 0; background: #1b212c; }
-:is(#m-stars, #m-starred) .opc-stars-item[data-unstarred="true"] { border-left-color: var(--line); opacity: .72; }
-:is(#m-stars, #m-starred) .opc-stars-head { display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 0; text-align: left; border: 0; background: transparent; }
-/* Show is a sibling, not a button nested in the head; subgrid keeps excerpt/place full-width underneath. */
-:is(#m-stars, #m-starred) .opc-stars-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 6px; }
-:is(#m-stars, #m-starred) .opc-stars-heading > .opc-stars-head { grid-area: 1 / 1 / 4 / 3; display: grid; grid-template-columns: subgrid; grid-template-rows: subgrid; min-width: 0; }
-:is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-line { grid-area: 1 / 1; align-self: center; gap: 4px; }
-:is(#m-stars, #m-starred) .opc-stars-heading :is(.opc-stars-excerpt, .opc-stars-where) { grid-column: 1 / -1; }
-:is(#m-stars, #m-starred) .opc-stars-heading > .opc-stars-show { grid-area: 1 / 2; align-self: center; z-index: 1; min-height: 44px; padding-inline: 6px; white-space: nowrap; }
-/* The one-line top row has no room for the entry's ⋯: a press and hold on the head opens that same menu (item-stars.js
-   holdEntries), with no text selection or iOS callout for that press; once held, the entry lights until the lift. */
-:is(#m-stars, #m-starred) .opc-stars-heading > :is(.opc-stars-entry-more, .opc-stars-entry-listen) { display: none; }
-:is(#m-stars, #m-starred) .opc-stars-head[data-stars-press] { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
-:is(#m-stars, #m-starred) .opc-stars-item[data-held] { background: #26324a; }
-:is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-when { white-space: nowrap; }
-:is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-what { display: flex; align-items: baseline; gap: 3px; font-size: 13px; }
-:is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-speaker { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-:is(#m-stars, #m-starred) .opc-stars-conversation-short { flex: none; }
-:is(#m-stars, #m-starred) :is(.opc-stars-conversation,.opc-stars-date) { display: none; }
-:is(#m-stars, #m-starred) .opc-stars-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-:is(#m-stars, #m-starred) .opc-stars-what { flex: 1; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-:is(#m-stars, #m-starred) :is(.opc-stars-when, .opc-stars-where) { font-size: 13px; color: var(--dim); overflow-wrap: anywhere; }
-:is(#m-stars, #m-starred) .opc-stars-when { flex: none; font-variant-numeric: tabular-nums; }
-:is(#m-stars, #m-starred) .opc-stars-excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; font-size: 14.5px; line-height: 1.35; overflow-wrap: anywhere; }
-/* A note: whole, multi-line, always shown (the Edit Note window, note-editor.js, edits it). */
-:is(#m-stars, #m-starred) .opc-stars-note { display: flex; align-items: flex-start; gap: 6px; margin-top: 4px; font-size: 14px; line-height: 1.4; color: #ffe3a3; cursor: text; -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
-:is(#m-stars, #m-starred) .opc-stars-note::before { content: '📝'; flex: none; }
-:is(#m-stars, #m-starred) .opc-stars-note-text { flex: 1 1 auto; min-width: 0; }
-:is(#m-stars, #m-starred) .opc-stars-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
-:is(#m-stars, #m-starred) .opc-stars-action { min-height: 40px; padding: 6px 10px; font-size: 14px; border-radius: 8px; }
-/* Only the entry's bottom row: compact whole labels plus two thumb-sized icon targets fit 375 px. */
-:is(#m-stars, #m-starred) .opc-stars-actions > button { flex: none; min-height: 44px; padding-inline: 8px; white-space: nowrap; }
-:is(#m-stars, #m-starred) .opc-stars-actions > :is(.opc-stars-more, .opc-stars-collapse) { min-width: 44px; padding-inline: 4px; font-size: 18px; }
-:is(#m-stars, #m-starred) .opc-stars-outgoing { font-size: .85em; }
-/* A native popover stays in its row but paints in the top layer, outside the scroller's clip. A conversation entry's or
-   rounds row's ⋯ menu (item-stars.js itemMenu, .opc-item-menu) is the same menu, looking the same in the row it mounts in. */
-:is(#m-stars, #m-starred) .opc-stars-menu, .opc-item-menu { position: fixed; inset: auto; margin: 0; min-width: 160px; max-width: calc(100vw - 16px); padding: 4px;
-  border: 1px solid var(--control-border); border-radius: 10px; background: var(--control); color: inherit; box-shadow: 0 6px 24px #0009; }
-.opc-item-menu { font: 400 16px/1.45 system-ui, -apple-system, sans-serif; letter-spacing: normal; overflow-wrap: normal; text-align: left; color: #e4e8ef;
-  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
-.opc-item-menu .opc-stars-action { font-size: 14px; border-radius: 8px; }
-:is(#m-stars, #m-starred) .opc-stars-menu:popover-open, .opc-item-menu:popover-open { display: flex; flex-direction: column; gap: 4px; }
-:is(#m-stars, #m-starred) .opc-stars-menu button, .opc-item-menu button { min-height: 44px; padding: 8px 12px; border: 0; background: transparent; text-align: left; }
-:is(#m-stars, #m-starred) .opc-stars-menu button:active, .opc-item-menu button:active { background: #2d3a4f; }
-:is(#m-stars, #m-starred) .opc-stars-menu :is(.opc-stars-note-delete, .opc-stars-menu-delete), .opc-item-menu .opc-stars-menu-delete { color: #ffbdad; }
-/* An opened entry: its saved copy's reader (item-stars.js savedReader, with the tool view's reading blocks above), the
-   toggles on top (Readable · Pretty · Raw or Rendered · Source, Wrap, Copy, ⤢ Expand), then the entry's own buttons. */
-:is(#m-stars, #m-starred) .opc-stars-reading { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin-top: 8px; }
-:is(#m-stars, #m-starred) .opc-stars-saved-note { margin: 0; font-size: 13px; color: var(--running-text); }
-:is(#m-stars, #m-starred) .opc-stars-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
-:is(#m-stars, #m-starred) .opc-stars-tools-end { display: flex; gap: 5px; margin-left: auto; }
-:is(#m-stars, #m-starred) .opc-stars-tools button { min-height: 36px; padding: 5px 6px; font-size: 13px; border-radius: 7px; }
-:is(#m-stars, #m-starred) .opc-stars-modes { display: inline-flex; border: 1px solid var(--control-border); border-radius: 7px; overflow: hidden; }
-:is(#m-stars, #m-starred) .opc-stars-tools .opc-stars-modes button { border: 0; border-radius: 0; color: var(--dim); }
-:is(#m-stars, #m-starred) .opc-stars-tools .opc-stars-modes button + button { border-left: 1px solid var(--control-border); }
-:is(#m-stars, #m-starred) .opc-stars-tools :is(.opc-stars-modes button, .opc-stars-wrap)[aria-pressed="true"] { background: #283d5b; color: #fff; font-weight: 600; }
-:is(#m-stars, #m-starred) .opc-stars-regions { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-:is(#m-stars, #m-starred) .opc-stars-region-head { display: flex; align-items: center; gap: 8px; margin-top: 2px; font-size: 12.5px; color: var(--dim); }
-:is(#m-stars, #m-starred) .opc-stars-region-label { font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: #c5cedb; }
-:is(#m-stars, #m-starred) .opc-stars-region-size { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-:is(#m-stars, #m-starred) .opc-stars-region-head .opc-stars-action { min-height: 32px; padding: 4px 10px; font-size: 12.5px; border-radius: 6px; }
-:is(#m-stars, #m-starred) .opc-stars-caption { font-size: 11.5px; line-height: 1.3; color: var(--faint); }
-:is(#m-stars, #m-starred) .opc-stars-caption:empty { display: none; }
-:is(#m-stars, #m-starred) .opc-stars-reader { display: block; margin: 0; max-height: 45vh; max-height: 45svh; overflow: auto; overscroll-behavior: contain; padding: 8px; border: 1px solid var(--line); border-radius: 6px;
-  background: #0e1219; font: 12.5px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; -webkit-user-select: text; user-select: text; }
-:is(#m-stars, #m-starred) .opc-stars-reader[data-missing="true"] { color: var(--faint); font-family: system-ui, sans-serif; }
-/* A message is one Markdown body, read as the conversation reads it: no block frame; Source is the toggle on top. */
-:is(#m-stars, #m-starred) .opc-stars-reader[data-prose="whole"] > .inspector-markdown { margin: 0; padding: 0; border: 0; background: none; }
-:is(#m-stars, #m-starred) .opc-stars-reader[data-prose="whole"] .inspector-md-modes { display: none; }
-:is(#m-stars, #m-starred) .opc-stars-reader[data-prose="whole"] .inspector-md-rendered { font-size: 15px; }
-/* Wrap off: lines stay whole and scroll sideways inside their reader; rendered Markdown still flows. */
-:is(#m-stars, #m-starred) [data-wrap="off"] :is(.opc-stars-reader, .inspector-document) { white-space: pre; overflow-wrap: normal; word-break: normal; }
-:is(#m-stars, #m-starred) [data-wrap="off"] .inspector-document { width: max-content; min-width: calc(100% - 8px); }
-:is(#m-stars, #m-starred) [data-wrap="off"] .inspector-markdown[data-view="rendered"] { white-space: normal; width: auto; min-width: 0; }
-/* ⤢ Expand: the same reader over the whole sheet, every region at full height in one scroll under its toggles; Close or
-   Escape returns to the list. It exists only while open (created and removed, never left hidden over the sheet). */
-#m-stars .opc-stars-expanded { position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; background: #151922;
-  padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
-#m-stars .opc-stars-expanded-panel { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
-#m-stars .opc-stars-expanded-top { flex: none; display: flex; align-items: center; gap: 8px; }
-#m-stars .opc-stars-expanded-top .opc-stars-line { flex: 1; }
-#m-stars .opc-stars-expanded .opc-stars-reading { flex: 1 1 auto; min-height: 0; margin-top: 0; }
-#m-stars .opc-stars-expanded .opc-stars-regions { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; outline: none; padding-bottom: 24px; }
-/* Chain angled wheel/touch to .opc-stars-regions; that outer scroller contains motion on both axes. */
-#m-stars .opc-stars-expanded .opc-stars-reader { flex: none; max-height: none; overscroll-behavior: auto; }
-/* A whole message read from the rounds list (item-stars.js readWhole, in this sheet): its ☆ and 📝 in the top line, its
-   note (✎) under the place. */
-#m-stars :is(.opc-whole-star, .opc-whole-note-add) { flex: none; min-width: 44px; min-height: 40px; padding: 0 6px; font-size: 21px; border: 0; border-radius: 8px; background: #1b212c; color: var(--dim); }
-#m-stars .opc-whole-star.opc-starred { color: #ffd75e; }
-#m-stars .opc-whole-note-add { font-size: 18px; }
-#m-stars .opc-whole-note { flex: none; max-height: 30vh; overflow-y: auto; }
-:is(#m-stars, #m-starred) .opc-stars-empty { margin: 4px 2px; font-size: 14.5px; color: var(--dim); }
-/* ★ Starred's 📝 group (item-stars.js paintList): unstarred items whose note lives on, under their own heading. */
-:is(#m-stars, #m-starred) .opc-stars-group { list-style: none; margin: 10px 2px 2px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 14.5px; font-weight: 650; color: var(--dim); }
+#m-rounds-host { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; }
+#m-rounds-host .v2-rounds-scroll { overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
 
 /* Claude viewing and switching: the green active ring is independent of the blue viewed selection. */
 .m-account { display: flex; flex-direction: column; gap: 9px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #12161e; }

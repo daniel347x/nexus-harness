@@ -440,10 +440,9 @@ test('/m View is the whole page in one lazy, unsandboxed frame; the desktop has 
   assert.doesNotMatch(frame,/sandbox|src=|srcdoc/,'unsandboxed, and loaded only on the first tap');
   assert.match(m,/<button id="m-view-glimpse" type="button" aria-pressed="false"[^>]*>View<\/button>/);
   const js=fs.readFileSync(path.join(root,'m.js'),'utf8');
-  assert.match(js,/if \(!frame\.getAttribute\('src'\)\) frame\.src='\/glimpse\.html';/);
-  // The phone's ★ Starred and Running tabs joined Programs and View in the pane polls (dce2f10, the later strip),
-  // and the away boundary runs with them (51a7085): these views never start a conversation poll.
-  assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse' \|\| state\.view === 'starred' \|\| state\.view === 'running'\) \{ pollControls\(\); observeAway\(\); return; \}/);
+  assert.match(js,/if \(!frame\.getAttribute\('src'\)\) frame\.src=globalThis\.opcSource\?\.frameUrl\?\.\('\/glimpse\.html'\) \?\? '\/glimpse\.html';/);
+  // Track 2 retired the #m-starred tab (unified into #m-rounds); Programs, View, and Running stay on the away poll boundary.
+  assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse' \|\| state\.view === 'running'\)/);
   // The desktop: the header's 📄 View is the sixth (last) pane toggle, a button (no link, no new tab), starting hidden; OpenCode
   // mode's sheet and the View pane right of the conversation each hold one lazy, unsandboxed frame whose id keys View's
   // history as the desktop's.

@@ -5890,31 +5890,49 @@ class ClaudeFacade:
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.target_authority,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-v2-toggle,
     #   kind=ast,
-    #   comment=Control-lane selection authority from the follower's card map (Claude or Antigravity) with zero host state calls, independent of the history lock; a targetRef keeps its kind, sessionRef+scopeRef mints the freshly proved kind, and Refine's separate history pin stays untouched.,
+    #   comment=Control-lane selection authority from the follower's card map (Claude or Antigravity) with zero host state calls and zero list scan, independent of the history lock; a targetRef keeps its kind, sessionRef+scopeRef or exact executionId mints the freshly proved targetRef/sessionRef/scopeRef kind on demand (used by /m on chip tap, Send readiness, Tune, and Interrupt), and Refine's separate history pin stays untouched.,
     # ]
     @control_operation
-    def target_authority(self, targetRef=None, sessionRef=None, scopeRef=None):
+    def target_authority(self, targetRef=None, sessionRef=None, scopeRef=None, executionId=None):
         """Control-lane host authority, without taking the history lock or rendering a page.
 
         The same exact execution, generation, role, capabilities and lifecycle that a history
         read's targetInfo carries, from the follower's card map with zero host state polls;
         leafRef, fileEpoch, leafUuid and contextIdentity are null. Send and selection therefore
         never wait on a page of history, while Refine's frozen pin is still minted and checked
-        by the history reads (context, and events with leafRef+fileEpoch). A handle the facade
-        does not own is a native history target: its own history read validates it, as before."""
-        if targetRef is not None and (sessionRef is not None or scopeRef is not None):
+        by the history reads (context, and events with leafRef+fileEpoch). Exact executionId
+        mints targetRef/sessionRef/scopeRef on demand under control_lock alone without a list
+        scan; a handle the facade does not own is a native history target whose history read
+        validates it, as before."""
+        has_target = targetRef is not None
+        has_session = sessionRef is not None or scopeRef is not None
+        has_exec = executionId is not None
+        if sum((has_target, has_session, has_exec)) > 1:
             raise ReaderError(400, 'schema', 'mixed addressing forms')
-        if targetRef is None and (sessionRef is None or scopeRef is None):
-            raise ReaderError(400, 'schema', 'targetRef, or sessionRef with scopeRef, required')
-        if not self._has_live(targetRef if targetRef is not None else sessionRef):
+        if not (has_target or has_exec) and (sessionRef is None or scopeRef is None):
+            raise ReaderError(400, 'schema', 'targetRef, executionId, or sessionRef with scopeRef, required')
+        if has_exec:
+            if execution_uuid(executionId) is None:
+                raise ReaderError(400, 'schema', 'exact registered host executionId required')
+        elif not self._has_live(targetRef if targetRef is not None else sessionRef):
             raise ReaderError(409, 'history-target', 'not a host session handle; its history read validates it')
         with self.control_lock:
             if targetRef is not None:
                 kind, (execution, generation) = self._get_target(targetRef)
                 archived = kind == 'archive'
                 state = self._authority_state(execution, generation, archived)
+            elif has_exec:
+                execution = executionId
+                state = self._card_state(execution)
+                if not isinstance(state, dict) or state.get('execution_id') != execution:
+                    raise ReaderError(409, 'stale', 'registered host identity unavailable')
+                generation = state.get('generation')
+                if type(generation) is not int or generation < 1:
+                    raise ReaderError(409, 'stale', 'registered host identity unavailable')
+                archived = self._terminal(state)
+                targetRef = self._ref('archive' if archived else 'target', (execution, generation))
             else:
                 execution, generation = self._get_live(sessionRef, 'session')
                 ex, gen, scope = self._get_live(scopeRef, 'scope')

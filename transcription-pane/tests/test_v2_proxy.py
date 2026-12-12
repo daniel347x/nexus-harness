@@ -332,9 +332,10 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         m_html = (PANE_DIR / "static" / "m.html").read_text(encoding="utf-8")
         self.assertNotIn("tool-inspector.js", m_html)
 
-    def test_stage_a_direct_mount_rounds_and_phone_preservation(self):
-        """Leg 9 Stage A alignment: desktop mounts unified V2 Rounds directly (zero iframe, desktop ★ Starred removed),
-        while phone /m (m.html, m.js, m-programs.html, glare.css) and shared V1 browser files stay 100% intact for Track 2."""
+    def test_stage_a_and_track_2_direct_mount_rounds_and_phone_adoption(self):
+        """Leg 9 Stage A + Leg 10 Track 2: BOTH desktop and phone /m direct-mount unified V2 Conversation & Rounds
+        with zero iframes, retiring desktop ★ Starred AND phone #m-starred/#m-view-starred + V1 /m chat polling,
+        while preserving Stage B shells (m-programs.html, sessions.js sidebarOnly, Running/Context/View, composer, glare)."""
         index_html = (PANE_DIR / "static" / "index.html").read_text(encoding="utf-8")
         app_js = (PANE_DIR / "static" / "app.js").read_text(encoding="utf-8")
         style_css = (PANE_DIR / "static" / "style.css").read_text(encoding="utf-8")
@@ -342,6 +343,9 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         sessions_js = (PANE_DIR / "static" / "sessions.js").read_text(encoding="utf-8")
         sessions_css = (PANE_DIR / "static" / "sessions.css").read_text(encoding="utf-8")
         m_html = (PANE_DIR / "static" / "m.html").read_text(encoding="utf-8")
+        m_js = (PANE_DIR / "static" / "m.js").read_text(encoding="utf-8")
+        m_css = (PANE_DIR / "static" / "m.css").read_text(encoding="utf-8")
+        glare_css = (PANE_DIR / "static" / "glare.css").read_text(encoding="utf-8")
         m_programs_html = (PANE_DIR / "static" / "m-programs.html").read_text(encoding="utf-8")
 
         # Superseded desktop ★ Starred panel & toggle stay removed.
@@ -356,13 +360,214 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         self.assertNotIn("#stars-pane", sessions_css)
         self.assertNotIn("#ribbon-stars", sessions_css)
 
-        # Shared large overlay (#item-stars), phone /m, and shared V1 browser files needed by /m stay intact!
+        # Track 2: phone /m direct-mounts V2 Conversation (#m-messages) and unified Rounds (#m-rounds-host), zero iframes.
+        v2_css_idx = m_html.find('href="/v2/v2-widgets.css"')
+        glare_css_idx = m_html.find('href="/glare.css"')
+        self.assertGreater(v2_css_idx, 0, "m.html must load /v2/v2-widgets.css")
+        self.assertGreater(glare_css_idx, v2_css_idx, "/v2/v2-widgets.css MUST load before /glare.css")
+        for src in ('/v2/markdown.js', '/v2/v2-marks-client.js', '/v2/v2-conversation-core.js', '/v2/v2-rounds-pane.js'):
+            self.assertIn(f'src="{src}"', m_html)
+        self.assertIn('id="m-rounds-host"', m_html)
+        # No V2 conversation or rounds iframes in /m.
+        self.assertNotIn("/v2/?embed=", m_html)
+        self.assertNotIn("v2-conversation-frame", m_html)
+        self.assertNotIn("v2-rounds-frame", m_html)
+
+        # Track 2 C7 deletion: #m-starred, #m-view-starred, #m-stars, and V1 chat/rounds/starred script tags removed from /m.
+        for removed_m in (
+            'id="m-starred"',
+            'id="m-view-starred"',
+            'id="m-stars"',
+            'id="m-rounds-list"',
+            'id="m-thinking-mode"',
+            'id="m-thinking-height"',
+            'src="/item-stars.js"',
+            'src="/item-tags.js"',
+            'src="/seen-latest.js"',
+            'src="/conversation-reader.js"',
+            'src="/conversation.js"',
+            'src="/conversation-selection.js"',
+            'src="/rounds-timing.js"',
+        ):
+            self.assertNotIn(removed_m, m_html, f"Superseded V1 markup/script still present in m.html: {removed_m}")
+
+        # Track 2 m.js wiring: direct-mount V2, /api/v2/managers, on-demand /api/claude/target?executionId=, 503 & keyboard shell.
+        for expected in (
+            "function wirePhoneV2Direct()",
+            "mountV2Conversation",
+            "mountV2Rounds",
+            "showManagersDropdown:false",
+            "function ensureHostAuthority(",
+            "/api/claude/target?",
+            "/api/v2/managers",
+            "/api/v2/health",
+            "phoneV2InspectTool",
+            "v2-phone-tool-details",
+            "phoneV2EditNote",
+            "phoneV2Reply",
+            "phoneV2ReadAloud",
+            "phoneV2OpenDecision",
+            ".v2-mark-btn, .v2-read-btn, .v2-reply-btn",
+            "beforePatch:",
+            "afterPatch:",
+            "attachViewport",
+            "v2-boot-unavail",
+        ):
+            self.assertIn(expected, m_js, f"Missing Track 2 wiring in m.js: {expected}")
+
+        # Track 2 C7 deletion in m.js: zero V1 list polling, zero V1 chat reader/model/cardsLoop/item-stars callers.
+        for dead_js in (
+            "function phoneReadChat(",
+            "function phoneOutline(",
+            "function paintFromModel(",
+            "function makeRow(",
+            "function paintRoundsSheet(",
+            "function renewBinding(",
+            "function cardsLoop(",
+            "request('/api/claude/sessions?",
+            "programs?role=Manager",
+            "opcItemStars",
+            "opcSeenLatest",
+            "opcConversationSelection",
+            "opcConversationReader",
+            "opcConversation.",
+        ):
+            self.assertNotIn(dead_js, m_js, f"Superseded V1 code still present in m.js: {dead_js}")
+
+        # Outdoor glare mode lifts .v2-mount small-print sizes on phone and drops dead #m-starred/#m-rounds-list rules.
+        self.assertIn(':root[data-glare="on"] .v2-mount', glare_css)
+        self.assertNotIn("#m-starred", glare_css)
+        self.assertNotIn("#m-rounds-list", glare_css)
+        self.assertNotIn("#m-starred", m_css)
+        self.assertNotIn("#m-view-starred", m_css)
+        self.assertIn("#m-rounds-host", m_css)
+        self.assertIn(".v2-phone-tool-details", m_css)
+
+        # Stage B tabs & shared V1 files still required by sessions.js (sessions.html + m-programs.html) and index.html stay intact!
         self.assertIn('id="item-stars"', sessions_html)
         self.assertIn("if(sidebarOnly){try{view.parent?.opcStarredList?.('all');}", sessions_js)
-        self.assertIn('id="m-starred"', m_html)
+        self.assertIn('id="m-programs-frame"', m_html)
+        self.assertIn('id="m-view-running"', m_html)
+        self.assertIn('id="m-view-context"', m_html)
+        self.assertIn('id="m-view-glimpse"', m_html)
+        self.assertIn('id="m-composer"', m_html)
         self.assertIn("item-stars.js", m_programs_html)
-        for shared_for_phone in ("m.js", "glare.css", "conversation.js", "conversation-rounds.js", "item-stars.js", "item-tags.js", "seen-latest.js"):
-            self.assertTrue((PANE_DIR / "static" / shared_for_phone).is_file(), f"Phone-required file missing: {shared_for_phone}")
+        for shared_for_stage_b in ("m.js", "glare.css", "conversation.js", "conversation-reader.js", "conversation-rounds.js", "item-stars.js", "item-tags.js", "seen-latest.js"):
+            self.assertTrue((PANE_DIR / "static" / shared_for_stage_b).is_file(), f"Stage-B-required file missing: {shared_for_stage_b}")
+
+    def test_claude_target_authority_by_execution_id_live_archived_agy_and_errors(self):
+        """Track 2 Seam C: GET /api/claude/target?executionId=<id> mints targetRef/sessionRef/scopeRef under
+        control_lock only (zero history lock, zero list scan) for live/terminal Claude and Neon Managers."""
+        import claude_live
+
+        facade = claude_live.ClaudeFacade.__new__(claude_live.ClaudeFacade)
+        facade.control_lock = threading.RLock()
+        facade._operation = claude_live._OperationState()
+        facade.store_ref = "store-ref-test"
+        facade.names = None
+        facade.clock = lambda: 1700000000.0
+        facade._refs = {}
+        facade._rev_refs = {}
+
+        def fake_ref(kind, key):
+            token_key = (kind, key)
+            if token_key not in facade._refs:
+                tok = f"{kind}_{len(facade._refs) + 1:024d}"
+                facade._refs[token_key] = tok
+                facade._rev_refs[tok] = (kind, key)
+            return facade._refs[token_key]
+
+        facade._ref = fake_ref
+        facade._has_live = lambda r: r in facade._rev_refs
+        facade._get_target = lambda r: facade._rev_refs[r]
+        facade._successor_for = lambda st: (None, True)
+        facade._label = lambda st, ex: st.get("label") or ex
+        facade._live_state = lambda st: {"state": st.get("state"), "backend": st.get("backend", "claude")}
+        facade._capabilities = lambda st: {"nativeInput": not st.get("archived"), "controls": st.get("backend") != "antigravity", "reconnect": bool(st.get("archived"))}
+        facade._authority = lambda archived: "archived" if archived else "live"
+        facade._lifecycle_word = lambda st: "sleeping" if st.get("archived") else "live"
+        facade._reconnect_blockers = lambda st: []
+        facade._terminal = lambda st: bool(st.get("archived"))
+
+        uid_live = "11111111-2222-3333-4444-555555555555"
+        uid_arch = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        uid_agy = "99999999-8888-7777-6666-555555555555"
+        cc_live = f"cc-{uid_live}"
+        cc_arch = f"cc-{uid_arch}"
+        agy_live = f"agy-{uid_agy}"
+
+        cards = {
+            cc_live: {"execution_id": cc_live, "generation": 3, "role": "Manager", "state": "idle", "cwd": "/tmp", "label": "Manager-Session-318", "archived": False},
+            cc_arch: {"execution_id": cc_arch, "generation": 2, "role": "Manager", "state": "sleeping", "cwd": "/tmp", "label": "Manager-Session-310", "archived": True},
+            agy_live: {"execution_id": agy_live, "generation": 1, "role": "Manager", "backend": "antigravity", "state": "idle", "cwd": "/tmp", "label": "Manager-Session-319", "archived": False},
+        }
+        lookups = []
+
+        def fake_card_state(ex):
+            lookups.append(ex)
+            return cards.get(ex)
+
+        facade._card_state = fake_card_state
+
+        # Live Claude Manager mints targetRef of kind 'target'.
+        res_live = facade.target_authority(executionId=cc_live)
+        self.assertEqual(res_live["status"], "authority")
+        self.assertEqual(res_live["backend"], "claude")
+        self.assertEqual(res_live["executionId"], cc_live)
+        self.assertEqual(res_live["generation"], 3)
+        self.assertTrue(res_live["targetRef"].startswith("target_"))
+        self.assertEqual(res_live["targetInfo"]["uuid"], uid_live)
+        self.assertEqual(res_live["targetInfo"]["lifecycle"], "live")
+        self.assertIsNone(res_live["targetInfo"]["leafRef"])
+        self.assertEqual(lookups, [cc_live])
+
+        # Terminal/sleeping Claude Manager mints targetRef of kind 'archive' with reconnect capability.
+        res_arch = facade.target_authority(executionId=cc_arch)
+        self.assertEqual(res_arch["executionId"], cc_arch)
+        self.assertEqual(res_arch["generation"], 2)
+        self.assertTrue(res_arch["targetRef"].startswith("archive_"))
+        self.assertTrue(res_arch["targetInfo"]["archived"])
+        self.assertTrue(res_arch["targetInfo"]["capabilities"]["reconnect"])
+
+        # Antigravity/Neon Manager resolves backend='antigravity' cleanly.
+        res_agy = facade.target_authority(executionId=agy_live)
+        self.assertEqual(res_agy["backend"], "antigravity")
+        self.assertEqual(res_agy["executionId"], agy_live)
+        self.assertEqual(res_agy["targetInfo"]["backend"], "antigravity")
+
+        # Invalid executionId -> 400 schema; mixed params -> 400 schema; unknown executionId -> 409 stale.
+        with self.assertRaises(claude_live.ReaderError) as bad_id:
+            facade.target_authority(executionId="ses_notahostid")
+        self.assertEqual(bad_id.exception.code, 400)
+        self.assertEqual(bad_id.exception.status, "schema")
+
+        with self.assertRaises(claude_live.ReaderError) as mixed:
+            facade.target_authority(targetRef=res_live["targetRef"], executionId=cc_live)
+        self.assertEqual(mixed.exception.code, 400)
+        self.assertEqual(mixed.exception.status, "schema")
+
+        with self.assertRaises(claude_live.ReaderError) as missing:
+            facade.target_authority(executionId="cc-00000000-0000-0000-0000-000000000000")
+        self.assertEqual(missing.exception.code, 409)
+        self.assertEqual(missing.exception.status, "stale")
+
+        # HTTP route /api/claude/target?executionId=<id> validates query param & forwards to facade.target_authority.
+        self.httpd.claude_reader = facade
+        try:
+            st, _h, body = self._req("GET", f"/api/claude/target?executionId={cc_live}")
+            self.assertEqual(st, 200)
+            payload = json.loads(body)
+            self.assertEqual(payload["executionId"], cc_live)
+            self.assertEqual(payload["generation"], 3)
+            self.assertEqual(payload["targetRef"], res_live["targetRef"])
+
+            st_bad, _h, _ = self._req("GET", "/api/claude/target?executionId=not-a-valid-id")
+            self.assertEqual(st_bad, 400)
+
+            st_mix, _h, _ = self._req("GET", f"/api/claude/target?executionId={cc_live}&targetRef={res_live['targetRef']}")
+            self.assertEqual(st_mix, 400)
+        finally:
+            del self.httpd.claude_reader
 
     def test_compute_server_python_closure_singleflight_and_warm_precompute(self):
         """Concurrent post-push requests must compute _compute_server_python_closure once (zero ast.parse stampede)."""

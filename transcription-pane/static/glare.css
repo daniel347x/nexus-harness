@@ -69,25 +69,27 @@
 :root[data-glare="on"] :is(.m-io, .opc-stars-reader) .inspector-md-rendered { font-size: 14.5px; }
 :root[data-glare="on"] .m-thinking > summary { font-size: 14px; }
 :root[data-glare="on"] .m-thinking pre { font-size: 15px; }
-:root[data-glare="on"] :is(.m-small, .m-lines, .m-caption, #m-rounds-pill, .m-section, .rv-whole, #m-tune-for, #m-rounds-summary, #m-rounds-list .round-meta,
+:root[data-glare="on"] :is(.m-small, .m-lines, .m-caption, #m-rounds-pill, .m-section, .rv-whole, #m-tune-for,
   .m-meter-sub, .m-meter-amount, .m-note, .m-usage-foot, #m-new-form label, #m-new-status, #m-new-options summary) { font-size: 14px; }
 :root[data-glare="on"] :is(#m-latest, #m-notes) { font-size: 16px; }
 :root[data-glare="on"] .m-meters:empty::before { font-size: 14px; }
-/* The rounds list's head count, red while any round is unread, brighter (the red ring and ground keep their colour). */
-:root[data-glare="on"] #m-rounds-summary[data-unseen="true"] { color: #ffc2bc; }
 /* The always-visible Rounds pills when nothing is new: still grey, their print and rim bright; the notes badge brighter. */
 :root[data-glare="on"] :is(#m-latest, #m-rounds-pill):not([data-unseen]) { color: #fff; border-color: #a3afc2; }
 :root[data-glare="on"] #m-notes { color: #fff4cf; border-color: #ffe27a; }
 :root[data-glare="on"] .m-viewer-role { font-size: 13px; }
-:root[data-glare="on"] :is(.m-star:not(.opc-starred), #m-rounds-list .round-more) { color: #e3e8ef; }
-:root[data-glare="on"] :is(#m-stars, #m-starred) :is(.opc-stars-count, .opc-stars-when, .opc-stars-where, .opc-stars-saved-note) { font-size: 14.5px; color: #e3e8ef; }
-:root[data-glare="on"] :is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-what { font-size: 14.5px; }
-:root[data-glare="on"] #m-starred .opc-stars-scope-name { font-size: 11.5px; color: #e3e8ef; }
-:root[data-glare="on"] :is(#m-stars, #m-starred) :is(.opc-stars-reader, .opc-stars-region-head) { font-size: 13.5px; }
-:root[data-glare="on"] :is(#m-stars, #m-starred) .opc-stars-caption { font-size: 13px; color: #d3dae5; }
-:root[data-glare="on"] :is(#m-stars, #m-starred) .opc-stars-reader[data-prose="whole"] .inspector-md-rendered { font-size: 16.5px; }
 :root[data-glare="on"] :is(#m-status, #m-release, #m-tune-note, #m-tune-status) { font-size: 14.5px; }
 :root[data-glare="on"] :is(#m-readonly, #m-extras p, #m-setup-status) { font-size: 15px; }
+/* Direct-mounted V2 Conversation & unified Rounds+Starred (.v2-mount inherits :root[data-glare="on"] variables automatically; lift small-print font sizes & quiet control opacity on phone). */
+:root[data-glare="on"] .v2-mount { font-size: 15.5px; }
+:root[data-glare="on"] .v2-mount .v2-prose { font-size: 16.5px; }
+:root[data-glare="on"] .v2-mount .v2-prose blockquote { color: #eef3fb; }
+:root[data-glare="on"] .v2-mount :is(.v2-dim, .v2-turn-head, .v2-round-card-head, .v2-rounds-meta, .v2-turn-note-head, .v2-desk-disc-head) { font-size: 13.5px; }
+:root[data-glare="on"] .v2-mount :is(.v2-btn, .v2-mini, .v2-scope-btn, .v2-context-chip, .v2-meta-chip, .v2-tag-chip, .v2-tag-pill, .v2-badge, .v2-desk-chip-btn, .v2-desk-view-link) { font-size: 13px; }
+:root[data-glare="on"] .v2-mount :is(.v2-mark-btn, .v2-reply-btn, .v2-read-btn) { font-size: 14px; opacity: 0.92; }
+:root[data-glare="on"] .v2-conv-mount :is(.v2-thinking > summary, .v2-tool-card, .v2-turn-note, .v2-tool-bytes, .v2-tool-detail-label, .v2-phone-tool-details > summary) { font-size: 14px; }
+:root[data-glare="on"] .v2-conv-mount :is(.v2-thinking-body, .v2-tool-detail pre, .v2-phone-tool-details pre) { font-size: 14.5px; }
+:root[data-glare="on"] .v2-rounds-mount :is(.v2-round-body, .v2-round-tail, .v2-round-note-summary, .v2-round-note-body, .v2-round-saved-body, .v2-desk-chip-row, .v2-desk-disc-body) { font-size: 14.5px; }
+:root[data-glare="on"] .v2-mount :is(.v2-conv-status, .v2-rounds-banner), :root[data-glare="on"] .v2-boot-unavail { font-size: 14px; }
 
 /* 3 · the Programs sidebar (the frame's page): its row text, the sizes it sets literally, its faded controls, its glance */
 :root[data-glare="on"] body.phone-programs { --side-fs: 15px; }

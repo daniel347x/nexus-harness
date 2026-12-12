@@ -24,6 +24,7 @@
   <link rel="stylesheet" href="/reply.css">
   <link rel="stylesheet" href="/tokens-open.css">
   <link rel="stylesheet" href="/help.css">
+  <link rel="stylesheet" href="/v2/v2-widgets.css">
   <link rel="stylesheet" href="/glare.css">
   <script src="/glare.js"></script>
 </head>
@@ -40,7 +41,6 @@
               <button id="m-view-chat" type="button" aria-pressed="true">Chat</button>
               <button id="m-view-programs" type="button" aria-pressed="false">Programs</button>
               <button id="m-view-running" type="button" aria-pressed="false" title="Running and recently finished programs and workers">Running</button>
-              <button id="m-view-starred" type="button" aria-pressed="false" aria-label="Starred" title="★ Starred: the messages and tool calls you starred or noted">★</button>
               <button id="m-view-context" type="button" aria-pressed="false">Context</button>
               <button id="m-view-glimpse" type="button" aria-pressed="false" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it">View</button>
             </div>
@@ -61,14 +61,12 @@
             <div class="m-bar">
               <nav aria-label="Managers"><div id="m-managers"></div></nav>
               <button id="m-first" type="button" aria-pressed="false" aria-label="First message" title="⤒ First: show this conversation's very first message and the ones after it (one page; ↓ Latest returns to the newest)">⤒</button>
-              <button id="m-chat-more" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="m-chat-menu" aria-label="More: New Manager, new sub-session, thinking" title="More: ＋ New Manager · ↳ new sub-session · 🧠 thinking mode · ↕ thinking height"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
+              <button id="m-chat-more" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="m-chat-menu" aria-label="More: New Manager, new sub-session" title="More: ＋ New Manager · ↳ new sub-session"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
               <button id="m-chat-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize chat" title="Maximize chat"></button>
-              <!-- ⋯ (m.js setChatMenu): the launches and the two thinking switches, so the row keeps only ⤒ First and maximize. -->
+              <!-- ⋯ (m.js setChatMenu): the launches, so the row keeps only ⤒ First and maximize. -->
               <div id="m-chat-menu" role="group" aria-label="Conversation options" hidden>
                 <button id="m-new" type="button" aria-expanded="false" aria-controls="m-new-form" aria-label="New Manager" title="New Manager: start a fresh, named Manager conversation and select it; its default first message goes out as soon as it is ready. The current Manager keeps running."><span class="m-menu-icon m-launch" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span><span class="m-menu-label">New Manager</span><small>A fresh, named Manager conversation</small></button>
                 <button id="m-new-sub" type="button" aria-expanded="false" aria-controls="m-sub-form" aria-label="New sub-session" title="New sub-session of the newest Manager-Session (the next letter): its first message, with room for the reason, then Send starts it"><span class="m-menu-icon m-launch" aria-hidden="true">↳</span><span class="m-menu-label">New sub-session</span><small>The newest Manager-Session's next letter</small></button>
-                <button id="m-thinking-mode" type="button" aria-pressed="true" aria-label="Thinking: current round (ON). Opens this round and folds earlier rounds. Tap for keep open (OFF)." title="Thinking: current round (ON). Opens this round and folds earlier rounds. Tap for keep open (OFF)."><span class="m-menu-icon" aria-hidden="true">🧠</span><span class="m-menu-label">Thinking: current round</span><small>This round open, earlier ones folded · tap for keep open</small></button>
-                <button id="m-thinking-height" type="button" aria-pressed="false" aria-label="Thinking height: scroll box (OFF). Tap for full height (ON)." title="Thinking height: scroll box (OFF). An open block scrolls inside 40% of the screen. Tap for full height (ON)."><span class="m-menu-icon" aria-hidden="true">↕</span><span class="m-menu-label">Thinking: scroll box</span><small>Open blocks scroll inside 40% of the screen · tap for full height</small></button>
               </div>
               <form id="m-new-form" aria-label="New Manager" hidden>
                 <div class="m-new-head"><strong>New Manager</strong><button id="m-new-close" type="button" class="m-small">Close</button></div>
@@ -159,11 +157,6 @@
           </section>
           <p class="m-running-loading m-running-hint" role="status">Reading the Running list…</p>
           <iframe id="m-running-source" title="Running list data" aria-hidden="true" tabindex="-1"></iframe>
-        </section>
-        <!-- ★ Starred: the ★ list (item-stars.js openList, mounted on the first tap and left mounted); its maximize moves into the list's head.
-             Show in conversation opens its conversation read-only in Chat (m.js phoneShowItem); coming back finds the list where it was. -->
-        <section id="m-starred" class="opc-stars-host" aria-label="Starred messages and tool calls" hidden>
-          <button id="m-starred-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize ★ Starred" title="Maximize ★ Starred"></button>
         </section>
         <!-- View: the whole /glimpse.html page in a same-origin frame (loaded on the first tap; a page container, not a sandbox). -->
         <section id="m-glimpse" aria-label="View: NEXUS documents" hidden>
@@ -290,7 +283,7 @@
                 <button id="m-recheck" type="button" role="menuitem" title="Re-check settings: read the Manager's applied model and thinking">Re-check settings<small>Read the applied model and thinking</small></button>
                 <button id="m-teams" type="button" role="menuitem" data-teams-break-for="m-draft" title="Teams message break: speaker and date at the cursor (Ctrl+M with a keyboard)">Teams message break<small>Speaker and date at the cursor</small></button>
                 <button id="m-strip-log" type="button" role="menuitem" aria-haspopup="dialog" title="Open a selectable diagnostic snapshot, with Copy and visible confirmation">Strip diagnostics<small>Open a snapshot, then Copy; nothing is sent</small></button>
-                <button id="m-stars-open" type="button" role="menuitem" hidden title="★ Starred: the ★ view at this conversation">★ Starred<small>This conversation's starred and noted items</small></button>
+                <button id="m-stars-open" type="button" role="menuitem" title="Rounds &amp; ★ Starred: unified rounds, stars, notes and Desk rulings">★ Rounds &amp; Starred<small>All starred, noted, tagged and Desk turns</small></button>
                 <button id="m-status-history" type="button" role="menuitem">Status messages<small>Full Send, Refine and other notes from this page</small></button>
               </div>
               <!-- Refine…'s six choices (m.js setRefineMenu): each action alone on the left, then Send on the right (the "then Send"
@@ -374,31 +367,16 @@
         <div class="pane-copy-line"><div id="m-tune-status" role="status" aria-live="polite" data-status-copy></div></div>
       </div>
     </section>
-    <!-- The Rounds pill's tap: the rounds list (seen-latest.js paintRounds), a sheet over the visible screen within thumb reach;
-         a round jumps to it, Close or a tap outside leaves the conversation exactly as it was (m.js setRounds). -->
+    <!-- The Rounds pill's tap: unified V2 Rounds & Starred direct-mounted in a sheet over the visible screen within thumb reach;
+         a round jumps to it and closes the sheet, Close or a tap outside leaves the conversation as it was (m.js setRounds). -->
     <section id="m-rounds" role="dialog" aria-modal="true" aria-labelledby="m-rounds-title" hidden>
       <div id="m-rounds-backdrop"></div>
       <div id="m-rounds-panel">
-        <div class="m-rounds-head"><div><h2 id="m-rounds-title">Rounds</h2><span id="m-rounds-summary" role="status"></span></div>
-          <button id="m-rounds-desk" type="button" class="m-small" aria-pressed="false" title="Show Desk decisions; combine with stars or notes" aria-label="Desk decisions">⚖️</button>
-          <button id="m-rounds-noted" type="button" class="m-small" aria-pressed="false" title="Show items with notes; combine with Desk decisions or stars" aria-label="Noted rounds">📝</button>
-          <button id="m-rounds-starred" type="button" class="m-small" aria-pressed="false" title="Starred rounds only" aria-label="Starred rounds only" hidden>★</button>
+        <div class="m-rounds-head"><div><h2 id="m-rounds-title">Rounds &amp; Starred</h2></div>
           <button id="m-rounds-close" type="button" class="m-small">Close</button></div>
-        <!-- data-opc-no-handles (handle-links.js): a row is one target, so a handle in its preview jumps to the round like the rest of it. -->
-        <ol id="m-rounds-list" data-opc-no-handles aria-label="Rounds, oldest first: tap one to jump to it"></ol>
-        <p id="m-rounds-empty" hidden>No finished round here yet.</p>
-        <div class="round-note-actions" role="group" aria-label="Round notes" hidden>
-          <button type="button" data-note-fold="collapse" aria-label="Collapse all notes">Collapse all</button>
-          <button type="button" data-note-fold="expand" aria-label="Expand all notes">Expand all</button>
-        </div>
-        <div class="m-rounds-foot">
-          <button id="m-rounds-seen" type="button" hidden title="Mark every unread round of this conversation read (Undo for 10 seconds)">Mark all read</button>
-          <button id="m-rounds-latest" type="button" title="The newest message, following">↓ Latest</button>
-        </div>
+        <div id="m-rounds-host" class="v2-host"></div>
       </div>
     </section>
-    <!-- The large reader over every view (item-stars.js openBig): a ★ entry's ⤢ Expand, a rounds row's whole message; Close or Escape leaves everything as it was. -->
-    <section id="m-stars" class="opc-stars-host" role="dialog" aria-modal="true" aria-label="The large reader" hidden></section>
   </main>
   <!-- 📊 Tokens (tokens-open.js): the /tokens page in a sheet over this page, loaded on first use, with Close; where every
        subscription's tokens go, read-only from the usage ledger. -->
@@ -434,9 +412,6 @@
   <script src="/note-editor.js"></script>
   <script src="/reply.js"></script>
   <script src="/marks.js"></script>
-  <script src="/item-stars.js"></script>
-  <script src="/item-tags.js"></script>
-  <script src="/seen-latest.js"></script>
   <script src="/quota-halt.js"></script>
   <script src="/manager-order.js"></script>
   <script src="/older-manager.js"></script>
@@ -445,9 +420,6 @@
   <script src="/opencode-manager.js"></script>
   <script src="/model-picker.js"></script>
   <script src="/drafts.js"></script>
-  <script src="/conversation-reader.js"></script>
-  <script src="/conversation.js"></script>
-  <script src="/conversation-selection.js"></script>
   <script src="/dictation.js"></script>
   <script src="/dictation-flow.js"></script>
   <script src="/boom-question.js"></script>
@@ -462,8 +434,11 @@
   <script src="/composer-delivery.js"></script>
   <script src="/titlebar-item.js"></script>
   <script src="/page-source.js"></script>
+  <script src="/v2/markdown.js"></script>
+  <script src="/v2/v2-marks-client.js"></script>
+  <script src="/v2/v2-conversation-core.js"></script>
+  <script src="/v2/v2-rounds-pane.js"></script>
   <script src="/m.js"></script>
-  <script src="/rounds-timing.js"></script>
   <script src="/claude-renewal.js"></script>
   <script src="/backup-warning.js"></script>
   <script src="/native-warning.js"></script>

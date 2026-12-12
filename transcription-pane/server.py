@@ -3735,7 +3735,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Route accounts controls and viewer reads through the shared origin funnel; warm host lists use ClaudeList snapshots, session-state answers (target, state, targetInfo, context) read ClaudeList's card map with zero host state polls, and GET /api/claude/turns falls back to read-only Room.turns when no local transcript ledger exists. Inventory diagnostics retain App-only tab attribution bytes host age and timings; client departure is checked before sending and never changes native execution.,
+    #   comment=Route accounts controls and viewer reads through the shared origin funnel; warm host lists use ClaudeList snapshots, session-state answers (target incl. on-demand executionId, state, targetInfo, context) read ClaudeList's card map with zero host state polls, and GET /api/claude/turns falls back to read-only Room.turns when no local transcript ledger exists. Inventory diagnostics retain App-only tab attribution bytes host age and timings; client departure is checked before sending and never changes native execution.,
     # ]
     def _claude_route(self, path, query):
         """Share the Claude origin policy across account actions, Manager controls and viewer reads."""
@@ -3809,7 +3809,7 @@ class Handler(BaseHTTPRequestHandler):
                                          "since", "executionId", "uuid"},
                 "/api/claude/subagents": {"sessionRef", "cursor"},
                 "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor", "fromSeq", "lean"},
-                "/api/claude/target": {"targetRef", "sessionRef", "scopeRef"},
+                "/api/claude/target": {"targetRef", "sessionRef", "scopeRef", "executionId"},
                 "/api/claude/context": {"targetRef", "targetRevision", "budgetBytes", "historyMode"},
                 "/api/claude/artifact": {"artifactRef", "callRef", "fileEpoch"},
                 "/api/claude/tool-record": {"callRef", "fileEpoch"},
