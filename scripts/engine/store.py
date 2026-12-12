@@ -64,6 +64,15 @@ from typing import Any, Callable, Iterator, Sequence
 import weakref
 
 MODULES = ("engine", "seats", "meta", "sb", "desk", "alloc", "mark", "msg", "strand", "dk", "prog")  # each writes only tables named "<module>_…"
+# The closed cross-module outbox allowlist (spec [ap:L7WER9] §6.1): a declared multi-module write is legal only
+# between these pairs. ("meta", "prog") is W6-Engine-Typed's one addition, strictly for typed_migrate.py's atomic
+# cutover commit; no other pair is added.
+OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
+    ("strand", "msg"), ("dk", "msg"), ("dk", "desk"), ("desk", "dk"), ("desk", "msg"),
+    ("msg", "desk"), ("seats", "msg"), ("msg", "seats"), ("sb", "msg"), ("alloc", "msg"),
+    ("prog", "msg"), ("prog", "seats"), ("prog", "dk"),
+    ("meta", "prog"),   # W6-Engine-Typed typed_migrate.py atomic cutover commit only
+})
 RESTORE_MARKER_NAME = "restore-marker.json"   # the Group N restore's one marker, beside the store file (W2-A §6.2)
 STORE_DIR_ENV = "OC_ENGINE_DIR"
 FILE_NAME = "engine.sqlite3"
@@ -104,6 +113,38 @@ ENGINE_SCHEMA: tuple = (
      "details_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(details_json)))",),
     # 6 · W4-E P1: the change-follower query — Room.changes(kinds=…) filters (kind, id) under one index
     ("CREATE INDEX IF NOT EXISTS engine_events_kind_id ON engine_events(kind, id)",),
+    # 7 · W6-Engine-Typed P1: typed engine_once columns + partial index + backfill (trigger deferred to P8 Step 8)
+    ("ALTER TABLE engine_once ADD COLUMN owner_module TEXT NULL "
+     "CHECK(owner_module IS NULL OR owner_module IN "
+     "('engine','seats','meta','sb','desk','alloc','mark','msg','strand','dk','prog','relay'))",
+     "ALTER TABLE engine_once ADD COLUMN intent_kind TEXT NULL "
+     "CHECK(intent_kind IS NULL OR length(trim(intent_kind)) > 0)",
+     "ALTER TABLE engine_once ADD COLUMN target_key TEXT NULL",
+     "CREATE INDEX IF NOT EXISTS engine_once_owner_kind "
+     "ON engine_once(owner_module, intent_kind, target_key) WHERE outcome IS NULL",
+     "UPDATE engine_once SET "
+     "owner_module = CASE "
+     "WHEN key LIKE 'sb:%' OR key LIKE 'told:%' THEN 'sb' "
+     "WHEN key LIKE 'seats:%' THEN 'seats' "
+     "WHEN key LIKE 'desk:%' THEN 'desk' "
+     "ELSE 'msg' END, "
+     "intent_kind = CASE "
+     "WHEN key LIKE 'sb:start:%' OR key LIKE 'sb:start_seat:%' THEN 'start_seat' "
+     "WHEN key LIKE 'sb:wake:%' THEN 'wake' "
+     "WHEN key LIKE 'sb:write:%' THEN 'write' "
+     "WHEN key LIKE 'told:%' THEN 'watch_told' "
+     "WHEN key LIKE 'sb:%' THEN COALESCE(NULLIF(json_extract(intent, '$.kind'), ''), 'sb_action') "
+     "ELSE 'send' END, "
+     "target_key = COALESCE(NULLIF(json_extract(intent, '$.socket'), ''), "
+     "NULLIF(json_extract(intent, '$.target'), ''), key) "
+     "WHERE owner_module IS NULL"),
+    # 8 · W6-Engine-Typed P8 Enforcement: abort untyped 3-col inserts from old-snapshot detached children
+    ("CREATE TRIGGER IF NOT EXISTS engine_once_require_typed "
+     "BEFORE INSERT ON engine_once "
+     "WHEN NEW.owner_module IS NULL OR NEW.intent_kind IS NULL OR NEW.target_key IS NULL "
+     "BEGIN "
+     "SELECT RAISE(ABORT, 'engine_once requires typed owner_module, intent_kind, target_key'); "
+     "END",),
 )
 RETENTION_DELETE_LIMIT = 500      # P3 E3.2: maximum rows deleted in one retention transaction
 RETENTION_EXAMINE_LIMIT = 2000    # P3 E3.2: maximum index entries examined in one retention transaction
@@ -142,7 +183,7 @@ DK_KINDS: tuple = ("decision.opened", "decision.answered", "decision.applied",
 # The program records' facts (W4-B §2.1): each written by the prog package alone, beside its own rows in one
 # transaction — plus the queue's own invalidation so W4-E's SnapshotBuilder hears every SealQueue change.
 PROG_KINDS: tuple[str, ...] = ("prog.record_changed", "prog.wait_changed", "prog.sealed", "prog.reopened",
-                               "prog.seal_request_changed")
+                               "prog.seal_request_changed", "prog.pause_changed", "prog.config_changed")
 # The seats' notification (W4-E P1 §5.1): a program Conductor tenure opened or ended, written by the seats package
 # alone beside its own rows in the same transaction; standing roles emit none.
 SEATS_KINDS: tuple[str, ...] = ("tenure.changed",)
@@ -161,10 +202,13 @@ _READS = {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, s
 _READ_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list",
                  "journal_mode", "synchronous", "busy_timeout", "foreign_keys", "user_version", "data_version",
                  "page_count", "page_size", "freelist_count", "integrity_check", "quick_check"}   # read, never set
-# The six introspection pragmas always carry the table/index name in SQLite's arg2; they never write. Every other
-# readable pragma above is a value-bearing one (journal_mode, busy_timeout, …) and stays argument-free here. W2-A
-# called the same set ``_PRAGMA_ARGUMENT_READS`` and W5-A ``_TABLE_READ_PRAGMAS``; main's name is the one kept.
-_INTROSPECTION_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"}
+# The six introspection pragmas always carry the table/index name in SQLite's arg2; they never write. quick_check and
+# integrity_check join them because SQLite validates a CHECK-constrained ALTER TABLE ADD COLUMN with an internal
+# quick_check that carries the table name; all of them only read. Every other readable pragma above is a value-bearing
+# one (journal_mode, busy_timeout, …) and stays argument-free here. W2-A called the same set
+# ``_PRAGMA_ARGUMENT_READS`` and W5-A ``_TABLE_READ_PRAGMAS``; main's name is the one kept.
+_INTROSPECTION_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list",
+                          "quick_check", "integrity_check"}
 # action → which callback arguments name what it writes (each must carry the module's prefix)
 _WRITES = {
     sqlite3.SQLITE_INSERT: (0,), sqlite3.SQLITE_UPDATE: (0,), sqlite3.SQLITE_DELETE: (0,),
@@ -215,13 +259,20 @@ class OnceRefused(StoreError):
     """A second act on a once-only key: it was already acted on, or another process holds its intent."""
 
 
+class OnceCancelled(OnceRefused):
+    """A caller's read-only guard refused inside BEGIN IMMEDIATE before any engine_once row was written."""
+
+
 @dataclass(frozen=True)
 class Pending:
     """An intent recorded with no outcome yet: its act may or may not have happened, so it is reconciled, never
-    simply repeated."""
+    simply repeated. The typed fields are the W6-P1 ones (``None`` on a store that predates ``ENGINE_SCHEMA`` Step 7)."""
     key: str
     intent: dict
     intent_at: float
+    owner_module: str | None = None
+    intent_kind: str | None = None
+    target_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -444,11 +495,13 @@ def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, desk, alloc, mark, msg, strand, dk and prog (PROG_KINDS are journaled by prog alone, and ProgError/ProgNotMigrated live here so W4-B readers in switchboard and msg import them with no engine.prog import): additive schemas whose applied versions are hydrated from engine_schema when a store opens (a fresh Store.open() recognizes what is on disk, so a lazy schema check inside an open transaction is a no-op instead of a refused widening write), and prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting (the table-catalog PRAGMAs read their table argument, and a module may drop only a trigger named and owned with its own prefix), plus a journal whose Tx.event records the one writer a kind allows, the docket's five decision.* kinds and the program records' five prog.* kinds among them. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(); nested snapshots join a write without ending it and exclude further writes or once-only records. once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled before inserting on refusal. Two closed-allowlist retirement primitives own the only drops the store ever performs: drop_retired_tables drops RETIRED_TABLES and clears their RETIRED_SCHEMA_NAMES versions in one trusted transaction only after PRAGMA foreign_key_check passes, and rebuild_table_drop_fk rebuilds an FK_CLEANUP_TABLES table whose replacement DDL carries no desk_deliveries reference, copying every row through a side table and proving column order, row count and FK integrity before it commits. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
+#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, desk, alloc, mark, msg, strand, dk and prog (PROG_KINDS are journaled by prog alone, and ProgError/ProgNotMigrated live here so W4-B readers in switchboard and msg import them with no engine.prog import): additive schemas whose applied versions are hydrated from engine_schema when a store opens (a fresh Store.open() recognizes what is on disk, so a lazy schema check inside an open transaction is a no-op instead of a refused widening write), and prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting (the table-catalog PRAGMAs read their table argument, and a module may drop only a trigger named and owned with its own prefix), plus a journal whose Tx.event records the one writer a kind allows, the docket's five decision.* kinds and the program records' seven prog.* kinds (the pause and config change facts included) among them. OUTBOX_WRITES is the closed declared cross-module write allowlist, W6-P1's ('meta', 'prog') pair added strictly for the one-time typed cutover's atomic commit. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(); nested snapshots join a write without ending it and exclude further writes or once-only records. once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled before inserting on refusal. Two closed-allowlist retirement primitives own the only drops the store ever performs: drop_retired_tables drops RETIRED_TABLES and clears their RETIRED_SCHEMA_NAMES versions in one trusted transaction only after PRAGMA foreign_key_check passes, and rebuild_table_drop_fk rebuilds an FK_CLEANUP_TABLES table whose replacement DDL carries no desk_deliveries reference, copying every row through a side table and proving column order, row count and FK integrity before it commits. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. ENGINE_SCHEMA Step 7 adds engine_once's typed owner_module/intent_kind/target_key columns, the partial index engine_once_owner_kind and a deterministic CASE backfill ; Step 8 adds the BEFORE INSERT trigger engine_once_require_typed, which aborts an untyped 3-column insert from an old-snapshot child with sqlite3.IntegrityError and zero rows (FM-5). Act.intend takes those three fields and refuses a missing, empty or non-str one, or an owner_module outside MODULES, with ValueError before BEGIN IMMEDIATE and zero rows; a caller guard runs under a read-only ReadSnapshot inside the same BEGIN IMMEDIATE and a refusal rolls back as OnceCancelled with zero rows, and Store.pending_once filters pending intents by the typed columns. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
     shared by every thread of the process under the store's one lock (``_held``)."""
+
+    OUTBOX_WRITES = OUTBOX_WRITES   # the closed cross-module allowlist, reachable from the class too (W6-P1)
 
     def __init__(self, db: sqlite3.Connection, path: Path | None):
         self._lock = threading.RLock()   # the one lock: the connection and every piece of state below (``_held``)
@@ -887,11 +940,32 @@ class Store:
         return out
 
     def intents_pending(self) -> list[Pending]:
-        """Every intent with no outcome, oldest first: an act that may or may not have happened."""
+        """Every intent with no outcome, oldest first: an act that may or may not have happened. Column-safe on a
+        store that predates ``ENGINE_SCHEMA`` Step 7 (its typed fields answer ``None``)."""
         with self._held():
-            rows = self._run("SELECT key, intent, intent_at FROM engine_once WHERE outcome IS NULL "
+            rows = self._run("SELECT * FROM engine_once WHERE outcome IS NULL "
                              "ORDER BY intent_at, key").fetchall()
-        return [Pending(r["key"], json.loads(r["intent"]), r["intent_at"]) for r in rows]
+        return [Pending(r["key"], json.loads(r["intent"]), r["intent_at"],
+                        r["owner_module"] if "owner_module" in r.keys() else None,
+                        r["intent_kind"] if "intent_kind" in r.keys() else None,
+                        r["target_key"] if "target_key" in r.keys() else None) for r in rows]
+
+    def pending_once(self, owner_module: str | None = None,
+                     intent_kind: str | None = None) -> list[Pending]:
+        """Pending intents (``outcome IS NULL``) filtered by the typed columns, oldest first: the W6-P1 typed
+        reconciliation query (a store that predates ``ENGINE_SCHEMA`` Step 7 has no such columns and raises)."""
+        where, args = ["outcome IS NULL"], []
+        if owner_module is not None:
+            where.append("owner_module = ?")
+            args.append(owner_module)
+        if intent_kind is not None:
+            where.append("intent_kind = ?")
+            args.append(intent_kind)
+        with self._held():
+            rows = self._run("SELECT * FROM engine_once WHERE " + " AND ".join(where)
+                             + " ORDER BY intent_at, key", args).fetchall()
+        return [Pending(r["key"], json.loads(r["intent"]), r["intent_at"],
+                        r["owner_module"], r["intent_kind"], r["target_key"]) for r in rows]
 
     # ------------------------------------------------------------------ backup
 
@@ -1247,21 +1321,52 @@ class Act:
         self.outcome: str | None = row["outcome"] if row else None
         self.outcome_at: float | None = row["outcome_at"] if row else None
         self.evidence: dict | None = json.loads(row["evidence"]) if row and row["evidence"] else None
+        columns = row.keys() if row is not None else ()
+        self.owner_module: str | None = row["owner_module"] if "owner_module" in columns else None
+        self.intent_kind: str | None = row["intent_kind"] if "intent_kind" in columns else None
+        self.target_key: str | None = row["target_key"] if "target_key" in columns else None
 
-    def intend(self, intent: dict) -> dict:
-        """Commit intent before effect."""
+    def intend(self, intent: dict, *, owner_module: str | None = None, intent_kind: str | None = None,
+               target_key: str | None = None,
+               guard: Callable[[ReadSnapshot], bool] | None = None) -> dict:
+        """Commit intent before effect. A caller's ``guard`` runs read-only inside the same ``BEGIN IMMEDIATE`` before
+        the row is written, so a falsy answer raises ``OnceCancelled`` with zero rows.
+
+        A typed act names its owner and kind: ``owner_module`` (one of ``MODULES``), ``intent_kind`` and ``target_key``
+        must all be non-empty strings, or the intent is refused with ``ValueError`` before ``BEGIN IMMEDIATE`` opens —
+        nothing is written and no transaction is taken (``FM-5``). The ``ENGINE_SCHEMA`` Step 8 trigger
+        ``engine_once_require_typed`` is the same rule at the SQLite boundary, for an old-snapshot child whose own
+        Python predates it."""
         if self.outcome is not None:
             raise OnceRefused(f"{self.key} was already acted on ({self.outcome}); it is never acted on again")
         if self.intent is not None:
             raise OnceRefused(f"{self.key} already holds an intent: reconcile it, never replace it")
+        if not isinstance(owner_module, str) or not owner_module.strip() or owner_module not in MODULES:
+            raise ValueError(f"owner_module must be one of {MODULES}, got {owner_module!r}")
+        if not isinstance(intent_kind, str) or not intent_kind.strip():
+            raise ValueError(f"intent_kind must be a non-empty string, got {intent_kind!r}")
+        if not isinstance(target_key, str) or not target_key.strip():
+            raise ValueError(f"target_key must be a non-empty string, got {target_key!r}")
         text, at = _dump(intent), time.time()
         try:
             with self.store._own():
-                self.store._run("INSERT INTO engine_once(key, intent, intent_at) VALUES (?,?,?)", (self.key, text, at))
+                if guard is not None:
+                    snap = self.store._read_tx = ReadSnapshot(self.store)
+                    try:
+                        allowed = bool(guard(snap))
+                    finally:
+                        snap._closed = True
+                        self.store._read_tx = None
+                    if not allowed:
+                        raise OnceCancelled(f"{self.key}: caller guard refused before intent")
+                self.store._run(
+                    "INSERT INTO engine_once(key, intent, intent_at, owner_module, intent_kind, target_key) "
+                    "VALUES (?,?,?,?,?,?)", (self.key, text, at, owner_module, intent_kind, target_key))
         except sqlite3.IntegrityError:
             self._load(self.store._once_row(self.key))
             raise OnceRefused(f"{self.key}: another process recorded its intent first") from None
         self.intent, self.intent_at = json.loads(text), at
+        self.owner_module, self.intent_kind, self.target_key = owner_module, intent_kind, target_key
         return self.intent
 
     def done(self, outcome: str, evidence: dict | None = None) -> str:

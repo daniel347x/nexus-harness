@@ -25,10 +25,41 @@ def new_input_ids(agent: str | None = None) -> tuple[str, str]:
 
 
 # @beacon[
+#   id=memory-seats@verify_persisted_first_input,
+#   slice_labels=opc-memory,opc-runtime-code,
+#   kind=ast,
+#   comment=Read one started proxy seat's first-input recovery record back from disk before any host contact and refuse with SeatError unless its session backend message id prompt text and OpenCode system prompt and directory all match byte for byte; the exact gate that replaces the swallowed write error of record_first_input.,
+# ]
+def _verify_persisted_first_input(eid: str, *, backend: str, message_id: str, text: str,
+                                  system_prompt: str | None = None, directory: str | None = None) -> dict:
+    """Prove the durable first input reached its file before a proxy seat may touch its host.
+
+    ``oc_seat.record_first_input`` prints a warning and starts anyway when its write fails, so the launch of a
+    recording seat is gated on this concrete on-disk readback instead: any missing, unreadable or mismatched
+    record raises ``SeatError`` with no session created and nothing sent."""
+    import json
+    import oc_seat
+    from oc_backend import SeatError
+    try:
+        record = json.loads(oc_seat.first_input_path(eid).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise SeatError(f"❌ {eid}: first-input recovery record failed on-disk readback; "
+                        "no host contact made") from error
+    matched = (isinstance(record, dict) and record.get("session") == eid
+               and record.get("backend") == backend and record.get("message_id") == message_id
+               and record.get("text") == text)
+    if matched and backend == "opencode":
+        matched = record.get("system_prompt") == system_prompt and record.get("directory") == directory
+    if not matched:
+        raise SeatError(f"❌ {eid}: first-input recovery record failed on-disk readback; no host contact made")
+    return record
+
+
+# @beacon[
 #   id=memory-seats@start_seat,
 #   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Start registered memory or daily-engine seats through vocab on Claude and inline OpenCode with registry birth kind class owner and row; retain doctrine preallocated native ids caller attribution extra run labels and context target. Neon background exclusion and Dan's no-GPT Desk ruling precede launch effects.,
+#   comment=Start registered memory or daily-engine seats through vocab on Claude and inline OpenCode with registry birth kind class owner and row; retain doctrine preallocated native ids caller attribution extra run labels and context target. A proxy seat writes its first-input recovery record and proves it on disk before any host create or launch (SeatError otherwise). Neon background exclusion and Dan's no-GPT Desk ruling precede launch effects.,
 # ]
 def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], str], *,
                model: str | None = None, effort: str | None = None, context_target: float = 0.65,
@@ -84,6 +115,12 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
         extras = {key: value for key, value in (extra_labels or {}).items()
                   if key not in ("kind", "lifetime_class", "accounting_owner")}
         oc_meta = vocab.opencode(vocab.Start(kind, stamp), memory_role=kind, **extras)
+        full_prompt = prompt(eid)
+        if kind == "proxy":
+            oc_seat.record_first_input(eid, "opencode", full_prompt, None, socket=None, message_id=mid,
+                                       system_prompt=system, directory=str(run_dir))
+            _verify_persisted_first_input(eid, backend="opencode", message_id=mid, text=full_prompt,
+                                          system_prompt=system, directory=str(run_dir))
         try:
             sid = (quick_start or oc_seat.start_quick)(
                 agent=agent, socket=None, title=(extra_labels or {}).get("desk") or f"Memory {kind}",
@@ -103,8 +140,14 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
 
     system += "\n\n---\n\n" + RUNTIME
     eid = new_execution_id()
+    mid = message_uuid or str(uuid.uuid4())
     body = first_message(eid) if callable(first_message) else first_message
     prompt = f"You are the {kind} (session {eid}).\n\n" + body
+    if kind == "proxy":
+        import oc_seat
+        oc_seat.record_first_input(eid, "claude", prompt, None, socket=None, message_id=mid,
+                                   system_prompt=system, directory=str(run_dir))
+        _verify_persisted_first_input(eid, backend="claude", message_id=mid, text=prompt)
     choice = launch_choice(model=selected, variant=effort)
     from engine.meta import vocab
     import oc_stamp
@@ -116,8 +159,7 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
     return start(model=choice["model"], effort=choice["effort"], system_prompt=system,
                  prompt=prompt, role="worker", cwd=str(run_dir), execution_id=eid,
                  context_target=context_target,
-                 labels=labels,
-                 **({"message_uuid": message_uuid} if message_uuid is not None else {}))
+                 labels=labels, message_uuid=mid)
 
 
 # @beacon[

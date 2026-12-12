@@ -18,6 +18,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1471,88 +1472,505 @@ def proxy_answers(reply, round_, db, *, fresh_days=30, now_ms=None):
     return "\n".join(view), verified
 
 
+def _proxy_backend(proxy_session: str, agent: str | None = None) -> str:
+    """The native backend a proxy session id names; the id wins over the configured agent's route."""
+    if proxy_session.startswith("cc-"):
+        return "claude"
+    if proxy_session.startswith("ses_"):
+        return "opencode"
+    if agent:
+        import oc_backend
+        return oc_backend.backend_for(agent)
+    return "claude"
+
+
+def _extract_oc_message_text(item) -> str | None:
+    """The exact text an OpenCode message item carries, from ``text``, its payload, or its text parts."""
+    if not isinstance(item, Mapping):
+        return None
+    text = item.get("text")
+    if isinstance(text, str):
+        return text
+    payload = item.get("payload")
+    if isinstance(payload, Mapping) and isinstance(payload.get("text"), str):
+        return payload["text"]
+    parts = item.get("parts")
+    if isinstance(parts, (list, tuple)):
+        texts = [part.get("text") for part in parts
+                 if isinstance(part, Mapping) and part.get("type") == "text" and isinstance(part.get("text"), str)]
+        if texts:
+            return "".join(texts)
+    return None
+
+
+# @beacon[
+#   id=opc-memory@desk_proxy_first_input,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Classifies whether a proxy session holds exactly its recorded first input: an OpenCode session is read before its exact msg_ id in inbox or paged history with the unchanged body, a Claude execution by its state and per-UUID receipt, and session existence alone never returns input_received; session_absent, session_exists_input_missing, session_gone_unasked, input_conflict, receipt_uncertain and host_unreadable stay distinct so no caller resends what it cannot prove was not admitted.,
+# ]
+def proxy_first_input_state(backend: str, eid: str, mid: str, expected_text: str) -> tuple[str, str | None]:
+    """Classify whether the proxy session holds exactly its recorded first input.
+
+    Session existence alone never answers ``input_received``: the native owner's exact id and unchanged body
+    are required, and every unreadable or unsure answer is returned as its own retryable kind so no caller can
+    resend a message it cannot prove was not admitted."""
+    if backend == "opencode":
+        import oc_client
+        try:
+            oc_client.oc_get(f"/api/session/{eid}")
+        except oc_client.OpenCodeError as error:
+            if error.status == 404:
+                return "session_absent", None
+            return "host_unreadable", str(error)
+        except Exception as error:  # a transport failure is not absence
+            return "host_unreadable", f"{type(error).__name__}: {error}"
+        try:
+            state, item = oc_client.prompt_evidence(eid, mid)
+        except Exception as error:
+            return "receipt_uncertain", str(error)
+        if state in ("delivered", "pending") and isinstance(item, Mapping) and item.get("id") == mid:
+            if _extract_oc_message_text(item) == expected_text:
+                return "input_received", state
+            return "input_conflict", "admitted prompt text mismatch"
+        if state == "missing":
+            try:
+                inbox = oc_client.oc_inbox(eid)
+                recent = oc_client.oc_recent_messages(eid, 1)
+            except Exception as error:
+                return "receipt_uncertain", str(error)
+            if not inbox and not recent:
+                return "session_exists_input_missing", None
+            return "input_conflict", "another input already exists on proxy session"
+        return "receipt_uncertain", str(state)
+    import oc_claude
+    try:
+        host = oc_claude.connect()
+    except Exception as error:
+        return "host_unreadable", str(error)
+    try:
+        status = host.call("state", execution_id=eid, wait=True)
+    except Exception as error:
+        if getattr(error, "code", None) == "EXECUTION_NOT_FOUND" or "EXECUTION_NOT_FOUND" in str(error):
+            return "session_absent", None
+        return "host_unreadable", str(error)
+    try:
+        receipt = host.call("receipt", execution_id=eid, message_uuid=mid, wait=True)
+    except Exception as error:
+        return "receipt_uncertain", str(error)
+    if receipt is not None:
+        status_text = receipt.get("status")
+        if status_text in ("uncertain", "withheld"):
+            return "receipt_uncertain", str(status_text)
+        if receipt.get("acknowledged") or receipt.get("completed") or status_text == "accepted":
+            if receipt.get("message_uuid") != mid:
+                return "input_conflict", "Claude receipt message_uuid mismatch"
+            if receipt.get("text") is not None and receipt.get("text") != expected_text:
+                return "input_conflict", "Claude receipt text mismatch"
+            expected_sha = hashlib.sha256(expected_text.encode("utf-8")).hexdigest()
+            if receipt.get("body_sha256") is not None and receipt.get("body_sha256") != expected_sha:
+                return "input_conflict", "Claude receipt body_sha256 mismatch"
+            return "input_received", ("acknowledged"
+                                      if (receipt.get("acknowledged") or receipt.get("completed")) else "accepted")
+        return "receipt_uncertain", str(status_text)
+    if status.get("last_input_uuid") or (status.get("pending_message_uuids") or []):
+        return "input_conflict", "another input present on Claude proxy"
+    if status.get("owner") == "gone":
+        return "session_gone_unasked", None
+    return "session_exists_input_missing", None
+
+
+def _proxy_round_from_rows(path, rows, desk) -> dict:
+    """Rebuild the round in hand from its typed rows, with the display YAML's own fields when it still exists."""
+    round_num = int(rows[0]["round_num"])
+    round_ = {"round": round_num,
+              "questions": [{"n": int(row["question_num"]), "q": row["question_text"],
+                             "item_ref": row["item_ref"], "ruling_id": row["ruling_id"]} for row in rows]}
+    scratch = Path(path) / "rounds" / f"round-{round_num}.yaml"
+    if scratch.exists():
+        stored = formats._load(scratch.read_text(encoding="utf-8"))
+        if isinstance(stored, dict):
+            round_ = {**stored, **round_}
+    round_.setdefault("bar", list(desk.get_modes()["default"]["bar"]))
+    return round_
+
+
+def _wait_for_proxy_mail(store, mail_key: str, *, deadline: float,
+                         poll_s: float = 0.5) -> tuple[str, str | None, str | None]:
+    """Wait for one follow-up round's steer message to reach a delivery that names its native input.
+
+    ``("delivered", native_message_id, None)`` once a settled row carries the native identity (or one of its
+    admitted or resolved attempts does); ``("timeout", None, detail)`` while the row is still pending or
+    delivering at the deadline, with zero sleep when the deadline has already passed; ``("failed", None, detail)``
+    for a missing row, a delivery without a native identity, or any state that can never complete."""
+    while True:
+        with store.read_snapshot() as snap:
+            rows = snap.read("SELECT id, state, native_message_id, consumed_state, why FROM msg_messages"
+                             " WHERE key=?", (mail_key,))
+        if not rows:
+            return "failed", None, f"mail message {mail_key!r} is missing from msg_messages"
+        row = dict(rows[0])
+        if row["state"] == "delivered" or row["consumed_state"] == "consumed":
+            native_mid = row["native_message_id"]
+            if not native_mid:
+                with store.read_snapshot() as snap:
+                    attempts = snap.read(
+                        "SELECT native_message_id FROM msg_attempts WHERE message=?"
+                        " AND state IN ('admitted', 'resolved') ORDER BY n DESC LIMIT 1", (row["id"],))
+                if attempts:
+                    native_mid = attempts[0]["native_message_id"]
+            if not native_mid:
+                return "failed", None, f"mail {mail_key!r} is delivered without a native_message_id"
+            return "delivered", str(native_mid), None
+        if row["state"] in ("pending", "delivering"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "timeout", None, f"mail {mail_key!r} is still {row['state']}"
+            time.sleep(min(poll_s, remaining))
+            continue
+        return "failed", None, (f"mail {mail_key!r} cannot be delivered (state={row['state']!r}"
+                                + (f": {row['why']}" if row["why"] else "") + ")")
+
+
+def _wait_for_proxy_turn_input(session: str, native_mid: str, *, deadline: float,
+                               result_text: list[str], poll_s: float = 0.5) -> int:
+    """Wait for the turn answering ``native_mid`` and append only that turn's assistant reply text.
+
+    A later round never collects the previous round's words: OpenCode completion requires the closing idle
+    witness after the delivered input and before any later user input, not a cached card or an empty active map.
+    Claude and Antigravity use their exact input receipts. Returns 0 with the final non-empty reply appended,
+    2 at the deadline, 4 on attention, and raises ``oc_claude.SeatError`` when the session is gone."""
+    import oc_backend
+    import oc_claude
+    if oc_backend.is_agy_handle(session):
+        import oc_agy
+        remaining = max(0.0, deadline - time.monotonic())
+        with contextlib.redirect_stdout(io.StringIO()):
+            return oc_agy.wait_turn(session, max_s=remaining, result_text=result_text,
+                                    message_uuid=native_mid)
+    if oc_backend.is_claude_handle(session):
+        host = oc_claude.connect(require_seats=False, wait=False)
+        while True:
+            receipt = host.call("receipt", execution_id=session, message_uuid=native_mid, wait=False)
+            turn = oc_claude._input_turn(receipt) if receipt is not None else None
+            if turn is not None:
+                if turn.phase == "attention":
+                    return oc_backend.EXIT_ATTENTION
+                if turn.phase == "done":
+                    final = str((turn.evidence.get("result") or {}).get("result") or "").strip()
+                    result_text.append(final)
+                    return 0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 2
+            time.sleep(min(poll_s, remaining))
+    import oc_client
+    import seat_turn
+    from engine.meta.opencode import outcome
+    while True:
+        msgs = oc_client.oc_messages(session)
+        idx = next((i for i, message in enumerate(msgs)
+                    if isinstance(message, Mapping) and message.get("id") == native_mid), None)
+        idle_msg = None
+        if idx is not None:
+            turn_asst = []
+            for idle_pos, message in enumerate(msgs[idx + 1:], start=idx + 1):
+                kind = oc_client.msg_type(message)
+                if kind == "user":
+                    break
+                if kind == "assistant":
+                    turn_asst.append(message)
+                if kind == "idle":
+                    idle_msg = message
+                    break
+            if idle_msg is not None:
+                ended, _error = outcome(msgs[:idle_pos + 1])
+                if ended in ("failed", "interrupted"):
+                    return oc_backend.EXIT_ATTENTION
+                if ended == "succeeded":
+                    for message in reversed(turn_asst):
+                        final = (oc_client.msg_text(message)
+                                 or _extract_oc_message_text(message) or "").strip()
+                        if final:
+                            result_text.append(final)
+                            return 0
+                    return oc_backend.EXIT_ATTENTION
+        if idle_msg is None:
+            try:
+                turn = seat_turn.turn_end(session)
+            except Exception:  # an unreadable card is unknown, never done
+                turn = None
+            phase = getattr(turn, "phase", "unknown") if turn is not None else "unknown"
+            if phase == "gone":
+                raise oc_claude.SeatError(f"proxy session {session} is gone")
+            if phase == "attention" and (turn.evidence or {}).get("input_id") == native_mid:
+                return oc_backend.EXIT_ATTENTION
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 2
+        time.sleep(min(poll_s, remaining))
+
+
 # @beacon[
 #   id=opc-memory@desk_ask_proxy,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Start or follow up the run's Grill Me proxy from the Desk database state through the existing memory launcher and backend-neutral steer and seat wait owners; keeps only rounds/ and proxy/ scratch on disk, persists proxy_session and both round counters in desk_runs, adopts the read-only memory reader, and collects without resending before verifying the final YAML against refs and the round bar.,
+#   comment=Start or collect the run's Grill Me proxy from the typed desk_proxy_rounds and desk_proxy_answers rows through the existing memory launcher and backend-neutral wait owner: an exclusive claim commits the durable prompt text and the pre-minted native input identity before any host contact, a first round becomes dispatched only on a verified exact first-input receipt (a create-to-send kill is finished by oc_seat.finish_first_input and re-verified, an uncertain or unreadable receipt never resends), a collect on an already dispatched first round skips the claim and the launch and collects, a later round commits its rows and its one steer message in the same desk+msg transaction and its collect waits for that message's delivery and native input completion (OpenCode's own closing idle witness) so only that round's final non-empty reply is recorded, and collect records the answers idempotently with zero writes on a repeat while every round scratch file stays display only.,
 # ]
 def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=None, wait=None,
                   db=None, live_turns=None, desk=None):
+    from engine.desk.store import DeskProxyInFlight
+    from proc_witness import proc_witness
     with _open_live_desk(cfg, read_only=False, desk=desk) as d:
         if reason := caller_allowed(args.run, caller_details=caller_details):
             print("REFUSED: " + reason)
             return 1
         with d.store.read_snapshot() as snap:
-            rows = snap.read("SELECT * FROM desk_runs WHERE run_id=?", (args.run,))
-            if not rows:
+            found = snap.read("SELECT * FROM desk_runs WHERE run_id=?", (args.run,))
+            if not found:
                 raise ValueError(f"Desk run not found: {args.run}")
-            run = dict(rows[0])
-        path = run_dir(cfg, run["run_id"])
+            run = dict(found[0])
+        run_id = run["run_id"]
+        path = run_dir(cfg, run_id)
         (path / "rounds").mkdir(parents=True, exist_ok=True)
         (path / "proxy").mkdir(parents=True, exist_ok=True)
+        proxy_cfg = cfg["seats"]["proxy"]
+        agent = proxy_cfg.get("agent")
+        claimant = proc_witness(os.getpid())
+
+        def rounds_of(number):
+            with d.store.read_snapshot() as snap:
+                return [dict(r) for r in snap.read(
+                    "SELECT * FROM desk_proxy_rounds WHERE run_id=? AND round_num=? ORDER BY question_num",
+                    (run_id, number))]
+
+        def collect_hint():
+            print(f"oc.sh desk ask-proxy --run {run_id} --collect")
+
+        def expected_for(session, body):
+            return f"You are the proxy (session {session}).\n\n" + (body or "")
+
+        def launch(session, message, body):
+            """Start the proxy seat once through the existing memory launcher, on the claimed identity."""
+            with contextlib.redirect_stdout(io.StringIO()):
+                return (start_seat or seats.start_seat)(
+                    "proxy", path / "proxy", body, **proxy_cfg,
+                    extra_labels={"run": run_id, "desk": run["desk_label"]},
+                    new_execution_id=lambda _sid=session: _sid, message_uuid=message)
+
+        def dispatch(session, message, receipt):
+            return d.mark_proxy_dispatched(run_id, round_num, proxy_session=session,
+                                           round_input_uuid=message, input_receipt_state=receipt)
+
         if args.collect:
-            if not run.get("proxy_round"):
+            with d.store.read_snapshot() as snap:
+                latest = snap.read("SELECT MAX(round_num) AS n FROM desk_proxy_rounds WHERE run_id=?",
+                                   (run_id,))[0]["n"]
+            if latest is None:
                 raise ValueError("no proxy round to collect")
-            round_ = read_json(path / "rounds" / "pending.json")
+            round_num = int(latest)
+            rows = rounds_of(round_num)
+            round_ = _proxy_round_from_rows(path, rows, d)
+            if (int(run["proxy_round_completed"] or 0) >= round_num
+                    and all(row["state"] == "answered" for row in rows)):
+                committed = [row["answer"] for row in d.proxy_rounds(run_id)
+                             if row["round_num"] == round_num and row["answer"] is not None]
+                if args.json:
+                    emit({"round": round_num, "answers": committed, "view": ""}, args)
+                else:
+                    print(f"Round {round_num} is already answered; nothing collected.")
+                return 0
         else:
             round_ = validate_round(formats._load(Path(args.round_file).read_text(encoding="utf-8")))
-            (path / "rounds" / f"round-{round_['round']}.yaml").write_text(formats._dump(round_), encoding="utf-8")
-            write_json(path / "rounds/pending.json", round_)
-            with d.store.write("desk") as tx:
-                tx.execute("UPDATE desk_runs SET proxy_round=? WHERE run_id=?", (round_["round"], run["run_id"]))
-            run["proxy_round"] = round_["round"]
+            round_num = int(round_["round"])
+            (path / "rounds" / f"round-{round_num}.yaml").write_text(formats._dump(round_), encoding="utf-8")
+            rows = rounds_of(round_num)
         index = db if db is not None else store.open_reader(cfg)
         try:
             import oc_claude
             try:
-                if not args.collect:
-                    if not run.get("proxy_session"):
-                        first = proxy_context(cfg, index, round_, live_turns=live_turns)
-                        with contextlib.redirect_stdout(io.StringIO()):
-                            receipt = (start_seat or seats.start_seat)(
-                                "proxy", path / "proxy", first, **cfg["seats"]["proxy"],
-                                extra_labels={"run": run["run_id"], "desk": run["desk_label"]})
-                        run["proxy_session"] = receipt["execution_id"]
+                session = run.get("proxy_session")
+                if round_num == 1:
+                    if not args.collect:
+                        if rows:
+                            session, round_input = rows[0]["proxy_session"], rows[0]["round_input_uuid"]
+                            prompt_body = rows[0]["first_prompt_text"]
+                        else:
+                            prompt_body = proxy_context(cfg, index, round_, live_turns=live_turns)
+                            session, round_input = seats.new_input_ids(agent)
+                        claimed = d.claim_proxy_round(
+                            run_id, 1, round_["questions"], proxy_session=session,
+                            round_input_uuid=round_input, claimant=claimant, first_prompt_text=prompt_body)
                     else:
-                        with contextlib.redirect_stdout(io.StringIO()):
-                            if follow_up:
-                                follow_up(run["proxy_session"], formats._dump(round_))
-                            else:
-                                import oc_steer
-                                argv = ["--sid", run["proxy_session"], "--asks", "--force", "--no-reminder",
-                                        "--file", str(path / "rounds" / f"round-{round_['round']}.yaml")]
-                                code = asyncio.run(oc_steer.run(oc_steer.build_parser().parse_args(argv)))
-                                if code:
-                                    raise oc_claude.SeatError(f"Proxy follow-up returned {code}.")
-                    with d.store.write("desk") as tx:
-                        tx.execute("UPDATE desk_runs SET proxy_session=?, proxy_round=? WHERE run_id=?",
-                                   (run["proxy_session"], run.get("proxy_round"), run["run_id"]))
+                        if not rows:
+                            raise ValueError("no proxy round to collect")
+                        if all(row["state"] == "dispatched" for row in rows):
+                            session, round_input = rows[0]["proxy_session"], rows[0]["round_input_uuid"]
+                            prompt_body = rows[0]["first_prompt_text"]
+                            claimed = None
+                        else:
+                            claimed = d.claim_proxy_round(
+                                run_id, 1, round_["questions"], proxy_session=rows[0]["proxy_session"],
+                                round_input_uuid=rows[0]["round_input_uuid"], claimant=claimant,
+                                first_prompt_text=rows[0]["first_prompt_text"])
+                    if claimed is not None:
+                        session, round_input = claimed["proxy_session"], claimed["round_input_uuid"]
+                        prompt_body = claimed["first_prompt_text"]
+                    backend = _proxy_backend(session, agent)
+                    expected = expected_for(session, prompt_body)
+                    if (claimed is not None and not args.collect
+                            and not claimed["reclaimed"] and not claimed["rotated"]):
+                        launch(session, round_input, prompt_body)
+                        kind, detail = proxy_first_input_state(backend, session, round_input, expected)
+                        if kind == "input_received":
+                            dispatch(session, round_input, detail)
+                        elif kind == "input_conflict":
+                            print("Proxy first input conflict: " + str(detail))
+                            return 3
+                        else:
+                            print(f"Proxy first input is {kind}: {detail}")
+                            collect_hint()
+                            return 2
+                    elif claimed is not None:
+                        kind, detail = proxy_first_input_state(backend, session, round_input, expected)
+                        if kind == "input_received":
+                            dispatch(session, round_input, detail)
+                        elif kind == "session_exists_input_missing":
+                            import oc_seat
+                            try:
+                                with contextlib.redirect_stdout(io.StringIO()):
+                                    ans = oc_seat.finish_first_input(session)
+                            except (SystemExit, Exception) as error:
+                                print("Proxy first input could not be finished: " + str(error))
+                                collect_hint()
+                                return 2
+                            if not (isinstance(ans, Mapping) and ans.get("session") == session
+                                    and ans.get("message_id") == round_input
+                                    and ans.get("state") in ("delivered", "pending", "acknowledged", "accepted")):
+                                print("Proxy first input recovery returned an unverified receipt: " + str(ans))
+                                collect_hint()
+                                return 2
+                            kind, detail = proxy_first_input_state(backend, session, round_input, expected)
+                            if kind == "input_conflict":
+                                print("Proxy first input conflict: " + str(detail))
+                                return 3
+                            if kind != "input_received":
+                                print(f"Proxy first input is {kind}: {detail}")
+                                collect_hint()
+                                return 2
+                            dispatch(session, round_input, ans["state"])
+                        elif kind == "session_absent":
+                            launch(session, round_input, prompt_body)
+                            kind, detail = proxy_first_input_state(backend, session, round_input, expected)
+                            if kind != "input_received":
+                                print(f"Proxy first input is {kind}: {detail}")
+                                collect_hint()
+                                return 2
+                            dispatch(session, round_input, detail)
+                        elif kind == "session_gone_unasked":
+                            session, round_input = seats.new_input_ids(agent)
+                            claimed = d.claim_proxy_round(
+                                run_id, 1, round_["questions"], proxy_session=session,
+                                round_input_uuid=round_input, claimant=claimant,
+                                first_prompt_text=prompt_body, replace_gone_session=run.get("proxy_session"))
+                            session, round_input = claimed["proxy_session"], claimed["round_input_uuid"]
+                            expected = expected_for(session, prompt_body)
+                            launch(session, round_input, prompt_body)
+                            kind, detail = proxy_first_input_state(backend, session, round_input, expected)
+                            if kind != "input_received":
+                                print(f"Proxy first input is {kind}: {detail}")
+                                collect_hint()
+                                return 2
+                            dispatch(session, round_input, detail)
+                        elif kind == "input_conflict":
+                            print("Proxy first input conflict: " + str(detail))
+                            return 3
+                        else:
+                            print(f"Proxy first input is {kind}: {detail}")
+                            collect_hint()
+                            return 2
+                else:
+                    if not session:
+                        raise ValueError("no proxy session to follow up")
+                    if not args.collect:
+                        round_input = seats.new_input_ids(agent)[1]
+                        if follow_up is None:
+                            claimed = d.claim_proxy_round(
+                                run_id, round_num, round_["questions"], proxy_session=session,
+                                round_input_uuid=round_input, claimant=claimant,
+                                mail_body=formats._dump(round_))
+                        else:
+                            claimed = d.claim_proxy_round(
+                                run_id, round_num, round_["questions"], proxy_session=session,
+                                round_input_uuid=round_input, claimant=claimant)
+                            follow_up(session, formats._dump(round_))
+                            d.mark_proxy_dispatched(run_id, round_num, proxy_session=session,
+                                                    round_input_uuid=round_input,
+                                                    input_receipt_state="accepted")
+                        session = claimed["proxy_session"]
+                with d.store.read_snapshot() as snap:
+                    round_rows = [dict(row) for row in snap.read(
+                        "SELECT state, mail_key, proxy_session FROM desk_proxy_rounds"
+                        " WHERE run_id=? AND round_num=?", (run_id, round_num))]
+                states = [row["state"] for row in round_rows]
+                if not states or any(state != "dispatched" for state in states):
+                    print(f"Proxy round {round_num} is {', '.join(sorted(set(states))) or 'absent'}: not dispatched")
+                    collect_hint()
+                    return 2
+                mail_key = next((row["mail_key"] for row in round_rows if row["mail_key"]), None)
+                session = session or round_rows[0]["proxy_session"]
+                deadline = time.monotonic() + max(0.0, float(args.max or 0))
                 buf = []
-                if wait:
-                    rc = wait(run["proxy_session"], max_s=args.max, result_text=buf, out=lambda *_: None)
+                if round_num > 1 and mail_key:
+                    mail_state, native_mid, mail_detail = _wait_for_proxy_mail(
+                        d.store, mail_key, deadline=deadline)
+                    if mail_state == "timeout":
+                        print(f"Proxy follow-up {mail_detail}.")
+                        collect_hint()
+                        return 2
+                    if mail_state != "delivered":
+                        print(f"Proxy follow-up delivery failed: {mail_detail}")
+                        return 3
+                    if wait:
+                        import inspect
+                        remaining = max(0, int(math.ceil(deadline - time.monotonic())))
+                        parameters = inspect.signature(wait).parameters
+                        if "message_uuid" in parameters or any(
+                                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                                for parameter in parameters.values()):
+                            rc = wait(session, max_s=remaining, result_text=buf, out=lambda *_: None,
+                                      message_uuid=native_mid)
+                        else:
+                            rc = wait(session, max_s=remaining, result_text=buf, out=lambda *_: None)
+                    else:
+                        rc = _wait_for_proxy_turn_input(session, native_mid, deadline=deadline,
+                                                        result_text=buf)
+                elif wait:
+                    rc = wait(session, max_s=args.max, result_text=buf, out=lambda *_: None)
                 else:
                     import oc_seat
                     with contextlib.redirect_stdout(io.StringIO()):
-                        rc = oc_seat.wait_any(run["proxy_session"], max_s=args.max, result_text=buf)
+                        rc = oc_seat.wait_any(session, max_s=args.max, result_text=buf)
+            except DeskProxyInFlight as error:
+                print(str(error))
+                collect_hint()
+                return 2
             except oc_claude.SeatError as error:
-                d.update_run_state(run["run_id"], "failed", why=str(error))
+                d.update_run_state(run_id, "failed", why=str(error))
                 print("Proxy could not start or continue: " + str(error))
                 return 3
             if rc:
                 print(f"Proxy wait returned {rc}.")
                 if rc == 2:
-                    print(f"oc.sh desk ask-proxy --run {run['run_id']} --collect")
+                    collect_hint()
                     return 2
                 return 1
             view, answers = proxy_answers("\n\n".join(buf), round_, index, fresh_days=cfg.get("fresh_days", 30))
-            base = path / "rounds" / f"round-{round_['round']}"
+            base = path / "rounds" / f"round-{round_num}"
             base.with_suffix(".answers.txt").write_text(view + "\n", encoding="utf-8")
-            with d.store.write("desk") as tx:
-                tx.execute("UPDATE desk_runs SET proxy_round_completed=? WHERE run_id=?",
-                           (round_["round"], run["run_id"]))
+            d.record_proxy_answers(run_id, round_num, answers)
             if args.json:
-                emit({"round": round_["round"], "answers": answers, "view": view}, args)
+                emit({"round": round_num, "answers": answers, "view": view}, args)
             else:
                 print(view)
             return 0

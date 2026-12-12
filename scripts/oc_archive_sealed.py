@@ -252,8 +252,9 @@ def quiet_clock(changed, moves):
 
 async def quick_evidence(wf, core, root_id, seals_dock, now, moves=None):
     """Recheck the shared done-quick reading live, then Dan's pause, the clock and cached follow-ups.
-    Only a known young clock is an ordinary age hold; Dan's pause (Program Core's answer, asked fresh only for a root
-    holding a pause block: oc_seal_status.pause_hold) is an ordinary pause hold, never sealed by age.
+    Only a known young clock is an ordinary age hold; Dan's pause (oc_seal_status.pause_hold: the typed engine store
+    decides first, and only a program whose store holds a pause row asks Program Core fresh) is an ordinary pause hold,
+    never sealed by age.
     moves (carry_moves) take a carry_forward move off the clock: the root keeps the quiet time it had before."""
     live = json.loads(await wf.call("node", "read", {"node_handle": root_id, "as_raw_node": False}))
     if live.get("id") != root_id or live.get("archived") or live.get("archive_warning"):
@@ -262,10 +263,9 @@ async def quick_evidence(wf, core, root_id, seals_dock, now, moves=None):
     parsed = status.parse_root(live.get("note"))
     if not parsed["done_quick"]:
         raise Hold(parsed["quick_error"])
-    if parsed["pause"] is not None:
-        paused = await status.pause_hold(core, live.get("note"))
-        if paused:
-            raise PauseHold(f"{paused['why']}: not sealed by age", paused["since"])
+    paused = await status.pause_hold(core, live.get("note"))
+    if paused:
+        raise PauseHold(f"{paused['why']}: not sealed by age", paused["since"])
     changed = unix_time(live.get("modifiedAt") or live.get("createdAt"))
     changed = quiet_clock(changed, (carry_moves() if moves is None else moves).get(root_id))
     line = ledger.latest().get(core)

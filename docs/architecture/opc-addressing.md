@@ -55,7 +55,7 @@ flowchart TD
         STEER["oc_steer.run (oc.sh steer)<br/>positional manager/role:primary/role:inbox -> run_manager (policy.py);<br/>non-Manager targets -> Seats.resolve(..., meta, fresh=True) then _enqueue_target.<br/>W2-B: every target commits ONE Mail row (Mail.send; when='now' default, --queue/--when idle = 'idle')<br/>behind Mail.require_live() (exit 75 before the cutover flip); ZERO native send, zero CLI queue loop"]
         ASK["oc_ask.ask -> oc_ask.resolve (oc.sh ask)<br/>--wait-on bypasses resolve (exact receipt sid+mid);<br/>fresh ask uses Seats.resolve(..., meta, fresh=True) then Mail.send(kind='ask', when='now') behind require_live;<br/>answer is Mail.answer(M) or the own-turn boundary, first settlement wins, QA in msg_records;<br/>send_claude/send_agy/send_opencode, ask_dir and ledger_save are retired<br/>(Case 1 CLOSED: raw cc- or session:cc- of retired Allocator-127 redirects visibly)"]
         DESK["oc_desk.target_of -> steer_argv<br/>accepts socket:[ap:S] and offered role:allocator; carries fallback_program<br/>NO --sid --force branch.<br/>W2-B: desk rule/finish commit their Desk rows + msg_messages (kind='ruling') in ONE ('desk','msg') tx;<br/>delivery reads engine.desk.{message_key,delivery_valid,project_delivery_state,mirror_mail};<br/>DeliverySeam, cmd_deliver and desk-wakes/*.sh retired (--when idle opt-in; oc.sh desk wake --at)"]
-        SB["Switchboard._resolve + an INJECTED mail.send wake (zero engine.msg import here, Guard 2) + Watches.step;<br/>_deferred_wakes and the Digest writes are retired; sb_unsettled_episodes carries a durable idle-unsettled<br/>escalation (QUIET_GRACE 600 s, +1800 s Conductor notice in ('sb','msg'), +3600 s or absent holder -> Manager)"]
+        SB["Switchboard._resolve + an INJECTED mail.send wake (zero engine.msg import here, Guard 2) + Watches.step;<br/>typed sb_watches owner/target, typed sb_switch after_kind/return_source, typed sb_commitments seat/model pins; _deferred_wakes and the Digest writes retired; sb_unsettled_episodes carries a durable idle-unsettled<br/>escalation (QUIET_GRACE 600 s, +1800 s Conductor notice in ('sb','msg'), +3600 s or absent holder -> Manager)"]
         DOCK["Docket [ap:T10QLX] (EXTERNAL SEAM)<br/>owns durable deferred rows + seal/handover transfer (Case 2)<br/>calls Seats.resolve + Meta at execution time"]
         ROOM["Room.resolve / holder / program (W1-A branch)<br/>oc.sh room: read-only facade over existing owners<br/>uniform coverage, as_of and stale reasons; UNKNOWN exits 5"]
     end
@@ -67,7 +67,7 @@ flowchart TD
     subgraph DEL["Policy Gate & the Mail Custody Edge"]
         POL["engine/seats/policy.py (config/delivery.toml)<br/>gates manager ingress (at once / batch / log only)"]
         MAILC["engine.msg.Mail + MailWorker<br/>one durable msg_messages row per send, require_live (exit 75 pre-flip)<br/>MailWorker is the only native sender; Door.send_prepared / Door.look"]
-        DOOR["engine/door.py (send_prepared / look / receipt)<br/>+ runtime gates (claude_gate, agy_gate, OpenCode)<br/>3-backend exact receipts & handover re-delivery.<br/>W2-C: Door.send survives ONLY for the retained sb: wake act (actions.py:161, settled by Switchboard.settle);<br/>Door.settle, guard=, Seats.deliver and address.deliver/elsewhere are deleted"]
+        DOOR["engine/door.py (send_prepared / look / receipt)<br/>+ runtime gates (claude_gate, agy_gate, OpenCode)<br/>3-backend exact receipts & handover re-delivery.<br/>W2-C: Door.send survives ONLY for the retained sb: wake act (actions.py:161, settled by Switchboard.settle);<br/>Door.settle, guard=, Seats.deliver and address.deliver/elsewhere are deleted<br/>engine_once carries typed owner_module / intent_kind / target_key (Step 8 trigger)"]
     end
 
     M_LINE --> ASK
@@ -128,10 +128,10 @@ flowchart TD
     end
 
     subgraph META["Program Core / Meta + Room Facade (Sole 3-Backend Authority)"]
-        M_PROG["Meta.program / Meta.socket / Meta.session (*, fresh=False, index_only=False)<br/>H02 dynamic TOML roles (stdlib tomllib, zero Seats import);<br/>fresh=True overlays native reads on indexed rows; index_only=True is strict SQLite-only"]
+        M_PROG["Meta.program / Meta.socket / Meta.session (*, fresh=False, index_only=False)<br/>H02 dynamic TOML roles (stdlib tomllib, zero Seats import);<br/>fresh=True overlays native reads on indexed rows; index_only=True is strict SQLite-only;<br/>durable meta_program_truth overlays the program row, meta_leg_landings the leg"]
         M_ACT["rules.acting_conductor -> rules.conductor_now<br/>LIVE / NOT_LIVE / SEALED / NO_ROW / UNKNOWN<br/>(deferred P6 current_conductor shims have zero production callers)"]
         M_ST["card/1 session_card.phase -> rules.session_state<br/>closed is resumable (never running), ended is not, silent or missing card is UNKNOWN"]
-        M_ROOM["Room (scripts/engine/room.py) via oc_meta.open_room / room_holder<br/>paged sessions / program / socket / tenures / holder / session<br/>+ policy(P) and active_conductor_blocker(P, caller);<br/>uniform typed coverage, as_of, stale reasons & one-way Room.turns -> oc_claude_view.conversation"]
+        M_ROOM["Room (scripts/engine/room.py) via oc_meta.open_room / room_holder<br/>paged sessions / program / socket / tenures / holder / session<br/>+ policy(P) over prog_records(program_config), program_sensitivity over meta_program_truth,<br/>leg over meta_leg_landings, and active_conductor_blocker(P, caller);<br/>uniform typed coverage, as_of, stale reasons & one-way Room.turns -> oc_claude_view.conversation"]
     end
 
     subgraph READERS["Room-Backed CLI & Host Readers (P1–P4; Native Supplements by Exact SID)"]
@@ -156,10 +156,13 @@ flowchart TD
     M_ROOM --> P4
 ```
 
-W1-F3 moves program policy and the launch blocker behind the same facade. `Room.policy(P, fresh=,
-index_only=)` serves the indexed `meta_programs` cache, a read-only `_fresh_policy` fallback when unindexed, and a
-fail-closed `unknown` under `fresh=True` when Workflowy or the StageConfiguration cannot be read; nothing falls back
-to a root stub or a historical seed, and `lines_cap` stays on `Room.allocator(P)`. `Room.active_conductor_blocker(P,
+W1-F3 moves program policy and the launch blocker behind the same facade; W6-Engine-Typed makes the typed
+`prog_records(kind='program_config')` row the policy authority. `Room.policy(P, fresh=,
+index_only=)` reads that row alone — zero live Workflowy HTTP in every mode — and fails closed (`not_indexed`
+before `prog_meta['engine_typed_migrated_at']`, `stage_config_missing` when the migrated store has no config row);
+`oc_policy` and `oc_records_check --sync-mirrors` write only the one-way StageConfiguration pointer or root
+`policy` island. Nothing falls back to a root stub or a historical seed, and `lines_cap` stays on
+`Room.allocator(P)`. `Room.active_conductor_blocker(P,
 caller_session)` is the one launch predicate (7 rules over 36 cells; retired tenures drain, unknown coverage fails
 closed), replacing `oc_preflight`'s private `oc_agy.state`/`socket_occupied`/`oc_claude.status` busy probes and
 `oc_launch`'s `agy_busy_rows`/`claude_busy_rows`/`stopped_background_warning`. Groups 1–7 read policy through

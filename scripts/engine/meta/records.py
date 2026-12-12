@@ -23,18 +23,104 @@ from .kinds import RULE_ORDER, classify, evidence, load_kinds, tags_of, title_of
 
 
 SCHEMA_NAME = "meta.records"
-SCHEMA = ((
-    "CREATE TABLE meta_records("
-    "ap TEXT PRIMARY KEY, kind TEXT NOT NULL, list_version INTEGER NOT NULL, "
-    "program TEXT, node TEXT, carriers INTEGER, refs TEXT, source TEXT NOT NULL, rule TEXT, "
-    "typed_at REAL NOT NULL, typed_by TEXT, created_at REAL, seen_at REAL)",
-    "CREATE INDEX meta_records_program ON meta_records(program, kind)",
-    "CREATE INDEX meta_records_node ON meta_records(node)",
-    "CREATE TABLE meta_retypes(id INTEGER PRIMARY KEY AUTOINCREMENT, ap TEXT NOT NULL, at REAL NOT NULL, "
-    "by TEXT NOT NULL, old TEXT, new TEXT NOT NULL, why TEXT)",
-),)
+SCHEMA = (
+    (
+        "CREATE TABLE meta_records("
+        "ap TEXT PRIMARY KEY, kind TEXT NOT NULL, list_version INTEGER NOT NULL, "
+        "program TEXT, node TEXT, carriers INTEGER, refs TEXT, source TEXT NOT NULL, rule TEXT, "
+        "typed_at REAL NOT NULL, typed_by TEXT, created_at REAL, seen_at REAL)",
+        "CREATE INDEX meta_records_program ON meta_records(program, kind)",
+        "CREATE INDEX meta_records_node ON meta_records(node)",
+        "CREATE TABLE meta_retypes(id INTEGER PRIMARY KEY AUTOINCREMENT, ap TEXT NOT NULL, at REAL NOT NULL, "
+        "by TEXT NOT NULL, old TEXT, new TEXT NOT NULL, why TEXT)",
+    ),
+    # 2 · W6-Engine-Typed (L7WER9 rev 6 §6.2, §6.4): the DURABLE side of Meta's typed truth. Both tables live here,
+    # beside meta_records/meta_retypes and OUTSIDE index.TABLES, so ``oc.sh meta rebuild`` (index.drop) never erases a
+    # company restriction or a completed leg landing; the rebuildable index projects them back onto its own rows.
+    (
+        "CREATE TABLE IF NOT EXISTS meta_program_truth ("
+        "handle TEXT PRIMARY KEY "
+        "CHECK(substr(handle,1,4)='[ap:' AND substr(handle,-1,1)=']' AND length(handle)>=7), "
+        "core TEXT NOT NULL UNIQUE, "
+        "root_id TEXT NULL UNIQUE, "
+        "kind TEXT NULL CHECK(kind IS NULL OR kind IN ('quick', 'full')), "
+        "sensitivity_class TEXT NOT NULL DEFAULT 'standard' "
+        "CHECK(sensitivity_class IN ('standard', 'company_restricted')), "
+        "job_ap TEXT NULL "
+        "CHECK(job_ap IS NULL OR (substr(job_ap,1,4)='[ap:' AND substr(job_ap,-1,1)=']' AND length(job_ap)>=7)), "
+        "card_node_uuid TEXT NULL, "
+        "working_notes_uuid TEXT NULL, "
+        "skyview_ap TEXT NULL "
+        "CHECK(skyview_ap IS NULL OR (substr(skyview_ap,1,4)='[ap:' AND substr(skyview_ap,-1,1)=']' "
+        "AND length(skyview_ap)>=7)), "
+        "brief_ap TEXT NULL "
+        "CHECK(brief_ap IS NULL OR (substr(brief_ap,1,4)='[ap:' AND substr(brief_ap,-1,1)=']' "
+        "AND length(brief_ap)>=7)), "
+        "project_map_ap TEXT NULL "
+        "CHECK(project_map_ap IS NULL OR (substr(project_map_ap,1,4)='[ap:' AND substr(project_map_ap,-1,1)=']' "
+        "AND length(project_map_ap)>=7)), "
+        "source_commit TEXT NULL, "
+        "version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1), "
+        "updated_at REAL NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS meta_program_truth_sensitivity "
+        "ON meta_program_truth(sensitivity_class) WHERE sensitivity_class = 'company_restricted'",
+        "CREATE TABLE IF NOT EXISTS meta_leg_landings ("
+        "socket TEXT PRIMARY KEY "
+        "CHECK(substr(socket,1,4)='[ap:' AND substr(socket,-1,1)=']' AND length(socket)>=7), "
+        "program TEXT NULL, "
+        "status TEXT NOT NULL "
+        "CHECK(status IN ('dispatched','running','partial','done','continues','abandoned')), "
+        "outcome TEXT NULL CHECK(outcome IS NULL OR outcome IN ('done','partial','continues','failed')), "
+        "landing_source TEXT NOT NULL "
+        "CHECK(landing_source IN ('typed_api','socket_boundary','legacy_heading')), "
+        "landing_seq INTEGER NOT NULL DEFAULT 1 CHECK(landing_seq >= 1), "
+        "landing_heading_line INTEGER NULL, "
+        "landing_heading_text TEXT NULL, "
+        "human_ap TEXT NULL, "
+        "result_execution_id TEXT NULL, "
+        "result_input_uuid TEXT NULL, "
+        "reopened_from_execution_id TEXT NULL, "
+        "reopened_from_input_uuid TEXT NULL, "
+        "reopened_at REAL NULL, "
+        "note_revision TEXT NULL, "
+        "landed_at REAL NULL, "
+        "updated_at REAL NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS meta_leg_landings_program ON meta_leg_landings(program) "
+        "WHERE program IS NOT NULL",
+        "ALTER TABLE meta_records ADD COLUMN lane TEXT NULL "
+        "CHECK(lane IS NULL OR lane IN ('program','working_notes','session_dock','standalone'))",
+        "ALTER TABLE meta_records ADD COLUMN parent_unit_ap TEXT NULL",
+        "ALTER TABLE meta_records ADD COLUMN leg_ordinal INTEGER NULL "
+        "CHECK(leg_ordinal IS NULL OR leg_ordinal >= 0)",
+        "ALTER TABLE meta_records ADD COLUMN owner_tenure_number INTEGER NULL "
+        "CHECK(owner_tenure_number IS NULL OR owner_tenure_number >= 1)",
+        "ALTER TABLE meta_records ADD COLUMN consolidation_kind TEXT NULL "
+        "CHECK(consolidation_kind IS NULL OR consolidation_kind IN ('final','partial','remediation'))",
+        "ALTER TABLE meta_records ADD COLUMN closure_state TEXT NOT NULL DEFAULT 'open' "
+        "CHECK(closure_state IN ('open','settled','frozen','superseded'))",
+        "ALTER TABLE meta_records ADD COLUMN closure_policy TEXT NULL",
+        "ALTER TABLE meta_records ADD COLUMN settled_by_ap TEXT NULL",
+        "ALTER TABLE meta_records ADD COLUMN human_ap TEXT NULL",
+        "ALTER TABLE meta_records ADD COLUMN refs_json TEXT NOT NULL DEFAULT '[]' "
+        "CHECK(json_valid(refs_json) AND json_type(refs_json) = 'array')",
+    ),
+)
 COLUMNS = ("ap", "kind", "list_version", "program", "node", "carriers", "refs", "source", "rule",
-           "typed_at", "typed_by", "created_at", "seen_at")
+           "typed_at", "typed_by", "created_at", "seen_at",
+           "lane", "parent_unit_ap", "leg_ordinal", "owner_tenure_number", "consolidation_kind",
+           "closure_state", "closure_policy", "settled_by_ap", "human_ap", "refs_json")
+TRUTH_COLUMNS = ("handle", "core", "root_id", "kind", "sensitivity_class", "job_ap", "card_node_uuid",
+                 "working_notes_uuid", "skyview_ap", "brief_ap", "project_map_ap", "source_commit",
+                 "version", "updated_at")
+LANDING_COLUMNS = ("socket", "program", "status", "outcome", "landing_source", "landing_seq", "landing_heading_line",
+                   "landing_heading_text", "human_ap", "result_execution_id", "result_input_uuid",
+                   "reopened_from_execution_id", "reopened_from_input_uuid", "reopened_at", "note_revision",
+                   "landed_at", "updated_at")
+LANDING_STATUSES = ("dispatched", "running", "partial", "done", "continues", "abandoned")
+LANDING_OUTCOMES = ("done", "partial", "continues", "failed")
+LANDING_SOURCES = ("typed_api", "socket_boundary", "legacy_heading")
+_CLOSURE_STATES = ("open", "settled", "frozen", "superseded")
+_KINDS_WITHOUT_A_VOCABULARY_ENTRY = ("unknown",)
 
 
 def ensure(store) -> None:
@@ -46,21 +132,78 @@ def present(store) -> bool:
     return store.table_exists("meta_records")
 
 
+def _has_table(source, name: str) -> bool:
+    """Whether ``name`` exists on a store, a read snapshot or an open transaction's store: never a write."""
+    execute = getattr(source, "execute", None)
+    if execute is not None:
+        try:
+            return execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+        except sqlite3.Error:
+            return False
+    try:
+        return bool(source is not None and source.table_exists(name))
+    except (StoreError, sqlite3.Error, OSError):
+        return False
+
+
+def _rows(source, sql: str, args=()) -> list:
+    """One read through a transaction or a store/snapshot, whichever the caller holds."""
+    execute = getattr(source, "execute", None)
+    if execute is not None:
+        return execute(sql, args).fetchall()
+    return source.read(sql, args)
+
+
+def _kinds() -> set[str]:
+    """The AP record vocabulary: every word ``config/record_kinds.toml`` names, plus the classifier's ``unknown``."""
+    return set(load_kinds().records) | set(_KINDS_WITHOUT_A_VOCABULARY_ENTRY)
+
+
+def _refs_json(value) -> str:
+    """``refs_json`` as a JSON array's text: a list/tuple is dumped, text must already parse as a JSON array."""
+    if value is None:
+        return "[]"
+    if isinstance(value, (list, tuple)):
+        return json.dumps(list(value), ensure_ascii=False, sort_keys=True)
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            raise ValueError(f"refs_json is not JSON: {value!r}") from None
+        if not isinstance(parsed, list):
+            raise ValueError(f"refs_json is not a JSON array: {value!r}")
+        return value
+    raise ValueError(f"refs_json is a list or JSON array text, not {type(value).__name__}")
+
+
 # @beacon[
 #   id=engine-meta-records@put,
 #   slice_labels=opc-record-kinds,
 #   kind=ast,
-#   comment=Commit first AP kind judgments through the caller's meta transaction; explicit births replace only inference or backfill and never an earlier birth or deliberate retype, with duplicate births reported separately.,
+#   comment=Commit first AP kind judgments through the caller's meta transaction; every kind is checked against config/record_kinds.toml before any SQL runs (unknown ones are refused with zero rows changed), closure_state defaults open and refs_json defaults [] (a list or an already valid JSON array), and explicit births replace only inference or backfill and never an earlier birth or deliberate retype, with duplicate births reported separately.,
 # ]
 def put(tx, rows, *, findings=None) -> int:
     """Insert first judgments; births replace guesses, never births or retypes.
 
     The caller owns ``Store.write('meta')``. ``refs`` in input rows is a mapping
-    or None, not JSON text. A second birth is a finding, not a retype. The caller
-    can join all judgments to the existing step transaction.
+    or None, not JSON text. ``kind`` must be in ``config/record_kinds.toml`` (plus
+    ``unknown``); every row is judged before the first statement runs, so an
+    unknown kind changes nothing. A second birth is a finding, not a retype. The
+    caller can join all judgments to the existing step transaction.
     """
-    count = 0
+    rows = list(rows)
+    allowed = _kinds()
+    unknown = sorted({str(row.get("kind")) for row in rows if row.get("kind") not in allowed})
+    if unknown:
+        raise ValueError(f"unknown record kind: {unknown[0]!r}")
+    prepared = []
     for row in rows:
+        values = dict(row)
+        values["closure_state"] = values.get("closure_state") or "open"
+        values["refs_json"] = _refs_json(values.get("refs_json"))
+        prepared.append(values)
+    count = 0
+    for row in prepared:
         if row.get("source") == "birth" and findings is not None:
             prior = tx.execute("SELECT source FROM meta_records WHERE ap=?", (row["ap"],)).fetchone()
             if prior is not None and prior["source"] == "birth":
@@ -74,6 +217,118 @@ def put(tx, rows, *, findings=None) -> int:
             + " WHERE excluded.source='birth' AND meta_records.source IN ('inferred','backfill')",
             values).rowcount
     return count
+
+
+# @beacon[
+#   id=engine-meta-records@program_truth,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=Read one program's durable truth row (sensitivity, job and card pointers, source commit, version) from meta_program_truth; a store without the table answers None so an older or read-only store keeps its own reading and never creates one.,
+# ]
+def program_truth(store_or_tx, handle: str) -> dict | None:
+    """The durable ``meta_program_truth`` row for ``handle``, or None; never a write, never an invented default."""
+    ap = canonical_ap(handle)
+    if ap is None or not _has_table(store_or_tx, "meta_program_truth"):
+        return None
+    rows = _rows(store_or_tx, "SELECT * FROM meta_program_truth WHERE handle=?", (ap,))
+    return dict(rows[0]) if rows else None
+
+
+# @beacon[
+#   id=engine-meta-records@put_program_truth,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=Write one durable program truth row inside the caller's meta transaction: the core is derived from the handle when not given, an update bumps version, and an explicit expected_version is a compare-and-set that refuses a stale read with zero writes.,
+# ]
+def put_program_truth(tx, row, *, expected_version: int | None = None) -> dict:
+    """Upsert one durable program truth row inside the caller's transaction; → the stored row."""
+    ap = canonical_ap(row.get("handle"))
+    if ap is None:
+        raise ValueError(f"not an AP handle: {row.get('handle')!r}")
+    core = canonical_ap(row.get("core")) or ap
+    core = core[4:-1] if core.startswith("[ap:") else core
+    prior = tx.execute("SELECT version FROM meta_program_truth WHERE handle=?", (ap,)).fetchone()
+    if expected_version is not None and (prior is None or int(prior["version"]) != int(expected_version)):
+        raise ValueError(f"{ap} program truth changed under expected version {expected_version}; nothing written")
+    values = {
+        "handle": ap, "core": core.strip().upper() or ap[4:-1], "root_id": row.get("root_id"),
+        "kind": row.get("kind"), "sensitivity_class": row.get("sensitivity_class") or "standard",
+        "job_ap": row.get("job_ap"), "card_node_uuid": row.get("card_node_uuid"),
+        "working_notes_uuid": row.get("working_notes_uuid"), "skyview_ap": row.get("skyview_ap"),
+        "brief_ap": row.get("brief_ap"), "project_map_ap": row.get("project_map_ap"),
+        "source_commit": row.get("source_commit"),
+        "version": int(prior["version"]) + 1 if prior is not None else int(row.get("version") or 1),
+        "updated_at": row.get("updated_at") if row.get("updated_at") is not None else time.time(),
+    }
+    if values["kind"] not in (None, "quick", "full"):
+        raise ValueError(f"kind is one of quick, full or None, not {values['kind']!r}")
+    if values["sensitivity_class"] not in ("standard", "company_restricted"):
+        raise ValueError(f"unknown sensitivity_class: {values['sensitivity_class']!r}")
+    tx.execute(
+        f"INSERT INTO meta_program_truth({','.join(TRUTH_COLUMNS)}) "
+        f"VALUES ({','.join('?' for _ in TRUTH_COLUMNS)}) "
+        "ON CONFLICT(handle) DO UPDATE SET "
+        + ",".join(f"{c}=excluded.{c}" for c in TRUTH_COLUMNS if c not in ("handle", "version"))
+        + ", version=meta_program_truth.version+1",
+        tuple(values[c] for c in TRUTH_COLUMNS))
+    return dict(tx.execute("SELECT * FROM meta_program_truth WHERE handle=?", (ap,)).fetchone())
+
+
+# @beacon[
+#   id=engine-meta-records@leg_landing,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=Read one socket's durable landing truth (status, outcome, landing source and sequence, heading, episode ids, reopened episode, note revision) from meta_leg_landings; a store without the table answers None so an older or read-only store keeps its own reading.,
+# ]
+def leg_landing(store_or_tx, socket: str) -> dict | None:
+    """The durable ``meta_leg_landings`` row for ``socket``, or None; never a write."""
+    ap = canonical_ap(socket)
+    if ap is None or not _has_table(store_or_tx, "meta_leg_landings"):
+        return None
+    rows = _rows(store_or_tx, "SELECT * FROM meta_leg_landings WHERE socket=?", (ap,))
+    return dict(rows[0]) if rows else None
+
+
+# @beacon[
+#   id=engine-meta-records@put_leg_landing,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=Write one socket's durable landing truth inside the caller's meta transaction: status/outcome/landing_source are checked against the closed vocabularies before any SQL, landing_seq starts at 1, and the upsert replaces every projection column so meta_legs rehydrates from this row alone.,
+# ]
+def put_leg_landing(tx, row) -> dict:
+    """Upsert one durable leg landing inside the caller's transaction; → the stored row."""
+    socket = canonical_ap(row.get("socket"))
+    if socket is None:
+        raise ValueError(f"not an AP socket handle: {row.get('socket')!r}")
+    status = row.get("status")
+    if status not in LANDING_STATUSES:
+        raise ValueError(f"status is one of {', '.join(LANDING_STATUSES)}, not {status!r}")
+    outcome = row.get("outcome")
+    if outcome is not None and outcome not in LANDING_OUTCOMES:
+        raise ValueError(f"outcome is one of {', '.join(LANDING_OUTCOMES)} or None, not {outcome!r}")
+    source = row.get("landing_source") or "typed_api"
+    if source not in LANDING_SOURCES:
+        raise ValueError(f"landing_source is one of {', '.join(LANDING_SOURCES)}, not {source!r}")
+    values = {
+        "socket": socket, "program": canonical_ap(row.get("program")), "status": status, "outcome": outcome,
+        "landing_source": source, "landing_seq": int(row.get("landing_seq") or 1),
+        "landing_heading_line": row.get("landing_heading_line"),
+        "landing_heading_text": row.get("landing_heading_text"), "human_ap": row.get("human_ap"),
+        "result_execution_id": row.get("result_execution_id"),
+        "result_input_uuid": row.get("result_input_uuid"),
+        "reopened_from_execution_id": row.get("reopened_from_execution_id"),
+        "reopened_from_input_uuid": row.get("reopened_from_input_uuid"),
+        "reopened_at": row.get("reopened_at"), "note_revision": row.get("note_revision"),
+        "landed_at": row.get("landed_at"),
+        "updated_at": row.get("updated_at") if row.get("updated_at") is not None else time.time(),
+    }
+    tx.execute(
+        f"INSERT INTO meta_leg_landings({','.join(LANDING_COLUMNS)}) "
+        f"VALUES ({','.join('?' for _ in LANDING_COLUMNS)}) "
+        "ON CONFLICT(socket) DO UPDATE SET "
+        + ",".join(f"{c}=excluded.{c}" for c in LANDING_COLUMNS if c != "socket"),
+        tuple(values[c] for c in LANDING_COLUMNS))
+    return dict(tx.execute("SELECT * FROM meta_leg_landings WHERE socket=?", (socket,)).fetchone())
 
 
 # @beacon[

@@ -70,9 +70,10 @@ REPEAT_SESSIONS = 3                   # read or run by at least this many sessio
 # A program's primary sockets: a leg's or unit's RESULT socket (the Toolkit tags each one #prog-result; a quick
 # program's root, where its first leg reports, carries the tag too), classified from the current Workflowy cache
 # title and tags when resolved (falling back to telemetry's socket_title), never a SUPPORT socket.
-PRIMARY_RULE = ("Primary = no parent seat, not on a SUPPORT socket, and an IMPL row (Program Core's `doing` group), "
-                "or a RESEARCH or PROSE row (the allocator's other `implementers`) or no known row on a leg or unit "
-                "RESULT socket (current Workflowy cache `#prog-result`, else telemetry fallback); every other row is support.")
+PRIMARY_RULE = ("Primary = no parent seat, and the typed assignment_purpose decides: an implementation is primary; "
+                "support, audit, spec, conductor, manager, helper, housekeeping and experiment are support; a research, "
+                "prose or unclassified session is primary only on a leg or unit RESULT socket (current Workflowy cache "
+                "`#prog-result`, else telemetry fallback). A title word never decides.")
 WF_READ_VERBS = {"read", "scry", "search", "point.read", "dock.peek", "dock.render", "dock.get_description",
                  "estate", "run", "render", "sift", "render_tags", "render_search", "render_symbols", "render_nodes",
                  "snippet", "ancestors"}
@@ -155,58 +156,51 @@ def _socket_parts(title: str) -> tuple[str, set[str]]:
     return " ".join(tokens), tags
 
 
-def _is_support_title(heading: str) -> bool:
-    """Whether a socket's heading names a SUPPORT socket (e.g. `🔎 SUPPORT · …` or `⚡ QUICK · SUPPORT · …`),
-    never matching ordinary prose like `authorized support fix` or `Support native quick aliases`."""
-    segments = [re.sub(r"^[^\w]+", "", seg).strip() for seg in heading.split("·")]
-    segments = [seg for seg in segments if seg]
-    if not segments:
-        return False
-    first = segments[0]
-    candidates = [first]
-    if first.casefold() in ("quick", "dispatched", "result", "partial") and len(segments) > 1:
-        candidates.append(segments[1])
-    for seg in candidates:
-        lead = re.split(r"[:—–]|\s+-\s+", seg, maxsplit=1)[0].strip()
-        if lead.casefold() in ("support", "support dispatch") or re.match(r"^SUPPORT\b", lead):
-            return True
-    return False
-
-
 def primary_socket(session: dict, sockets: dict[str, str] | None = None) -> bool:
-    """Whether the session's own socket is one of the program's primary sockets: classifies from the current Workflowy
-    cache title and tags in `sockets` when resolved (never trusting a missing or stale telemetry `socket_title`), else
-    falls back to telemetry's `socket_title`. Excludes SUPPORT sockets and `#prog-recon`; requires `#prog-result`."""
+    """Whether the session's own socket is a leg or unit RESULT socket: `#prog-result`, never `#prog-recon`, read from
+    the current Workflowy cache title and tags in `sockets` when resolved (never trusting a missing or stale telemetry
+    `socket_title`), else from telemetry's `socket_title`. Support is decided by assignment_purpose, never a title."""
     heading, tags = _socket_parts(_socket_title(session, sockets))
-    if _is_support_title(heading):
-        return False
     has_result = any(t in ("prog-result", "prog-result--expand") for t in tags)
     has_recon = any(t == "prog-recon" or t.startswith("prog-recon--") for t in tags)
     return has_result and not has_recon
+
+
+SUPPORT_PURPOSES = ("support", "audit", "spec", "conductor", "manager", "helper", "housekeeping", "experiment")
 
 
 # @beacon[
 #   id=oc-optimizer@primary_reason,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Decides a primary worker from what the session is, never by elimination: no parent seat; never on a SUPPORT socket (checked against the current Workflowy cache title when resolved, else telemetry's socket_title); its codebook row (the launch stamp's, else Program Core's one derived reading of its role words, rules.role_reading) in Program Core's doing group (IMPL) is primary; a RESEARCH or PROSE row (the allocator's other implementers block) or no known row is primary only on a leg or unit RESULT socket (current Workflowy cache #prog-result, not #prog-recon, else telemetry fallback); every other row is support. → (primary, why).,
+#   comment=Decides a primary worker from what the session IS, never by elimination or a title word (zero SUPPORT-title scraping): no parent seat; the typed assignment purpose (the session's own projected column, else H04 oc_stamp's codebook row) decides — implementation is primary, support/audit/spec/conductor/manager/helper/housekeeping/experiment are support, and research/prose/None are primary only on a leg or unit RESULT socket (current Workflowy cache #prog-result, not #prog-recon, else telemetry fallback). → (primary, why); a session carrying the typed purpose names it in the why, a row-derived one keeps the row's wording.,
 # ]
 def primary_reason(session: dict, parent: str | None, sockets: dict[str, str] | None = None) -> tuple[bool, str]:
-    """(primary, why) for one digest session: Program Core's tables (oc_stamp's codebook rows, rules.role_group's doing
-    group and rules.role_block's implementers block), using current Workflowy socket titles/tags when resolved."""
+    """(primary, why) for one digest session: its typed assignment_purpose (or H04's row), never its title words."""
     if parent:
         return False, "helper (has a parent seat)"
-    from engine.meta.rules import role_block, role_group, role_reading
+    typed = "assignment_purpose" in session
+    purpose = session.get("assignment_purpose") if typed else None
+    if typed:
+        name = f"assignment_purpose {purpose or 'none'}"
+        if purpose == "implementation":
+            return True, "assignment_purpose implementation"
+        if purpose in SUPPORT_PURPOSES:
+            return False, f"assignment_purpose {purpose}"
+        if primary_socket(session, sockets):
+            return True, f"{name} on a leg or unit RESULT socket"
+        return False, f"{name}, not on a leg or unit RESULT socket"
+    from engine.meta.rules import role_reading
     role = session.get("role")
     row, derived = role_reading(session.get("row"), None if role in (None, "", "UNKNOWN") else role)
     seen = f"{row}{' (from its role words)' if derived and row != 'unknown' else ''}"
-    if role_block(row) != "implementers" and row != "unknown":
-        return False, f"support row {seen}"
-    heading, _tags = _socket_parts(_socket_title(session, sockets))
-    if _is_support_title(heading):
-        return False, f"row {seen} on a SUPPORT socket"
-    if role_group(row) == "doing":
+    from oc_stamp import get_row
+    code = get_row(row)
+    purpose = code.assignment_purpose if code is not None else None
+    if purpose == "implementation":
         return True, f"row {seen}"
+    if purpose in SUPPORT_PURPOSES:
+        return False, f"support row {seen}"
     if primary_socket(session, sockets):
         return True, f"row {seen} on a leg or unit RESULT socket"
     return False, f"row {seen}, not on a leg or unit RESULT socket"

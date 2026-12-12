@@ -2073,7 +2073,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
             ap = AP_RE.fullmatch(key[-1])
             core = ap[1].upper() if ap else None
             prior = history.get(core) or {}
-            if info and "quick" in info:      # the root note read now: oc_common.quick_policy, the one test
+            if info and "quick" in info:      # Room.policy(P)'s typed kind, read by the inventory above
                 kind = "quick" if info["quick"] else "full"
             else:                             # its card's recorded kind, else Meta's, else unknown (never a title)
                 import oc_meta

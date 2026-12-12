@@ -31,6 +31,8 @@ import time
 
 from workflowy_invocation import current_pass_deadline
 
+from anchor_ids import parse_handle
+import session_ids
 from ..store import Store
 
 SCHEMA_NAME = "sb.actions"
@@ -41,6 +43,17 @@ SCHEMA = (
      "CREATE UNIQUE INDEX sb_actions_once ON sb_actions(kind, COALESCE(event, -1), COALESCE(commitment, -1), "
      "COALESCE(rule, ''))",
      "CREATE INDEX sb_actions_program ON sb_actions(program, intended_at)"),
+    # 2 · W6-Engine-Typed P6: typed action/subject + fork return page registration columns
+    ("ALTER TABLE sb_actions ADD COLUMN action_kind TEXT NULL",
+     "ALTER TABLE sb_actions ADD COLUMN subject_ref TEXT NULL",
+     "ALTER TABLE sb_actions ADD COLUMN return_page_ap TEXT NULL "
+     "CHECK(return_page_ap IS NULL OR (substr(return_page_ap,1,4)='[ap:' "
+     "AND substr(return_page_ap,-1,1)=']' AND length(return_page_ap)>=7))",
+     "ALTER TABLE sb_actions ADD COLUMN return_page_attempt INTEGER NULL "
+     "CHECK(return_page_attempt IS NULL OR return_page_attempt >= 1)",
+     "ALTER TABLE sb_actions ADD COLUMN return_page_session TEXT NULL",
+     "ALTER TABLE sb_actions ADD COLUMN return_page_at REAL NULL",
+     "UPDATE sb_actions SET action_kind = kind, subject_ref = target WHERE action_kind IS NULL"),
 )
 ACTIONS = ("start_seat", "wake", "write")
 START_PREFIX = "sb:start_seat:"
@@ -87,12 +100,58 @@ def intend(store: Store, kind: str, *, event, commitment=None, rule=None, progra
     try:
         with store.write("sb") as tx:
             rid = tx.execute("INSERT INTO sb_actions(kind, event, commitment, rule, program, target, key, state, would, "
-                             "intended_at, evidence) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                             "intended_at, evidence, action_kind, subject_ref) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                              (kind, event, commitment, rule, program, target, key, row_state,
-                              1 if would else 0, now, ev_json)).lastrowid
+                              1 if would else 0, now, ev_json, kind, target)).lastrowid
     except sqlite3.IntegrityError:
         return None
     return _view(store.read("SELECT * FROM sb_actions WHERE id=?", (rid,))[0])
+
+
+# @beacon[
+#   id=engine-sb@register_fork_page,
+#   slice_labels=opc-engine,opc-fork-lane,
+#   kind=ast,
+#   comment=The return-triggered Conductor fork's written page, recorded on its action (contract 1AJIEE §6.4): the page is validated through H19's handle parser (an [ap:CORE] only), the optional attempt must be a positive integer and the optional session a runtime session id; a re-registration of the same page is a true no-op (zero writes, zero events), a different page is refused with zero writes (CAS on return_page_ap), and the first registration is one UPDATE guarded by return_page_ap IS NULL.,
+# ]
+def register_fork_page(store: Store, action_id: int, page_ap: str, *,
+                       attempt: int | None = None, session: str | None = None,
+                       now: float | None = None) -> dict:
+    """Register the page one fork wrote for its action: validated, idempotent on the same page, and CAS-refusing a
+    silent overwrite by a different page (zero writes on both the no-op and the refusal)."""
+    try:
+        handle = parse_handle(page_ap)
+    except (TypeError, ValueError):
+        handle = None
+    if handle is None or handle.kind != "ap":
+        raise ValueError(f"{page_ap!r} is not an AP page handle (\"[ap:PAGE]\")")
+    canonical_page = handle.canonical
+    if attempt is not None and (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1):
+        raise ValueError(f"an attempt is a positive integer, not {attempt!r}")
+    if session is not None:
+        try:
+            session = session_ids.parse_session_id(session).canonical_id
+        except (TypeError, ValueError):
+            raise ValueError(f"{session!r} is not a runtime session id") from None
+    try:
+        target_id = int(action_id)
+    except (TypeError, ValueError):
+        raise ValueError(f"{action_id!r} is not an action id") from None
+    ensure(store)
+    with store.write("sb") as tx:
+        row = tx.execute("SELECT * FROM sb_actions WHERE id=?", (target_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"no action {action_id}")
+        if row["return_page_ap"] == canonical_page:
+            return _view(row)
+        if row["return_page_ap"] is not None:
+            raise ValueError(f"action {action_id} already registered return page {row['return_page_ap']}; refusing "
+                             f"overwrite with {canonical_page}")
+        stamp = time.time() if now is None else float(now)
+        tx.execute("UPDATE sb_actions SET return_page_ap=?, return_page_attempt=?, return_page_session=?, "
+                   "return_page_at=? WHERE id=? AND return_page_ap IS NULL",
+                   (canonical_page, attempt, session, stamp, target_id))
+        return _view(tx.execute("SELECT * FROM sb_actions WHERE id=?", (target_id,)).fetchone())
 
 
 def defer(store: Store, kind: str, *, event, commitment=None, rule=None, program=None, target=None,
@@ -104,7 +163,7 @@ def defer(store: Store, kind: str, *, event, commitment=None, rule=None, program
 
 
 # @beacon[
-#   id=engine-sb@finish,
+#   id=engine-sb@actions.finish,
 #   slice_labels=opc-engine,
 #   kind=ast,
 #   comment=An action's outcome (spec VXED27 §14): its sb_actions row moves to done, refused or failed (or stays would for a would-have record) with the receipt and evidence, and one action.done event is journalled in the same transaction: the journal is the whole story.,
@@ -228,16 +287,19 @@ def start_seat(store: Store, row: dict, commitment: dict, *, sessions_on=None, r
     socket = f"[ap:{commitment['socket']}]"
     sessions_on = sessions_on or _sessions_on
     detached = runner is None and current_pass_deadline() is not None   # in the keeper's pass: never its wait
-    with store.once(row["key"]) as act:
+    key = row["key"]
+    with store.once(key) as act:
         if act.outcome is not None:
             return finish(store, row, act.outcome, evidence=act.evidence, now=now)
         on = sessions_on(socket)
         if on:
-            act.intend({"socket": socket, "command": commitment.get("command"), "adopted": on[0]})
+            act.intend({"socket": socket, "command": commitment.get("command"), "adopted": on[0]},
+                       owner_module="sb", intent_kind="start_seat", target_key=key)
             act.done("done", {"adopted": on[0]})
             return finish(store, row, "done", evidence={"adopted": on[0], "why": "a session was already there"},
                           now=now)
-        act.intend({"socket": socket, "command": commitment.get("command")})
+        act.intend({"socket": socket, "command": commitment.get("command")},
+                   owner_module="sb", intent_kind="start_seat", target_key=key)
         env = {"OC_SB_COMMITMENT": commitment["label"]}
         if detached:
             try:

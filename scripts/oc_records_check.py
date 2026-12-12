@@ -7,6 +7,9 @@
                                                `⚙️ ConductorState ·`); prints the pointer and whether it resolves
     oc.sh records_check "[ap:PROG]" --note H   also any other note, by handle (repeatable)
     oc.sh records_check … --json               the same as one JSON object
+    oc.sh records_check --sync-mirrors [PROG] [--dry-run] [--force-overwrite-mirror] [--json]
+                                               refresh the one-way Workflowy mirror blocks from prog_records;
+                                               a divergent external block is refused (exit 6, nothing written)
 
 Each error says where (the node, its note line), why, and the repair as exact old → new text, small and unique in
 that note, for one targeted node.edit search/replace. A YAML parser stops at its first error, so the check applies
@@ -16,17 +19,19 @@ an unknown problem ends the list ("fix it and run this again"). Exit 0 every blo
 it at any time.
 
 A root's `program_pause` block (Dan's pause record, spec [ap:2UPBBM] §5.1; written only by `oc.sh pause`) is held to
-its own rules too, strictly: exactly one block, fenced yaml; only its eight fields; paused_at a UTC time (ISO 8601,
+its own rules too, strictly: exactly one block, fenced yaml; only its fields; paused_at a UTC time (ISO 8601,
 …Z, whole seconds); by Dan; via app:desktop, app:phone or cli; why one line or null; ref one quoted handle or null;
-unpaused_at, unpaused_by and unpaused_via all null or all set (by Dan, through a door, not before paused_at). Each
-error names its fix. Whatever makes Program Core read the block as unreadable (`engine.meta.rules.pause_record`: the
-program's status then reads UNKNOWN) is always listed here.
+unpaused_at, unpaused_by and unpaused_via all null or all set (by Dan, through a door, not before paused_at); the
+optional timed `until` a UTC time or epoch seconds, after paused_at. Each error names its fix. Whatever makes Program
+Core read the block as unreadable (`engine.meta.rules.pause_record`: the program's status then reads UNKNOWN) is always
+listed here.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+import math
 import re
 import sys
 
@@ -37,6 +42,11 @@ PAUSE_LINE = re.compile(r"^program_pause[ \t]*:", re.M)    # the line Program Co
 PAUSE_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 PAUSE_VIAS = ("app:desktop", "app:phone", "cli")
 PAUSE_LIFT = ("unpaused_at", "unpaused_by", "unpaused_via")
+
+
+class MirrorDriftConflict(RuntimeError):
+    """An uncaptured external Workflowy edit stands in the way of a one-way mirror write: nothing was written."""
+
 
 
 def fix_escapes(text):
@@ -160,6 +170,26 @@ def _pause_error(line, problem, cause, fix, text="", old=None, new=None):
             "text": (text or "").strip()[:80]}
 
 
+def _until_epoch(raw, value):
+    """A pause's optional timed expiry as epoch seconds: a UTC ISO-8601 instant (…Z or an explicit offset) or a finite
+    epoch number; None when it is neither."""
+    from datetime import datetime
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if math.isfinite(float(value)) else None
+    text = raw if isinstance(raw, str) else ""
+    if len(text) > 1 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1]
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text[:-1] + "+00:00" if text[-1] in "Zz" else text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        return None
+    return moment.timestamp()
+
+
 def pause_fields(note, start, body):
     """The strict rules of a parsed program_pause block's fields (spec [ap:2UPBBM] §5.1) → errors, each with its note
     line and its fix. Times are read from the text as written (UTC, ISO 8601, …Z, whole seconds), the rest as YAML
@@ -206,14 +236,26 @@ def pause_fields(note, start, body):
             return None
 
     when = "UTC, ISO 8601 with Z, whole seconds, quoted"
-    for key in [k for k in block if k not in rules.PAUSE_KEYS]:
+    allowed = set(rules.PAUSE_KEYS) | {"until"}   # `until` is admitted here before P7 adds it to rules.PAUSE_KEYS
+    for key in [k for k in block if k not in allowed]:
         err(key, f"{key}: not a field of the record", "the block holds only paused_at, by, via, why, ref, "
-            "unpaused_at, unpaused_by and unpaused_via", "delete that line: the block keeps no history (Program "
-            "Core's journal and the program's diary do)")
+            "unpaused_at, unpaused_by and unpaused_via (and the optional until)", "delete that line: the block keeps "
+            "no history (Program Core's journal and the program's diary do)")
     paused = stamp("paused_at")
     if paused is None:
         err("paused_at", f"paused_at: {raw.get('paused_at') or 'missing'}", f"the pause's time is {when}",
             'write the time Dan paused it, e.g. paused_at: "2026-12-05T14:02:11Z"')
+    until = block.get("until")
+    if until is not None:
+        until_ts = _until_epoch(raw.get("until"), until)
+        if until_ts is None:
+            err("until", f"until: {raw.get('until') or str(until)[:60]}",
+                "until is a UTC ISO 8601 time (…Z or an explicit offset) or epoch seconds",
+                'write the pause expiry as a UTC time, e.g. until: "2026-12-05T15:00:00Z", or null')
+        elif paused is not None and until_ts <= paused:
+            err("until", f"until {raw.get('until') or until} is not after paused_at {raw.get('paused_at')}",
+                "a timed pause expires after it starts",
+                "correct until (or paused_at) to the time Dan meant, in UTC with Z")
     if block.get("by") != "Dan":
         err("by", f"by: {said('by')}", "a pause is set on Dan's word only (by: Dan)",
             "write by: Dan if Dan paused it; if he did not, delete the block whole: nothing but his word pauses a "
@@ -304,9 +346,12 @@ def pause_errors(note, blocks, results):
     if not held and not loose and not any(results[i]["errors"] for i in {home(o) for o in marks} - {None}):
         from engine.meta import rules
         record = rules.pause_record(note)
-        if isinstance(record, dict) and record.get("problem"):
+        problem = record.get("problem") if isinstance(record, dict) else None
+        # `until` is admitted here in P3 but reaches rules.PAUSE_KEYS in P7; until then the sole interruption of
+        # Program Core's reader is that name, and nothing else about it is ever ignored.
+        if problem and problem != "has a key the record does not hold: until":
             loose.append(_pause_error(lines[0], f"Program Core reads the program_pause block as one that "
-                                                f"{record['problem']}", "Program Core's status then reads UNKNOWN",
+                                                f"{problem}", "Program Core's status then reads UNKNOWN",
                                       "correct the block so it reads as spec [ap:2UPBBM] §5.1 writes it",
                                       note[marks[0]:].partition("\n")[0]))
     return held, loose
@@ -404,19 +449,283 @@ def render(handle, name, checked, state=None):
     return "\n".join(lines), total
 
 
+# ----------------------------------------------------------------------------- the guarded one-way mirror repair
+
+
+def mirror_edit(note: str, new_note: str) -> tuple[str, str] | None:
+    """(search, replace) of ONE exact edit that turns ``note`` into ``new_note``; ('', suffix) for a pure append.
+
+    The pair is verified (``note.count(old) == 1`` and ``note.replace(old, new, 1) == new_note``) and falls back to the
+    whole note, so an edit can never splice a repeated fragment in the wrong place. None when nothing moves.
+    """
+    if new_note == note:
+        return None
+    if len(new_note) > len(note) and new_note.startswith(note):
+        return "", new_note[len(note):]
+    start, end_note, end_new = 0, len(note), len(new_note)
+    limit = min(len(note), len(new_note))
+    while start < limit and note[start] == new_note[start]:
+        start += 1
+    while end_note > start and end_new > start and note[end_note - 1] == new_note[end_new - 1]:
+        end_note -= 1
+        end_new -= 1
+    old, new = note[start:end_note], new_note[start:end_new]
+    if old and note.count(old) == 1 and note.replace(old, new, 1) == new_note:
+        return old, new
+    if note:
+        return note, new_note
+    return "", new_note
+
+
+def _tool_error_text(answer) -> str | None:
+    """The error text of one Workflowy tool reply, or None when it succeeded."""
+    try:
+        parsed = json.loads(answer)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(parsed, dict) and (parsed.get("error") or parsed.get("success") is False):
+        return json.dumps(parsed.get("error") or parsed, ensure_ascii=False)[:300]
+    return None
+
+
+async def _write_note_edit(wf, handle: str, old: str, new: str) -> None:
+    """One exact search/replace edit (an append when the search is empty), fail-loud on an error reply."""
+    if old:
+        answer = await wf.call("node", "edit", {"node_handle": handle, "note_search": old, "note_replace": new,
+                                                "diff": "none"})
+    else:
+        answer = await wf.call("node", "append_note", {"node_handle": handle, "text": new, "separator": ""})
+    error = _tool_error_text(answer)
+    if error:
+        raise RuntimeError(f"Workflowy refused the mirror edit of {handle}: {error}")
+
+
+def _state_stage_configuration(state_note: str | None) -> str | None:
+    """The StageConfiguration handle an external ConductorState note names, canonical ``[ap:CORE]`` or None."""
+    from engine.meta import rules
+    from engine.meta.policy import _extract_block_status
+    status, parsed = _extract_block_status(state_note or "", "conductor_state")
+    if status == "ok" and isinstance(parsed, dict) and isinstance(parsed.get("conductor_state"), dict):
+        return rules._ap_in(parsed["conductor_state"].get("stage_configuration"))
+    return None
+
+
+async def _mirror_pause(store, wf, prog, handle, root_note, pause_rec, dry_run, force):
+    """One program's guarded pause mirror → (state, the note the caller may keep mirroring from)."""
+    from engine.meta import islands
+    from engine.prog.store import ProgRecords, pause_source_sha256
+    rendered = islands.render_program_pause(pause_rec.body)
+    target_sha = pause_source_sha256(rendered)
+    live_sha = pause_source_sha256(root_note)
+    absent_sha = pause_source_sha256("")
+    last_sha = ProgRecords.mirror_digest(store, handle, "pause")
+    cutover = ProgRecords.cutover_digests(store).get(handle) or {}
+    if live_sha == target_sha:
+        if not dry_run:
+            prog.set_mirror_digest(handle, "pause", target_sha)
+        return "in_sync", root_note
+    external_drift = (ProgRecords.engine_typed_verified_at(store) is None and "pause_sha256" in cutover
+                      and live_sha != cutover["pause_sha256"])
+    unrecorded = live_sha != absent_sha and (last_sha is None or live_sha != last_sha)
+    if not force and (external_drift or unrecorded):
+        raise MirrorDriftConflict(
+            f"{handle} program_pause on Workflowy differs from the last mirrored digest and nothing captured it; "
+            "run `oc.sh room typed-migrate --verify` / `--adopt-late-external`, or pass "
+            "--force-overwrite-mirror. Nothing written.")
+    if dry_run:
+        return "would_write", root_note
+    new_note = islands.replace_fenced_island(root_note, "program_pause", rendered)
+    edit = mirror_edit(root_note, new_note)
+    if edit is not None:
+        await _write_note_edit(wf, handle, *edit)
+    prog.set_mirror_digest(handle, "pause", target_sha)
+    return "written", new_note
+
+
+async def _mirror_policy(store, wf, prog, handle, root_note, cfg_rec, dry_run, force):
+    """One program's guarded policy mirror (StageConfiguration pointer or root `policy` island) → state string."""
+    import oc_policy
+    from engine.meta import islands
+    from engine.prog.store import ProgRecords, policy_source_sha256
+    body = cfg_rec.body
+    last_sha = ProgRecords.mirror_digest(store, handle, "program_config")
+    cutover = ProgRecords.cutover_digests(store).get(handle) or {}
+    verified = ProgRecords.engine_typed_verified_at(store)
+    if body.get("stage_config_handle"):
+        state_handle, _pinned = await oc_policy._state_handle(wf, handle, root_note)
+        if not state_handle:
+            raise RuntimeError(f"no single ConductorState for {handle}")
+        _name, state_note = await wf.read_note(state_handle)
+        state_note = state_note or ""
+        current_sc = _state_stage_configuration(state_note)
+        current_sc_note = None
+        if current_sc:                            # always the live note: the digest is of what the tree holds
+            _name, current_sc_note = await wf.read_note(current_sc)
+        live_sha = policy_source_sha256(root_note, state_note, current_sc, current_sc_note)
+        expected = last_sha or cutover.get("policy_sha256")
+        external_drift = (verified is None and "policy_sha256" in cutover
+                          and live_sha != cutover["policy_sha256"])
+        drift = (current_sc != body["stage_config_handle"] or external_drift
+                 or (expected is not None and live_sha != expected))
+        if drift and not force:
+            raise MirrorDriftConflict(
+                f"{handle} StageConfiguration pointer on Workflowy is not the recorded one and nothing captured the "
+                "difference; run `oc.sh room typed-migrate --verify` / `--adopt-late-external`, or pass "
+                "--force-overwrite-mirror. Nothing written.")
+        if dry_run:
+            return "would_write" if drift else "in_sync"
+        edit = oc_policy._stage_configuration_edit(state_note, body["stage_config_handle"])
+        new_state_note = state_note
+        if edit is not None:
+            old, new = edit
+            if old:
+                await _write_note_edit(wf, state_handle, old, new)
+                new_state_note = state_note.replace(old, new, 1)
+            else:
+                anchor = next((line for line in state_note.splitlines(keepends=True)
+                               if re.match(r"^conductor_state\s*:\s*$", line.rstrip("\r\n"))), None)
+                if anchor is None:
+                    raise RuntimeError(f"ConductorState {state_handle} has no conductor_state mapping")
+                await _write_note_edit(wf, state_handle, anchor, anchor + new)
+                new_state_note = state_note.replace(anchor, anchor + new, 1)
+        if current_sc == body["stage_config_handle"] and current_sc_note is not None:
+            config_note = current_sc_note
+        else:
+            _name, config_note = await wf.read_note(body["stage_config_handle"])
+        prog.set_mirror_digest(handle, "program_config",
+                               policy_source_sha256(root_note, new_state_note, body["stage_config_handle"],
+                                                    config_note))
+        return "in_sync" if edit is None else "written"
+    rendered = islands.render_policy(body.get("policy") or {})
+    new_note = islands.replace_fenced_island(root_note, "policy", rendered)
+    live_sha = policy_source_sha256(root_note, None, None, None)
+    target_sha = policy_source_sha256(new_note, None, None, None)
+    expected = last_sha or cutover.get("policy_sha256")
+    drift = live_sha != target_sha and expected is not None and live_sha != expected
+    if drift and not force:
+        raise MirrorDriftConflict(
+            f"{handle} root policy block on Workflowy differs from the last mirrored digest and nothing captured it; "
+            "run `oc.sh room typed-migrate --verify` / `--adopt-late-external`, or pass --force-overwrite-mirror. "
+            "Nothing written.")
+    if dry_run:
+        return "would_write" if live_sha != target_sha else "in_sync"
+    if live_sha != target_sha:
+        edit = mirror_edit(root_note, new_note)
+        if edit is not None:
+            await _write_note_edit(wf, handle, *edit)
+    prog.set_mirror_digest(handle, "program_config", target_sha)
+    return "in_sync" if live_sha == target_sha else "written"
+
+
+async def sync_mirrors(store, wf, *, program=None, dry_run=False, force_overwrite_mirror=False) -> dict:
+    """Guarded one-way repair of the Workflowy mirror blocks from ``prog_records``; refuses uncaptured external drift.
+
+    Targets the named program, or every program holding a ``pause``/``program_config`` row. Per target it holds
+    ``oc_seal.program_lock``, compares the live external digest against the last mirrored digest (and the cutover
+    baseline while ``engine_typed_verified_at`` is NULL) and either refreshes the mirror one-way or raises
+    ``MirrorDriftConflict`` with zero SQLite and zero Workflowy writes. Never a background sync daemon.
+    """
+    import oc_seal
+    from engine.prog.store import EngineTypedNotMigrated, ProgRecords, _canon_program
+    ProgRecords.ensure(store)
+    if ProgRecords.engine_typed_migrated_at(store) is None:
+        raise EngineTypedNotMigrated("engine_typed cutover pending (prog_meta['engine_typed_migrated_at'] unset); "
+                                     "nothing written")
+    if program is not None:
+        targets = [_canon_program(program)]
+    else:
+        rows = store.read("SELECT DISTINCT program FROM prog_records WHERE kind IN ('pause', 'program_config') "
+                          "ORDER BY program ASC", ())
+        targets = [row[0] for row in rows]
+    prog = ProgRecords(store)
+    answer = {"schema": 1, "ok": True, "dry_run": bool(dry_run), "programs": []}
+    for handle in targets:
+        entry = {"program": handle, "pause": "absent", "policy": "absent", "warnings": []}
+        async with oc_seal.program_lock(handle[4:-1], oc_seal.LOCK_SECONDS):
+            try:
+                _name, root_note = await wf.read_note(handle)
+            except Exception as error:  # noqa: BLE001 — an unreadable root is reported, never a blind write
+                entry["warnings"].append(f"root unreadable: {type(error).__name__}: {error}")
+                answer["programs"].append(entry)
+                continue
+            root_note = root_note or ""
+            pause_rec = ProgRecords.pause(store, handle)
+            if pause_rec is not None:
+                entry["pause"], root_note = await _mirror_pause(store, wf, prog, handle, root_note, pause_rec,
+                                                               dry_run, force_overwrite_mirror)
+            cfg_rec = ProgRecords.program_config(store, handle)
+            if cfg_rec is not None:
+                try:
+                    entry["policy"] = await _mirror_policy(store, wf, prog, handle, root_note, cfg_rec, dry_run,
+                                                           force_overwrite_mirror)
+                except MirrorDriftConflict:
+                    raise
+                except Exception as error:  # noqa: BLE001 — FM-3: a mirror failure is reported, never rolled back
+                    entry["warnings"].append(f"policy mirror failed: {type(error).__name__}: {error}")
+        answer["programs"].append(entry)
+    return answer
+
+
+def _sync_error(code: str, message: str, exit_code: int, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps({"schema": 1, "ok": False, "error": code, "message": message}, ensure_ascii=False))
+    else:
+        print(f"records_check --sync-mirrors: {message}", file=sys.stderr)
+    return exit_code
+
+
+def _sync_main(args) -> int:
+    """--sync-mirrors: the guarded one-way mirror repair, with MirrorDriftConflict as exit 6 and zero writes."""
+    import oc_common
+    from engine.prog.store import EngineTypedNotMigrated
+    from engine.store import Store
+
+    async def go():
+        with Store.open() as store:
+            async with oc_common.Workflowy() as wf:
+                return await sync_mirrors(store, wf, program=args.program, dry_run=args.dry_run,
+                                          force_overwrite_mirror=args.force_overwrite_mirror)
+
+    try:
+        answer = asyncio.run(go())
+    except MirrorDriftConflict as error:
+        return _sync_error("mirror_drift", str(error), 6, args.json)
+    except EngineTypedNotMigrated as error:
+        return _sync_error("not_migrated", str(error), 3, args.json)
+    except Exception as error:  # noqa: BLE001 — one loud failure line, never a traceback in place of the answer
+        return _sync_error("failed", f"{type(error).__name__}: {' '.join(str(error).split())[:300]}", 1, args.json)
+    if args.json:
+        print(json.dumps(answer, ensure_ascii=False, indent=1))
+    else:
+        for entry in answer["programs"]:
+            print(f"{entry['program']}: pause {entry['pause']} · policy {entry['policy']}")
+            for warning in entry["warnings"]:
+                print(f"  ⚠️ {warning}")
+    return 0
+
+
 # @beacon[
 #   id=oc-records-check@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only root identity and YAML check: a missing program_interface is missing not Records parse. Check the root and live ConductorState through the state pointer plus explicit notes, a program_pause block against its own rules (pause_errors); print each problem and available exact repair or named fix. Exit 0 parses with an identity block 1 missing or invalid records 2 unreadable.,
+#   comment=Read-only root identity and YAML check (a missing program_interface is missing, not Records parse; a program_pause block is held to its own rules with its optional until admitted), plus the guarded one-way mirror repair --sync-mirrors [PROGRAM] [--dry-run] [--force-overwrite-mirror] which holds the program lock, refreshes pause/policy islands from prog_records and refuses uncaptured external drift as MirrorDriftConflict exit 6 with zero writes. Exit 0 parses with an identity block 1 missing or invalid records 2 unreadable 3 not migrated.,
 # ]
 def main(argv=None):
-    """Check a root's required identity and its records without writing anything."""
+    """Check a root's required identity and its records without writing anything, or repair the one-way mirrors."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("program", help="the program root: [ap:CORE] or a UUID")
+    parser.add_argument("program", nargs="?", help="the program root: [ap:CORE] or a UUID")
     parser.add_argument("--note", action="append", default=[], metavar="HANDLE", help="also check this note")
     parser.add_argument("--json", action="store_true", help="print one JSON object")
+    parser.add_argument("--sync-mirrors", action="store_true",
+                        help="repair the one-way Workflowy mirror blocks from prog_records (refuses drift, exit 6)")
+    parser.add_argument("--dry-run", action="store_true", help="with --sync-mirrors: show what would be written")
+    parser.add_argument("--force-overwrite-mirror", action="store_true",
+                        help="with --sync-mirrors: overwrite a divergent external block")
     args = parser.parse_args(argv)
+    if args.sync_mirrors:
+        return _sync_main(args)
+    if args.program is None:
+        parser.error("program is required unless --sync-mirrors is set")
 
     async def run():
         from oc_view import Workflowy

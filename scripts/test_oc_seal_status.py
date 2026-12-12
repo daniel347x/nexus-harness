@@ -19,7 +19,7 @@ FULL_ROOT = '```yaml\nprogram_interface:\n  schema_version: 1\n  seal: null\n  s
 
 @pytest.fixture(autouse=True)
 def isolated_engine(tmp_path_factory, monkeypatch):
-    """The seal records live in the engine store: keep every scan off the live one and past the cutover gate."""
+    """The seal records live in the engine store: keep every scan off the live one and past both cutover gates."""
     engine = tmp_path_factory.mktemp("engine")
     monkeypatch.setenv("OC_ENGINE_DIR", str(engine))
     from engine.store import Store
@@ -27,6 +27,16 @@ def isolated_engine(tmp_path_factory, monkeypatch):
     with Store.open() as store:
         prog.ensure(store)
         prog.ProgRecords(store).mark_migrated()
+        prog.ProgRecords(store).mark_engine_typed_migrated()
+
+
+@pytest.fixture
+def engine():
+    """This test's own handle on the isolated engine store (the typed pause authority the scan probes)."""
+    from engine.store import Store
+    store = Store.open()
+    yield store
+    store.close()
 
 
 @pytest.mark.parametrize("shape, done, problem", [
@@ -325,14 +335,39 @@ def ended_by_unpause():
             'ended': {'by': 'unpause', 'at': PAUSED + 60}}
 
 
-def core_over(monkeypatch, *, note, claude=(), card=None, indexed=True):
-    """Supply the real Room projection over the isolated Meta fixture, with a non-owning store lifetime."""
+def seed_typed_pause(store, **kw):
+    """Dan's pause as the typed authority: ``prog_records(kind='pause')`` on this fixture's store, past both gates."""
+    from engine.prog import ProgRecords
+    from test_engine_meta import PAUSED
+    ProgRecords.ensure(store)
+    owner = ProgRecords(store, clock=lambda: PAUSED)
+    owner.mark_migrated(at=PAUSED - 1)
+    owner.mark_engine_typed_migrated(at=PAUSED)
+    values = {"by": "Dan", "via": "app:desktop", "paused_at": PAUSED,
+              "why": "coming back to it after the trial", **kw}
+    return owner.set_pause('[ap:PROG01]', **values)
+
+
+def clear_typed_pause(store):
+    """Dan's unpause on the typed row: the record the scan's Program Core reads as ended."""
+    from engine.prog import ProgRecords
+    from test_engine_meta import PAUSED
+    return ProgRecords(store, clock=lambda: PAUSED + 120).clear_pause(
+        '[ap:PROG01]', by="Dan", via="app:desktop", unpaused_at=PAUSED + 60)
+
+
+def core_over(monkeypatch, *, note, claude=(), card=None, indexed=True, store=None):
+    """Supply the real Room projection over the isolated Meta fixture, with a non-owning store lifetime; a caller's
+    own store (the isolated engine) keeps the typed pause authority and Program Core on the same bytes."""
     import oc_meta
     from engine.room import Room
+    from engine.store import Store
     from types import SimpleNamespace
     from test_engine_meta import P, meta_indexed, meta_over
+    engine = Store.open() if store is None else store
     build = meta_indexed if indexed else meta_over
-    meta = build(roots={P: {'name': f'{P} ⚡ QUICK PROGRAM · Demo', 'note': note, 'registry': []}}, claude=list(claude))
+    meta = build(roots={P: {'name': f'{P} ⚡ QUICK PROGRAM · Demo', 'note': note, 'registry': []}},
+                 claude=list(claude), store=engine)
     if card is not None:
         meta.feeds['records'].cards[P] = card
     monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
@@ -375,104 +410,130 @@ def test_u03_record_finished_is_false_for_a_paused_done_card_and_true_without():
                                                         {'by': 'seal', 'at': PAUSED + 5}}) is True
 
 
-def test_u03_parse_root_exposes_dans_pause_record_and_none_with_no_block():
-    """§5.4: parse_root only says whether the root holds a block: the record as written, so a caller knows to ask
-    Program Core; None with no block; a block it cannot read is a dict (a problem), never None read as unpaused."""
-    from test_engine_meta import pause_record
-    assert st.parse_root(quick_root('done'))['pause'] is None and st.parse_root(FULL_ROOT)['pause'] is None
-    assert st.parse_root(None)['pause'] is None and st.parse_root('')['pause'] is None
-    record = st.parse_root(paused_root())['pause']
-    assert record == pause_record()
-    assert (record['by'], record['via'], record['paused_at']) == ('Dan', 'app:desktop', record['paused_at'])
+def test_u03_parse_root_never_parses_a_pause_record():
+    """§5.4 after the typed cutover: parse_root's `pause` key is always None. Dan's pause is SQLite's
+    (ProgRecords.pause behind the engine_typed gate, `pause_hold`), so a note's block — even a doubled one — never
+    reaches this reader and can never be read as unpaused either."""
     from test_engine_meta import pause_block
-    doubled = st.parse_root(paused_root() + pause_block())['pause']
-    assert set(doubled) == {'problem'} and 'is doubled' in doubled['problem']
+    for note in (quick_root('done'), FULL_ROOT, paused_root(), paused_root() + pause_block(), None, ''):
+        assert st.parse_root(note)['pause'] is None
 
 
-def test_u03_scan_of_a_paused_root_reads_paused_and_never_accepts(monkeypatch):
-    """§5.5: a root holding the block asks Program Core's index; its pause in force makes the word and status Paused
-    (never Finished) and finished/accepts false, with the pause's since/by/via and the underlying status the same facts
-    give unpaused. The same root without a block is Finished and accepts (it would seal completed otherwise)."""
+def test_u03_scan_reads_a_typed_pause_as_paused_and_never_accepts(engine, monkeypatch):
+    """§5.5, FM-3: the root note holds NO pause block, SQLite holds Dan's pause, and the scan asks Program Core for it:
+    Paused (never Finished), finished/accepts false, with since/by/via and the underlying status the same facts give
+    unpaused. The same program with the pause lifted by Dan's unpause is Finished and accepts."""
     from test_engine_meta import C1, PAUSED, card
-    note = paused_root()
-    core_over(monkeypatch, note=note, claude=[card(C1, program='[ap:PROG01]', title='[ap:PROG01]-001 · Demo',
-                                                   created=PAUSED - 3600)])
-    row = scan_one(Cache({'[ap:PROG01]': ('[ap:PROG01] ⚡ QUICK PROGRAM · Demo', note, None, False)}), 'PROG01',
-                   done_card())
+    seed_typed_pause(engine)
+    core_over(monkeypatch, note=quick_root('done'), store=engine,
+              claude=[card(C1, program='[ap:PROG01]', title='[ap:PROG01]-001 · Demo', created=PAUSED - 3600)])
+    row = scan_one(Cache({'[ap:PROG01]': ('[ap:PROG01] ⚡ QUICK PROGRAM · Demo', quick_root('done'), None, False)}),
+                   'PROG01', done_card())
     assert (row['word'], row['status'], row['finished'], row['accepts']) == ('Paused', 'Paused', False, False)
     assert (row['paused']['since'], row['paused']['by'], row['paused']['via']) == (PAUSED, 'Dan', 'app:desktop')
     assert row['paused']['in_force'] is True and row['paused']['underlying'] == 'done'
+    clear_typed_pause(engine)
     calm = scan_one(Cache({'[ap:PROG01]': ('[ap:PROG01] ⚡ QUICK PROGRAM · Demo', quick_root('done'), None, False)}),
-                    'PROG01', done_card())              # no block: Program Core is not asked, the word as before
+                    'PROG01', done_card())              # the same typed row, Dan's unpause recorded
     assert (calm['word'], calm['finished'], calm['accepts'], calm['paused']) == ('Finished', True, True, None)
 
 
-def test_u03_scan_holds_a_paused_root_as_status_unknown_when_program_core_cannot_answer():
-    """§5.4's fail-closed rule in the scan: a root holding a block whose Program Core cannot answer (the conftest fence:
-    the live Meta is never opened) reads Status unknown, never Finished and never accepts, its paused field saying why."""
-    row = scan_one(Cache({'[ap:PROG01]': ('[ap:PROG01] ⚡ QUICK PROGRAM · Demo', paused_root(), None, False)}),
+def test_u03_scan_holds_a_typed_pause_as_status_unknown_when_program_core_cannot_answer(engine):
+    """§5.4's fail-closed rule in the scan: a typed pause row whose Program Core cannot answer (the conftest fence: the
+    live Meta is never opened) reads Status unknown, never Finished and never accepts, its paused field saying why."""
+    seed_typed_pause(engine)
+    row = scan_one(Cache({'[ap:PROG01]': ('[ap:PROG01] ⚡ QUICK PROGRAM · Demo', quick_root('done'), None, False)}),
                    'PROG01', done_card())
     assert (row['word'], row['status'], row['finished'], row['accepts']) == ('Status unknown', 'Status unknown',
                                                                             False, False)
     assert set(row['paused']) == {'unknown'} and 'Program Core could not answer' in row['paused']['unknown']
 
 
-def test_u03_scan_of_a_root_without_a_block_never_asks_program_core(monkeypatch):
-    """§5.4: only a root holding a pause block asks Program Core for the pause; every other row's paused field is
-    None. The scan reads Room.policy for the kind (P6's one policy authority), never Room.program."""
+def test_u03_scan_of_a_program_with_no_typed_pause_never_asks_program_core(engine, monkeypatch):
+    """§5.4: only a typed pause row (or an unreadable or unmigrated store) asks Program Core for the pause; every other
+    row's paused field is None. The scan reads Room.policy for the kind (P6's one policy authority), never Room.program."""
     from engine.room import Room
     from types import SimpleNamespace
     monkeypatch.setattr(Room, 'open', classmethod(lambda cls: SimpleNamespace(
         policy=lambda handle, **kw: {"ok": True, "data": {"kind": "full", "policy": None}},
-        program=lambda handle, **kw: pytest.fail('Program Core must not be asked for a root with no pause block'),
+        program=lambda handle, **kw: pytest.fail('Program Core must not be asked with no typed pause row'),
         store=SimpleNamespace(close=lambda: None))))
     wf = Cache({'[ap:FULL01]': ('f', FULL_ROOT, None, False)})
     row = asyncio.run(st.scan(['FULL01'], wf, cards={'FULL01': done_card()}, latest={}))[0]
     assert (row['status'], row['finished'], row['accepts'], row['paused']) == ('Finished', True, True, None)
 
 
-def test_u03_pause_hold_asks_nothing_without_a_block(monkeypatch):
-    """§5.4: pause_hold's first answer: a root whose note holds no pause block is None and Program Core is not asked."""
+def test_u03_pause_hold_answers_none_without_a_typed_pause_and_never_asks(engine, monkeypatch):
+    """§5.4: a readable, migrated store with no pause row is None and Program Core is not asked — whatever the note
+    says, a block included (the note is not the authority)."""
     from engine.room import Room
     monkeypatch.setattr(Room, 'open', classmethod(lambda cls: pytest.fail('Room must not be asked')))
-    for note in (quick_root('running'), FULL_ROOT, None, ''):
+    for note in (quick_root('running'), FULL_ROOT, paused_root(), None, ''):
         assert asyncio.run(st.pause_hold('PROG01', note)) is None
 
 
-def test_u03_pause_hold_reads_program_core_fresh_and_counts_no_answer_as_in_force(monkeypatch):
-    """§5.4: with a block, pause_hold asks Program Core fresh: in force → since and 'paused since …'; ended by the
-    unpause the record holds, or by a resume (the 📇 card's stamp) → None; no answer, an unknown pause, or a view that
-    reads no pause in a root holding one → a pause counted in force, since None ('paused as far as can be told')."""
+def test_u03_pause_hold_fails_closed_on_an_unmigrated_store(tmp_path, monkeypatch):
+    """§5.4: a store past mark_migrated but before the engine_typed cutover is UNKNOWN ("paused as far as can be
+    told"), never None read as unpaused."""
+    from engine.prog import ProgRecords
+    from engine.store import Store
+    from test_engine_meta import PAUSED
+    monkeypatch.setenv('OC_ENGINE_DIR', str(tmp_path / 'unmigrated'))
+    store = Store.open()
+    try:
+        ProgRecords.ensure(store)
+        ProgRecords(store, clock=lambda: PAUSED).mark_migrated(at=PAUSED - 1)
+        held = asyncio.run(st.pause_hold('PROG01', paused_root()))
+        wf = Cache({'[ap:PROG01]': ('[ap:PROG01] ⚡ QUICK PROGRAM · Demo', quick_root('done'), None, False)})
+        row = scan_one(wf, 'PROG01', done_card())
+    finally:
+        store.close()
+    assert held is not None and held['confirmed'] is False and held['since'] is None
+    assert held['why'].startswith('paused as far as can be told: ')
+    assert 'engine_typed cutover pending' in held['why']
+    assert row['word'] == 'Status unknown' and 'engine_typed cutover pending' in row['paused']['unknown']
+
+
+def test_u03_pause_hold_fails_closed_when_the_engine_store_is_unreadable(tmp_path, monkeypatch):
+    """§5.4: a corrupt engine.sqlite3 is UNKNOWN, never a silent None."""
+    monkeypatch.setenv('OC_ENGINE_DIR', str(tmp_path / 'broken'))
+    path = tmp_path / 'broken' / 'engine.sqlite3'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'not a sqlite database')
+    held = asyncio.run(st.pause_hold('PROG01', paused_root()))
+    assert held is not None and held['confirmed'] is False
+    assert held['why'].startswith('paused as far as can be told: engine store unreadable (')
+
+
+def test_u03_pause_hold_confirms_a_typed_pause_and_counts_no_answer_as_in_force(engine, monkeypatch):
+    """§5.4: a typed pause row asks Program Core fresh: in force → since and 'paused since …'; Dan's unpause on the
+    record → None; a view that reads no pause DESPITE the row → a pause counted in force, in the typed store's words;
+    Program Core that cannot answer at all → a pause counted in force."""
     import oc_meta
-    from test_engine_meta import PAUSED, pause_block
-    note = paused_root()
-    core_over(monkeypatch, note=note, indexed=False)
-    held = asyncio.run(st.pause_hold('PROG01', note))
+    from engine.store import Store
+    from test_engine_meta import PAUSED
+    seed_typed_pause(engine)
+    core_over(monkeypatch, note=quick_root('done'), store=engine, indexed=False)
+    held = asyncio.run(st.pause_hold('PROG01', quick_root('done')))
     assert held['since'] == PAUSED and held['confirmed'] is True and held['by'] == 'Dan'
     assert held['why'].startswith('paused since ')
-    lifted = paused_root(lifted=PAUSED + 60)
-    core_over(monkeypatch, note=lifted, indexed=False)
-    assert asyncio.run(st.pause_hold('PROG01', lifted)) is None
-    meta = core_over(monkeypatch, note=note, indexed=False)
-    meta.feeds['records'].cards['[ap:PROG01]'] = {'owed': {'items': []}, 'resumed_at': PAUSED + 30}
-    assert asyncio.run(st.pause_hold('PROG01', note)) is None
-    core_over(monkeypatch, note=quick_root('done'), indexed=False)         # its read did not see the block
-    told = asyncio.run(st.pause_hold('PROG01', note))
+    clear_typed_pause(engine)
+    assert asyncio.run(st.pause_hold('PROG01', quick_root('done'))) is None
+    seed_typed_pause(engine)
+    # the typed row is on the probed store, but this caller's Program Core reads an unmigrated one: it sees no pause
+    other = Store.memory()
+    core_over(monkeypatch, note=quick_root('done'), store=other, indexed=False)
+    told = asyncio.run(st.pause_hold('PROG01', quick_root('done')))
     assert told == {'since': None, 'by': None, 'confirmed': False,
-                    'why': 'paused as far as can be told: Program Core read no pause in a root that holds one'}
-    doubled = paused_root() + pause_block()
-    core_over(monkeypatch, note=doubled, indexed=False)
-    unknown = asyncio.run(st.pause_hold('PROG01', doubled))
-    assert unknown['since'] is None and unknown['confirmed'] is False
-    assert 'Program Core could not answer' in unknown['why']
-    assert 'its pause block is doubled (2 blocks)' in unknown['why']
+                    'why': 'paused as far as can be told: Program Core read no pause despite a typed pause row in SQLite'}
 
     def refuse(**_):
         raise RuntimeError('the live Meta is never opened')
     monkeypatch.setattr(oc_meta, 'open_meta', refuse)
-    down = asyncio.run(st.pause_hold('PROG01', note))
+    down = asyncio.run(st.pause_hold('PROG01', quick_root('done')))
     assert down['since'] is None and down['why'].startswith('paused as far as can be told: Program Core could not '
                                                             'answer (RuntimeError')
+
 
 
 def seed_mark_store(when=0.0):

@@ -5,10 +5,15 @@ the role's and run on across every handover.
 
 Tables (module ``seats``, schema ``seats.queue``):
 - ``seats_items(role, n, state, at, body)``: one item per (role, n); ``body`` is the item as JSON (sender, program,
-  reply address, summary …), ``state`` and ``at`` mirror it for the indexed reads.
-- ``seats_batches(role, id, state, at, body)``: one batch per (role, B0141 …).
+  reply address, summary …), ``state`` and ``at`` mirror it for the indexed reads, and the typed mirror columns
+  (``subject_kind``, ``subject_ref``, ``reason_kind``, ``reason_detail``, ``program_ap``, ``unanswered_asked``) carry
+  the structured fields every query reads.
+- ``seats_batches(role, id, state, at, body)``: one batch per (role, B0141 …), with the typed Desk columns
+  (``urgent``, ``sent_at``, ``settled_at``, ``desk_state``, ``desk_run_id``, ``offer_token``,
+  ``offer_accepted_at_ms``, ``item_count``, ``message_id``) mirroring the batch's offer record.
 - ``seats_counters(role, name, value)``: ``item`` (the next 📥N) and ``batch`` (the next B-number).
-- ``seats_findings(role, key, body)``: the hourly check-in's once-per-key memory.
+- ``seats_findings(role, key, body, finding_kind, subject_kind, subject_ref, detail_key, updated_at)``: the hourly
+  check-in's once-per-key memory, keyed by the injective 5-branch split and still unique on (role, key).
 - ``seats_batch_replies(batch_id, item_id, reply_state, message_id, answer_kind, settled_at)``: the Manager's batch
   replies, settled when enqueued (``answered_enqueued``, ``noted``, ``held``, ``unanswered``) and flipped to
   ``delivery_returned`` by the Mail return mirror; never the delivery's own state.
@@ -64,6 +69,84 @@ SCHEMA = (
         "CREATE INDEX IF NOT EXISTS seats_batch_replies_message "
         "ON seats_batch_replies(message_id) WHERE message_id IS NOT NULL",
     ),
+    # W6-Engine-Typed P5 (spec [ap:L7WER9] rev 6 §6.7): the typed mirrors of the batch's Desk offer, the item's
+    # structured subject/reason and the finding's injective key split. Steps 1-3 stay shipped as they landed.
+    (
+        "ALTER TABLE seats_batches ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0 CHECK(urgent IN (0, 1))",
+        "ALTER TABLE seats_batches ADD COLUMN sent_at REAL NULL",
+        "ALTER TABLE seats_batches ADD COLUMN settled_at REAL NULL",
+        "ALTER TABLE seats_batches ADD COLUMN desk_state TEXT NULL CHECK(desk_state IS NULL OR desk_state IN ("
+        "'owed','offering','claimed','accepted','released','withdrawn','unknown','declined','skipped','failed',"
+        "'settled','desk'))",
+        "ALTER TABLE seats_batches ADD COLUMN desk_run_id TEXT NULL",
+        "ALTER TABLE seats_batches ADD COLUMN offer_token TEXT NULL",
+        "ALTER TABLE seats_batches ADD COLUMN offer_accepted_at_ms INTEGER NULL",
+        "ALTER TABLE seats_batches ADD COLUMN item_count INTEGER NOT NULL DEFAULT 0 CHECK(item_count >= 0)",
+        # message_id is the Mail row id when the Mail schema is present. It carries no inline REFERENCES: seats.queue
+        # must install in a store that has not admitted the Mail module (the P5 acceptance case builds exactly such a
+        # store, and SQLite resolves an inline parent table even for a NULL child value and refuses the insert).
+        "ALTER TABLE seats_batches ADD COLUMN message_id INTEGER NULL",
+        "CREATE INDEX IF NOT EXISTS seats_batches_desk_held ON seats_batches(role, desk_state) "
+        "WHERE desk_state IN ('offering', 'claimed', 'accepted')",
+        "ALTER TABLE seats_items ADD COLUMN subject_kind TEXT NULL CHECK(subject_kind IS NULL OR subject_kind IN ("
+        "'session','socket','program','role','workflowy','store','host','other'))",
+        "ALTER TABLE seats_items ADD COLUMN subject_ref TEXT NULL",
+        "ALTER TABLE seats_items ADD COLUMN reason_kind TEXT NULL",
+        "ALTER TABLE seats_items ADD COLUMN reason_detail TEXT NULL",
+        "ALTER TABLE seats_items ADD COLUMN program_ap TEXT NULL",
+        "ALTER TABLE seats_items ADD COLUMN unanswered_asked INTEGER NOT NULL DEFAULT 0 CHECK(unanswered_asked >= 0)",
+        "CREATE INDEX IF NOT EXISTS seats_items_subject ON seats_items(role, subject_kind, subject_ref) "
+        "WHERE subject_ref IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS seats_items_reason ON seats_items(role, reason_kind) WHERE reason_kind IS NOT NULL",
+        "ALTER TABLE seats_item_keys ADD COLUMN subject_kind TEXT NULL",
+        "ALTER TABLE seats_item_keys ADD COLUMN subject_ref TEXT NULL",
+        "ALTER TABLE seats_item_keys ADD COLUMN reason_kind TEXT NULL",
+        "ALTER TABLE seats_item_keys ADD COLUMN reason_detail TEXT NULL",
+        # The findings rebuild: copy every shipped row through the provably injective 5-branch key split (substr and
+        # instr only, never a LIKE and never a JSON path extraction), then install the composite typed primary key
+        # beside the original UNIQUE(role, key).
+        "CREATE TABLE seats_findings_v4 ("
+        "role TEXT NOT NULL, key TEXT NOT NULL, "
+        "finding_kind TEXT NOT NULL CHECK(length(trim(finding_kind)) > 0), "
+        "subject_kind TEXT NOT NULL CHECK(subject_kind IN ('session','socket','program','role','workflowy','store',"
+        "'host','cursor','other')), "
+        "subject_ref TEXT NOT NULL, detail_key TEXT NOT NULL DEFAULT '', "
+        "body TEXT NOT NULL CHECK(json_valid(body)), updated_at REAL NOT NULL, "
+        "PRIMARY KEY (role, finding_kind, subject_kind, subject_ref, detail_key), UNIQUE (role, key))",
+        "INSERT INTO seats_findings_v4(role, key, finding_kind, subject_kind, subject_ref, detail_key, body, "
+        "updated_at) "
+        "SELECT role, key, "
+        "CASE "
+        "WHEN key = 'meta:cards' THEN 'meta_cursor' "
+        "WHEN substr(key, 1, 5) = 'core:' THEN 'core' "
+        "WHEN substr(key, 1, 7) = 'socket:' THEN 'socket' "
+        "WHEN instr(key, ':') > 0 THEN 'other:' || substr(key, 1, instr(key, ':') - 1) "
+        "ELSE 'legacy' END, "
+        "CASE "
+        "WHEN key = 'meta:cards' THEN 'cursor' "
+        "WHEN substr(key, 1, 5) = 'core:' THEN 'session' "
+        "WHEN substr(key, 1, 7) = 'socket:' THEN 'session' "
+        "ELSE 'other' END, "
+        "CASE "
+        "WHEN key = 'meta:cards' THEN 'meta:cards' "
+        "WHEN substr(key, 1, 5) = 'core:' THEN substr(key, 6) "
+        "WHEN substr(key, 1, 7) = 'socket:' THEN substr(key, 8) "
+        "WHEN instr(key, ':') > 0 THEN substr(key, instr(key, ':') + 1) "
+        "ELSE key END, '', body, 0.0 "
+        "FROM seats_findings",
+        "DROP TABLE seats_findings",
+        "CREATE TABLE seats_findings ("
+        "role TEXT NOT NULL, key TEXT NOT NULL, "
+        "finding_kind TEXT NOT NULL CHECK(length(trim(finding_kind)) > 0), "
+        "subject_kind TEXT NOT NULL CHECK(subject_kind IN ('session','socket','program','role','workflowy','store',"
+        "'host','cursor','other')), "
+        "subject_ref TEXT NOT NULL, detail_key TEXT NOT NULL DEFAULT '', "
+        "body TEXT NOT NULL CHECK(json_valid(body)), updated_at REAL NOT NULL, "
+        "PRIMARY KEY (role, finding_kind, subject_kind, subject_ref, detail_key), UNIQUE (role, key))",
+        "INSERT INTO seats_findings SELECT * FROM seats_findings_v4",
+        "DROP TABLE seats_findings_v4",
+        "CREATE INDEX IF NOT EXISTS seats_findings_kind ON seats_findings(role, finding_kind, subject_kind, subject_ref)",
+    ),
 )
 OPEN = ("new", "held", "urgent")   # an item still owed something: a disposition, or an answer from the primary
 OUT = ("composed", "sent", "replied")   # a batch out with the primary: its items ride no other batch until it settles
@@ -81,6 +164,101 @@ def ensure(store: Store) -> None:
 
 def _dump(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+_SUBJECT_KINDS = frozenset({"session", "socket", "program", "role", "workflowy", "store", "host", "other"})
+_DESK_STATES = frozenset({"owed", "offering", "claimed", "accepted", "released", "withdrawn", "unknown",
+                          "declined", "skipped", "failed", "settled", "desk"})
+# The batch body's Desk record also passes through two transitional exits that the typed column maps onto the closed
+# 12: a Desk that took none of the offered items is a decline, and an offer whose seat never started is a release.
+_DESK_STATE_ALIASES = {"none accepted": "declined", "not started": "released"}
+
+
+def _split_finding_key(key: str) -> tuple[str, str, str, str]:
+    """One finding key split injectively into (finding_kind, subject_kind, subject_ref, detail_key).
+
+    Five pairwise-disjoint ``finding_kind`` namespaces make a collision impossible over every string: the intake
+    cursor, the ``core:`` and ``socket:`` session keys, any other first colon (split ONCE, so a colon-bearing subject
+    stays intact), and a key with no colon at all. ``watch``'s readers and ``prune`` share it."""
+    if key == "meta:cards":
+        return ("meta_cursor", "cursor", "meta:cards", "")
+    if key.startswith("core:"):
+        return ("core", "session", key[5:], "")
+    if key.startswith("socket:"):
+        return ("socket", "session", key[7:], "")
+    if ":" in key:
+        prefix, _, rest = key.partition(":")
+        return (f"other:{prefix}", "other", rest, "")
+    return ("legacy", "other", key, "")
+
+
+def _extract_reason(mapping: dict) -> tuple[str | None, str | None]:
+    """One item's structured reason as (code, subtype), preferring ``reason_obj``, then a structured ``reason``, then
+    a reason object in the key's third slot, and only then a plain code string (never colon-split)."""
+    if not isinstance(mapping, dict):
+        return None, None
+    for slot in ("reason_obj", "reason"):
+        value = mapping.get(slot)
+        if isinstance(value, dict):
+            return value.get("code"), value.get("subtype")
+    key = mapping.get("key")
+    if isinstance(key, list) and len(key) == 3 and isinstance(key[2], dict):
+        return key[2].get("code"), key[2].get("subtype")
+    reason = mapping.get("reason")
+    if isinstance(reason, str) and reason:
+        return reason, None
+    return None, None
+
+
+def _extract_item_typed(value: dict) -> tuple[str | None, str | None, str | None, str | None, str | None, int]:
+    """One queue item's typed mirror: (subject_kind, subject_ref, reason_kind, reason_detail, program_ap,
+    unanswered_asked). Accepts both a plain item and the watch envelope that wraps it under ``item``."""
+    entry = value.get("item") if isinstance(value.get("item"), dict) else value
+    detail = entry.get("detail") if isinstance(entry.get("detail"), dict) else {}
+    raw_kind = value.get("subject_kind") or entry.get("subject_kind") or detail.get("subject_kind")
+    subject_kind = raw_kind if raw_kind in _SUBJECT_KINDS else None
+    key_list = entry.get("key") if isinstance(entry.get("key"), list) and len(entry.get("key")) == 3 else None
+    raw_ref = value.get("subject_ref") if value.get("subject_ref") is not None else entry.get("subject_ref")
+    if raw_ref is not None:
+        subject_ref = str(raw_ref)
+    elif key_list is not None and key_list[0] is not None:
+        subject_ref = str(key_list[0])
+    else:
+        subject_ref = None
+    reason_kind, reason_detail = _extract_reason(entry)
+    if reason_kind is None and entry is not value:
+        reason_kind, reason_detail = _extract_reason(value)
+    program_ap = (value.get("program_ap") or value.get("program") or entry.get("program_ap")
+                  or entry.get("program") or detail.get("program"))
+    unanswered_asked = int(value.get("unanswered_asked") or 0)
+    return (subject_kind, subject_ref, reason_kind, reason_detail,
+            str(program_ap) if program_ap else None, unanswered_asked)
+
+
+def _extract_batch_typed(value: dict) -> tuple[int, float | None, float | None, str | None, str | None,
+                                               str | None, int | None, int, int | None]:
+    """One batch's typed mirror: (urgent, sent_at, settled_at, desk_state, desk_run_id, offer_token,
+    offer_accepted_at_ms, item_count, message_id). Only the at-once copy and an accepted Desk seat stamp a millisecond
+    acceptance time; a legacy string message id stays in the body, never in the integer Mail reference."""
+    urgent = 1 if value.get("urgent") else 0
+    sent_at = float(value["sent_at"]) if value.get("sent_at") is not None else None
+    settled_at = float(value["settled_at"]) if value.get("settled_at") is not None else None
+    desk = value.get("desk") if isinstance(value.get("desk"), dict) else {}
+    desk_state = _DESK_STATE_ALIASES.get(desk.get("state"), desk.get("state"))
+    if desk_state is not None and desk_state not in _DESK_STATES:
+        desk_state = None
+    accepted = desk.get("offer_accepted_at_ms")
+    if accepted is not None:
+        offer_accepted_at_ms = int(accepted)
+    elif desk.get("accepted_at") is not None:
+        offer_accepted_at_ms = round(float(desk["accepted_at"]) * 1000)
+    else:
+        offer_accepted_at_ms = None
+    item_count = len(value.get("items") or ())
+    mid = value.get("message_id")
+    message_id = mid if type(mid) is int else None
+    return (urgent, sent_at, settled_at, desk_state, desk.get("run") or desk.get("run_id"),
+            desk.get("token"), offer_accepted_at_ms, item_count, message_id)
 
 
 def _load(rows_of, role: str) -> dict:
@@ -124,17 +302,43 @@ def _save(tx, role: str, before: dict, after: dict) -> None:
                 continue
             body = _dump(value)
             if name == "items":
-                tx.execute("INSERT INTO seats_items(role, n, state, at, body) VALUES (?,?,?,?,?) ON CONFLICT(role, n) "
-                           "DO UPDATE SET state=excluded.state, at=excluded.at, body=excluded.body",
-                           (role, int(k), value.get("state") or "new", float(value.get("at") or 0), body))
+                subject_kind, subject_ref, reason_kind, reason_detail, program_ap, unanswered_asked = \
+                    _extract_item_typed(value)
+                tx.execute(
+                    "INSERT INTO seats_items(role, n, state, at, body, subject_kind, subject_ref, reason_kind, "
+                    "reason_detail, program_ap, unanswered_asked) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(role, n) DO UPDATE SET state=excluded.state, at=excluded.at, body=excluded.body, "
+                    "subject_kind=excluded.subject_kind, subject_ref=excluded.subject_ref, "
+                    "reason_kind=excluded.reason_kind, reason_detail=excluded.reason_detail, "
+                    "program_ap=excluded.program_ap, unanswered_asked=excluded.unanswered_asked",
+                    (role, int(k), value.get("state") or "new", float(value.get("at") or 0), body,
+                     subject_kind, subject_ref, reason_kind, reason_detail, program_ap, unanswered_asked))
             elif name == "batches":
-                tx.execute("INSERT INTO seats_batches(role, id, state, at, body) VALUES (?,?,?,?,?) "
-                           "ON CONFLICT(role, id) DO UPDATE SET state=excluded.state, at=excluded.at, "
-                           "body=excluded.body",
-                           (role, k, value.get("state") or "composed", float(value.get("created_at") or 0), body))
+                (urgent, sent_at, settled_at, desk_state, desk_run_id, offer_token, offer_accepted_at_ms,
+                 item_count, message_id) = _extract_batch_typed(value)
+                tx.execute(
+                    "INSERT INTO seats_batches(role, id, state, at, body, urgent, sent_at, settled_at, desk_state, "
+                    "desk_run_id, offer_token, offer_accepted_at_ms, item_count, message_id) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(role, id) DO UPDATE SET state=excluded.state, at=excluded.at, body=excluded.body, "
+                    "urgent=excluded.urgent, sent_at=excluded.sent_at, settled_at=excluded.settled_at, "
+                    "desk_state=excluded.desk_state, desk_run_id=excluded.desk_run_id, "
+                    "offer_token=excluded.offer_token, offer_accepted_at_ms=excluded.offer_accepted_at_ms, "
+                    "item_count=excluded.item_count, message_id=excluded.message_id",
+                    (role, k, value.get("state") or "composed", float(value.get("created_at") or 0), body,
+                     urgent, sent_at, settled_at, desk_state, desk_run_id, offer_token, offer_accepted_at_ms,
+                     item_count, message_id))
             else:
-                tx.execute("INSERT INTO seats_findings(role, key, body) VALUES (?,?,?) ON CONFLICT(role, key) "
-                           "DO UPDATE SET body=excluded.body", (role, k, body))
+                finding_kind, subject_kind, subject_ref, detail_key = _split_finding_key(k)
+                updated_at = float((value.get("at") or value.get("reminded_at") or time.time())
+                                   if isinstance(value, dict) else time.time())
+                tx.execute(
+                    "INSERT INTO seats_findings(role, key, finding_kind, subject_kind, subject_ref, detail_key, "
+                    "body, updated_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(role, key) DO UPDATE SET "
+                    "finding_kind=excluded.finding_kind, subject_kind=excluded.subject_kind, "
+                    "subject_ref=excluded.subject_ref, detail_key=excluded.detail_key, body=excluded.body, "
+                    "updated_at=excluded.updated_at",
+                    (role, k, finding_kind, subject_kind, subject_ref, detail_key, body, updated_at))
     for field, counter in _COUNTERS.items():
         if int(after.get(field) or 1) != int(before.get(field) or 1):
             tx.execute("INSERT INTO seats_counters(role, name, value) VALUES (?,?,?) ON CONFLICT(role, name) "
@@ -155,7 +359,7 @@ def _save(tx, role: str, before: dict, after: dict) -> None:
 #   id=engine-seats@queue_admit,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Allocate a standing role's next item number and write the new queue entry into engine.sqlite3 seats_items (default state sending).,
+#   comment=Allocate a standing role's next item number and write the new queue entry into engine.sqlite3 seats_items (default state sending), with its typed subject/reason/program mirror columns filled from the item on every write.,
 # ]
 def admit(store: Store, role: str, fields: dict, *, now: float | None = None) -> int:
     """Allocate the role's next item number and write the item (``state`` default ``sending``) → its number."""
@@ -195,16 +399,18 @@ def unseen(doc: dict, *, older_than: float, now: float) -> list[dict]:
 #   id=engine-seats@queue_prune,
 #   slice_labels=opc-engine,opc-desk-delivery,
 #   kind=ast,
-#   comment=Age out one role's settled items, finished batches and old findings, retaining a row still owed something, a stalled unanswered question nobody has cleared (RETAIN_UNTIL_CLEARED, W2-B P5), held for a fork's doorbell or answering a watch cause. Given a Store, a batch carrying a Desk record waits for the Desk: an offering row stays until reconcile_offers makes it terminal, and a claimed/accepted row stays without a run id or with a starting/running run that never stamped offer_accepted_at_ms, the reason logged. The desk_runs read is plain Store.read and engine.desk is never imported, so the check runs inside the caller's own seats transaction; no Store prunes by age alone.,
+#   comment=Age out one role's settled items, finished batches and old findings, retaining a row still owed something, a stalled unanswered question nobody has cleared (RETAIN_UNTIL_CLEARED, W2-B P5), held for a fork's doorbell or answering a watch cause. Given a Store, a batch's Desk record is read from the typed seats_batches columns (desk_state, desk_run_id, offer_token, offer_accepted_at_ms) through seats_batches_desk_held, never from the display body: an offering row stays until reconcile_offers makes it terminal, and a claimed/accepted row stays without a run id or with a starting/running run that never stamped offer_accepted_at_ms, the reason logged; only a batch not yet persisted falls back to its body record, and a persisted row whose typed desk_state is outside offering/claimed/accepted is pruned. The intake cursor finding (finding_kind='meta_cursor') is never pruned. The desk_runs read is plain Store.read and engine.desk is never imported, so the check runs inside the caller's own seats transaction; no Store prunes by age alone.,
 # ]
 def prune(doc: dict, old: float, *, store: Store | None = None) -> int:
     """Settled items, finished batches and findings last touched before ``old`` leave the queue document (the log keeps
     them): an item still owed something (``OPEN``), a stalled unanswered question until it is dismissed (``cleared_at``
     set; ``RETAIN_UNTIL_CLEARED``), held for a fork's doorbell (``KEEP``), or answering an indexed watch cause stays,
     and so does a batch still out. A watch disposition is not the end of its cause: its row is needed if its term ends.
-    With ``store``, a batch carrying a Desk record is retained while the Desk may still take it over
-    (``_retain_for_desk``); a caller without one prunes by age alone. The keeper's housekeeping and ``inbox_agent
-    tick`` both prune through here, each passing the store whose ``queue.edit`` holds the document."""
+    With ``store``, a batch carrying a Desk record is retained while the Desk may still take it over, read from the
+    typed ``seats_batches`` columns (``_retain_for_desk_typed``); only a batch not yet persisted falls back to its body
+    record, and a caller without a store prunes by age alone. The intake cursor finding (``meta_cursor``) is never
+    pruned. The keeper's housekeeping and ``inbox_agent tick`` both prune through here, each passing the store whose
+    ``queue.edit`` holds the document."""
     gone = 0
     items = doc.get("items") or {}
     for key in [k for k, i in items.items() if i.get("state") not in OPEN + KEEP
@@ -216,17 +422,52 @@ def prune(doc: dict, old: float, *, store: Store | None = None) -> int:
     batches = doc.get("batches") or {}
     has_desk_runs = bool(store is not None and store.read(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_runs'"))
+    held_rows = {}
+    if store is not None and has_desk_runs:
+        held_rows = {row["id"]: dict(row) for row in store.read(
+            "SELECT id, desk_state, desk_run_id, offer_token, offer_accepted_at_ms FROM seats_batches "
+            "WHERE desk_state IN ('offering', 'claimed', 'accepted')")}
     for key in [k for k, b in batches.items() if b.get("state") not in OUT and float(b.get("created_at") or 0) < old]:
         desk, created = batches[key].get("desk"), float(batches[key].get("created_at") or 0)
-        if has_desk_runs and isinstance(desk, dict) and _retain_for_desk(store, key, desk, created, old):
-            continue
+        if key in held_rows:
+            if _retain_for_desk_typed(store, key, held_rows[key], created, old):
+                continue
+        elif store is not None and has_desk_runs and not store.read(
+                "SELECT 1 FROM seats_batches WHERE id=?", (key,)):
+            # Only a batch this same edit has not written yet: its body record is all there is to ask.
+            if isinstance(desk, dict) and _retain_for_desk(store, key, desk, created, old):
+                continue
         batches.pop(key)
         gone += 1
     findings = doc.get("findings") or {}
-    for key in [k for k, f in findings.items() if max(f.get("at") or 0, f.get("reminded_at") or 0) < old]:
+    for key in [k for k, f in findings.items()
+                if _split_finding_key(k)[0] != "meta_cursor"
+                and max(f.get("at") or 0, f.get("reminded_at") or 0) < old]:
         findings.pop(key)
         gone += 1
     return gone
+
+
+def _retain_for_desk_typed(store: Store, key: str, row: dict, created: float, old: float) -> bool:
+    """Whether one old batch is still the Desk's per its typed seats_batches row: an active ``offering``, or a
+    ``claimed``/``accepted`` offer whose run cannot prove it took over (no run id, or a starting/running run that never
+    stamped ``offer_accepted_at_ms``). A retained batch names its reason on stderr except the run-less one."""
+    state = row.get("desk_state")
+    if state == "offering":
+        why = f"its Desk offer is still in flight ({row.get('offer_token') or 'no token'})"
+    elif state in ("claimed", "accepted"):
+        run_id = row.get("desk_run_id")
+        if not run_id:
+            return True   # nothing proves the Desk took it over: the batch stays until it does
+        rows = store.read("SELECT state, offer_accepted_at_ms FROM desk_runs WHERE run_id = ?", (run_id,))
+        if not rows or rows[0]["offer_accepted_at_ms"] is not None or rows[0]["state"] not in ("starting", "running"):
+            return False
+        why = f"Desk run {run_id} has not accepted its offer yet (its run is {rows[0]['state']})"
+    else:
+        return False
+    print(f"queue.prune: batch {key} retained {max(0.0, old - created) / 3600:.1f} h past the prune age: {why}",
+          file=sys.stderr)
+    return True
 
 
 def _retain_for_desk(store: Store, key: str, desk: dict, created: float, old: float) -> bool:

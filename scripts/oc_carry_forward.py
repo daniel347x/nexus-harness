@@ -374,12 +374,12 @@ class Planner:
             return ("forward", ["a Keep mark"]) if kept else ("archive", [f"sealed ({why})"])
         if state == "unknown":
             return "forward", [f"unsure: {why}"]
-        # Dan's pause (U03 §6.5): never archived as finished; like a Keep it moves forward. A root holding a pause block
-        # asks Program Core fresh; an answer it cannot give counts as in force (oc_seal_status.pause_hold, §5.4)
-        if parsed["pause"] is not None:
-            paused = await status.pause_hold(core, note)
-            if paused:
-                return "forward", [paused["why"]]
+        # Dan's pause (U03 §6.5): never archived as finished; like a Keep it moves forward. The typed engine store
+        # decides first, and only a program holding a typed pause row asks Program Core fresh; an answer it cannot give
+        # counts as in force (oc_seal_status.pause_hold, §5.4)
+        paused = await status.pause_hold(core, note)
+        if paused:
+            return "forward", [paused["why"]]
         word = status.status_word(parsed if parsed["program"] else None, card, None)
         if word != status.FINISHED:
             return "forward", [f"not Finished: {word}"]

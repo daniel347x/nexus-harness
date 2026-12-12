@@ -12,8 +12,10 @@ simply run again:
    ``health.TABLE``, written with both heartbeats, so ``oc.sh engine status`` shows it and ``oc.sh engine check`` tells
    the primary; meanwhile every message it classes rides the batch (the doubt rule).
 1. **Settle intents** (``store.intents_pending()``): an intent left with no outcome a minute ago or more is
-   settled through the Switchboard for its retained ``sb:`` keys; any other key is reported as an unexpected
-   non-``sb:`` pending intent and never resent (``Door.settle`` is retired).
+   settled through the Switchboard when its typed ``owner_module`` is ``sb``; any other row is reported as an
+   unexpected non-``sb`` pending intent and never resent (``Door.settle`` is retired). One bounded indexed check
+   also recovers an ``sb_actions`` obligation that has no ``engine_once`` row (an old child aborted before its
+   intent), so no owned obligation is orphaned.
 2. **Meta** (``Meta.step``, unit 2's spec [ap:VXED27] §6): the engine's one look at the three change feeds (the
    Claude Catalog's cards, OpenCode's session list, the NEXUS write journal) from their cursors; what it sees goes
    into its index and the journal (seat.started · seat.ended · steer.arrived · leg.changed · conductor.seated ·
@@ -72,6 +74,7 @@ way. A stalled host costs a pass one bound, never the keeper.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import json
 import os
 from pathlib import Path
@@ -94,7 +97,7 @@ from .seats import KEEP_DAYS, Seats, health, policy, tenures
 from .seats import mirror as _seats_mirror
 from .store import (FILE_NAME, RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, STORE_DIR_ENV,
                     RetentionStep, Store, step_retention_delete)
-from .switchboard import Switchboard, actions, commitments, return_actions, watches, owned_watch_counts
+from .switchboard import Switchboard, commitments, return_actions, watches, owned_watch_counts
 
 PASS_SECONDS = 5.0        # P3: one pass every five seconds
 # One Workflowy daemon call of a pass, its reconnects and retries included, gets this long: a healthy call takes about a
@@ -135,6 +138,41 @@ def _gone(session: str) -> bool:
 def _ready() -> str | None:
     from oc_standing import readiness
     return readiness()
+
+
+def _dispatch_sb_settle(settle_fn, key: str, *, intent_kind: str | None, target_key: str | None) -> str:
+    """Settle one Switchboard obligation through the seam the Switchboard declares: the typed columns when its
+    ``settle`` accepts them, the bare key for the current ``Switchboard.settle(self, key)`` signature. Introspection
+    keeps the keeper free of any Switchboard package edit (P6 owns those)."""
+    parameters = inspect.signature(settle_fn).parameters.values()
+    accepts_typed = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters) or (
+        {"intent_kind", "target_key"} <= {p.name for p in parameters})
+    if accepts_typed:
+        return settle_fn(key, intent_kind=intent_kind, target_key=target_key)
+    return settle_fn(key)
+
+
+class _LiveWorkflowy:
+    """The mirror step's production Workflowy port: one daemon call at a time, opened per call.
+
+    The keeper's pass is synchronous, so this is the same bridge as ``engine/switchboard/mirror.py:WorkflowyDoor._call``:
+    a private loop runs the daemon's async client under a bound, and the pass's ``PassDeadline`` still bounds the step.
+    Tests never reach it: a ``world`` handed to the keeper names its own doubles."""
+
+    def _call(self, operation):
+        import asyncio
+
+        async def go():
+            from oc_common import WorkflowyHTTP
+            async with WorkflowyHTTP() as wf:
+                return await operation(wf)
+        return asyncio.run(asyncio.wait_for(go(), 90))
+
+    def read_note(self, handle: str):
+        return self._call(lambda wf: wf.read_note(handle))
+
+    def call(self, family: str, verb: str, params: dict | None = None):
+        return self._call(lambda wf: wf.call(family, verb, params))
 
 
 def _claims_open(row: dict) -> bool:
@@ -223,7 +261,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle retained Switchboard sb: intents only (the Door message seam and its digest hook are retired at W2-C), ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only) and the docket pass (Docket.step: resume debts and one handover snapshot per new conductor tenure, ZERO Workflowy source reads and no card resume); W4-C adds the zero-I/O Boom.step owner/publication recovery on every pass and the SQLite-only prog:boom_runs / prog:boom_blobs housekeeping slots. Compose the mailbox with its Desk delivery-validity predicate and its Desk and Seats mirrors through runtime getattr (A1) and inject it into Seats and the Switchboard. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. After Meta's read-only look, adopt forward Workflowy root rows and repair only needed bounded two-row human mirrors one way through engine.seats.mirror.reconcile_mirror over one WorkflowyHTTP session per pass (zero nested loops, zero calls when canonical), then admit the handover close a committed retired Conductor's immediate teardown missed. Expose both capture-context legs without a lock.,
+#   comment=Run serial keeper passes with typed Switchboard intent settlement and bounded orphan recovery, four Meta feeds, durable closes, duties, Mail, Docket and Boom recovery. Native I/O and seat starts remain detached. Round-robin housekeeping preserves bounded retention and separate Workflowy/host deadline legs. After Meta, adopt forward root rows and repair only needed two-row mirrors through one WorkflowyHTTP session per pass, then admit missed handover closes. Preserve capture-context legs and heartbeat errors.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -501,22 +539,37 @@ class Keeper:
     #   id=engine@Keeper._settle,
     #   slice_labels=opc-engine,opc-data-questions,
     #   kind=ast,
-    #   comment=Reconcile overdue engine_once rows whose outcome IS NULL on each keeper pass: delegates Switchboard start keys and return_actions-owned sb: keys to Switchboard.settle unconditionally, and reports every other key as an unexpected non-sb pending intent (Door.settle retired), never resending it; rows already settled as 'pending' are not re-selected.,
+    #   comment=Reconcile overdue engine_once rows whose outcome IS NULL on each keeper pass by their typed owner_module: rows owned by 'sb' are delegated to Switchboard.settle with their intent_kind and target_key, every other row is reported as an unexpected non-sb pending intent (Door.settle retired) and never resent, and one bounded indexed check recovers sb_actions obligations (state 'intended', would 0, older than SETTLE_AFTER) that lack an engine_once row; rows already settled as 'pending' are not re-selected.,
     # ]
     def _settle(self, now: float) -> list[str]:
         said = []
+        seen_keys: set[str] = set()
         for pending in self.store.intents_pending():
             if now - pending.intent_at < SETTLE_AFTER:
                 continue
-            if pending.key.startswith(actions.START_PREFIX):   # a Switchboard start: settled by its socket's sessions
-                said.append(self.switchboard.settle(pending.key))
-                continue
-            if pending.key.startswith("sb:") and return_actions.owned(self.store, pending.key) is not None:
-                # U2's own action keys (contract YTGG90 §6.11): never a message reconciliation — the narrow skip in
-                # the one settler, a live child pending and a dead one settled outside the blocking section.
-                said.append(self.switchboard.settle(pending.key))
-                continue
-            said.append(f"{pending.key}: unexpected non-sb pending intent (Door.settle retired)")
+            if pending.owner_module == "sb":
+                seen_keys.add(pending.key)
+                said.append(_dispatch_sb_settle(
+                    self.switchboard.settle, pending.key,
+                    intent_kind=pending.intent_kind, target_key=pending.target_key or pending.key))
+            else:
+                said.append(f"{pending.key}: unexpected non-sb pending intent (Door.settle retired)")
+        if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sb_actions'"):
+            orphans = self.store.read(
+                "SELECT key, kind FROM sb_actions "
+                "WHERE state = 'intended' AND would = 0 AND intended_at IS NOT NULL AND intended_at <= ? "
+                "AND key IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM engine_once WHERE engine_once.key = sb_actions.key) "
+                "ORDER BY intended_at, id LIMIT 64",
+                (now - SETTLE_AFTER,),
+            )
+            for row in orphans:
+                key = row["key"]
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                said.append(_dispatch_sb_settle(
+                    self.switchboard.settle, key, intent_kind=row["kind"], target_key=key))
         return said
 
     def _mail_step(self, now: float) -> dict:

@@ -47,6 +47,7 @@ def parser():
         common.add_argument(f"--{flag}", action="store_true", default=argparse.SUPPRESS)
     common.add_argument("--limit", type=int, default=argparse.SUPPRESS)
     common.add_argument("--cursor", default=argparse.SUPPRESS)
+    common.add_argument("--db", default=argparse.SUPPRESS, help="explicit engine store path")
     root = _Parser(description=__doc__, parents=[common])
     verbs = root.add_subparsers(dest="verb", required=True, parser_class=_Parser)
     for name in ("me", "resolve", "program", "holder", "tenures", "session", "sessions", "socket", "turns", "changes",
@@ -184,6 +185,77 @@ def parser():
             p.add_argument("--decider")
         if name == "cards":
             p.add_argument("--program")
+    typed = verbs.add_parser("typed-migrate", parents=[common])
+    typed.add_argument("--dry-run", action="store_true", dest="dry_run")
+    typed.add_argument("--apply", action="store_true")
+    typed.add_argument("--verify", action="store_true")
+    typed.add_argument("--adopt-late-external", action="store_true", dest="adopt_late_external")
+
+    # W6-Engine-Typed §5: the typed program commands over the one ProgRecords/Meta authority.
+    pause = verbs.add_parser("pause", parents=[common])
+    pause.add_argument("target")
+    pause.add_argument("--by", default="Dan")
+    pause_why = pause.add_mutually_exclusive_group()
+    pause_why.add_argument("--why")
+    pause_why.add_argument("--why-file", dest="why_file")
+    pause.add_argument("--ref")
+    pause.add_argument("--until")
+    pause.add_argument("--via", choices=("cli", "app:desktop", "app:phone"), default="cli")
+    pause.add_argument("--dry-run", action="store_true", dest="dry_run")
+    unpause = verbs.add_parser("unpause", parents=[common])
+    unpause.add_argument("target")
+    unpause.add_argument("--by", default="Dan")
+    unpause.add_argument("--via", choices=("cli", "app:desktop", "app:phone"), default="cli")
+    unpause.add_argument("--dry-run", action="store_true", dest="dry_run")
+    program_meta = verbs.add_parser("program-meta", parents=[common])
+    pm = program_meta.add_subparsers(dest="pm_verb", required=True, parser_class=_Parser)
+    pm_set = pm.add_parser("set", parents=[common])
+    pm_set.add_argument("target")
+    pm_set.add_argument("--sensitivity-class", dest="sensitivity_class",
+                        choices=("standard", "company_restricted"))
+    pm_set.add_argument("--job-ap", dest="job_ap")
+    pm_set.add_argument("--card-node-uuid", dest="card_node_uuid")
+    pm_set.add_argument("--working-notes-uuid", dest="working_notes_uuid")
+    pm_set.add_argument("--skyview-ap", dest="skyview_ap")
+    pm_set.add_argument("--brief-ap", dest="brief_ap")
+    pm_set.add_argument("--project-map-ap", dest="project_map_ap")
+    pm_set.add_argument("--source-commit", dest="source_commit")
+    pm_set.add_argument("--expected-version", dest="expected_version", type=int)
+    leg = verbs.add_parser("leg", parents=[common])
+    legsub = leg.add_subparsers(dest="leg_verb", required=True, parser_class=_Parser)
+    land = legsub.add_parser("land", parents=[common])
+    land.add_argument("target")
+    land.add_argument("--status", required=True, choices=("done", "partial", "continues", "abandoned"))
+    land.add_argument("--outcome", required=True, choices=("done", "partial", "continues", "failed"))
+    land.add_argument("--execution", required=True)
+    land.add_argument("--input", required=True)
+    land.add_argument("--human-ap", dest="human_ap")
+    land.add_argument("--heading-line", dest="heading_line", type=int)
+    land.add_argument("--heading-text", dest="heading_text")
+    land.add_argument("--expected-seq", dest="expected_seq", type=int)
+    land.add_argument("--allow-same-episode", dest="allow_same_episode", action="store_true")
+    reopen = legsub.add_parser("reopen", parents=[common])
+    reopen.add_argument("target")
+    reopen.add_argument("--expected-seq", dest="expected_seq", type=int, required=True)
+    reopen.add_argument("--status", choices=("running", "dispatched"), default="running")
+    reopen.add_argument("--reason")
+    record = verbs.add_parser("record", parents=[common])
+    recsub = record.add_subparsers(dest="record_verb", required=True, parser_class=_Parser)
+    rec_get = recsub.add_parser("get", parents=[common])
+    rec_get.add_argument("target")
+    rec_get.add_argument("--kind", required=True)
+    rec_get.add_argument("--id", default="current")
+    rec_list = recsub.add_parser("list", parents=[common])
+    rec_list.add_argument("target")
+    rec_list.add_argument("--kind", required=True)
+    rec_list.add_argument("--open-only", dest="open_only", action="store_true")
+    rec_set = recsub.add_parser("set", parents=[common])
+    rec_set.add_argument("target")
+    rec_set.add_argument("--kind", required=True)
+    rec_set.add_argument("--id", default="current")
+    rec_set.add_argument("--body-file", dest="body_file", required=True)
+    rec_set.add_argument("--expect-version", dest="expect_version", type=int)
+
     p = verbs.add_parser("decision", parents=[common])
     p.add_argument("target")
     decide = verbs.add_parser("decide", parents=[common])
@@ -451,6 +523,17 @@ def _command_verb(args):
         return getattr(args, "bk_verb", None) in _WRITABLE_BOOKKEEPING
     if args.verb == "mail-import-cutover":
         return bool(getattr(args, "apply", False))
+    if args.verb == "typed-migrate":
+        return bool(getattr(args, "apply", False) or getattr(args, "verify", False)
+                    or getattr(args, "adopt_late_external", False))
+    if args.verb in ("pause", "unpause"):
+        return True
+    if args.verb == "program-meta":
+        return getattr(args, "pm_verb", None) == "set"
+    if args.verb == "leg":
+        return getattr(args, "leg_verb", None) in ("land", "reopen")
+    if args.verb == "record":
+        return getattr(args, "record_verb", None) == "set"
     action = getattr(args, "action_or_scope", None)
     return args.verb == "tenure" and (action in ("bind", "end", "set-report")
                                       or (action == "backfill" and bool(getattr(args, "apply", False))))
@@ -618,9 +701,138 @@ def _bookkeeping(room, a, page):
     raise ValueError("expected bookkeeping journals|migrate|ack-handoff|abandon|reclaim")
 
 
+def _typed_migrate(room, a):
+    """The one-time W6-Engine-Typed cutover: a plan (dry run), the apply, the verified closure or a late adoption."""
+    from engine.meta import typed_migrate as migrator
+    modes = [flag for flag in ("apply", "verify", "adopt_late_external") if a.get(flag)]
+    if len(modes) > 1:
+        raise ValueError("choose one of --dry-run, --apply, --verify, --adopt-late-external")
+    meta = getattr(room, "meta", None)
+    shared = {"store": room.store, "meta": meta,
+              "records_feed": ((meta.feeds or {}).get("records") if meta is not None else None),
+              "clock": getattr(room, "clock", None)}
+    try:
+        if a.get("verify"):
+            return room._answer(data=migrator.verify_typed_migration(**shared))
+        if a.get("adopt_late_external"):
+            return room._answer(data=migrator.adopt_late_external_writes(**shared))
+        if a.get("apply"):
+            return room._answer(data=migrator.apply_typed_migration(**shared))
+        return room._answer(data=migrator.plan_typed_migration(**shared))
+    except migrator.TypedMigrationRefused as error:
+        return _failure("typed_migration_refused", str(error))
+    except (migrator.TypedMigrationOldWriterActive, migrator.TypedMigrationStaleSnapshot) as error:
+        return _failure("typed_migration_old_writer", str(error))
+    except migrator.TypedMigrationConflict as error:
+        return _failure("typed_migration_conflict", str(error))
+
+
+def _room_pause(room, a, *, undo: bool):
+    """⏸/▶ through the one pause writer: ``oc_pause.act`` under the seal's program lock (ProgRecords first, then the
+    guarded one-way mirror); the reply's own data is Room's answer and its refusal class picks the closed code."""
+    import argparse as _argparse
+    import io
+    import oc_pause
+    import oc_seal
+    why = a.get("why")
+    if a.get("why_file"):
+        text = sys.stdin.read() if a["why_file"] == "-" else Path(a["why_file"]).read_text(encoding="utf-8")
+        why = text.strip() or None
+    ns = _argparse.Namespace(program=a["target"], by=a.get("by") or "Dan", why=why, ref=a.get("ref"),
+                             until=a.get("until"), via=a.get("via") or "cli", undo=undo, status=False,
+                             json=True, dry_run=bool(a.get("dry_run")), core=None)
+    try:
+        oc_pause.check_args(ns)
+    except Exception as error:  # noqa: BLE001 — the writer's own usage refusal, typed as Room's argument error
+        return _failure("invalid_argument", getattr(error, "message", None) or str(error))
+
+    async def run():
+        reply = oc_pause.PauseReply("unpause" if undo else "pause", ns.core, ns.via, True, io.StringIO())
+        async with oc_seal.program_lock(ns.core, oc_seal.LOCK_SECONDS):
+            await oc_pause.act(ns, reply, store=room.store)
+        return reply
+
+    try:
+        reply = asyncio.run(run())
+    except Exception as error:  # noqa: BLE001 — one envelope, never a traceback
+        return _failure("unknown_coverage", f"{type(error).__name__}: {error}")
+    data = dict(reply.data)
+    if data.get("ok"):
+        return room._answer(data=data)
+    refusal = data.get("refusal") or {}
+    codes = {"usage": "invalid_argument", "not_migrated": "unknown_coverage", "transient": "unknown_coverage",
+             "unreadable": "unknown_coverage", "mirror_drift": "conflict", "conflict": "conflict",
+             "sealed": "conflict", "archived": "conflict", "unauthorized": "unauthorized"}
+    return _failure(codes.get(refusal.get("class"), "operation_failed"),
+                    refusal.get("message") or "the pause was refused", data=data)
+
+
+def _program_meta_set(room, a):
+    """Write one program's durable typed metadata and its projection through the one Meta writer."""
+    fields = {}
+    for key in ("sensitivity_class", "job_ap", "card_node_uuid", "working_notes_uuid", "skyview_ap", "brief_ap",
+                "project_map_ap", "source_commit"):
+        if a.get(key) is not None:
+            fields[key] = a[key]
+    return room._answer(data=room.meta.set_program_meta(
+        a["target"], expected_version=a.get("expected_version"), **fields))
+
+
+def _room_leg(room, a):
+    """One explicit typed landing or reopen through Meta's CAS/episode-fenced writers."""
+    from engine.meta import MetaLegConflict, MetaLegStaleEpisode
+    try:
+        if a.get("leg_verb") == "reopen":
+            saved = room.meta.reopen_leg(a["target"], expected_seq=a["expected_seq"],
+                                         status=a.get("status") or "running", reason=a.get("reason"))
+        else:
+            saved = room.meta.land_leg(a["target"], status=a["status"], outcome=a["outcome"],
+                                       result_execution_id=a["execution"], result_input_uuid=a["input"],
+                                       human_ap=a.get("human_ap"),
+                                       landing_heading_line=a.get("heading_line"),
+                                       landing_heading_text=a.get("heading_text"),
+                                       expected_seq=a.get("expected_seq"),
+                                       allow_same_episode=bool(a.get("allow_same_episode")))
+    except (MetaLegConflict, MetaLegStaleEpisode) as error:
+        return _failure("conflict", str(error))
+    return room._answer(data=saved)
+
+
+def _room_record(room, a):
+    """The typed program-record verbs over ``ProgRecords``: get, list or set (explicit JSON body)."""
+    from engine.prog import ProgRecords
+    sub = a.get("record_verb")
+    program = _handle(a["target"])
+    if sub == "get":
+        record = ProgRecords.get(room.store, program, a["kind"], a.get("id") or "current")
+        if record is None:
+            return _failure("not_found", f"no {a['kind']} record holds {a.get('id') or 'current'}")
+        return room._answer(data=record.to_dict())
+    if sub == "list":
+        rows = ProgRecords.list_typed_records(room.store, a["kind"], program=program,
+                                              open_only=bool(a.get("open_only")))
+        return room._answer(items=[row.to_dict() for row in rows])
+    body = json.loads(Path(a["body_file"]).read_text(encoding="utf-8"))
+    if not isinstance(body, dict):
+        raise ValueError("a record body is one JSON object")
+    record = ProgRecords(room.store).put_typed_record(program, a["kind"], a.get("id") or "current", body,
+                                                      expected_version=a.get("expect_version"))
+    return room._answer(data=record.to_dict())
+
+
 def dispatch(room, args):
     a = vars(args)
     verb = a["verb"]
+    if verb == "typed-migrate":
+        return _typed_migrate(room, a)
+    if verb in ("pause", "unpause"):
+        return _room_pause(room, a, undo=verb == "unpause")
+    if verb == "program-meta":
+        return _program_meta_set(room, a)
+    if verb == "leg":
+        return _room_leg(room, a)
+    if verb == "record":
+        return _room_record(room, a)
     fresh, indexed = a.get("fresh", False), a.get("index_only", False)
     if fresh and indexed:
         raise ValueError("fresh and index_only are mutually exclusive")
@@ -1560,14 +1772,24 @@ def exit_code(answer, verb=None):
         return 75
     if code == "cutover_blocked":
         return 4
+    if code == "typed_migration_refused":
+        return 3
+    if code == "typed_migration_old_writer":
+        return 4
+    if code == "typed_migration_conflict":
+        return 6
+    if verb == "typed-migrate" and (answer.get("data") or {}).get("verified") is False:
+        return 5
     if code == "invalid_argument":
         return 2
     if verb == "bookkeeping" and code == "not_found":
         return 4
-    if code == "not_found" and (verb is None or verb in ("tenure", "seal", "reopen", "prog", "boom", "boom-run")):
+    if code == "not_found" and (verb is None or verb in ("tenure", "seal", "reopen", "prog", "boom", "boom-run",
+                                                         "record")):
         return 4
     if code == "conflict" and (verb is None or verb in ("tenure", "seal", "reopen", "prog", "boom", "boom-run",
-                                                         "bookkeeping")):
+                                                         "bookkeeping", "leg", "pause", "unpause",
+                                                         "program-meta", "record")):
         return 5
     if code in ("conflict", "not_found", "mark_parity_error"):
         return 1
@@ -1603,10 +1825,47 @@ def _bookkeeping_line(data, at):
     return f"bookkeeping · as of {at}"
 
 
+def _typed_migrate_lines(data, at):
+    """One or two lines for a typed-migrate answer: the verdict, the programs, and every late external write."""
+    if data.get("verified") is True:
+        return [f"typed-migrate verified · engine_typed_verified_at stamped · as of {at}"]
+    if data.get("verified") is False:
+        lines = [f"typed-migrate NOT verified · {len(data.get('late_external_writes') or ())} late external write(s)"
+                 f" · {len(data.get('problems') or ())} problem(s) · as of {at}"]
+        lines.extend(f"late · {item.get('program')} · {item.get('kind')}" for item in data.get("late_external_writes") or ())
+        lines.extend(f"problem · {reason}" for reason in data.get("problems") or ())
+        return lines
+    if data.get("already_migrated"):
+        return [f"typed-migrate · already migrated at {data.get('migrated_at')} · as of {at}"]
+    if data.get("applied"):
+        return [f"typed-migrate applied · {len(data.get('programs') or ())} program(s) · "
+                f"{len(data.get('skipped_sealed_malformed') or ())} sealed malformed skipped · as of {at}"]
+    if data.get("adopted") is not None:
+        return [f"typed-migrate adopted {len(data.get('adopted'))} late external write(s) · as of {at}"]
+    return [f"typed-migrate dry run · {len(data.get('programs') or ())} program(s) planned · "
+            f"{len(data.get('active') or ())} active · as of {at}"]
+
+
 def present(answer, verb):
     """One compact line per entity or turn; neither a closed holder nor stale evidence is called running."""
     at, data = _at(answer["as_of"]), answer.get("data") or {}
     lines = []
+    if verb == "typed-migrate":
+        lines.extend(_typed_migrate_lines(data, at))
+    if verb in ("pause", "unpause"):
+        pause = data.get("pause") or {}
+        say = data.get("message") or data.get("result") or "?"
+        lines.append(f"{data.get('program') or '?'} · {'paused' if pause.get('in_force') else 'not paused'}"
+                     f" · {say} · as of {at}")
+    if verb == "leg" and data:
+        lines.append(f"socket {data.get('socket') or '?'} · {data.get('status') or '?'}"
+                     f" · seq {data.get('landing_seq') or '?'} · {data.get('landing_source') or '?'} · as of {at}")
+    if verb == "program-meta" and data:
+        lines.append(f"{data.get('handle') or '?'} · {data.get('sensitivity_class') or '?'}"
+                     f" · version {data.get('version')} · as of {at}")
+    if verb == "record" and data and answer.get("items") is None:
+        lines.append(f"{data.get('kind') or '?'} {data.get('id') or '?'} · {data.get('program') or '?'}"
+                     f" · v{data.get('version')} · as of {at}")
     holder = data.get("holder") if verb == "program" else data if verb == "holder" else None
     if verb == "boom" and data:
         lines.append(f"{data.get('program') or '?'} · {data.get('program_uuid') or '?'}"
@@ -1840,7 +2099,8 @@ def present(answer, verb):
         lines.append(f"tenure {data.get('scope') or 'standing'} · -{int(data.get('number') or 0):03d}"
                      f"{data.get('sub_ordinal') or ''} · session:{data.get('session') or 'none'}"
                      f" · {_state(data)} · as of {at}")
-    elif data and verb not in ("socket", "turns", "changes", "bookkeeping"):
+    elif data and verb not in ("socket", "turns", "changes", "bookkeeping", "pause", "unpause", "leg",
+                               "program-meta", "record"):
         identity = data.get("canonical") or data.get("address") or (
             f"session:{data.get('id') or data.get('session')}" if data.get("id") or data.get("session") else verb)
         lines.append(f"{identity} · {_state(data)} · {data.get('phase') or 'unknown'} · as of {at}")
@@ -1945,16 +2205,21 @@ def _failure(code, message, *, data=None, coverage=None):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions (mark, note and view reads included), the tenure verbs (bind|end|set-report|backfill and one exact tenure read), hand-over, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), docket reads (decisions, decision D-‹n›|DR-…, cards) and writes (decide open|answer|applied|close|backfill), the program-record verbs (seal with --preview, reopen, prog records|seals|seal-queue|migrate with a JSON-safe dry-run plan summary), the Boom verbs (boom, boom-run) read Room.boom/boom_run on the strict reader with boom_migration_pending at exit 75 and their own not_found at exit 4, the narrow W2-C cutover commands (mail-census, mail-import-cutover dry-run by default with --apply the only writable path, mail-cutover-status) that reach engine.msg.cutover through its module attributes, print a compact 3-8 line summary (full payload with --out/--json) and exit 4 on cutover_blocked, with --apply refused without a named --target-commit, and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers and the decide docket bind one writable store to this Room's own Meta, clock and holder reads; tenure bind commits its handover notice in the bind transaction and admits the predecessor's handover close), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed tenure and mailbox errors keep exit codes (2 invalid_argument, 4 missing tenure, 5 conflict/unauthorized) ahead of the generic store clause, prog_migration_pending exits 75, a stale holder, superseded revision or unknown authority exits 5 with the effective revision printed, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
+#   comment=Route read-only Room questions (mark, note and view reads included), the tenure verbs (bind|end|set-report|backfill and one exact tenure read), hand-over, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), docket reads (decisions, decision D-‹n›|DR-…, cards) and writes (decide open|answer|applied|close|backfill), the program-record verbs (seal with --preview, reopen, prog records|seals|seal-queue|migrate with a JSON-safe dry-run plan summary), the Boom verbs (boom, boom-run) read Room.boom/boom_run on the strict reader with boom_migration_pending at exit 75 and their own not_found at exit 4, the narrow W2-C cutover commands (mail-census, mail-import-cutover dry-run by default with --apply the only writable path, mail-cutover-status) that reach engine.msg.cutover through its module attributes, print a compact 3-8 line summary (full payload with --out/--json) and exit 4 on cutover_blocked, with --apply refused without a named --target-commit, and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope, and a --db path pinning every verb (the pause writer included) to that explicit engine store, never the default live one. Only explicit command paths open writable stores (mailbox writers and the decide docket bind one writable store to this Room's own Meta, clock and holder reads; tenure bind commits its handover notice in the bind transaction and admits the predecessor's handover close), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed tenure and mailbox errors keep exit codes (2 invalid_argument, 4 missing tenure, 5 conflict/unauthorized) ahead of the generic store clause, prog_migration_pending exits 75, a stale holder, superseded revision or unknown authority exits 5 with the effective revision printed, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
 # ]
 def main(argv=None):
-    """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""
+    """Select a reader or explicit command store (``--db`` pins every verb to that explicit engine store), dispatch once
+    and retain the uniform envelope."""
     argv = list(sys.argv[1:] if argv is None else argv)
     room, verb, as_json = None, "room", "--json" in argv
     try:
         args = parser().parse_args(argv)
         verb, as_json = args.verb, getattr(args, "json", False)
-        room = Room.open_commands() if _command_verb(args) else Room.open()
+        db_path = getattr(args, "db", None)
+        if _command_verb(args):
+            room = Room.open_commands(db_path) if db_path else Room.open_commands()
+        else:
+            room = Room.open(db_path) if db_path else Room.open()
         answer = dispatch(room, args)
     except ProgNotMigrated as error:
         answer = _failure("prog_migration_pending", str(error), coverage={"prog": "migration_pending"})

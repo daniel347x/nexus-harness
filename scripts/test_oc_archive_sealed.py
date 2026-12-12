@@ -172,6 +172,16 @@ def wf(tmp_path, monkeypatch):
     monkeypatch.setattr(archive.ledger, "latest", lambda: wf.entries.copy())
     monkeypatch.setattr(archive.ledger, "append", lambda core, *args, **kwargs:
                         wf.entries.update({core: sealed_entry(core)}))
+
+    def open_prog_records(store):
+        """The real seal route writes its index through ProgRecords.seal in the engine store (W4-B); this fixture's
+        ledger is the entries dict above, so that write lands there and the batch's post-seal ledger.read sees it."""
+        class _LedgerSeal:
+            def seal(self, program, **kwargs):
+                core = program[len("[ap:"):-1] if program.startswith("[ap:") else str(program)
+                wf.entries[core] = sealed_entry(core)
+        return _LedgerSeal()
+    monkeypatch.setattr(archive.seal, "_open_prog_records", open_prog_records)
     from engine.room import Room
     monkeypatch.setattr(Room, "open", classmethod(lambda cls: room_now(wf)))
 
@@ -630,24 +640,59 @@ def test_a_daemon_refusing_verified_export_deletes_nothing_and_keeps_the_verifie
 # ------------------------------------------------ U03: Dan's pause in the quick-seal evidence (§6.5, §5.4)
 
 
-def pause_note(**kw):
-    from test_engine_meta import pause_block
-    return root_note() + pause_block(**kw)
+@pytest.fixture(autouse=True)
+def typed_store(tmp_path_factory, monkeypatch):
+    """Dan's pause authority here is the typed engine store (W6-Engine-Typed): every test runs on an isolated store
+    stamped past both cutover gates, so a program with no typed pause row reads 'no pause' — never an unmigrated
+    store, which fails closed as a pause in force (oc_seal_status._typed_pause_probe)."""
+    engine = tmp_path_factory.mktemp('engine')
+    monkeypatch.setenv('OC_ENGINE_DIR', str(engine))
+    import engine.prog as prog
+    from engine.store import Store
+    with Store.open() as store:
+        prog.ensure(store)
+        owner = prog.ProgRecords(store)
+        owner.mark_migrated()
+        owner.mark_engine_typed_migrated()
 
 
-def core_over(wf, monkeypatch, claude=()):
+@pytest.fixture
+def engine():
+    """This test's own handle on the isolated engine store (the typed pause authority pause_hold probes)."""
+    from engine.store import Store
+    store = Store.open()
+    yield store
+    store.close()
+
+
+def seed_typed_pause(store, **kw):
+    """Dan's pause as the typed authority: prog_records(kind='pause') on this test's isolated store, past both gates
+    (the pattern of test_oc_seal_status's U03 fixtures)."""
+    import engine.prog as prog
+    from test_engine_meta import PAUSED
+    values = {'by': 'Dan', 'via': 'app:desktop', 'paused_at': PAUSED,
+              'why': 'coming back to it after the trial', **kw}
+    return prog.ProgRecords(store, clock=lambda: PAUSED).set_pause(f'[ap:{CORE}]', **values)
+
+
+def clear_typed_pause(store):
+    """Dan's unpause on the typed row: the record Program Core reads as ended."""
+    import engine.prog as prog
+    from test_engine_meta import PAUSED
+    return prog.ProgRecords(store, clock=lambda: PAUSED + 120).clear_pause(
+        f'[ap:{CORE}]', by='Dan', via='app:desktop', unpaused_at=PAUSED + 60)
+
+
+def core_over(wf, monkeypatch, claude=(), store=None):
     """The real Program Core (Meta) whose records read this fake daemon's root as it is NOW, handed to the daily path
-    through oc_meta.open_meta and to program_core's Room.open (the conftest fence refuses the live ones)."""
+    through oc_meta.open_meta and to program_core's Room.open (the conftest fence refuses the live ones); a caller's
+    own store (the isolated engine) keeps the typed pause authority and Program Core on the same bytes."""
     import oc_meta
     from engine.room import Room
     from types import SimpleNamespace
-    """The real Program Core (Room over the in-memory Meta) whose records read this fake daemon's root as it is NOW,
-    handed to the daily path through Room.open (the conftest fence refuses the live one)."""
-    import oc_meta
-    from engine.room import Room
     from test_engine_meta import meta_indexed
     meta = meta_indexed(roots={ROOT: {'name': 'Test program', 'note': wf.nodes['root']['note'], 'registry': []}},
-                        claude=list(claude))
+                        claude=list(claude), store=store)
 
     def root(handle):
         node = wf.nodes.get('root')
@@ -669,12 +714,13 @@ def evidence(wf):
     return asyncio.run(archive.quick_evidence(wf, CORE, 'root', DOCK, time.time(), {}))
 
 
-def test_u03_quick_evidence_holds_a_paused_done_quick_program_as_a_pause_hold(wf, monkeypatch):
-    """§6.5: on an otherwise sealable done quick program (three quiet days, nothing owed), Dan's pause in force raises
-    PauseHold — an ordinary quiet Hold, never an AgeHold — whose words say 'paused since', carrying since."""
+def test_u03_quick_evidence_holds_a_paused_done_quick_program_as_a_pause_hold(wf, monkeypatch, engine):
+    """§6.5: on an otherwise sealable done quick program (three quiet days, nothing owed), Dan's typed pause in force
+    raises PauseHold — an ordinary quiet Hold, never an AgeHold — whose words say 'paused since', carrying since."""
     from test_engine_meta import C1, PAUSED, card
-    wf.nodes['root']['note'] = pause_note()
-    core_over(wf, monkeypatch, claude=[card(C1, program=ROOT, title=f'{ROOT}-001 · Demo', created=PAUSED - 3600)])
+    seed_typed_pause(engine)
+    core_over(wf, monkeypatch, store=engine,
+              claude=[card(C1, program=ROOT, title=f'{ROOT}-001 · Demo', created=PAUSED - 3600)])
     with pytest.raises(archive.PauseHold) as held:
         evidence(wf)
     assert isinstance(held.value, archive.Hold) and not isinstance(held.value, archive.AgeHold)
@@ -684,29 +730,30 @@ def test_u03_quick_evidence_holds_a_paused_done_quick_program_as_a_pause_hold(wf
 
 
 @pytest.mark.parametrize('ended', ['unpause', 'resume'])
-def test_u03_a_pause_that_ended_leaves_the_program_a_candidate_again(wf, monkeypatch, ended):
-    """§6.5: a pause ended by the unpause its record holds, or by a resume in a later whole second, no longer holds it —
-    while the same block in force raises the hold — and quick_evidence returns the live root and its records as for an
-    unpaused program."""
+def test_u03_a_pause_that_ended_leaves_the_program_a_candidate_again(wf, monkeypatch, engine, ended):
+    """§6.5: a typed pause ended by the unpause its record holds, or by a resume in a later whole second, no longer
+    holds it — while the same typed row in force raises the hold — and quick_evidence returns the live root and its
+    records as for an unpaused program."""
     from test_engine_meta import C1, PAUSED, card
-    wf.nodes['root']['note'] = pause_note()
-    meta = core_over(wf, monkeypatch,
+    seed_typed_pause(engine)
+    meta = core_over(wf, monkeypatch, store=engine,
                      claude=[card(C1, program=ROOT, title=f'{ROOT}-001 · Demo', created=PAUSED - 3600)])
     with pytest.raises(archive.PauseHold):
         evidence(wf)                                                  # in force: held
-    wf.nodes['root']['note'] = pause_note(lifted=PAUSED + 60) if ended == 'unpause' else pause_note()
-    if ended == 'resume':
+    if ended == 'unpause':
+        clear_typed_pause(engine)                                     # Dan's unpause on the typed row
+    else:
         meta.feeds['records'].cards[ROOT] = {'owed': {'items': []}, 'resumed_at': PAUSED + 30}
     live, records = evidence(wf)
     assert live['id'] == 'root' and records['root']['id'] == 'root'
 
 
-def test_u03_a_paused_block_program_core_cannot_answer_for_is_counted_in_force(wf, monkeypatch):
-    """§5.4's fail-closed rule in quick_evidence: a root holding a block whose pause Program Core cannot answer (this
-    fixture's engine store is never created, so Room cannot open; the fence keeps the live Meta shut) raises PauseHold
-    'paused as far as can be told', since None."""
+def test_u03_a_typed_pause_program_core_cannot_answer_for_is_counted_in_force(wf, monkeypatch, engine):
+    """§5.4's fail-closed rule in quick_evidence: a root whose typed pause row Program Core cannot answer (this test's
+    Room is fenced shut; the conftest fence keeps the live Meta shut) raises PauseHold 'paused as far as can be told',
+    since None."""
+    seed_typed_pause(engine)
     room_down(monkeypatch)
-    wf.nodes['root']['note'] = pause_note()
     with pytest.raises(archive.PauseHold) as held:
         evidence(wf)
     assert held.value.since is None
@@ -714,9 +761,9 @@ def test_u03_a_paused_block_program_core_cannot_answer_for_is_counted_in_force(w
     assert 'not sealed by age' in str(held.value)
 
 
-def test_u03_quick_evidence_never_asks_program_core_for_a_root_without_a_block(wf, monkeypatch):
-    """§5.4: no pause block, nothing asked: quick_evidence passes its ordinary way and the opener is never reached —
-    while the same root holding the block is held instead (the ask that is not reached here)."""
+def test_u03_quick_evidence_never_asks_program_core_without_a_typed_pause_row(wf, monkeypatch, engine):
+    """§5.4: no typed pause row, nothing asked: quick_evidence passes its ordinary way and Program Core is never
+    reached — while the same program holding a typed row is held instead (the ask that is not reached here)."""
     from engine.room import Room
     asked = []
 
@@ -724,25 +771,24 @@ def test_u03_quick_evidence_never_asks_program_core_for_a_root_without_a_block(w
         asked.append(True)
         raise RuntimeError('Program Core cannot answer')
     monkeypatch.setattr(Room, 'open', classmethod(refuse))
-    wf.nodes['root']['note'] = pause_note()
-    with pytest.raises(archive.PauseHold):
-        evidence(wf)
-    assert asked == [True]
-    wf.nodes['root']['note'] = root_note()
-    monkeypatch.setattr(Room, 'open', classmethod(lambda cls: pytest.fail('Program Core must not be asked')))
     live, records = evidence(wf)
-    assert asked == [True]                        # the root without a block asks nothing
+    assert asked == []                            # no typed pause row asks nothing
     assert live['id'] == 'root' and records['root']['id'] == 'root'
+    seed_typed_pause(engine)
+    with pytest.raises(archive.PauseHold):
+        evidence(wf)                              # a typed pause row: Program Core is asked and cannot answer
+    assert asked == [True]
 
 
 @pytest.mark.parametrize('apply', [False, True])
-def test_u03_archive_batch_reports_a_paused_program_as_held_on_dans_pause(wf, monkeypatch, apply):
+def test_u03_archive_batch_reports_a_paused_program_as_held_on_dans_pause(wf, monkeypatch, engine, apply):
     """§6.5, A4: the batch's row for a paused done quick program is held with hold_kind 'paused', paused {since} and the
     summary counts it — on a dry run, and on an apply whose seal route rechecks the pause under its lock (nothing
     sealed, no seal note, no export)."""
     from test_engine_meta import C1, PAUSED, card
-    wf.nodes['root']['note'] = pause_note()
-    core_over(wf, monkeypatch, claude=[card(C1, program=ROOT, title=f'{ROOT}-001 · Demo', created=PAUSED - 3600)])
+    seed_typed_pause(engine)
+    core_over(wf, monkeypatch, store=engine,
+              claude=[card(C1, program=ROOT, title=f'{ROOT}-001 · Demo', created=PAUSED - 3600)])
     report = run(wf, apply=apply)
     row, = report['quick_seals']
     assert row['outcome'] == 'held' and row['hold_kind'] == 'paused' and row['paused'] == {'since': PAUSED}

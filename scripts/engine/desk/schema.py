@@ -1,4 +1,5 @@
-"""Desk tables in the shared engine store; step 2 rebuilds desk_rulings in place. No live Desk path enters them before D-4."""
+"""Desk tables in the shared engine store; step 2 rebuilds desk_rulings in place, step 3 adds the typed Grill Me
+proxy rounds and answers. The Desk's live command paths enter them since D-4."""
 from __future__ import annotations
 
 import time
@@ -230,6 +231,58 @@ DESK_SCHEMA = ((
     "CREATE INDEX desk_rulings_updated_at ON desk_rulings(updated_at_ms, ruling_id)",
     "CREATE UNIQUE INDEX desk_rulings_updated_seq ON desk_rulings(updated_seq)",
     """CREATE INDEX desk_rulings_decision ON desk_rulings(decision_id) WHERE decision_id IS NOT NULL""",
+), (
+    # 3 · W6-Engine-Typed P4: Grill Me proxy rounds and their answers become typed rows. A round is claimed with
+    # its exclusive pre-effect witness before any host contact (so two callers cannot both start a seat), the
+    # durable prompt text and the pre-minted native input identity ride in the same row, and one answer row per
+    # question round is the only completion record. Integer milliseconds only; every closed set is a CHECK.
+    """CREATE TABLE IF NOT EXISTS desk_proxy_rounds (
+        round_id TEXT PRIMARY KEY CHECK(length(trim(round_id)) > 0),
+        run_id TEXT NOT NULL REFERENCES desk_runs(run_id),
+        round_num INTEGER NOT NULL CHECK(round_num >= 1),
+        ruling_id TEXT NULL REFERENCES desk_rulings(ruling_id),
+        item_ref TEXT NULL,
+        question_num INTEGER NOT NULL CHECK(question_num >= 1),
+        question_text TEXT NOT NULL CHECK(length(trim(question_text)) > 0),
+        state TEXT NOT NULL DEFAULT 'claiming'
+            CHECK(state IN ('claiming', 'dispatched', 'answered', 'abandoned')),
+        proxy_session TEXT NOT NULL,
+        round_input_uuid TEXT NOT NULL,
+        first_prompt_text TEXT NULL,
+        mail_key TEXT NULL,
+        claim_pid INTEGER NULL,
+        claim_start_ticks INTEGER NULL,
+        claim_boot_id TEXT NULL,
+        asked_at_ms INTEGER NOT NULL,
+        dispatched_at_ms INTEGER NULL,
+        completed_at_ms INTEGER NULL,
+        UNIQUE(run_id, round_num, question_num)
+    )""",
+    "CREATE INDEX IF NOT EXISTS desk_proxy_rounds_run ON desk_proxy_rounds(run_id, round_num)",
+    """CREATE INDEX IF NOT EXISTS desk_proxy_rounds_ruling ON desk_proxy_rounds(ruling_id)
+       WHERE ruling_id IS NOT NULL""",
+    """CREATE INDEX IF NOT EXISTS desk_proxy_rounds_open ON desk_proxy_rounds(run_id, state)
+       WHERE state IN ('claiming', 'dispatched')""",
+    """CREATE TABLE IF NOT EXISTS desk_proxy_answers (
+        answer_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        round_id TEXT NOT NULL UNIQUE REFERENCES desk_proxy_rounds(round_id),
+        status TEXT NOT NULL CHECK(status IN ('answered', 'below-bar', 'none')),
+        basis TEXT NULL CHECK(basis IS NULL OR basis IN ('quoted', 'fact', 'inferred', 'none')),
+        level INTEGER NULL CHECK(level IS NULL OR level BETWEEN 1 AND 6),
+        load_bearing INTEGER NOT NULL DEFAULT 0 CHECK(load_bearing IN (0, 1)),
+        verified INTEGER NOT NULL DEFAULT 0 CHECK(verified IN (0, 1)),
+        answer_text TEXT NOT NULL DEFAULT '',
+        quote_text TEXT NULL,
+        pointer TEXT NULL,
+        date_text TEXT NULL,
+        checked_at TEXT NULL,
+        evidence_refs_json TEXT NOT NULL DEFAULT '[]'
+            CHECK(json_valid(evidence_refs_json) AND json_type(evidence_refs_json) = 'array'),
+        why TEXT NULL,
+        needs_fact TEXT NULL,
+        answered_at_ms INTEGER NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS desk_proxy_answers_round ON desk_proxy_answers(round_id)",
 ),)
 
 
@@ -237,16 +290,17 @@ DESK_SCHEMA = ((
 #   id=engine-desk@schema,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Creates the Desk tables and indexed read and delivery seams in the shared store, then in step 2 rebuilds desk_rulings in place (same column order) to drop the desk_deliveries foreign key on delivery_key and admit the Mail states held and returned, copying every row through a side table and recreating all nine indexes; W2-C then rebuilds desk_runs through Store.rebuild_table_drop_fk to drop its own obsolete desk_deliveries foreign key, preserving every row, column name, UNIQUE constraint and index shape. Seeds pre-cutover protocol counters and one permanent store identity. A current Store.reader is a no-op. Phase 2 may replace the sequence witness only before phase4_moving; live history is append-only with zero D-1 pruning.,
+#   comment=Creates the Desk tables and indexed read and delivery seams in the shared store, then in step 2 rebuilds desk_rulings in place (same column order) to drop the desk_deliveries foreign key on delivery_key and admit the Mail states held and returned, copying every row through a side table and recreating all nine indexes, and in step 3 adds the typed Grill Me proxy rounds and answers with their four indexes (one round row per question, one answer row per round, both integer-millisecond timestamped and closed by CHECK); W2-C then rebuilds desk_runs through Store.rebuild_table_drop_fk to drop its own obsolete desk_deliveries foreign key, preserving every row, column name, UNIQUE constraint and index shape. Seeds pre-cutover protocol counters and one permanent store identity. A current Store.reader is a no-op. Phase 2 may replace the sequence witness only before phase4_moving; live history is append-only with zero D-1 pruning.,
 # ]
 def ensure(store: Store) -> None:
     """Apply the schema steps, retire the obsolete desk_deliveries foreign keys, and seed defaults without altering
     existing counters or a current reader.
 
     Step 2 is the one shipped rebuild: a fresh store runs it straight after step 1, an existing one runs it alone, and
-    every ruling row survives because the two table shapes share their column order. W2-C's rebuilds then remove the
-    remaining References to desk_deliveries: desk_rulings is already clean after step 2, desk_runs is rebuilt in place,
-    and each call is an idempotent no-op once its table is clean."""
+    every ruling row survives because the two table shapes share their column order. Step 3 is additive: the typed
+    Grill Me proxy rounds and answers arrive on a fresh and an existing store alike with no row rewrite. W2-C's
+    rebuilds then remove the remaining References to desk_deliveries: desk_rulings is already clean after step 2,
+    desk_runs is rebuilt in place, and each call is an idempotent no-op once its table is clean."""
     store.schema(SCHEMA_NAME, DESK_SCHEMA)
     if getattr(store, "read_only", False):
         return

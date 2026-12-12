@@ -371,7 +371,8 @@ def test_unclosed_census_or_pending_engine_once_blocks_flip(tmp_path, monkeypatc
         api = cutover_api()
         clean = closed_census(api, world)
         with world.store.once("legacy:message:still-running") as act:
-            act.intend({"session": SESSIONS["opencode"], "message_id": "msg_unknown"})
+            act.intend({"session": SESSIONS["opencode"], "message_id": "msg_unknown"},
+                       owner_module="msg", intent_kind="send", target_key="legacy:message:still-running")
         blocked = api.run_cutover_census(world.store, **census_kwargs(world))
         assert not data(blocked)["ok"]
         assert "legacy:message:still-running" in json.dumps(data(blocked)["engine_once_blocking"])
@@ -390,7 +391,8 @@ def test_unclosed_census_or_pending_engine_once_blocks_flip(tmp_path, monkeypatc
                                     target="[ap:W2CS01]", now=T0)
             retained.append(action["key"])
             with world.store.once(action["key"]) as act:
-                act.intend({"kind": kind, "rule": rule})
+                act.intend({"kind": kind, "rule": rule},
+                           owner_module="sb", intent_kind=kind, target_key=action["key"])
         assert return_actions.owned(world.store, retained[1]) is not None
         report = closed_census(api, world)
         assert data(report)["engine_once_blocking"] == []

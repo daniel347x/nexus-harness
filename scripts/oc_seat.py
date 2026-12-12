@@ -5382,7 +5382,8 @@ def conductor_fork_wait(fork: str, *, max_s: int) -> int:
             lines = held.getvalue().splitlines()
     report = final[-1].strip() if final else ""
     adopted = _adopted_manual_action(fork) if code in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION) else None
-    if adopted is not None and not (code == oc_backend.EXIT_DONE and _names_page(report)):
+    if adopted is not None and not (code == oc_backend.EXIT_DONE
+                                    and bool(adopted.get("return_page_ap"))):
         for line in lines:   # spec [ap:1AJIEE] §§6.3, 6.5: the engine owns these returns; one handler, the engine
             print(line, flush=True)
         print(f"⚠️ Conductor fork {fork} ended without a page. It is attempt 1 of the engine's return action "
@@ -5431,12 +5432,6 @@ def _adopted_manual_action(fork: str) -> dict | None:
             store.close()
     except Exception:  # noqa: BLE001 — unreadable proves no adoption: the wait keeps today's words
         return None
-
-
-def _names_page(report: str) -> bool:
-    """Whether a fork's last message names its page with the transport line the engine reads (CONDUCTOR PAGE)."""
-    from engine.switchboard.conductor_forks import PAGE_LINE
-    return bool(PAGE_LINE.search(report or ""))
 
 
 def conductor_fork_of(sid: str, claude: bool) -> bool:

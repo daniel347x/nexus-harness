@@ -17,7 +17,7 @@ inventory paths retain their recorded baseline; joined publication and resident 
 sizes and growth live in the program's inventory ([ap:8J9OSE]), not here. The W2-A mailbox consumer (`msg_*`,
 `strand_losses`, `engine_restore_receipts`, `MailWorker`, `oc-mail-*`, `Room.mail_*`) is the live authority after the
 W2-C flip: `msg_counters.cutover_state` reads `(1,'live')`, every producer commits one `msg_messages` row under the
-closed thirteen-pair `OUTBOX_WRITES`, and `desk_deliveries`, `seats_deliveries` and `sb_digest` are dropped. The
+closed fourteen-pair `OUTBOX_WRITES`, and `desk_deliveries`, `seats_deliveries` and `sb_digest` are dropped. The
 retired file stores (`asks/*.json`, `doorbells/*.json`, `desk-wakes/*.sh`, `strands/ledger.json`,
 `inbox-agent/log.jsonl`) have no live writer; a pre-cutover `log.jsonl` stays readable as history only. The W4-B
 program-records delta is woven below: `engine.sqlite3` `prog_records` + `prog_meta` behind `ProgRecords` are the truth
@@ -60,6 +60,7 @@ flowchart LR
         EXP["oc_export (1 min)"]
         STRW["oc_strands.sweep<br/>(oc-strands.timer, 2 min)"]
         BAK["oc.sh backup<br/>(backup.engine, backup.decisions)"]
+        ISL["engine.meta.islands (one-way mirror writer)<br/>oc_pause · oc_policy · oc_records_check --sync-mirrors"]
     end
 
     subgraph SES["Sessions and conversation turns"]
@@ -68,7 +69,7 @@ flowchart LR
         ROWS[("rows.sqlite3 (Claude display rows; derived)")]
         HISTDB[("history/archive.sqlite3 (v3/v4): sessions (lowercase role, H19 ids/ordinals,<br/>is_subagent/agent_id), bodies, session_turns (author_kind, segments_json), facts, units<br/>(truth after a trim)")]
         USE[("usage.sqlite: sessions, calls, turns, tool_calls<br/>(turns/tool_calls: Claude + OpenCode only)")]
-        META[("engine.sqlite3 meta_sessions<br/>assignment_at + accepted qualifying_assignments<br/>(rebuildable index, all three runtimes)")]
+        META[("engine.sqlite3 meta_sessions (+7 typed cols, has_card1)<br/>assignment_at + accepted qualifying_assignments<br/>(rebuildable index, all three runtimes)")]
         CLOSE[("engine.sqlite3 meta_session_closes<br/>(truth for per-generation close and release)")]
         ACT["Door lifecycle transport<br/>close/seed futures · OpenCode shell DELETE"]
         CLOSEHEALTH["Room.closes / session / health<br/>read-only generation receipts and durability"]
@@ -76,29 +77,31 @@ flowchart LR
     end
 
     subgraph PRG["Programs"]
-        ROOT[("Workflowy program root: authored truth<br/>(program_interface.sessions ≤2-row human MIRROR + frozen pre-cutover sessions_archive parts,<br/>ConductorState, quick_state, program_pause, card, seal note)")]
-        MPROG[("engine.sqlite3 meta_programs, meta_legs<br/>(rebuildable projection; tenures live in seats_tenures)")]
+        ROOT[("Workflowy program root: program_interface · policy · quick_state · program_pause<br/>(ONE-WAY human mirrors via engine.meta.islands; program_interface.sessions ≤2-row mirror<br/>+ frozen pre-cutover sessions_archive parts; ConductorState, card, seal note)")]
+        MPROG[("engine.sqlite3 meta_programs (+8 typed cols; legacy policy frozen after cutover), meta_legs (rebuilt: reuses status)<br/>(rebuildable projection; tenures live in seats_tenures)")]
+        TRUTH[("engine.sqlite3 meta_program_truth + meta_leg_landings<br/>(DURABLE: meta.records, OUTSIDE meta.index.TABLES, so oc.sh meta rebuild never erases it)<br/>sensitivity_class · job/card/SkyView/Brief/ProjectMap pointers · source_commit<br/>leg status/outcome/landing_seq (CAS) · result episode · note_revision")]
         SUMS[("engine.sqlite3 meta_program_summaries + engine_events kind_id<br/>(meta/ owner; per-program listing summaries with semantic<br/>coverage_fingerprint and dual next_transition_at; the change feed)")]
         CARDS[("Library app-marks/program-cards/CORE.json<br/>(rebuildable Workflowy card cache only;<br/>zero local sections)")]
-        PROGDB[("engine.sqlite3 prog_records + prog_meta (truth):<br/>6 lean kinds · CAS version · zero json_extract ·<br/>records_migrated_at cutover gate · seal_queue_meta")]
+        PROGDB[("engine.sqlite3 prog_records + prog_meta (truth):<br/>15 closed kinds · program_config = sole policy authority · pause until→due_at ·<br/>CAS version · zero json_extract · records_migrated_at gate ·<br/>engine_typed_migrated_at/verified_at + cutover_digests · seal_queue_meta")]
         BKDB[("engine.sqlite3 SCHEMA prog.bookkeeping (W4-D truth):<br/>prog_bookkeeping_meta (migrated_at gate, exit 75) ·<br/>prog_conductor_state · prog_conductor_items ·<br/>prog_operation_journals · prog_bookkeeping_reclaim")]
         ND[("nexus-data Git programs/ & docks/ (readable copy)<br/>+ root & unit manifest.json (nexus-export-index/1, nexus-export-unit/1)")]
         ALLOC[("engine.sqlite3 alloc_program_policy + alloc_look_state<br/>truth for live policy and look closures; Allocator sole writer")]
-        ROOM["Room.program: work_facts + clock_passes + allocator<br/>Room.allocator: SQLite union and exact provenance"]
+        ROOM["Room.program: meta_programs + prog_records(pause) through rules.pause_now + work_facts + clock_passes + allocator<br/>Room.allocator: SQLite union and exact provenance"]
         OPT[("optimizer/programs/CORE.json: wallclock-state/2<br/>cadence only; per-program flock and pass-session CAS")]
     end
 
     subgraph REC["Sockets and records (anchor points)"]
         SOCK[("Workflowy sockets, steers, Q&A, results (truth)")]
-        KINDS[("engine.sqlite3 meta_records, meta_retypes<br/>(truth for record kind)")]
+        KINDS[("engine.sqlite3 meta_records (+10 typed cols), meta_retypes<br/>(truth for record kind)")]
         JOUR[("Library workflowy/state: activity-YYYY-MM.jsonl,<br/>freeze-register.jsonl; archive JSON + archive_catalog")]
     end
 
     subgraph MSG["Messages"]
-        HELD[["held oc.sh steer --queue: process memory<br/>(Claude/Neon, logical per-lap re-resolve);<br/>OpenCode: server queue"]]
-        INBOX[("engine.sqlite3 seats_items, seats_batches (7 days)<br/>+ engine_events (log.jsonl is read-only history)")]
-        DOOR[("engine.sqlite3 engine_once")]
-        SB[("engine.sqlite3 sb_watches, sb_actions, sb_commitments")]
+        HELD[["RETIRED at W2-C: oc.sh steer --queue process memory<br/>(a held send is now a msg_messages row with when='idle')"]]
+        MAIL[("engine.sqlite3 msg_messages · msg_records · msg_attempts<br/>(W2-C's one live mailbox)")]
+        INBOX[("engine.sqlite3 seats_items (typed subject/reason) + seats_batches (7 days)<br/>12-value desk_state · offer_token · item_count/message_id<br/>+ engine_events (log.jsonl is read-only history)")]
+        DOOR[("engine.sqlite3 engine_once<br/>(owner_module · intent_kind · target_key; Act.intend refuses an untyped row, Step 8 trigger)")]
+        SB[("engine.sqlite3 sb_watches (owner/target kind+ref) · sb_switch (after_kind/return_source)<br/>sb_actions (return_page_*) · sb_commitments (seat_kind/parent_seat/model_pinned/pinned_model)")]
         FILES[("RETIRED at W2-C: asks/*.json · doorbells/*.json ·<br/>desk-wakes/*.sh + user timers (no live writer)")]
         STR[("engine.sqlite3 strand_losses + strands/last.json:<br/>OpenCode shell losses, one notice through Mail<br/>(ledger.json/ledger.lock retired)")]
         RCPT[("host.sqlite3 receipts / agy_records kind=receipt ·<br/>opencode.db session_message")]
@@ -114,7 +117,7 @@ flowchart LR
     end
 
     subgraph DSK["Desk rulings and cards"]
-        RUL[("engine.sqlite3 desk_* (truth):<br/>desk_rulings + bodies/notes/evidence/fates,<br/>desk_runs · desk_run_items (desk_deliveries DROPPED at W2-C) ·<br/>desk_modes · desk_seq_log · desk_counters")]
+        RUL[("engine.sqlite3 desk_* (truth):<br/>desk_rulings + bodies/notes/evidence/fates,<br/>desk_runs · desk_run_items · desk_proxy_rounds/desk_proxy_answers ·<br/>desk_modes · desk_seq_log · desk_counters<br/>(desk_deliveries DROPPED at W2-C; rounds/pending.json gone)")]
         RUNS[("memory/desk/runs/DK-*/ scratch (never scanned)<br/>· requests/active/ for non-Desk kinds")]
         RULARC[("nexus-data memory/archive/rulings-pre-db/ ·<br/>desk-modes-pre-db.yaml (read-only pre-D-4)")]
     end
@@ -158,6 +161,7 @@ flowchart LR
     CLOSE -.-> CLOSEHEALTH
     CLOSEHEALTH -.->|"Room.health().data.closes"| REAP
     KEEP --> MPROG
+    KEEP --> TRUTH
     KEEP --> SUMS
     KEEP --> KINDS
     KEEP --> INBOX
@@ -172,8 +176,7 @@ flowchart LR
     WAITB --> ROOMB
     BRIDGEB -->|"CAS rebuild / ask"| BOOMW
     CLI --> ROOT
-    CLI --> HELD
-    CLI --> FILES
+    CLI --> MAIL
     CLI --> SOCK
     CLI -->|"room boom · view_run"| ROOMB
     WFD --> ROOT
@@ -193,17 +196,20 @@ flowchart LR
 
     EXP --> ND
     BAK --> BDEC
-    HELD --> RCPT
+    MAIL --> RCPT
     DOOR --> RCPT
     STRW --> STR
-    STR -->|"wake by exact message id"| NAT
+    ISL --> ROOT
+    PROGDB -.->|"pause/policy rows"| ISL
 
+    TRUTH -.->|"index.put_program / put_leg overlay"| MPROG
+    TRUTH -.->|"Room.program_sensitivity / Room.leg"| ROOM
     ROOT -.->|"registry rows"| MPROG
     HOSTDB -.->|"HostClaude / HostAntigravity feeds"| META
     NAT -.->|"ServerOpenCode feed"| META
     META -.->|"read-only Room / Store.reader (pane_room.py, oc_meta.py)"| APP
     MPROG -.->|"read-only Room / engine.meta.index (zero meta_* SQL)"| APP
-    PROGDB -.->|"Room.prog_records / seal* (Store.reader)"| ROOM
+    PROGDB -.->|"Room.policy / prog_records / seal* (Store.reader)"| ROOM
     PROGDB -.->|"ProgRecords.card_locals on load/all"| APP
     SUMS -.->|"read-only Room.programs page and Room.changes feed"| APP
     RUL -.-> IDX
@@ -273,16 +279,17 @@ session kinds (`lifetime_class`, `accounting_owner`, `default_row`), `config/sta
 
 `Room` (`scripts/engine/room.py`, read-only verbs over `Store.reader()` plus explicit close/hold commands), `Meta`
 (`Meta._session_view` → `Room._session_data`, projecting `tenure`, `conductor_n`, `is_conductor`, and
-`kind='conductor'` from 6-column `meta_tenures` in registry order across Claude, OpenCode, and Neon while excluding
+`kind='conductor'` from the open `seats_tenures` rows in registry order across Claude, OpenCode, and Neon — Meta keeps
+no tenure table of its own, its index step 9 drops `meta_tenures` — while excluding
 Conductor self-forks and codebook workers and keeping Neon's `role=worker` host wire stamp untouched; plus
 `rules.acting_conductor`, `rules.conductor_now`, `rules.current_conductor`, `oc_common.current_conductor`), and
 `Seats.resolve` (`engine/seats/address.py`) provide the shared three-runtime read layer across Claude, OpenCode, and
 Neon. Manager App readers (`ClaudeList`, `OpenCodePrograms` via `pane_room.py` incl. `drain_programs(running=True)`,
 `sessions.js`, and `running-strip.js` on desktop and `/m`) consume Room Conductor tenure and C6 `observation`
-envelopes directly. W1-F3 closes the policy and blocker gaps: `Room.policy(P)` (indexed cache, read-only fresh
-fallback, fail-closed `unknown`) is the one policy reader for Groups 1–7, `Room.active_conductor_blocker` is the one
+envelopes directly. W1-F3 closes the policy and blocker gaps: `Room.policy(P)` (typed `prog_records(program_config)`,
+zero live Workflowy HTTP, fail-closed `unknown`) is the one policy reader for Groups 1–7, `Room.active_conductor_blocker` is the one
 active-Conductor launch guard (7 rules over 36 cells, retired tenures drained), and `scripts/oc_policy.py` is the
-only Workflowy-writing policy orchestrator while `Meta.upsert_program_policy` owns the SQLite write.
+only Workflowy-writing policy orchestrator while `ProgRecords.set_program_config` owns the SQLite write.
 `seats_tenures` is the sole tenure authority; `Meta.step` observes each program root's raw `program_interface.sessions`
 rows read-only (never a write), and the Keeper adopts forward rows and repairs the bounded two-row root mirror one way
 through `engine/seats/mirror.py`. Migration #8 adds the eight policy columns to `meta_programs`
@@ -375,6 +382,12 @@ flowchart LR
 `engine.sqlite3`'s `prog.bookkeeping` schema (`SCHEMA_NAME = "prog.bookkeeping"`, `OWNERS["prog"] = "prog"`) is the
 sole operational authority for a program Conductor's baton and operation ledger after `migrated_at`; the Workflowy
 `⚙️ ConductorState`, the `#pinned` `📁 Conductor history` Dock and the `Handoff facts` header are one-way projections.
+
+Every live producer's message waits in ONE place: a `msg_messages` row in `engine.sqlite3`, committed behind
+`Mail.require_live()` (exit 75 until W2-C flips the cutover to `(1,'live')`). No live sender holds a message in process
+memory, in one file per target, or in a Git commit. A row's `when` says which turn it takes — `now`, `idle` (the
+recipient's next turn) or `with_next` (a note that rides the next send) — and `not_before` delays a Desk wake. A
+settled row is never rewritten, and a superseded one is withdrawn, never re-sent.
 
 ```mermaid
 flowchart LR
@@ -502,15 +515,16 @@ flowchart LR
 | Turns | `claude-headless/rows.sqlite3` `rows`, `row_keys`, … | one Claude display row | derived (rebuilt) | host projector |
 | Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
 | Turns | `history/archive.sqlite3` `sessions`, `bodies`, `session_turns`, `facts`, `units` | one archived conversation, and one persisted turn authorship (`author_kind`, offset-addressed `segments_json` with no prose duplicated) | truth after a trim (v3/v4: closed lowercase `role`, H19 `native_uuid` + manager ordinals, subagent flags; `oc.sh history migrate` metadata-only v2→v3 and `oc.sh history backfill-turns`; an unmigrated v2 fails closed with `ArchiveMigrationRequired`) | `oc_history.write_session` |
-| Programs | Workflowy program root (`program_interface.sessions` ≤2-row human mirror, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record + a one-way mirror of the tenure authority | truth (authored) / mirror (W4-A) | `tenures.bind` + `oc_registry.sync_root_mirror` (mirror), `oc_launch`, Conductors, `oc_seal` |
-| Programs | `engine/engine.sqlite3` `meta_programs`, `meta_legs`, `meta_sessions`, `meta_cursors`, and `seats_tenures` as the one tenure authority | one program / socket leg / session / Conductor tenure | rebuildable projection (`seats_tenures` projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; `meta_programs` carries Migration #8's eight policy-cache columns and its `session.context` fingerprint; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step` (read-only toward `seats_tenures`), `Meta.seed_program_policy`, `Meta.upsert_program_policy` |
-| Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record | truth | `oc_launch`, `oc_registry`, Conductors, `oc_seal` |
-| Programs | `engine/engine.sqlite3` `meta_programs`, `meta_tenures`, `meta_legs`, `meta_sessions`, `meta_cursors` | one program / registry row / socket leg / session | rebuildable projection (read via read-only `Room` / `Store.reader` in `oc_meta.py` and `pane_room.py`, zero direct `meta_*` SQL in App readers) | `Meta.step` |
+| Programs | Workflowy program root (`program_interface.sessions` ≤2-row human mirror, `sessions_archive` parts, the `program_interface`/`policy`/`quick_state`/`program_pause` islands, ConductorState, card, seal note) | one program's one-way human mirror of the tenure, policy and pause authorities | mirror (islands via `engine.meta.islands`; never read back as authority after the typed cutover) | `tenures.bind` + `oc_registry.sync_root_mirror` (tenure rows), `oc_pause` / `oc_policy` / `oc_records_check --sync-mirrors` (islands), `oc_seal` |
+| Programs | `engine/engine.sqlite3` `meta_programs`, `meta_legs`, `meta_sessions`, `meta_cursors`, and `seats_tenures` as the one tenure authority | one program / socket leg / session / Conductor tenure | rebuildable projection (`seats_tenures` projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; `meta_programs` carries the eight W1-F3 policy columns (five pinned by the cutover triggers) and its `session.context` fingerprint, while the policy authority is `prog_records(program_config)`; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step` (read-only toward `seats_tenures`); `ProgRecords.set_program_config` through `oc_policy` for the policy row |
+| Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored human notes plus the one-way islands | mirror (the typed authorities are SQLite) | `oc_launch`, `oc_registry`, Conductors, `oc_seal`; islands through `engine.meta.islands` |
+| Programs | `engine/engine.sqlite3` `meta_programs` (+8 typed columns; legacy policy columns frozen after cutover), `meta_legs` (rebuilt: reuses `status`), `meta_sessions` (+7 typed columns, `has_card1`), `meta_cursors` (typed bookmark columns), `meta_index_meta` (singleton; `meta_tenures` dropped at W4-A) | one program / socket leg / session / typed cursor / index singleton | rebuildable projection (read via read-only `Room` / `Store.reader` in `oc_meta.py` and `pane_room.py`, zero direct `meta_*` SQL in App readers) | `Meta.step` |
 | Listing summaries | `engine.sqlite3` `meta_program_summaries` (`meta.index`) | one program's listing summary, its semantic `coverage_fingerprint` and its dual-boundary `next_transition_at` | rebuildable (rebuilt by `Meta.step`; never migrated) | `Meta.step` / `engine/meta/index.py`; read by `Room.programs` only |
 | Events | `engine.sqlite3` `engine_events` (+ `engine_events_kind_id`) | one change-feed row (`program.changed`, `tenure.changed`, `prog.*`, `seat.*`) | durable change feed (RECORD_ONLY) | `Store.Tx.event`; read by `Room.changes` |
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` | one program policy / global or program look | truth after explicit legacy cutover | `Allocator` only; Room reads without migration |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
-| Programs | `engine/engine.sqlite3` `prog_records`, `prog_meta` | one program record (wait, milestone, stop, resume), one program's seal-ledger row, or one SealQueue entry / the cutover gate and queue counters | truth (6 lean kinds, CAS `version`, zero `json_extract`; `program-seals.jsonl` and `seal-queue.json` retired) | `ProgRecords` (sole `prog_*` writer); read by `ProgramCards`, `oc_seal_ledger`, `SealQueue`, `Room.seal*` and the pane witnesses |
+| Programs | `engine/engine.sqlite3` `prog_records`, `prog_meta` | one program record (wait, milestone, stop, resume, pause, program_config, the seven extended kinds), one program's seal-ledger row, or one SealQueue entry / the cutover gate and queue counters | truth (15 closed kinds; `program_config` is the sole policy authority and `pause` carries `until` as `due_at`; CAS `version`, zero `json_extract`; `program-seals.jsonl` and `seal-queue.json` retired) | `ProgRecords` (sole `prog_*` writer); read by `ProgramCards`, `oc_seal_ledger`, `SealQueue`, `Room.prog_records`, `Room.policy`, `Room.program` and the pane witnesses |
+| Programs | `engine/engine.sqlite3` `meta_program_truth`, `meta_leg_landings` (`meta/records.py`, **outside** `meta.index.TABLES`) | one program's durable truth row / one socket's durable landing row | truth (survives `oc.sh meta rebuild`: sensitivity class, job/card/SkyView/Brief/ProjectMap pointers, source commit; leg status, outcome, landing source/sequence, episode ids, note revision) | `Meta.step`, `Meta.land_leg` / `Meta.reopen_leg`; read by `Room.program`, `Room.program_sensitivity` and `Room.leg` |
 | Programs | `engine/engine.sqlite3` `prog_bookkeeping_meta`, `prog_conductor_state`, `prog_conductor_items`, `prog_operation_journals`, `prog_bookkeeping_reclaim` (`SCHEMA_NAME = "prog.bookkeeping"`) | one program's cutover gate / Conductor baton / tracked item / operation journal row / queued terminal journal directory | truth for Conductor state and operation journals after cutover (90-day item and row retention; open items are never pruned) | `engine.prog.bookkeeping.Bookkeeping` (sole writer; `Bookkeeping.on_program_seal` runs inside `ProgRecords.seal`'s atomic transaction); the `Keeper` SQLite-only slots start at most one detached `oc.sh room bookkeeping reclaim` per store |
 | Programs | `engine/engine.sqlite3` plus Workflowy: `⚙️ ConductorState` (`<= 8 KiB`), `#pinned` `📁 Conductor history` Dock (`Conductor log ·` / `Conductor Report · NNN` / `Conductor run ·`, `<= 2 KiB` receipts), `Handoff facts` (`<= 512 B`) | one program's one-way human projections | mirror / projection only (SQLite is the authority once `migrated_at` is set) | `Bookkeeping.render_conductor_state` and the Phase-3 keyed projection; `render_handoff_facts`; the Dock is `#pinned` and connective, its frozen children archive individually |
 | Programs | `ManagerLibrary/app-marks/program-cards/<CORE>.json` | one card copy | rebuildable Workflowy card cache only (zero local sections) | `ProgramCards.write` / `sync` |
@@ -518,7 +532,7 @@ flowchart LR
 | Booms | `engine.sqlite3` `prog_boom_programs`, `prog_boom_aliases`, `prog_boom_accounts` | one Boom program identity / alias / standing or question account | truth | `Boom.register_program` / `Boom.publish_account` (sole writer; read via read-only `Room.boom`) |
 | Booms | `engine.sqlite3` `prog_boom_runs`, `prog_boom_operations`, `prog_boom_waiters`, `prog_boom_reclaim`, `prog_boom_meta` | one build run / operation / live waiter witness / queued reclaim path / the `migrated_v2_at` gate | truth (30-day run retention; a live waiter or `published_run_id` blocks pruning) | `Boom.*` (sole writer); `Boom.register_waiter`/`unregister_waiter`; `Keeper` → `Boom.reclaim_step` → `oc.sh boom reclaim` |
 | Booms | `view-summaries/v2/<uuid>/blobs/<run_id>.md`, `cut_path`, `gathering.md`/`gathering.json`, `threads.json`, `questions/<record_id>.json` | one immutable answer body / diff cut / rebuildable content or memo / permanent question record | content referenced by SQLite path + SHA-256; `questions/*.json` permanent history | `oc_view_run` (write+fsync before publish), `oc_view_cache` blob helpers; reclamation never removes question files |
-| Records | `engine.sqlite3` `meta_records`, `meta_retypes` | one anchor point's record kind / one retype | truth | `engine/meta/records.py` |
+| Records | `engine.sqlite3` `meta_records` (+10 typed columns), `meta_retypes` | one anchor point's record kind / one retype | truth | `engine/meta/records.py` |
 | Records | `ManagerLibrary/workflowy/state/activity-YYYY-MM.jsonl`, `freeze-register.jsonl`; `ManagerLibrary/workflowy/*.json` | one daemon write / freeze event / archived subtree | truth | NEXUS daemon |
 | Record kinds | `config/record_kinds.toml` → `scripts/record_kinds.py` | one record kind's family, test, tags and L3 retrieval projection | config (single source) | `scripts/record_kinds.py` (read-only projection; no shadow dict) |
 | Dock vocabulary | `config/nexus_vocab.toml` → `scripts/nexus_vocab.py` | one NEXUS Dock base/postfix snapshot and its live `system.config.get` decoder | config (single source; live decode only on explicit fetch) | `scripts/nexus_vocab.py` (pure local classifier; zero per-node RPC) |
@@ -538,7 +552,7 @@ flowchart LR
 | Operations | `~/.local/state/opencode-companion/upgrade-watch/` | latest upgrade check, history, per-version reports | truth (operational) | `oc_upgrade_watch.check` (weekly timer) |
 | Backups | `~/.local/state/opencode-companion/backup/decisions/` (`active/`, `consumed/`, `receipts/`, `shrink-credits.json`) and `E:\WSL-Backup\receipts\{health,alarms,deletes}` | one backup delete/ignore/allowlist decision, shrink credit, health verdict, or domain alarm | truth (90-day retention on consumed/applied) | `backup.decisions`, `backup.engine`, `backup.health`, `backup.vault` |
 | Backups | `engine.sqlite3` `engine_restore_receipts` + `restore-marker.json` (Group N write-before-link) | one consumed or quarantined Group N restore marker receipt | truth (deterministic crash-stable quarantine) | `backup.vault.restore_in_place`, `engine.store.Store.open` |
-| Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / mode / sequence witness / counter | truth (W2-C: `commit_ruling`/`finish_run` also commit the ruling's `msg_messages` row in ONE `("desk","msg")` transaction; `desk_rulings.delivery_state` mirrors the Mail state; `desk_deliveries` is dropped) | `engine.desk` (`oc_desk`), `oc-desk-sweep` |
+| Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_proxy_rounds`, `desk_proxy_answers`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / proxy round / proxy answer / mode / sequence witness / counter | truth (W2-C: `commit_ruling`/`finish_run` also commit the ruling's `msg_messages` row in ONE `("desk","msg")` transaction; `desk_rulings.delivery_state` mirrors the Mail state; `desk_deliveries` is dropped; `rounds/pending.json` is gone) | `engine.desk` (`oc_desk`), `oc-desk-sweep` |
 | Desk (pre-D-4 archive) | `nexus-data/memory/archive/rulings-pre-db/` and `desk-modes-pre-db.yaml` | one pre-cutover ruling file / the old modes file | read-only history | none (archived at the D-4 cutover) |
 | Marks | `engine.sqlite3` `mark_*` (`mark_marks`, `mark_tag_defs`, `mark_notes`, `mark_note_parts`, `mark_views`, `mark_history`, `mark_meta`) | one star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session name, note or saved/recent view | truth (no age deletion: an explicit clear/delete only; every version stays in `mark_history`) | `engine.mark.MarkStore` (writes) and `Room` (reads); the retired `ManagerLibrary/app-marks/*.json`, `round-reads/` and `item-favorites/` are one-time import inputs of `oc.sh room mark import-legacy` |
 | Memory | `~/.local/state/opencode-companion/memory/claims.sqlite3` (9 tables, `0600`, Group `P`); `~/.cache/opencode-companion/memory/index.sqlite3` (v3); `nexus-data/memory/claims/*.md`, `horizon.md` | one claim / claim run / S10 render receipt; one indexed document, chunk, vector, edge; one strictly one-way rendered copy | truth (`claims.sqlite3`; no persisted topic header or per-quote metadata) / derived (`index.sqlite3`) / rendered copy (the Markdown) | `ClaimsStore` + `oc.sh mem claims`, `oc.sh mem ingest`, `gitwriter`'s S10 renderer |
@@ -551,10 +565,11 @@ row routes through it.
 
 ## 5. What the slices select
 
-- **`opc-data-map` (23 entry points):** `engine.store.Store`, `Meta.step`, `engine.seats.tenures.bind`,
+- **`opc-data-map` (26 entry points):** `engine.store.Store`, `Meta.step`, `engine.seats.tenures.bind`,
   `oc_launch.bind_row`, the host's `Store.put` and `Store.agy_put`, `oc_history.write_session`,
   `usage_db_turns.ingest_turns`, `usage_db_sources.classify_sessions`, `oc_posture.outside_lane`,
-  `oc_view_usage.run_usage`, `ProgramCards`, `oc_seal_ledger.append`, `MemoryWriter` (`scripts/memory/gitwriter.py`),
+  `oc_view_usage.run_usage`, `ProgramCards`, `ProgRecords` (`scripts/engine/prog/`, sole `prog_*` writer),
+  `engine.desk.Desk` (sole `desk_*` writer), `oc_seal_ledger.append`/`get`/`latest`, `MemoryWriter` (`scripts/memory/gitwriter.py`),
   `oc_export.Exporter`, `engine.seats.queue.admit`, `oc_inbox_agent.log_event`, `oc_doorbell.arm`,
   `oc_strands.sweep`, `SessionPins` (`scripts/oc_pins.py`), `ItemStars` (`transcription-pane/item_stars.py`),
   `RoundReads` (`transcription-pane/round_reads.py`), and `SessionNames` (`transcription-pane/claude_launch.py`).

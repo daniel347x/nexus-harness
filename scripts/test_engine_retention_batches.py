@@ -44,10 +44,12 @@ def _seed_once(store: Store, count: int, *, outcome_at: float | None, outcome: s
                prefix: str = "k", step: float = 0.0) -> None:
     with store.write("engine") as tx:
         rows = [(f"{prefix}:{i:06d}", "{}", (outcome_at or T0) - 10.0, outcome,
-                 None if outcome_at is None else outcome_at + i * step, "{}" if outcome is not None else None)
+                 None if outcome_at is None else outcome_at + i * step, "{}" if outcome is not None else None,
+                 "msg", "send", f"{prefix}:{i:06d}")
                 for i in range(count)]
         tx.executemany(
-            "INSERT INTO engine_once(key, intent, intent_at, outcome, outcome_at, evidence) VALUES (?,?,?,?,?,?)",
+            "INSERT INTO engine_once(key, intent, intent_at, outcome, outcome_at, evidence, owner_module, "
+            "intent_kind, target_key) VALUES (?,?,?,?,?,?,?,?,?)",
             rows,
         )
 
@@ -282,14 +284,15 @@ def test_kept_rows_unchanged():
         # unsettled old with NULL outcome_at (keep), unsettled old with non-NULL outcome_at (keep)
         with store.write("engine") as tx:
             tx.executemany(
-                "INSERT INTO engine_once(key, intent, intent_at, outcome, outcome_at, evidence) VALUES (?,?,?,?,?,?)",
+                "INSERT INTO engine_once(key, intent, intent_at, outcome, outcome_at, evidence, owner_module, "
+                "intent_kind, target_key) VALUES (?,?,?,?,?,?,?,?,?)",
                 [
-                    ("o:del1", "{}", old10 - 1, "delivered", old10, "{}"),
-                    ("o:del2", "{}", old10 - 1, "refused", old7 - 0.5, "{}"),
-                    ("o:eq", "{}", old10, "delivered", old7, "{}"),
-                    ("o:fresh", "{}", fresh, "delivered", fresh, "{}"),
-                    ("o:pend_null", "{}", old10, None, None, None),
-                    ("o:pend_ts", "{}", old10, None, old10, None),
+                    ("o:del1", "{}", old10 - 1, "delivered", old10, "{}", "msg", "send", "o:del1"),
+                    ("o:del2", "{}", old10 - 1, "refused", old7 - 0.5, "{}", "msg", "send", "o:del2"),
+                    ("o:eq", "{}", old10, "delivered", old7, "{}", "msg", "send", "o:eq"),
+                    ("o:fresh", "{}", fresh, "delivered", fresh, "{}", "msg", "send", "o:fresh"),
+                    ("o:pend_null", "{}", old10, None, None, None, "msg", "send", "o:pend_null"),
+                    ("o:pend_ts", "{}", old10, None, old10, None, "msg", "send", "o:pend_ts"),
                 ],
             )
             # engine_events: old (del), == cutoff (keep), fresh (keep)

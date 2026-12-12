@@ -253,7 +253,7 @@ def reply_target(item: dict) -> tuple[str | None, str | None]:
 #   id=engine-seats@compose_batch,
 #   slice_labels=opc-engine,opc-allocator-agent,
 #   kind=ast,
-#   comment=The primary's batch text: one line per item with its sender, its reply ADDRESS as the primary answers it (→ allocator, → [ap:PROG]), summary and recommendation; optional repeat-stop details and the clean finish's (noted) hint only in room left under the send cap. No page instruction: a reply to a role reaches its holder now. When the Desk took some items, the rest keep their positions in the batch (B0141.2) and the head says how many went to the Desk, with its run.,
+#   comment=The primary's batch text: one line per item with its sender, its reply ADDRESS as the primary answers it (→ allocator, → [ap:PROG]), summary and recommendation; optional repeat-stop details and the clean finish's (noted) hint only in room left under the send cap. No page instruction: a reply to a role reaches its holder now. When the Desk took some items, the rest keep their positions in the batch (B0141.2) and the head says how many went to the Desk, with its run. The batch row carrying this text has its typed seats_batches mirror (urgent, sent_at, settled_at, desk_state, desk_run_id, offer_token, offer_accepted_at_ms, item_count, message_id) written by queue._save on every change, never parsed back out of the text.,
 # ]
 def compose_batch(batch_id: str, items: list[dict], *, title: str, now: float, urgent: bool = False,
                   numbers: list[int] | None = None, desk: str | None = None) -> str:
@@ -1072,11 +1072,13 @@ def accept_offer(store: Store, *, role: str, batch_id: str, token: str, run: str
         if row is None or held.get("token") != token or held.get("run") != run:
             return False
         if held.get("state") == CLAIMED:
-            row["desk"] = {**held, "state": ACCEPTED, "accepted_at": at, "exit": 0}
+            row["desk"] = {**held, "state": ACCEPTED, "accepted_at": at,
+                           "offer_accepted_at_ms": round(float(at) * 1000), "exit": 0}
             return True
         if held.get("state") == ACCEPTED:
             held.setdefault("exit", 0)
             held.setdefault("accepted_at", at)
+            held.setdefault("offer_accepted_at_ms", round(float(held["accepted_at"]) * 1000))
             return True
         return False
 
@@ -1098,12 +1100,12 @@ def release_offer(store: Store, *, role: str, batch_id: str, token: str, run: st
 #   id=engine-seats@confirm_offer,
 #   slice_labels=opc-desk-delivery,opc-engine,
 #   kind=ast,
-#   comment=The one shared linearization point (P3 E3.1 + P4 S10.2) serializing Desk rulings/finish against offer withdrawal inside queue.edit on seats_batches(role, batch): returns 'ok' if accepted for (token, run), atomically promotes claimed -> accepted and returns 'ok', else returns 'withdrawn'. Transient engine-store lock errors propagate so S10.2 gitwriter.drain leaves pending requests retryable.,
+#   comment=The one shared linearization point (P3 E3.1 + P4 S10.2) serializing Desk rulings/finish against offer withdrawal inside queue.edit on seats_batches(role, batch): returns 'ok' if accepted for (token, run), atomically promotes claimed -> accepted (stamping accepted_at and the typed offer_accepted_at_ms the sweep reads) and returns 'ok', else returns 'withdrawn'. Transient engine-store lock errors propagate so a retried desk rule or desk finish sees the same offer state and can still act on it.,
 # ]
 def confirm_offer(store: Store | None, offer: Mapping | None, *, now: float | None = None) -> str:
     """Verify (and promote ``claimed → accepted``) Desk offer ownership inside one ``queue.edit`` transaction.
 
-    Enforced at ``oc_desk.cmd_rule``, P4 S10.2 ``gitwriter.drain`` before commit, and ``oc_desk.cmd_finish``.
+    Enforced at ``oc_desk.cmd_rule`` and ``oc_desk.cmd_finish``.
     Returns ``'ok'`` or ``'withdrawn'``. Transient store lock errors propagate unmodified."""
     if not isinstance(offer, Mapping):
         return WITHDRAWN
@@ -1121,6 +1123,7 @@ def confirm_offer(store: Store | None, offer: Mapping | None, *, now: float | No
                 if desk.get("state") == CLAIMED:
                     desk["state"] = ACCEPTED
                     desk["accepted_at"] = time.time() if now is None else now
+                    desk["offer_accepted_at_ms"] = round(float(desk["accepted_at"]) * 1000)
                     return "ok"
             return WITHDRAWN
 
@@ -1157,7 +1160,7 @@ def _settle_accepted(doc: dict, row: dict, cur: dict, *, now: float) -> tuple[li
             urgent=bool(row.get("urgent")), numbers=[position[n] for n in rest],
             desk=f"{len(taken)} more with the Desk ({run})")
     elif taken:
-        row.update(state=DESK, answered_at=now, left=[])
+        row.update(state=DESK, answered_at=now, left=[], settled_at=now)
     return taken, rest, run, after
 
 
@@ -1508,17 +1511,16 @@ def prune_offer_folders(store: Store, *, now: float | None = None, max_age: floa
     queue.ensure(store)
     live_tokens: set[str] = set()
     live_dirs: set[str] = set()
-    for row in store.read("SELECT body FROM seats_batches"):
+    for row in store.read("SELECT offer_token, body FROM seats_batches WHERE offer_token IS NOT NULL"):
+        if row["offer_token"]:
+            live_tokens.add(str(row["offer_token"]))
         try:
             body = json.loads(row["body"])
         except (TypeError, ValueError):
             continue
         desk = body.get("desk") if isinstance(body, dict) else None
-        if isinstance(desk, dict):
-            if desk.get("token"):
-                live_tokens.add(str(desk["token"]))
-            if desk.get("dir"):
-                live_dirs.add(str(Path(desk["dir"]).resolve()))
+        if isinstance(desk, dict) and desk.get("dir"):
+            live_dirs.add(str(Path(desk["dir"]).resolve()))
     removed = 0
     for entry in root.iterdir():
         if not entry.is_dir():
@@ -1670,7 +1672,7 @@ def _read(seats, role, batch, *, now, reader, log, **_) -> str | None:
     items = queue.read(seats.store, role)["items"]
     if not any((items.get(str(n)) or {}).get("state") in queue.OPEN for n in batch["items"]):
         with queue.edit(seats.store, role) as doc:   # every item is the Desk's (an urgent copy) or settled: none owed
-            doc["batches"][batch["id"]].update(state="answered", answered_at=now, left=[])
+            doc["batches"][batch["id"]].update(state="answered", answered_at=now, left=[], settled_at=now)
         return f"{batch['id']}: nothing in it waits on the primary's answer: settled"
     if not asked:
         mail = _live_mail(seats)   # W2-B WO-5: no follow-up Mail row and no batch state pre-cutover
@@ -1713,9 +1715,9 @@ def _carry_over(seats, role, batch, *, now, expired=None) -> list[int]:
         if expired is not None:
             row["expired"] = {**expired, "at": now}
         if expired is not None and not open_ns:
-            row.update(state="answered", answered_at=now, left=[])
+            row.update(state="answered", answered_at=now, left=[], settled_at=now)
         else:
-            row.update(state="unanswered", answered_at=now)
+            row.update(state="unanswered", answered_at=now, settled_at=now)
             for n in open_ns:
                 item = d["items"][str(n)]
                 _reply_row(tx, batch["id"], n, "unanswered", now)
@@ -1806,7 +1808,7 @@ def _settle(seats, role, batch, *, now, log, publisher, **_) -> str | None:
                     _stall_item(seats, tx, n, item, now)
                 else:
                     left.append(n)
-        d["batches"][batch["id"]].update(state="answered", answered_at=now, left=left)
+        d["batches"][batch["id"]].update(state="answered", answered_at=now, left=left, settled_at=now)
         if left and not d.get("window"):
             every = policy.window()
             d["window"] = {"opened_at": now, "every": every, "why": f"carried over from {batch['id']}",
