@@ -268,22 +268,55 @@ class Snapshot:
         return max((record_time(row) for row in self.subtree(root_id)), default=0)
 
 
-class MemorySource(Source):
-    """The export's reader with payload-byte counts for the ingest receipt."""
+class _PayloadReader:
+    """Measure raw replies without serializing the decoded export again."""
 
     def __init__(self, wf):
-        super().__init__(wf, DAEMON_SCRATCH)
+        self.wf = wf
+        self.last_bytes = 0
+
+    async def call(self, family, verb, params):
+        text = await self.wf.call(family, verb, params)
+        # Bound the temporary UTF-8 allocation even for a large selected dock.
+        if isinstance(text, str):
+            self.last_bytes = sum(len(text[start:start + 65536].encode("utf-8"))
+                                  for start in range(0, len(text), 65536))
+        else:
+            self.last_bytes = len(text) if isinstance(text, (bytes, bytearray)) else 0
+        return text
+
+
+# @beacon[
+#   id=opc-memory@MemorySource,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=Uses the shared export reader and error handling with raw UTF-8 byte counts instead of a JSON serialization copy; discovers all direct children through the general cache-only node.children seam.,
+# ]
+class MemorySource(Source):
+    """Shared cache reader, measured without a second JSON serialization."""
+
+    def __init__(self, wf):
+        super().__init__(_PayloadReader(wf), DAEMON_SCRATCH)
         self.bytes_read = 0
 
     async def _json(self, family, verb, params):
         data = await super()._json(family, verb, params)
-        self.bytes_read += data.get("bytes_written") or len(
-            json.dumps(data, ensure_ascii=False).encode("utf-8"))
+        self.bytes_read += data.get("bytes_written") or self.wf.last_bytes
         return data
+
+    async def children(self, handle):
+        """Complete direct-child metadata, including completed rows and createdAt."""
+        from oc_export import ExportFailed
+        try:
+            return await self._json("node", "children", {"root_handle": handle})
+        except ExportFailed as error:
+            if error.code == "root_not_in_cache":
+                return None
+            raise
 
 
 async def snapshot(source, handle):
-    """Unlike scry depth 1, export is uncapped and includes completed children."""
+    """Read one selected dock's complete cache export, including completed rows."""
     from oc_export import EmptyExport, ExportFailed
     try:
         return Snapshot(await source.records(handle))
@@ -311,24 +344,25 @@ async def _ingest(args, cfg, wf, archive_paths=None):
               "archive_files": 0, "archive_bytes": 0, "archive_files_unchanged": 0}
     full = bool(getattr(args, "full", False))
     now = int(getattr(args, "now_ms", None) or time.time() * 1000)
+    # Archive dedup covers discovery IDs and selected snapshots, not unselected bodies.
+    live_ids = set()
     if level == 6:
         docks = [{"id": handle} for handle in
                  (getattr(args, "l6_dock", None) or cfg.get("l6_docks", []))]
-        terrain = None
     else:
-        terrain = await snapshot(source, cfg["manager_sessions_root"])
-        if terrain is None:
+        inventory = await source.children(cfg["manager_sessions_root"])
+        if inventory is None:
             counts["missing_roots"] += 1
             return counts
-        docks = [row for row in terrain.children[terrain.root["id"]]
+        live_ids.add(inventory["root"]["id"])
+        live_ids.update(row["id"] for row in inventory["children"])
+        docks = [row for row in inventory["children"]
                  if SESSION.search(plain(row.get("name")))]
         newest = max((int(SESSION.search(plain(row.get("name")))[1]) for row in docks), default=0)
         since = date_bound(getattr(args, "since", None), now)
         docks = [row for row in docks if full or (
             record_time(row, "created") >= since if since is not None else
             int(SESSION.search(plain(row.get("name")))[1]) >= newest - 2)]
-
-    live_ids = set(terrain.by_id) if terrain is not None else set()
 
     async def scan(dock, terrain, session=None, sub_session=False, archive=None):
         counts["docks"] += 1
@@ -370,16 +404,17 @@ async def _ingest(args, cfg, wf, archive_paths=None):
                 counts["unchanged"] += 1
 
     for dock in docks:
-        current = terrain
-        if level == 6:
-            current = await snapshot(source, dock["id"])
-            if current is None:
-                counts["missing_roots"] += 1
-                continue
-            dock = current.root
+        current = await snapshot(source, dock["id"])
+        if current is None:
+            counts["missing_roots"] += 1
+            continue
+        if level == 2:
+            live_ids.update(current.by_id)
+        dock = current.root
         match = SESSION.search(plain(dock.get("name")))
         await scan(dock, current, match.group() if level == 2 and match else None,
                    bool(match and match[2]))
+        del current  # Release this dock's bodies before fetching the next one.
     if level == 2 and getattr(args, "archives", False):
         paths = archive_paths if archive_paths is not None else sorted(
             ARCHIVE_FOLDER.glob("manager-sessions-*.json"))
@@ -411,10 +446,14 @@ async def _ingest(args, cfg, wf, archive_paths=None):
 #   id=opc-memory@l2_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Partitions complete cache exports or requested Library archives into Manager pages and named level-six Dock pages, skipping program-cut Docks, expired L2 sources and unchanged sources before rendering and exact quote verification; retains completed pages and cuts Desk stamps without a tab.,
+#   comment=Discovers Manager sessions through complete cache-only direct-child metadata and exports only selected docks one at a time; retains completed and since selection parity plus L6 and requested Library archives while skipping program and cut subtrees plus expired and unchanged pages before quote verification.,
 # ]
 def ingest(args, cfg, *, wf=None, archive_paths=None):
-    """CLI entry point; ``wf`` and ``archive_paths`` are fake-only test seams."""
+    """Ingest selected cache docks without a full-root export or browser tab.
+
+    Archive overlap checks use discovery IDs and selected snapshots only.
+    ``wf`` and ``archive_paths`` are fake-only test seams.
+    """
     async def run():
         if wf is not None:
             return await _ingest(args, cfg, wf, archive_paths)
