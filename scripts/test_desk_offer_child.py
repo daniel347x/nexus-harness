@@ -46,7 +46,7 @@ from test_engine_batch import (
     to_primary,
 )
 from test_engine_keeper import keeper, memory_feeds
-from test_engine_seats import A, FakeBackend
+from test_engine_seats import A, FakeBackend, live_mail
 
 T0 = 1_800_000_000.0
 RUN = "DK-20261207-120000"
@@ -154,6 +154,7 @@ def _disk_seated(tmp_path: Path) -> tuple[Seats, FakeBackend]:
                    (int(T0 * 1000),))
     backend = FakeBackend()
     s = Seats(store, door=Door(store, {"claude": backend, "opencode": backend}))
+    live_mail(store, s)   # W2-B: every migrated Seats sender sends through the injected mailbox
     s.hand_over("inbox", to=A, now=T0 - 60)
     s.hand_over("primary", to=PRIMARY, title="Manager-Session-341", ending="adopted", tell=False, now=T0 - 60)
     return s, backend
