@@ -3755,13 +3755,22 @@ def test_start_dry_run_first_refusal_and_never_resend(fixture, tmp_path, monkeyp
     assert "--dry-run" not in calls[1]
     assert calls[1] == fixture["programs"]["programs"][0]["start"] + ["--json"]
     assert saved["programs"]["[ap:EXAMPL]"]["started_root"] == "[ap:EXAMPL]"
+    def steers():
+        from engine.store import Store
+        with Store.open() as store:
+            return (len(store.read("SELECT 1 FROM alloc_directives")),
+                    len(store.read("SELECT 1 FROM msg_messages")))
+
     run_fixture(fixture, tmp_path, state=saved)
     assert len([args for args in calls if args[0] == "launch"]) == 2
     # A started launch with no observed session is a plan: nothing is steered for it yet.
+    assert steers() == (0, 0)
     assert [args for args in calls if args[0] == "steer"] == []
     observing(fixture, "[ap:EXAMPL]")
-    run_fixture(fixture, tmp_path, state=saved)
-    assert calls[-1][0] == "steer"  # Its first run line belongs to the first look that sees it run.
+    third, _, _ = run_fixture(fixture, tmp_path, state=saved)
+    assert len(calls) == 2  # Never launches again and never shells out to subprocess steer.
+    assert steers() == (1, 1)  # Its first run line commits atomically on the first look that sees it run.
+    assert [a["kind"] for a in third["actions"] if a.get("attempted")] == ["steer"]
 
 
 def test_dry_run_and_frozen_start_only_preview(fixture, tmp_path, monkeypatch):

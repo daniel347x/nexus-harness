@@ -3105,7 +3105,8 @@ def _action_from_actuation(row, directives):
               "decision_sequence": row.get("decision_sequence") or 0, "wait": None, "before": None}
     detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
     action["why"] = str(detail.get("why") or "the recorded decision kept no reason")
-    action.setdefault("mode", row.get("mode") or "live")
+    raw_mode = detail.get("loop_mode") or row.get("mode") or "live"
+    action["mode"] = "acting" if raw_mode == "live" else raw_mode
     action.setdefault("selected", row.get("selected_account") or "")
     action.setdefault("target", row.get("target_account") or "")
     action.setdefault("decision_kind", row.get("decision_kind") or "")
@@ -3135,6 +3136,8 @@ def _action_from_actuation(row, directives):
         action["decision_kind"] = row.get("decision_kind") or ""
         action["selected"] = row.get("selected_account")
         action["target"] = row.get("target_account")
+        if isinstance(detail.get("outcome"), dict) and detail["outcome"].get("status"):
+            action["outcome"] = copy.deepcopy(detail["outcome"])
         action["receipt"] = {"delivery_state": "pending"}
     if kind in ("login_notice", "overhead_notice"):
         action["decision_kind"] = row.get("decision_kind") or detail.get("decision_kind") or ""
@@ -3614,7 +3617,7 @@ def login_line(action, outcome=None):
         end = ("; the allocator would do it at its first acting look; the Manager is approved to carry it out "
                f"on Dan's behalf: {command}")
     else:
-        outcome = outcome or login_outcome(pool, action.get("result", {}), target=target)
+        outcome = outcome or action.get("outcome") or login_outcome(pool, action.get("result", {}), target=target)
         status = outcome["status"]
         words = status if status in {"switched", "already selected"} else (
             "outcome unknown: " + outcome["detail"] if status == "uncertain" else
@@ -3859,7 +3862,7 @@ def flush_manager_notices(record, path, state, history=(), *, crash=None, write=
 #   id=oc-allocator-loop@login_notice,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Collects the current labelled login recommendation for the shared Manager batch; individual recommendation ids never cause a separate send.,
+#   comment=Collects the current labelled login recommendation for the shared Manager batch; individual recommendation ids never cause a separate send; records the covering login_notice actuation, mapping the loop's acting mode onto SQL live (dry_run otherwise) while keeping loop_mode and the redacted outcome in detail.,
 # ]
 def login_notice(record, path, action, known_ids, history=(), *, write=None, look_id=None,
                  next_slot=None, now=None):
@@ -3869,7 +3872,8 @@ def login_notice(record, path, action, known_ids, history=(), *, write=None, loo
                  ("pool", "selected", "target", "decision_kind", "mode", "why")},
               "id": ident, "kind": "login_notice", "key": "manager:login:" + action["pool"],
               "decision_action_id": action["id"], "decision_sequence": action.get("decision_sequence", 0),
-              "outcome": (login_outcome(action["pool"], action.get("result", {}), target=action["target"])
+              "outcome": (action.get("outcome") or
+                          login_outcome(action["pool"], action.get("result", {}), target=action["target"])
                           if action["decision_kind"] == "switch" else None),
               "words": "Manager login notice", "at": record["look"], "text": line, "summary": line,
               "arguments": ["steer", "--manager", "--allocator", "--writes", "--file", "-", "--record"],
@@ -3880,7 +3884,8 @@ def login_notice(record, path, action, known_ids, history=(), *, write=None, loo
         try:
             write.record_actuation(
                 actuation_id=ident, look_id=look_id, slot=next_slot(), kind="login_notice",
-                subject="login:" + str(action.get("pool") or ""), mode=action.get("mode") or "live",
+                subject="login:" + str(action.get("pool") or ""),
+                mode="live" if action.get("mode") in ("acting", "live") else "dry_run",
                 submission_state="sent", application_state="applied",
                 pool=str(action.get("pool") or ""), selected_account=str(action.get("selected") or ""),
                 target_account=str(action.get("target") or ""),
@@ -3890,7 +3895,9 @@ def login_notice(record, path, action, known_ids, history=(), *, write=None, loo
                                       else None),
                 detail={"key": notice["key"], "why": action.get("why") or "",
                         "decision_action_id": action["id"], "selected": action.get("selected"),
-                        "target": action.get("target"), "decision_kind": action.get("decision_kind")},
+                        "target": action.get("target"), "decision_kind": action.get("decision_kind"),
+                        "loop_mode": action.get("mode") or "acting",
+                        "outcome": copy.deepcopy(notice.get("outcome"))},
                 now=now)
         except Exception:  # noqa: BLE001 — the switch itself is already recorded
             pass
@@ -4062,7 +4069,8 @@ def perform_login_switches(record, path, problem, running, state, history, last,
     for action in history:
         if action["kind"] == "login_switch" and "notice:" + action["id"] not in known:
             if ("notice:" + action["id"] not in known and
-                    login_outcome(action["pool"], action.get("result", {}), target=action["target"])["status"]
+                    (action.get("outcome") or
+                     login_outcome(action["pool"], action.get("result", {}), target=action["target"]))["status"]
                     not in {"switched", "already selected"}):
                 record["allocation"]["needs_you"].append(login_line(action))
             login_notice(record, path, action, known, history, write=write, look_id=look_id,
@@ -4162,14 +4170,15 @@ def perform_login_switches(record, path, problem, running, state, history, last,
                     slot=next_slot(), arguments=list(action["arguments"]), snapshot=snapshot, now=now,
                     pool=pool, selected_account=str(selected), target_account=str(target),
                     decision_kind="switch", decision_sequence=sequence,
-                    edge_anchor=state.get("chatgpt_edge_anchor"), actuation_id=ident)
+                    edge_anchor=state.get("chatgpt_edge_anchor"), actuation_id=ident,
+                    why=why, loop_mode=action["mode"])
                 record_action(record, path, action, execute=False)
                 known.add(ident)
                 if crash:
                     crash("after_login_switch")
             else:
                 action = previous
-            outcome = login_outcome(pool, action.get("result", {}), target=target)
+            outcome = action.get("outcome") or login_outcome(pool, action.get("result", {}), target=target)
             if outcome["status"] in {"switched", "already selected"}:
                 state.setdefault("login_stands", {})[pool] = {"selected": target, "since": action["at"]}
             action["outcome"] = outcome
@@ -4965,11 +4974,12 @@ def _directive_from_change(change, look_id):
 #   id=oc-allocator-loop@witnessed_effect,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Run one live external start or login switch in three witnessed phases: the write-ahead intent with the whole pre-decide generation as its witnesses, the real child in its own session through Popen(start_new_session=True) with proc_witness and attach_external_child committed BEFORE communicate, and then the honest outcome through finish_external_actuation; a timeout is uncertainty that is reported, never a retry.,
+#   comment=Run one live external start or login switch in three witnessed phases: the write-ahead intent with the whole pre-decide generation as its witnesses, the real child in its own session through Popen(start_new_session=True) with proc_witness and attach_external_child committed BEFORE communicate, and then the honest outcome through finish_external_actuation; a spawn OSError leaves the child unwitnessed and a timeout, missing exit or uncertain outcome is recorded as submission_state='uncertain' that is reported, never retried, and the redacted outcome, why and loop_mode land in detail.,
 # ]
 def _witnessed_effect(write, *, kind, subject, program, look_id, slot, arguments, snapshot, now,
                       pool="", selected_account="", target_account="", decision_kind="",
-                      decision_sequence=0, edge_anchor=None, actuation_id=None):
+                      decision_sequence=0, edge_anchor=None, actuation_id=None,
+                      why="", loop_mode="acting"):
     """Three-phase witnessed external effect; → the action-shaped result, never a guess."""
     from proc_witness import proc_witness
     from allocator_actuation import COMMAND_TIMEOUT
@@ -4982,49 +4992,59 @@ def _witnessed_effect(write, *, kind, subject, program, look_id, slot, arguments
         expected_hold_id=_witness(snapshot, {"key": subject}, "hold_id"),
         expected_ladders_revision=(snapshot or {}).get("ladders_revision", 0),
         expected_budget_revision=(snapshot or {}).get("budget_revision", 0), now=now)
-    child = subprocess.Popen(["bash", str(LAUNCHER), *arguments], start_new_session=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True)
-    # A witness must describe an effect that has begun. The child is exec'd but still loading its own
-    # image when Popen returns, so give it one bounded settle before its identity is recorded; a child
-    # that dies in that window is then witnessed as dead rather than assumed started.
-    settle = time.monotonic() + SPAWN_SETTLE_SECONDS
-    while child.poll() is None and time.monotonic() < settle:
-        time.sleep(SPAWN_SETTLE_MILLISECONDS / 1000.0)
-    witness = proc_witness(child.pid) or {}
-    write.attach_external_child(act_row["actuation_id"], child_pid=child.pid,
-                                child_pgid=os.getpgid(child.pid),
-                                child_start_ticks=witness.get("start_ticks"),
-                                child_boot_id=witness.get("boot_id") or "", now=now)
     try:
-        stdout, stderr = child.communicate(timeout=COMMAND_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        child.kill()
-        stdout, stderr = child.communicate()
-        result = {"exit_code": None, "stdout": stdout or "", "stderr": stderr or "", "timed_out": True,
-                  "error": f"the effect timed out after {COMMAND_TIMEOUT} seconds; nothing was retried"}
+        child = subprocess.Popen(["bash", str(LAUNCHER), *arguments], start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+    except OSError as exc:
+        result = {"exit_code": None, "stdout": "", "stderr": "", "error": str(exc), "timed_out": False}
     else:
-        result = {"exit_code": child.returncode, "stdout": stdout or "", "stderr": stderr or "",
-                  "error": None, "timed_out": False}
+        # A witness must describe an effect that has begun. The child is exec'd but still loading its own
+        # image when Popen returns, so give it one bounded settle before its identity is recorded; a child
+        # that dies in that window is then witnessed as dead rather than assumed started.
+        settle = time.monotonic() + SPAWN_SETTLE_SECONDS
+        while child.poll() is None and time.monotonic() < settle:
+            time.sleep(SPAWN_SETTLE_MILLISECONDS / 1000.0)
+        witness = proc_witness(child.pid) or {}
+        write.attach_external_child(act_row["actuation_id"], child_pid=child.pid,
+                                    child_pgid=os.getpgid(child.pid),
+                                    child_start_ticks=witness.get("start_ticks"),
+                                    child_boot_id=witness.get("boot_id") or "", now=now)
+        try:
+            stdout, stderr = child.communicate(timeout=COMMAND_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            stdout, stderr = child.communicate()
+            result = {"exit_code": None, "stdout": stdout or "", "stderr": stderr or "", "timed_out": True,
+                      "error": f"the effect timed out after {COMMAND_TIMEOUT} seconds; nothing was retried"}
+        except OSError as exc:
+            result = {"exit_code": None, "stdout": "", "stderr": "", "error": str(exc), "timed_out": False}
+        else:
+            result = {"exit_code": child.returncode, "stdout": stdout or "", "stderr": stderr or "",
+                      "error": None, "timed_out": False}
     if kind == "start":
         root = started_root({"result": result})
+        sub_state = ("sent" if result.get("exit_code") == 0 else
+                     "uncertain" if result.get("exit_code") is None or result.get("timed_out") else "failed")
         write.finish_external_actuation(
             act_row["actuation_id"],
-            submission_state="sent" if result.get("exit_code") == 0 else "failed",
+            submission_state=sub_state,
             application_state="applied" if root else (
-                "pending" if result.get("exit_code") is None else "failed"),
+                "pending" if sub_state == "uncertain" else "failed"),
             started_root=root, error_code="" if root else "start_unconfirmed", now=now)
         return {**result, "started_root": root}
     outcome = login_outcome(pool, result, target=target_account)
     applied = outcome["status"] in ("switched", "already selected")
+    sub_state = ("uncertain" if (outcome["status"] == "uncertain" or
+                                 result.get("exit_code") is None or result.get("timed_out")) else "sent")
     write.finish_external_actuation(
         act_row["actuation_id"],
-        submission_state="sent" if result.get("exit_code") is not None else "failed",
+        submission_state=sub_state,
         application_state="applied" if applied else (
             "pending" if outcome["status"] == "uncertain" else "failed"),
         login_stands={pool: {"selected": target_account, "since": now}} if applied else None,
         error_code="" if applied else f"login_{outcome['status']}",
-        detail={"outcome": outcome}, now=now)
+        detail={"outcome": outcome, "why": why, "loop_mode": loop_mode}, now=now)
     return {**result, "outcome": outcome}
 
 
