@@ -1,5 +1,5 @@
 {
-  "revision": "P4-2.9-s11",
+  "revision": "P4-2.10-w7",
   "about": "P4 [ap:4DPUFC] rev 2.8 limits table plus [ap:YPAYMJ] Amendment 3 and [ap:PYL0DZ] item 5 (kept M1 windows e6f397d3): the one limits table. Decimal GB and MB, binary GiB and MiB. Missing activation evidence means measured, pending activation. After the destination keeper declares arrival, set after_arrival to true on the affected lines and bump revision; the producer then carries that literal flag in item detail. It is absent today.",
   "roots": [
     "~/.local/state/opencode-companion",
@@ -237,7 +237,7 @@
       "id": "memory:past-grace", "kind": "status", "source": {"type": "lifecycle"},
       "way": "alarm", "line": 8589934592,
       "judged_from": {"activation": "H2", "after_days": 0},
-      "owner": "[ap:2250HK]", "basis": "rev 3 section 4.8; health.lifecycle with lifecycle_memory"
+      "owner": "[ap:2250HK]", "basis": "rev 3 section 4.8; Room.health()['host'] lifecycle_memory projection and Room.closes()"
     },
     {
       "id": "memory:host", "kind": "process",
