@@ -685,13 +685,13 @@ def claude_hints():
 
 def seat_backend(agent: str | None, model: str | None) -> str:
     """Native quick aliases first, else the existing model or agent route (oc_backend.backend_for,
-    decision D1). An agent with no file, or a --model without a provider, stays on the OpenCode path, whose own refusal
+    decision D1). An unregistered agent, or a --model without a provider, stays on the OpenCode path, whose own refusal
     names the problem exactly as before."""
     if oc_backend.native_quick_worker(agent):
         return "antigravity"
     if model:
         return oc_backend.backend_for(model) if "/" in model else "opencode"
-    if not agent or not (REPO / "agents" / "agent" / f"{agent}.md").exists():
+    if not agent or agent_catalog.get_agent(agent) is None:
         return "opencode"
     return oc_backend.backend_for(agent)
 
@@ -6099,7 +6099,7 @@ def dispatch_prompt(*, sid: str, socket: str, program: str, lead: bool, pre_pass
 
 
 def cast_agent(agent: str) -> None:
-    """A fresh seat runs a CAST agent (CAST [ap:DDXU5A]): a registered agent file with `mode: subagent` that is neither
+    """A fresh seat runs a CAST agent (CAST [ap:DDXU5A]): a registered catalog entry with `mode: subagent` that is neither
     a quick agent (its doctrine is the quick-worker folder: `oc_seat quick`) nor the Manager's own. Else: a loud stop
     before anything starts."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", agent or ""):
@@ -6107,12 +6107,11 @@ def cast_agent(agent: str) -> None:
     if agent.startswith("quick-"):
         raise SystemExit(f"❌ {agent} is a quick agent: start it with `oc_seat quick` (its doctrine is the quick-worker "
                          "folder's); `dispatch` starts a cast agent (CAST [ap:DDXU5A])")
-    f = REPO / "agents" / "agent" / f"{agent}.md"
-    if not f.exists():
-        raise SystemExit(f"❌ no agent file {f}: use a registered cast agent name (CAST [ap:DDXU5A])")
-    head = f.read_text(encoding="utf-8").split("\n---", 1)[0]
-    m = re.search(r"^mode:\s*(\S+)\s*$", head, re.M)
-    if agent.startswith("manager") or not m or m.group(1).strip("'\"") != "subagent":
+    spec = agent_catalog.get_agent(agent)
+    if spec is None:
+        raise SystemExit(f"❌ unregistered cast agent {agent!r} in config/agents.toml: use a registered cast agent name "
+                         "(CAST [ap:DDXU5A])")
+    if agent.startswith("manager") or spec.mode != "subagent":
         raise SystemExit(f"❌ {agent} is not a cast worker agent: the Manager's agents and the conductor are never "
                          "dispatched (CAST [ap:DDXU5A])")
 
