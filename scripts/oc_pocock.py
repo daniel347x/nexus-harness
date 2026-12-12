@@ -42,7 +42,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from published_source import stable_entry  # noqa: E402 — after the path line above
-from claude_headless.seat_prompt import apply_overrides  # noqa: E402  the agent files' exact-anchor matcher
 
 REPO = Path(__file__).resolve().parents[1]
 UPSTREAM = Path('/mnt/e/__daniel347x/__Dan_Root/__repos/mattpocock-skills')
@@ -265,6 +264,28 @@ def reader(upstream: Path, commit: str):
     return read
 
 
+def _apply_passages(text: str, passages: tuple, *, what: str,
+                    path: Path) -> tuple[str, list[str], list[str], list[str]]:
+    """(text, applied names, skipped names, drift warnings) for one copied file's passages.
+
+    Every anchor must match exactly once: an anchor that is missing or repeated (his file drifted) skips only that
+    passage with a warning, and every other passage still applies. This script carries its own tiny matcher so the
+    Pocock files never import a prompt composer."""
+    applied: list[str] = []
+    skipped: list[str] = []
+    drift: list[str] = []
+    for name, anchor, replacement in passages:
+        found = text.count(anchor)
+        if found != 1:
+            skipped.append(name)
+            drift.append(f'DOCTRINE DRIFT: the {what} passage {name!r} was skipped: its anchor must match exactly '
+                         f'once in {path} (found {found}).')
+            continue
+        text = text.replace(anchor, replacement, 1)
+        applied.append(name)
+    return text, applied, skipped, drift
+
+
 def adapt_file(name: str, spec: dict, raw: str) -> tuple[str, list[str], dict]:
     """(adapted text, problems, facts) for one copied file. Every miss is a problem: a hard guardrail."""
     problems: list[str] = []
@@ -276,7 +297,7 @@ def adapt_file(name: str, spec: dict, raw: str) -> tuple[str, list[str], dict]:
         else:
             text = text[match.end():].lstrip('\n')
     passages = tuple(spec.get('passages', ()))
-    text, applied, skipped, _drift = apply_overrides(text, passages, what=name, path=Path(spec['source']))
+    text, applied, skipped, _drift = _apply_passages(text, passages, what=name, path=Path(spec['source']))
     for label in skipped:
         anchor = next(a for n, a, _ in passages if n == label)
         problems.append(f'{name}: passage {label!r} must match exactly once in {spec["source"]}, '
@@ -322,7 +343,7 @@ def banner(source: str, commit: str) -> str:
 #   id=oc-pocock@build,
 #   slice_labels=opc-basic,opc-agents-prompts,
 #   kind=ast,
-#   comment=The copied files at one commit of Pocock's repository: FILES applied through claude_headless.seat_prompt.apply_overrides (exact-anchor matcher coupling) plus exact-count renames, fingerprinted cuts and the forbidden-wording scan; every miss is a problem and the build is then unusable. His LICENSE is copied unchanged. Writes nothing.,
+#   comment=The copied files at one commit of Pocock's repository: FILES applied through a self-contained exact-once passage matcher (never a prompt composer import) plus exact-count renames, fingerprinted cuts and the forbidden-wording scan; every miss is a problem and the build is then unusable. His LICENSE is copied unchanged. Writes nothing.,
 # ]
 def build(read, commit: str, files: dict = FILES) -> dict:
     """{'outputs': {name: text}, 'manifest': dict, 'problems': [...], 'facts': {name: {...}}} at one commit of his.

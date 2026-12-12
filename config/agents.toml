@@ -21,19 +21,16 @@ path = "agents/prompts/cast_worker.md"
 path = "agents/prompts/quick_worker.md"
 
 [body_templates.conductor]
-path = "agents/prompts/conductor.md"
+prompt_profile = "opencode_conductor"
 
 [body_templates.manager]
-path = "agents/prompts/manager.md"
+prompt_profile = "opencode_manager"
 
 [body_templates.manager_gpt]
-base = "agents/prompts/manager.md"
-overlay_dir = "agents/prompts/manager_gpt"
-bridge_anchor = "### Filesystem, Shell and Search"
+prompt_profile = "opencode_manager_gpt"
 
 [body_templates.manager_quick]
-preamble = "agents/prompts/overlays/opencode_manager_quick_preamble.md"
-external_doctrine_path = "/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker/AGENTS.md"
+prompt_profile = "opencode_manager_quick"
 
 [agents.astra]
 mode = "subagent"

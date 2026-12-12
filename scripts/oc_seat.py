@@ -218,7 +218,7 @@ def unknown_base(bid: str | None) -> SystemExit:
 #   id=oc-seat@agent_model,
 #   slice_labels=opc-agents-prompts,
 #   kind=ast,
-#   comment=Returns the registered agent's provider/model from agent_catalog (config/agents.toml), never a Markdown scan (beside agent_variant, cast_agent, and QUICK_DIR pointing OpenCode quick workers at external quick-worker/AGENTS.md).,
+#   comment=Returns the registered agent's provider/model from agent_catalog (config/agents.toml), never a Markdown scan; beside agent_variant and cast_agent, QUICK_DIR points OpenCode quick workers at composer-staged managed runtime doctrine.,
 # ]
 def agent_model(agent: str) -> str:
     """The model registered for this agent in config/agents.toml (`provider/model`), without its level:
@@ -1623,10 +1623,10 @@ def fork_agy(a) -> int:
 
 # ------------------------------------------------------------------------------------ quick workers
 
-# The folder every quick worker and quick helper runs in: it holds only the quick workers' AGENTS.md, and it lies outside
-# home, so OpenCode's instruction walk never reaches ~/AGENTS.md (core/src/config/plugin/instruction.ts). That folder's
-# AGENTS.md is the quick worker's whole doctrine. A `subagent` call cannot choose a folder, which is why this script exists.
-QUICK_DIR = "/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker"
+# The managed runtime folder for quick workers and helpers holds their composer-rendered AGENTS.md.
+# OpenCode loads that doctrine from its quick-worker cwd; native backends compose the tracked source directly.
+# A `subagent` call cannot choose a folder, which is why this script exists.
+QUICK_DIR = str(Path.home() / ".local" / "share" / "opencode-companion" / "quick-worker")
 
 
 # @beacon[
@@ -2152,7 +2152,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   id=oc-seat@start_quick,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Start a registered quick kind through its native owner after the Conductor hold fence. Preserve birth attribution, exact first-input delivery, admission and allocation receipts; ANALYST.tower carries optimizer_mode tower as identity only, never a scheduling hook.,
+#   comment=Start a registered quick kind through its native owner after the Conductor hold fence; only OpenCode requires installed managed quick-worker doctrine while Claude and Neon compose tracked sources. Preserve birth attribution, exact first-input delivery, admission and allocation receipts; ANALYST.tower is identity only.,
 # ]
 def start_quick(*, agent: str, socket: str | None, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2196,8 +2196,6 @@ def start_quick(*, agent: str, socket: str | None, program: str | None = None, t
     existing offer owner. Extra metadata carries that owner's run facts; an explicit kind owns its birth class
     and accounting owner. Ordinary starts retain their existing defaults."""
     inline = first_message is not None
-    if not Path(QUICK_DIR, "AGENTS.md").exists():
-        raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     if attachment is not None and not isinstance(attachment, str):
         raise SystemExit(f"❌ attachment: text, not {type(attachment).__name__}: nothing started")
     helper = bool(parent_seat) or helper
@@ -2242,6 +2240,8 @@ def start_quick(*, agent: str, socket: str | None, program: str | None = None, t
                                    **({"kind": kind} if kind is not None else {}),
                                   **({"socket_source": socket_source} if socket_source is not None else {}),
                                   **({"map_levels": map_levels} if map_levels else {}))
+    if not Path(QUICK_DIR, "AGENTS.md").exists():
+        raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     parent_program = None
     if parent_seat:
         parent_seat, parent_program = parent
@@ -2575,7 +2575,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@start_quick_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Launch the host-only Neon alias with registered kind and birth attribution while preserving existing background admission; ANALYST.tower also stamps optimizer_mode tower. Keep exact input identity file-only results native ownership and the typed never-written preload retry; carry explicit kind through that retry and publish only the ready execution.,
+#   comment=Launch the host-only Neon alias using the composer's tracked doctrine and source provenance, not OpenCode's marker-free runtime copy; preserve registered birth attribution, background admission, exact input, native ownership and the never-written preload retry. ANALYST.tower stamps optimizer_mode tower and only the ready execution is published.,
 # ]
 def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=None, variant=None, target=None,
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
@@ -2653,7 +2653,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
         raise oc_backend.SeatError("❌ the native quick-worker composer is not integrated yet; nothing launched",
                                    oc_backend.EXIT_NO_HOST) from None
     try:
-        composed = compose_quick_worker_prompt(agent, source=Path(choice["doctrine_source"]))
+        composed = compose_quick_worker_prompt(agent)
     except ValueError as error:
         raise oc_backend.SeatError(f"❌ native quick-worker prompt could not be composed: {error}") from error
     oc_backend.composition_warnings(composed)
@@ -2682,7 +2682,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     host = oc_agy.connect()
     try:
         record = oc_agy.call(host, "launch", host_uuid=eid[4:], model=choice["model"], effort=choice["effort"],
-                             system_prompt=composed["text"], doctrine_source=choice["doctrine_source"], agent=agent,
+                             system_prompt=composed["text"], doctrine_source=composed["doctrine_source"], agent=agent,
                              **provenance, labels=labels, **({"context_target": target} if target is not None else {}))
     except oc_backend.SeatError as error:
         if not error.lost:

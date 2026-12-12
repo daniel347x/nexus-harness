@@ -17,11 +17,13 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+import re
 import tomllib
 from types import MappingProxyType
 from typing import Any
 
 import model_catalog
+import prompt_composer
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PATH = REPO_ROOT / "config" / "agents.toml"
@@ -33,7 +35,8 @@ _DEFAULT_MODELS_RAW = model_catalog.DEFAULT_PATH
 _DEFAULT_MODELS_RESOLVED = model_catalog.DEFAULT_PATH.resolve()
 
 MANAGED_AGENT_HEADER = "---\n# managed-by: opencode-companion/agent-catalog\n"
-EXTERNAL_QUICK_WORKER_DOCTRINE = "/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker/AGENTS.md"
+MANAGED_QUICK_WORKER_DOCTRINE = str(
+    Path.home() / ".local" / "share" / "opencode-companion" / "quick-worker" / "AGENTS.md")
 
 _ROOT_KEYS = frozenset({"schema_version", "permission_profiles", "body_templates", "agents"})
 _AGENT_KEYS = frozenset({
@@ -158,17 +161,11 @@ def _validate_template(name: str, value: Any, resolved: Path) -> dict[str, Any]:
     if "path" in block:
         shapes += 1
         _require_str(block["path"], f"body_templates[{name!r}].path", resolved)
-    if any(key in block for key in ("base", "overlay_dir", "bridge_anchor")):
+    if "prompt_profile" in block:
         shapes += 1
-        for key in ("base", "overlay_dir", "bridge_anchor"):
-            _require_str(block.get(key), f"body_templates[{name!r}].{key}", resolved)
-    if any(key in block for key in ("preamble", "external_doctrine_path")):
-        shapes += 1
-        for key in ("preamble", "external_doctrine_path"):
-            _require_str(block.get(key), f"body_templates[{name!r}].{key}", resolved)
+        _require_str(block["prompt_profile"], f"body_templates[{name!r}].prompt_profile", resolved)
     if shapes != 1:
-        _fail(resolved, f"body_templates[{name!r}] must declare exactly one of path, base/overlay_dir/bridge_anchor, "
-                        f"preamble/external_doctrine_path")
+        _fail(resolved, f"body_templates[{name!r}] must declare exactly one of path or prompt_profile")
     return block
 
 
@@ -414,7 +411,7 @@ def antigravity_agents(*, path: Path | None = None,
 #   id=agent-catalog@native_quick_workers_projection,
 #   slice_labels=opc-agents-prompts,opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Project every Antigravity agent into the exact eight-key native quick-worker shape the registry and allocator read, emitting the bare gemini-4-neon model id and the one external quick-worker doctrine source so no JSON twin is needed.,
+#   comment=Project every Antigravity agent into the exact eight-key native quick-worker shape the registry and allocator read, preserving the bare gemini-4-neon model id and pointing doctrine_source at the managed runtime quick-worker file staged by the prompt composer.,
 # ]
 def native_quick_workers_projection(*, path: Path | None = None,
                                     models_path: Path | None = None) -> dict[str, dict[str, Any]]:
@@ -435,7 +432,7 @@ def native_quick_workers_projection(*, path: Path | None = None,
             "family": spec.family or model_entry["family"],
             "launch": list(spec.launch_modes),
             "quota_note": model_entry["quota_note"],
-            "doctrine_source": EXTERNAL_QUICK_WORKER_DOCTRINE,
+            "doctrine_source": MANAGED_QUICK_WORKER_DOCTRINE,
             "context_reference": dict(model_entry["context_reference"]),
         }
     return projection
@@ -453,14 +450,10 @@ def _resolve_template_file(raw: str, resolved_catalog: Path) -> Path:
     return REPO_ROOT / candidate
 
 
-def _overlay_file(template: MappingProxyType[str, Any], name: str, resolved_catalog: Path) -> Path:
-    return _resolve_template_file(str(Path(template["overlay_dir"]) / name), resolved_catalog)
-
-
 def agent_body_text(name: str, *, runtime: str = "opencode", source_override: Path | None = None,
                     path: Path | None = None,
                     models_path: Path | None = None) -> tuple[str, str, Path]:
-    """Render one agent's body text, its sha256 and the source file it was read from."""
+    """Read a slot-free body or strictly compose its declared profile, returning text, hash and doctrine path."""
     state = _load_state(path, models_path)
     spec = state.agents.get(name)
     if spec is None:
@@ -470,32 +463,18 @@ def agent_body_text(name: str, *, runtime: str = "opencode", source_override: Pa
         source = _resolve_template_file(str(template["path"]), state.resolved_agents)
         body = _read_text(source)
         return body, _sha256(body), source
-    if "base" in template:
-        base_path = _resolve_template_file(str(template["base"]), state.resolved_agents)
-        body = _read_text(base_path)
-        opening = _read_text(_overlay_file(template, "opening.md", state.resolved_agents)).strip("\n")
-        bridge = _read_text(_overlay_file(template, "bridge.md", state.resolved_agents)).strip("\n")
-        closing = _read_text(_overlay_file(template, "closing.md", state.resolved_agents)).strip("\n")
-        anchor = str(template["bridge_anchor"])
-        at = body.find("\n" + anchor)
-        if at < 0:
-            raise ValueError(f"{name}: body template base has no bridge anchor {anchor!r}")
-        body = body[:at + 1] + bridge + "\n\n" + body[at + 1:]
-        rendered = opening + "\n\n---\n\n" + body.strip("\n") + "\n\n---\n\n" + closing + "\n"
-        return rendered, _sha256(rendered), base_path
-    preamble = _read_text(_resolve_template_file(str(template["preamble"]), state.resolved_agents))
-    doc_path = Path(source_override) if source_override is not None else Path(
-        str(template["external_doctrine_path"]))
-    doctrine = _read_text(doc_path)
-    rendered = preamble + doctrine
-    return rendered, _sha256(rendered), doc_path
+    source_overrides = (
+        {"quick_worker_doctrine": Path(source_override)} if source_override is not None else None)
+    composed = prompt_composer.compose(
+        str(template["prompt_profile"]), strict=True, source_overrides=source_overrides)
+    return composed["text"], composed["prompt_sha256"], Path(composed["doctrine_source"])
 
 
 # @beacon[
 #   id=agent-catalog@render_opencode_agent_md,
 #   slice_labels=opc-agents-prompts,opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Render one OpenCode agent's Markdown in memory under the managed header, refusing any Claude-only or Antigravity agent fail-closed and composing description, mode, model, permission rules and the catalog body so staging needs no file scraper.,
+#   comment=Render one OpenCode agent's Markdown in memory under the managed header with strict declarative prompt composition and zero leaked slot or legacy markers; preserve D6 exclusion and catalog-owned description, mode, model and permissions without a file scraper.,
 # ]
 def render_opencode_agent_md(name: str, *, source_override: Path | None = None, path: Path | None = None,
                              models_path: Path | None = None) -> bytes:
@@ -520,6 +499,8 @@ def render_opencode_agent_md(name: str, *, source_override: Path | None = None, 
     lines.append("---\n")
     body, _, _ = agent_body_text(name, runtime="opencode", source_override=source_override, path=path,
                                  models_path=models_path)
+    if re.search(r"<!--\s*(?:@(?:slot|end):|/?opencode-only|worker-only)", body, re.IGNORECASE):
+        raise InvalidAgentCatalogError(f"{name}: rendered body contains a slot or legacy prompt marker")
     return "".join(lines + [body]).encode("utf-8")
 
 

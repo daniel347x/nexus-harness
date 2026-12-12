@@ -2,7 +2,7 @@
 # claude_manager_interim.sh — the interim native Claude Code Manager on WSL, usable until the headless Claude Manager host is built.
 #
 # Plain, interactive Claude Code (Dan's Max subscription, the Linux install) in the manager-sessions folder, with
-#   - the Manager prompt appended: agents/prompts/manager.md (body only) + manager-sessions/claude/claude-runtime-wsl.md
+#   - the Manager prompt appended: composed opencode_manager + manager-sessions/claude/claude-runtime-wsl.md
 #   - the Workflowy MCP over HTTP (the same Windows daemon OpenCode uses), and only that MCP (--strict-mcp-config).
 # Dan types or dictates (Wispr Flow) straight into the terminal. It uses none of the removed terminal-automation
 # machinery (no input injection, no background terminal processes); the pane's Claude Send/control stays unavailable
@@ -29,8 +29,13 @@ dir=$(mktemp -d "${TMPDIR:-/tmp}/claude-manager.XXXXXX")
 chmod 700 "$dir"
 trap 'rm -rf "$dir"' EXIT
 
-# The Manager prompt: frontmatter-free manager.md, then the WSL/native runtime override.
-cp "$COMPANION/agents/prompts/manager.md" "$dir/prompt.md"
+# The Manager prompt: marker-free declarative composition, then the WSL/native runtime override.
+python3 -I - "$COMPANION/scripts" > "$dir/prompt.md" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import prompt_composer
+print(prompt_composer.compose("opencode_manager", strict=True)["text"], end="")
+PY
 cat "$SESSIONS/claude/claude-runtime-wsl.md" >> "$dir/prompt.md"
 
 # The Workflowy MCP: the header names an environment variable, never the token itself.

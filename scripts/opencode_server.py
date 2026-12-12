@@ -6,11 +6,12 @@ Run through restart_oc_server.sh from PowerShell or WSL. The service is OpenCode
 ~/.config/opencode and has the service restart itself:
 
   config/opencode.json → opencode.json (the previous copy kept as opencode.json.bak-prev-sync)
-  agents/AGENTS.md     → ~/AGENTS.md, NOT into ~/.config/opencode (any copy left there is removed). The worker
+  prompt_composer     → ~/AGENTS.md, NOT into ~/.config/opencode (any copy left there is removed). The worker
                          instructions. OpenCode reads it as a PROJECT instruction file for every session located
                          in the home folder (every conductor, seat, helper and worker), and never for a session
                          outside home, such as the Manager's in manager-sessions on /mnt/e (Manager-Session-149,
                           [ap:1UAPGC]). The Manager's own prompt is agents/prompts/manager.md.
+                        → ~/.local/share/opencode-companion/quick-worker/AGENTS.md for quick-worker sessions.
   plugins/*.ts         → plugins/ (discovered by OpenCode itself; copy-only, never deletes an installed file)
   config/agents.toml   → agents/ (rendered in memory by agent_catalog from agents/prompts/). Claude Code and
                           Antigravity agents are never installed; stale copies are removed by name (D6,
@@ -97,6 +98,7 @@ PTY_HANDOFF_ROUTE = '/api/experimental/persistent-pty/handoff'
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_catalog  # noqa: E402
+import prompt_composer  # noqa: E402
 import published_source  # noqa: E402
 from oc_client import oc_call, oc_get, oc_info, oc_status  # noqa: E402  — service auth and OPENCODE_BASE override
 import service_env as service_env_module  # noqa: E402  — the one builder of a service's environment (P5 §3.4)
@@ -161,7 +163,7 @@ def http_post(base: str, path: str, password: str, payload: dict | None = None, 
 #   id=oc-server@rendered_agent_bytes,
 #   slice_labels=opc-agents-prompts,
 #   kind=ast,
-#   comment=Renders every installable OpenCode agent in memory through agent_catalog with MANAGED_AGENT_HEADER and the H21 prompt templates; Claude Code and Antigravity agents never enter the staged set and no tracked checkout file is mutated.,
+#   comment=Renders every installable OpenCode agent in memory through agent_catalog with MANAGED_AGENT_HEADER and strict slot-free prompt profiles; Claude Code and Antigravity agents never enter the staged set and no tracked checkout file is mutated.,
 # ]
 def rendered_agent_bytes() -> dict[str, bytes]:
     """Render OpenCode agent files purely in memory without mutating any tracked checkout file."""
@@ -464,10 +466,12 @@ def move_aside_foreign_plugins(problem: str) -> list[Path]:
 #   id=oc-server@probe_candidate_config,
 #   slice_labels=opc-basic,opc-runtime-code,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Probes catalog-rendered OpenCode agents staged atomically on the throwaway server with the same D6 and obsolete-managed cleanup as installation, preserving foreign agents without a sidecar. Verifies agents, clean diagnostics and plugin source RPC identity; disabled snapshots must leave no snapshot after two native captures around an edit. No live service or tracked file is changed.,
+#   comment=Strictly validates all prompt profiles before probing atomically staged catalog agents on the throwaway server; preserves D6 cleanup and foreign files, verifies agents and plugin source identity, and proves disabled snapshots stay absent. Slot faults or profile diagnostics refuse before spawn; no live service or tracked file changes.,
 # ]
 def probe_candidate_config() -> str | None:
-    """Check candidate loading and the disabled snapshot capture path on the existing private server."""
+    """Validate prompt profiles, then check candidate loading and disabled snapshot capture on a private server."""
+    if diagnostics := prompt_composer.check_all_profiles():
+        return "prompt profile validation failed:\n  " + "\n  ".join(diagnostics)
     root = Path(tempfile.mkdtemp(prefix='oc-config-probe-'))
     cfg = root / 'config' / 'opencode'
     cfg.mkdir(parents=True)
@@ -838,10 +842,10 @@ def write_if_changed(data: bytes, dst: Path) -> bool:
 #   id=oc-server@install_files,
 #   slice_labels=opc-basic,opc-runtime-code,opc-agents-prompts,
 #   kind=ast,
-#   comment=Installs rendered opencode.json referencing the bound plugin directory and atomically writes catalog-rendered OpenCode agents; removes all stale D6-excluded names and obsolete header-stamped agents while preserving foreign files with no sidecar. Keeps agents/AGENTS.md copying and legacy companion-plugin cleanup; returns only whether opencode.json changed.,
+#   comment=Installs rendered config and atomically writes strict composer outputs to ~/AGENTS.md and the managed quick-worker doctrine file plus catalog-rendered agents; preserves D6 and obsolete-header cleanup, foreign files and legacy plugin removal without a sidecar. Returns only whether opencode.json changed.,
 # ]
 def install_files() -> bool:
-    """Install rendered opencode.json (pointing at REPO/plugins), in-memory rendered agents, and ~/AGENTS.md.
+    """Install rendered config, agents and both marker-free composer-owned runtime doctrine files.
     Deletes the 11 legacy copied companion plugins while preserving foreign plugins; writes no sidecar manifest."""
     dest = CONFIG_HOME / 'opencode.json'
     data = rendered_opencode_config(REPO / 'plugins')
@@ -854,9 +858,15 @@ def install_files() -> bool:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
         print('Installed opencode.json (previous copy kept as opencode.json.bak-prev-sync).', flush=True)
-    prompt = REPO / 'agents/AGENTS.md'
-    if prompt.is_file():
-        print(f"Installed ~/AGENTS.md (the worker instructions): {'updated' if copy_if_changed(prompt, HOME / 'AGENTS.md') else 'already current'}.", flush=True)
+    worker_doctrine = prompt_composer.compose('opencode_worker_doctrine', strict=True)['text'].encode('utf-8')
+    quick_doctrine = prompt_composer.compose('opencode_quick_doctrine', strict=True)['text'].encode('utf-8')
+    quick_path = HOME / '.local' / 'share' / 'opencode-companion' / 'quick-worker' / 'AGENTS.md'
+    for label, data, destination in (
+        ('~/AGENTS.md (the worker instructions)', worker_doctrine, HOME / 'AGENTS.md'),
+        ('managed quick-worker/AGENTS.md', quick_doctrine, quick_path),
+    ):
+        changed = write_if_changed(data, destination)
+        print(f"Installed {label}: {'updated' if changed else 'already current'}.", flush=True)
     stale = CONFIG_HOME / 'AGENTS.md'
     if stale.is_file():
         stale.unlink()
