@@ -28,7 +28,7 @@ def execution(**values):
         'host_uuid': sid, 'execution_id': 'agy-' + sid, 'backend': 'antigravity',
         'generation': 1, 'owner': 'owned', 'durability': 'verified', 'state': 'ready',
         'role': 'worker', 'agent': 'quick-neon-xhigh', 'model': 'gemini-4-neon', 'effort': 'xhigh',
-        'native_session_id': str(uuid.uuid4()), 'first_launched_at': 10,
+        'native_session_id': str(uuid.uuid4()), 'first_launched_at': 10.0,
         'setup_complete': True, 'choices': {'verified': True}, 'own_turn': 'idle',
         'tasks': {'coverage': 'complete', 'items': []}, 'wake_pending': False,
         'fully_idle': True, 'pending_inputs': [], 'active_response': None,
@@ -44,12 +44,15 @@ def delivery(**values):
 
 def test_gone_owner_running_history_is_attention_not_running():
     import seat_turn
+    from claude_headless.card_writer import neon_card
     record = execution(owner='gone', own_turn='running', fully_idle=None,
                        final_response=None, active_response='old RPC', pending_inputs=['old input'])
     before = copy.deepcopy(record)
     assert work_status(record, delivery())['phase'] == 'attention'
     assert record == before
-    turn = seat_turn.turn_end(record['execution_id'], record={**record, 'phase': 'attention'})
+    # turn_end consumes the canonical card, not the legacy record's private phase hint.
+    current = neon_card(record, source={}, delivery=delivery())
+    turn = seat_turn.turn_end(record['execution_id'], record=current)
     assert (turn.phase, turn.owner, turn.live) == ('attention', 'gone', False)
 
 
@@ -176,7 +179,7 @@ def put(feed, record):
 
 
 @pytest.mark.parametrize('kind', [
-    'execution', 'receipt', 'control', 'hook', 'call', 'result', 'batch', 'source', 'native',
+    'execution', 'receipt', 'control', 'hook', 'hook_sha', 'call', 'result', 'batch', 'source',
 ])
 def test_every_agy_put_kind_atomically_advances_the_owner_version(feed, kind):
     record = execution()
@@ -187,7 +190,7 @@ def test_every_agy_put_kind_atomically_advances_the_owner_version(feed, kind):
     body = {**record, 'own_turn': 'running'} if kind == 'execution' else {'stored': 'Native fixture record.'}
     if kind == 'result':
         body.update(result_id='fixture result', state='delivered', required=False)
-    key = '' if kind == 'execution' else 'fixture key'
+    key = '' if kind == 'execution' else '1' if kind == 'source' else 'fixture key'
     with sqlite3.connect(store.root / 'host.sqlite3') as other:
         with store.batch():
             store.agy_put(kind, record['host_uuid'], body, key)
@@ -349,7 +352,9 @@ def test_feed_is_stored_only_read_only_and_has_no_per_row_context_work(feed, mon
             card, = changes(feed)['rows']
             assert select(feed, 'execution_id', eid)['rows'] == [card]
             assert stored_inputs(feed, eid) == {'complete': True, 'inputs': []}
-        assert card['phase'] == ('done' if coverage == 'observed' else 'unknown') and not card['busy']
+        # This record has a completed turn. Known incomplete delivery is attention on card/1,
+        # not an unknown phase inferred independently by the legacy feed.
+        assert card['phase'] == ('done' if coverage == 'observed' else 'attention') and not card['busy']
         assert card['occupied'] == oc_agy.socket_occupied(record)
         assert card['version'] == card['agy_version'] > 0 and card['updated_at'] is not None
         assert card['delivery'] == {'complete': coverage == 'observed', 'required_incomplete': False,
@@ -357,12 +362,13 @@ def test_feed_is_stored_only_read_only_and_has_no_per_row_context_work(feed, mon
                                    'hook_coverage_known': coverage == 'observed',
                                    'source': 'stored host delivery report'}
         assert set(card) == {
-            'id', 'execution_id', 'backend', 'native_session_id', 'generation', 'version', 'agy_version', 'updated_at',
+            'id', 'execution_id', 'backend', 'native_session_id', 'host_uuid', 'generation', 'version',
+            'agy_version', 'updated_at',
             'role', 'agent', 'model', 'effort', 'program', 'socket', 'parent', 'labels', 'created', 'recency',
             'last_input_uuid', 'last_input_at', 'owner', 'durability', 'state', 'phase', 'delivery_attention',
             'occupied', 'busy', 'ready', 'archived', 'own_turn', 'fully_idle', 'wake_pending', 'tasks',
             'pending_inputs', 'delivery', 'terminal_error', 'reasons',
-            'card_version', 'delivery_report', 'context'}  # part 1 R2: the stored card's additions (§5.5, §5.7)
+            'card_version', 'delivery_report', 'context', 'card1'}  # stored card additions (§5.5, §5.7)
         assert card['card_version'] == card['version']
         assert list(feed.store.db.iterdump()) == before
     finally:
@@ -396,7 +402,8 @@ def test_health_and_stopping_route_allow_the_three_reads(feed):
     assert health['antigravity_send_only_if_idle'] == 1
     assert health['antigravity_operations'] == [
         'launch', 'send', 'state', 'list', 'receipt', 'context', 'changes', 'select', 'inputs',
-        'turn_reply', 'close', 'fork', 'resume', 'load']
+        'turn_reply', 'close', 'hold', 'release', 'fork', 'resume', 'load', 'fork_call', 'card',
+        'resolve', 'delivery', 'neon_gate', 'drain', 'quota_read']
     assert health['antigravity_native_fork'] == 1
     assert health['antigravity_native_resume'] == 1
     assert health['antigravity_native_load'] == 1
@@ -406,7 +413,9 @@ def test_health_and_stopping_route_allow_the_three_reads(feed):
         return await Host.dispatch(host, {'method': 'antigravity', 'params': {'operation': operation, **params}})
     assert asyncio.run(dispatch('changes', since=0, limit=1))['rows'][0]['id'] == eid
     assert asyncio.run(dispatch('select', by='execution_id', value=eid))['rows'][0]['id'] == eid
-    assert asyncio.run(dispatch('inputs', execution_id=eid)) == {'complete': True, 'inputs': []}
+    inputs = asyncio.run(dispatch('inputs', execution_id=eid))
+    assert {key: inputs[key] for key in ('complete', 'inputs')} == {'complete': True, 'inputs': []}
+    assert inputs['has_more'] is False and inputs['next_after'] is None
     for operation in ('launch', 'send', 'close', 'fork', 'resume', 'load', '_hook', '_hook_emitted'):
         with pytest.raises(RuntimeError, match='host stopping'):
             asyncio.run(dispatch(operation))
@@ -477,7 +486,7 @@ def test_natural_hooks_and_acp_response_store_done_without_a_state_read(tmp_path
     asyncio.run(scenario())
 
 
-def test_native_exit_records_positive_absence_without_rewriting_the_turn(feed, tmp_path, monkeypatch):
+def test_native_exit_records_positive_absence_and_generation_scoped_interruption(feed, tmp_path, monkeypatch):
     from claude_headless import host
     run = tmp_path / 'native exit'
     run.mkdir()
@@ -494,7 +503,10 @@ def test_native_exit_records_positive_absence_without_rewriting_the_turn(feed, t
     monkeypatch.setattr(host, 'witness', lambda pid: None)
     asyncio.run(native.exited())
     assert native.lock_fd is None
-    assert record['owner'] == 'gone' and record['own_turn'] == 'running'
+    assert record['owner'] == 'gone' and record['own_turn'] == 'idle'
+    assert record['own_turn_end_source'] == 'process_absent'
+    assert record['turn_interrupted_by_exit'] is True
+    assert record['turn_interrupted_by_exit_generation'] == record['generation']
     card, = stored(feed, 'select', by='execution_id', value=record['execution_id'])['rows']
     assert card['phase'] == 'attention' and not card['occupied']
 
@@ -577,7 +589,7 @@ def test_narrow_reads_use_selector_indexes_and_cost_their_rows(feed):
         feed.store.db.set_trace_callback(None)
         feed.store.db.set_progress_handler(None, 0)
     assert len(steps) < 2000  # Clock-free: no walk of the thousand unrelated executions.
-    queries = [sql for sql in statements if sql.startswith('SELECT r.body')]
+    queries = [sql for sql in statements if sql.startswith('SELECT r.')]
     assert len(queries) == 5
     assert 'agy_versions_by_version' in queries[0]
     for sql, index in zip(queries[1:4], ('program', 'socket', 'parent')):

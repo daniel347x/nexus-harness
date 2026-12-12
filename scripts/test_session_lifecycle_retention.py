@@ -42,9 +42,9 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
                 "state": "exited", "owner": "gone", "run_dir": str(run)})
 
             expected_forget = {
-                "events", "receipts", "permissions", "controls", "incidents", "recoveries",
+                "events", "receipts", "controls", "escalations", "workflowy_invocations", "recoveries",
                 "results", "rows", "row_parts", "row_keys", "row_diagnostics", "row_incidents",
-                "row_sets", "stream_ends", "task_inputs", "working_store"}
+                "stream_ends", "task_inputs", "working_store"}
             assert set(FORGET_TABLES) == expected_forget
             # Every deletion table has a real row, so an omitted table cannot
             # pass vacuously. The shapes are local storage fixtures, not frames.

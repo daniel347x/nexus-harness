@@ -17,10 +17,14 @@ from claude_headless.host import Host, SendBusy
 from test_agy_feed import execution, feed, put  # noqa: F401
 
 
-def test_u3_lifecycle_tick_drives_the_shared_collector_over_both_registries(feed, monkeypatch):
-    """Flipped on purpose by P2 §4.1 / H2.4 (N3): lifecycle_tick drives Collector.tick over Claude and Neon, with no 180 s sweep."""
+def test_u3_lifecycle_tick_releases_both_registries_without_a_host_collection_policy(feed, monkeypatch):
+    """The engine owns collection decisions; the host tick only advances both release checklists."""
+    from claude_headless import close_task
+
     async def scenario():
         ticks = []
+        releases = []
+        monkeypatch.setattr(close_task, 'release_tick', releases.append)
 
         async def maintain():
             return None
@@ -31,9 +35,11 @@ def test_u3_lifecycle_tick_drives_the_shared_collector_over_both_registries(feed
             catalog=None, sessions={}, antigravity=feed, collector=collector,
             channel_storage_tick=lambda: None, maintain_working_store=maintain,
             monotonic=lambda: 10, next_observer_publish=20, next_orphan_check=20,
+            native_register=SimpleNamespace(flush=lambda: None),
         )
         await Host.lifecycle_tick(owner)
-        assert ticks == ['tick']
+        assert releases == [owner, feed]
+        assert ticks == []
         assert not hasattr(owner, 'next_collection')
         await feed.stop()
 

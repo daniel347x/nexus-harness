@@ -1,6 +1,7 @@
 """P2 [ap:DSXMTG] §4.5, H2.2: deny, effective calls, and one complete per-execution scan."""
 import asyncio
 import copy
+import hashlib
 import json
 from pathlib import Path
 import threading
@@ -119,8 +120,13 @@ def capture(session, generation, rows, *, attached_from=None, attached_step=None
     path = run / f'transcript-{generation}.bin'
     raw = b''.join((json.dumps(row) + '\n').encode() for row in rows)
     path.write_bytes(raw)
+    stat = path.stat()
     source = {'generation': generation, 'offset': len(raw), 'last_step': rows[-1]['step_index'] if rows else -1,
-              'capture_path': str(path)}
+              'capture_path': str(path), 'path': str(path), 'artifact_root': str(run.parent),
+              'prefix_sha256': hashlib.sha256(raw).hexdigest(),
+              'tail_sha256': hashlib.sha256(raw[-65536:]).hexdigest(),
+              'file_identity': [stat.st_dev, stat.st_ino],
+              'pending': False, 'prefix_ok': True, 'reconciled': True}
     if attached_from is not None:
         source.update(attached_from_generation=attached_from, attached_prior_last_step=attached_step)
     session.store.agy_put('source', session.sid, source, generation)

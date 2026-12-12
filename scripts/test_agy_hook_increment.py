@@ -96,26 +96,27 @@ def test_duplicate_detection_decodes_no_historical_hook(tmp_path, monkeypatch, s
 
 
 @pytest.mark.parametrize('adopted', [False, True])
-def test_the_first_hook_indexes_every_generation_once(tmp_path, monkeypatch, adopted):
+def test_the_first_hook_indexes_only_the_open_active_generation_once(tmp_path, monkeypatch, adopted):
     fx = HookFixture(tmp_path, adopted=adopted)
     try:
         raw = fx.raw()
         fx.seed(raw, 'Earlier generation callback', generation=1)
+        assert fx.store.agy_get('hook', fx.sid, 'Earlier generation callback') is None
         fx.seed(raw, 'Current generation callback')
         other = fx.seed(fx.raw(1), 'Another historical callback')
         counts = counted_reads(monkeypatch, fx.store)
         answer = fx.hook(raw)
         assert answer['callback_id'] == 'Current generation callback'
-        assert counts['walk:hook'] == 3
+        assert counts['walk:hook'] == 2
         assert fx.store.agy_get('execution', fx.sid)['hook_index'] == 1
         if fx.native:
             assert fx.native.record['hook_index'] == 1
             fx.native.save()
         for generation, callback, fingerprint in (
-                (1, 'Earlier generation callback', sha(raw.encode())),
                 (2, 'Current generation callback', sha(raw.encode())),
                 (2, other['callback_id'], other['raw_sha256'])):
             assert fx.store.agy_get('hook_sha', fx.sid, f'{generation}:{fingerprint}') == {'callback_id': callback}
+        assert fx.store.agy_get('hook_sha', fx.sid, '1:' + sha(raw.encode())) is None
         counts.clear()
         fx.hook(raw)
         assert counts['walk:hook'] == 0
@@ -143,10 +144,8 @@ def test_a_new_hook_and_its_key_are_visible_in_the_same_commit(tmp_path):
 
         def committed(deferred):
             with sqlite3.connect(f'file:{fx.store.root / "host.sqlite3"}?mode=ro', uri=True) as db:
-                hooks = db.execute("SELECT body FROM agy_records WHERE kind='hook' AND host_uuid=?",
-                                   (fx.sid,)).fetchall()
-                for text, in hooks:
-                    hook = json.loads(text)
+                db.row_factory = sqlite3.Row
+                for hook in agy_reads.records(db, 'hook', fx.sid):
                     index = agy_reads.get(db, 'hook_sha', fx.sid,
                                           f'{hook["generation"]}:{hook["raw_sha256"]}')
                     snapshots.append(index)
