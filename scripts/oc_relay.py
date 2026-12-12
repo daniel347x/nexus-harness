@@ -5,9 +5,11 @@ The standing prompt's sha256 is the hex digest of its note's UTF-8 bytes,
 exactly as the Workflowy API returns them: no newline or whitespace normalization.
 YAML fences are extracted as text, then parsed only with yaml.safe_load.
 
-Each evaluation's facts are serialized after evaluation, before any action,
-and the state retains that exact payload for append-only recovery. Legacy
-format (the persisted state field record_format absent, or 1) appends one full
+RelayStore is the sole owner of the typed relay tables in engine.sqlite3.
+Readers use Room snapshots; there is no mutable JSON state file or lock journal.
+Each evaluation's complete measured body is staged as immutable evidence on
+disk before its typed progress and hash are committed for append-only recovery.
+Legacy record format 1 appends one full
 fenced YAML block whose first key is facts to the leg. Stored compact format 2
 (a state without the field is legacy, and resume never upgrades it) keeps every
 byte of evidence once: the complete payload is captured as a canonical
@@ -33,7 +35,6 @@ import argparse
 import asyncio
 import contextlib
 import copy
-import fcntl
 import io
 import json
 import os
@@ -56,7 +57,10 @@ import relay_file_records as file_records
 from oc_common import prose_flag
 from oc_landing import read_landing
 from published_source import stable_entry
-from engine.relay.store import RelayError, RelayNotFound, RelayStore
+from engine.relay.store import RelayConflict, RelayError, RelayNotFound, RelayNotMigrated, RelayStore
+from engine.room import Room
+from engine.store import Store
+from engine.relay.schema import normalize_role
 
 
 # @beacon[
@@ -274,15 +278,19 @@ ADDENDUM_KEYS = ("landing", "pieces_done", "piece_open", "next_step", "new_facts
 #   id=oc-relay@parse_leg_header,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Parse and validate a leg socket's fenced series_leg YAML header against ROLES (step-down implementer, step-up implementer, implementer) and standing prompt SHA-256.,
+#   comment=Validates initial leg authoring input, normalizing canonical and existing role spellings and the standing prompt hash before typed arming; runtime hand-ups never reparse this note.,
 # ]
 def parse_leg_header(note: str) -> dict:
     block, _ = yaml_form(note, "series_leg")
     keys(block, ("session_role", "series_leg"), "Leg header")
     header = block["series_leg"]
     keys(header, HEADER_KEYS, "series_leg")
-    require(isinstance(header["role"], str) and header["role"] in ROLES, "Invalid leg role")
-    require(block["session_role"] == ROLES[header["role"]], "session_role does not match series_leg.role")
+    try:
+        role = normalize_role(header["role"])
+        require(normalize_role(block["session_role"]) == role, "session_role does not match series_leg.role")
+    except RelayError as error:
+        raise FormError(str(error)) from None
+    header["role"] = ROLE_TEXT[role]
     for field in ("program", "unit", "clause"):
         require(isinstance(header[field], str) and bool(header[field].strip()), f"series_leg.{field} is required")
     for field in ("series", "leg"):
@@ -313,11 +321,13 @@ def leg_header_text(header: dict) -> str:
     return "```yaml\n" + yaml.safe_dump(block, sort_keys=False, allow_unicode=True) + "```\n"
 
 
-def leg_note(header: dict, addenda: list[dict], *, reopened=None, not_credited: int | None = None) -> str:
+def leg_note(header: dict, addenda: list[dict], *, reopened=None, not_credited: int | None = None,
+             series_ap=None) -> str:
     prompt, clause = header["standing_prompt"]["ap"], header["clause"]
     note = leg_header_text(header)
     note += (f"\nRead the standing prompt {prompt} whole, then the addenda below, newest last, then land as "
-             f"worker clause LEG IN A SERIES {clause} says; read it whole now.\n")
+              f"worker clause LEG IN A SERIES {clause} says; read it whole now.\n")
+    note += handup_instruction(series_ap or "[ap:SERIES]", header["leg"])
     if reopened:
         note += (f"\nRe-opened: {header['pieces'][0]} by {reopened['ruling']} after {reopened['check']}. "
                  "The addenda below record it as done; it is not. Read that record's ## Check (or ruling) first; "
@@ -331,6 +341,16 @@ def leg_note(header: dict, addenda: list[dict], *, reopened=None, not_credited: 
         if not note.endswith("\n"):
             note += "\n"
     return note
+
+
+def handup_instruction(series, leg):
+    return (f"\n## Relay structured hand-up\n\nBefore ending your Result, commit the hand-up through the launcher:\n"
+            f"bash {stable_entry('scripts/oc.sh', origin=__file__)} relay land --series \"{series}\" --leg {leg} "
+            "--landing next --confidence high --head HEAD_SHA --pieces-done P1 "
+            "[--piece-open P2] [--flag question] [--stale-line S4=reason] "
+            "[--departure P1=detail] [--next-step-file /absolute/next-step.txt] --json\n"
+            "Replace the example values with your landing, confidence, committed head and piece ids. "
+            "The structured submission is authoritative; a YAML addendum or title alone is not a submission.\n")
 
 
 def entry_id(value: str) -> str:
@@ -525,6 +545,8 @@ class Landing:
     destructive_ruling: dict | None = None
     reopened: set[str] = field(default_factory=set)
     record_format: int = 1
+    handup: Evidence = field(default_factory=lambda: Evidence("unknown", detail="No committed hand-up"))
+    standing: dict = field(default_factory=dict)
 
 
 def evidence_record(value: Evidence) -> dict:
@@ -1277,16 +1299,15 @@ class ThreadOutput:
 
 
 def row_l2(ctx: Landing) -> Check:
-    if missing := unavailable("L2", ctx.note):
-        return missing
+    if ctx.handup.status != "available" or ctx.handup.value is None:
+        return back("L2", ctx.handup.detail or "No committed relay land submission")
     try:
-        ctx.addendum, ctx.raw_addendum = parse_addendum(ctx.note.value)
+        ctx.addendum = copy.deepcopy(ctx.handup.value)
+        ctx.raw_addendum = fenced_note({"addendum": ctx.addendum})
         validate_claims(ctx.addendum, ctx.header, ctx.plan["pieces"], ctx.done)
     except FormError as exc:
         return back("L2", str(exc))
-    if missing := unavailable("L2", ctx.title):
-        return missing
-    return Check("L2", "pass") if result_title(ctx.title.value) else back("L2", "Title is outside RESULT grammar")
+    return Check("L2", "pass")
 
 
 def row_c1(ctx: Landing) -> Check:
@@ -1299,7 +1320,7 @@ def row_c1(ctx: Landing) -> Check:
 
 
 def binding_ids(ctx: Landing, field: str) -> list[str]:
-    lines = standing_lines(ctx.prompt.value)
+    lines = ctx.standing
     return [entry_id(entry) for entry in ctx.addendum[field]
             if lines.get(entry_id(entry), {}).get("binding")]
 
@@ -1522,7 +1543,7 @@ def cause_lines(causes) -> str:
 #   id=oc-relay@landing_check,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Runs the landing table through C17 unless a BACK or early stop intervenes, retaining every held cause in table order.,
+#   comment=Runs C1–C17 on the committed structured hand-up and standing lines in order, retaining held causes and BACK semantics without reading addendum YAML or title words as authority.,
 # ]
 def landing_check(ctx: Landing) -> dict:
     """Evaluate once, distinguishing a full gate from one that stopped early."""
@@ -1593,120 +1614,439 @@ def require_program_hold(program) -> None:
     require_conductor_hold(program)
 
 
-def state_root() -> Path:
-    return Path.home() / ".local/state/opencode-companion/relay"
+def epoch(value):
+    """Convert the relay's in-memory UTC display value to a typed timestamp."""
+    if value is None or isinstance(value, (int, float)):
+        return value
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
-# @beacon[
-#   id=oc-relay@SeriesStore,
-#   slice_labels=opc-relay-series,
-#   kind=ast,
-#   comment=Per-series JSON and fcntl.flock dual-written journal under ~/.local/state/opencode-companion/relay/<CORE>.json (schema relay-series/1), currently outside engine.sqlite3.,
-# ]
-class SeriesStore:
-    """The one series lock also journals the state, so no third file is written.
+def utc_stamp(value):
+    return datetime.fromtimestamp(value, timezone.utc).isoformat() if value is not None else None
 
-    Short locked updates let cancel and seats change future starts while the owner
-    waits. Owner identity is a process incarnation, not a lease or a timeout.
-    A valid journal survives a crash during the state file's replacement.
-    """
-    def __init__(self, series: str, root: Path | None = None):
-        self.series = f"[ap:{series_core(series)}]"
-        self.path = (root or state_root()) / f"{series_core(series)}.json"
-        self.lock_path = self.path.with_suffix(".lock")
 
-    @contextlib.contextmanager
-    def locked(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.lock_path.open("a+", encoding="utf-8") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
-                yield lock
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+def room_data(answer):
+    """Unwrap a Room answer without converting an unavailable authority into empty state."""
+    if not answer.get("ok"):
+        error = answer.get("error") or {}
+        if error.get("code") == "relay_migration_pending":
+            raise RelayNotMigrated(error.get("message", "relay migration is pending"))
+        if error.get("code") == "not_found":
+            raise RelayNotFound(error.get("message", "relay series not found"))
+        raise RelayError(error.get("message", str(error)))
+    return answer["data"]
 
-    def _load(self, lock) -> dict | None:
-        lock.seek(0)
-        candidates = [lock.read()]
-        if self.path.exists():
-            candidates.append(self.path.read_text(encoding="utf-8"))
-        valid = []
-        for raw in candidates:
-            try:
-                value = json.loads(raw)
-                if isinstance(value, dict) and value.get("series") == self.series:
-                    valid.append(value)
-            except ValueError:
-                pass
-        if valid:
-            return max(valid, key=lambda item: item.get("revision", 0))
-        if any(candidates):
-            raise RuntimeError(f"The relay state and lock journal are unreadable: {self.path}")
+
+ROLE_TEXT = {"step_down_implementer": "step-down implementer",
+             "step_up_implementer": "step-up implementer", "implementer": "implementer"}
+
+
+def handup_addendum(row):
+    """Render a committed hand-up and its typed references into the landing table's working form."""
+    if row is None:
         return None
-
-    def _save(self, lock, state: dict) -> None:
-        state["revision"] = state.get("revision", 0) + 1
-        raw = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
-        lock.seek(0)
-        lock.truncate()
-        lock.write(raw)
-        lock.flush()
-        os.fsync(lock.fileno())
-        with self.path.open("w", encoding="utf-8") as target:
-            target.write(raw)
-            target.flush()
-            os.fsync(target.fileno())
-
-    def read(self) -> dict:
-        if not self.path.exists() and not self.lock_path.exists():
-            raise FormError(f"No relay state for {self.series}")
-        with self.locked() as lock:
-            state = self._load(lock)
-            if state is None:
-                raise FormError(f"No relay state for {self.series}")
-            return state
-
-    def update(self, edit) -> dict:
-        with self.locked() as lock:
-            state = self._load(lock)
-            if state is None:
-                raise FormError(f"No relay state for {self.series}")
-            edit(state)
-            self._save(lock, state)
-            return state
+    value = {"landing": row["landing"], "confidence": row["confidence"], "flag": row["flag"],
+             "pieces_done": row["pieces_done"], "piece_open": row.get("piece_open") or "",
+             "next_step": row.get("next_step") or "", "new_facts": [], "dead_ends": [], "stale": [],
+             "departures": [], "done_when_unsure": [], "doubts": "", "step_up": "none", "flag_detail": "",
+             "submission_attempt": row["attempt"]}
+    fields = {"stale_line": "stale", "departure": "departures", "new_fact": "new_facts",
+              "dead_end": "dead_ends", "done_when_unsure": "done_when_unsure"}
+    for ref in row.get("refs") or []:
+        identifier = ref.get("line_id") or ref.get("piece_id")
+        text = f"{identifier}: {ref['detail']}" if identifier else ref["detail"]
+        value[fields[ref["ref_kind"]]].append(text)
+    return value
 
 
-# @beacon[
-#   id=oc-relay@process_start,
-#   slice_labels=opc-relay-series,
-#   kind=ast,
-#   comment=Read Linux /proc/<pid>/stat field 19 (starttime, rejecting zombies) as the relay owner incarnation check without boot_id.,
-# ]
-def process_start(pid) -> str | None:
-    """The boom's detached-owner process-incarnation pattern."""
+def evaluation_view(row):
+    """Typed evaluation progress plus verified immutable evidence, never a live note scraper."""
+    result = None
+    if row["result_action"] is not None:
+        result = {"action": row["result_action"], "reason": row["result_reason"] or "",
+                  "detail": row["result_detail"] or "", "complete": bool(row["result_complete"]),
+                  "checks": row["checks"], "causes": row["result_causes"], "flags": row["result_flags"],
+                  "step_up": next((c.get("step_up") or c.get("data") for c in row["checks"]
+                                  if c.get("step_up") or c.get("id") == "C12"
+                                  and c.get("status") in ("step_up", "pending")), None)}
+    git = {"status": row["git_status"] or "n/a", "detail": row["git_detail"] or "",
+           "value": row.get("git_summary")}
+    if git["value"] is not None:
+        git["value"] = {**git["value"], "integrity": row.get("git_integrity")}
+    facts = {"leg": row["leg_num"], "evaluation": row["evaluation_num"],
+             "git": git, "ledger": {"status": row["ledger_status"] or "n/a",
+                                  "detail": row["ledger_detail"] or ""},
+             "receipts": {"status": row["receipts_status"] or "n/a",
+                          "detail": row["receipts_detail"] or ""},
+             "sessions": row.get("facts_sessions"),
+             "totals": {"calls": row["facts_calls"], "tokens": row.get("facts_tokens")},
+             "tests": row.get("facts_tests"), "last_errors": row.get("facts_last_errors"),
+             "claims": row.get("facts_claims") or [], "checks": row["checks"],
+             "done_when_items": row.get("facts_done_when_items"),
+             "refreshed_at": row["facts_refreshed_at"]}
+    view = {"number": row["evaluation_num"], "written": bool(row["summary_written"]),
+            "credited": bool(row["credited"]), "abandoned": bool(row["abandoned"]),
+            "status": row["status"], "checks": row["checks"], "git": git,
+            "addendum": row.get("addendum"), "raw_addendum": row["raw_addendum"] or ""}
+    if result is not None:
+        view["result"] = result
+    if row["running_command"]:
+        view["running_command"] = row["running_command"]
+    locator = {"file": row["evidence_file"], "json_path": row.get("evidence_json_path") or ["facts"],
+               "bytes": row["evidence_bytes"], "sha256": row["evidence_sha256"]}
+    if row["evidence_file"]:
+        view["_artifact"] = locator
+    view["facts"] = facts
+    view["gathered"] = facts
+    if row["evidence_handle"]:
+        view["evidence"] = {"handle": row["evidence_handle"], "key": row["pub_key"]}
+        if row["evidence_file"]:
+            view["evidence"].update(locator)
+    return view
+
+
+def load_evaluation_detail(view):
+    """Load raw immutable evidence only for the current publication or a requested evidence projection."""
+    locator = view.get("_artifact") or view.get("evidence") or {}
+    if not locator.get("file") or view.get("_detail_loaded"):
+        return view
     try:
-        stat = Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()
-        return None if stat[0] == "Z" else stat[19]
-    except (OSError, ValueError, IndexError, TypeError):
-        return None
+        selected, problem = file_records.read_locator(locator)
+        require(problem is None, problem or "Evaluation evidence is unavailable")
+        payload = json.loads(Path(locator["file"]).read_bytes())
+        facts = json.loads(selected)
+        view["facts"], view["gathered"] = facts, facts
+        view["git"] = facts.get("git", view.get("git"))
+        if payload.get("relay_record"):
+            view["file_payload"] = payload
+        if payload.get("ledger") is not None:
+            view["ledger"] = payload["ledger"]
+        view["_detail_loaded"] = True
+    except (OSError, ValueError, KeyError) as error:
+        # Released evidence does not erase the terminal typed record. An unfinished
+        # publication still cannot fabricate a raw body from compact summaries.
+        view["evidence_error"] = f"Evaluation evidence unavailable: {locator['file']}: {error}"
+    return view
+
+
+# @beacon[
+#   id=oc-relay@project_series,
+#   slice_labels=opc-relay-series,opc-engine,
+#   kind=ast,
+#   comment=Projects one normalized Room graph into the existing owner's transient working vocabulary, excluding retired pieces from active plans while retaining checks and histories; it never writes a snapshot or reads live prose.,
+# ]
+def project_series(snapshot, series):
+    """One transient working view of normalized Room rows; it is never persisted as a state blob."""
+    rows = lambda key: [row for row in snapshot[key] if row["series_ap"] == series]
+    root = next(row for row in snapshot["series_rows"] if row["series_ap"] == series)
+    pieces = [row for row in rows("pieces") if row["state"] != "retired"]
+    standing = {row["line_id"]: {"text": row["text"], "binding": bool(row["binding"])}
+                for row in rows("standing_lines") if row["active"]}
+    options = {"worktree": root["worktree_path"], "scratch": root["scratch_path"],
+               "legs": root["leg_cap"], "stall_minutes": root["stall_minutes"],
+               "unknown_minutes": root["unknown_minutes"], "lump": root["lump_mode"],
+               "lump_with": root["lump_with_ap"], "overlap": bool(root["overlap_enabled"]),
+               "round": bool(root["round_mode"]), "then": root["then_instruction"],
+               "audit": root["audit_dock_ap"], "audit_deferred": bool(root["audit_deferred_flag"])}
+    outcome = ({"code": root["outcome_code"], "reason": root["outcome_reason"],
+                "detail": root["outcome_detail"] or "",
+                **({"landing_stop": root["outcome_landing_stop"]} if root["outcome_landing_stop"] else {})}
+               if root["outcome_reason"] is not None else None)
+    state = {"series": series, "revision": root["version"], "state": root["state"],
+             "program": root["program_ap"], "unit": root["unit_ap"], "n": root["series_num"],
+             "standing_prompt": {"ap": root["standing_prompt_ap"], "sha256": root["standing_prompt_sha256"]},
+             "standing_lines": standing, "clause": root["clause_ap"], "first_header": root.get("first_header"),
+             "options": options, "record_format": root["record_format"], "ruling": root["ruling_ap"],
+             "base": root["base_sha"], "head": root["head_sha"], "credited_head": root["credited_head_sha"],
+             "created": utc_stamp(root["started_at"]), "ended": utc_stamp(root["finished_at"]),
+             "owner_pid": root["owner_pid"], "owner_start": root["owner_start"],
+             "owner_boot_id": root["owner_boot_id"], "ownerPid": root["owner_pid"], "ownerStart": root["owner_start"],
+             "owner_alive": RelayStore.owner_is_alive(root), "outcome": outcome, "report": root["report_ap"],
+             "report_error": root["report_error"], "cancel_requested": bool(root["cancel_requested"]),
+             "clean": bool(root["clean"]), "series_result": root["series_result"],
+             "cast": {**{key: root["cast_" + key] for key in ("step_down", "step_up", "piece_check")},
+                      **{key: root["cast_" + key] for key in ("implementer", "finder", "adjudicator")}},
+             "plan": {"pieces": [{"id": p["piece_id"], "risk": p["risk"], "route": p["route"],
+                                 "after": p["depends_on"], "touches": p["touches"], "tests": p["tests"],
+                                 "check": p["check_policy"], "state": p["state"],
+                                 "size": {"calls": p["size_calls"], "land_by": p["size_land_by"]},
+                                 "done_when": p["done_when"]} for p in pieces],
+                      "series": {"allowed_paths": root["plan_allowed_paths"],
+                                 "acceptance_files": root["plan_acceptance_files"],
+                                 "tests": {"paths": root["plan_test_paths"], "run": root["plan_test_run"]},
+                                 "push": root["plan_push"]}},
+             "done": [p["piece_id"] for p in pieces if p["state"] == "done"],
+             "spills": {p["piece_id"]: p["spills"] for p in pieces if p["spills"]},
+             "pending": {p["piece_id"]: p["step_up_reason"] for p in pieces if p["step_up_pending"]},
+             "reopened": {p["piece_id"]: {"piece": p["piece_id"], "ruling": p["reopened_ruling_ap"],
+                                         "check": p["reopened_check_ap"]}
+                          for p in pieces if p["reopened_check_ap"] is not None},
+             "initial_git": {"status": root["initial_git_status"] or "unknown",
+                             "detail": root["initial_git_detail"] or ""},
+             "series_git": {"diff_stat": root["series_git_diff_stat"], "files": root.get("series_git_files")},
+             "acceptance_baselines": ({"status": root["acceptance_baseline_status"],
+                                      "detail": root["acceptance_baseline_detail"] or "",
+                                      "value": root.get("acceptance_baseline") or {}}
+                                     if root["acceptance_baseline_status"] else None),
+             "records": {"evidence_home": root["evidence_home_ap"]},
+             "prescreen": root["prescreen_ap"], "prescreen_run": root.get("prescreen_summary"),
+             "prescreen_pending_run": ({"run_id": root["prescreen_pending_run_id"],
+                                       "at": utc_stamp(root["prescreen_pending_at"])}
+                                      if root["prescreen_pending_run_id"] else None),
+             "closing": ({"code": root["closing_code"], "reason": root["closing_reason"],
+                          "detail": root["closing_detail"] or ""} if root["closing_reason"] else None),
+             "audit": {"verdict": root["audit_status"], "confidence": root["audit_confidence"],
+                       "socket": root["audit_verdict_socket_ap"], "work_order_items": root["audit_work_order_count"]},
+             "audit_sockets": {role: root[f"audit_{role}_socket_ap"] for role in ("finder", "adjudicator")
+                               if root[f"audit_{role}_socket_ap"]},
+             "audit_progress": {"complete": bool(root["audit_complete"]),
+                                "slots_filled": bool(root["audit_slots_filled"])},
+             "legs": [], "piece_checks": [], "flags": [], "stops": [], "reopen_orders": [],
+             "ordered_hand_ups": [], "acceptance_recordings": [], "addenda": [],
+             "unstarted_legs": [], "unstarted_step_ups": [], "lumped_records": [],
+             "test_runs": rows("test_runs"), "_piece_rows": pieces}
+    if root["audit_partial_role"]:
+        state["audit_progress"]["partial"] = root["audit_partial_role"]
+    slots = {role: {"handle": root[f"audit_{role}_socket_ap"], "after": root[f"audit_{role}_slot_after"],
+                    "done": bool(root[f"audit_{role}_slot_done"])}
+             for role in ("finder", "adjudicator") if root[f"audit_{role}_slot_after"] is not None}
+    if slots:
+        state["audit_progress"]["slots"] = slots
+    if root["audit_covered_by_series_ap"]:
+        state["audit"]["covered_by"] = {"series": root["audit_covered_by_series_ap"],
+                                       "report": root["audit_covered_by_report_ap"]}
+    if root["audit_deferred_report_ap"]:
+        state["deferred_audit"] = {"report": root["audit_deferred_report_ap"],
+                                    "superseded_by": root["audit_superseded_by_ap"]}
+    if root["step_up_unavailable_detail"] is not None:
+        state["step_up_unavailable"] = {"detail": root["step_up_unavailable_detail"],
+                                         "agents": root.get("step_up_unavailable_agents") or []}
+    if root["piece_check_armed"]:
+        state["piece_check"] = {**(root.get("piece_check_config") or {}), "ruling": root["piece_check_ruling_ap"]}
+    else:
+        state["piece_check"] = None
+    if root["interim_outcome_reason"]:
+        state["interim_return"] = {"outcome": {"code": 0, "reason": root["interim_outcome_reason"],
+                                               "detail": "The clean series audit is running"},
+                                    "report": root["interim_report_ap"], "consumed": bool(root["interim_consumed"])}
+    for row in rows("acceptance_recordings"):
+        before, after = row["before"], row["after"]
+        digest = lambda item: item.get("sha256") if isinstance(item, dict) else item
+        state["acceptance_recordings"].append({
+            "kind": row["kind"], "head": row["head_sha"], "ruling": row["ruling_ap"],
+            "after_landing": [row["after_leg_num"], row["after_evaluation_num"]] if row["after_leg_num"] else None,
+            "paths": [{"path": path, "old_sha256": digest(before.get(path)), "new_sha256": digest(after.get(path))}
+                      for path in row["paths"]]})
+    for row in rows("series_orders"):
+        if row["order_kind"] == "flag":
+            state["flags"].append({"id": row["flag_id"], "leg": row["leg_num"], "status": row["status"],
+                                   "reason": row["reason"] or "", "detail": row["detail"],
+                                   "data": row.get("data"), "step_up": row.get("step_up")})
+        elif row["order_kind"] == "stop":
+            state["stops"].append({"code": row["code"], "reason": row["reason"], "detail": row["detail"],
+                                   "landing_stop": row["landing_stop"], "at": utc_stamp(row["recorded_at"])})
+        else:
+            state["reopen_orders" if row["order_kind"] == "reopen" else "ordered_hand_ups"].append({
+                "piece": row["piece_id"], "ruling": row["ruling_ap"], "check": row["check_ap"],
+                "reason": row["reason"]})
+    for row in rows("legs"):
+        attempts = [{"agent": a["agent"], "session": a["session_id"], "status": a["status"],
+                     "start": utc_stamp(a["started_at"]), "end": utc_stamp(a["ended_at"]),
+                     "exit_code": a["exit_code"], "detail": a["detail"]}
+                    for a in rows("leg_attempts") if a["leg_num"] == row["leg_num"]]
+        evaluations = [evaluation_view(e) for e in rows("evaluations") if e["leg_num"] == row["leg_num"]]
+        h = row.get("header") or {**(root.get("first_header") or {}), "role": ROLE_TEXT[row["role"]],
+                                   "pieces": row["assigned_pieces"], "leg": row["leg_num"]}
+        handups = [item for item in rows("handups") if item["leg_num"] == row["leg_num"]]
+        latest = handups[-1] if handups else None
+        value = handup_addendum(latest)
+        evaluation_rows = [item for item in rows("evaluations") if item["leg_num"] == row["leg_num"]]
+        if value and evaluation_rows:
+            previous_row = evaluation_rows[-1]
+            if latest["recorded_at"] <= previous_row["updated_at"]:
+                retained = previous_row.get("addendum") or {}
+                # Preserve already committed legacy authored fields during a ruled
+                # re-evaluation. A newer submission never inherits an older claim.
+                for key in ("doubts", "step_up", "flag_detail"):
+                    if key in retained:
+                        value[key] = retained[key]
+        requests = [item for item in rows("series_orders")
+                    if item["order_kind"] == "hand_up" and item["leg_num"] == row["leg_num"]]
+        if value and requests:
+            value["step_up"] = requests[-1]["piece_id"]
+            value["doubts"] = requests[-1]["reason"] or ""
+        leg = {"leg": row["leg_num"], "socket": row["socket_ap"], "header": h, "session": row["session_id"],
+               "own_sessions": row["own_sessions"], "phase": row["status"], "agent": row["agent"] or None,
+               "start": utc_stamp(row["started_at"]) if attempts or row["status"] != "prepared" else None,
+               "end": utc_stamp(row["ended_at"]), "checks": row["checks"], "attempts": attempts,
+               "agent_list": row["agent_list"], "agent_index": row["agent_index"], "start_error": row["start_error"],
+               "unknown_since": row["unknown_since"], "back_counts": row["back_counts"],
+               "observation_flags": row["observation_flags"], "switches": row["switches"],
+               "handup": value, "handup_attempt": latest["attempt"] if latest else None,
+               "evaluations": [e for e in evaluations if e["status"] != "pending"]}
+        if row["status"] in ("prepared", "starting") and attempts and (
+                attempts[-1]["session"] is None or attempts[-1]["status"] in ("provider_error", "failed")):
+            leg["session"] = None
+        if row["credited"] is not None:
+            leg["credited"] = bool(row["credited"])
+        for column, key in (("landing_override", "landing"), ("landing_stop", "landing_stop"),
+                            ("raw_addendum", "raw_addendum"), ("resumed_after", "resumed_after")):
+            if row.get(column) is not None:
+                leg[key] = row[column]
+        if row["last_wait_code"] is not None:
+            leg["last_wait"] = {"code": row["last_wait_code"], "text": row["last_wait_text"] or ""}
+        if row["stall_status"] is not None:
+            leg["stall"] = {"status": row["stall_status"], "detail": row["stall_detail"] or "",
+                            "value": row.get("stall_value")}
+        if row["back_check"] is not None:
+            leg["back"] = {key: row.get("back_" + key) for key in ("check", "reason", "message", "phase", "scope")}
+        if row["first_input_session"]:
+            leg["first_input"] = {"session": row["first_input_session"], "answer": row["first_input_answer"],
+                                   "witness": row.get("first_input_witness"), "retained": bool(row["first_input_retained"]),
+                                   "at": utc_stamp(row["first_input_at"])}
+        if row["destructive_ruling_ap"]:
+            leg["destructive_ruling"] = {"ruling": row["destructive_ruling_ap"],
+                                          "findings": row["destructive_ruling_findings"]}
+        if evaluations:
+            last = evaluations[-1]
+            if last["status"] == "pending":
+                leg["evaluation_pending"] = last
+            completed = [e for e in evaluations if e.get("result") and e["status"] != "pending"]
+            if completed:
+                previous = completed[-1]
+                leg["evaluation"] = previous["result"]
+                leg["git"] = previous["git"].get("value")
+                leg["facts"] = previous["facts"]
+                # An evaluation snapshots its submitted facts. Later unprocessed submissions
+                # belong to handup, not to the previously credited addendum.
+                if previous.get("addendum") is not None:
+                    leg["addendum"] = previous["addendum"]
+        if row["git_acceptance"] is not None:
+            leg.setdefault("git", {})["acceptance"] = row["git_acceptance"]
+        leg["has_series_result"] = bool(row["has_series_result"])
+        if value and "addendum" not in leg and row["raw_addendum"]:
+            leg["addendum"] = value
+        if leg.get("raw_addendum"):
+            state["addenda"].append({"leg": row["leg_num"], "text": leg["raw_addendum"]})
+        state["legs"].append(leg)
+    for row in rows("unstarted_legs"):
+        state["unstarted_step_ups" if row["disposition"] == "step_up_deferred" else "unstarted_legs"].append({
+            "leg": row["leg_num"], "socket": row["socket_ap"], "header": row.get("header"),
+            "agent_list": row["agent_list"], "attempts": row["attempts"], "start_error": row["start_error"]})
+    for row in rows("piece_checks"):
+        record = {"id": row["check_id"], "piece": row["piece_id"], "number": row["check_num"],
+                  "leg": row["leg_num"], "evaluation": row["evaluation_num"], "kind": row["kind"],
+                  "reason": row["reason"], "phase": row["phase"], "socket": row["socket_ap"],
+                  "session": row["session_id"], "agent": row["agent"], "agent_index": row["agent_index"],
+                  "attempts": row["attempts"], "restarted": bool(row["restarted"]),
+                  "followup_sent": bool(row["followup_sent"]), "unknown_since": row["unknown_since"],
+                  "application": row["application_ap"], "action": row["action"], "problem": row["problem"],
+                  "not_applied": row["not_applied_reason"], "findings": row["findings_text"] or row["note"],
+                  "line": row["verdict_line"], "verdict": ({"piece": row["piece_id"], "verdict": row["verdict"],
+                                                            "reason": row["verdict_reason"] or row["note"] or ""}
+                                                           if row["verdict"] else None),
+                  "pins": {"from": row["pin_from_sha"], "to": row["pin_to_sha"],
+                           "prompt_sha256": row["pin_prompt_sha256"]}}
+        if row["landed_session_id"]:
+            record["landed"] = {"session": row["landed_session_id"], "at": utc_stamp(row["landed_at"])}
+        if row["last_wait_code"] is not None:
+            record["last_wait"] = {"code": row["last_wait_code"], "text": row["last_wait_text"]}
+        if row.get("observation_value") is not None:
+            record["observation"] = {"value": row["observation_value"], "published": bool(row["observation_published"]),
+                                     "error": row["observation_error"]}
+        state["piece_checks"].append(record)
+    phases = rows("piece_check_phases")
+    state["piece_check_phase"] = None
+    if phases:
+        row = phases[0]
+        phase = {"active": bool(row["active"]), "leg": row["leg_num"], "evaluation": row["evaluation_num"],
+                 "queue": row["queue"], "reasons": row["reasons"], "current": row["current_check_id"],
+                 "resolved": row["resolved"], "cause_detail": row["cause_detail"],
+                 "transitioned": bool(row["transitioned"]), "note": row["note"], "version": row["version"]}
+        if row["stop_reason"]:
+            phase["stop"] = {"reason": row["stop_reason"], "problem": row["stop_detail"] or "",
+                             "landing_stop": row["stop_landing_stop"], "note": row["stop_note"] or ""}
+        state["piece_check_phase"] = phase
+    for row in rows("audits"):
+        run = {"id": row["audit_id"], "phase": row["slot_phase"], "session": row["session_id"],
+               "agent": row["agent"], "unknown_since": row["unknown_since"], "detail": row["detail"],
+               "start": utc_stamp(row["started_at"]), "end": utc_stamp(row["finished_at"]),
+               "finder_state": row["finder_state"], "verdict": row["verdict"], "confidence": row["confidence"],
+               "verdict_ap": row["verdict_ap"],
+               "work_order_items": [i for i in rows("work_order_items") if i["audit_id"] == row["audit_id"]]}
+        if row["last_wait_code"] is not None:
+            run["last_wait"] = {"code": row["last_wait_code"], "text": row["last_wait_text"]}
+        if row["first_input_session"]:
+            run["first_input"] = {"session": row["first_input_session"], "answer": row["first_input_answer"],
+                                   "witness": row.get("first_input_witness"), "retained": bool(row["first_input_retained"]),
+                                   "at": utc_stamp(row["first_input_at"])}
+        state["audit_progress"][row["role"]] = run
+    return state
+
+
+def read_series(series, *, store=None):
+    """Read the single Room graph on a reader connection, including normalized lumped predecessors."""
+    if store is not None and store.path is None:
+        # Store.memory is the same read-only Room seam without a second file connection.
+        snapshot = room_data(Room.over(store).relay_snapshot(series, include_lumped=True))
+        path = None
+    else:
+        with Store.reader(store.path if store is not None else None) as reader:
+            snapshot = room_data(Room.over(reader).relay_snapshot(series, include_lumped=True))
+            path = str(reader.path)
+    state = project_series(snapshot, series)
+    state["lumped_records"] = [project_series(snapshot, ap) for ap in snapshot["series_aps"] if ap != series]
+    state["_store_path"] = path
+    return state
+
+
+# @beacon[
+#   id=oc-relay@RelayRun,
+#   slice_labels=opc-relay-series,opc-engine,
+#   kind=ast,
+#   comment=Application lifetime for one relay: all reads use Room snapshots on Store.reader and every transition uses the sole typed RelayStore writer; no state blob, callback writer, legacy file or lock exists.,
+# ]
+class RelayRun:
+    """Own a connection, not a persistence dialect; callers invoke named RelayStore domain transitions."""
+    def __init__(self, series, *, store=None):
+        self.series = f"[ap:{series_core(series)}]"
+        self._owned = store is None
+        self.store = store if store is not None else Store.open()
+        self.writer = RelayStore(self.store)
+        self.writer.require_migrated(self.store)
+
+    def read(self):
+        return read_series(self.series, store=self.store)
+
+    def close(self):
+        if self._owned:
+            self.store.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 
 def owner_alive(state: dict) -> bool:
-    return state.get("ownerStart") is not None and process_start(state.get("ownerPid")) == state["ownerStart"]
+    return RelayStore.owner_is_alive(state)
 
 
-def spawn_owner(store: SeriesStore) -> tuple[int, str | None]:
+def spawn_owner(store: RelayRun) -> tuple[int, str | None, str | None]:
     """The owner inherits caller identity but no caller-owned pipe or terminal."""
     command = ["bash", str(Path(__file__).with_name("oc.sh")), "relay", "--owner", store.series]
     process = subprocess.Popen(command, cwd=str(Path(__file__).resolve().parent.parent),
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                close_fds=True, start_new_session=True)
-    return process.pid, process_start(process.pid)
+    # The child claims itself in owner(); the parent never overwrites a finished child.
+    from proc_witness import proc_witness
+    witness = proc_witness(process.pid)
+    return (process.pid, str(witness["start_ticks"]), witness["boot_id"]) if witness else (process.pid, None, None)
 
 
 def plain_code(code):
-    """A seat wait may return an oc_doorbell.Outcome (an int carrying a headline); the relay stores codes in its state,
-    which is deep-copied and written as JSON, so keep only the integer."""
+    """Keep the integer of an oc_doorbell.Outcome, not its attached display headline."""
     return int(code) if isinstance(code, int) else code
 
 
@@ -2383,7 +2723,7 @@ def validate_start(args, runtime: Runtime) -> dict:
                 audit_sockets[key] = child["uuid"]
         require(set(audit_sockets) == {"finder", "adjudicator"}, "The audit dock needs both prepared audit sockets")
     if args.lump_with:
-        prior = SeriesStore(args.lump_with).read()
+        prior = read_series(args.lump_with)
         require(prior.get("audit", {}).get("verdict") == "deferred", "--lump-with requires a deferred series audit")
     validate_cast(cast, runtime)
     worktree = str(Path(args.worktree or os.getcwd()).expanduser().resolve())
@@ -2414,7 +2754,7 @@ def validate_start(args, runtime: Runtime) -> dict:
            for word in operands):
         print("Warning: series.tests.run names a path or glob; each appended selection reruns the lane: "
               + runner.replace("\n", " ").replace("\r", " "), flush=True)
-    return {"schema": "relay-series/1", "revision": 0, "series": f"[ap:{series_core(args.series)}]",
+    return {"revision": 0, "series": f"[ap:{series_core(args.series)}]",
             "program": args.program, "unit": h["unit"], "n": h["series"], "standing_prompt": h["standing_prompt"],
             "clause": h["clause"], "first_header": h, "plan": parsed, "options": options,
             "record_format": 1 if getattr(args, "records", None) == "legacy" else 3,
@@ -2428,12 +2768,14 @@ def validate_start(args, runtime: Runtime) -> dict:
             "done": [], "reopened": {}, "spills": {}, "pending": {}, "addenda": [], "flags": [],
             "reopen_orders": [], "ordered_hand_ups": [],
             "cancel_requested": False, "ruling": None, "outcome": None, "report": None, "created": utc_now(),
-            "ownerPid": None, "ownerStart": None,
+            "standing_lines": standing_lines(prompt),
+            "owner_pid": None, "owner_start": None, "owner_boot_id": None,
             "legs": [{"leg": 1, "socket": socket, "header": h, "session": None, "phase": "prepared",
                       "agent": None, "start": None, "end": None, "checks": []}]}
 
 
 def receipt_evidence(note: Evidence, runner: str) -> Evidence:
+    """Pure legacy evidence-reader utility; live relay evaluation uses recorded_receipts instead."""
     if note.status != "available":
         return Evidence("unknown", detail="The socket's receipt citations could not be read")
     # Earlier evaluations can contain receipt-like telemetry keys. Exclude
@@ -2459,6 +2801,28 @@ def receipt_evidence(note: Evidence, runner: str) -> Evidence:
         return Evidence("unknown", detail=f"Receipt read failed: {exc}")
 
 
+def recorded_receipts(state, leg_num):
+    """Verified tree measurements from committed test-run artifact references, not receipt prose."""
+    runs = [row for row in state.get("test_runs") or [] if row["leg_num"] == leg_num and row["scope_kind"] == "landing"]
+    if not runs:
+        return Evidence("n/a", detail="The companion runner writes no worker tree receipt") if (
+            "scripts/run_tests.sh" in state["plan"]["series"]["tests"]["run"]) else Evidence(
+                "unknown", detail="No structured tree measurement is recorded for the configured runner")
+    trees = []
+    try:
+        for row in runs:
+            raw = Path(row["artifact_path"]).read_bytes()
+            require(hashlib.sha256(raw).hexdigest() == row["artifact_sha256"],
+                    f"Test artifact hash mismatch: {row['artifact_path']}")
+            tree = json.loads(raw)["test_run"].get("tree_hash")
+            if tree is not None:
+                require(isinstance(tree, str), "A structured tree measurement must be text")
+                trees.append(tree)
+        return known(trees) if trees else Evidence("n/a", detail="No structured tree witness applies")
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return Evidence("unknown", detail=f"Structured test artifact unavailable: {error}")
+
+
 def token_total(calls: list[dict]) -> int | None:
     values = [call.get(key) for call in calls for key in ("input_uncached", "cache_read", "cache_write", "output")]
     return sum(values) if all(isinstance(n, int) for n in values) else None
@@ -2472,7 +2836,56 @@ def run_command(command: str, worktree: str) -> Evidence:
     except (OSError, UnicodeError) as exc:
         return Evidence("unknown", detail=f"The command could not be read: {exc}")
     return known({"run": command, "exit": result.returncode, "stdout": result.stdout,
-                  "stderr": result.stderr, "started_at": began, "ended_at": time.time()})
+                   "stderr": result.stderr, "started_at": began, "ended_at": time.time()})
+
+
+# @beacon[
+#   id=oc-relay@record_test_measurement,
+#   slice_labels=opc-relay-series,opc-engine,
+#   kind=ast,
+#   comment=Stages a command measurement as immutable hashed evidence and commits its selector, exit, declared counts and duration through RelayStore; no runner-output regex supplies a fact.,
+# ]
+def record_test_measurement(state, observation, *, scope, leg_num=None, selector=None, relay_run=None):
+    """Commit a command's structured measurement and a hashed artifact; never guess counts from stdout."""
+    if observation.status != "available" or not isinstance(observation.value.get("exit"), int):
+        return observation
+    value = observation.value
+    payload = {"test_run": {**value, "selector": selector or value.get("run")}}
+    digest = hashlib.sha256(file_records.canonical_json(payload)).hexdigest()
+    run_id = f"{series_core(state['series'])}-{scope}-{leg_num or 0}-{digest}"
+    artifact = file_records.write_artifact(series_records_root(state) / "evidence" / "tests" / f"{run_id}.json", payload)
+    with contextlib.ExitStack() as stack:
+        run = relay_run
+        if run is None:
+            db = stack.enter_context(Store.open(state.get("_store_path")))
+            run = RelayRun(state["series"], store=db)
+        reader = run.store if run.store.path is None else stack.enter_context(Store.reader(run.store.path))
+        previous = room_data(Room.over(reader).relay_test_runs(
+                run.series, leg_num=leg_num, scope_kind=scope, limit=2**63 - 1))["items"]
+        row = next((item for item in previous if item["run_id"] == run_id), None)
+        if row is None:
+            counts = value.get("counts") or {}
+            row = run.writer.record_test_run(
+                run.series, run_id=run_id, leg_num=leg_num, scope_kind=scope,
+                test_selector=selector or value.get("run") or "Command measurement",
+                exit_code=value["exit"], passed=counts.get("passed", 0), failed=counts.get("failed", 0),
+                errors=counts.get("errors", 0),
+                duration_s=max(0, (value.get("ended_at") or 0) - (value.get("started_at") or 0)),
+                artifact_path=artifact["file"], artifact_sha256=artifact["sha256"])
+    return known({**value, "test_run": {**row, "counts_available": all(
+        key in (value.get("counts") or {}) for key in ("passed", "failed", "errors"))}})
+
+
+@contextlib.contextmanager
+def measured_claims(state, runtime, git, *, leg_num=None, scope="landing", relay_run=None):
+    with runtime.claim_batch(git, state["options"]["worktree"]) as execute:
+        def measured(item, pin):
+            observation = execute(item, pin)
+            if observation.status == "available" and git.status == "available":
+                observation = known({**observation.value, "tree_hash": git.value.get("tree")})
+            return record_test_measurement(state, observation, scope=scope, leg_num=leg_num,
+                                            selector=item["run"], relay_run=relay_run)
+        yield measured
 
 
 # ------------------------------------------------- relay records (U4: evidence once)
@@ -2491,7 +2904,7 @@ def record_format_of(state) -> int:
 
 def series_records_root(state: dict) -> Path:
     """The absolute series scratch root shared by staged runs and evidence files."""
-    return (Path(state["options"]["scratch"]).expanduser().resolve()
+    return (Path(state["options"].get("scratch") or f"/tmp/opencode/{series_core(state['program'])}").expanduser().resolve()
             / "relay" / series_core(state["series"]))
 
 
@@ -2549,16 +2962,19 @@ def register_series_artifacts(state: dict, runtime: Runtime) -> None:
 #   id=oc-relay@retained_artifacts,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Reports retained relay roots from state files with sizes, seal status and Development artifacts membership; returns nonzero for missed release or listing and never writes or deletes anything.,
+#   comment=Reports retained relay roots from migrated Room series rows with sizes, seal status and artifact-list membership; never scans legacy state files or writes or deletes anything.,
 # ]
 def retained_artifacts(args, *, runtime: Runtime | None = None) -> int:
     """Read-only missed-deletion report for the existing seal cleanup and P2's nightly caller."""
     import oc_dev_artifacts as artifacts
     runtime = runtime or Runtime()
     rows, errors, programs = [], [], {}
-    for state_path in sorted(state_root().glob("*.json")):
+    with Store.reader() as reader:
+        series_rows = room_data(Room.over(reader).relay_series(limit=2**63 - 1))["items"]
+    for series_row in series_rows:
         try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state = {"series": series_row["series_ap"], "program": series_row["program_ap"],
+                     "options": {"scratch": series_row["scratch_path"]}}
             root = series_records_root(state)
             if not root.exists():
                 continue
@@ -2595,7 +3011,7 @@ def retained_artifacts(args, *, runtime: Runtime | None = None) -> int:
             rows.append({"series": state["series"], "program": program, "root": str(root), "bytes": size,
                          "sealed": sealed, "listed": membership, "problem": "; ".join(problems)})
         except Exception as error:
-            errors.append(f"{state_path}: {str(error).replace(chr(10), ' ')}")
+            errors.append(f"{series_row['series_ap']}: {str(error).replace(chr(10), ' ')}")
     report = {"roots": rows, "errors": errors}
     if args.json:
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))
@@ -2610,10 +3026,9 @@ def retained_artifacts(args, *, runtime: Runtime | None = None) -> int:
     return 1 if errors or any(row["problem"] for row in rows) else 0
 
 
-def stage_record_artifact(store: SeriesStore, state: dict, relative: str, payload: dict) -> dict:
-    """Serialize file publication under the existing series lock, before any reference."""
-    with store.locked():
-        return file_records.write_artifact(series_records_root(state) / relative, payload)
+def stage_record_artifact(store: RelayRun, state: dict, relative: str, payload: dict) -> dict:
+    """Stage immutable evidence before committing its typed publication reference."""
+    return file_records.write_artifact(series_records_root(state) / relative, payload)
 
 
 def artifact_entry_note(state: dict, record: dict, artifact: dict, payload: dict) -> str:
@@ -2887,43 +3302,46 @@ def evidence_dock_description(state: dict) -> str:
         sort_keys=False, allow_unicode=True) + "```\n")
 
 
+_publication_lanes_guard = threading.Lock()
+_publication_lanes = {}
+
+
+def publication_lane(store):
+    """Serialize concurrent in-process mirror creation without a file, transaction escape hatch or lease."""
+    key = (str(store.store.path), store.series)
+    with _publication_lanes_guard:
+        return _publication_lanes.setdefault(key, threading.RLock())
+
+
 # @beacon[
 #   id=oc-relay@ensure_evidence_home,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Finds or creates the one evidence Dock per format-2 or format-3 series under the existing lock, adopting its persisted-format identity after a lost acknowledgement.,
+#   comment=Serializes in-process evidence-Dock creation, adopts its committed handle or exact format identity after a lost acknowledgement, then commits evidence_home_ap without a legacy lock file.,
 # ]
-def ensure_evidence_home(store: SeriesStore, runtime: Runtime, *, journal: bool = True) -> str:
-    """The one LOCAL 🧾 Evidence Anchor Dock of a compact-format series.
+def ensure_evidence_home(store: RelayRun, runtime: Runtime, *, journal: bool = True) -> str:
+    """The one-way evidence mirror; a lost capture is adopted by exact identity, not its title."""
+    with publication_lane(store):
+        return find_evidence_home(store, runtime, journal=journal)
 
-    Discovery and creation are serialized by the existing per-series lock; the
-    lock is never held across commands, model starts or waits, and it is
-    released before the later state updates that acquire it again. A lost
-    create acknowledgement is recovered by re-reading the series' children
-    and their identity notes and adopting the matching Dock, never creating a
-    second one. The standalone pre-screen coordinates under the same lock with
-    journal=False, saving neither state nor a revision.
-    """
-    with store.locked() as lock:
-        state = store._load(lock)
-        require(state is not None, "The series has not been armed")
-        home = (state.get("records") or {}).get("evidence_home")
-        if home:
-            return home
-        for child in runtime.children(state["series"]):
-            _, note = runtime.read(child["uuid"])
-            identity = relay_identity(note, "relay_evidence")
-            if (identity and identity.get("series") == state["series"]
-                    and identity.get("record_format") == record_format_of(state)):
-                home = child["uuid"]
-                break
-        if home is None:
-            home = runtime.create_dock(state["series"], f"🧾 Evidence · S{state['n']}",
-                                        evidence_dock_description(state))
-        if journal:
-            state.setdefault("records", {})["evidence_home"] = home
-            store._save(lock, state)
+
+def find_evidence_home(store, runtime, *, journal):
+    state = store.read()
+    home = (state.get("records") or {}).get("evidence_home")
+    if home:
         return home
+    for child in runtime.children(state["series"]):
+        _, note = runtime.read(child["uuid"])
+        identity = relay_identity(note, "relay_evidence")
+        if (identity and identity.get("series") == state["series"]
+                and identity.get("record_format") == record_format_of(state)):
+            home = child["uuid"]
+            break
+    if home is None:
+        home = runtime.create_dock(state["series"], f"🧾 Evidence · S{state['n']}", evidence_dock_description(state))
+    if journal:
+        store.writer.update_series(store.series, evidence_home_ap=home)
+    return home
 
 
 # @beacon[
@@ -2967,9 +3385,9 @@ def publish_evidence_item(runtime: Runtime, home: str, name: str, record: dict, 
 #   id=oc-relay@publish_compact_evaluation,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes one canonical evaluation before its leg summary; format 3 stages an immutable file and small entry point, recovers from pending facts and verifies summary identity without raw output tails.,
+#   comment=Publishes canonical measured evidence before its leg mirror, deriving departures from the committed hand-up and retaining file hashes and typed publication progress for exact lost-acknowledgement recovery.,
 # ]
-def publish_compact_evaluation(store: SeriesStore, runtime: Runtime, state: dict, leg: dict,
+def publish_compact_evaluation(store: RelayRun, runtime: Runtime, state: dict, leg: dict,
                                pending: dict, facts: dict, result: dict) -> None:
     """Publish the canonical evidence item first, then the compact leg summary.
 
@@ -2987,7 +3405,8 @@ def publish_compact_evaluation(store: SeriesStore, runtime: Runtime, state: dict
     record = {"record_format": record_format_of(state), "kind": "evaluation", "series": state["series"], "key": key}
     name = f"🧾 Evidence · S{state['n']} · leg {leg['leg']} · evaluation {pending['number']}"
     _, note_text = runtime.read(leg["socket"])
-    departures = bounded_departures(note_text)
+    departures = {"status": "available", "detail": "",
+                  "text": "\n".join((pending.get("addendum") or {}).get("departures") or [])}
     artifact, payload = None, None
     if record_format_of(state) == 3:
         # Snapshot once in the existing pending observation. A later authored
@@ -3035,7 +3454,7 @@ def publish_compact_evaluation(store: SeriesStore, runtime: Runtime, state: dict
 #   id=oc-relay@build_facts,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Builds machine facts for the leg and its helper closure from a fresh ledger and the sole git reader; formats 2 and 3 add eligible done-when metadata for their report projections.,
+#   comment=Builds measured leg and helper facts from the ledger and sole git reader; typed summaries go through RelayStore while complete raw measurement bodies stay immutable on disk.,
 # ]
 def build_facts(ctx: Landing, leg: dict) -> dict:
     facts = {"leg": leg["leg"], "ledger": evidence_record(ctx.ledger), "git": evidence_record(ctx.git),
@@ -3067,7 +3486,7 @@ def build_facts(ctx: Landing, leg: dict) -> dict:
     errors += [str(call["error_code"]).splitlines()[0] for call in data["calls"] if call.get("error_code")]
     facts.update(sessions=sessions, totals={"calls": len(data["calls"]), "tokens": token_total(data["calls"])},
                  tests=tests, last_errors=errors, refreshed_at=data["refreshed_at"])
-    # Raw rows remain in the state for the checks; the appended facts carry the required measured projection.
+    # The raw ledger is staged as immutable evidence; these facts carry its measured projection.
     facts["ledger"] = {"status": "available", "detail": "", "refresh": data.get("refresh")}
     return facts
 
@@ -3076,12 +3495,14 @@ def build_facts(ctx: Landing, leg: dict) -> dict:
 #   id=oc-relay@append_evaluation_facts,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes one evaluation per landing: legacy appends full facts, format 2 retains its canonical evidence note, and format 3 stages a file and entry point before the leg summary.,
+#   comment=Commits typed evaluation progress and hashed evidence before any one-way leg summary; a missing raw artifact remains explicit and is never reconstructed from compact summaries during publication recovery.,
 # ]
-def append_evaluation_facts(store: SeriesStore, runtime: Runtime, leg: dict, payload: dict, result: dict) -> None:
+def append_evaluation_facts(store: RelayRun, runtime: Runtime, leg: dict, payload: dict, result: dict) -> None:
     pending = leg["evaluation_pending"]
     if pending.get("written"):
         return
+    if pending.get("evidence_error"):
+        raise RelayError(pending["evidence_error"])
     facts = copy.deepcopy(payload)
     facts.update(evaluation=pending["number"], checks=result["checks"])
     pending.update(facts=facts, result=result)
@@ -3103,29 +3524,44 @@ def append_evaluation_facts(store: SeriesStore, runtime: Runtime, leg: dict, pay
 #   id=oc-relay@start,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Validates and arms one locked series, registers its scratch for the receiving program's seal without gating on that write, then detaches its owner or runs it in the test foreground and prints the canonical stable_entry wait line with a runtime-specific background hint. A Conductor caller must still hold the series' program before the arm; a programless or non-Conductor caller arms unchanged.,
+#   comment=Requires relay migration before semantic publication, validates arming input, atomically creates the typed plan and first leg through RelayStore, registers immutable scratch evidence and starts the boot-witnessed owner.,
 # ]
 def start(args, *, runtime: Runtime | None = None) -> int:
-    require_program_hold(getattr(args, "program", None))
-    runtime = runtime or Runtime()
-    store = SeriesStore(args.series)
-    # Validation is read-only; the series lock serializes competing arms and resumes.
-    state = validate_start(args, runtime)
-    with store.locked() as lock:
-        require(store._load(lock) is None, "This series is already armed; use relay resume")
-        if args.foreground:
-            state["ownerPid"], state["ownerStart"] = os.getpid(), process_start(os.getpid())
-        store._save(lock, state)
+    with RelayRun(args.series) as store:
+        require_program_hold(getattr(args, "program", None))
+        runtime = runtime or Runtime()
+        state = validate_start(args, runtime)
+        h, leg = state["first_header"], state["legs"][0]
+        witness = RelayStore.current_owner_witness() if args.foreground else (None, None, None)
+        store.writer.create_series(
+            store.series, program_ap=state["program"], unit_ap=state["unit"],
+            series_num=state["n"], clause_ap=state["clause"], first_header=h,
+            standing_prompt_ap=state["standing_prompt"]["ap"],
+            standing_prompt_sha256=state["standing_prompt"]["sha256"],
+            worktree_path=state["options"]["worktree"], scratch_path=state["options"]["scratch"],
+            branch=(git_facts(state["options"]["worktree"], None).value or {}).get("branch"),
+            base_sha=state["base"], head_sha=state["head"], credited_head_sha=state["credited_head"],
+            record_format=state["record_format"], lump_with_ap=state["options"].get("lump_with"),
+            options=state["options"], cast=state["cast"], plan_series=state["plan"]["series"],
+            pieces=state["plan"]["pieces"], standing_lines=stored_standing(state["standing_lines"]),
+            piece_check=state["piece_check"], audit_sockets=state["audit_sockets"],
+            initial_git=state["initial_git"], acceptance_baseline=state["acceptance_baselines"],
+            acceptance_recordings=[acceptance_columns(item) for item in state["acceptance_recordings"]],
+            owner_pid=witness[0], owner_start=witness[1], owner_boot_id=witness[2],
+            initial_leg={"leg_num": 1, "socket_ap": leg["socket"], "header": h, "status": "prepared",
+                         "role": h["role"], "assigned_pieces": h["pieces"], "base_sha": state["base"] or ""})
         register_series_artifacts(state, runtime)
-        if not args.foreground:
-            state["ownerPid"], state["ownerStart"] = spawn_owner(store)
-            store._save(lock, state)
-    if args.foreground:
-        return owner(store, runtime=runtime)
+        _, first_note = runtime.read(leg["socket"])
+        instruction = handup_instruction(store.series, 1)
+        if instruction not in first_note:
+            runtime.append(leg["socket"], instruction)
+        if args.foreground:
+            return owner(store, runtime=runtime)
+        spawn_owner(store)
     import oc_doorbell
     bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ)).replace("3600000", "7200000")
-    print(f'Relay armed: {store.series}\n'
-          f'bash {stable_entry("scripts/oc.sh", origin=__file__)} relay wait --series "{store.series}" --max 6900\n'
+    print(f'Relay armed: {args.series}\n'
+          f'bash {stable_entry("scripts/oc.sh", origin=__file__)} relay wait --series "{args.series}" --max 6900\n'
           f'🛎️ Run that wait {bg}, then end your turn.',
           flush=True)
     return 0
@@ -3247,9 +3683,9 @@ def report_payload(state: dict, outcome: dict) -> dict:
 #   id=oc-relay@write_report,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes the decision-first report as record_kind report with unchanged semantic judgments; format 2 retains its note detail and format 3 stages report detail in a file before its small entry point and fingerprinted history summary.,
+#   comment=Renders the decision-first report only from committed typed relay facts; publishes immutable detail before its one-way Workflowy report and records the publication hash for recovery.,
 # ]
-def write_report(store: SeriesStore, runtime: Runtime, outcome: dict) -> str:
+def write_report(store: RelayRun, runtime: Runtime, outcome: dict) -> str:
     """Publish the gate and audit record, recovering an identical prior capture."""
     state = store.read()
     payload = report_payload(state, outcome)
@@ -3489,7 +3925,7 @@ def compact_report_summary(state: dict, outcome: dict, detail: dict, detail_hand
     return {"series_report": fields}
 
 
-def publish_compact_report(store: SeriesStore, runtime: Runtime, state: dict, outcome: dict,
+def publish_compact_report(store: RelayRun, runtime: Runtime, state: dict, outcome: dict,
                            payload: dict, title: str) -> str:
     """Publish complete backing detail before its decision-first summary, in the pinned format.
 
@@ -3519,6 +3955,10 @@ def publish_compact_report(store: SeriesStore, runtime: Runtime, state: dict, ou
             fenced_note({"relay_record": record}) + "```yaml\n" + record_yaml(detail) + "```\n")
     detail_handle = publish_evidence_item(runtime, home, f"🧾 Report evidence · S{state['n']}",
                                           record, body)
+    store.writer.update_series(
+        store.series, report_key=key, report_detail_ap=detail_handle,
+        report_artifact_path=artifact["file"] if artifact else None,
+        report_artifact_sha256=artifact["sha256"] if artifact else None)
     summary = compact_report_summary(projected, outcome, detail, detail_handle, key,
                                      artifact=artifact, payload=file_payload)
     note = "```yaml\n" + record_yaml(summary) + "```\n"
@@ -3577,7 +4017,7 @@ def evaluation_check_selection(runtime: Runtime, state: dict, leg: dict, number:
             "checks": checks, "issues": issues, "done_when": counts}
 
 
-def finish(store: SeriesStore, runtime: Runtime, reason: str, detail: str = "", code: int = 3,
+def finish(store: RelayRun, runtime: Runtime, reason: str, detail: str = "", code: int = 3,
            *, landing_stop: str | None = None) -> int:
     outcome = {"code": code, "reason": reason, "detail": detail}
     if landing_stop:
@@ -3585,25 +4025,26 @@ def finish(store: SeriesStore, runtime: Runtime, reason: str, detail: str = "", 
     state = store.read()
     pinned = state.get("prescreen_run") or {}
     facts = git_facts(state["options"]["worktree"], pinned.get("base") or state["base"], head=pinned.get("head"))
-    def ending(current):
-        current["series_git"] = facts.value if facts.status == "available" else None
-        if facts.status == "unknown":
-            current["flags"].append({"id": "git", "status": "unknown", "detail": facts.detail})
-            current["clean"] = False
-        if code == 3:
-            current.setdefault("stops", []).append({**outcome, "at": utc_now()})
-            current["clean"] = False
-        current["outcome"] = outcome
-        current["ended"] = utc_now()
-    store.update(ending)
+    store.writer.update_series(
+        store.series, series_git_diff_stat=(facts.value or {}).get("diff_stat"),
+        series_git_files=(facts.value or {}).get("files"), clean=bool(state["clean"] and code != 3 and facts.status != "unknown"))
+    if facts.status == "unknown":
+        record_flag(store, {"id": "git", "status": "unknown", "detail": facts.detail})
+    if code == 3 and state.get("outcome") != outcome:
+        store.writer.append_series_order(store.series, order_kind="stop", code=code, reason=reason,
+                                          detail=detail, landing_stop=landing_stop)
+    terminal_state = ("series_done" if code == 0 else "cancelled" if reason == "cancelled"
+                      else "step_up_wait" if reason == "step_up_wait" else "held" if landing_stop == "held" else "stopped")
+    if state.get("outcome") != outcome:
+        store.writer.finish_series(store.series, state=terminal_state, outcome_code=code,
+                                   outcome_reason=reason, outcome_detail=detail, outcome_landing_stop=landing_stop)
     try:
         handle = write_report(store, runtime, outcome)
         complete_report_links(store, runtime, handle)
-        store.update(lambda current: current.update(report=handle))
+        store.writer.update_series(store.series, report_ap=handle, report_error=None)
     except Exception as exc:
         # Preserve the intended exit, and the write failure, for a later re-attach.
-        store.update(lambda current: current.update(report_error=f"Series report capture failed: {exc}"))
-    store.update(lambda current: current.update(ownerPid=None, ownerStart=None))
+        store.writer.update_series(store.series, report_error=f"Series report capture failed: {exc}")
     print_report_head(store.read())
     return code
 
@@ -3611,58 +4052,46 @@ def finish(store: SeriesStore, runtime: Runtime, reason: str, detail: str = "", 
 AUDIT_TOKENS = ("‹relay:base›", "‹relay:head›", "‹relay:prescreen›")
 
 
-def findings_complete(note: str) -> bool:
-    rows = list(heading_rows(note))
-    starts = {name.casefold(): line for line, level, name in rows if level == 2 and name.casefold() in ("findings", "coverage")}
-    return {"findings", "coverage"} <= starts.keys() and not any(
-        line > min(starts.values()) and re.match(r"^(?:⚖️\s+)?PARTIAL\b", name, re.I) for line, _, name in rows)
+def record_flag(store, flag):
+    """One typed journal entry; report mirrors never become another authority."""
+    if flag not in store.read()["flags"]:
+        store.writer.append_series_order(
+            store.series, order_kind="flag", flag_id=flag["id"], leg_num=flag.get("leg"),
+            status=flag["status"], reason=flag.get("reason"), detail=flag.get("detail", ""),
+            data=measurement_summary(flag.get("data")), step_up=flag.get("step_up"))
+    store.writer.update_series(store.series, clean=False)
 
 
-# @beacon[
-#   id=oc-relay@verdict_title,
-#   slice_labels=opc-relay-series,
-#   kind=ast,
-#   comment=Scrape GO or AMEND and conf: high|med|low from the adjudicator verdict Workflowy node title.,
-# ]
-def verdict_title(name: str) -> dict | None:
-    """Read only GO or AMEND and its confidence, never the findings or the bar."""
-    match = re.search(r"⚖️\s+(GO|AMEND)\b.*?\bconf:\s*(high|med|low)\b", name)
-    return {"verdict": match[1], "confidence": match[2]} if match else None
+def save_audit_progress(store, progress):
+    """Persist the split audit's named slot and first-input transitions, never its prose verdict."""
+    values = {"audit_complete": bool(progress.get("complete")),
+              "audit_partial_role": progress.get("partial"), "audit_slots_filled": bool(progress.get("slots_filled"))}
+    for role, slot in (progress.get("slots") or {}).items():
+        values[f"audit_{role}_slot_after"] = slot["after"]
+        values[f"audit_{role}_slot_done"] = slot["done"]
+    store.writer.update_series_audit(store.series, **values)
+    state = store.read()
+    for role in ("finder", "adjudicator"):
+        if role not in progress:
+            continue
+        run = progress[role]
+        audit_id = run.get("id") or role
+        if role not in state["audit_progress"]:
+            store.writer.open_audit(store.series, audit_id=audit_id, role=role,
+                                    socket_ap=state["audit_sockets"][role],
+                                    started_at=epoch(run.get("start")) or time.time())
+        first, last = run.get("first_input") or {}, run.get("last_wait") or {}
+        store.writer.update_audit_slot(
+            store.series, audit_id, slot_phase=run["phase"], slot_filled=bool(progress.get("slots_filled")),
+            session_id=run.get("session"),
+            agent=run.get("agent"), unknown_since=run.get("unknown_since"),
+            last_wait_code=last.get("code"), last_wait_text=last.get("text"),
+            first_input_session=first.get("session"), first_input_answer=first.get("answer"),
+            first_input_witness=first.get("witness"), first_input_retained=first.get("retained"),
+            first_input_at=epoch(first.get("at")), detail=run.get("detail"), finished_at=epoch(run.get("end")))
 
 
-# @beacon[
-#   id=oc-relay@work_order_count,
-#   slice_labels=opc-relay-series,
-#   kind=ast,
-#   comment=Count WorkOrder child nodes, numbered Markdown lines, or structured headings under the adjudicator verdict node without judging items.,
-# ]
-def work_order_count(runtime: Runtime, verdict: str) -> int | str:
-    """Count direct item nodes, or explicit Markdown item rows, without judging."""
-    try:
-        orders = [child for child in runtime.children(verdict) if re.search(r"\bWorkOrder\b", child["name"], re.I)]
-        count = 0
-        for order in orders:
-            children = runtime.children(order["uuid"])
-            if children:
-                count += len(children)
-                continue
-            _, note = runtime.read(order["uuid"])
-            numbered = re.findall(r"(?m)^\d+[.)]\s+\S", note)
-            if numbered:
-                count += len(numbered)
-            else:
-                items = [level for _, level, title in heading_rows(note)
-                         if re.match(r"(?:[A-Z]+[-.]?\d+|\d+[.)]?)\b", title)]
-                if items:
-                    count += items.count(min(items))
-                elif note.strip():
-                    return "unknown"
-        return count
-    except Exception:
-        return "unknown"
-
-
-def fill_audit_slots(store: SeriesStore, runtime: Runtime) -> int | None:
+def fill_audit_slots(store: RelayRun, runtime: Runtime) -> int | None:
     state = store.read()
     progress = state["audit_progress"]
     if progress.get("slots_filled"):
@@ -3671,11 +4100,8 @@ def fill_audit_slots(store: SeriesStore, runtime: Runtime) -> int | None:
         try:
             return runtime.read(handle)[1]
         except Exception as exc:
-            def unknown(current):
-                current["flags"].append({"id": "audit_slots", "status": "unknown",
-                                        "detail": f"The audit slot note could not be read: {exc}"})
-                current["clean"] = False
-            store.update(unknown)
+            record_flag(store, {"id": "audit_slots", "status": "unknown",
+                                "detail": f"The audit slot note could not be read: {exc}"})
             raise
     replacements = dict(zip(AUDIT_TOKENS, (state["prescreen_run"]["base"] or "unknown",
                                          state["prescreen_run"]["head"] or "unknown", state["prescreen"])))
@@ -3692,7 +4118,7 @@ def fill_audit_slots(store: SeriesStore, runtime: Runtime) -> int | None:
                 after = after.replace(token, value)
             slots[role] = {"handle": handle, "after": after, "done": False}
         progress["slots"] = slots
-        store.update(lambda current: current.update(audit_progress=progress))
+        save_audit_progress(store, progress)
     for role, slot in progress["slots"].items():
         if slot["done"]:
             continue
@@ -3705,22 +4131,19 @@ def fill_audit_slots(store: SeriesStore, runtime: Runtime) -> int | None:
             try:
                 matched = runtime.replace_slots(slot["handle"], replacements)
             except Exception as exc:
-                def unknown(current):
-                    current["flags"].append({"id": "audit_slots", "status": "unknown",
-                                            "detail": f"The audit token edit acknowledgement could not be read: {exc}"})
-                    current["clean"] = False
-                store.update(unknown)
+                record_flag(store, {"id": "audit_slots", "status": "unknown",
+                                    "detail": f"The audit token edit acknowledgement could not be read: {exc}"})
                 raise
             if matched is False:
                 return finish(store, runtime, "check_failed: audit_slots", f"The {role} socket lost an audit slot token")
         slot["done"] = True
-        store.update(lambda current: current.update(audit_progress=progress))
+        save_audit_progress(store, progress)
     progress["slots_filled"] = True
-    store.update(lambda current: current.update(audit_progress=progress))
+    save_audit_progress(store, progress)
     return None
 
 
-def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
+def wait_auditor(store: RelayRun, runtime: Runtime, role: str) -> int | None:
     """The existing start and wait adapters, with row W only and no new deadline; a session found for a starting
     or refused run is finished and adopted only through the first-input owner (classify_found_start), else
     retained with one crashed stop, and a start that fails after its session existed is that session's recovery,
@@ -3738,7 +4161,7 @@ def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
                 mapped = wait_mapping(5, text=found.detail, now=time.time(), unknown_since=run.get("unknown_since"),
                                       unknown_minutes=state["options"]["unknown_minutes"])
                 run["unknown_since"] = (mapped.data or {}).get("unknown_since", run.get("unknown_since"))
-                store.update(lambda current: current.update(audit_progress=progress))
+                save_audit_progress(store, progress)
                 if mapped.status == "stop":
                     return finish(store, runtime, mapped.reason, mapped.detail)
                 time.sleep(1)
@@ -3752,7 +4175,7 @@ def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
                     run["session"] = found.value
                 else:
                     run["phase"] = "starting"
-                    store.update(lambda current: current.update(audit_progress=progress))
+                    save_audit_progress(store, progress)
                     return finish(store, runtime, "crashed",
                                   first_input_stop_detail(found.value, state["audit_sockets"][role], role,
                                                           run.get("agent"), verdict["answer"],
@@ -3762,14 +4185,23 @@ def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
                 run["phase"] = "prepared"
         if not run["session"]:
             # Read the cast at this start's intent, just as the leg owner does.
-            def claim(current):
-                if current["cancel_requested"]:
-                    return
-                run.update(phase="starting", agent=current["cast"][role], start=utc_now())
-                current["audit_progress"] = copy.deepcopy(progress)
-            state = store.update(claim)
+            state = store.read()
             if state["cancel_requested"]:
                 return finish(store, runtime, "cancelled", "No further auditor was started")
+            run.update(phase="starting", agent=state["cast"][role], start=utc_now())
+            save_audit_progress(store, progress)
+            instruction = (f"\n## Relay structured return\n\nSubmit completion through the launcher, not a title or "
+                           f"parseable prose line. Audit id: {run.get('id') or role}.\n"
+                           f"bash {stable_entry('scripts/oc.sh', origin=__file__)} relay audit "
+                           + (f"finder-complete --series \"{store.series}\" --audit-id {run.get('id') or role} --json"
+                              if role == "finder" else
+                              f"verdict --series \"{store.series}\" --audit-id {run.get('id') or role} "
+                              "--verdict GO --confidence high "
+                              "[--work-order-json /absolute/file.json] --json") + "\n"
+                           "Use the actual verdict (GO, AMEND or NO-GO), confidence and typed Work Order items.\n")
+            _, live = runtime.read(state["audit_sockets"][role])
+            if instruction not in live:
+                runtime.append(state["audit_sockets"][role], instruction)
             try:
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
@@ -3791,7 +4223,7 @@ def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
                                               unknown_since=run.get("unknown_since"),
                                               unknown_minutes=state["options"]["unknown_minutes"])
                         run["unknown_since"] = (mapped.data or {}).get("unknown_since", run.get("unknown_since"))
-                        store.update(lambda current: current.update(audit_progress=progress))
+                        save_audit_progress(store, progress)
                         if mapped.status == "stop":
                             return finish(store, runtime, mapped.reason, mapped.detail)
                         time.sleep(1)
@@ -3807,17 +4239,17 @@ def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
                         adopted = True
                         break
                     run["phase"] = "starting"
-                    store.update(lambda current: current.update(audit_progress=progress))
+                    save_audit_progress(store, progress)
                     return finish(store, runtime, "crashed",
                                   first_input_stop_detail(found.value, state["audit_sockets"][role], role,
                                                           run.get("agent"), verdict["answer"],
                                                           verdict["witness"]))
                 if not adopted:
                     run["phase"] = "refused"
-                    store.update(lambda current: current.update(audit_progress=progress))
+                    save_audit_progress(store, progress)
                     return finish(store, runtime, "start_refused", run["detail"])
             run["phase"] = "running"
-            store.update(lambda current: current.update(audit_progress=progress))
+            save_audit_progress(store, progress)
         code, text = runtime.wait_leg(run["session"])
         mapped = wait_mapping(code, text=text, now=time.time(), unknown_since=run.get("unknown_since"),
                               unknown_minutes=state["options"]["unknown_minutes"])
@@ -3825,7 +4257,7 @@ def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
         run["last_wait"] = {"code": code, "text": text, "check": mapped.record()}
         if code == 0:
             run.update(phase="done", end=utc_now())
-        store.update(lambda current: current.update(audit_progress=progress))
+        save_audit_progress(store, progress)
         if mapped.status == "stop":
             return finish(store, runtime, mapped.reason, mapped.detail)
         if code == 0:
@@ -3836,47 +4268,29 @@ def wait_auditor(store: SeriesStore, runtime: Runtime, role: str) -> int | None:
 #   id=oc-relay@run_audit_pair,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Runs the native split pair only after complete Findings and Coverage marks failed reads unknown and reads the verdict title without judging.,
+#   comment=Runs the existing split pair from committed finder completion, audit verdict and typed Work Order rows; missing submissions stay partial, with no title, heading or numbered-prose fallback.,
 # ]
-def run_audit_pair(store: SeriesStore, runtime: Runtime) -> int | None:
+def run_audit_pair(store: RelayRun, runtime: Runtime) -> int | None:
     """Continue each recorded stage; incomplete or unreadable findings never advance."""
     if (terminal := fill_audit_slots(store, runtime)) is not None:
         return terminal
     if (terminal := wait_auditor(store, runtime, "finder")) is not None:
         return terminal
     state = store.read()
-    try:
-        _, note = runtime.read(state["audit_sockets"]["finder"])
-    except Exception as exc:
-        store.update(lambda current: current["flags"].append(
-            {"id": "audit", "status": "unknown", "detail": f"The findings note could not be read: {exc}"}))
-        note = ""
-    if not findings_complete(note):
-        store.update(lambda current: current["audit_progress"].update(partial="finder"))
-        return finish(store, runtime, "check_failed: audit_partial", "The finder has not left complete Findings and Coverage")
+    if state["audit_progress"].get("finder", {}).get("finder_state") != "complete":
+        store.writer.update_series_audit(store.series, audit_partial_role="finder")
+        return finish(store, runtime, "check_failed: audit_partial", "The finder has not committed finder-complete")
     if (terminal := wait_auditor(store, runtime, "adjudicator")) is not None:
         return terminal
     state = store.read()
-    try:
-        candidates = [(child, verdict_title(child["name"])) for child in runtime.children(state["options"]["audit"])]
-    except Exception as exc:
-        store.update(lambda current: current["flags"].append(
-            {"id": "audit", "status": "unknown", "detail": f"The verdict titles could not be read: {exc}"}))
-        candidates = []
-    parsed = next(((child, title) for child, title in reversed(candidates) if title), None)
-    if parsed is None:
-        store.update(lambda current: current["audit_progress"].update(partial="adjudicator"))
-        return finish(store, runtime, "check_failed: audit_partial", "No complete GO or AMEND verdict title is present")
-    child, title = parsed
-    count = work_order_count(runtime, child["uuid"])
-    def audited(current):
-        current["audit"] = {**title, "work_order_items": count, "socket": child["uuid"]}
-        current["audit_progress"]["complete"] = True
-        current["audit_progress"].pop("partial", None)
-        if count == "unknown":
-            current["flags"].append({"id": "audit", "status": "unknown", "detail": "The WorkOrder item count could not be read"})
-            current["clean"] = False
-    store.update(audited)
+    verdict = state["audit_progress"].get("adjudicator") or {}
+    if not verdict.get("verdict"):
+        store.writer.update_series_audit(store.series, audit_partial_role="adjudicator")
+        return finish(store, runtime, "check_failed: audit_partial", "No committed audit verdict is present")
+    store.writer.update_series_audit(
+        store.series, audit_status=verdict["verdict"], audit_confidence=verdict["confidence"],
+        audit_verdict_socket_ap=verdict.get("verdict_ap") or state["audit_sockets"]["adjudicator"],
+        audit_work_order_count=len(verdict["work_order_items"]), audit_complete=True, audit_partial_role=None)
     return None
 
 
@@ -3899,50 +4313,51 @@ def series_clean(state: dict, screen: dict) -> bool:
 #   id=oc-relay@complete_report_links,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Completes a deferred audit with one Superseded by line or settles a lumped first series through its own state and lock only.,
+#   comment=Completes deferred and lumped report mirrors through typed audit coverage columns and one exact Superseded by line; no legacy state is read or written.,
 # ]
-def complete_report_links(store: SeriesStore, runtime: Runtime, report: str) -> None:
+def complete_report_links(store: RelayRun, runtime: Runtime, report: str) -> None:
     """The only edits to prior evidence are the contract's two completion writes."""
     state = store.read()
     deferred = state.get("deferred_audit")
-    if deferred and not deferred.get("superseded_by") and state["audit"]["verdict"] in ("GO", "AMEND"):
+    if deferred and not deferred.get("superseded_by") and state["audit"]["verdict"] in ("GO", "AMEND", "NO-GO"):
         earlier = deferred["report"]
         line = f"Superseded by {report}"
         _, note = runtime.read(earlier)
         if line not in note.splitlines():
             runtime.append(earlier, line)
-        store.update(lambda current: current["deferred_audit"].update(superseded_by=report))
-    if state["options"].get("lump_with") and state["audit"]["verdict"] in ("GO", "AMEND"):
-        prior = SeriesStore(state["options"]["lump_with"])
-        def covered(current):
-            current["audit"] = {**copy.deepcopy(state["audit"]),
-                                "covered_by": {"series": state["series"], "report": report}}
-        prior.update(covered)
+        store.writer.update_series_audit(store.series, audit_superseded_by_ap=report)
+    if state["options"].get("lump_with") and state["audit"]["verdict"] in ("GO", "AMEND", "NO-GO"):
+        prior = state["options"]["lump_with"]
+        store.writer.update_series_audit(
+            prior, audit_status=state["audit"]["verdict"], audit_confidence=state["audit"].get("confidence"),
+            audit_verdict_socket_ap=state["audit"].get("socket"),
+            audit_work_order_count=state["audit"].get("work_order_items"),
+            audit_covered_by_series_ap=state["series"], audit_covered_by_report_ap=report)
 
 
-def interim_report(store: SeriesStore, runtime: Runtime) -> None:
+def interim_report(store: RelayRun, runtime: Runtime) -> None:
     state = store.read()
     if not state.get("interim_return"):
-        outcome = {"code": 0, "reason": "audit_running", "detail": "The clean series audit is running"}
-        store.update(lambda current: current.update(
-            audit={"verdict": "running"}, interim_return={"outcome": outcome, "report": None, "consumed": False}))
+        store.writer.update_series_audit(store.series, audit_status="running")
+        store.writer.update_series(store.series, state="audit_running")
+        store.writer.set_interim_return(store.series, reason="audit_running")
     state = store.read()
     if not state["interim_return"]["report"]:
         handle = write_report(store, runtime, state["interim_return"]["outcome"])
-        store.update(lambda current: current["interim_return"].update(report=handle))
+        store.writer.set_interim_return(store.series, reason="audit_running", report_ap=handle,
+                                        consumed=state["interim_return"]["consumed"])
 
 
 # @beacon[
 #   id=oc-relay@close_series,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Journals the pre-screen and audit route including clean deferral combined records the once-only interim return and audited cap completion; a compact close journals its pending pre-screen run id before building it.,
+#   comment=Continues the existing close using typed pending-run and audit columns, immutable pre-screen artifacts, clean deferral and CAS-consumed interim returns; no state-file journal remains.,
 # ]
-def close_series(store: SeriesStore, runtime: Runtime, *, reason="series_done", detail="The series reached its end", code=0) -> int:
+def close_series(store: RelayRun, runtime: Runtime, *, reason="series_done", detail="The series reached its end", code=0) -> int:
     state = store.read()
     if not state.get("closing"):
-        store.update(lambda current: current.update(closing={"reason": reason, "detail": detail, "code": code},
-                                                    audit_progress={}))
+        store.writer.begin_close(store.series, code=code, reason=reason, detail=detail)
     state = store.read()
     if not state.get("prescreen_run"):
         # A compact close journals its pending pre-screen run id before
@@ -3951,18 +4366,21 @@ def close_series(store: SeriesStore, runtime: Runtime, *, reason="series_done", 
         run_id = None
         if record_format_of(state) in (2, 3):
             run_id = (state.get("prescreen_pending_run") or {}).get("run_id") or uuid.uuid4().hex[:12]
-            store.update(lambda current: current.update(
-                prescreen_pending_run={"run_id": run_id, "at": utc_now()}))
+            store.writer.set_prescreen_pending(store.series, run_id=run_id)
             state = store.read()
         result = build_prescreen(state, runtime, records=report_records(state),
                                  base=report_records(state)[0]["base"], run_id=run_id)
-        store.update(lambda current: current.update(prescreen_run=result, prescreen=result["handle"],
-                                                    clean=series_clean(current, result),
-                                                    prescreen_pending_run=None))
+        manifest = prescreen_manifest_path(state, run_id) if run_id else None
+        store.writer.record_prescreen(
+            store.series, prescreen_ap=result["handle"], open_handle=result.get("open_handle"),
+            base_sha=result.get("base"), head_sha=result.get("head"),
+            artifact_path=str(manifest) if manifest else None,
+            artifact_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest() if manifest and manifest.exists() else None,
+            summary=measurement_summary(result), clean=series_clean(store.read(), result))
     state = store.read()
     if (state["options"].get("lump") == "first" and state["clean"]
             and not state["options"].get("audit_deferred")):
-        store.update(lambda current: current.update(audit={"verdict": "deferred"}))
+        store.writer.update_series_audit(store.series, audit_status="deferred")
         closing = state["closing"]
         return finish(store, runtime, closing["reason"], closing["detail"], closing["code"])
     if (state["options"].get("overlap") and state["clean"] and state["options"].get("audit")
@@ -3987,14 +4405,154 @@ def print_report_head(state: dict) -> None:
             print(state["report_error"], flush=True)
 
 
-def save_leg(store: SeriesStore, leg: dict, **fields) -> dict:
-    def edit(state):
-        state["legs"][-1] = copy.deepcopy(leg)
-        state.update(fields)
-    return store.update(edit)
+def stored_standing(lines):
+    return [{"line_id": sid, **item} for sid, item in lines.items()]
 
 
-def back_stop(store: SeriesStore, runtime: Runtime, result: dict, detail: str) -> int:
+def acceptance_columns(item):
+    """Translate the existing report-shaped recording to the typed acceptance writer."""
+    landing = item.get("after_landing") or (None, None)
+    paths = item.get("paths") or []
+    return {"kind": item["kind"], "head_sha": item.get("head"), "ruling_ap": item.get("ruling"),
+            "after_leg_num": landing[0], "after_evaluation_num": landing[1],
+            "paths": [p["path"] for p in paths],
+            "before": {p["path"]: {"sha256": p["old_sha256"]} for p in paths if p.get("old_sha256")},
+            "after": {p["path"]: {"sha256": p["new_sha256"], "commit": item.get("head")}
+                      for p in paths if p.get("new_sha256")}}
+
+
+def measurement_summary(value):
+    """Keep typed measurement metadata in SQLite; channel text and transcripts stay in immutable files."""
+    if isinstance(value, list):
+        return [measurement_summary(item) for item in value]
+    if isinstance(value, dict):
+        return {key: measurement_summary(item) for key, item in value.items()
+                if key not in ("stdout", "stderr", "transcript", "tools", "source_diff", "diff")
+                and not (key == "calls" and isinstance(item, list))}
+    return value
+
+
+def save_evaluation(store, leg, evaluation, *, completed=False):
+    """Journal one typed evaluation; retain its complete measured body on disk before storing its hash."""
+    if evaluation.get("evidence_error"):
+        store.writer.upsert_evaluation(
+            store.series, leg["leg"], evaluation["number"],
+            status="abandoned" if evaluation.get("abandoned") else "completed" if completed else "pending",
+            abandoned=bool(evaluation.get("abandoned")), credited=bool(evaluation.get("credited")))
+        return
+    facts = evaluation.get("gathered") or evaluation.get("facts") or {}
+    git = evaluation.get("git") or facts.get("git") or {}
+    ledger = evaluation.get("ledger") or facts.get("ledger") or {}
+    receipts = facts.get("receipts") or {}
+    result = evaluation.get("result") or {}
+    totals = facts.get("totals") or {}
+    pointer = evaluation.get("evidence") or {}
+    artifact = None
+    if evaluation.get("file_payload"):
+        payload = evaluation["file_payload"]
+        artifact = stage_record_artifact(
+            store, store.read(), f"evidence/evaluation/leg-{leg['leg']}-evaluation-{evaluation['number']}.json", payload)
+    elif facts or ledger.get("value") is not None:
+        body = {"facts": facts, "ledger": ledger}
+        digest = hashlib.sha256(file_records.canonical_json(body)).hexdigest()
+        artifact = stage_record_artifact(
+            store, store.read(), f"evidence/observations/leg-{leg['leg']}-evaluation-{evaluation['number']}-{digest}.json", body)
+    git_value = git.get("value") or {}
+    selected = (file_records.file_locator(pointer.get("handle"), pointer.get("key"), artifact,
+                                         payload if evaluation.get("file_payload") else body, ["facts"])
+                if artifact else {})
+    store.writer.upsert_evaluation(
+        store.series, leg["leg"], evaluation["number"],
+        status="abandoned" if evaluation.get("abandoned") else "completed" if completed else "pending",
+        running_command=evaluation.get("running_command"), checks=measurement_summary(evaluation.get("checks") or result.get("checks") or []),
+        ledger_status=ledger.get("status"), ledger_detail=ledger.get("detail"),
+        ledger_path=artifact["file"] if artifact else None, ledger_sha256=artifact["sha256"] if artifact else None,
+        git_status=git.get("status"), git_detail=git.get("detail"), git_base_sha=git_value.get("base"),
+        git_head_sha=git_value.get("head"), git_summary=measurement_summary(git.get("value")),
+        git_integrity=measurement_summary(git_value.get("integrity")),
+        receipts_status=receipts.get("status"), receipts_detail=receipts.get("detail"),
+        facts_refreshed_at=facts.get("refreshed_at"), facts_sessions=facts.get("sessions"),
+        facts_calls=totals.get("calls"), facts_tokens=totals.get("tokens"),
+        facts_tests=measurement_summary(facts.get("tests")), facts_last_errors=facts.get("last_errors"),
+        facts_claims=measurement_summary(facts.get("claims")), facts_done_when_items=facts.get("done_when_items"),
+        result_action=result.get("action"), result_reason=result.get("reason"), result_detail=result.get("detail"),
+        result_complete=bool(result.get("complete")), result_causes=measurement_summary(result.get("causes") or []),
+        result_flags=measurement_summary(result.get("flags") or []), addendum=evaluation.get("addendum"),
+        raw_addendum=evaluation.get("raw_addendum"), pub_key=pointer.get("key"),
+        evidence_handle=pointer.get("handle"), evidence_file=artifact["file"] if artifact else None,
+        evidence_json_path=["facts"] if artifact else None, evidence_bytes=selected.get("bytes"),
+        evidence_sha256=selected.get("sha256"),
+        summary_written=bool(evaluation.get("written")), credited=bool(evaluation.get("credited")),
+        abandoned=bool(evaluation.get("abandoned")))
+
+
+# @beacon[
+#   id=oc-relay@save_leg,
+#   slice_labels=opc-relay-series,opc-engine,
+#   kind=ast,
+#   comment=Persists the existing leg owner's typed start, BACK, witness, attempt and evaluation fields through named RelayStore methods; raw evidence is staged and hashed on disk rather than copied into SQLite.,
+# ]
+def save_leg(store: RelayRun, leg: dict, **fields) -> dict:
+    """Persist a leg transition, not a mutable series snapshot or arbitrary callback."""
+    wait = leg.get("last_wait") or {}
+    stall = leg.get("stall") or {}
+    first = leg.get("first_input") or {}
+    back_state = leg.get("back") or {}
+    git = leg.get("git") or {}
+    facts = leg.get("facts") or {}
+    totals = facts.get("totals") or {}
+    kwargs = {"status": leg["phase"], "session_id": leg.get("session"), "own_sessions": leg.get("own_sessions") or [],
+              "head_sha": git.get("head"), "ended_at": epoch(leg.get("end")), "agent": leg.get("agent") or "",
+              "agent_list": leg.get("agent_list") or [], "agent_index": leg.get("agent_index", 0),
+              "start_error": leg.get("start_error"), "unknown_since": leg.get("unknown_since"),
+              "last_wait_code": wait.get("code"), "last_wait_text": wait.get("text"),
+              "stall_status": stall.get("status"), "stall_detail": stall.get("detail"), "stall_value": stall.get("value"),
+              "first_input_session": first.get("session"), "first_input_answer": first.get("answer"),
+              "first_input_witness": first.get("witness"), "first_input_retained": first.get("retained"),
+              "first_input_at": epoch(first.get("at")), "back_check": back_state.get("check"),
+              "back_reason": back_state.get("reason"), "back_message": back_state.get("message"),
+              "back_phase": back_state.get("phase"), "back_scope": back_state.get("scope"),
+              "back_counts": leg.get("back_counts") or {}, "landing_override": leg.get("landing"),
+              "landing_stop": leg.get("landing_stop"), "raw_addendum": leg.get("raw_addendum"),
+              "checks": measurement_summary(leg.get("checks") or []), "observation_flags": leg.get("observation_flags") or [],
+              "switches": leg.get("switches") or [], "git_diff_stat": git.get("diff_stat"),
+              "git_files": git.get("files"), "git_acceptance": git.get("acceptance"),
+              "facts_refreshed_at": facts.get("refreshed_at"), "facts_sessions": facts.get("sessions"),
+              "facts_calls": totals.get("calls"), "facts_tokens": totals.get("tokens"),
+              "facts_tests": measurement_summary(facts.get("tests")), "facts_last_errors": facts.get("last_errors")}
+    for key in ("credited", "has_series_result", "resumed_after", "destructive_ruling"):
+        if key in leg:
+            kwargs[key] = leg[key]
+    if leg.get("start"):
+        kwargs["started_at"] = epoch(leg["start"])
+    store.writer.update_leg(store.series, leg["leg"], **kwargs)
+    for number, attempt in enumerate(leg.get("attempts") or [], 1):
+        if attempt.get("status") == "imported":
+            continue
+        store.writer.record_leg_attempt(
+            store.series, leg["leg"], attempt_num=number, agent=attempt["agent"],
+            session_id=attempt.get("session"), status=attempt.get("status", "running"),
+            started_at=epoch(attempt.get("start")) or epoch(leg.get("start")),
+            ended_at=epoch(attempt.get("end")), detail=attempt.get("detail") or attempt.get("start_error"),
+            exit_code=plain_code(attempt.get("exit_code")))
+    pending = leg.get("evaluation_pending")
+    for evaluation in (leg.get("evaluations") or [])[-1:]:
+        if pending is None or pending["number"] != evaluation["number"]:
+            # Its complete body and typed result were journaled before publication.
+            # Finishing or abandoning it never restages raw evidence from a summary.
+            store.writer.upsert_evaluation(
+                store.series, leg["leg"], evaluation["number"],
+                status="abandoned" if evaluation.get("abandoned") else "completed",
+                credited=bool(evaluation.get("credited")), abandoned=bool(evaluation.get("abandoned")))
+    if pending is not None:
+        save_evaluation(store, leg, pending, completed=any(
+            item["number"] == pending["number"] for item in leg.get("evaluations") or []))
+    if "series_result" in fields:
+        store.writer.update_series(store.series, series_result=fields["series_result"])
+    return store.read()
+
+
+def back_stop(store: RelayRun, runtime: Runtime, result: dict, detail: str) -> int:
     row = {**result["checks"][-1], "detail": detail}
     return finish(store, runtime, result["reason"], cause_lines([*result["causes"], row]), landing_stop="back")
 
@@ -4005,7 +4563,7 @@ def back_stop(store: SeriesStore, runtime: Runtime, result: dict, detail: str) -
 #   kind=ast,
 #   comment=Prepares one BACK for the same seat, or stops on a repeated failure with the preceding held causes.,
 # ]
-def send_back(store: SeriesStore, runtime: Runtime, leg: dict, result: dict) -> int | None:
+def send_back(store: RelayRun, runtime: Runtime, leg: dict, result: dict) -> int | None:
     """Journal the same-seat repair once per row, without crediting its landing."""
     check = result["checks"][-1]["id"]
     counts = leg.setdefault("back_counts", {})
@@ -4023,7 +4581,7 @@ def send_back(store: SeriesStore, runtime: Runtime, leg: dict, result: dict) -> 
     return None
 
 
-def observe_back(store: SeriesStore, runtime: Runtime, leg: dict, options: dict) -> tuple[dict, int | None]:
+def observe_back(store: RelayRun, runtime: Runtime, leg: dict, options: dict) -> tuple[dict, int | None]:
     request = leg["back"]
     if request["scope"] is not None:
         code, text = runtime.wait_back(leg["session"], request["scope"])
@@ -4065,9 +4623,9 @@ def leg_agents(cast: dict, role: str) -> list[str]:
 #   id=oc-relay@start_with_fallback,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Walks the armed list for the leg's own seat and diverts a step-up only after its list is exhausted; a start that fails after its session existed is that session's recovery — finished and adopted through the first-input owner, retained with one crashed stop, or observed in place while the outcome is unknown — never the next agent's start; a session this leg had before is effective absence, decided before the outcome, so an unknown start with an old session on the socket stays unknown instead of reading as refused.,
+#   comment=Journals typed start attempts while walking only the leg's armed fallback list; an existing session is adopted through full first-input proof or retained as unknown or crashed, and a prior attempt never proves a new start refused.,
 # ]
-def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int | None:
+def start_with_fallback(store: RelayRun, runtime: Runtime, leg: dict) -> int | None:
     """Step-down and step-up legs each try their own ordered list. A start that fails after its session existed
     is that session's recovery, not the next agent's start: the created session is finished and adopted through
     the first-input owner, retained with one crashed stop, or — while the outcome is unknown — observed in place
@@ -4088,24 +4646,19 @@ def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int 
                 return None
             save_leg(store, leg)
             return finish(store, runtime, "start_refused", leg.get("start_error", "The armed agent list is exhausted"))
-        def claim(current):
-            if current["cancel_requested"]:
-                return
-            if leg_agents(current["cast"], role) != agents:
-                return
-            leg.update(phase="starting", agent=agents[index], start=leg["start"] or utc_now())
-            attempts = leg.setdefault("attempts", [])
-            if attempts:
-                previous = attempts[-1]
-                leg.setdefault("switches", []).append({"from": previous["agent"], "to": agents[index],
-                    "reason": previous.get("status"), "detail": previous.get("detail", "")})
-            attempts.append({"agent": agents[index], "session": None, "start": utc_now(), "status": "starting"})
-            current["legs"][-1] = copy.deepcopy(leg)
-        current = store.update(claim)
+        current = store.read()
         if current["cancel_requested"]:
             return finish(store, runtime, "cancelled", "No further leg was started")
         if leg_agents(current["cast"], role) != agents:
             continue
+        leg.update(phase="starting", agent=agents[index], start=leg["start"] or utc_now())
+        attempts = leg.setdefault("attempts", [])
+        if attempts:
+            previous = attempts[-1]
+            leg.setdefault("switches", []).append({"from": previous["agent"], "to": agents[index],
+                "reason": previous.get("status"), "detail": previous.get("detail", "")})
+        attempts.append({"agent": agents[index], "session": None, "start": utc_now(), "status": "starting"})
+        save_leg(store, leg)
         output = io.StringIO()
         try:
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
@@ -4173,17 +4726,16 @@ def start_with_fallback(store: SeriesStore, runtime: Runtime, leg: dict) -> int 
 #   id=oc-relay@defer_step_up,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Keeps exhausted step-up attempts without charging a leg or cap slot and diverts independent work before step_up_wait.,
+#   comment=Archives the typed unstarted step-up leg and its attempts atomically through RelayStore, preserving its socket without charging a cap slot before independent work or step_up_wait.,
 # ]
-def defer_step_up(store: SeriesStore, leg: dict) -> None:
+def defer_step_up(store: RelayRun, leg: dict) -> None:
     """Keep the exhausted list as evidence without counting an unstarted leg."""
     leg["phase"] = "step_up_deferred"
-    def deferred(state):
-        state.setdefault("unstarted_step_ups", []).append(copy.deepcopy(leg))
-        state["step_up_unavailable"] = {
-            "agents": leg["agent_list"], "detail": leg.get("start_error", "No step-up seat is armed")}
-        state["legs"].pop()
-    store.update(deferred)
+    save_leg(store, leg)
+    store.writer.defer_or_archive_leg(
+        store.series, leg["leg"], disposition="step_up_deferred",
+        step_up_unavailable={"agents": leg["agent_list"],
+                             "detail": leg.get("start_error") or "No step-up seat is armed"})
 
 
 def select_next_run(state: dict) -> dict | None:
@@ -4213,9 +4765,9 @@ def select_next_run(state: dict) -> dict | None:
 #   id=oc-relay@prepare_next,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Closes on the done set or cap, otherwise prepares the selected run as record_kind socket with its ruling and repair evidence.,
+#   comment=Selects only active plan rows, closes on the done set or existing cap, or recovers and opens the next typed leg with its structured submission instruction, ruling and repair evidence.,
 # ]
-def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
+def prepare_next(store: RelayRun, runtime: Runtime) -> int | None:
     """Close or prepare the next run, preserving credit and repair evidence in its note."""
     state = store.read()
     if state["cancel_requested"]:
@@ -4239,7 +4791,8 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
     h = {**state["first_header"], **selected, "standing_prompt": state["standing_prompt"],
          "leg": len(state["legs"]) + 1, "ruling": state["ruling"]}
     title = f"⏳ {state['unit']} · S{state['n']} Leg {h['leg']} · {h['role']}"
-    note = leg_note(h, state["addenda"], reopened=state["reopened"].get(h["pieces"][0]), not_credited=not_credited)
+    note = leg_note(h, state["addenda"], reopened=state["reopened"].get(h["pieces"][0]),
+                    not_credited=not_credited, series_ap=store.series)
     # A crash between creation and state publication is recovered by header identity.
     socket = next((item["socket"] for item in state.get("unstarted_step_ups", [])
                    if item["header"] == h), None)
@@ -4255,7 +4808,11 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
     socket = socket or runtime.capture(state["series"], title, note, record_kind="socket")
     leg = {"leg": h["leg"], "socket": socket, "header": h, "session": None, "phase": "prepared",
            "agent": None, "start": None, "end": None, "checks": []}
-    store.update(lambda current: current["legs"].append(leg))
+    store.writer.open_leg(
+        store.series, leg_num=h["leg"], role=h["role"], socket_ap=socket, header=h,
+        phase="step_up" if h["role"] == "step-up implementer" else
+              "remediation" if h["pieces"][0] in state["reopened"] else "build",
+        assigned_pieces=h["pieces"], status="prepared", agent="", base_sha=state["credited_head"] or "")
     return None
 
 
@@ -4263,20 +4820,20 @@ def prepare_next(store: SeriesStore, runtime: Runtime) -> int | None:
 #   id=oc-relay@owner,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Runs one leg at a time, journals its evaluations and credits only a full gate, recording the credit on the retained evaluation entry; an exclusively C14a held stop with an armed standing delegation enters the relay's own piece-check phase before the Conductor is woken; a session found for a starting leg is adopted only through the first-input owner's own confirmation, else retained with one crashed stop.,
+#   comment=Claims full boot-witnessed ownership and extends the existing one-leg loop using Room facts, typed attempt and evaluation journals, atomic landing credit and delegated checks; no JSON state or live hand-up scraper remains.,
 # ]
-def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
+def owner(store: RelayRun, *, runtime: Runtime | None = None) -> int:
     """Own leg starts, landed evaluations, same-seat repairs and the journaled close. A session found for a
     starting leg is adopted only through the first-input owner (classify_found_start), else retained with one
     crashed stop."""
     runtime = runtime or Runtime()
     import oc_backend
-    with store.locked() as lock:
-        state = store._load(lock)
-        require(state is not None, "The series has not been armed")
-        require(not owner_alive(state) or state["ownerPid"] == os.getpid(), "The series owner is already running")
-        state["ownerPid"], state["ownerStart"] = os.getpid(), process_start(os.getpid())
-        store._save(lock, state)
+    initial = store.read()
+    if initial.get("outcome") and (initial.get("report") or initial.get("report_error")):
+        print_report_head(initial)
+        return initial["outcome"]["code"]
+    witness = RelayStore.current_owner_witness()
+    store.writer.claim_owner(store.series, owner_pid=witness[0], owner_start=witness[1], owner_boot_id=witness[2])
     try:
         while True:
             state = store.read()
@@ -4291,6 +4848,10 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                     continue
                 return finish(store, runtime, outcome.get("reason", "check_due"),
                               outcome.get("detail", ""), landing_stop=outcome.get("landing_stop", "held"))
+            phase = state.get("piece_check_phase") or {}
+            if phase.get("transitioned") and phase.get("stop"):
+                stop = phase["stop"]
+                return finish(store, runtime, stop["reason"], stop["problem"], landing_stop=stop.get("landing_stop"))
             if not state["legs"]:
                 if (code := prepare_next(store, runtime)) is not None:
                     return code
@@ -4414,6 +4975,14 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 prompt = known(body)
             except Exception as exc:
                 prompt = Evidence("unknown", detail=f"Standing prompt read failed: {exc}")
+            state = store.read()
+            submitted_leg = next(item for item in state["legs"] if item["leg"] == leg["leg"])
+            submission = submitted_leg.get("handup")
+            previous_evaluation = (submitted_leg.get("evaluations") or [{}])[-1]
+            if ((previous_evaluation.get("result") or {}).get("action") == "back"
+                    and submission and submission["submission_attempt"] <=
+                    (previous_evaluation.get("addendum") or {}).get("submission_attempt", 0)):
+                submission = None
             previous_head = state["credited_head"]
             facts = Evidence("n/a", detail="F has not been reached in this evaluation")
             ctx = Landing(state["plan"], leg["header"], set(state["done"]), note, title, prompt, facts,
@@ -4422,8 +4991,13 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                           state["spills"], state["pending"], len(state["legs"]), state["options"]["legs"],
                           prompt_digest=state["standing_prompt"]["sha256"], reopened=set(state["reopened"]),
                           destructive_ruling=leg.get("destructive_ruling"),
-                          record_format=record_format_of(state))
+                           record_format=record_format_of(state),
+                           handup=known(submission) if submission else Evidence(
+                               "unknown", detail="No new committed relay land submission for this landing"),
+                           standing=state["standing_lines"])
             pending_eval = leg.get("evaluation_pending")
+            if pending_eval:
+                load_evaluation_detail(pending_eval)
             if not pending_eval:
                 pending_eval = {"number": len(leg.get("evaluations", [])) + 1}
                 leg["evaluation_pending"] = pending_eval
@@ -4433,7 +5007,7 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                                                roots=leg.get("own_sessions", [leg["session"]]))
                 context.git = git_facts(state["options"]["worktree"], previous_head,
                     acceptance_files=state["plan"]["series"]["acceptance_files"], test_paths=state["plan"]["series"]["tests"]["paths"])
-                context.receipts = receipt_evidence(note, state["plan"]["series"]["tests"]["run"])
+                context.receipts = recorded_receipts(state, leg["leg"])
                 baseline = state.get("acceptance_baselines")
                 context.acceptance = Evidence(**baseline) if baseline is not None else Evidence(
                     "n/a", detail="P0 has not completed; no acceptance baseline exists yet")
@@ -4442,7 +5016,7 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 pending_eval["gathered"] = context.facts
                 save_leg(store, leg)
             ctx.facts_builder = gather
-            ctx.claim_batch = lambda: runtime.claim_batch(ctx.git, state["options"]["worktree"])
+            ctx.claim_batch = lambda: measured_claims(state, runtime, ctx.git, leg_num=leg["leg"], relay_run=store)
             def running_command(command):
                 if command is None:
                     pending_eval.pop("running_command", None)
@@ -4475,15 +5049,12 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
             facts = ctx.git
             leg["checks"], leg["evaluation"] = result["checks"], result
             leg["git"] = facts.value if facts.status == "available" else None
-            leg["has_series_result"] = bool(note.status == "available" and
-                                           re.search(r"(?im)^##\s+Series result\b", note.value))
-            fields = {}
+            leg["has_series_result"] = bool(submitted_leg.get("has_series_result"))
             if ctx.addendum:
                 leg["addendum"], leg["raw_addendum"] = ctx.addendum, ctx.raw_addendum
-                fields["addenda"] = [a for a in state["addenda"] if a["leg"] != leg["leg"]] + [
-                    {"leg": leg["leg"], "text": ctx.raw_addendum}]
-            leg["credited"] = bool(ctx.addendum and result["complete"])
-            if leg["credited"] and not pending_eval.get("credited"):
+            credit = bool(ctx.addendum and result.get("complete"))
+            leg_flags = [{**flag, "leg": leg["leg"]} for flag in leg.get("observation_flags", []) + result["flags"]]
+            if credit and not pending_eval.get("credited"):
                 claimed = set(ctx.addendum["pieces_done"])
                 done = set(state["done"]) | claimed
                 pending = dict(state["pending"])
@@ -4494,19 +5065,37 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                         pending[check["step_up"]["piece"]] = check["step_up"]["reason"]
                 pending = {pid: reason for pid, reason in pending.items() if pid not in done}
                 spills = next((c["data"] for c in result["checks"] if c["id"] == "C16"), state["spills"])
-                fields.update(done=sorted(done), pending=pending, spills=spills)
                 held = {item["piece"] for cause in result["causes"] if cause["id"] == "C14a"
                         for item in cause["data"]}
-                fields["reopened"] = {pid: record for pid, record in state["reopened"].items()
-                                      if pid not in claimed or pid in held}
-                if facts.status == "available" and facts.value.get("head"):
-                    fields["credited_head"] = facts.value["head"]
+                updates = []
+                for piece_row in state["_piece_rows"]:
+                    pid = piece_row["piece_id"]
+                    update = {"piece_id": pid, "spills": (spills or {}).get(pid, 0),
+                              "step_up_pending": pid in pending, "step_up_reason": pending.get(pid)}
+                    if pid in pending:
+                        update["state"] = "handed_up"
+                    if pid in claimed and pid not in held:
+                        update.update(reopened_ruling_ap=None, reopened_check_ap=None)
+                    updates.append(update)
+                recording = None
                 if state["acceptance_baselines"] is None and "P0" in claimed:
                     baseline = acceptance_baselines(state["plan"], facts)
-                    fields["acceptance_baselines"] = baseline
-                    fields["acceptance_recordings"] = [*state["acceptance_recordings"], record_acceptance(
+                    recording = acceptance_columns(record_acceptance(
                         "P0", {}, baseline["value"] or {}, state["plan"]["series"]["acceptance_files"],
-                        fields.get("credited_head"), after_landing=[leg["leg"], pending_eval["number"]])]
+                        (facts.value or {}).get("head"), after_landing=[leg["leg"], pending_eval["number"]]))
+                # Evaluation metadata is durable before the one atomic credit transaction.
+                save_leg(store, leg)
+                try:
+                    store.writer.credit_landing(
+                        store.series, leg["leg"], pending_eval["number"],
+                        head_sha=(facts.value or {}).get("head") if facts.status == "available" else None,
+                        leg_status="processed" if result["action"] in ("continue", "step_up") else leg["phase"],
+                        raw_addendum=leg.get("raw_addendum"), checks=measurement_summary(result["checks"]),
+                        has_series_result=leg["has_series_result"], pieces_done=sorted(claimed),
+                        piece_updates=updates, leg_flags=measurement_summary(leg_flags),
+                        acceptance_recording=recording, expected_version=store.read()["revision"])
+                except RelayConflict:
+                    continue
                 pending_eval["credited"] = True
                 # The retained history entry was copied before the credit was
                 # recorded; update it, so the published evaluation pointer
@@ -4514,14 +5103,15 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                 for entry in history:
                     if entry["number"] == pending_eval["number"]:
                         entry["credited"] = True
-            fields["flags"] = [flag for flag in state["flags"] if flag.get("leg") != leg["leg"]] + [
-                {**flag, "leg": leg["leg"]} for flag in leg.get("observation_flags", []) + result["flags"]]
-            if facts.status == "available":
-                fields["head"] = facts.value["head"]
+            else:
+                store.writer.replace_leg_flags(store.series, leg["leg"], measurement_summary(leg_flags))
+                if facts.status == "available" and facts.value.get("head"):
+                    store.writer.update_series(store.series, head_sha=facts.value["head"])
+            leg["credited"] = credit
             if result["action"] in ("continue", "step_up"):
                 leg["phase"] = "processed"
                 leg.pop("evaluation_pending", None)
-            save_leg(store, leg, **fields)
+            save_leg(store, leg)
             if result["action"] == "back":
                 if (terminal := send_back(store, runtime, leg, result)) is not None:
                     return terminal
@@ -4547,16 +5137,11 @@ def owner(store: SeriesStore, *, runtime: Runtime | None = None) -> int:
                     reasons = {item["piece"]: item["detail"] for cause in result["causes"]
                                if cause["id"] == "C14a" for item in cause["data"]}
 
-                    def activate(current, queue=queue, reasons=reasons,
-                                 leg_number=leg["leg"], number=pending_eval["number"],
-                                 cause_detail=cause_lines(result["causes"])):
-                        if (current.get("piece_check_phase") or {}).get("active"):
-                            return
-                        current["piece_check_phase"] = {
-                            "active": True, "leg": leg_number, "evaluation": number,
-                            "queue": queue, "reasons": reasons, "cause_detail": cause_detail,
-                            "current": None, "resolved": []}
-                    store.update(activate)
+                    if not (store.read().get("piece_check_phase") or {}).get("active"):
+                        store.writer.set_piece_check_phase(
+                            store.series, active=True, leg_num=leg["leg"], evaluation_num=pending_eval["number"],
+                            queue=queue, reasons=reasons, cause_detail=cause_lines(result["causes"]))
+                        store.writer.update_series(store.series, state="checking")
                     continue
                 return finish(store, runtime, result["reason"], result["detail"], landing_stop=kind)
     except Exception as exc:
@@ -4571,25 +5156,25 @@ def rearm_line(series: str, maximum: float = 6900) -> str:
 #   id=oc-relay@wait,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Reattaches under the series lock to consume audit_running once then returns the final report or the ordinary still-running rearm with a runtime-specific background hint.,
+#   comment=Reads Room state and consumes audit_running through RelayStore version CAS exactly once, then returns the terminal report or ordinary still-running rearm without a legacy lock file.,
 # ]
 def wait(args, *, clock=time.monotonic, sleep=time.sleep) -> int:
-    store = SeriesStore(args.series)
+    with RelayRun(args.series) as store:
+        return wait_run(store, args, clock=clock, sleep=sleep)
+
+
+def wait_run(store, args, *, clock, sleep):
     deadline = clock() + args.max
     while True:
         state = store.read()
         if (state.get("interim_return") or {}).get("report") and not state["interim_return"]["consumed"]:
-            claimed = []
-            def consume(current):
-                interim = current.get("interim_return") or {}
-                if interim.get("report") and not interim["consumed"]:
-                    interim["consumed"] = True
-                    claimed.append({**current, "outcome": interim["outcome"], "report": interim["report"]})
-            store.update(consume)
-            if claimed:
-                print_report_head(claimed[0])
-                return 0
-            continue
+            try:
+                store.writer.consume_interim_return(store.series, expected_version=state["revision"])
+            except RelayConflict:
+                continue
+            interim = state["interim_return"]
+            print_report_head({**state, "outcome": interim["outcome"], "report": interim["report"]})
+            return 0
         # Publication is complete after capture (or after an explicit capture error).
         if state.get("outcome") and (state.get("report") or state.get("report_error")):
             print_report_head(state)
@@ -4605,11 +5190,12 @@ def wait(args, *, clock=time.monotonic, sleep=time.sleep) -> int:
 
 
 def status(args) -> int:
-    stores = [SeriesStore(args.series)] if args.series else [
-        SeriesStore(f"[ap:{path.stem}]") for path in sorted(state_root().glob("*.json"))]
+    with Store.reader() as reader:
+        series = ([args.series] if args.series else
+                  [row["series_ap"] for row in room_data(Room.over(reader).relay_series(limit=2**63 - 1))["items"]])
     result = []
-    for store in stores:
-        state = store.read()
+    for series_ap in series:
+        state = read_series(series_ap)
         leg = state["legs"][-1] if state["legs"] else {}
         evaluation = leg.get("evaluation_pending") or {}
         checks = evaluation.get("checks") or leg.get("checks", [])
@@ -4647,24 +5233,27 @@ def apply_seats(state: dict, args) -> None:
 
 def seats(args, *, runtime: Runtime | None = None) -> int:
     runtime = runtime or Runtime()
-    store = SeriesStore(args.series)
-    proposed = store.read()
-    apply_seats(proposed, args)
-    validate_cast(proposed["cast"], runtime)
-    state = store.update(lambda current: apply_seats(current, args))
-    print(json.dumps(state["cast"], ensure_ascii=False))
+    with RelayRun(args.series) as store:
+        while True:
+            state = store.read()
+            proposed = copy.deepcopy(state)
+            apply_seats(proposed, args)
+            validate_cast(proposed["cast"], runtime)
+            changes = {key: value for key, value in proposed["cast"].items() if value != state["cast"].get(key)}
+            try:
+                store.writer.update_cast(store.series, **changes, expected_version=state["revision"])
+                break
+            except RelayConflict:
+                continue
+        print(json.dumps(store.read()["cast"], ensure_ascii=False))
     return 0
 
 
 def cancel(args) -> int:
-    store = SeriesStore(args.series)
-
-    def mark(state):
-        require_program_hold(state.get("program"))   # a retired Conductor records no cancellation
-        state.update(cancel_requested=True)
-
-    store.update(mark)
-    print(f"Cancellation recorded: {store.series}; a running leg is not interrupted")
+    with RelayRun(args.series) as store:
+        require_program_hold(store.read().get("program"))
+        store.writer.request_cancel(store.series)
+        print(f"Cancellation recorded: {store.series}; a running leg is not interrupted")
     return 0
 
 
@@ -4780,7 +5369,7 @@ def done_conditions_changed(old_plan, new_plan, done):
 
 def require_done_tests(runtime, state, plan, git, reopening):
     failed = []
-    with runtime.claim_batch(git, state["options"]["worktree"]) as run:
+    with measured_claims(state, runtime, git, scope="resume") as run:
         for pid, item in claim_items(plan["pieces"], set(), set(state["done"])):
             receipt = run(item, git)
             if pid in reopening:
@@ -4796,7 +5385,7 @@ def require_done_tests(runtime, state, plan, git, reopening):
 #   id=oc-relay@prepare_resume_inputs,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=The non-owner resume admission: closing route, ruling requirements, refreshed plan ids, acceptance bytes, done tests and orders; the owning process rechecks its witness and the revision under the lock before applying them itself.,
+#   comment=Prepares read-only resume admission, including refreshed typed standing lines, plan preservation, acceptance bytes, structured test measurements and orders; apply_resume rechecks the observed version and optional live owner witness.,
 # ]
 def prepare_resume_inputs(state, args, runtime: Runtime) -> dict | None:
     """Check every owed admission item except the live owner; return the inputs to
@@ -4826,7 +5415,7 @@ def prepare_resume_inputs(state, args, runtime: Runtime) -> dict | None:
     require(not reopening or args.ruling, "--reopen needs --ruling (the DECISION the Re-opened: line names)")
     _, prompt = runtime.read(state["standing_prompt"]["ap"])
     plan = parse_piece_block(prompt)
-    standing_lines(prompt)
+    lines = standing_lines(prompt)
     planned = {p["id"] for p in plan["pieces"]}
     missing = (set(state["done"]) | set(state["reopened"])) - planned
     require(not missing, "Refreshed plan dropped done or re-opened pieces: " + ", ".join(sorted(missing)))
@@ -4834,7 +5423,7 @@ def prepare_resume_inputs(state, args, runtime: Runtime) -> dict | None:
     if args.acceptance_changed or done_conditions_changed(state["plan"], plan, state["done"]):
         require_done_tests(runtime, state, plan, git, reopening)
     orders = checked_orders(flags, set(state["done"]), state["reopened"], planned)
-    return {"plan": plan, "digest": prompt_sha256(prompt), "git": git,
+    return {"plan": plan, "digest": prompt_sha256(prompt), "git": git, "standing_lines": lines,
             "baseline": baseline, "recording": recording, "orders": orders, "planned": planned}
 
 
@@ -4918,50 +5507,105 @@ def resume_legs(state: dict, args, admitted: dict) -> None:
 #   id=oc-relay@resume,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Rearms once the ordered admission passes, advancing a ruled landing or continuing its owed evaluation or audit.,
+#   comment=Rearms through typed apply_resume CAS after ordered admission, preserving retired piece checks and acceptance history, then continues the existing owner with a full process witness.,
 # ]
 def resume(args, *, runtime: Runtime | None = None) -> int:
-    """Admit a read-only proposal, then install it under the existing series lock."""
+    """Admit a read-only proposal, then commit its named domain transition under CAS."""
     runtime = runtime or Runtime()
-    store = SeriesStore(args.series)
-    while True:
-        state = store.read()
-        require_program_hold(state.get("program"))   # before the resume writes the series or spawns its owner
-        admitted = resume_admission(state, args, runtime)
-        cast_changed = any(getattr(args, flag, None) is not None
-                           for flag in ("agent", "step_up_agent", "piece_check_agent",
-                                        "finder_agent", "adjudicator_agent"))
-        if admitted is not None or cast_changed:
-            apply_seats(state, args)
-            validate_cast(state["cast"], runtime)
-        old_outcome = state.get("outcome") or {}
-        state["ruling"] = args.ruling or state.get("ruling")
-        state.pop("step_up_unavailable", None)
-        if admitted is not None:
-            resume_legs(state, args, admitted)
-        else:
-            progress = state["audit_progress"]
-            if old_outcome.get("reason") == "check_failed: audit_partial" and progress.get("partial"):
-                progress[progress["partial"]]["phase"] = "running"
-            if args.audit_deferred:
-                state["options"]["audit_deferred"] = True
-                state["deferred_audit"] = {"report": state["report"]}
-                state["audit"] = {"verdict": "none"}
-                state["audit_progress"] = {}
-        state.update(outcome=None, report=None, cancel_requested=False)
-        state.pop("report_error", None)
-        with store.locked() as lock:
-            current = store._load(lock)
-            require(not owner_alive(current), "The series owner is already running")
-            if current["revision"] != state["revision"]:
+    with RelayRun(args.series) as store:
+        while True:
+            state = store.read()
+            require_program_hold(state.get("program"))
+            admitted = resume_admission(state, args, runtime)
+            proposed = copy.deepcopy(state)
+            apply_seats(proposed, args)
+            changes = {key: val for key, val in proposed["cast"].items() if val != state["cast"].get(key)}
+            if admitted is not None or changes:
+                validate_cast(proposed["cast"], runtime)
+            try:
+                commit_resume(store, args, admitted, expected_version=state["revision"],
+                              cast_updates=changes)
+            except RelayConflict:
                 continue
-            # Reads and done-when commands do not hold the state lock.
-            store._save(lock, state)
-            state["ownerPid"], state["ownerStart"] = spawn_owner(store)
-            store._save(lock, state)
             break
-    print(f"Relay resumed: {store.series}\n{rearm_line(store.series)}")
+        spawn_owner(store)
+        print(f"Relay resumed: {store.series}\n{rearm_line(store.series)}")
     return 0
+
+
+# @beacon[
+#   id=oc-relay@commit_resume,
+#   slice_labels=opc-relay-series,opc-engine,
+#   kind=ast,
+#   comment=Commits plan and delegated resumes through apply_resume CAS, or resumes an unfinished close through resume_series without clearing its closing and pre-screen journal; re-entry metadata is durable before any owner start.,
+# ]
+def commit_resume(store, args, admitted, *, expected_version, require_owner_pid=None,
+                  finish_piece_check_phase=False, phase_outcome=None, cast_updates=None):
+    state = store.read()
+    if state["revision"] != expected_version:
+        raise RelayConflict("the relay changed during resume admission")
+    revised = copy.deepcopy(state)
+    revised["ruling"] = getattr(args, "ruling", None) or state.get("ruling")
+    if admitted is not None:
+        # The same pure transition prepares leg re-entry and stale prepared-header archival.
+        if finish_piece_check_phase and not (revised.get("outcome") or {}).get("landing_stop"):
+            revised["outcome"] = {"code": 3, "reason": "check_due", "detail": "", "landing_stop": "held"}
+        resume_legs(revised, args, admitted)
+    old_outcome = state.get("outcome") or {}
+    partial = state["audit_progress"].get("partial")
+    reopening_partial = partial if old_outcome.get("reason") == "check_failed: audit_partial" else None
+    if admitted is None and not finish_piece_check_phase:
+        # apply_resume refreshes a working plan and clears its closing fields.
+        # An unfinished audit instead owes the existing close, not another leg.
+        store.writer.resume_series(store.series, state="auditing", expected_version=expected_version,
+                                    ruling_ap=revised["ruling"])
+        if cast_updates:
+            store.writer.update_cast(store.series, **cast_updates)
+        if reopening_partial:
+            run = state["audit_progress"].get(reopening_partial) or {}
+            if run.get("id"):
+                store.writer.update_audit_slot(store.series, run["id"], slot_phase="running")
+        if getattr(args, "audit_deferred", False):
+            store.writer.update_series_audit(
+                store.series, audit_deferred_flag=True, audit_deferred_report_ap=state.get("report"),
+                audit_status="none", audit_complete=False, audit_partial_role=None)
+        return store.read()
+    orders = admitted["orders"] if admitted else []
+    reopen = [{"piece": item["piece"], "check": item["check"], "ruling": revised["ruling"]}
+              for item in orders if item["flag"] == "--reopen"]
+    handups = [{"piece": item["piece"], "reason": item["reason"], "ruling": revised["ruling"]}
+               for item in orders if item.get("reason", "").strip()]
+    archived = next((leg["leg"] for leg in state["legs"]
+                     if not any(other["leg"] == leg["leg"] for other in revised["legs"])), None)
+    kwargs = {"expected_version": expected_version, "require_owner_pid": require_owner_pid,
+              "ruling_ap": revised["ruling"], "cast_updates": cast_updates,
+              "reopen_orders": reopen, "hand_up_orders": handups, "archive_unstarted_leg_num": archived,
+              "reopen_audit_partial_role": reopening_partial,
+              "audit_deferred": bool(getattr(args, "audit_deferred", False)),
+              "deferred_report_ap": state.get("report") if getattr(args, "audit_deferred", False) else None,
+              "finish_piece_check_phase": finish_piece_check_phase, "phase_outcome": phase_outcome}
+    if admitted:
+        kwargs.update(standing_prompt_sha256=admitted["digest"], plan_series=admitted["plan"]["series"],
+                      pieces=admitted["plan"]["pieces"], standing_lines=stored_standing(admitted["standing_lines"]),
+                      acceptance_recording=acceptance_columns(admitted["recording"]) if admitted.get("recording") else None)
+        if admitted["git"].status == "available" and admitted["git"].value.get("head"):
+            kwargs["head_sha"] = admitted["git"].value["head"]
+    store.writer.apply_resume(store.series, **kwargs)
+    if admitted:
+        for leg in revised["legs"]:
+            original = next(item for item in state["legs"] if item["leg"] == leg["leg"])
+            if leg != original:
+                save_leg(store, leg)
+    elif reopening_partial:
+        run = state["audit_progress"].get(reopening_partial) or {}
+        if run.get("id"):
+            store.writer.update_audit_slot(store.series, run["id"], slot_phase="running")
+    if getattr(args, "audit_deferred", False):
+        store.writer.update_series_audit(store.series, audit_status="none", audit_complete=False, audit_partial_role=None)
+    if not finish_piece_check_phase and state.get("piece_check_phase"):
+        store.writer.update_piece_check_phase(store.series, active=False, stop_reason=None, stop_detail=None,
+                                               stop_landing_stop=None, stop_note=None)
+    return store.read()
 
 
 def heading_rows(note: str):
@@ -4994,7 +5638,7 @@ def section_text(note: str, title: str) -> str | None:
 #   id=oc-relay@prescreen_leg_sections,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Projects retained facts and raw F rows for the pre-screen, and the final-only bounded departures row each leg publishes.,
+#   comment=Projects committed evaluation facts and retained immutable F measurements for the pre-screen; departures come only from final structured hand-up references, never current Workflowy prose.,
 # ]
 def prescreen_leg_sections(record: dict, runtime: Runtime) -> dict:
     """Project R2's retained facts and raw F rows; no new ledger or tool reader."""
@@ -5003,6 +5647,7 @@ def prescreen_leg_sections(record: dict, runtime: Runtime) -> dict:
         prefix = {"series": record["series"], "leg": leg["leg"], "socket": leg["socket"]}
         evaluations = leg.get("evaluations") or []
         latest = evaluations[-1] if evaluations else {}
+        load_evaluation_detail(latest)
         raw = latest.get("ledger")
         facts = latest.get("facts") or leg.get("facts") or {}
         if raw is None:
@@ -5043,14 +5688,9 @@ def prescreen_leg_sections(record: dict, runtime: Runtime) -> dict:
         values = [(e.get("number"), e.get("addendum")) for e in evaluations if e.get("addendum")]
         if not values and leg.get("addendum"):
             values = [(None, leg["addendum"])]
-        try:
-            _, note = runtime.read(leg["socket"])
-            lines = section_text(note, "Departures")
-            line_evidence = {"status": "available", "text": lines} if lines else {
-                "status": "unknown" if any(v["departures"] for _, v in values) else "n/a",
-                "detail": "No Departures lines are present"}
-        except Exception as exc:
-            line_evidence = {"status": "unknown", "detail": f"The leg's Departures lines could not be read: {exc}"}
+        lines = "\n".join((values[-1][1] if values else {}).get("departures") or [])
+        line_evidence = {"status": "available" if lines else "n/a", "text": lines,
+                         "detail": "Committed hand-up references"}
         departures.append({**prefix, "status": "unknown" if line_evidence["status"] == "unknown" else
                            "available" if values else "n/a", "addenda": [
                                {"evaluation": number, "departures": value["departures"],
@@ -5150,44 +5790,23 @@ def final_own_departures(note: str) -> dict:
 
 
 def final_departures_row(record: dict, leg: dict, runtime: Runtime) -> dict:
-    """One published departures row per source-series leg: its final own addendum and bounded lines.
-
-    A carried or older evaluation's declaration is not a second final
-    departure: earlier snapshots stay at their canonical evaluation evidence
-    handles. Every declared entry of the final addendum with no matching
-    id-bearing line is exposed in `missing_lines`, including when there is no
-    Departures section at all. The published `lines` keeps its status, detail
-    and any unknown reason, and any text it carries is exactly the kept
-    entries with their continuations — never unfiltered section prose. An
-    unreadable source keeps its unknown and reason; a valid final addendum
-    declaring none with no lines shows that absence explicitly.
-    """
+    """One report row from the final committed hand-up, never a current Workflowy section."""
     prefix = {"series": record["series"], "leg": leg["leg"], "socket": leg["socket"]}
     evaluations = leg.get("evaluations") or []
     final = evaluations[-1] if evaluations else {}
     value = final.get("addendum") or leg.get("addendum") or {}
     declared = value.get("departures") or []
-    kept, missing = [], []
-    try:
-        _, note = runtime.read(leg["socket"])
-        bounded = final_own_departures(note)
-        if bounded["status"] == "available":
-            kept, missing = departures_entries(bounded["text"] or "", declared)
-        else:
-            missing = list(declared)
-        lines = {key: bounded[key] for key in ("status", "detail")}
-        lines["text"] = "\n".join(kept) if kept else None
-    except Exception as exc:
-        lines = {"status": "unknown", "detail": f"The leg's Departures lines could not be read: {exc}", "text": None}
+    kept, missing = list(declared), []
+    lines = {"status": "available" if kept else "n/a", "detail": "Committed hand-up references",
+             "text": "\n".join(kept) if kept else None}
     row = {**prefix, "evaluation": final.get("number"),
            "status": ("unknown" if lines["status"] == "unknown" else
                       "available" if (declared or kept) else "n/a"),
            "departures": kept, "missing_lines": missing,
-           "extraction": ("Bounded to the leg's own final Departures lines; "
-                          + (f"{len(missing)} declared entries unmatched" if missing else "all declared entries matched")),
+            "extraction": "Final committed hand-up references; no live prose extraction",
            "done_when_unsure": value.get("done_when_unsure") or [], "lines": lines}
     if row["status"] == "n/a":
-        row["detail"] = "The final addendum declares no departures and no Departures lines are present"
+        row["detail"] = "The final committed hand-up declares no departures"
     return row
 
 
@@ -5499,7 +6118,7 @@ def prescreen_manifest_path(state, run_id) -> Path:
 #   kind=ast,
 #   comment=Derives immutable physically separate blind and open JSON artifacts from one complete staged manifest under the existing series lock; runs no commands and publishes no Workflowy notes.,
 # ]
-def stage_prescreen_artifacts(store: SeriesStore, state: dict, staged: dict, *, records=None) -> dict:
+def stage_prescreen_artifacts(store: RelayRun, state: dict, staged: dict, *, records=None) -> dict:
     """Stage phase-specific complete values without exposing the mixed recovery manifest."""
     sections = staged["sections"]
     core, run = series_core(state["series"]), staged["run_id"]
@@ -5665,16 +6284,16 @@ def prescreen_file_open_rows(section: str, body: dict, handle: str, artifact: di
 #   id=oc-relay@publish_file_prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes physically separate blind/open artifacts before small evidence entry points and one-capture report summaries; complete rows and channels stay on disk and recovery reuses immutable run identities without commands.,
+#   comment=Stages immutable blind and open evidence, closes its typed relay connection before publishing small one-way entry points and summaries, and recovers exact run identities without commands.,
 # ]
 def publish_file_prescreen(state, runtime, records, run, paths, facts, trees, sections,
                            final_departures, base_value, head_value, *, journal=True) -> dict:
     """The format-3 projection of the existing staged pre-screen, with no raw Workflowy channels."""
-    store = SeriesStore(state["series"])
     staged = {"run_id": run, "paths": paths, "base": base_value, "head": head_value,
               "sections": sections, "final_departures": final_departures, "trees": evidence_record(trees)}
-    phases = stage_prescreen_artifacts(store, state, staged, records=records)
-    home = ensure_evidence_home(store, runtime, journal=journal)
+    with RelayRun(state["series"]) as store:
+        phases = stage_prescreen_artifacts(store, state, staged, records=records)
+        home = ensure_evidence_home(store, runtime, journal=journal)
     entries = {}
     for phase, value in phases.items():
         body, artifact = value["payload"], value["artifact"]
@@ -5738,43 +6357,11 @@ PRESCREEN_HEAD_LINES, PRESCREEN_HEAD_CHARACTERS = 1, 160
 PRESCREEN_TAIL_LINES, PRESCREEN_TAIL_CHARACTERS = 2, 160
 PRESCREEN_TOTALS_CHARACTERS, PRESCREEN_FAILURE_CHARACTERS = 512, 512
 PRESCREEN_FAILURE_NAME_CHARACTERS = 4_000
-RUNNER_TOTAL_LINE = re.compile(
-    r"^\s*(?:(?:[ℹ#]\s+)?(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\s+\d+\b"
-    r"|(?:=+\s*)?\d+\s+(?:passed|failed|skipped|errors?)\b|(?:Browser checks|Checks|Tests):)")
-RUNNER_FAILURE_LINE = re.compile(
-    r"^\s*(?:not ok\b|✖|FAIL(?:ED)?(?:\s|:)|ERROR(?:\s|:)|E\s+|test at\b"
-    r"|_+\s+test_\S+|(?:[\w.]*Error)(?:\s|:|\[)"
-    r"|(?:#\s*)?(?:error|failureType|code|expected|actual|operator|message):)")
-RUNNER_FAILURE_NAME_LINE = re.compile(r"^\s*(?:not ok\b|✖(?! failing tests:)|FAIL(?:ED)?(?:\s|:)|ERROR(?:\s|:))")
-
-
-# @beacon[
-#   id=oc-relay@prescreen_runner_excerpt,
-#   slice_labels=opc-relay-series,
-#   kind=ast,
-#   comment=Extract bounded runner totals, failing test names, and failure diagnostics from raw stdout/stderr lines using RUNNER_TOTAL_LINE and RUNNER_FAILURE_LINE regexes.,
-# ]
-def prescreen_runner_excerpt(lines):
-    """Keep exact runner totals and failure lines, not streamed telemetry, plus short source ends.
-
-    Node's spec/TAP reporters, pytest and browser checks retain their totals,
-    failing names and diagnostic lines in separate bounded source excerpts.
-    Repeated identical reporter lines within one channel are shown once, not
-    deduplicated across independent runs. Separate flags expose a clipped
-    selection; the manifest remains the full authority.
-    """
-    totals = "".join(line for line in lines if RUNNER_TOTAL_LINE.match(line))
-    names = "".join(dict.fromkeys(line for line in lines if RUNNER_FAILURE_NAME_LINE.match(line)))
-    failures = "".join(dict.fromkeys(
-        line for line in lines if RUNNER_FAILURE_LINE.match(line) and not RUNNER_FAILURE_NAME_LINE.match(line)))
+def prescreen_output_excerpt(lines, test_run=None):
+    """Bound raw channels without interpreting runner prose; summaries come only from typed records."""
     return {"head": "".join(lines[:PRESCREEN_HEAD_LINES])[:PRESCREEN_HEAD_CHARACTERS],
-            "tail": "".join(lines[-PRESCREEN_TAIL_LINES:])[-PRESCREEN_TAIL_CHARACTERS:],
-            "totals": totals[:PRESCREEN_TOTALS_CHARACTERS],
-            "failure_names": names[:PRESCREEN_FAILURE_NAME_CHARACTERS],
-            "failures": failures[:PRESCREEN_FAILURE_CHARACTERS],
-            "totals_excerpted": len(totals) > PRESCREEN_TOTALS_CHARACTERS,
-            "failure_names_excerpted": len(names) > PRESCREEN_FAILURE_NAME_CHARACTERS,
-            "failures_excerpted": len(failures) > PRESCREEN_FAILURE_CHARACTERS}
+             "tail": "".join(lines[-PRESCREEN_TAIL_LINES:])[-PRESCREEN_TAIL_CHARACTERS:],
+             "test_run": test_run}
 
 
 def prescreen_evidence_outputs(value, manifest_path, json_path):
@@ -5797,7 +6384,7 @@ def prescreen_evidence_outputs(value, manifest_path, json_path):
             lines = item.splitlines(keepends=True)
             raw = item.encode("utf-8")
             projected[key] = {
-                "excerpted": True, **prescreen_runner_excerpt(lines),
+                "excerpted": True, **prescreen_output_excerpt(lines, value.get("test_run")),
                 "lines": len(item.splitlines()), "characters": len(item), "bytes": len(raw),
                 "sha256": hashlib.sha256(raw).hexdigest(),
                 "manifest": {"path": str(manifest_path), "json_path": path}}
@@ -5810,7 +6397,7 @@ def prescreen_evidence_outputs(value, manifest_path, json_path):
 #   id=oc-relay@publish_compact_prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Dispatches format 3 to file-backed report publication; stored format 2 retains its bounded output excerpts, multipart writes and same-run prefix recovery without rerunning commands.,
+#   comment=Dispatches file-backed publication or stored format-2 mirrors with typed test summaries and source excerpts rather than runner regexes; exact prefix recovery never reruns a staged command.,
 # ]
 def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, trees, sections,
                               final_departures, base_value, head_value, *, journal=None) -> dict:
@@ -5841,8 +6428,8 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
             journal=run_id is not None if journal is None else journal)
     core = series_core(state["series"])
     run = run_id or uuid.uuid4().hex[:12]
-    store = SeriesStore(state["series"])
-    home = ensure_evidence_home(store, runtime, journal=run_id is not None if journal is None else journal)
+    with RelayRun(state["series"]) as store:
+        home = ensure_evidence_home(store, runtime, journal=run_id is not None if journal is None else journal)
     blind_key = f"prescreen/{core}/{run}/blind"
     open_key = f"prescreen/{core}/{run}/open"
     blind_record = {"record_format": 2, "kind": "prescreen", "series": state["series"], "key": blind_key}
@@ -5932,7 +6519,7 @@ def publish_compact_prescreen(state, runtime, records, run_id, paths, facts, tre
 #   id=oc-relay@build_prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Builds pinned evidence and stages complete observations for formats 2 and 3 before publication; format 3 publishes separate phase files and reports, stored formats keep their writers, and recovery reuses the staged run without commands.,
+#   comment=Builds pinned evidence from committed relay facts and structured test measurements, stages hashed immutable phase artifacts before their mirrors and reuses a staged run after lost publication acknowledgements without scraping runner text.,
 # ]
 def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, records=None, run_id=None) -> dict:
     """Publish evidence at the head, including the decisions behind guarded test bytes.
@@ -5987,6 +6574,7 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
                 else:
                     run = (runtime.run_prescreen(item["run"], paths["open_worktree"]) if trees.status == "available"
                            else Evidence("unknown", detail=trees.detail))
+                    run = record_test_measurement(state, run, scope="prescreen", selector=item["run"])
                     row.update(evidence_record(run))
                     if run.status == "available":
                         row["result"] = "green" if claim_matches(item, run.value) else "red"
@@ -6004,6 +6592,7 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
                 for target in matching:
                     run = (runtime.run_prescreen(runner + " " + shlex.quote(target), paths["blind_worktree"])
                            if trees.status == "available" else Evidence("unknown", detail=trees.detail))
+                    run = record_test_measurement(state, run, scope="prescreen", selector=runner + " " + shlex.quote(target))
                     base_runs.append({"series": record["series"], "piece": piece["id"], "test": target,
                                       **evidence_record(run)})
         baselines = record.get("acceptance_baselines")
@@ -6080,11 +6669,11 @@ def build_prescreen(state: dict, runtime: Runtime, *, base=None, head=None, reco
 #   id=oc-relay@prescreen,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Publishes standalone close-short evidence including lumped records without changing owner state or starting a seat; formats 2 and 3 print the blind and open summary handles.,
+#   comment=Reads a Room snapshot for standalone close-short evidence and lumped records, publishes one-way pre-screen mirrors and immutable measurements without starting a seat or changing owner lifecycle state.,
 # ]
 def prescreen(args, *, runtime: Runtime | None = None) -> int:
     """Read the locked series snapshot and its saved pair record, without a state write."""
-    state = SeriesStore(args.series).read()
+    state = read_series(args.series)
     result = build_prescreen(state, runtime or Runtime(), base=args.base, head=args.head, records=report_records(state))
     if "open_handle" in result:
         print(f"Pre-screen (blind): {result['handle']}")
@@ -6126,7 +6715,7 @@ def _print_submission(args, data) -> int:
 #   id=oc-relay@record_submission,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Commits structured leg hand-ups, delegated checker submissions and finder or audit verdicts through the existing RelayStore methods before returning compact JSON; migration admission precedes every submission.,
+#   comment=Commits uncredited structured hand-ups, resolved checker submissions and finder or audit verdicts through RelayStore; migration precedes payload reads, and only the owner later grants landing credit or applies a checker verdict.,
 # ]
 def record_submission(args) -> int:
     """The structured CLI door into RelayStore, with no Workflowy or legacy-file reads."""
@@ -6144,14 +6733,30 @@ def record_submission(args) -> int:
             if leg is None:
                 raise RelayNotFound(f"leg {args.leg} of series {args.series} does not exist")
             data = writer.record_handup(
-                args.series, args.leg, landing=args.landing, confidence=args.confidence,
+                args.series, args.leg, landing=args.landing, confidence=args.confidence, leg_status="held",
                 flag=args.flag, head_sha=args.head, base_sha=leg["base_sha"],
                 pieces_done=[piece.strip() for piece in (args.pieces_done or "").split(",") if piece.strip()],
                 piece_open=args.piece_open, next_step=_submission_text(args.next_step_file),
                 refs=_submission_refs(args))
         elif args.command == "piece-check":
-            data = writer.submit_piece_check(
-                args.series, args.check_id, verdict=args.verdict, note=_submission_text(args.note_file))
+            note = _submission_text(args.note_file)
+            while True:
+                with Store.reader(store.path) as reader:
+                    checks = room_data(Room.over(reader).relay_piece_checks(args.series))["items"]
+                current = next((row for row in checks if row["check_id"] == args.check_id), None)
+                if current is None:
+                    raise RelayNotFound(f"piece check {args.check_id} of {args.series} does not exist")
+                # Submission does not declare that a still-running checker has
+                # ended. Its native done observation remains owned by the loop.
+                phase = current["phase"] if current["phase"] in (
+                    "prepared", "captured", "running", "followup", "applied", "escalated") else "resolved"
+                try:
+                    data = writer.submit_piece_check(
+                        args.series, args.check_id, verdict=args.verdict, phase=phase, note=note,
+                        verdict_reason=note, findings_text=note, expected_version=current["version"])
+                    break
+                except RelayConflict:
+                    continue
         elif args.audit_command == "finder-complete":
             data = writer.complete_finder(args.series, args.audit_id)
         else:
@@ -6298,7 +6903,8 @@ def main(argv=None) -> int:
     args = None
     try:
         if argv and argv[0] == "--owner":
-            return owner(SeriesStore(argv[1]))
+            with RelayRun(argv[1]) as run:
+                return owner(run)
         args = parser().parse_args(argv)
         return {"start": start, "wait": wait, "status": status, "resume": resume, "cancel": cancel,
                 "seats": seats, "prescreen": prescreen, "evidence": evidence,
