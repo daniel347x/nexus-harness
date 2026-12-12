@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import urllib.error
@@ -27,24 +28,14 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+_SCRIPTS = str(Path(__file__).resolve().parent.parent / "scripts")
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+import model_catalog  # noqa: E402  (the one models catalog: no TTS, effort or provider list lives here)
+
 CONFIG_PATH = Path.home() / ".config" / "opencode-companion" / "elevenlabs.json"
 STATE_DIR = Path.home() / ".local" / "state" / "opencode-companion" / "read-aloud"
 ENDPOINT = "https://api.elevenlabs.io/v1/text-to-speech/"
-# The widget's choices (deepgram-typingmind-extension.js CONFIG and elevenFetchChunkOnce): Multilingual v2 for
-# quality, the voice's API speed at its 1.2 ceiling (extra speed comes from the player's playbackRate).
-DEFAULTS = {
-    "voice_id": "21m00Tcm4TlvDq8ikWAM", "voice_name": None, "model_id": "eleven_multilingual_v2",
-    "voice_settings": {"stability": 0.5, "similarity_boost": 0.75, "speed": 1.2},
-    "chunk_chars": 1000, "playback_rate": 1.35, "output_format": "mp3_44100_128",
-    # Neighbouring text sent as previous_text/next_text for an even voice across chunk seams; ElevenLabs bills
-    # only `text` (its character-cost header counts it alone), so this costs nothing.
-    "continuity_chars": 500, "cache_max_mb": 2048,
-    # A short opening part: synthesis time grows with length (about 8.6 s for 786 characters, measured), so the first
-    # audio arrives sooner and the rest synthesizes while it plays. 0 keeps the widget's chunks unchanged.
-    "first_chunk_chars": 350,
-}
-MP3_BITRATE = {"mp3_22050_32": 32000, "mp3_24000_48": 48000, "mp3_44100_32": 32000, "mp3_44100_64": 64000,
-               "mp3_44100_96": 96000, "mp3_44100_128": 128000, "mp3_44100_192": 192000}
 MAX_ITEMS = 3000
 TEXT_LIMIT = 400_000          # one rewritten turn; the widget had no length limit either
 KEY_PART = re.compile(r"[A-Za-z0-9_.:-]{1,200}")
@@ -58,17 +49,14 @@ RETRY_DELAYS = (0.5, 1, 2, 4, 8)  # the widget's elevenFetchChunk backoff, trans
 # The settings section (ReadAloudSettings): the rewrite's own provider/model, beside elevenlabs.json.
 SETTINGS_PATH = CONFIG_PATH.parent / "read-aloud.json"
 API = "https://api.elevenlabs.io"
-REWRITE_PROVIDERS = ("anthropic", "openrouter", "deepinfra")
 REWRITE_MODEL = re.compile(r"[A-Za-z0-9_.:/@-]{1,200}")
-# Refine's own thinking levels (refine-core.js THINK_LEVELS); each provider maps them as it does for Refine.
-REWRITE_THINKING = ("low", "medium", "high", "xhigh", "max")
 VOICE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 TTS_MODEL = re.compile(r"[a-z0-9_.-]{1,80}")
-# When the account's model list cannot be read: ElevenLabs' current text-to-speech models.
-FALLBACK_TTS_MODELS = [{"id": "eleven_multilingual_v2", "name": "Eleven Multilingual v2"},
-                       {"id": "eleven_v3", "name": "Eleven v3"},
-                       {"id": "eleven_turbo_v2_5", "name": "Eleven Turbo v2.5"},
-                       {"id": "eleven_flash_v2_5", "name": "Eleven Flash v2.5"}]
+
+
+def _catalog():
+    """The Read-Aloud slice of the one models catalog, read fresh so a live models.json edit needs no restart."""
+    return model_catalog.read_aloud_descriptor()
 
 
 class ReadAloudError(Exception):
@@ -223,7 +211,7 @@ def item_id(key):
 #   id=opc-pane@ReadAloudConfig,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Read Aloud's ElevenLabs settings from Dan's local elevenlabs.json (key, voice, model, voice settings, chunk size, playback rate, cache ceiling), re-read when the file changes; public() never carries the key.,
+#   comment=Reads local ElevenLabs overrides over the live models catalog defaults and bitrate table, invalidating the merged cache when either source changes; public() never carries the key.,
 # ]
 class ReadAloudConfig:
     def __init__(self, path=CONFIG_PATH):
@@ -241,16 +229,21 @@ class ReadAloudConfig:
                 raise ReadAloudError(503, "not-configured", "ElevenLabs is not set up: add your key in 🔊 Read Aloud settings "
                                      f"(⚙ here, Refine setup on the phone, ⚙ Refine settings on the desktop; it is kept in {self.path}), "
                                      "then click again") from None
+            # The catalog loader is stat-cached; include its descriptor in the merge key so default edits
+            # propagate without an unrelated elevenlabs.json write. Never blame catalog errors on that file.
+            catalog = _catalog()
+            stamp = (*stamp, catalog)
             if stamp != self._stamp:
+                defaults = catalog["defaults"]
                 try:
                     raw = json.loads(self.path.read_text(encoding="utf-8"))
                     if not isinstance(raw, dict):
                         raise ValueError("not an object")
-                    data = {**DEFAULTS, **{k: v for k, v in raw.items() if k in DEFAULTS or k == "api_key"}}
-                    data["voice_settings"] = {**DEFAULTS["voice_settings"], **(raw.get("voice_settings") or {})}
+                    data = {**defaults, **{k: v for k, v in raw.items() if k in defaults or k == "api_key"}}
+                    data["voice_settings"] = {**defaults["voice_settings"], **(raw.get("voice_settings") or {})}
                     if not isinstance(data.get("api_key"), str) or not data["api_key"].strip():
                         raise ValueError("api_key missing")
-                    if data["output_format"] not in MP3_BITRATE:
+                    if data["output_format"] not in catalog["mp3_bitrate"]:
                         raise ValueError("output_format must be an mp3_* format")
                     data["chunk_chars"] = min(9500, max(300, int(data["chunk_chars"])))
                     data["continuity_chars"] = min(2000, max(0, int(data["continuity_chars"])))
@@ -411,13 +404,15 @@ class ElevenLabsAccount:
 #   id=opc-pane@ReadAloudSettings,
 #   slice_labels=opc-pane,opc-agents-prompts,
 #   kind=ast,
-#   comment=The Read Aloud settings section's server half shared by phone and desktop: ElevenLabs key (elevenlabs.json, mode 600; masked in responses), voice, hardcoded DEFAULTS, MP3_BITRATE, FALLBACK_TTS_MODELS, and rewrite provider/model/thinking overrides validated against hardcoded REWRITE_PROVIDERS and REWRITE_THINKING (read-aloud.json; none follows Refine). ElevenLabs is called only on test and catalog refresh; voice/model lists are cached on disk per key.,
+#   comment=The Read Aloud settings section's server half shared by phone and desktop: ElevenLabs key (elevenlabs.json, mode 600; masked in responses), voice, and the one config/models.json Read-Aloud descriptor (defaults, MP3 bitrates, fallback TTS models) plus rewrite provider/model/thinking overrides validated against its rewrite_providers and rewrite_thinking (read-aloud.json; none follows Refine). ElevenLabs is called only on test and catalog refresh; voice/model lists are cached on disk per key.,
 # ]
 class ReadAloudSettings:
-    def __init__(self, config=None, account=None, path=SETTINGS_PATH, catalog_path=STATE_DIR / "elevenlabs-catalog.json"):
-        self.config = config or ReadAloudConfig()
+    def __init__(self, config=None, account=None, path=SETTINGS_PATH, catalog_path=STATE_DIR / "elevenlabs-catalog.json",
+                 *, config_path=None, settings_path=None):
+        self.config = config if config is not None else ReadAloudConfig(config_path if config_path is not None else CONFIG_PATH)
         self.account = account or ElevenLabsAccount()
-        self.path, self.catalog_path = Path(path), Path(catalog_path)
+        self.path = Path(settings_path if settings_path is not None else path)
+        self.catalog_path = Path(catalog_path)
         self.lock = threading.Lock()
 
     @staticmethod
@@ -442,9 +437,10 @@ class ReadAloudSettings:
 
     def rewrite(self):
         raw = self._json(self.path, False)
-        provider = raw.get("rewrite_provider") if raw.get("rewrite_provider") in REWRITE_PROVIDERS else None
+        catalog = _catalog()
+        provider = raw.get("rewrite_provider") if raw.get("rewrite_provider") in catalog["rewrite_providers"] else None
         model = raw.get("rewrite_model") if provider and isinstance(raw.get("rewrite_model"), str) and REWRITE_MODEL.fullmatch(raw["rewrite_model"]) else None
-        thinking = raw.get("rewrite_thinking") if raw.get("rewrite_thinking") in REWRITE_THINKING else None
+        thinking = raw.get("rewrite_thinking") if raw.get("rewrite_thinking") in catalog["rewrite_thinking"] else None
         return {"provider": provider, "model": model, "thinking": thinking}
 
     def view(self):
@@ -454,20 +450,43 @@ class ReadAloudSettings:
         catalog = self._json(self.catalog_path, False)
         if not key or catalog.get("key") != key_print(key):
             catalog = {}
+        descriptor = _catalog()
+        defaults = descriptor["defaults"]
         public = self.config.public()
         return {"configured": public["configured"], "error": public.get("error"),
                 "key": {"set": bool(key), "masked": mask_key(key)},
-                "voiceId": raw.get("voice_id") if isinstance(raw.get("voice_id"), str) else DEFAULTS["voice_id"],
+                "voiceId": raw.get("voice_id") if isinstance(raw.get("voice_id"), str) else defaults["voice_id"],
                 "voiceName": raw.get("voice_name") if isinstance(raw.get("voice_name"), str) else None,
-                "modelId": raw.get("model_id") if isinstance(raw.get("model_id"), str) else DEFAULTS["model_id"],
-                "defaultModelId": DEFAULTS["model_id"], "rewrite": self.rewrite(),
-                "voices": catalog.get("voices"), "models": catalog.get("models") or FALLBACK_TTS_MODELS,
+                "modelId": raw.get("model_id") if isinstance(raw.get("model_id"), str) else defaults["model_id"],
+                "defaultModelId": defaults["model_id"], "rewrite": self.rewrite(),
+                "voices": catalog.get("voices"), "models": catalog.get("models") or descriptor["fallback_tts_models"],
                 "modelsFromAccount": bool(catalog.get("models")), "catalogAt": catalog.get("at"),
                 "configPath": str(self.config.path)}
+
+    def save(self, changes):
+        """Save the section from the nested shape view() answers (``rewrite`` holds provider/model/thinking).
+
+        The pane route keeps its flat camelCase fields on update(); this is the same one writer, so a caller
+        holding a settings document can save exactly what it read back."""
+        if not isinstance(changes, dict):
+            raise ReadAloudError(400, "schema", "settings are an object")
+        mapped = {key: value for key, value in changes.items() if key != "rewrite"}
+        rewrite = changes.get("rewrite")
+        if rewrite is not None:
+            if not isinstance(rewrite, dict) or set(rewrite) - {"provider", "model", "thinking"}:
+                raise ReadAloudError(400, "schema", "rewrite carries provider, model and/or thinking")
+            if "provider" in rewrite:
+                mapped["rewriteProvider"] = rewrite["provider"]
+            if "model" in rewrite:
+                mapped["rewriteModel"] = rewrite["model"]
+            if "thinking" in rewrite:
+                mapped["rewriteThinking"] = rewrite["thinking"]
+        return self.update(mapped)
 
     def update(self, changes):
         """Save the fields given; an unreadable elevenlabs.json is never overwritten."""
         eleven, rewrite = {}, None
+        catalog = _catalog()
         if "apiKey" in changes:
             key = changes["apiKey"]
             if not isinstance(key, str) or not re.fullmatch(r"[\x21-\x7e]{16,256}", key.strip()):
@@ -486,16 +505,16 @@ class ReadAloudSettings:
             eleven["model_id"] = changes["modelId"]
         if "rewriteProvider" in changes:
             provider, model = changes["rewriteProvider"] or None, changes.get("rewriteModel") or None
-            if provider is not None and provider not in REWRITE_PROVIDERS:
-                raise ReadAloudError(400, "schema", "rewriteProvider is anthropic, openrouter, deepinfra or empty (Refine's)")
+            if provider is not None and provider not in catalog["rewrite_providers"]:
+                raise ReadAloudError(400, "schema", "rewriteProvider is " + ", ".join(catalog["rewrite_providers"]) + " or empty (Refine's)")
             if model is not None and (provider is None or not isinstance(model, str) or not REWRITE_MODEL.fullmatch(model)):
                 raise ReadAloudError(400, "schema", "rewriteModel is a model id, with a rewriteProvider")
             rewrite = {"rewrite_provider": provider, "rewrite_model": model}
         if "rewriteThinking" in changes:
             # Independent of the model: None (or empty) follows Refine's thinking level.
             thinking = changes["rewriteThinking"] or None
-            if thinking is not None and thinking not in REWRITE_THINKING:
-                raise ReadAloudError(400, "schema", "rewriteThinking is low, medium, high, xhigh, max or empty (Refine's)")
+            if thinking is not None and thinking not in catalog["rewrite_thinking"]:
+                raise ReadAloudError(400, "schema", "rewriteThinking is " + ", ".join(catalog["rewrite_thinking"]) + " or empty (Refine's)")
             rewrite = {**(rewrite or {}), "rewrite_thinking": thinking}
         with self.lock:
             if eleven:
@@ -560,16 +579,24 @@ def synthesis_digest(voice):
     return hashlib.sha256(json.dumps(synthesis_identity(voice), sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:32]
 
 
-def mp3_seconds(size, output_format):
-    """A constant-bitrate MP3's length from its size: what the seek bar needs before the browser loads a chunk."""
-    return round(size * 8 / MP3_BITRATE.get(output_format, 128000), 2)
+def mp3_seconds(size, output_format, bitrate=None):
+    """A constant-bitrate MP3's length from its size: what the seek bar needs before the browser loads a chunk.
+
+    A caller reading many parts passes the catalog's bitrate table once, so a long item view costs one read."""
+    catalog = None if bitrate is not None else _catalog()
+    table = bitrate if bitrate is not None else catalog["mp3_bitrate"]
+    rate = table.get(output_format)
+    if rate is None:
+        descriptor = catalog if catalog is not None else _catalog()
+        rate = table[descriptor["defaults"]["output_format"]]
+    return round(size * 8 / rate, 2)
 
 
 # @beacon[
 #   id=opc-pane@ReadAloudStore,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Saved readings and View sections retain their exact parts and MP3s; passes append stable parts with optional since replies. A lazy in-memory item/audio-size index drives the 2 GB default LRU cache without rescanning per synthesis and counts every per-voice variant; cache-use timestamps persist at most once a minute. Independent on-demand parts keep voice continuity and the saved voice; an explicit per-request voiceId only changes the voice id and caches a variant beside the part. Short cues share this cache by text and synthesis voice.,
+#   comment=Saved readings and View sections retain exact parts and MP3s; passes append stable parts with optional since replies. Defaults bitrates and cache ceiling come from the shared models catalog. A lazy item/audio-size index avoids rescanning per synthesis and counts every voice variant; cache-use timestamps persist at most once a minute. Parts keep continuity and saved synthesis choices; explicit voiceId caches a variant beside the part. Short cues share this cache by text and synthesis voice.,
 # ]
 class ReadAloudStore:
     def __init__(self, root=STATE_DIR, config=None, voice=None, clock=time.time):
@@ -654,8 +681,9 @@ class ReadAloudStore:
     def _view(self, item, since=None):
         """Original full reply, or only parts at/after since, with absolute indexes and no repeated text body."""
         self._ensure_index()
+        catalog = _catalog()
         voice = item.get("voice") or {}
-        fmt = voice.get("output_format", DEFAULTS["output_format"])
+        fmt = voice.get("output_format", catalog["defaults"]["output_format"])
         chunks = []
         start = since if since is not None and since <= len(item["chunks"]) else 0
         for index in range(start, len(item["chunks"])):
@@ -663,7 +691,7 @@ class ReadAloudStore:
             size = self.items[item["id"]]["audio"].get(index)
             spoken = item.get("speech", item["chunks"])[index]
             chunks.append({"index": index, "text": chunk, "chars": len(spoken), "cached": size is not None,
-                           "bytes": size, "seconds": mp3_seconds(size, fmt) if size else None})
+                           "bytes": size, "seconds": mp3_seconds(size, fmt, catalog["mp3_bitrate"]) if size else None})
         result = {"id": item["id"], "key": item["key"], "sourceHash": item["sourceHash"], "text": item["text"],
                 "chunks": chunks, "meta": item.get("meta") or {}, "createdAt": item["createdAt"],
                 "complete": item.get("complete", True),
@@ -718,7 +746,8 @@ class ReadAloudStore:
         except ReadAloudError:
             config = None  # the rewrite is kept anyway; its voice is chosen when ElevenLabs is set up
         ident = item_id(key)
-        chunks = listening_chunks(text, (config or DEFAULTS)["chunk_chars"], (config or DEFAULTS)["first_chunk_chars"])
+        defaults = config or _catalog()["defaults"]
+        chunks = listening_chunks(text, defaults["chunk_chars"], defaults["first_chunk_chars"])
         speech = [speech_text(chunk) for chunk in chunks]
         if not chunks or not all(speech):
             raise ReadAloudError(400, "schema", "nothing to read: the rewritten text has no words")
@@ -746,7 +775,7 @@ class ReadAloudStore:
         now = self.clock()
         item = {"schemaVersion": 1, "id": ident, "key": key, "sourceHash": source_hash, "text": text, "chunks": chunks, "speech": speech,
                 "voice": voice_of(config) if config else None,
-                "continuity": (config or DEFAULTS)["continuity_chars"], "meta": meta, "createdAt": now, "usedAt": now, "costs": {}}
+                "continuity": defaults["continuity_chars"], "meta": meta, "createdAt": now, "usedAt": now, "costs": {}}
         if segment is not None:
             item.update(run=run, segments=[len(chunks)], complete=done)
         with self.lock:
@@ -790,7 +819,7 @@ class ReadAloudStore:
     #   id=opc-pane@ReadAloudStore.audio,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=One independently deduplicated MP3 part: optional captured createdAt/sourceHash is checked before acquisition and cached return; replacement across synthesis is rejected too. An optional per-request voiceId changes only the saved voice id, keeps the captured model/settings/format and caches a lazy per-voice variant keyed by synthesis identity, leaving the saved reading and other devices untouched. Old unpinned and cue callers keep their interface and stored formats.,
+    #   comment=One independently deduplicated MP3 part using catalog-owned defaults and bitrate metadata: optional captured createdAt/sourceHash is checked before acquisition and cached return; replacement across synthesis is rejected too. A per-request voiceId changes only the saved voice id and caches its own synthesis variant, preserving captured model settings format and all other devices. Unpinned and cue callers retain their interface.,
     # ]
     def audio(self, ident, index, generation=None, voice_id=None):
         """One part, optionally pinned to captured createdAt/sourceHash, never a replacement's cached or fresh speech.
@@ -850,7 +879,7 @@ class ReadAloudStore:
                     data = path.read_bytes()
                     self._audio_size(ident, slot, len(data))
                     self._touch(ident)
-                    fmt = (override or current.get("voice") or DEFAULTS)["output_format"]
+                    fmt = (override or current.get("voice") or _catalog()["defaults"])["output_format"]
                     return data, True, mp3_seconds(len(data), fmt)
                 self._audio_size(ident, slot, None)
                 item = current
@@ -906,10 +935,11 @@ class ReadAloudStore:
     def _prune(self, keep=None):
         """Indexed LRU eviction: no disk inventory after first use, and no sort while both ceilings fit."""
         self._ensure_index()
+        defaults = _catalog()["defaults"]
         try:
-            limit = int(self.config.load().get("cache_max_mb", DEFAULTS["cache_max_mb"])) * 1024 * 1024
+            limit = int(self.config.load().get("cache_max_mb", defaults["cache_max_mb"])) * 1024 * 1024
         except ReadAloudError:
-            limit = DEFAULTS["cache_max_mb"] * 1024 * 1024
+            limit = defaults["cache_max_mb"] * 1024 * 1024
         if len(self.items) <= MAX_ITEMS and self.audio_bytes <= limit:
             return
         for ident in sorted(self.items, key=lambda ident: (self.items[ident]["usedAt"], ident)):

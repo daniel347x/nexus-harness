@@ -27,8 +27,17 @@
   const ITEMS_CUE_TEXT = 'Next starred item in five seconds.';
   const AUTO_TITLES = { rounds: 'When a reply plays to its end, mark it read and play the next unread one (kept in this browser)', items: 'When an item plays to its end, play the next one as the list shows it; nothing is marked (kept in this browser)' };
   const RATES = [0.75, 1, 1.1, 1.2, 1.25, 1.35, 1.5, 1.75, 2];
-  const DEFAULT_MODELS = opcRefineResolver.DEFAULT_MODELS;
-  const PROVIDER_LABEL = { anthropic: 'Anthropic', openrouter: 'OpenRouter', deepinfra: 'DeepInfra' };
+  // The provider, model and thinking vocabulary is read live from the one resolver and the model
+  // catalog (refine-settings.js opcModelDescriptors): nothing here snapshots it at parse time, so a
+  // catalog that settles after this file loads fills the pickers, and a failed one leaves them
+  // honestly empty. Each reader tolerates the pre-settlement shapes ({}, [] and null).
+  function resolverProviders() { const got = globalThis.opcRefineResolver?.PROVIDERS; return got && typeof got === 'object' ? got : {}; }
+  function providerIds() { return Object.keys(resolverProviders()); }
+  function providerLabel(p) { const label = resolverProviders()[p]?.label; return typeof label === 'string' && label ? label : p; }
+  function defaultModel(p) { const model = globalThis.opcRefineResolver?.DEFAULT_MODELS?.[p]; return typeof model === 'string' ? model : ''; }
+  function thinkLevels() { const levels = globalThis.opcRefineCore?.THINK_LEVELS; return Array.isArray(levels) ? levels : []; }
+  function transportProvider(p) { return typeof p === 'string' && p !== '' && globalThis.opcRefineCore?.isTransportProvider?.(p) === true; }
+  async function catalogReady() { try { await globalThis.opcModelDescriptors?.ready?.(); } catch (_) {} }
   // A twentieth of a second of silence played inside the click itself, so iOS lets the same element play later
   // without a new tap (8 kHz, 8-bit mono PCM: 44-byte header, then 400 samples at the 128 midpoint).
   const SILENT_WAV = (() => {
@@ -209,9 +218,10 @@
   // catalogue) comes from the one resolver; the saved model and the shared default join when
   // the list lacks them, so an explicit override stays selectable.
   function refineModels(p) {
-    const list = opcRefineResolver.catalogueFor(resolverStorage, p).catalogue.slice();
-    for (const m of [setting('refine_' + p + '_model'), DEFAULT_MODELS[p]]) if (m && m.trim() && !list.includes(m)) list.push(m);
-    return list;
+    let catalogue = [];
+    try { const got = opcRefineResolver.catalogueFor(resolverStorage, p)?.catalogue; catalogue = Array.isArray(got) ? got.slice() : []; } catch (_) { catalogue = []; }
+    for (const m of [setting('refine_' + p + '_model'), defaultModel(p)]) if (typeof m === 'string' && m.trim() && !catalogue.includes(m)) catalogue.push(m);
+    return catalogue;
   }
   // The rewrite's own provider/model and thinking level from the 🔊 Read Aloud settings (server-side, shared by phone and
   // desktop), each independently else Refine's (null = both Refine's). Another provider uses Refine's key for it in this
@@ -220,7 +230,14 @@
     try { const got = await api('GET', '/api/read-aloud/settings'); return got && got.rewrite && (got.rewrite.provider || got.rewrite.thinking) ? got.rewrite : null; }
     catch (_) { return null; }
   }
-  const chosenThinking = (thinking, choice) => opcRefineCore.THINK_LEVELS.includes(choice?.thinking) ? choice.thinking : thinking;
+  // An explicit saved rewrite level: with live levels it must be one of them; before the catalog
+  // settles (no live levels) a non-empty saved value passes verbatim rather than becoming a guess.
+  function chosenThinking(thinking, choice) {
+    const saved = typeof choice?.thinking === 'string' ? choice.thinking.trim() : '';
+    const levels = thinkLevels();
+    if (!levels.length) return saved || thinking;
+    return levels.includes(saved) ? saved : thinking;
+  }
   // Display only: share one early settings read across all the listening buttons in
   // this page. Actual rewrites still read the server choice when they start.
   const rewriteButtons = new WeakMap();
@@ -276,10 +293,23 @@
   function withChoice(s, choice) {
     if (!choice) return s;
     let out = s;
-    if (Object.hasOwn(DEFAULT_MODELS, choice.provider || '')) {
-      const p = choice.provider, model = choice.model || opcRefineResolver.modelFor(resolverStorage, p).model;
-      if (p !== s.provider || model !== s.model)
-        out = { ...out, provider: p, model, apiKey: (setting('refine_' + p + '_api_key', '') || '').trim(), outputTokens: null, readAloudModel: true };
+    const p = typeof choice.provider === 'string' ? choice.provider.trim() : '';
+    // The full transport vocabulary (core.isTransportProvider), not the live default map: an
+    // unsettled or failed catalog answers {} there, and a valid saved provider must still win.
+    if (transportProvider(p)) {
+      let model = typeof choice.model === 'string' ? choice.model.trim() : '';
+      if (!model) {
+        // The saved Refine model is the second authority; an unsettled catalog offers no default,
+        // and sending an undefined model would fail later with a less useful message.
+        try { const got = opcRefineResolver.modelFor(resolverStorage, p)?.model; model = typeof got === 'string' ? got.trim() : ''; } catch (_) { model = ''; }
+      }
+      if (!model) throw plain('Read Aloud’s rewrite model for ' + providerLabel(p) + ' is missing: the model catalog (/api/app/metadata) has not answered and no saved Refine model exists for that provider. Add a model in ⚙ Refine settings (or Refine setup on the phone), then Retry the catalog.');
+      const tokens = opcRefineResolver.outputTokensFor(resolverStorage, p, model);
+      if (tokens.outputTokens !== out.outputTokens) out = { ...out, outputTokens: tokens.outputTokens };
+      if (p !== s.provider || model !== s.model) {
+        out = { ...out, provider: p, model, apiKey: (setting('refine_' + p + '_api_key', '') || '').trim(),
+          readAloudModel: true };
+      }
     }
     // The level is Refine's own scale; refine-core maps it per provider exactly as it does for Refine.
     const thinking = chosenThinking(null, choice);
@@ -558,8 +588,8 @@
     if (e && (e.userCanceled || e.name === 'AbortError')) return 'Cancelled · ' + lost + '.';
     if (e && e.wasAbort) return 'The rewrite ran past its time limit and was stopped; ' + lost + '. Try again, or lower ' +
       (s.readAloudThinking ? 'the rewrite thinking in 🔊 Read Aloud settings.' : 'Refine\'s thinking level.');
-    if (e && (e.status === 401 || e.status === 403)) return (PROVIDER_LABEL[s.provider] || s.provider) + ' rejected the Refine API key (HTTP ' + e.status + '). Check it in ⚙ Refine settings.';
-    if (e && e.status === 429) return (PROVIDER_LABEL[s.provider] || s.provider) + ' is rate-limiting (HTTP 429) even after retries; try again in a minute.';
+    if (e && (e.status === 401 || e.status === 403)) return providerLabel(s.provider) + ' rejected the Refine API key (HTTP ' + e.status + '). Check it in ⚙ Refine settings.';
+    if (e && e.status === 429) return providerLabel(s.provider) + ' is rate-limiting (HTTP 429) even after retries; try again in a minute.';
     return 'The rewrite failed: ' + ((e && e.message) || String(e));
   }
 
@@ -586,7 +616,7 @@
   //   id=opc-pane@readAloudRewrite,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One listening job outlives its player with captured native context frozen prompts short-first passes bounded frames and coherent full-item deltas. Hidden-page suspension does not spend its caller-owned per-pass deadline; visible stalls and explicit cancellation still stop it. Shared provider retry caching and lease stay unchanged. Failed passes keep last-good words; deliberately aborted jobs are never reused Regenerate replaces the held job and only its current owner deletes the key.,
+  //   comment=One listening job outlives its player with captured native context frozen prompts short-first passes bounded frames and coherent full-item deltas; it waits for opcModelDescriptors.ready() before resolving the saved rewrite choice, so a click during loading uses the catalog it names and an unanswered one only keeps explicit saved values. Hidden-page suspension does not spend its caller-owned per-pass deadline; visible stalls and explicit cancellation still stop it. Shared provider retry caching and lease stay unchanged. Failed passes keep last-good words; deliberately aborted jobs are never reused Regenerate replaces the held job and only its current owner deletes the key.,
   // ]
   function rewrite(spec, { noContext = false, replace = false } = {}) {
     spec = captureSpec(spec);
@@ -601,8 +631,12 @@
     job.promise = (async () => {
       const release = lease(), started = Date.now();
       try {
+        // A rewrite click waits for the catalog's own answer, then reads the saved choice through
+        // it; an unanswered catalog leaves explicit saved values usable in withChoice.
+        await catalogReady();
+        if (job.controller.signal.aborted) throw plain('cancelled');
         const s = withChoice(settingsFor(spec), await rewriteChoice());
-        if (!s.apiKey && s.readAloudModel) throw plain('No ' + (PROVIDER_LABEL[s.provider] || s.provider) + ' API key in this browser for Read Aloud\'s rewrite model (' + s.model + '): add that provider\'s key in ⚙ Refine settings (the editor) or Refine setup (the phone), or set 🔊 Read Aloud back to Refine\'s model.');
+        if (!s.apiKey && s.readAloudModel) throw plain('No ' + providerLabel(s.provider) + ' API key in this browser for Read Aloud\'s rewrite model (' + s.model + '): add that provider\'s key in ⚙ Refine settings (the editor) or Refine setup (the phone), or set 🔊 Read Aloud back to Refine\'s model.');
         if (!s.apiKey) throw plain('No Refine API key in this browser. Read Aloud rewrites with Refine\'s provider: add the key in ⚙ Refine settings (the editor) or Refine setup (the phone), then try again.');
         let ctx = null, contextNote = noContext ? 'without the conversation (your choice)' : spec.contextQuery ? '' : (spec.contextNote || 'no conversation context for this view');
         if (!noContext && spec.contextQuery) {
@@ -1242,7 +1276,7 @@
   //   id=opc-pane@readAloudSettingsPanel,
   //   slice_labels=opc-pane,opc-agents-prompts,
   //   kind=ast,
-  //   comment=One phone/desktop/player settings section with a named account-backed voice dropdown, rewrite provider/model/thinking selectors populated from hardcoded PROVIDER_LABEL, opcRefineResolver.DEFAULT_MODELS and opcRefineCore.THINK_LEVELS, and shared successful settings updates. Opening loads persisted choices and automatically reads an uncached account catalogue; refresh failure keeps the chosen voice and last-good list. Serialized voice saves affect future generation and cues without interrupting current speech; no speech generation or credential read is introduced.,
+  //   comment=One phone/desktop/player settings section with a named account-backed voice dropdown and rewrite provider/model/thinking selectors read live from opcRefineResolver.PROVIDERS/DEFAULT_MODELS and opcRefineCore.THINK_LEVELS, so a catalog that settles after first paint repopulates them and an explicit saved provider, model or thinking stays visible while metadata is loading or failed. A catalog status line and Retry name /api/app/metadata; shared successful settings updates, opening loads persisted choices and automatically reads an uncached account catalogue, refresh failure keeps the chosen voice and last-good list. Serialized voice saves affect future generation and cues without interrupting current speech; no speech generation or credential read is introduced.,
   // ]
   function settingsPanel(host, { doc = host.ownerDocument || document, open: startOpen = false } = {}) {
     voicePreferenceUpdates();
@@ -1255,6 +1289,9 @@
     const label = text => element(doc, 'label', text, 'ra-set-label');
     const rewriteSel = element(doc, 'select', null, 'ra-set-rewrite', { 'aria-label': 'Read Aloud rewrite model' });
     const thinkSel = element(doc, 'select', null, 'ra-set-thinking', { 'aria-label': 'Read Aloud rewrite thinking level' });
+    const catLine = element(doc, 'div', '', 'ra-set-catalog', { role: 'status' });
+    const catRetry = button('Retry', 'Load the model catalog (/api/app/metadata) again; saved rewrite choices stay usable');
+    const catalogRow = line(catLine, catRetry);
     const keyNow = element(doc, 'span', '…', 'ra-set-keynow');
     const keyIn = element(doc, 'input', null, 'ra-set-key', { type: 'password', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false',
       placeholder: 'Paste a key to set or replace it', 'aria-label': 'ElevenLabs API key' });
@@ -1281,6 +1318,7 @@
     body.append(
       label('Rewrite model'), line(rewriteSel),
       label('Rewrite thinking'), line(thinkSel),
+      catalogRow,
       element(doc, 'p', 'Both Same as Refine by default, each chosen on its own. Another model uses that provider\'s Refine API key in this browser; the thinking level is Refine\'s scale, applied to whichever model rewrites; history stays Refine\'s.', 'ra-set-hint'),
       label('ElevenLabs API key'), line(keyNow), line(keyIn, keySave, keyTest),
       label('Voice'), line(voiceSel, voiceLoad), voiceStatus, configLocation,
@@ -1295,21 +1333,63 @@
     let view = null, busy = false;
     const say = (text, kind = '') => { status.textContent = text; status.dataset.kind = kind; };
     const option = (value, text) => { const o = element(doc, 'option', text); o.value = value; return o; };
+    // The catalog's own status beside the two pickers: a save never hides that the model list is
+    // missing, and Retry asks the one descriptor owner again without touching saved choices.
+    function paintCatalog() {
+      const descriptors = globalThis.opcModelDescriptors;
+      const state = descriptors?.state || {};
+      const status = state.status || 'unavailable';
+      catLine.textContent = status === 'ready' ? '' : status === 'loading' ? 'Model catalog loading…'
+        : 'Model catalog unavailable' + (state.error ? ' (' + state.error + ')' : '') + ' · saved rewrite choices stay usable; Retry loads it.';
+      catLine.dataset.kind = status === 'ready' || status === 'loading' ? '' : 'error';
+      catalogRow.hidden = status === 'ready';
+      catRetry.disabled = status === 'loading';
+    }
+    catRetry.onclick = () => {
+      const descriptors = globalThis.opcModelDescriptors;
+      if (typeof descriptors?.retry !== 'function') return;
+      catRetry.disabled = true;
+      paintCatalog();
+      void Promise.resolve(descriptors.retry()).then(() => { catRetry.disabled = false; paintCatalog(); },
+        () => { catRetry.disabled = false; paintCatalog(); });
+    };
+    let unsubscribeCatalog = () => {};
+    try {
+      const descriptors = globalThis.opcModelDescriptors;
+      if (typeof descriptors?.subscribe === 'function') {
+        const off = descriptors.subscribe(() => { paintCatalog(); paint(); });
+        if (typeof off === 'function') unsubscribeCatalog = off;
+      }
+    } catch (_) {}
+    paintCatalog();
     function paint() {
       const v = view; if (!v) return;
       const groups = [option('', 'Same as Refine')];
-      const chosen = v.rewrite && v.rewrite.provider ? v.rewrite.provider + '|' + (v.rewrite.model || opcRefineResolver.modelFor(resolverStorage, v.rewrite.provider).model || '') : '';
-      for (const p of Object.keys(DEFAULT_MODELS)) {
-        const g = element(doc, 'optgroup', null, null, { label: PROVIDER_LABEL[p] });
+      let ownModel = '';
+      if (v.rewrite && v.rewrite.provider) {
+        ownModel = typeof v.rewrite.model === 'string' ? v.rewrite.model : '';
+        if (!ownModel) { try { ownModel = opcRefineResolver.modelFor(resolverStorage, v.rewrite.provider)?.model || ''; } catch (_) { ownModel = ''; } }
+      }
+      const chosen = v.rewrite && v.rewrite.provider ? v.rewrite.provider + '|' + ownModel : '';
+      const ids = providerIds();
+      // A saved provider whose row the catalog no longer lists stays visible and selectable.
+      if (v.rewrite && v.rewrite.provider && !ids.includes(v.rewrite.provider)) ids.push(v.rewrite.provider);
+      for (const p of ids) {
+        const g = element(doc, 'optgroup', null, null, { label: providerLabel(p) });
         const models = refineModels(p);
         if (v.rewrite && v.rewrite.provider === p && v.rewrite.model && !models.includes(v.rewrite.model)) models.push(v.rewrite.model);
         for (const m of models) g.append(option(p + '|' + m, m));
-        g.append(option(p + '|', 'Other ' + PROVIDER_LABEL[p] + ' model id…'));
+        g.append(option(p + '|', 'Other ' + providerLabel(p) + ' model id…'));
         groups.push(g);
       }
       rewriteSel.replaceChildren(...groups); rewriteSel.value = chosen;
-      thinkSel.replaceChildren(option('', 'Same as Refine'), ...opcRefineCore.THINK_LEVELS.map(level => option(level, level)));
-      thinkSel.value = v.rewrite && opcRefineCore.THINK_LEVELS.includes(v.rewrite.thinking) ? v.rewrite.thinking : '';
+      const levels = thinkLevels().slice();
+      const savedThinking = v.rewrite && typeof v.rewrite.thinking === 'string' ? v.rewrite.thinking : '';
+      // An explicit saved level stays selected while the catalog is loading or failed.
+      if (savedThinking && !levels.includes(savedThinking)) levels.push(savedThinking);
+      thinkSel.replaceChildren(option('', 'Same as Refine'), ...levels.map(level => option(level, level)));
+      thinkSel.value = savedThinking;
+      paintCatalog();
       keyNow.textContent = v.key && v.key.set ? 'Saved · ' + v.key.masked : 'Not set yet';
       const voices = (v.voices || []).slice();
       if (!voices.some(x => x.id === v.voiceId)) voices.unshift({ id: v.voiceId, name: v.voiceName || v.voiceId });
@@ -1370,7 +1450,7 @@
       const [p, m] = rewriteSel.value.split('|');
       if (!p) return void save({ rewriteProvider: '' }, 'Rewrite model (Same as Refine)');
       let model = m;
-      if (!model) { model = (win.prompt && win.prompt(PROVIDER_LABEL[p] + ' model id for Read Aloud\'s rewrite') || '').trim(); if (!model) return paint(); }
+      if (!model) { model = (win.prompt && win.prompt(providerLabel(p) + ' model id for Read Aloud\'s rewrite') || '').trim(); if (!model) return paint(); }
       void save({ rewriteProvider: p, rewriteModel: model }, 'Rewrite model ' + model);
     };
     thinkSel.onchange = () => { void save({ rewriteThinking: thinkSel.value }, 'Rewrite thinking ' + (thinkSel.value || '(Same as Refine)')); };
@@ -1397,7 +1477,7 @@
     box.addEventListener('toggle', () => { if (box.open && !loaded) { loaded = true; void load(); } });
     host.append(box);
     if (startOpen) { box.open = true; if (!loaded) { loaded = true; void load(); } }
-    return { box, load, get view() { return view; } };
+    return { box, load, get view() { return view; }, dispose() { try { unsubscribeCatalog(); } catch (_) {} } };
   }
   // Every page that loads this file gets the section wherever it marks a host (m.html's Refine setup, index.html's
   // ⚙ Refine settings); nothing is read until the section is opened.

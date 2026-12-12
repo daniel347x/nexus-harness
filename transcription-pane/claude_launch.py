@@ -35,6 +35,7 @@ _SCRIPTS_PATH = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS_PATH not in sys.path:
     sys.path.insert(0, _SCRIPTS_PATH)
 import mark_document  # noqa: E402  (the one lazily opened MarkStore per call)
+import model_catalog  # noqa: E402  (the one models, effort and launch catalog)
 from engine.mark.addresses import MarkAddressError, validate_subject  # noqa: E402  (canonical session subjects)
 
 REPO = Path(__file__).resolve().parent.parent
@@ -42,16 +43,6 @@ SCRIPTS = REPO / 'scripts'
 OC_CONFIG = SCRIPTS / '.oc_config.json'
 NAME_LIMIT = 80
 NAMES_LIMIT = 4096
-DEFAULT_MODEL, DEFAULT_EFFORT = 'claude-opus-5-5', 'xhigh'
-# Suggestions for the New Manager form only, never a gate: the form takes any model and the
-# host's own launch rule (claude_headless.launch._validated_model) decides, so a new release
-# launches from the pane without a code change.
-MODELS = ('claude-opus-5-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5')
-AGY_DEFAULT_MODEL, AGY_DEFAULT_EFFORT = 'gemini-4-neon', 'xhigh'
-# Suggestions for the Antigravity (Neon) New Manager form only, never a gate: the host's ACP
-# configOptions check decides live on launch.
-AGY_MODELS = ('gemini-4-neon',)
-AGY_EFFORTS = ('low', 'medium', 'high', 'xhigh')
 BACKENDS = ('claude', 'antigravity')
 # One launch runs the host's native auth/version preflight before it answers. This bounds only
 # this observer's wait; the host's launch is never cancelled by it.
@@ -391,6 +382,31 @@ def _launcher():
     return claude_manager_headless
 
 
+# @beacon[
+#   id=opc-pane@launch_defaults_payload,
+#   slice_labels=opc-pane,opc-agents-prompts,
+#   kind=ast,
+#   comment=Projects live Claude and Antigravity launch defaults suggestions and efforts from the one models catalog, preserving the browser route's string model ids without a duplicate table.,
+# ]
+def launch_defaults_payload():
+    """New Manager's default model/effort and suggestion lists, read live from the one models catalog.
+
+    Suggestions only guide the two forms, never a gate: the browser sends an explicit model and effort,
+    and the host's own launch rule decides. A release edited into ``config/models.json`` appears in both
+    forms with no code change, and no model or effort list lives here."""
+    claude = model_catalog.claude_launch_descriptor()
+    antigravity = model_catalog.antigravity_launch_descriptor()
+    agy_model = antigravity['launch_default']['model']
+    return {'model': claude['launch_default']['model'],
+            'effort': claude['launch_default']['effort'],
+            'models': [item['id'] for item in claude['launch_suggestions']],
+            'efforts': list(claude['efforts']),
+            'antigravity': {'model': agy_model,
+                            'effort': antigravity['launch_default']['effort'],
+                            'models': list(antigravity['models']),
+                            'efforts': list(antigravity['models'][agy_model]['efforts'])}}
+
+
 def _validated_choices(model, effort, backend='claude'):
     if backend not in BACKENDS:
         raise ReaderError(400, 'schema', 'backend must be claude or antigravity')
@@ -477,7 +493,7 @@ def _reach_host(client, start_host, clock, sleep):
 #   id=opc-pane@launch_manager,
 #   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-agents-prompts,
 #   kind=ast,
-#   comment=Launch Claude or Neon Managers with the shared Manager registry birth labels and optional typed Manager Session using module-level hardcoded Claude and Antigravity default models, suggestion lists and efforts; retain browser UUID names host-owner joining no-effect retries and exact registered-UUID replay. Native role and result_required behavior remain unchanged.,
+#   comment=Launch Claude or Neon Managers with the shared Manager registry birth labels and optional typed Manager Session using launch_defaults_payload() — the one config/models.json catalog's Claude and Antigravity defaults, suggestion lists and canonical efforts — and retain browser UUID names host-owner joining no-effect retries and exact registered-UUID replay. Native role and result_required behavior remain unchanged.,
 # ]
 def launch_manager(*, native_uuid, name, model, effort, names, client, start_host=None, run_launch=None,
                    manager_session=None, backend='claude', clock=time.monotonic, sleep=time.sleep):

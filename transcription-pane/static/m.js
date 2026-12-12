@@ -4,7 +4,7 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-conversation,
 //   kind=ast,
-//   comment=Actual phone page with C13 clocks and limits and U29's shared conversation model for reading paging First Latest Show and renewal; its selection and keyboard owners stay. Main words recorder jobs Reply delivery and session-start inputs use the shared composer. Retained-id adapters preserve exact acknowledgements; launch acceptance clears words only when it holds the opening. Conversation and control owners remain separate.,
+//   comment=Actual phone page with C13 clocks and limits and U29's shared conversation model for reading paging First Latest Show and renewal; selection and keyboard owners stay. Model controls subscribe to live descriptors and model-dependent clicks await readiness while explicit saved choices remain usable during failure. Main words recorder jobs Reply delivery and session-start inputs keep the shared composer and exact acknowledgements; launch acceptance clears only its own opening and unrelated conversation controls remain independent.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
@@ -107,7 +107,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   // "Catching up", never a warning, and never a reason to blank rows, disable a button or change Send/Refine.
   const DAMAGED_ROWS = 'stored rows for this conversation are damaged; showing what the raw log allows';
   const REFUSED = new Set([400,403,404,405,409,413]);
-  const DEFAULT_MODELS = opcRefineResolver.DEFAULT_MODELS;
   const state = {managers:[], target:null, selected:null, selectionRevision:0, selectionEpoch:0, selectionMarker:null, draftRevision:0, page:crypto.randomUUID(),
     chat:null, listBusy:false, claudeListVersion:null, ocManagersNext:0, pollBusy:false, checking:false,
     stripDriving:false, stripConvAt:null, scrollIntent:-Infinity, scrollMoved:-Infinity, roundsMoved:-Infinity, roundsSelfScroll:null, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
@@ -406,8 +405,10 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     fitDraft(); renderOlder();
   }
   async function structureRequest(id, text, signal, binding=null) {
+    await globalThis.opcModelDescriptors?.ready?.();
     const resolved=phoneResolved(), p=resolved.provider, apiKey=setting('refine_'+p+'_api_key','').trim(),
       t=binding ? binding.target : state.target;
+    if (!resolved.model) throw new Error('Structure pass unavailable: no model and no catalog (/api/app/metadata) · Retry the catalog in Refine setup');
     if (!apiKey) throw new Error('no Refine key on this phone');
     const omit=noContext() || !t || (!registered(t) && !ocReady(t));
     const ctx=omit ? null : await refineContext(t,state.selectionRevision,signal,resolved.budget*1024).catch(()=>null);
@@ -3085,13 +3086,38 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   }
   function paintThinking() {
     const level=opcRefineResolver.thinkingFor(resolverStorage).thinking;
-    $('thinking').value=level;
+    const levels=[...opcRefineCore.THINK_LEVELS];
+    if (level && !levels.includes(level)) levels.push(level);
+    if (typeof $('thinking').replaceChildren === 'function') $('thinking').replaceChildren(...levels.map(value=>{
+      const option=element('option',globalThis.opcModelDescriptors?.models?.efforts.labels[value] || value); option.value=value; return option;
+    }));
+    $('thinking').value=level || '';
     paintComposerWarning(level);
     for (const which of Object.keys(ADDED)) paintAddedWarning(which,level);
   }
+  function paintModelCatalogHint(host) {
+    const descriptor=globalThis.opcModelDescriptors?.state;
+    if (!host?.querySelector || !host.append || !host.ownerDocument?.createElement) return;
+    let hint=host.querySelector('.model-catalog-status');
+    if (descriptor?.status === 'ready') { hint?.remove(); return; }
+    if (!hint) { hint=element('span','','model-catalog-status dim'); host.append(hint); }
+    hint.textContent=descriptor?.status === 'loading' ? 'Loading model catalog…'
+      : 'Model catalog unavailable ('+(descriptor?.error || '/api/app/metadata')+') · saved selections remain usable. ';
+    if (descriptor?.status !== 'loading') {
+      const button=element('button','Retry'); button.type='button';
+      button.onclick=()=>void globalThis.opcModelDescriptors.retry(); hint.append(button);
+    }
+  }
+  function paintProviderChoices() {
+    const providers=opcRefineResolver.PROVIDERS;
+    if (Object.keys(providers).length && typeof $('provider').replaceChildren === 'function')
+      $('provider').replaceChildren(...Object.entries(providers).map(([key,row])=>{ const option=element('option',row.label); option.value=key; return option; }));
+  }
   function showSetup() {
-    const p=provider(); $('provider').value=p; $('model').value=model(p); $('key').value=setting('refine_'+p+'_api_key','');
+    paintProviderChoices();
+    const p=provider(); $('provider').value=p || ''; $('model').value=model(p) || ''; $('key').value=setting('refine_'+p+'_api_key','');
     paintThinking();
+    paintModelCatalogHint($('setup'));
     $('no-context').checked=noContext();
   }
   // The existing costly-level reminder belongs to the completed work and follows
@@ -3241,13 +3267,19 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('draft').classList.remove('m-refined');
     const running=refiningPill();
     if (running) { const out=composer.cancelRefine(running.id);notice('Refine cancelled; words kept. Nothing sent.');return out; }
+    // A Refine tap waits for the catalog's own answer: its model and output policy decide this request.
+    await globalThis.opcModelDescriptors?.ready?.();
+    const raced=refiningPill();
+    if (raced) { const out=composer.cancelRefine(raced.id);notice('Refine cancelled; words kept. Nothing sent.');return out; }
     const box=$('draft'),id=mainPill(),passage=opcRefineCore.passage(draftText(id),box.selectionStart,box.selectionEnd,mode==='break');
     if (!passage.transcription.trim()) {
       const refused=passage.sinceBreak ? 'Nothing after the last break line (---, ... or …); text kept.' :
         !passage.original.trim() ? 'Nothing to Refine.' : 'The selection is empty; text kept.';
       notice(refused,true);return {refused};
     }
-    const settings=phoneResolved(),out=composer.refine(id,{
+    const settings=phoneResolved();
+    if (!settings.model) { notice('Refine unavailable: no model and no catalog (/api/app/metadata) · Retry the catalog in Refine setup, or type a model; text kept.',true); return {refused:'no model'}; }
+    const out=composer.refine(id,{
       selectionStart:box.selectionStart,selectionEnd:box.selectionEnd,afterBreak:mode === 'break'});
     if (out.refused) { notice(out.refused,true);return out; }
     observePhoneRefine(id,settings);
@@ -3994,26 +4026,46 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return {providerID:model.providerID,id:model.id,...(variant ? {variant} : {})};
   }
   // @beacon[
+  //   id=opc-pane@phoneLaunchDefaults,
+  //   slice_labels=opc-agents-prompts,
+  //   kind=ast,
+  //   comment=The phone New Manager form's one launch-defaults read: the App's own /api/claude/launch-defaults when it answered, else the live model catalog's projection (opcModelDescriptors.state.models claude_max or antigravity slice); null model, null effort and empty lists when neither answered, so nothing invents a model id, an effort or a suggestion.,
+  // ]
+  function phoneLaunchDefaults(runtime) {
+    const agy=runtime === 'antigravity';
+    const app=state.launchDefaults || null, fromApp=app ? (agy ? app.antigravity || null : app) : null;
+    const catalog=globalThis.opcModelDescriptors?.state?.models || null;
+    const block=catalog ? (agy ? catalog.antigravity || null : catalog.claude_max || null) : null;
+    const models=Array.isArray(fromApp?.models) && fromApp.models.length ? fromApp.models.filter(m=>typeof m === 'string')
+      : agy ? (block?.models && typeof block.models === 'object' ? Object.keys(block.models) : [])
+        : (Array.isArray(block?.launch_suggestions) ? block.launch_suggestions.map(s=>typeof s === 'string' ? s : s?.id).filter(Boolean) : []);
+    const efforts=Array.isArray(fromApp?.efforts) && fromApp.efforts.length ? fromApp.efforts.filter(e=>typeof e === 'string')
+      : agy ? (Array.isArray(block?.models?.[block?.launch_default?.model]?.efforts) ? block.models[block.launch_default.model].efforts : [])
+        : (Array.isArray(catalog?.efforts?.canonical) ? catalog.efforts.canonical : []);
+    return {model:(typeof fromApp?.model === 'string' && fromApp.model) || block?.launch_default?.model || null,
+      effort:(typeof fromApp?.effort === 'string' && fromApp.effort) || block?.launch_default?.effort || null,models,efforts};
+  }
+  // @beacon[
   //   id=opc-pane@applyPhoneNativeChoices,
   //   slice_labels=opc-agents-prompts,
   //   kind=ast,
-  //   comment=Populates phone New Manager Claude and Antigravity model suggestions and defaults from /api/claude/launch-defaults with inline claude-opus-5-5, gemini-4-neon and five-model fallback lists.,
+  //   comment=Populates phone New Manager Claude and Antigravity model suggestions and defaults from the App's /api/claude/launch-defaults read or the live catalog in opcModelDescriptors.state.models (phoneLaunchDefaults); when neither answered the inputs stay freely editable, the suggestion list keeps no invented model and only the typed value is used.,
   // ]
   function applyPhoneNativeChoices(runtime) {
     const modelEl=$('new-model'), effortEl=$('new-effort'), listEl=$('new-models');
-    const d=state.launchDefaults || {}, agy=runtime === 'antigravity';
-    const defModel=agy ? (d.antigravity?.model || 'gemini-4-neon') : (d.model || 'claude-opus-5-5');
-    const defEffort=agy ? (d.antigravity?.effort || 'xhigh') : (d.effort || 'xhigh');
-    const models=agy ? (d.antigravity?.models || ['gemini-4-neon']) : (d.models || ['claude-opus-5-5','claude-fable-5-1','claude-fable-5-2','claude-sonnet-5-5','claude-haiku-5-5']);
+    const d=phoneLaunchDefaults(runtime);
     if (listEl && typeof listEl.replaceChildren === 'function') {
-      listEl.replaceChildren(...models.map(m=>{ const o=element('option',m); o.value=m; return o; }));
+      listEl.replaceChildren(...d.models.map(m=>{ const o=element('option',m); o.value=m; return o; }));
     }
     if (modelEl && modelEl.dataset.runtime !== runtime) {
-      modelEl.dataset.runtime=runtime; delete modelEl.dataset.chosen; modelEl.value=defModel;
-    }
+      modelEl.dataset.runtime=runtime; delete modelEl.dataset.chosen;
+      if (d.model) modelEl.value=d.model;  // no default: the typed value stays, never a guessed id
+    } else if (modelEl && !modelEl.value.trim() && !modelEl.dataset.chosen && d.model) modelEl.value=d.model;
     if (effortEl && effortEl.dataset.runtime !== runtime) {
-      effortEl.dataset.runtime=runtime; delete effortEl.dataset.chosen; effortEl.value=defEffort;
-    }
+      effortEl.dataset.runtime=runtime; delete effortEl.dataset.chosen;
+      if (d.effort) effortEl.value=d.effort;
+    } else if (effortEl && !effortEl.value.trim() && !effortEl.dataset.chosen && d.effort) effortEl.value=d.effort;
+    paintModelCatalogHint($('new-form'));
   }
   function newChoice() {
     const rt=newRuntime();
@@ -4021,8 +4073,8 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       text($('new-choice'), ($('new-agent')?.value || ocLaunch.agent || 'manager')+' · '+(newRef() ? ocName(newRef()) : 'choose a model'));
       return;
     }
-    const defModel=rt === 'antigravity' ? 'gemini-4-neon' : 'claude-opus-5-5';
-    text($('new-choice'),($('new-model').value.trim() || defModel)+' · '+($('new-effort').value || 'xhigh'));
+    const d=phoneLaunchDefaults(rt);
+    text($('new-choice'),($('new-model').value.trim() || d.model || 'type a model')+' · '+($('new-effort').value || d.effort || 'type an effort'));
   }
   // Runtime choice: the native host form fields (Claude or Neon) or the real OpenCode catalog/persona fields, one at a time.
   function showRuntimePanels() {
@@ -4145,11 +4197,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       } else if ($('new-form')?.dataset && !$('new-form').dataset.managerSession && typeof d.managerSession === 'string') {
         $('new-form').dataset.managerSession=d.managerSession;
       }
-      const agy=newRuntime() === 'antigravity';
-      const defModel=agy ? (d.antigravity?.model || 'gemini-4-neon') : d.model;
-      const defEffort=agy ? (d.antigravity?.effort || 'xhigh') : d.effort;
-      if (typeof defModel === 'string' && !$('new-model').dataset.chosen) $('new-model').value=defModel;
-      if (typeof defEffort === 'string' && !$('new-effort').dataset.chosen) $('new-effort').value=defEffort;
+      const defaults=phoneLaunchDefaults(newRuntime());
+      if (typeof defaults.model === 'string' && !$('new-model').dataset.chosen) $('new-model').value=defaults.model;
+      if (typeof defaults.effort === 'string' && !$('new-effort').dataset.chosen) $('new-effort').value=defaults.effort;
     } catch (e) { if (!$('new-name').value) newStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.',true); }
     newChoice();
   }
@@ -4163,14 +4213,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (state.launch && state.launch.runtime !== 'opencode' && state.launch.phase === 'launching') return false;
     const runtime=given.runtime || newRuntime();
     if (runtime === 'opencode') return phoneLaunchOpenCode(given);
+    // A Start tap waits for the catalog's own answer, so the launch reads real defaults or none at all.
+    await globalThis.opcModelDescriptors?.ready?.();
     const launchBackend=runtime === 'antigravity' ? 'antigravity' : 'claude';
     const setForm=given.sub ? setSubForm : setNewForm;
     // Free entry: any model the host's own launch rule accepts (a new release needs no phone change).
+    const defaults=phoneLaunchDefaults(runtime);
     const name=String(given.name ?? $('new-name').value).trim(),
-      model=given.model || $('new-model').value.trim() || (launchBackend === 'antigravity' ? 'gemini-4-neon' : 'claude-opus-5-5'),
-      effort=given.effort || $('new-effort').value || 'xhigh',
+      model=given.model || $('new-model').value.trim() || defaults.model || '',
+      effort=given.effort || $('new-effort').value || defaults.effort || '',
       managerSession=String(('managerSession' in given ? given.managerSession : (given.sub ? $('sub-form') : $('new-form'))?.dataset?.managerSession) || '').trim() || undefined;
     if (!name) { newStatus('Type a name first, e.g. Manager-Session-183.',true); return false; }
+    if (!model) { newStatus('Nothing started: no model is typed and the model catalog (/api/app/metadata) answered no launch defaults · type the model and effort, or Retry the catalog in Refine setup.',true); return false; }
     if (!globalThis.crypto?.randomUUID) { newStatus('This browser cannot allocate a session UUID; nothing was launched.',true); return false; }
     $('new-name').blur();
     const launch={uuid:given.sendId || crypto.randomUUID(),runtime:launchBackend,name,model,effort,phase:'launching',started:Date.now(),
@@ -4557,12 +4611,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   function captureLaunch(which) {
     const sub=which==='sub', form=$(sub ? 'sub-form' : 'new-form'), name=String((sub ? form.dataset.name : $('new-name').value) || '').trim(), runtime=newRuntime();
     const managerSession=String(form?.dataset?.managerSession || '').trim() || undefined;
-    const template=sub ? $('sub-text').value : null;
+    const template=sub ? $('sub-text').value : null, defaults=runtime === 'opencode' ? null : phoneLaunchDefaults(runtime);
     return {launch:true,title:name,name,sub,runtime,opening:template,defaultOpening:!sub && $('new-opening')?.checked !== false,
       ...(managerSession ? {managerSession} : {}),
       openingSendId:crypto.randomUUID(),manager:capturedManager(),
       ...(runtime==='opencode' ? {agent:$('new-agent').value || 'manager',model:newRef()} :
-        {model:$('new-model').value.trim() || 'claude-opus-5-5',effort:$('new-effort').value || 'xhigh'})};
+        {model:$('new-model').value.trim() || defaults?.model || '',effort:$('new-effort').value || defaults?.effort || ''})};
   }
   function submitLaunch(which, {refineFirst=false,afterBreak=false}={}) {
     if (!globalThis.crypto?.randomUUID) {
@@ -6179,6 +6233,18 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('key').addEventListener('change',()=>saveSetting('refine_'+provider()+'_api_key',$('key').value.trim()));
     $('model').addEventListener('change',()=>saveSetting('refine_'+provider()+'_model',$('model').value.trim()));
     opcRefineCore.watchThinkingWarning(paintThinking);
+    // The catalog may settle after this page's first paint: repaint the thinking warnings, the Refine setup
+    // model suggestion and the New Manager suggestion list (the stored key and any typed text stay untouched).
+    globalThis.opcModelDescriptors?.subscribe?.(()=>{
+      paintThinking();
+      if ($('setup') && !$('setup').hidden) {
+        paintProviderChoices();
+        const p=provider(); $('provider').value=p || '';
+        if (document.activeElement !== $('model')) $('model').value=model(p) || '';
+        paintModelCatalogHint($('setup'));
+      }
+      if (newRuntime() !== 'opencode' && $('new-model')) applyPhoneNativeChoices(newRuntime());
+    });
     $('thinking').addEventListener('change',()=>{saveSetting(opcRefineResolver.KEYS.think,$('thinking').value);opcRefineCore.thinkingChanged();});
     $('no-context').addEventListener('change',()=>{
       saveSetting(KEYS.noContext,$('no-context').checked ? 'true' : 'false');

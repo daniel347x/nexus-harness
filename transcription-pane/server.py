@@ -148,6 +148,7 @@ from email.header import decode_header, make_header
 from email.utils import formatdate, parsedate_to_datetime
 import glob
 import gzip
+import hashlib
 import ipaddress
 import json
 import math
@@ -188,6 +189,7 @@ import claude_accounts  # noqa: E402  (the one durable account-switch operation)
 import chatgpt_accounts  # noqa: E402  (public native inventory and optional quota bindings)
 from chatgpt_switch import ChatGptSwitch  # noqa: E402  (receipts around native activation, not a selector)
 import claude_launch  # noqa: E402
+import model_catalog  # noqa: E402  (the one models catalog behind GET /api/app/metadata)
 from opencode_programs import OpenCodePrograms  # noqa: E402
 from opencode_conversation import OpenCodeConversation, PROVIDER_FIELDS, safe_ref  # noqa: E402
 from opencode_managers import OpenCodeManagers  # noqa: E402
@@ -4199,7 +4201,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_launch_route,
     #   slice_labels=opc-pane,opc-manager,opc-agents-prompts,
     #   kind=ast,
-    #   comment=New Manager and naming routes: GET /api/claude/launch-defaults (next Manager-Session name, typed managerSession number, claude_launch Claude/Antigravity model suggestions and an inline five-level efforts list), POST one named launch with a browser-allocated UUID and optional typed managerSession through the operator launcher, POST a sidebar rename into the same name store (preserving any typed manager_session), GET/POST the saved default first messages (FirstMessages) the launch pages send; no paths, prompt or argv from the browser.,
+    #   comment=New Manager and naming routes: GET /api/claude/launch-defaults (next Manager-Session name, typed managerSession number, and claude_launch.launch_defaults_payload() — the one config/models.json catalog's Claude/Antigravity defaults, model suggestions and canonical efforts), POST one named launch with a browser-allocated UUID and optional typed managerSession through the operator launcher, POST a sidebar rename into the same name store (preserving any typed manager_session), GET/POST the saved default first messages (FirstMessages) the launch pages send; no paths, prompt or argv from the browser.,
     # ]
     def _claude_launch_route(self, path, query):
         if path == '/api/claude/first-messages':
@@ -4238,13 +4240,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass  # Before the mark import, launch defaults show the host's stamps only.
             next_num = claude_launch.next_session_number(stamped=stamped)
             return self._json(200, envelope(name=f'Manager-Session-{next_num}',
-                managerSession=str(next_num),
-                model=claude_launch.DEFAULT_MODEL, effort=claude_launch.DEFAULT_EFFORT,
-                models=list(claude_launch.MODELS), efforts=['low', 'medium', 'high', 'xhigh', 'max'],
-                antigravity={'model': claude_launch.AGY_DEFAULT_MODEL,
-                             'effort': claude_launch.AGY_DEFAULT_EFFORT,
-                             'models': list(claude_launch.AGY_MODELS),
-                             'efforts': list(claude_launch.AGY_EFFORTS)}))
+                managerSession=str(next_num), **claude_launch.launch_defaults_payload()))
         if self.command != 'POST' or query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
             raise ReaderError(403, 'origin', 'same-origin JSON New Manager request only')
         args = self._bounded_json(64 * 1024)
@@ -6318,6 +6314,42 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(e.code, {"error": str(e)})
 
     # @beacon[
+    #   id=opc-pane@Handler._app_metadata_route,
+    #   slice_labels=opc-pane,opc-agents-prompts,
+    #   kind=ast,
+    #   comment=GET /api/app/metadata: the browser's whole model catalog (efforts, claude_max, antigravity, refine, read_aloud) projected by model_catalog.app_metadata_projection() as {schema_version 1, models}, with an ETag hashed from those exact serialized bytes plus the companion commit so a live models.json edit changes it, If-None-Match answered 304, and an absent, unreadable or invalid catalog answered 503 models_catalog_unavailable with Cache-Control no-store and no models key at all (never an empty fake catalog).,
+    # ]
+    def _app_metadata_route(self, query):
+        """The one browser model catalog: content-pinned 200/304, fail-closed 503, never a second route."""
+        try:
+            if self.command not in ("GET", "HEAD"):
+                raise ReaderError(405, "method", "GET /api/app/metadata is read-only")
+        except ReaderError as error:
+            return self._json(error.code, {"schema_version": 1, "status": error.status, "error": str(error)})
+        try:
+            models = model_catalog.app_metadata_projection()
+        except model_catalog.InvalidModelsConfig as error:
+            failure = json.dumps({"schema_version": 1,
+                                  "error": {"code": "models_catalog_unavailable", "message": str(error)}},
+                                 ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return self._send(503, failure, cache_control="no-store")
+        body = json.dumps({"schema_version": 1, "models": models},
+                          ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        source = getattr(self.server, "companion_source", None)
+        commit = source.get("commit") if isinstance(source, dict) else None
+        etag = '"' + hashlib.sha256(str(commit or "").encode("utf-8") + b"\n" + body).hexdigest() + '"'
+        match = self.headers.get("If-None-Match")
+        if match is not None:
+            tags = {tag.strip() for tag in match.split(",")}
+            if "*" in tags or etag in tags or "W/" + etag in tags:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return
+        return self._send(200, body, cache_control="no-cache", headers={"ETag": etag})
+
+    # @beacon[
     #   id=opc-pane@Handler._read_aloud_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
@@ -7041,7 +7073,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._dispatch,
     #   slice_labels=opc-pane,opc-runtime-code,opc-v2,opc-v2-toggle,
     #   kind=ast,
-    #   comment=Desktop HTTP dispatch sends paths under /oc/, /v2/*, /api/v2/* and JSON /api/send through the existing _claude_origin policy before upstream access; forwards /v2/* and /api/v2/* statelessly via _v2_proxy to 127.0.0.1:9912; HTML routes select the newest compatible published snapshot via _page_source_plan (holding paired C0/N0 with restart-required meta when server Python and browser/NEXUS assets both changed, and honoring compatible materialized ?_c=&_n= iframe pins) and stamp /src/companion/<commit>/ and /src/nexus/<commit>/ via asset_document, exposes startup and additive page_source identity on /api/pane-quiet, routes deliberate Neon and Claude session counts to their read-only census funnels, keeps other specialized routes on their own funnels and keeps the CodeNomad watcher local.,
+    #   comment=Desktop HTTP dispatch preserves origin policy for /oc/ v2 and JSON Send, routes /api/app/metadata to the sole catalog projection, and forwards v2 statelessly to 9912. HTML uses the newest compatible published snapshot through _page_source_plan, preserving paired C0/N0 restart notices and compatible iframe pins, then stamps commit-addressed assets. Startup and page-source identities remain on /api/pane-quiet; census and specialized routes retain their own funnels and the CodeNomad watcher stays local.,
     # ]
     def _dispatch(self):
         parsed = urlsplit(self.path)
@@ -7065,6 +7097,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(405, {"schemaVersion": 1, "status": "request", "error": "glimpse pages are GET only"})
         if parsed.path in ("/api/pane-quiet", "/api/pane-activity"):
             return self._activity_route(parsed.path, parsed.query)
+        if parsed.path == "/api/app/metadata":
+            return self._app_metadata_route(parsed.query)
         if parsed.path.startswith("/api/read-aloud/"):
             return self._read_aloud_route(parsed.path, parsed.query)
         if parsed.path == "/api/pins":

@@ -7,6 +7,8 @@ const vm = require('node:vm');
 const { pane, messageEvents, streamResponse, contentText } = require('./pane-fixture.cjs');
 const defaults = fs.readFileSync(path.join(__dirname, '../static/refine-defaults.js'), 'utf8');
 const source = fs.readFileSync(path.join(__dirname, '../static/refine-core.js'), 'utf8');
+const resolver = fs.readFileSync(path.join(__dirname, '../static/refine-settings.js'), 'utf8');
+const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, '../../config/models.json'), 'utf8'));
 const goodJSON = text => ({ choices: [{ finish_reason: 'stop', message: { content: text } }], usage: { cost: 0.012 } });
 const goodAnthropic = text => ({ stop_reason: 'end_turn', content: [{ type: 'text', text }] });
 
@@ -16,11 +18,13 @@ function standalone() {
   const ctx = { TextEncoder, TextDecoder, AbortController, DOMException,
     fetch: forbidden('fetch'), setInterval: forbidden('setInterval'), clearInterval: forbidden('clearInterval'),
     setTimeout: forbidden('setTimeout'), clearTimeout: forbidden('clearTimeout') };
-  // Even reading a page dependency fails, both on import and while running the core.
-  for (const name of ['document', 'localStorage', 'state', 'main']) Object.defineProperty(ctx, name, { get: forbidden(name) });
   vm.createContext(ctx);
+  vm.runInContext(defaults + '\n' + resolver, ctx);
+  ctx.opcModelDescriptors.hydrate({ schema_version: 1, models: catalog });
+  // Hydrate the offline descriptor explicitly before testing the core's page-independent import.
+  for (const name of ['document', 'localStorage', 'state', 'main']) Object.defineProperty(ctx, name, { get: forbidden(name) });
   const before = Object.keys(ctx);
-  vm.runInContext(defaults + '\n' + source, ctx);
+  vm.runInContext(source, ctx);
   const parts = vm.runInContext('({system:REFINE_DEFAULT_SYSTEM_PROMPT,context:REFINE_DEFAULT_CONTEXT_PREAMBLE,transcription:REFINE_DEFAULT_TRANSCRIPTION_PREAMBLE,finalfence:REFINE_DEFAULT_FINAL_FENCE})', ctx);
   return { ctx, core: ctx.opcRefineCore, parts, effects, addedGlobals: Object.keys(ctx).filter(k => !before.includes(k)) };
 }
@@ -35,7 +39,7 @@ test('standalone defaults/core import publishes one frozen global with no page, 
   assert.equal(Object.isFrozen(f.core), true);
   assert.deepEqual(Object.keys(f.core).sort(), ['buildRequest', 'noteContext', 'callOnce', 'callWithRetry', 'estimateAnthropicCost', 'passage',
     'incompleteResponse', 'readAnthropicStream', 'refineOutputPolicy', 'replyContext', 'responseText', 'THINK_LEVELS', 'thinkClampFor', 'thinkingReminder',
-    'thinkingWarning', 'thinkingChanged', 'watchThinkingWarning', 'cacheSummary', 'doubtedWords', 'unmarkDoubted'].sort());
+    'thinkingWarning', 'thinkingChanged', 'watchThinkingWarning', 'cacheSummary', 'doubtedWords', 'unmarkDoubted', 'isTransportProvider'].sort());
   assert.deepEqual(f.effects, []);
 });
 

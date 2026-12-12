@@ -15,6 +15,17 @@
   const boxOf = key => 'reply:' + key;
   const state = () => composer().state();
   const pills = box => (state().order[box] || []).map(id => state().pills[id]).filter(Boolean);
+  // Every model-bearing click waits for the catalog's own answer, then resolves the model, cap and
+  // saved thinking level it names; an unanswered catalog leaves explicit saved values usable and the
+  // core's callOnce refuses a missing one visibly against /api/app/metadata.
+  async function catalogReady() { try { await globalThis.opcModelDescriptors?.ready?.(); } catch (_) {} }
+  function writerChoiceRefusal(settings) {
+    const missing = [!settings?.model && 'model', !settings?.thinking && 'thinking'].filter(Boolean).join(' and ') || 'model or thinking';
+    const status = globalThis.opcModelDescriptors?.state?.status || 'unavailable';
+    return 'Claude can’t write this reply: the writer has no ' + missing.replace(' and ', ' and no ') + ' chosen' + (status === 'ready'
+      ? ' — choose one in the note editor’s writer settings (⚙ beside ✍️ Short or ✍️ Full).'
+      : ' — the model catalog (/api/app/metadata) has not answered, so the writer choices are unavailable. Retry the catalog in ⚙ Refine settings, or choose a saved writer model there.');
+  }
    const instruction = box => {
      const list = pills(box), current = state().pills[state().shown[box]];
      return current?.role === 'instruction' ? current
@@ -215,7 +226,7 @@
   //   id=opc-pane@replyComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-    //   comment=Register Reply Refine structure writer and direct delivery on the page core. Keep source wording emoji feedback and billed work. Actual job completion reports stopped or failed work on the existing status owner even when Reply is closed; user Cancel stays neutral. Writer completion never acknowledges Send. Captured pills signals source accounting retained ids and exact host acknowledgement keep their owners; no text store recorder lane or queue lives here.,
+    //   comment=Register Reply Refine structure writer and direct delivery on the page core. Refine, structure and writer clicks await opcModelDescriptors.ready() before resolving settings, pass the saved thinking level verbatim (refusing a missing one through callOnce's visible /api/app/metadata message), and the writer additionally refuses a missing saved model or thinking by name before /api/note-writer. Keep source wording emoji feedback and billed work. Actual job completion reports stopped or failed work on the existing status owner even when Reply is closed; user Cancel stays neutral. Writer completion never acknowledges Send. Captured pills signals source accounting retained ids and exact host acknowledgement keep their owners; no text store recorder lane or queue lives here.,
   // ]
   function register(r) {
     const c = composer(), E = engine();
@@ -252,8 +263,8 @@
           between: [...block.between, ...(doubt ? [{ text: doubt }] : [])] });
         lastRequest = request;
         const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey,
-          thinking: core.THINK_LEVELS?.includes(settings.thinking) ? settings.thinking : 'medium',
-          ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
+          thinking: settings.thinking,
+          outputTokens: settings.outputTokens,
           system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: 'reply:' + r.key, signal: context.signal });
         const paid = E.spent(result);
         // Presentation observes the real job boundary. A dropped or cancelled
@@ -272,8 +283,8 @@
         const request = opcStructure.request({ core, parts: E.refineParts(), history: turn.history, historyBoundaries: turn.historyBoundaries || [], draft: context.text, between });
         lastStructureRequest = request;
         const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey,
-          thinking: core.THINK_LEVELS?.includes(settings.thinking) ? settings.thinking : 'medium',
-          ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
+          thinking: settings.thinking,
+          outputTokens: settings.outputTokens,
           system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: 'structure:reply:' + r.key, signal: context.signal });
         E.spent(result);
         const ops=opcStructure.parseOps(result.text);
@@ -282,6 +293,9 @@
       },
       async write(context) {
         const settings = E.writerSettings(), choice = context.to || choiceOf(r), started = Date.now(), mode = context.job.mode;
+        // A saved model and thinking are what /api/note-writer receives; an unanswered catalog with
+        // no explicit pair is refused by name instead of posted as undefined.
+        if (!settings.ready || !settings.model || !settings.thinking) throw new Error(writerChoiceRefusal(settings));
         const label = E.writerLabel(settings);
         said(r, 'Claude is writing ' + (r.turn.who === 'call' ? 'a ' + mode + ' block' : mode + ' blocks') + ' (' + label + ')… reading the turn’s conversation');
         const turn = await readTurn(r, E.refineSettings(), context.signal, choice.toCurrent);
@@ -321,7 +335,14 @@
       const run=ports[kind];
       ports[kind]=async context=>{
         const release=E.holdAwake();
-        try { return await run(context); }
+        try {
+          // Refine, structure and the writer wait for the catalog's own answer; Send carries no model.
+          if (kind !== 'send') {
+            await catalogReady();
+            if (context.signal.aborted) throw Object.assign(new Error('cancelled'), { userCanceled: true });
+          }
+          return await run(context);
+        }
         catch (error) {
           if (!context.signal.aborted && !error.userCanceled)
             afterJob(context, p => { if (p?.note) report(p.note, true); });
@@ -449,7 +470,7 @@
   //   id=opc-pane@replyPaint,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Project core pills into Reply's controls headings read marks summary destination and pending state after the shared binding paints, preserving the ElevenLabs Scribe microphone tooltip and keeping an empty block pill focused when a stopped through-writer awaits words. New drafts read from their head with an end caret; later numeric positions stay in the shared view. Keep contextual help focus accessible menus thinking disclosures and shown-pill Delete state. No words work list or Send owner lives here.,
+  //   comment=Project core pills into Reply's controls headings read marks summary destination and pending state after the shared binding paints, preserving the ElevenLabs Scribe microphone tooltip and keeping an empty block pill focused when a stopped through-writer awaits words. THINK_LEVELS is guarded as a live array so pre-catalog paint has no TypeError and the Refine level stands in for the chain warning; opcModelDescriptors.subscribe repaints when the catalog settles. New drafts read from their head with an end caret; later numeric positions stay in the shared view. Keep contextual help focus accessible menus thinking disclosures and shown-pill Delete state. No words work list or Send owner lives here.,
   // ]
   function paint() {
     if (!view) return;
@@ -558,7 +579,9 @@
     core.thinkingWarning(refineLevel, view.refine, view.after);
     const writerLevel = E.writerSettings().thinking;
     core.thinkingWarning(isInstruction ? writerLevel : '', view.go, view.full);
-    const levels = core.THINK_LEVELS;
+    // Before the catalog settles THINK_LEVELS is [], so both indexes are -1 and the Refine level
+    // stands in: no TypeError, no invented writer level, and the pickers repaint on subscribe.
+    const levels = Array.isArray(core.THINK_LEVELS) ? core.THINK_LEVELS : [];
     const chainLevel = isInstruction && levels.indexOf(writerLevel) > levels.indexOf(refineLevel) ? writerLevel : refineLevel;
     core.thinkingWarning(chainLevel, view.chain);
     for (const row of view.rabRows) core.thinkingWarning(chainLevel, ...row.children);
@@ -732,6 +755,9 @@
     wireLift();
     globalThis.opcRefineCore.watchThinkingWarning(paint);
   }
+  // The catalog may settle after this page's first paint: repaint an open Reply then (before that,
+  // the live getters answer their empty shapes and paint guards THINK_LEVELS === []).
+  try { globalThis.opcModelDescriptors?.subscribe?.(() => { if (view) paint(); }); } catch (_) {}
   globalThis.opcReply = Object.freeze({
     open, close, isOpen: () => !!view, refreshDestination: paint,
     shortcut(kind) { if (view) (kind === 'refine' ? view.refine : view.go).click(); },
