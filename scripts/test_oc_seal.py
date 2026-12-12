@@ -221,6 +221,7 @@ def env(monkeypatch, tmp_path):
     with Store.open() as store:
         prog.ensure(store)
         prog.ProgRecords(store).mark_migrated()
+        prog.ProgRecords(store).mark_engine_typed_migrated()
 
     # W3-A's engine.dk is not joined on this base. The Docket half of the atomic seal is exercised by the immutable
     # acceptance test at the W4-B join; these tests prove the Workflowy write order, the record and the reply.
@@ -1016,20 +1017,41 @@ def test_parse_root_stays_pure_and_never_follows_the_archive():
 
 
 def paused(env, **kw):
-    """The fixture root holding Dan's pause block, in test_engine_meta's writer's words."""
-    from test_engine_meta import pause_block
-    env.wf.nodes[env.root]['note'] = root_note() + pause_block(**kw)
+    """Dan's pause as the typed authority (prog_records(kind='pause')) on the isolated engine store the seal probes."""
+    from engine.prog import ProgRecords
+    from engine.store import Store
+    from test_engine_meta import PAUSED
+    store = Store.open()
+    try:
+        values = {"by": "Dan", "via": "app:desktop", "paused_at": PAUSED,
+                  "why": "coming back to it after the trial", **kw}
+        return ProgRecords(store, clock=lambda: PAUSED).set_pause(f'[ap:{CORE}]', **values)
+    finally:
+        store.close()
+
+
+def unpaused(env):
+    """Dan's unpause is gone from the typed store entirely: the probe answers a clean absence (no pause row)."""
+    from engine.store import Store
+    store = Store.open()
+    try:
+        with store.write("prog") as tx:
+            tx.execute("DELETE FROM prog_records WHERE program = ? AND kind = 'pause'", (f'[ap:{CORE}]',))
+    finally:
+        store.close()
 
 
 def core_over(env, monkeypatch, **facts):
     """The real Program Core (Meta) over this env's facts, its records reading the fake daemon's root as it is NOW, so a
-    note changed after discovery is what the next answer reads; the seal consumes the real Room projection."""
+    note changed after discovery is what the next answer reads; the seal consumes the real Room projection. Its Meta
+    sits on the same isolated engine store the typed pause authority and the seal's probe read."""
     import oc_meta
     from engine.meta import rules
     from engine.room import Room
+    from engine.store import Store
     from test_engine_meta import meta_indexed
     meta = meta_indexed(roots={f'[ap:{CORE}]': {'name': 'Test program', 'note': env.wf.nodes[env.root]['note'],
-                                                'registry': []}}, **facts)
+                                                'registry': []}}, store=Store.open(), **facts)
 
     def root(handle):
         node = env.wf.nodes.get(rules.program_handle(handle) or handle)
@@ -1091,8 +1113,8 @@ def test_u03_the_daily_lock_recheck_refuses_a_pause_that_lands_after_discovery(e
                                               created=PAUSED - 3600)])
     discovered = oc_seal_status.parse_root(env.wf.nodes[env.root]['note'])
     assert (discovered['done_quick'], discovered['pause']) == (True, None)                   # unpublished: admitted
-    paused(env)                                                                              # the block lands
-    assert oc_seal_status.parse_root(env.wf.nodes[env.root]['note'])['pause'] is not None
+    paused(env)                                                                              # the typed pause lands
+    assert oc_seal_status.parse_root(env.wf.nodes[env.root]['note'])['pause'] is None         # never the note's
     import oc_meta
     assert oc_meta.open_meta().program(f'[ap:{CORE}]', fresh=True).status == 'paused'   # Program Core reads it now
     with pytest.raises(oc_seal.Paused):
@@ -1130,16 +1152,16 @@ def test_u03_dans_own_seal_of_a_paused_program_is_admitted(env, capsys, monkeypa
     assert 'capture' in r['writes'] and index() is not None and index()['seal'] == r['seal']
 
 
-def test_u03_a_daily_seal_of_a_root_without_a_block_never_asks_program_core(env, monkeypatch):
-    """§5.4: a root with no pause block asks nothing of Program Core's pause; the automatic seal seals exactly as
-    before, the opener patched to fail if it is reached at all. The same root holding the block is refused instead
-    (the check that is not reached here)."""
+def test_u03_a_daily_seal_of_a_program_with_no_typed_pause_never_asks_program_core(env, monkeypatch):
+    """§5.4: a migrated store with no pause row asks nothing of Program Core's pause; the automatic seal seals exactly
+    as before, the opener patched to fail if it is reached at all. The same program with a typed pause is refused
+    instead (the check that is not reached here)."""
     import oc_meta
     paused(env)
     with pytest.raises(oc_seal.Paused):
         asyncio.run(_daily(env))
     assert env.wf.writes == [] and index() is None
-    env.wf.nodes[env.root]['note'] = root_note()                      # the block gone: nothing to ask
+    unpaused(env)                                                     # the row gone: nothing to ask
     monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: pytest.fail('Program Core must not be asked'))
     assert asyncio.run(_daily(env)) == 0
     assert index() is not None and env.wf.writes
