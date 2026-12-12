@@ -816,7 +816,8 @@ def test_t1c_wo5_delivered_followup_without_its_turn_never_collects_the_stale_ro
     fresh = {"id": "msg_a2", "type": "assistant", "content": [{"type": "text", "text": (
         "```yaml\nanswers: [{n: 1, status: answered, answer: 'FRESH ROUND TWO', leads: []}]\n```")}]}
     history = [{"id": "msg_u1", "type": "user", "text": "round one"}, stale,
-               {"id": "msg_round2", "type": "user", "text": "round two"}, fresh]
+               {"id": "msg_round2", "type": "user", "text": "round two"}, fresh,
+               {"type": "idle", "outcome": "succeeded"}]
     monkeypatch.setattr(seat_turn, "turn_end", lambda sid, **kw: SimpleNamespace(phase="done"))
     monkeypatch.setattr(oc_seat, "wait_any", lambda *a, **kw: pytest.fail(
         "A follow-up with a mail_key must never fall back to a bare wait_any"))
@@ -864,3 +865,119 @@ def test_t1c_wo5_claude_followup_waits_for_its_own_receipt(cfg, desk, monkeypatc
     host.completed = True
     assert proxy_collect(cfg, desk, "--collect", "--max", "0", run=run) == 0
     assert [row["answer_text"] for row in proxy_round_answers(desk, run)] == ["FRESH CLAUDE ROUND TWO"]
+
+
+@pytest.mark.parametrize("phase,input_id", [
+    ("done", "msg_u1"), ("done", "msg_round2"), ("attention", "msg_u1"),
+])
+def test_c2_wo1_collect_round_two_waits_for_its_idle_not_a_cached_card(
+        cfg, desk, monkeypatch, phase, input_id):
+    import oc_client
+    import seat_turn
+    seed_run(desk, PROXY_RUN)
+    proxy_mailbox(desk)
+    proxy_first_round(desk)
+    key = proxy_second_round(desk)
+    with desk.store.write("msg") as tx:
+        tx.execute("UPDATE msg_messages SET state='delivered', native_message_id='msg_round2'"
+                   " WHERE key=?", (key,))
+    history = [
+        {"id": "msg_u1", "type": "user", "text": "round one"},
+        {"id": "msg_a1", "type": "assistant", "content": [{"type": "text", "text": (
+            "```yaml\nanswers: [{n: 1, status: answered, answer: 'STALE ROUND ONE', leads: []}]\n```")}]},
+        {"type": "idle", "outcome": "succeeded"},
+        {"id": "msg_round2", "type": "user", "text": "round two"},
+        {"id": "msg_step2", "type": "assistant", "content": [
+            {"type": "text", "text": (
+                "```yaml\nanswers: [{n: 1, status: answered, answer: 'UNFINISHED ROUND TWO', leads: []}]\n```")},
+            {"type": "tool", "name": "read", "state": {"status": "running"}},
+        ]},
+    ]
+    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: history)
+    monkeypatch.setattr(seat_turn, "turn_end", lambda sid: seat_turn.TurnEnd(
+        phase, evidence={"input_id": input_id}))
+    assert proxy_collect(cfg, desk, "--collect", "--max", "0") == 2
+    assert proxy_round_answers(desk) == []
+    assert desk.store.read("SELECT proxy_round_completed FROM desk_runs WHERE run_id=?",
+                           (PROXY_RUN,))[0]["proxy_round_completed"] == 1
+
+
+@pytest.mark.parametrize("active", [None, {}])
+@pytest.mark.parametrize("later_turn", [False, True])
+def test_c2_wo1_unknown_card_and_empty_active_never_complete_an_open_input(
+        monkeypatch, active, later_turn):
+    import oc_client
+    import seat_turn
+    history = [
+        {"id": "msg_round2", "type": "user", "text": "round two"},
+        {"id": "msg_step2", "type": "assistant", "content": [{"type": "text", "text": "Still working."}]},
+    ]
+    if later_turn:
+        history.extend([
+            {"id": "msg_u3", "type": "user", "text": "round three"},
+            {"id": "msg_a3", "type": "assistant", "content": [{"type": "text", "text": "Later reply."}]},
+            {"type": "idle", "outcome": "succeeded"},
+        ])
+    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: history)
+    monkeypatch.setattr(seat_turn, "turn_end", lambda sid: seat_turn.TurnEnd("unknown"))
+    monkeypatch.setattr(oc_client, "oc_get", lambda path: active)
+    result = []
+    assert oc_desk._wait_for_proxy_turn_input(
+        PROXY_SES, "msg_round2", deadline=time.monotonic(), result_text=result) == 2
+    assert result == []
+
+
+@pytest.mark.parametrize("outcome,has_assistant,expected", [
+    ("succeeded", True, 0), ("failed", True, 4), ("interrupted", True, 4),
+    ("succeeded", False, 4), ("unknown", True, 2),
+])
+def test_c2_wo1_closing_idle_controls_only_round_two_answers(
+        cfg, desk, monkeypatch, outcome, has_assistant, expected):
+    import oc_backend
+    import oc_client
+    import seat_turn
+    seed_run(desk, PROXY_RUN)
+    proxy_mailbox(desk)
+    proxy_first_round(desk)
+    key = proxy_second_round(desk)
+    with desk.store.write("msg") as tx:
+        tx.execute("UPDATE msg_messages SET state='delivered', native_message_id='msg_round2'"
+                   " WHERE key=?", (key,))
+    history = [
+        {"id": "msg_u1", "type": "user", "text": "round one"},
+        {"id": "msg_a1", "type": "assistant", "content": [{"type": "text", "text": "STALE ROUND ONE"}]},
+        {"type": "idle", "outcome": "succeeded"},
+        {"id": "msg_round2", "type": "user", "text": "round two"},
+    ]
+    final = "```yaml\nanswers: [{n: 1, status: answered, answer: 'FRESH ROUND TWO', leads: []}]\n```"
+    if has_assistant:
+        history.extend([
+            {"id": "msg_a2", "type": "assistant", "content": [{"type": "text", "text": final}]},
+            {"id": "msg_empty2", "type": "assistant", "content": []},
+        ])
+    idle = {"type": "idle", "outcome": outcome}
+    if outcome in ("failed", "interrupted"):
+        idle["error"] = {"message": "The second turn failed or was interrupted."}
+    history.extend([
+        idle,
+        {"id": "msg_u3", "type": "user", "text": "round three"},
+        {"id": "msg_a3", "type": "assistant", "content": [],
+         "error": {"message": "An unrelated later turn failed."}},
+        {"type": "idle", "outcome": "failed"},
+    ])
+    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: history)
+    monkeypatch.setattr(seat_turn, "turn_end", lambda sid: seat_turn.TurnEnd(
+        "done", evidence={"input_id": "msg_u1"}))
+    result = []
+    rc = oc_desk._wait_for_proxy_turn_input(
+        PROXY_SES, "msg_round2", deadline=time.monotonic(), result_text=result)
+    assert rc == expected
+    assert result == ([final] if expected == 0 else [])
+    # The CLI preserves its existing non-timeout wait failure mapping to exit 1.
+    cli_expected = 1 if expected == oc_backend.EXIT_ATTENTION else expected
+    assert proxy_collect(cfg, desk, "--collect", "--max", "0") == cli_expected
+    assert [row["answer_text"] for row in proxy_round_answers(desk)] == (
+        ["FRESH ROUND TWO"] if expected == 0 else [])
+    assert [row["answer_text"] for row in proxy_round_answers(desk, number=1)] == [""]
+    assert desk.store.read("SELECT proxy_round_completed FROM desk_runs WHERE run_id=?",
+                           (PROXY_RUN,))[0]["proxy_round_completed"] == (2 if expected == 0 else 1)
