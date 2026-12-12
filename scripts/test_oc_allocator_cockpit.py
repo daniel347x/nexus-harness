@@ -213,6 +213,13 @@ def test_a4_status_compiled_only_record_keeps_missing_figures_visible(
         {"mode": "dry_run"}, record, record["allocation"], record_path, []))
     stub_pools(monkeypatch, look["look"])
     forbid_commands(monkeypatch)
+    if sidecar == "directory":
+        # A registered artifact whose file cannot be read fails closed: Room verifies the
+        # registered SHA-256 and raises CoverageError, so the cockpit reports exit 5.
+        assert module().main(["status"]) == 5
+        assert "artifact integrity failed" in capsys.readouterr().err
+        assert record == before
+        return
     assert module().main(["status"]) == 0
     text = capsys.readouterr().out
     assert [line for line in text.splitlines() if line.startswith("  demand:")] == [

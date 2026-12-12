@@ -19,7 +19,6 @@ from collections import defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
 from itertools import combinations
-import hashlib
 import json
 import math
 import os
@@ -28,7 +27,7 @@ import sqlite3
 import statistics
 import time
 
-from engine.store import Store, StoreError
+from engine.store import StoreError
 
 from usage_db_report import (
     PRELOAD_REWRITE_AT, RATE_METERS, _pool_fits, iso, quota_fits, rate_band,
@@ -1119,38 +1118,41 @@ def program_demand(db, since, until, *, programs, exposure, prepared=None) -> di
 
 
 def _demand_state_inputs(program_filter):
-    """Read the latest look's registered problem artifact and typed queue ledgers, never a state file."""
+    """Read the latest look's registered problem artifact and typed queue ledgers through Room, never a state file."""
+    from engine.alloc import CoverageError
+    from engine.room import Room
     programs, exposure = {}, {}
     try:
-        with Store.reader() as store:
-            with store.read_snapshot() as snap:
-                state = snap.read("SELECT last_look_id FROM alloc_look_state WHERE scope='*'")
-                look_id = state[0]["last_look_id"] if state else None
-                if not look_id:
-                    return {}, {}
-                artifacts = snap.read(
-                    "SELECT path, sha256 FROM alloc_artifacts "
-                    "WHERE look_id=? AND artifact_kind='problem_input'", (look_id,))
-                if not artifacts:
-                    return {}, {}
-                path = Path(artifacts[0]["path"]).expanduser()
-                try:
-                    payload = path.read_bytes()
-                except OSError:
-                    return {}, {}
-                if hashlib.sha256(payload).hexdigest() != artifacts[0]["sha256"]:
-                    return {}, {}
-                problem = json.loads(payload.decode("utf-8"))
-                ledger = snap.read("SELECT queue_key, program, demand_exposure_json FROM alloc_queue")
-    except (OSError, ValueError, KeyError, TypeError, StoreError, sqlite3.Error):
+        room = Room.open()
+    except CoverageError:
+        raise
+    except (OSError, sqlite3.Error, StoreError):
         return {}, {}
-    ledgers = {}
-    for row in ledger:
+    try:
+        loop_data = room.allocator_loop_state().get("data") or {}
+        look_id = (loop_data.get("look") or {}).get("last_look_id")
+        if not look_id:
+            return {}, {}
+        artifacts = ((room.allocator_artifacts(look_id=look_id, artifact_kind="problem_input",
+                                               limit=1).get("data") or {}).get("items") or [])
+        if not artifacts:
+            return {}, {}
         try:
-            exposures = json.loads(row["demand_exposure_json"] or "[]")
-        except ValueError:
-            exposures = []
-        for key in (row["queue_key"], row["program"]):
+            problem = json.loads(Path(artifacts[0]["path"]).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise CoverageError(f"registered problem_input artifact unreadable: {error}") from error
+        queue_items = (room.allocator_queue().get("data") or {}).get("items") or []
+    finally:
+        room.store.close()
+    ledgers = {}
+    for row in queue_items:
+        exposures = row.get("demand_exposure")
+        if not isinstance(exposures, list):
+            try:
+                exposures = json.loads(row.get("demand_exposure_json") or "[]")
+            except (TypeError, ValueError):
+                exposures = []
+        for key in (row.get("queue_key"), row.get("program")):
             if key:
                 ledgers[key] = exposures
     for program in problem.get("programs", []):
@@ -1341,6 +1343,7 @@ def _render(report, kind):
 
 
 def _command(args):
+    from engine.alloc import CoverageError
     from oc_usage_db import stamp
     try:
         until = stamp(args.until, time.time()) if args.until else time.time()
@@ -1362,6 +1365,10 @@ def _command(args):
                     report = program_demand(db, since, until, programs=programs, exposure=exposure)
             else:
                 report = readers[args.figure](db, since, until)
+    except CoverageError as exc:
+        import sys
+        print(f"oc.sh allocator telemetry: {exc}", file=sys.stderr)
+        return 5
     except (sqlite3.Error, OSError, ValueError) as exc:
         import sys
         print(f"oc.sh allocator telemetry: {exc}", file=sys.stderr)
