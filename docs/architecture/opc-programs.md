@@ -79,6 +79,11 @@ whole single-revision walk; a changed revision starts it again at the current fi
 Only the builder joins local evidence, never a request thread. `SnapshotBuilder`
 consumes AppRoomHub publications without opening SQLite; the Hub's event loop refreshes only
 changed handles through `Room.programs(handles=…)`, and idle heartbeats cause no program drain.
+Warm Hub publications share identity-matched immutable subtrees from the preceding
+publication; new or changed containers are still detached before publication.
+An unchanged inventory is not recursively copied on every lap. The preceding snapshot
+is a construction-only input, not a retained snapshot chain. Committed name and mark
+writes still wait for the same Hub cursor before a success response or Manager admission.
 `pauses()` answers from the builder's own
 snapshot, so `_EnginePauseCache`, `_engine_pause_cache` and `_seals_ledger_stamp` are gone,
 along with every `PRAGMA data_version` read of `engine.sqlite3`. Room names and kinds fill only
