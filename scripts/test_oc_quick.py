@@ -1194,6 +1194,13 @@ class ModelSelection(unittest.TestCase):
 
 class RuntimeAdmission(unittest.TestCase):
     def setUp(self):
+        quick_home = tempfile.TemporaryDirectory()
+        self.addCleanup(quick_home.cleanup)
+        quick_dir = Path(quick_home.name)
+        (quick_dir / "AGENTS.md").write_text("Offline quick-worker doctrine.\n", encoding="utf-8")
+        doctrine = patch.object(oc_seat, "QUICK_DIR", quick_dir)
+        doctrine.start()
+        self.addCleanup(doctrine.stop)
         numbering = patch.object(oc_seat, "SocketRunNumber", return_value=None)  # no cosmetic live history reads
         numbering.start()
         self.addCleanup(numbering.stop)
