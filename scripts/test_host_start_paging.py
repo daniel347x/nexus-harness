@@ -112,9 +112,12 @@ def test_host_start_to_serve_200_vs_2000_ended_executions_within_20_percent(tmp_
     _seed_ended_store(r200, 200)
     _seed_ended_store(r2000, 2000)
 
-    # Record version before start to prove gone executions are left unmodified on disk
+    # Native controls and records_version must not change. The feed version may advance when
+    # a derived card is published; publication is not a rewrite of a gone execution.
     st_check = Store(r2000)
-    version_before = st_check.agy_version()
+    controls_before = [tuple(row) for row in st_check.db.execute('SELECT * FROM agy_sessions ORDER BY host_uuid')]
+    versions_before = [tuple(row) for row in st_check.db.execute(
+        'SELECT host_uuid,records_version FROM agy_versions ORDER BY host_uuid')]
     st_check.db.close()
 
     # One warmup pass so Python bytecode/OS page cache is uniform across both sizes
@@ -137,9 +140,12 @@ def test_host_start_to_serve_200_vs_2000_ended_executions_within_20_percent(tmp_
         }
 
     st_after = Store(r2000)
-    version_after = st_after.agy_version()
+    controls_after = [tuple(row) for row in st_after.db.execute('SELECT * FROM agy_sessions ORDER BY host_uuid')]
+    versions_after = [tuple(row) for row in st_after.db.execute(
+        'SELECT host_uuid,records_version FROM agy_versions ORDER BY host_uuid')]
     st_after.db.close()
-    assert version_after == version_before, 'start-up must leave already-gone records untouched'
+    assert controls_after == controls_before, 'start-up must leave already-gone controls untouched'
+    assert versions_after == versions_before, 'start-up must not advance native control versions'
 
     t200 = results[200]['median_ms']
     t2000 = results[2000]['median_ms']
