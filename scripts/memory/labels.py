@@ -32,7 +32,9 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import record_kinds
 from anchor_ids import leading_ap, own_ap
+from memory import ids  # the one Desk/Memory id codec
 
 NY = ZoneInfo("America/New_York")
 UTC = timezone.utc
@@ -80,16 +82,6 @@ KIND_AUTHORS = {"note": "dan", "assistant-turn": "manager",
 AGENT_CONTEXT_KINDS = frozenset(("note-summary", "reply-context"))
 
 STREAM_KINDS = frozenset(("residue", "field-notes", "board", "sub-session-page"))
-# Program Core kinds projected onto the Desk's existing level-3 vocabulary.
-# Unknown records and pages outside programs keep the title/tag/path fallback.
-RECORD_KINDS = {
-    "program": "root", "skyview": "skyview", "spec": "spec", "brief": "spec",
-    "card": "card", "conductor_state": "state", "ledger": "state", "scope": "other",
-    "socket": "result", "decision": "decision", "consolidation": "result",
-    "audit": "other", "verdict": "result", "report": "result", "human": "for-human",
-    "steer": "steer", "qa": "boom-answer", "log": "other", "note": "detail",
-    "page": None, "unknown": None,
-}
 _AP = re.compile(r"\[ap:([A-Za-z0-9]{4,8})\]", re.I)
 _AP_CORE = re.compile(r"[A-Za-z0-9]{4,8}")
 _KIND_STORE = None
@@ -154,13 +146,13 @@ def _stored_kind(ap: str) -> str | None:
 #   id=opc-memory@kind_of_title,
 #   slice_labels=opc-memory,opc-record-kinds,
 #   kind=ast,
-#   comment=Map a leading AP's stored Program Core kind to the Desk retrieval vocabulary through a reused read-only store; socket maps to result as a search category, not landing proof, and unavailable unknown or outside kinds retain title tag and path fallback.,
+#   comment=Map a leading AP's stored Program Core kind to the Desk retrieval vocabulary through record_kinds.retrieval_kind_of and a reused read-only store; socket maps to result as a search category, not landing proof, and unavailable unknown or outside kinds retain title tag and path fallback.,
 # ]
 def kind_of_title(title, tags=(), path=None) -> str:
     """Shared own ID and stored kind first; otherwise Workflowy title/tag/path rules."""
     own = own_ap(title)
     if own:
-        kind = RECORD_KINDS.get(_stored_kind(own))
+        kind = record_kinds.retrieval_kind_of(_stored_kind(own))
         if kind is not None:
             return kind
     text = _title_core(title)
@@ -495,17 +487,17 @@ def _ap_title(hit: dict, meta: dict) -> str:
     return " ".join(part for part in (ap, title) if part)
 
 
-def _doc_id(hit: dict, pattern: str) -> str | None:
+def _doc_id(hit: dict, kind: str) -> str | None:
+    """The one complete Desk or claim id of ``kind`` this hit carries, in its canonical spelling."""
     meta = _meta(hit)
     for value in (meta.get("id"), hit.get("id"), hit.get("claim_id"),
                   hit.get("ruling_id")):
         if value:
-            found = re.search(pattern, str(value))
+            found = ids.find_ids(str(value), kind=kind)
             if found:
-                return found.group(0)
-    doc = _doc(hit) or ""
-    found = re.search(pattern, doc)
-    return found.group(0) if found else None
+                return found[0].canonical
+    found = ids.find_ids(_doc(hit) or "", kind=kind)
+    return found[0].canonical if found else None
 
 
 TITLE_CAP = 80
@@ -586,7 +578,7 @@ def _location(hit: dict, meta: dict, level: int) -> list[str]:
         holds = meta.get("holds_until")
         if holds:
             parts.append(f"until {_until_day(holds)}")
-        claim_id = _doc_id(hit, r"CLM-\d{8}-\d{3}")
+        claim_id = _doc_id(hit, "CLM")
         if claim_id:
             parts.append(claim_id)
         entry = _quote_entry(hit, meta)
@@ -616,7 +608,7 @@ def _location(hit: dict, meta: dict, level: int) -> list[str]:
                 parts.append(f"bar {numbers} not met")
             else:
                 parts.append(f"bar {numbers}")
-        ruling_id = _doc_id(hit, r"DR-\d{8}-\d{3}")
+        ruling_id = _doc_id(hit, "DR")
         if ruling_id:
             parts.append(ruling_id)
         return parts
@@ -637,6 +629,12 @@ def _rank_line(hit: dict) -> str:
 #   kind=ast,
 #   comment=Renders the locked level and kind labels; note words stay L1 and assistant turns and agent-written note or Reply context stay visibly distinct at L3.,
 # ]
+def _display_state(hit: dict, meta: dict):
+    """The one outward state word: adjudication first, then export, then a caller's own."""
+    return (hit.get("adjudication_state") or hit.get("export_state")
+            or hit.get("state") or meta.get("state"))
+
+
 def label(hit: dict) -> str:
     """The bracketed label's content; hit_header wraps it and hit_json keeps it bare."""
     if hit.get("label"):
@@ -674,11 +672,11 @@ def label(hit: dict) -> str:
     if level == 4:
         parts = ["L4·claim", meta.get("kind") or hit.get("claim_kind")
                  or hit.get("scope_kind"), meta.get("scope") or hit.get("scope"),
-                 hit.get("state") or meta.get("state")]
+                 _display_state(hit, meta)]
         return "·".join(str(part) for part in parts if part)
     if level == 5:
         parts = ["L5·ruling", meta.get("outcome") or hit.get("outcome"),
-                 hit.get("state") or meta.get("state")]
+                 _display_state(hit, meta)]
         return "·".join(str(part) for part in parts if part)
     if level == 6:
         return "L6·dock"
@@ -740,7 +738,7 @@ def _effective(hit: dict, meta: dict, level: int, now_ms: int) -> int:
     if level in (2, 3) and hit.get("verified"):
         return 1
     if (level == 4 and _claim_verified(hit, meta) and not meta.get("unverified")
-            and (hit.get("state") or meta.get("state")) == "active"
+            and _display_state(hit, meta) == "active"
             and not _stale(hit, meta, level, now_ms)):
         return 1
     return level
@@ -789,7 +787,8 @@ def _carried(items) -> list[dict]:
         if not isinstance(item, dict):
             continue
         result.append({"ref": item.get("ref"), "level": _num(item.get("level")),
-                       "state": item.get("state")})
+                       "state": (item.get("state") or item.get("adjudication_state")
+                                 or item.get("export_state"))})
     return result
 
 
@@ -797,7 +796,7 @@ def _carried(items) -> list[dict]:
 #   id=opc-memory@hit_json,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Builds the complete JSON hit object with source-aware authorship and authority; explicitly undated notes and their climbs keep null dates rather than a Unix epoch date.,
+#   comment=Builds the complete JSON hit object with source-aware authorship and authority, emitting export_state and adjudication_state on their own axes plus the derived display state for older readers; explicitly undated notes and their climbs keep null dates rather than a Unix epoch date.,
 # ]
 def hit_json(hit: dict, now_ms: int | None = None) -> dict:
     """The JSON hit object §2.1 locks: every key present, unset values null."""
@@ -841,7 +840,9 @@ def hit_json(hit: dict, now_ms: int | None = None) -> dict:
         "verified": hit.get("verified"),
         "quotes_verified": _quotes_json(hit, meta),
         "effective_level": _effective(hit, meta, level, now),
-        "state": hit.get("state") or meta.get("state"),
+        "export_state": hit.get("export_state"),
+        "adjudication_state": hit.get("adjudication_state"),
+        "state": _display_state(hit, meta),
         "stale": _stale(hit, meta, level, now),
         "copies": _copies(hit),
         "climbs_to": _climbs(hit.get("climbs_to")),

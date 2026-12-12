@@ -3,90 +3,109 @@ list_version = 1
 [records.program]
 family = "program"
 test = "The root named by a program's own Anchor Point."
+retrieval_kind = "root"
 tags = ["prog-root"]
 
 [records.skyview]
 family = "plan"
 test = "The program's statement of purpose."
+retrieval_kind = "skyview"
 tags = ["prog-skyview"]
 
 [records.spec]
 family = "plan"
 test = "A contract work is built against: job, spec, WorkOrder, configuration or standing prompt."
+retrieval_kind = "spec"
 tags = ["prog-spec"]
 
 [records.brief]
 family = "plan"
 test = "The Manager's standing words to a Conductor."
+retrieval_kind = "spec"
 tags = ["prog-brief"]
 
 [records.card]
 family = "state"
 test = "The program's card."
+retrieval_kind = "card"
 tags = ["prog-card"]
 
 [records.conductor_state]
 family = "state"
 test = "The Conductor's current leading edge, not its archived history."
+retrieval_kind = "state"
 
 [records.ledger]
 family = "state"
 test = "The program's Ledger."
+retrieval_kind = "state"
 tags = ["prog-ledger"]
 
 [records.scope]
 family = "work"
 test = "A folder grouping one unit's, wave's, line's or series' work."
+retrieval_kind = "other"
 
 [records.socket]
 family = "work"
 test = "A worker, helper or quick job's prompt page, with its Result below."
+retrieval_kind = "result"
 tags = ["prog-result", "prog-recon", "prog-navigator"]
 
 [records.decision]
 family = "work"
 test = "A Conductor's decision or a Manager's or the Desk's ruling recorded in the program."
+retrieval_kind = "decision"
 tags = ["prog-decision"]
 
 [records.consolidation]
 family = "work"
 test = "An account closing a scope: FINAL or PREFIX."
+retrieval_kind = "result"
 
 [records.audit]
 family = "work"
 test = "The dock of one review."
+retrieval_kind = "other"
 
 [records.verdict]
 family = "work"
 test = "An auditor's GO, NO-GO or AMEND."
+retrieval_kind = "result"
 tags = ["prog-verdict"]
 
 [records.report]
 family = "account"
 test = "A Conductor Report."
+retrieval_kind = "result"
 tags = ["prog-report"]
 
 [records.human]
 family = "account"
 test = "An account written for Dan, including a For the human or HTML report page."
+retrieval_kind = "for-human"
 tags = ["prog-human", "prog-html"]
 
 [records.steer]
 family = "message"
 test = "A delivered message as recorded, including a follow-up or Ruling receipt."
+retrieval_kind = "steer"
 tags = ["prog-steer"]
 
 [records.qa]
 family = "message"
 test = "A Q&A page carrying a question asked of a session and its answer."
+retrieval_kind = "boom-answer"
 
 [records.log]
 family = "support"
 test = "A script's record of its own acts, including ConductorState or session history."
+retrieval_kind = "other"
 
 [records.note]
 family = "support"
 test = "Supporting material: working notes, evidence, drafts or findings."
+retrieval_kind = "detail"
 
 [records.page]
 family = "outside"

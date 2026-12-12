@@ -265,8 +265,11 @@ print('Both timeouts returned; exiting without waiting for their daemon threads'
     # Holder attribution is an additive projection, not an optimizer-side inference.
     from engine.alloc import Allocator
     Allocator(database.writer).set_policy(P, source="seed", updated_by="fixture")
-    with database.writer.write("meta") as tx:
-        index.put_tenures(tx, P, [{"number": 1, "session": AGY}])
+    from engine.seats import tenures as seated
+    from fixtures.w1_fixtures import put_tenures
+    seated.ensure(database.writer)
+    with database.writer.write("seats") as tx:
+        put_tenures(tx, P, [{"number": 1, "session": AGY}])
     facts = oc_optimizer.program_facts(P)
     assert facts["conductor"] is not None and "unknown_reason" in facts["conductor"]
 

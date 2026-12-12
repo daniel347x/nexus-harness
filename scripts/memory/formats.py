@@ -16,6 +16,8 @@ import unicodedata
 
 import yaml
 
+from memory import ids  # the one Desk/Memory id codec (stdlib-only)
+
 
 class FormatError(ValueError):
     """A file's record or a desk-batch/1 required field cannot be read."""
@@ -48,7 +50,6 @@ def _record(value) -> dict:
     return value
 
 
-CLAIM_ID_RE = re.compile(r"CLM-\d{8}-\d+")
 _FENCE_YAML_RE = re.compile(r"^```(?:yaml|yml|json)?[ \t]*\r?\n(.*?)^```[ \t]*\r?$", re.M | re.S)
 
 
@@ -95,7 +96,8 @@ def _instant(value: str | int | float | datetime) -> datetime:
 # ]
 def render_claim(claim: Mapping[str, Any], heading: str | None = None) -> str:
     """Render one §2.4 claim; heading is metadata, not Dan's quotation."""
-    record = {key: value for key, value in claim.items() if key not in {"heading", "stale"}}
+    record = {key: value for key, value in claim.items()
+              if key not in {"heading", "stale", "_line"}}
     sentence = claim.get("heading", "") if heading is None else heading
     return f"## {record['id']} · {sentence}\n\n```yaml\n{_dump(record)}```\n"
 
@@ -113,10 +115,16 @@ def render_topic_file(topic: Mapping[str, Any]) -> str:
 #   id=memory-formats@parse_topic_file,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Identifies claims from parsed YAML id (CLM-YYYYMMDD-NNN) rather than Markdown heading format, treating any preceding heading as optional display metadata while preserving the topic title, blockquote header, and every claim field.,
+#   comment=Identifies claims from parsed YAML id (CLM-YYYYMMDD-NNN) rather than Markdown heading format, treating any preceding heading as optional display metadata while preserving the topic title, blockquote header, and every claim field; optional strict=True raises FormatError naming source and 1-based line for one-time legacy import instead of skipping a bad block.,
 # ]
-def parse_topic_file(text: str) -> dict:
-    """Return {title, header, claims}, recognizing claim blocks from their YAML ``id`` rather than heading text."""
+def parse_topic_file(text: str, *, strict: bool = False, source: str = "") -> dict:
+    """Return {title, header, claims}, recognizing claim blocks from their YAML ``id`` rather than heading text.
+
+    ``strict=True`` is the one-time legacy importer's mode: an unreadable YAML block, a
+    non-mapping block or an invalid claim id raises ``FormatError`` naming ``source`` and
+    the block's 1-based line, and every kept claim carries its ``_line``. The default
+    stays lenient for every reader that tolerates stray fences.
+    """
     title = re.search(r"^# (.*)$", text, re.M)
     pattern = re.compile(r"^```yaml[ \t]*\r?\n(.*?)^```[ \t]*\r?$", re.M | re.S)
     claims = []
@@ -125,16 +133,34 @@ def parse_topic_file(text: str) -> dict:
     for match in pattern.finditer(text):
         segment = text[cursor:match.start()]
         body = match.group(1)
+        fence_line = text[:match.start()].count("\n") + 1
         cursor = match.end()
         try:
             loaded = _load(body)
-        except yaml.YAMLError:
-            continue
+        except yaml.YAMLError as err:
+            if not strict:
+                continue
+            mark = getattr(err, "problem_mark", None)
+            err_line = fence_line + 1 + (mark.line if mark is not None else 0)
+            raise FormatError(
+                f"{source or '<topic>'}:{err_line}: invalid YAML in claim block: {err}") from err
         if not isinstance(loaded, dict):
+            if strict:
+                raise FormatError(
+                    f"{source or '<topic>'}:{fence_line + 1}: claim YAML block must be a mapping")
             continue
         cid = loaded.get("id")
-        if not isinstance(cid, str) or not CLAIM_ID_RE.fullmatch(cid):
+        if not isinstance(cid, str) or not ids.is_valid(cid, expected_kind="CLM"):
+            if strict:
+                raise FormatError(
+                    f"{source or '<topic>'}:{fence_line + 1}: invalid claim id: {cid!r}")
             continue
+        if strict:
+            try:
+                ids.parse_id(cid, expected_kind="CLM")
+            except ValueError as err:
+                raise FormatError(
+                    f"{source or '<topic>'}:{fence_line + 1}: invalid claim id: {cid!r}") from err
         record = _record(loaded)
         headings = list(re.finditer(r"^#{2,6}\s+(.*)$", segment, re.M))
         heading_text = ""
@@ -149,6 +175,8 @@ def parse_topic_file(text: str) -> dict:
             first_claim_pos = claim_start
         if "heading" not in record:
             record = {**record, "heading": heading_text}
+        if strict:
+            record = {**record, "_line": fence_line + 1}
         claims.append(record)
     prefix_text = text[:first_claim_pos] if first_claim_pos is not None else text
     header = "\n".join(line for line in prefix_text.splitlines() if line.startswith(">"))
@@ -251,9 +279,14 @@ def render_ruling(ruling: Mapping[str, Any]) -> str:
 # ]
 def parse_ruling_file(text: str) -> dict:
     """Return YAML fields plus title and structured notes from §2.5."""
-    heading = re.search(r"^# (DR-\d{8}-\d+) · (.*)$", text, re.M)
+    # The heading split is generic; the one Desk/Memory codec validates (and names) the id it carries.
+    heading = re.search(r"^# (\S+) · (.*)$", text, re.M)
     if heading is None:
         raise FormatError("ruling title is missing")
+    try:
+        ids.parse_id(heading.group(1), expected_kind="DR")
+    except ValueError as error:
+        raise FormatError(f"ruling title is not a valid DR id: {heading.group(1)}") from error
     fence = next(_fences(text), None)
     if fence is None:
         raise FormatError("ruling YAML is missing")

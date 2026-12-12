@@ -472,7 +472,7 @@ def test_read_rows_suppresses_scry_cleanup_and_keystone_id_noise_but_keeps_real_
 
     monkeypatch.setattr(oc_archive_cut, "scry_source", fake_scry)
     monkeypatch.setattr(oc_archive_inventory, "inventory_from_scry",
-                        lambda reply, tags, terrain=None: {"root": {"id": ROOT}, "rows": []})
+                        lambda reply, tags=None, terrain=None: {"root": {"id": ROOT}, "rows": []})
     root, rows = run(F.read_rows(None, "[ap:PROGRM]"))
     assert root == {"id": ROOT} and rows == []
     captured = capsys.readouterr()

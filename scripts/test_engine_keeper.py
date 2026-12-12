@@ -25,7 +25,7 @@ from test_engine_seats import A, B, C, FakeBackend, FakeStarter, mails, wired
 
 T0 = 1_800_000_000.0
 M = 60.0
-P = "cc-pppppppp-0000-0000-0000-000000000009"
+P = "cc-99000000-0000-4000-8000-000000000009"
 _LIVE_INBOX_STATE_DIR = (
     Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
     / "opencode-companion" / "inbox-agent"

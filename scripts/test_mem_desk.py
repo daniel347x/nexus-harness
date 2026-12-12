@@ -31,7 +31,9 @@ def db(tmp_path):
 def add_doc(db, ref, level, cls, text, *, age=1, meta=None, state=None):
     db.upsert_doc({"key": ref.split("¶")[0], "level": level, "kind": "turn" if level == 1 else "other",
         "author": "dan" if level == 1 else "manager", "event_ts": NOW - age * 86400000,
-        "session": "Manager-Session-351", "state": state, "meta": meta or {},
+        "session": "Manager-Session-351",
+        **({"adjudication_state": state} if level in (4, 5)
+           else {"export_state": state} if level in (3, 6) else {}), "meta": meta or {},
         "content_sha": store.digest(json.dumps([text, age, cls, state, meta], sort_keys=True))},
         [{"text": text, "class": cls}])
     db.commit()
@@ -268,6 +270,16 @@ def test_the_two_rulings_in_a_real_sized_batch_fit_whole_in_the_desk_allowance()
 def cfg(tmp_path):
     repo = Repo(tmp_path / "nexus")
     repo.init()
+    # The Desk's card line is selected by the root manifest (B-P2, [ap:J9RX59] §3.2): the program is known,
+    # its CARD.md is not at HEAD, so the line still says the card is absent.
+    (repo.path / "manifest.json").write_text(json.dumps({
+        "schema": "nexus-export-index/1", "updated_at": "2026-11-30T09:00:00Z",
+        "units": {"31RYU5": {
+            "unit_id": "[ap:31RYU5]", "unit_core": "31RYU5", "unit_kind": "program",
+            "program_profile": "full", "layout_mode": "book", "card_path": None,
+            "folder": "programs/2026/11/30--31RYU5--desk-cards",
+            "manifest_path": "programs/2026/11/30--31RYU5--desk-cards/manifest.json"}},
+        "artifacts": {}}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return {"nexus_data": str(repo.path), "state_dir": str(tmp_path / "state"),
         "engine_store_path": str(tmp_path / "desk-store.sqlite3"),
         "index_path": str(tmp_path / "index.sqlite3"), "fresh_days": 30,

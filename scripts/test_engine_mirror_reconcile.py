@@ -452,3 +452,203 @@ def test_c1_c3_reconcile_batch_stops_on_unreachable_and_ignores_untouched_backfi
         assert len(_LiveShapedWorkflowyHTTP.instances) == 1
         assert _LiveShapedWorkflowyHTTP.instances[0].reads == [p1]
 
+
+
+def test_reconcile_mirror_prunes_sealed_and_archived_conflicts_and_keeps_active(tmp_path, monkeypatch):
+    """A3: a sealed or archived program's root keeps its last mirror as history, so a conflict recorded there can
+    never clear; the Keeper prunes exactly those scopes and leaves a live program's conflict intact. When the seal
+    index cannot be read the sealed half fails CLOSED: the archived row (a ⚠️ node name, readable without seals)
+    still goes and no live row is ever touched."""
+    from engine.meta import Meta, _SEALS_FAILED, index
+    active, sealed, archived = "[ap:ACTIVE]", "[ap:SEALED]", "[ap:ARCHIV]"
+    with world(tmp_path, monkeypatch) as w:
+        with w.store.write("meta") as tx:
+            for handle, name, status in ((active, f"{active} a live program", "running"),
+                                         (sealed, f"{sealed} a sealed program", "sealed"),
+                                         (archived, "⚠️⚠️⚠️ ARCHIVED NODE: NOT IN WORKFLOWY " + archived, "done")):
+                index.put_program(tx, {"handle": handle, "core": handle[4:-1], "name": name, "kind": "full",
+                                       "status": status, "registry": [], "records": {}, "read_at": NOW,
+                                       "updated_at": NOW, "version": 1})
+        mirror_module.ensure(w.store)
+        scopes = {handle: f"program:{handle}" for handle in (active, sealed, archived)}
+
+        def seed_conflicts():
+            with w.store.write("seats") as tx:
+                for handle, scope in scopes.items():
+                    tx.execute("INSERT OR REPLACE INTO seats_mirror_conflicts(scope, program, detail, observed_at) "
+                               "VALUES (?,?,?,?)", (scope, handle, f"row -001 disagrees on {handle}", NOW))
+
+        def left():
+            return {row["scope"] for row in w.store.read("SELECT scope FROM seats_mirror_conflicts")}
+
+        seed_conflicts()
+        result = mirror_module.reconcile_mirror(w.store, w.roles, w.meta, wf=None, observations={}, now=NOW)
+        assert left() == {scopes[active]} and result.errors == []
+        # An unread seal index must not call a live program sealed: the sealed row stays, the archived one still goes.
+        seed_conflicts()
+
+        class _UnreadableSeals(MemoryRecords):
+            def seals(self):
+                raise ConnectionError("the seal index is unreachable")
+
+        dark = Meta(w.store, None, feeds={"records": _UnreadableSeals()}, clock=lambda: NOW)
+        assert dark._seals() is _SEALS_FAILED
+        mirror_module.reconcile_mirror(w.store, w.roles, dark, wf=None, observations={}, now=NOW)
+        assert left() == {scopes[active], scopes[sealed]}
+
+
+def test_wo3_pruned_conflicts_reach_room_and_materialized_summaries_and_idle_passes_stay_quiet(
+        tmp_path, monkeypatch):
+    """WO-3 ([ap:0HB1SY]/F1): a conflict written, changed or pruned journals ONE tenure.changed in the same seats
+    transaction, so the sealed/archived program's stale ``mirror_conflict`` problem drops from BOTH the immediate
+    Room listing (zero-lag overlay) and the summaries the next Meta.step materializes, while the live program keeps
+    its conflict; an unchanged detail and an idle pass emit zero events."""
+    from engine.seats import load as load_roles
+    from test_engine_program_summaries import W4EWorld
+
+    world = W4EWorld(tmp_path, monkeypatch, programs=3, members=1)
+    try:
+        active, sealed, archived = world.handles
+        # One sealed program (the batch seal index is its only seal authority) and one archived program (⚠️ name).
+        world.records.seal_entries[sealed[4:-1]] = {
+            "outcome": "completed", "seal": "[ap:SEAL03]", "sealed_at": world.clock() * 1000}
+        world.patch_program(archived, name="⚠️⚠️⚠️ ARCHIVED NODE: " + archived)
+        mirror_module.ensure(world.store)
+
+        def seed_conflicts(detail_suffix: str = "row -001 disagrees with seats_tenures") -> None:
+            with world.store.write("seats") as tx:
+                for handle in (active, sealed, archived):
+                    tx.execute(
+                        "INSERT OR REPLACE INTO seats_mirror_conflicts(scope, program, detail, observed_at) "
+                        "VALUES (?,?,?,?)",
+                        (f"program:{handle}", handle, f"mirror_conflict: {handle} {detail_suffix}",
+                         world.clock()))
+
+        seed_conflicts()
+        assert world.step()["errors"] == []
+        before = {row["program"]: row for row in world.room.programs(include_sealed=True)["items"]}
+        for handle in (active, sealed, archived):
+            assert any("mirror_conflict" in problem for problem in before[handle]["problems"]), \
+                (handle, before[handle]["problems"])
+
+        def conflict_problems() -> dict[str, list[str]]:
+            rows = world.room.programs(include_sealed=True)["items"]
+            return {row["program"]: [p for p in row["problems"] if "mirror_conflict" in p] for row in rows}
+
+        def tenure_events() -> int:
+            return int(world.store.read(
+                "SELECT COUNT(*) FROM engine_events WHERE kind='tenure.changed'")[0][0])
+
+        # Pass 1 prunes the sealed and archived scopes (their roots are frozen history) and journals one event each.
+        events_before = tenure_events()
+        pruned = mirror_module.reconcile_mirror(
+            world.store, load_roles(), world.meta, wf=None, observations={}, now=world.clock() + 5)
+        assert pruned.errors == [] and pruned.conflicts == [] and pruned.programs == []
+        assert tenure_events() == events_before + 2
+
+        # Immediate Room read: the zero-lag overlay recomputes exactly the dirty programs.
+        immediate = conflict_problems()
+        assert immediate[active], immediate
+        assert immediate[sealed] == [] and immediate[archived] == [], immediate
+
+        # The next Meta.step materializes the invalidation into meta_program_summaries itself.
+        assert world.step()["errors"] == []
+        materialized = conflict_problems()
+        assert materialized[active], materialized
+        assert materialized[sealed] == [] and materialized[archived] == [], materialized
+        stored = world.store.read("SELECT summary_json FROM meta_program_summaries WHERE handle IN (?,?)",
+                                  (sealed, archived))
+        assert stored and all("mirror_conflict" not in json.loads(row["summary_json"])["problems"]
+                              for row in stored)
+        for handle in (sealed, archived):
+            detail = world.room.program(handle, index_only=True)
+            assert detail["ok"], detail
+            assert not any("mirror_conflict" in problem for problem in detail["data"]["problems"]), detail
+
+        # A second idle pass never re-journals the already-pruned scopes.
+        steady = tenure_events()
+        idle = mirror_module.reconcile_mirror(
+            world.store, load_roles(), world.meta, wf=None, observations={}, now=world.clock() + 10)
+        assert idle.errors == [] and idle.programs == [] and idle.conflicts == []
+        assert tenure_events() == steady
+
+        # An unchanged conflict detail refreshes only observed_at: ONE event on arrival, none on the repeat.
+        steady = tenure_events()
+        conflicting = {active: [legacy_row(1, "ses_other_conflict")]}
+        mirror_module.reconcile_mirror(
+            world.store, load_roles(), world.meta, wf=None, observations=conflicting, now=world.clock() + 15)
+        assert tenure_events() == steady + 1
+        mirror_module.reconcile_mirror(
+            world.store, load_roles(), world.meta, wf=None, observations=conflicting, now=world.clock() + 20)
+        assert tenure_events() == steady + 1, "an unchanged observed_at refresh must never journal an event"
+        assert world.store.read("SELECT 1 FROM seats_mirror_conflicts WHERE scope=?", (f"program:{active}",))
+    finally:
+        world.close()
+
+
+def test_wo4_sealed_candidate_without_a_conflict_row_is_skipped_and_the_finder_never_scans_all_programs(
+        tmp_path, monkeypatch):
+    """WO-4 ([ap:0HB1SY]/F5): a sealed program with a post-backfill ended tenure is skipped on EVERY pass — with or
+    without a stored conflict row — with zero Workflowy reads/edits on a live double; its conflict row is pruned by
+    the caller-named scope; the finder answers candidate scopes through per-handle lookups (never index.programs());
+    and an unread seal index fails CLOSED (a sealed scope is never called ineligible)."""
+    from engine.meta import Meta, _SEALS_FAILED, index
+
+    with world(tmp_path, monkeypatch) as w:
+        sealed = "[ap:SEALC1]"
+        scope = f"program:{sealed}"
+        with w.store.write("meta") as tx:
+            index.put_program(tx, {"handle": sealed, "core": sealed[4:-1],
+                                   "name": f"{sealed} sealed program", "kind": "full", "status": "sealed",
+                                   "registry": [], "records": {}, "read_at": NOW, "updated_at": NOW, "version": 1})
+        # A post-backfill ended tenure (source != 'backfill', version bumped past 1) and no seats_mirror_synced row:
+        # the program is a candidate of every pass even though its root is never observed.
+        w.session(O)
+        tenures.bind(w.store, w.roles, scope=scope, role="conductor", to=O, number=1, expect=0,
+                     source="launch", authority=AUTH, briefs=BRIEFS, entry_action="seeded",
+                     human_present=False, now=NOW - 60)
+        tenures.end(w.store, w.roles, scope=scope, role="conductor", expect=1, ending="handover", now=NOW - 30)
+        mirror_module.ensure(w.store)
+        _LiveShapedWorkflowyHTTP.instances.clear()
+        live_wf = lambda: _LiveShapedWorkflowyHTTP({}, {})   # any real I/O would raise (or count) here
+
+        def seed_conflict() -> None:
+            with w.store.write("seats") as tx:
+                tx.execute("INSERT OR REPLACE INTO seats_mirror_conflicts(scope, program, detail, observed_at) "
+                           "VALUES (?,?,?,?)", (scope, sealed, f"mirror_conflict: {sealed} row -001 disagrees", NOW))
+
+        def conflict_row() -> list:
+            return [dict(row) for row in w.store.read(
+                "SELECT * FROM seats_mirror_conflicts WHERE scope=?", (scope,))]
+
+        # Pass 1: the row exists and is pruned; the program itself is skipped BEFORE any inspection.
+        seed_conflict()
+        first = mirror_module.reconcile_mirror(
+            w.store, w.roles, w.meta, live_wf, observations={}, now=NOW)
+        assert (first.programs, first.reads, first.edits, first.errors) == ([], 0, 0, []), first.to_dict()
+        assert conflict_row() == []
+        # Pass 2: no row at all; still skipped with zero I/O.
+        second = mirror_module.reconcile_mirror(
+            w.store, w.roles, w.meta, live_wf, observations={}, now=NOW + 5)
+        assert (second.programs, second.reads, second.edits, second.errors) == ([], 0, 0, []), second.to_dict()
+        assert _LiveShapedWorkflowyHTTP.instances == [], "a skipped sealed scope must open no Workflowy client"
+
+        # Fail closed: an unread seal index never calls a scope sealed (the row and the candidate both survive).
+        class _UnreadableSeals(MemoryRecords):
+            def seals(self):
+                raise ConnectionError("the seal index is unreachable")
+
+        dark = Meta(w.store, None, feeds={"records": _UnreadableSeals()}, clock=lambda: NOW)
+        assert dark._seals() is _SEALS_FAILED
+        seed_conflict()
+        assert dark.ineligible_mirror_conflict_scopes(extra_scopes=[scope]) == []
+        assert dark.ineligible_mirror_conflict_scopes() == []
+        assert conflict_row(), "fail-closed: an unread seal index must not prune a stored conflict"
+
+        # No full-table scan: the finder must answer candidate scopes without index.programs().
+        def _forbidden_full_scan(*args, **kwargs):
+            raise AssertionError("ineligible_mirror_conflict_scopes must not scan every meta_programs row")
+
+        monkeypatch.setattr(index, "programs", _forbidden_full_scan)
+        assert w.meta.ineligible_mirror_conflict_scopes(extra_scopes=[scope]) == [scope]
+        assert w.meta.ineligible_mirror_conflict_scopes(extra_scopes=[sealed]) == [scope]

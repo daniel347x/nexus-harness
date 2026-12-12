@@ -876,7 +876,7 @@ def pack_tree_group(
 #   id=backup@pack_sqlite_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Packs one declared SQLite Asset (B, D, E, F, M, or N engine.sqlite3) via online sqlite_snapshot with zero inline-size cap, catalog_fingerprint stamping, and optional only_when_changed reuse against an earlier clean receipt only.,
+#   comment=Packs one declared SQLite Asset (every catalog group of kind "sqlite": today B, D, E, F, M, N and the claims Group P) via online sqlite_snapshot with zero inline-size cap, catalog_fingerprint stamping, and optional only_when_changed reuse against an earlier clean receipt only.,
 # ]
 def pack_sqlite_group(
     cat: Catalog,
@@ -1978,7 +1978,7 @@ def plan_thinning(
     for folder, asset in folder_to_group.items():
         dom_id = asset.retention_domain
         dom_spec = cat.retention_domains.get(dom_id)
-        rules = dom_spec.keep if dom_spec is not None else (asset.raw.get("retention") or {})
+        rules = asset.raw.get("retention") or (dom_spec.keep if dom_spec is not None else {})
         own = [
             s
             for s in snaps

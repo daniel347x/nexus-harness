@@ -55,7 +55,7 @@ def numbers(value):
 #   id=opc-memory@build_parser,
 #   slice_labels=opc-memory-time,
 #   kind=ast,
-#   comment=Declares current-memory reads (search defaults to 4 hits/level in text and config top in --json), explicit compact conversion or backup-copy proof, and the explicit one-off prune-misfiled-l2 cleanup; search keeps its event-since lower bound with no upper or as-of mode.,
+#   comment=Declares current-memory reads (search defaults to 4 hits/level in text and config top in --json), explicit compact conversion or backup-copy proof, the explicit one-off prune-misfiled-l2 cleanup, and the one-time claims import-legacy importer; search keeps its event-since lower bound with no upper or as-of mode.,
 # ]
 def build_parser():
     """Declare memory commands; compact is explicit and never an ingest action."""
@@ -148,6 +148,8 @@ def build_parser():
     for name in ("horizon", "finish"):
         q = commands.add_parser(name)
         q.add_argument("--run", required=name == "finish")
+    q = commands.add_parser("import-legacy")
+    q.add_argument("--dry-run", action="store_true")
     for q in commands.choices.values():
         q.add_argument("--json", action="store_true")
     p = sub.add_parser("claim")
@@ -293,7 +295,7 @@ def cmd_ingest(args, cfg):
             print("ingest failed: " + record["error"], file=sys.stderr)
         finally:
             record["seconds"] = round(time.monotonic() - started, 3)
-            store.set_meta(args.store, "last_ingest", json.dumps(record))
+            store.update_manifest(args.store, last_ingest_json=json.dumps(record))
             args.store.commit()
             append_log(state, record)
         print(f"ingest finished in {record['seconds']:.3f} s")
@@ -328,7 +330,7 @@ def cmd_verify(args, cfg):
 #   id=opc-memory@status_data,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Collects level counts and watermarks including integer l5_desk_seq with retention timer and embedding status; the last ten ingest entries still come from reading the entire ingest.log.,
+#   comment=Collects level counts from the typed schema-v3 manifest and ingest_watermarks, including integer l5_desk_seq, with retention timer and embedding status; the last ten ingest entries still come from reading the entire ingest.log.,
 # ]
 def status_data(db, cfg):
     """Report the Desk sequence separately from the retained Git and History watermarks."""
@@ -365,12 +367,13 @@ def status_data(db, cfg):
         except ValueError:
             timers = {"text": buffer.getvalue().strip(), "exit_code": result}
     from memory import retention
-    watermarks = dict(db.execute("SELECT key,value FROM meta"))
-    return {"levels": levels, "watermarks": watermarks,
-            "l5_desk_seq": int(watermarks["l5_desk_seq"]) if "l5_desk_seq" in watermarks else None,
+    manifest = store.get_manifest(db)
+    watermarks = store.get_all_watermarks(db)
+    return {"levels": levels, "manifest": manifest, "watermarks": watermarks,
+            "l5_desk_seq": (watermarks.get("l5_desk") or {}).get("cursor_int"),
             "retention_days": retention.window_summary(cfg),
             "last_runs": last,
-            "timers": timers, "embed_mode": store.get_meta(db, "embed_mode", "not built yet"),
+            "timers": timers, "embed_mode": manifest["embed_mode"],
             "embed_space": space.name, "embed_dimensions": space.dimensions}
 
 
@@ -394,7 +397,7 @@ def _summarize_last_run(data: dict) -> str:
     if last_runs:
         run = last_runs[-1]
     else:
-        raw_last = (data.get("watermarks") or {}).get("last_ingest")
+        raw_last = (data.get("manifest") or {}).get("last_ingest_json")
         if isinstance(raw_last, str):
             try:
                 parsed = json.loads(raw_last)
@@ -469,12 +472,12 @@ def _summarize_last_run(data: dict) -> str:
     return "last run: " + " · ".join(parts)
 
 
-def _summarize_watermarks(watermarks: dict) -> str:
+def _summarize_watermarks(watermarks: dict, manifest: dict | None = None) -> str:
     if not watermarks:
         return "watermarks: none"
     parts = []
-    l1 = _fmt_ts(watermarks.get("l1_archived_at"), with_tz=False)
-    l3_hist = _fmt_ts(watermarks.get("l3_history_archived_at"), with_tz=False)
+    l1 = _fmt_ts((watermarks.get("l1_history") or {}).get("cursor_int"), with_tz=False)
+    l3_hist = _fmt_ts((watermarks.get("l3_history") or {}).get("cursor_int"), with_tz=False)
     if l1 and l3_hist == l1:
         parts.append(f"L1/hist {l1}")
     else:
@@ -482,16 +485,22 @@ def _summarize_watermarks(watermarks: dict) -> str:
             parts.append(f"L1 {l1}")
         if l3_hist:
             parts.append(f"hist {l3_hist}")
-    l2 = _fmt_ts(watermarks.get("l2_scan_at"), with_tz=False)
+    l2 = _fmt_ts((watermarks.get("l2_sessions") or {}).get("scan_ts"), with_tz=False)
     if l2:
         parts.append(f"L2 {l2}")
-    commit = watermarks.get("l3_commit") or watermarks.get("l4_commit") or watermarks.get("l45_commit")
+    commit = ((watermarks.get("l3_nexus") or {}).get("cursor_text")
+              or (watermarks.get("l4_claims") or {}).get("cursor_text"))
     if commit:
         parts.append(f"nexus {str(commit)[:8]}")
-    if "l5_desk_seq" in watermarks:
-        parts.append(f"L5 desk seq {watermarks['l5_desk_seq']}")
-    schema = watermarks.get("schema_version")
-    enc = watermarks.get("vector_encoding")
+    desk_seq = (watermarks.get("l5_desk") or {}).get("cursor_int")
+    if desk_seq is not None:
+        parts.append(f"L5 desk seq {desk_seq}")
+    claims_seq = (watermarks.get("l4_claims") or {}).get("cursor_int")
+    if claims_seq is not None:
+        parts.append(f"L4 claims seq {claims_seq}")
+    manifest = manifest or {}
+    schema = manifest.get("schema_version")
+    enc = manifest.get("vector_encoding")
     if schema or enc:
         label = f"schema v{schema}" if schema else "schema"
         if enc:
@@ -575,7 +584,7 @@ def cmd_status(args, cfg):
             print(f"L{level} · {labels.LEVELS[int(level)]} · {row['documents']} documents · "
                   f"{row['chunks']} chunks · {row['vectors']} vectors · newest {newest}")
         print(_summarize_last_run(data))
-        print(_summarize_watermarks(data["watermarks"]))
+        print(_summarize_watermarks(data["watermarks"], data.get("manifest")))
         print(_summarize_retention(data.get("retention_days")))
         print(_summarize_timers(data["timers"]))
         print(f"embed mode: {data['embed_mode']} · {data['embed_space']} · "
@@ -781,7 +790,8 @@ def cmd_selftest(args, cfg):
         ok = not contaminated
         print(f"{'PASS' if ok else 'FAIL'} · no Desk, proxy or claim-writer documents at L1")
         passed &= ok
-        rulings = list(args.store.execute("SELECT key,meta_json FROM docs WHERE level=5 AND state!='wiped'"))
+        rulings = list(args.store.execute(
+            "SELECT key,meta_json FROM docs WHERE level=5 AND coalesce(adjudication_state,'')!='wiped'"))
         ok = any((json.loads(r["meta_json"]).get("sent") or {}).get("state") == "delivered" and
                  args.store.execute("SELECT 1 FROM edges WHERE src=? AND rel='appears_in'", (r["key"],)).fetchone()
                  for r in rulings)
@@ -794,7 +804,7 @@ def cmd_selftest(args, cfg):
 #   id=opc-memory@main,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Dispatches checkout-local memory commands without implicit conversion; ordinary reads still use open_index while compact and explicit L2 cleanup run before that open. Desk cutover unavailability maps to TEMPFAIL 75, never a fallback ruling read.,
+#   comment=Dispatches checkout-local memory commands without implicit conversion, mapping a hyphenated claims action such as import-legacy onto its underscore handler; ordinary reads still use open_index while compact and explicit L2 cleanup run before that open. Desk cutover unavailability maps to TEMPFAIL 75, never a fallback ruling read.,
 # ]
 def main(argv=None):
     """Dispatch explicit cleanup before index open and preserve the Desk's TEMPFAIL exit."""
@@ -861,7 +871,7 @@ def main(argv=None):
             # Both spellings are convenient for later handlers; the positional is id.
             if hasattr(args, "id"):
                 args.claim_id = args.id
-            return dispatch("claims", "cmd_" + args.command + "_" + action, args, cfg)
+            return dispatch("claims", "cmd_" + args.command + "_" + action.replace("-", "_"), args, cfg)
         if args.command == "timers":
             action = next((name for name in ("install", "on", "off") if getattr(args, name)), "status")
             return dispatch("units", action, args, cfg)

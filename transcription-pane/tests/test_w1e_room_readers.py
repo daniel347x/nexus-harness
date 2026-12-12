@@ -758,8 +758,11 @@ def test_W01_real_room_owns_writer_candidates_without_changing_structural_preced
         method = "socket"
     elif ownership == "program":
         rig.session(sid, kind="conductor", role="conductor", created=10, phase=phase)
-        with rig.writer.write("meta") as tx:
-            index.put_tenures(tx, PROGRAM, [{"number": 1, "session": sid, "state": "running", "since": 10}])
+        from engine.seats import tenures as seated
+        from fixtures.w1_fixtures import put_tenures
+        seated.ensure(rig.writer)
+        with rig.writer.write("seats") as tx:
+            put_tenures(tx, PROGRAM, [{"number": 1, "session": sid, "state": "running", "started_at": 10}], now=10)
         client = Client(chain("Root", "[ap:PROG01] Program #prog-root", "[ap:LEAF01] Report"), created=15)
         handle, method = "[ap:LEAF01]", "tenures"
     else:

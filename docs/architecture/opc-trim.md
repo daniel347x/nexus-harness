@@ -7,6 +7,14 @@ read-only original decoding and CLI dispatch. Neighbours:
 [opc-host-store.md](opc-host-store.md), [opc-neon-host.md](opc-neon-host.md), and
 [opc-delete-guard.md](opc-delete-guard.md).
 
+**The archive format:** `history/archive.sqlite3` runs at schema v3 / turn format v4 (`SCHEMA_VERSION = 3`,
+`ARCHIVE_VERSION = 4`): a closed lowercase `sessions.role`, a decomposed `(backend, native_uuid, is_subagent,
+agent_id)` identity via H19 `session_ids`, typed `(manager_ordinal, manager_sub_ordinal)` via H19
+`manager_session_ids`, and persisted offset-addressed `session_turns(author_kind, segments_json)` that duplicates no
+prose. `open_archive` runs the v2→v3 migration metadata-only, never decompressing `bodies` (`oc.sh history migrate`);
+`readonly=True` raises `ArchiveMigrationRequired` on an unmigrated v2; `oc.sh history backfill-turns` populates
+`session_turns` for historical V1–V3 rows.
+
 **Scope:** the History half of locked P4 rev 2.9. The host's native lane and
 managed-delete guard are a separate build. Nothing in the History module deletes
 a file under `~/.gemini`, launches `agy`, restarts a host, or writes the native
@@ -20,14 +28,14 @@ flowchart TD
     Timer["oc-history-sweep.timer, daily<br/>oc.sh history sweep"]
     Hand["oc.sh history prune --key K [--now]<br/>oc.sh sessions --prune"]
     Sweep["oc_history.sweep<br/>archive and export, then history_trim.run<br/>trim_enabled and no tripwire halt"]
-    Core["history_trim.py<br/>run, plan, trim_one, restore<br/>one R1 to R7 policy, no runtime branches"]
+    Core["history_trim.py<br/>run, plan, trim_one, restore<br/>one R1 to R7 policy, no runtime branches<br/>plan reads lowercase archived sessions.role, typed is_subagent/agent_id"]
     Adapters["Private ClaudeTrim, OpenCodeTrim, NeonTrim<br/>inventory, live, ended, activity, socket, labels, bytes,<br/>can_trim, can_forget, original_members, forget, observe, restore"]
     Locks["history_session_locks over the removal closure<br/>fresh plan for the key"]
     Orig["Full original published atomically and read back<br/>Neon includes annotations and native-index.json"]
     Gate["verified again for every removed key"]
     Forget["adapter.forget<br/>runtime mechanism and witness"]
     Observe["adapter.observe<br/>acceptance is not completion"]
-    Stamp["_mark_pruned, export_archive,<br/>pack finished program bookkeeping"]
+    Stamp["_mark_pruned, export_archive (v3/v4 period images<br/>with session_turns beside sessions and facts),<br/>pack finished program bookkeeping; rebuild restores v1-v4 parity"]
     Pending["Pending: observe on the next run<br/>one-key door waits up to 90 seconds"]
     Unnamed["NeonTrim.unnamed, after forget_native is advertised<br/>500 directory names, 30 quiet days, 20 unnamed conversations;<br/>50 forgotten leftovers and 50 aside ids"]
     Timer --> Sweep --> Core

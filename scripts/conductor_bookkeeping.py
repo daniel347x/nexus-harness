@@ -8002,7 +8002,7 @@ def _retained_anchor_order(nodes, events, root_id, program_ap, placements):
     for a file the marker and the event do not name. Parsed files are cached by exact path
     within one call, so every referring root shares one read of each file."""
     from oc_archive_cut import ScryArtifacts, program_tree
-    from oc_archive_inventory import DOCK_TAGS, inventory_from_snapshot, parent_cycles, unix_time
+    from oc_archive_inventory import inventory_from_snapshot, parent_cycles, unix_time
 
     cache = {}
 
@@ -8066,7 +8066,7 @@ def _retained_anchor_order(nodes, events, root_id, program_ap, placements):
         if parent_cycles((parsed.get("nodes_export") or {}).get("nodes") or ()):
             return None, f"the cited snapshot ({name}) holds a parent-pointer cycle"
         try:
-            terrain = inventory_from_snapshot(parsed, root_id, DOCK_TAGS)
+            terrain = inventory_from_snapshot(parsed, root_id)
         except ValueError as error:
             return None, f"the cited snapshot ({name}) cannot be read: {error}"
         if root_id not in (terrain["root"].get("ap_id"), terrain["root"]["id"], terrain["root"]["uuid"]):
