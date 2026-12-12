@@ -709,9 +709,9 @@ def programs(store) -> list[dict]:
 def unindexed_programs(store, limit: int = 50) -> list[str]:
     """Programs the indexed sessions name whose discovery never completed (the step's backlog of first reads).
 
-    A launch-seeded policy row is not discovery: ``Meta.seed_program_policy`` writes only the cached policy
-    columns (``read_at IS NULL``, ``root_id IS NULL``), and its root, records and tenures still wait for the
-    first keeper read."""
+    A launch-seeded policy row is not discovery: a policy-only seed writes the cached policy columns and
+    nothing else (``read_at IS NULL``, ``root_id IS NULL``), and its root, records and tenures still wait for
+    the first keeper read."""
     return [r["program"] for r in _read(store, "SELECT program, MAX(COALESCE(recency, created, 0)) AS last FROM "
                                                "meta_sessions WHERE program IS NOT NULL AND program NOT IN (SELECT "
                                                "handle FROM meta_programs WHERE read_at IS NOT NULL) GROUP BY program "
@@ -760,38 +760,6 @@ def put_program(tx, row: dict) -> None:
     tx.execute(f"INSERT INTO meta_programs({cols}) VALUES ({','.join('?' * len(PROGRAM_WRITE_COLUMNS))}) "
                f"ON CONFLICT(handle) DO UPDATE SET {updates}",
                tuple(dump(values.get(c)) if c in _JSON else values.get(c) for c in PROGRAM_WRITE_COLUMNS))
-
-
-# @beacon[
-#   id=engine-meta-index@upsert_program_policy,
-#   slice_labels=opc-program-core,
-#   kind=ast,
-#   comment=Upsert only a program row's cached policy columns (Migration 8) without disturbing its root identity, records, registry or counters; the sole SQLite statement behind Meta.seed_program_policy and Meta.upsert_program_policy and never Workflowy-aware.,
-# ]
-def upsert_program_policy(tx, *, handle: str, core: str | None, kind: str | None,
-                          stage_config_handle: str | None, policy_source: str | None,
-                          policy_json: dict | None, policy_coverage: str | None,
-                          policy_revision: str | None, superseded_root_policy: int,
-                          policy_as_of: float | None, policy_last_error: str | None, now: float) -> None:
-    tx.execute(
-        "INSERT INTO meta_programs(handle, core, kind, stage_config_handle, policy_source, policy_json, "
-        "policy_coverage, policy_revision, superseded_root_policy, policy_as_of, policy_last_error, updated_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
-        "ON CONFLICT(handle) DO UPDATE SET "
-        "core=COALESCE(excluded.core, meta_programs.core), "
-        "kind=COALESCE(excluded.kind, meta_programs.kind), "
-        "stage_config_handle=excluded.stage_config_handle, "
-        "policy_source=excluded.policy_source, "
-        "policy_json=excluded.policy_json, "
-        "policy_coverage=excluded.policy_coverage, "
-        "policy_revision=excluded.policy_revision, "
-        "superseded_root_policy=excluded.superseded_root_policy, "
-        "policy_as_of=excluded.policy_as_of, "
-        "policy_last_error=excluded.policy_last_error, "
-        "updated_at=excluded.updated_at",
-        (handle, core, kind, stage_config_handle, policy_source, dump(policy_json), policy_coverage,
-         policy_revision, int(bool(superseded_root_policy)), policy_as_of, policy_last_error, now),
-    )
 
 
 def bump(tx, handle: str, now: float) -> None:

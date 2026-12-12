@@ -39,7 +39,7 @@ flowchart TD
     FLIGHT -. "not a runtime phase feed" .-> SESSION
     SOCKET["Assigned socket note"] --> LAND["read_landing: Result / PARTIAL / Continuation"]
     LAND --> ATTR["_judge_landing: the landing's episode, named or observed, and the note revision"]
-    ATTR --> LEG["Meta leg status and socket landing marks"]
+    ATTR --> LEG["Meta leg status: durable meta_leg_landings over the index projection;<br/>socket landing marks"]
     TITLE["Socket title: DISPATCHED / RESULT words"] -. "not used for Meta landing status" .-> LEG
     KIND["Stored AP record kind: socket"] -->|"finds the leg; never completion"| LEG
 
@@ -63,11 +63,13 @@ flowchart TD
     NOW --> VIEW
     NATIVE --> VIEW
     ASSESS --> VIEW
-    VIEW --> PAUSE["oc.sh pause --status: fresh program view"]
-    VIEW --> ROOM["Room: read-only facade, Store.reader for file opens<br/>closed holder is resumable; silent or unknown card is unknown<br/>programs, program --running, holds (fail-closed), health<br/>closed ROOM_ERROR_CODES (10) · HOLD_REFUSAL_CODES (6) · POLICY_ERROR_CODES (6) · RESOLVE_REASON_CODES (22)"]
+    VIEW --> ROOM["Room: read-only facade, Store.reader for file opens<br/>closed holder is resumable; silent or unknown card is unknown<br/>programs, program --running, holds (fail-closed), health<br/>policy(P) -> prog_records(program_config) · program_sensitivity -> meta_program_truth · leg -> meta_leg_landings<br/>closed ROOM_ERROR_CODES (10) · HOLD_REFUSAL_CODES (6) · POLICY_ERROR_CODES (6) · RESOLVE_REASON_CODES (22)"]
     WORK --> VIEW
     CLOCK --> VIEW
     ALLOC["alloc_program_policy + alloc_look_state<br/>Allocator sole writer"] --> ROOM
+    PROG["engine.sqlite3 prog_records (15 closed kinds)<br/>program_config = sole policy authority · pause until→due_at · seal queue"] --> ROOM
+    PROG -->|"rules.pause_now"| PAUSE["oc.sh pause --status: typed prog_records(kind='pause') through rules.pause_now<br/>SQLite-first; Workflowy is a one-way program_pause island"]
+    TRUTH["engine.sqlite3 meta_program_truth + meta_leg_landings<br/>(durable, outside meta.index.TABLES: survives oc.sh meta rebuild)"] --> ROOM
     ROOM --> CLIROOM["oc.sh room: compact questions plus explicit allocator writes<br/>program.work_facts / clock_passes / allocator"]
 ```
 
@@ -270,12 +272,12 @@ flowchart LR
     READ --> KINDS["_read_children: a child is a leg when its stored kind, else this pass's judgment, is socket"]
     READ --> JUDGE["_read_socket and _judge_landing: marker plus attributed episode, against the episodes A committed"]
     PB --> REATTR["_rebind and _reattribute: A's and B's sessions in the same pass"]
-    PB --> TXB["meta tx B: Claude and Neon rows and events, legs with attributed landings,<br/>programs (A's touched ones bumped), tenures, kinds, every other cursor,<br/>the listing witnesses (listing.programs / listing.sessions)"]
+    PB --> TXB["meta tx B: Claude and Neon rows and events, legs with attributed landings,<br/>programs (A's touched ones bumped), tenures, kinds, every other cursor,<br/>the listing witnesses (listing.programs / listing.sessions),<br/>durable meta_program_truth and meta_leg_landings"]
     KINDS --> TXB
     JUDGE --> TXB
     REATTR --> TXB
-    TXB --> RK["Durable meta_records and meta_retypes"]
-    TXA --> IDX["Rebuildable meta_sessions with version / programs / tenures / legs / cursors"]
+    TXB --> RK["Durable meta_records (+10 typed cols) and meta_retypes,<br/>meta_program_truth and meta_leg_landings (outside meta.index.TABLES)"]
+    TXA --> IDX["Rebuildable meta_sessions (+7 typed cols, has_card1) with version /<br/>meta_programs (+8 typed cols) / meta_legs (status reused) /<br/>meta_cursors (typed) / meta_index_meta"]
     TXB --> IDX
     TXA --> EVENTS["engine_events: observed transitions, session lifecycle facts, hold.* records"]
     TXB --> EVENTS
@@ -327,13 +329,16 @@ and asks the host for tenure and base holds (both Claude and Neon hosts now impl
 advertise `hold` and `release`; it stays inert only against an older resident host that does
 not list `hold`, re-checking once a minute).
 
-W1-F3 adds the program policy cache and the card-fact fingerprint. `Meta.seed_program_policy` inserts a
-born-full program's `meta_programs` row at launch (`policy_source='seed_stub'`, `kind='full'`) so
-`Room.policy(P, index_only=True)` answers before the first step; `Meta.upsert_program_policy` is the only
-writer of Migration #8's eight policy columns; `Meta.step` preserves a cached policy across a transient
-Workflowy error (`observation.status='stale'`, `policy_coverage='stale_workflowy_unreadable'`) and switches
-authority to a directly edited `ConductorState.stage_configuration` at the next 5 s pass
-(`superseded_root_policy=1`). `Meta._plan` compares the full 12-field `_card_context_fingerprint` and emits ONE
+`meta_program_truth` and `meta_leg_landings` live in `meta.records`, outside `meta.index.TABLES`: `oc.sh meta
+rebuild` drops only the rebuildable index, and the next pass projects the durable row back onto the `meta_programs`,
+`meta_legs` and `Room.leg` answers.
+
+W1-F3 adds the card-fact fingerprint, and W6-Engine-Typed moves the policy authority to SQLite. `Room.policy(P)`
+reads `prog_records(kind='program_config')` alone — zero live Workflowy HTTP in every mode — and fails closed
+(`not_indexed` before `prog_meta['engine_typed_migrated_at']`, `stage_config_missing` when the migrated store has
+no config row); `oc_policy` and `oc_records_check --sync-mirrors` write only the one-way StageConfiguration pointer
+or root `policy` island from that row, and `meta_programs`' pinned policy columns (`stage_config_handle`, `policy_source`,
+`policy_json`, `policy_revision`, `policy_as_of`) are frozen by the post-cutover triggers. `Meta._plan` compares the full 12-field `_card_context_fingerprint` and emits ONE
 coalesced `session.context` (`META_KINDS` + `oc_inbox_agent.RECORD_ONLY`) when any field changes, suppressing it
 when `seat.ended` already fires in the same transaction while committing `facts['card1']` atomically;
 `AGY_FACTS['context']` is deleted. `rules.conductor_now` carries the four typed `unknown_reason` values
@@ -486,7 +491,7 @@ flowchart LR
     end
     subgraph STORE["engine.sqlite3 (Indexed O(1) Query Surface)"]
         SUM[("meta_program_summaries<br/>PK handle · idx(is_running DESC, handle)<br/>coverage_fingerprint (semantic only)<br/>partial idx(next_transition_at)<br/>summary_json (0 json_extract)")]
-        EV[("engine_events<br/>idx(kind, id) · RECORD_ONLY<br/>program.changed · prog.* · tenure.changed · seat.*")]
+        EV[("engine_events<br/>idx(kind, id) · RECORD_ONLY<br/>program.changed · prog.* (incl. pause_changed, config_changed) · tenure.changed · seat.*")]
         MS --> SUM & EV
         PR & ST --> EV
     end
@@ -700,7 +705,7 @@ Built and committed at `ef083cd7`:
   durability status) beside the keeper heartbeat, role coverage and the watch backlog,
   strictly read-only.
 - **`Room.policy` and `Room.active_conductor_blocker`:** landed. `Room.policy(P)` is the one
-  policy reader (indexed cache, read-only fresh fallback, fail-closed `unknown`) and
+  policy reader (typed `prog_records(kind='program_config')`, zero live Workflowy HTTP, fail-closed `unknown`) and
   `Room.active_conductor_blocker` is the one active-Conductor launch guard, fail-closed
   `None` while coverage or holder authority is unknown and with retired tenures drained;
   `oc_launch`/`oc_preflight` ask both and run no private native busy or occupancy probe.

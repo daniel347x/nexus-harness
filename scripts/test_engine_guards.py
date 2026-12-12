@@ -79,6 +79,13 @@ to bite:
 18. ``config/role_codes.toml`` neither exists nor is named by any production file: one registry, no projection twin;
 19. ``config/session_kinds.toml`` and ``config/standing_roles.toml`` name only live ``oc_stamp.ROWS`` codes and
     declare none of the registry's own tables (A5 separation).
+
+W6-Engine-Typed P8 (LOCKED [ap:L7WER9] rev 6 §9) adds its ten C23 guards, each planted and shown to bite: a SQL
+``json_extract`` under ``scripts/engine/`` outside the two one-time schema backfills, a returned
+``NO_CHINESE_PROGRAMS``, a resurrected ``seats_deliveries``, an excluded ``prog_records`` kind, a live
+``parse_grill_note``, a ``^SUPPORT`` title regex, a ``seats_findings`` ``LIKE`` scan or ``startswith('workflowy')``,
+a ``CONDUCTOR PAGE`` line or CLI argv sniff, a ``quick_policy``/``pause_record`` reader outside its closed allowlist,
+and a shadow ``profile``/``leg_status``/``cursor_state`` column.
 """
 from __future__ import annotations
 
@@ -119,21 +126,7 @@ OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
     ("prog", "msg"),
     ("prog", "seats"),
     ("prog", "dk"),
-})
-OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
-    ("strand", "msg"),
-    ("dk", "msg"),
-    ("dk", "desk"),
-    ("desk", "dk"),
-    ("desk", "msg"),
-    ("msg", "desk"),
-    ("seats", "msg"),
-    ("msg", "seats"),
-    ("sb", "msg"),
-    ("alloc", "msg"),
-    ("prog", "msg"),
-    ("prog", "seats"),
-    ("prog", "dk"),
+    ("meta", "prog"),   # W6-Engine-Typed typed_migrate.py's one atomic cutover commit only
 })
 
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
@@ -525,6 +518,15 @@ META_IMPORT_SEAMS = {
         # VXED27 section 18, stage 2; P3 E2.1: Meta applies the watch owner's read-only batch count, never its actions.
         "engine.switchboard": {"owned_watch_counts"},
     },
+    # W6-Engine-Typed P2/P7: typed_migrate.py is the one-time operator migrator, never a live runtime module. Its whole
+    # preflight IS the seal subsystem's: `oc_seal.program_lock` over the sorted program set before it commits.
+    "meta/typed_migrate.py": {
+        "oc_seal": {"program_lock"},
+    },
+}
+# A bare `import <module>` (no names) has no name to match a seam: these exact files may import these whole modules.
+META_BARE_IMPORTS = {
+    "meta/typed_migrate.py": frozenset({"oc_seal"}),
 }
 WRITE_VERBS = {"edit", "etch", "capture", "point.capture", "append_note", "prepend_note", "move", "delete", "complete",
                "uncomplete", "freeze", "unfreeze", "prompt", "send", "steer", "launch", "follow_up", "close",
@@ -537,6 +539,8 @@ META_TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs",
 
 def _meta_import_seam(path: str, module: str, name: str | None) -> bool:
     """One exact P3 import, including the fully qualified alias the scanner also examines for a from import."""
+    if name is None and module in META_BARE_IMPORTS.get(path, frozenset()):
+        return True
     for owner, names in META_IMPORT_SEAMS.get(path, {}).items():
         if module == owner and name in names:
             return True
@@ -738,7 +742,10 @@ def test_r1_the_door_never_imports_the_switchboard_or_meta(planted, line):
 # ------------------------------------------------------------------ U03: a program's paused state ([ap:2UPBBM] §9 P1)
 
 PAUSE_WORDS = ("program_pause", "paused_at")
-PAUSE_HOMES = ("scripts/engine/meta/rules.py", "scripts/oc_pause.py", "scripts/oc_records_check.py")   # §6.11
+PAUSE_HOMES = ("scripts/engine/meta/rules.py", "scripts/oc_pause.py", "scripts/oc_records_check.py",
+               # W6-Engine-Typed's four canonical owners: the typed ProgRecords pause record and its one-way mirror
+               "scripts/engine/prog/schema.py", "scripts/engine/prog/store.py",
+               "scripts/engine/meta/islands.py", "scripts/engine/meta/typed_migrate.py")   # §6.11
 
 
 def _is_test(rel: str) -> bool:
@@ -1332,14 +1339,14 @@ def test_w2a_msg_and_strand_never_use_json_extract(tmp_path):
 
 
 def test_w2a_closed_outbox_owners_and_allowlist():
-    """§6.1 with W2-B P1, W3-A P1, W4-A P8 and W4-B P1: each package owns its code, and the outbox is exactly the
-    thirteen declared pairs."""
+    """§6.1 with W2-B P1, W3-A P1, W4-A P8, W4-B P1 and W6-P1: each package owns its code, and the outbox is
+    exactly the fourteen declared pairs."""
     assert (OWNERS["msg"] == "msg" and OWNERS["strand"] == "strand" and OWNERS["dk"] == "dk"
             and OWNERS["prog"] == "prog")
     assert OUTBOX_WRITES == frozenset({
         ("strand", "msg"), ("dk", "msg"), ("dk", "desk"), ("desk", "dk"), ("desk", "msg"),
         ("msg", "desk"), ("seats", "msg"), ("msg", "seats"), ("sb", "msg"), ("alloc", "msg"),
-        ("prog", "msg"), ("prog", "seats"), ("prog", "dk"),
+        ("prog", "msg"), ("prog", "seats"), ("prog", "dk"), ("meta", "prog"),
     })
 
 
@@ -1379,11 +1386,11 @@ def w1f3_production(scripts: Path):
 
 
 def w1f3_quick_policy_callers(scripts: Path) -> list[str]:
-    """A production ``quick_policy(...)`` call or import outside its three sanctioned homes."""
+    """A production ``quick_policy(...)`` call or import outside its five sanctioned homes (W6 Guard 9: the definition,
+    the one-time migrator's legacy import, and the three W7 callers; no other module reads the quick policy)."""
     found = []
     for rel, path in w1f3_production(scripts):
-        if (rel == "oc_common.py" or rel.startswith("engine/meta/")
-                or rel.rsplit("/", 1)[-1] in W1F3_W7_QUICK_POLICY):
+        if rel == "oc_common.py" or rel == "engine/meta/typed_migrate.py" or rel.rsplit("/", 1)[-1] in W1F3_W7_QUICK_POLICY:
             continue
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Call):
@@ -1555,10 +1562,14 @@ def w1f3_collector_clean(text: str) -> list[str]:
 def test_w1f3_external_quick_policy_retired_except_w7_allowlist(tmp_path):
     scripts = tmp_path / "scripts"
     (scripts / "engine" / "meta").mkdir(parents=True)
-    (scripts / "engine" / "meta" / "policy.py").write_text("def f(n):\n    return quick_policy(n)\n")
+    (scripts / "engine" / "meta" / "typed_migrate.py").write_text("def f(n):\n    return quick_policy(n)\n")
     (scripts / "oc_common.py").write_text("def quick_policy(n):\n    return None\n")
     (scripts / "oc_archive_daily.py").write_text("quick_policy('x')\n")
     assert w1f3_quick_policy_callers(scripts) == []
+    # W6 Guard 9 narrows the engine/meta home to the one-time migrator: another module there now bites.
+    (scripts / "engine" / "meta" / "views.py").write_text("def f(n):\n    return quick_policy(n)\n")
+    assert w1f3_quick_policy_callers(scripts) == ["engine/meta/views.py:2 calls quick_policy("]
+    (scripts / "engine" / "meta" / "views.py").unlink()
     (scripts / "oc_planted.py").write_text(
         "from oc_common import quick_policy\ndef f(n):\n    return quick_policy(n)\n")
     assert w1f3_quick_policy_callers(scripts) == ["oc_planted.py:1 imports quick_policy",
@@ -2029,7 +2040,7 @@ def test_w2b_a2_a4_no_bypass_sends_and_exact_door_seats_remainder(tmp_path):
     assert not [site for site in sites if site[2] == "Seats.deliver"], "Seats.deliver is deleted at W2-C"
     assert hashlib.sha256(
         (SCRIPTS / "engine" / "switchboard" / "actions.py").read_bytes()).hexdigest() == (
-        "ca82a43f805fde97a1c972e51044cf83e872befa4890af4780f5e65e398d98f5")
+        "e7887a7c98a552bcb29521b8bab8b53fc47207bdb43ba7b3370db7882028c320")
     assert w2b_run_manager_native_calls((SCRIPTS / "oc_steer.py").read_text(encoding="utf-8")) == []
     assert w2b_queue_delivery_calls(SCRIPTS) == []
 
@@ -2933,7 +2944,8 @@ def _w2c_assert_no_new_findings(findings, baseline, label):
 # ------------------------------------------------------------------ W2-C P5 ([ap:8VYPIQ] §6.7, §8 P5): post-W2-C seams
 
 W2C_RETIRED_TABLES = ("desk_deliveries", "seats_deliveries", "sb_digest")
-W2C_RETIRED_SQL_EXEMPT = ("engine/msg/cutover.py", "engine/store.py")
+W2C_RETIRED_SQL_EXEMPT = ("engine/msg/cutover.py", "engine/store.py",
+                          "engine/meta/typed_migrate.py")   # W6: its cutover closure gate reads the retired names
 W2C_ENGINE_UNIT_PATTERNS = ("oc-engine", "oc-desk-sweep", "oc-mail-")
 W2C_TRIPWIRE_UNITS = ("oc-engine", "oc-desk-sweep", "oc-mail-claude", "oc-mail-opencode", "oc-mail-antigravity")
 W2C_RETIRED_FILE_TOKENS = (
@@ -2998,6 +3010,11 @@ def _w2c_write_calls(tree):
                 yield node
 
 
+# W6-Engine-Typed P1 restores the caller's read-only guard, and with it OnceCancelled: the store defines it and the
+# Door's own module names it, while every other production module stays free of it.
+W2C_ONCE_CANCELLED_HOMES = frozenset({"engine/store.py", "engine/door.py"})
+
+
 def w2c_legacy_delivery_seam_findings(scripts: Path) -> list[str]:
     """Every executable trace of a W2-C retired delivery seam, and any ``Door.send`` outside ``actions.py:wake``."""
     findings: list[str] = []
@@ -3006,17 +3023,18 @@ def w2c_legacy_delivery_seam_findings(scripts: Path) -> list[str]:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         owners = _w2c_owners(tree)
         for node in ast.walk(tree):
-            if isinstance(node, ast.Name) and node.id == "OnceCancelled":
-                findings.append(f"{rel}:{node.lineno} OnceCancelled")
-            if isinstance(node, ast.ClassDef) and node.name == "OnceCancelled":
-                findings.append(f"{rel}:{node.lineno} OnceCancelled definition")
-            if isinstance(node, ast.ImportFrom) and any(a.name == "OnceCancelled" for a in node.names):
-                findings.append(f"{rel}:{node.lineno} OnceCancelled import")
+            if rel not in W2C_ONCE_CANCELLED_HOMES:
+                if isinstance(node, ast.Name) and node.id == "OnceCancelled":
+                    findings.append(f"{rel}:{node.lineno} OnceCancelled")
+                if isinstance(node, ast.ClassDef) and node.name == "OnceCancelled":
+                    findings.append(f"{rel}:{node.lineno} OnceCancelled definition")
+                if isinstance(node, ast.ImportFrom) and any(a.name == "OnceCancelled" for a in node.names):
+                    findings.append(f"{rel}:{node.lineno} OnceCancelled import")
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 retired = (
                     rel == "engine/seats/__init__.py" and node.name in ("deliver", "prune_deliveries_step")
                     or rel == "engine/seats/address.py" and node.name in ("deliver", "elsewhere", "_record", "_outcome")
-                    or rel == "engine/door.py" and node.name in ("settle", "_allowed")
+                    or rel == "engine/door.py" and node.name == "settle"   # W6-P1 restores _allowed for the guard
                     or rel == "engine/keeper.py" and node.name == "_prune_deliveries_step"
                 )
                 if retired:
@@ -3350,6 +3368,12 @@ def test_w4e_bulk_room_listings_are_o1_sql(tmp_path, monkeypatch):
 
 W4E_RETIRED_SYMBOLS = ("_EnginePauseCache", "_engine_pause_cache", "_seals_ledger_stamp", "change_witness",
                        "listing_revision", "LISTING_PROGRAMS", "LISTING_SESSIONS", "LISTING_FEEDS")
+# W6-Engine-Typed P2/P7 moved the listings' revision witnesses onto the typed singleton ``meta_index_meta``: the two
+# names live in that index's own module, and in the one-time migrator that bumps both after its commit, nowhere else.
+W4E_LISTING_WITNESS_HOMES = {
+    "scripts/engine/meta/index.py": frozenset({"LISTING_PROGRAMS", "LISTING_SESSIONS"}),
+    "scripts/engine/meta/typed_migrate.py": frozenset({"LISTING_PROGRAMS", "LISTING_SESSIONS"}),
+}
 W4E_DATA_VERSION_HOME = "transcription-pane/pane_tokens.py"
 W4E_DRAIN_ALLOWED = {
     "transcription-pane/claude_live.py": frozenset({("ClaudeList", "_fill"), ("ClaudeList", "follow")}),
@@ -3441,6 +3465,7 @@ def retired_w4e_symbols(repo: Path) -> list[str]:
     retired = set(W4E_RETIRED_SYMBOLS)
     for path in _w4e_production_files(repo):
         rel = path.relative_to(repo).as_posix()
+        retired = set(W4E_RETIRED_SYMBOLS) - W4E_LISTING_WITNESS_HOMES.get(rel, frozenset())
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in retired:
@@ -3535,7 +3560,7 @@ def test_w4e2_retired_w4e_symbols_live_and_planted(tmp_path):
         ("transcription-pane/pane_program_cards.py", "def _seals_ledger_stamp():\n    return None\n"),
         ("transcription-pane/claude_live.py", "pane_room.listing_revision(room)\n"),
         ("scripts/engine/room.py", "class Room:\n    def listing_revision(self):\n        return 0\n"),
-        ("scripts/engine/meta/index.py",
+        ("scripts/engine/room.py",
          "LISTING_PROGRAMS = 'listing.programs'\nLISTING_SESSIONS = 'listing.sessions'\n"),
         ("scripts/engine/prog/store.py", "class ProgRecords:\n    def change_witness(self):\n        return ()\n"),
         ("transcription-pane/pane_program_cards.py", "ProgRecords.change_witness(store)\n"),
@@ -4483,3 +4508,404 @@ def test_h04_session_kinds_and_standing_roles_name_only_live_registry_codes(tmp_
     assert h04_toml_alignment(tmp_path) == [
         "standing_roles.toml [role.planted] row 'IMPL.missing' is not in oc_stamp.ROWS"]
     assert h04_toml_alignment(REPO) == []                   # the repository as it is
+
+
+# ------------------------------------------------------------------ W6-Engine-Typed P8 ([ap:L7WER9] rev 6 §9): C23
+
+
+W6_JSON_BACKFILL_HOMES = {
+    "scripts/engine/store.py": frozenset({"ENGINE_SCHEMA"}),
+    "scripts/engine/meta/index.py": frozenset({"SCHEMA"}),
+}
+W6_SENSITIVITY_MIGRATOR = "scripts/engine/meta/typed_migrate.py"
+W6_SEATS_DELIVERIES_HOMES = frozenset({
+    "scripts/engine/store.py",               # RETIRED_TABLES: the one constant that still names it
+    "scripts/engine/msg/cutover.py",         # the one-time importer's historical constants
+    "scripts/engine/meta/typed_migrate.py",  # the cutover closure gate that proves it stayed retired
+})
+W6_PROG_RECORD_EXCLUSIONS = ("boom_run", "conductor_state", "record_home")
+W6_GRILL_NOTE_HOMES = frozenset({"scripts/memory/formats.py", "scripts/engine/desk/migrate.py"})
+W6_QUICK_POLICY_HOMES = frozenset({
+    "scripts/oc_common.py",                  # the one definition
+    "scripts/engine/meta/typed_migrate.py",  # the one-time cutover's legacy import
+    "scripts/oc_archive_alerts.py", "scripts/oc_archive_daily.py", "scripts/oc_export.py",   # W7-Backup-Archive
+})
+W6_PAUSE_RECORD_HOMES = frozenset({
+    "scripts/engine/meta/rules.py",          # the one definition
+    "scripts/engine/meta/typed_migrate.py",  # the cutover's legacy read
+    "scripts/engine/meta/__init__.py",       # Program Core's own index read (the pause.changed fact)
+    "scripts/oc_records_check.py", "scripts/oc_seal_status.py",
+})
+W6_CONDUCTOR_PAGE_FILES = ("engine/switchboard/conductor_forks.py", "conductor_fork_return.py", "oc_seat.py")
+W6_ADMISSION_ARGV = ("--parent-seat", "--helper", "--model")
+
+
+def _w6_rel(path: Path, root: Path) -> str:
+    return path.relative_to(root).as_posix()
+
+
+def _w6_prose(tree) -> set:
+    """The ``id()`` of every docstring constant: prose, never an executable reference."""
+    prose = set()
+    for parent in ast.walk(tree):
+        if not isinstance(parent, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        first = parent.body[0] if parent.body else None
+        if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)):
+            prose.add(id(first.value))
+    return prose
+
+
+def _w6_prose_free_constants(tree):
+    prose = _w6_prose(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose:
+            yield node
+
+
+def _w6_enclosing_assignment(node, parents) -> str:
+    """The name of the nearest enclosing ``NAME = …`` / ``NAME: T = …``, else ``""``."""
+    current = parents.get(id(node))
+    while current is not None:
+        if isinstance(current, ast.Assign):
+            names = [target.id for target in current.targets if isinstance(target, ast.Name)]
+            return names[0] if names else ""
+        if isinstance(current, ast.AnnAssign) and isinstance(current.target, ast.Name):
+            return current.target.id
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
+            return ""
+        current = parents.get(id(current))
+    return ""
+
+
+def w6_engine_sql_json_extract(scripts: Path) -> list[str]:
+    """W6-G1: no SQL ``json_extract`` under ``scripts/engine/`` outside the two one-time schema backfills."""
+    found = []
+    for path in python_files(scripts / "engine"):
+        rel = _w6_rel(path, scripts.parent)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        parents = _w4e_parents(tree)
+        allowed = W6_JSON_BACKFILL_HOMES.get(rel, frozenset())
+        for node in _w6_prose_free_constants(tree):
+            if "json_extract" not in node.value.lower():
+                continue
+            if _w6_enclosing_assignment(node, parents) in allowed:
+                continue
+            found.append(f"{rel}:{node.lineno} SQL json_extract")
+    return sorted(found)
+
+
+def w6_no_chinese_programs(repo: Path) -> list[str]:
+    """W6-G2: ``NO_CHINESE_PROGRAMS`` is deleted from production code; durable ``meta_program_truth`` replaced it."""
+    found = []
+    for path in _w4e_production_files(repo):
+        rel = _w6_rel(path, repo)
+        if rel == W6_SENSITIVITY_MIGRATOR:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "NO_CHINESE_PROGRAMS":
+                found.append(f"{rel}:{node.lineno} names NO_CHINESE_PROGRAMS")
+            elif isinstance(node, ast.Attribute) and node.attr == "NO_CHINESE_PROGRAMS":
+                found.append(f"{rel}:{node.lineno} names NO_CHINESE_PROGRAMS")
+            elif isinstance(node, ast.ImportFrom) and any(a.name == "NO_CHINESE_PROGRAMS" for a in node.names):
+                found.append(f"{rel}:{node.lineno} imports NO_CHINESE_PROGRAMS")
+        for node in _w6_prose_free_constants(tree):
+            if "NO_CHINESE_PROGRAMS" in node.value:
+                found.append(f"{rel}:{node.lineno} names NO_CHINESE_PROGRAMS")
+    return sorted(found)
+
+
+def w6_seats_deliveries_retired(repo: Path) -> list[str]:
+    """W6-G3: ``seats_deliveries`` never returns to production code outside the closed retirement allowlist."""
+    found = []
+    for path in _w4e_production_files(repo):
+        rel = _w6_rel(path, repo)
+        if rel in W6_SEATS_DELIVERIES_HOMES:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and "seats_deliveries" in node.id:
+                found.append(f"{rel}:{node.lineno} names {node.id}")
+            elif isinstance(node, ast.Attribute) and "seats_deliveries" in node.attr:
+                found.append(f"{rel}:{node.lineno} names {node.attr}")
+        for node in _w6_prose_free_constants(tree):
+            if "seats_deliveries" in node.value:
+                found.append(f"{rel}:{node.lineno} names seats_deliveries")
+    return sorted(found)
+
+
+def w6_prog_records_exclusions(scripts: Path) -> list[str]:
+    """W6-G4: ``prog_records`` admits none of the three retired record kinds."""
+    path = scripts / "engine" / "prog" / "schema.py"
+    if not path.exists():
+        return []
+    rel = _w6_rel(path, scripts.parent)
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in W6_PROG_RECORD_EXCLUSIONS:
+            found.append(f"{rel}:{node.lineno} names {node.id}")
+        elif isinstance(node, ast.Attribute) and node.attr in W6_PROG_RECORD_EXCLUSIONS:
+            found.append(f"{rel}:{node.lineno} names {node.attr}")
+    for node in _w6_prose_free_constants(tree):
+        for name in W6_PROG_RECORD_EXCLUSIONS:
+            if name in node.value:
+                found.append(f"{rel}:{node.lineno} names {name}")
+    return sorted(found)
+
+
+def w6_parse_grill_note_quarantined(repo: Path) -> list[str]:
+    """W6-G5: ``parse_grill_note`` is reachable only from its formatter and the historical Desk importer."""
+    found = []
+    for path in _w4e_production_files(repo):
+        rel = _w6_rel(path, repo)
+        if rel in W6_GRILL_NOTE_HOMES:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "parse_grill_note":
+                found.append(f"{rel}:{node.lineno} names parse_grill_note")
+            elif isinstance(node, ast.Attribute) and node.attr == "parse_grill_note":
+                found.append(f"{rel}:{node.lineno} names parse_grill_note")
+            elif isinstance(node, ast.ImportFrom) and any(a.name == "parse_grill_note" for a in node.names):
+                found.append(f"{rel}:{node.lineno} imports parse_grill_note")
+    return sorted(found)
+
+
+def w6_optimizer_support_title_deleted(repo: Path) -> list[str]:
+    """W6-G6: ``oc_optimizer`` classifies on ``assignment_purpose``; no support-title regex survives."""
+    rel = "scripts/oc_optimizer.py"
+    path = repo / "scripts" / "oc_optimizer.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "_is_support_title":
+            found.append(f"{rel}:{node.lineno} names _is_support_title")
+        elif isinstance(node, ast.Attribute) and node.attr == "_is_support_title":
+            found.append(f"{rel}:{node.lineno} names _is_support_title")
+    for node in _w6_prose_free_constants(tree):
+        if "^SUPPORT" in node.value:
+            found.append(f"{rel}:{node.lineno} holds the ^SUPPORT regex")
+    return sorted(found)
+
+
+def w6_seats_watch_query_deleted(scripts: Path) -> list[str]:
+    """W6-G7: no ``seats_findings … LIKE`` scan and no ``startswith('workflowy')`` in ``engine/seats/``."""
+    found = []
+    for path in python_files(scripts / "engine" / "seats"):
+        rel = _w6_rel(path, scripts.parent)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in _w6_prose_free_constants(tree):
+            if "seats_findings" in node.value and re.search(r"\bLIKE\b", node.value, re.IGNORECASE):
+                found.append(f"{rel}:{node.lineno} scans seats_findings with LIKE")
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "startswith" and node.args
+                    and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+                    and node.args[0].value.startswith("workflowy")):
+                found.append(f"{rel}:{node.lineno} tests startswith('workflowy')")
+    return sorted(found)
+
+
+def w6_conductor_page_and_admission_argv_deleted(scripts: Path) -> list[str]:
+    """W6-G8: the ``CONDUCTOR PAGE`` line and the admission argv sniff are gone."""
+    found = []
+    for rel in W6_CONDUCTOR_PAGE_FILES:
+        path = scripts / rel
+        if not path.exists():
+            continue
+        for node in _w6_prose_free_constants(ast.parse(path.read_text(encoding="utf-8"))):
+            if "CONDUCTOR PAGE" in node.value:
+                found.append(f"scripts/{rel}:{node.lineno} writes CONDUCTOR PAGE")
+    admission = scripts / "engine" / "switchboard" / "admission.py"
+    if admission.exists():
+        for node in _w6_prose_free_constants(ast.parse(admission.read_text(encoding="utf-8"))):
+            for flag in W6_ADMISSION_ARGV:
+                if flag in node.value:
+                    found.append(f"scripts/engine/switchboard/admission.py:{node.lineno} sniffs {flag}")
+    return sorted(found)
+
+
+def w6_quick_policy_and_pause_record_allowlist(repo: Path) -> list[str]:
+    """W6-G9: ``quick_policy`` and ``rules.pause_record`` are read only by their closed allowlists."""
+    found = []
+    for path in _w4e_production_files(repo):
+        rel = _w6_rel(path, repo)
+        quick_allowed, pause_allowed = rel in W6_QUICK_POLICY_HOMES, rel in W6_PAUSE_RECORD_HOMES
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                called = (func.id if isinstance(func, ast.Name)
+                          else func.attr if isinstance(func, ast.Attribute) else "")
+                if called == "quick_policy" and not quick_allowed:
+                    found.append(f"{rel}:{node.lineno} calls quick_policy")
+                if called == "pause_record" and not pause_allowed:
+                    found.append(f"{rel}:{node.lineno} calls pause_record")
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "quick_policy" and not quick_allowed:
+                        found.append(f"{rel}:{node.lineno} imports quick_policy")
+                    if alias.name == "pause_record" and not pause_allowed:
+                        found.append(f"{rel}:{node.lineno} imports pause_record")
+    return sorted(found)
+
+
+def w6_no_shadow_meta_columns(repo: Path) -> list[str]:
+    """W6-G10: no ``meta_programs.profile`` column, no ``leg_status`` SQL column, no ``meta_cursors.cursor_state``."""
+    found = []
+    for path in python_files(repo / "scripts" / "engine" / "meta"):
+        rel = _w6_rel(path, repo)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in _w6_prose_free_constants(tree):
+            if re.search(r"\bADD COLUMN\s+profile\b", node.value, re.IGNORECASE):
+                found.append(f"{rel}:{node.lineno} adds a profile column")
+            if "leg_status" in node.value and rel in ("scripts/engine/meta/index.py",
+                                                     "scripts/engine/meta/__init__.py"):
+                found.append(f"{rel}:{node.lineno} names leg_status in SQL")
+            if "cursor_state" in node.value:
+                found.append(f"{rel}:{node.lineno} names cursor_state")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "cursor_state":
+                found.append(f"{rel}:{node.lineno} names cursor_state")
+            elif isinstance(node, ast.Attribute) and node.attr == "cursor_state":
+                found.append(f"{rel}:{node.lineno} names cursor_state")
+    return sorted(found)
+
+
+def test_w6_g1_zero_sql_json_extract_outside_the_two_backfills(tmp_path):
+    assert w6_engine_sql_json_extract(SCRIPTS) == []
+    meta = tmp_path / "scripts" / "engine" / "meta"
+    meta.mkdir(parents=True)
+    path = meta / "planted.py"
+    path.write_text("SQL = \"SELECT json_extract(body, '$.kind') FROM prog_records\"\n", encoding="utf-8")
+    assert w6_engine_sql_json_extract(tmp_path / "scripts") == [
+        "scripts/engine/meta/planted.py:1 SQL json_extract"]
+    path.write_text("\"\"\"A docstring may still say json_extract.\"\"\"\nSQL = 'SELECT 1'\n", encoding="utf-8")
+    assert w6_engine_sql_json_extract(tmp_path / "scripts") == []       # prose is not SQL
+
+
+def test_w6_g2_no_chinese_programs_deleted(tmp_path):
+    assert w6_no_chinese_programs(REPO) == []
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    path = scripts / "oc_planted.py"
+    path.write_text("from oc_view_research import NO_CHINESE_PROGRAMS\n"
+                    "SWARM = NO_CHINESE_PROGRAMS['SWSMP1']\n", encoding="utf-8")
+    found = w6_no_chinese_programs(tmp_path)
+    assert [line for line in found if "imports NO_CHINESE_PROGRAMS" in line], found
+    assert [line for line in found if "names NO_CHINESE_PROGRAMS" in line], found
+    path.write_text("\"\"\"oc_view_research.NO_CHINESE_PROGRAMS is gone.\"\"\"\nSWARM = '8b4e2f91'\n",
+                    encoding="utf-8")
+    assert w6_no_chinese_programs(tmp_path) == []                       # prose is not a reference
+
+
+def test_w6_g3_seats_deliveries_never_resurrected(tmp_path):
+    assert w6_seats_deliveries_retired(REPO) == []
+    seats = tmp_path / "scripts" / "engine" / "seats"
+    seats.mkdir(parents=True)
+    path = seats / "planted.py"
+    path.write_text("SQL = 'SELECT * FROM seats_deliveries WHERE state=?'\n", encoding="utf-8")
+    assert w6_seats_deliveries_retired(tmp_path) == [
+        "scripts/engine/seats/planted.py:1 names seats_deliveries"]
+    path.write_text("\"\"\"seats_deliveries is retired.\"\"\"\nSQL = 'SELECT 1'\n", encoding="utf-8")
+    assert w6_seats_deliveries_retired(tmp_path) == []                  # prose is not a reference
+
+
+def test_w6_g4_prog_records_admits_none_of_the_three_retired_kinds(tmp_path):
+    assert w6_prog_records_exclusions(SCRIPTS) == []
+    schema = tmp_path / "scripts" / "engine" / "prog"
+    schema.mkdir(parents=True)
+    path = schema / "schema.py"
+    path.write_text("RECORD_KINDS = ('pause',)\n", encoding="utf-8")
+    assert w6_prog_records_exclusions(tmp_path / "scripts") == []
+    path.write_text("RECORD_KINDS = ('pause', 'boom_run', 'conductor_state', 'record_home')\n", encoding="utf-8")
+    found = w6_prog_records_exclusions(tmp_path / "scripts")
+    assert sorted({line.rsplit(" ", 1)[-1] for line in found}) == [
+        "boom_run", "conductor_state", "record_home"], found
+
+
+def test_w6_g5_parse_grill_note_quarantined(tmp_path):
+    assert w6_parse_grill_note_quarantined(REPO) == []
+    seats = tmp_path / "scripts" / "engine" / "seats"
+    seats.mkdir(parents=True)
+    (seats / "planted.py").write_text(
+        "def f(formats, line):\n    return formats.parse_grill_note(line)\n", encoding="utf-8")
+    assert w6_parse_grill_note_quarantined(tmp_path) == [
+        "scripts/engine/seats/planted.py:2 names parse_grill_note"]
+
+
+def test_w6_g6_optimizer_support_title_deleted(tmp_path):
+    assert w6_optimizer_support_title_deleted(REPO) == []
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    path = scripts / "oc_optimizer.py"
+    path.write_text("PATTERN = '^SUPPORT\\b'\n", encoding="utf-8")
+    assert w6_optimizer_support_title_deleted(tmp_path) == [
+        "scripts/oc_optimizer.py:1 holds the ^SUPPORT regex"]
+    path.write_text("def f(name):\n    return _is_support_title(name)\n", encoding="utf-8")
+    assert w6_optimizer_support_title_deleted(tmp_path) == [
+        "scripts/oc_optimizer.py:2 names _is_support_title"]
+
+
+def test_w6_g7_no_seats_findings_like_or_workflowy_prefix(tmp_path):
+    assert w6_seats_watch_query_deleted(SCRIPTS) == []
+    seats = tmp_path / "scripts" / "engine" / "seats"
+    seats.mkdir(parents=True)
+    path = seats / "planted.py"
+    path.write_text("SQL = 'SELECT * FROM seats_findings WHERE key LIKE ?'\n", encoding="utf-8")
+    assert w6_seats_watch_query_deleted(tmp_path / "scripts") == [
+        "scripts/engine/seats/planted.py:1 scans seats_findings with LIKE"]
+    path.write_text("def f(note):\n    return note.startswith('workflowy')\n", encoding="utf-8")
+    assert w6_seats_watch_query_deleted(tmp_path / "scripts") == [
+        "scripts/engine/seats/planted.py:2 tests startswith('workflowy')"]
+
+
+def test_w6_g8_no_conductor_page_line_and_no_admission_argv_sniff(tmp_path):
+    assert w6_conductor_page_and_admission_argv_deleted(SCRIPTS) == []
+    switchboard = tmp_path / "scripts" / "engine" / "switchboard"
+    switchboard.mkdir(parents=True)
+    forks = switchboard / "conductor_forks.py"
+    forks.write_text("LINE = 'CONDUCTOR PAGE · [ap:PAGE]'\n", encoding="utf-8")
+    assert w6_conductor_page_and_admission_argv_deleted(tmp_path / "scripts") == [
+        "scripts/engine/switchboard/conductor_forks.py:1 writes CONDUCTOR PAGE"]
+    forks.write_text("LINE = 'fork'\n", encoding="utf-8")
+    (switchboard / "admission.py").write_text(
+        "FLAGS = ('--parent-seat', '--helper', '--model')\n", encoding="utf-8")
+    found = w6_conductor_page_and_admission_argv_deleted(tmp_path / "scripts")
+    assert len(found) == 3 and all("sniffs --" in line for line in found), found
+
+
+def test_w6_g9_quick_policy_and_pause_record_closed_allowlists(tmp_path):
+    assert w6_quick_policy_and_pause_record_allowlist(REPO) == []
+    scripts = tmp_path / "scripts"
+    meta = scripts / "engine" / "meta"
+    meta.mkdir(parents=True)
+    (scripts / "oc_common.py").write_text("def quick_policy(note):\n    return None\n", encoding="utf-8")
+    (meta / "typed_migrate.py").write_text(
+        "from oc_common import quick_policy\nQUICK = quick_policy('x')\n", encoding="utf-8")
+    assert w6_quick_policy_and_pause_record_allowlist(tmp_path) == []     # the sanctioned homes
+    planted = meta / "planted.py"
+    planted.write_text("from oc_common import quick_policy\n\n\ndef f(note):\n    return quick_policy(note)\n",
+                       encoding="utf-8")
+    found = w6_quick_policy_and_pause_record_allowlist(tmp_path)
+    assert "scripts/engine/meta/planted.py:1 imports quick_policy" in found, found
+    assert "scripts/engine/meta/planted.py:5 calls quick_policy" in found, found
+    planted.write_text("def f(rules, note):\n    return rules.pause_record(note)\n", encoding="utf-8")
+    assert w6_quick_policy_and_pause_record_allowlist(tmp_path) == [
+        "scripts/engine/meta/planted.py:2 calls pause_record"]
+
+
+def test_w6_g10_no_shadow_meta_columns(tmp_path):
+    assert w6_no_shadow_meta_columns(REPO) == []
+    meta = tmp_path / "scripts" / "engine" / "meta"
+    meta.mkdir(parents=True)
+    path = meta / "index.py"
+    path.write_text("STEPS = ('ALTER TABLE meta_programs ADD COLUMN profile TEXT',)\n", encoding="utf-8")
+    assert w6_no_shadow_meta_columns(tmp_path) == ["scripts/engine/meta/index.py:1 adds a profile column"]
+    path.write_text("SQL = 'SELECT leg_status FROM meta_legs'\n", encoding="utf-8")
+    assert w6_no_shadow_meta_columns(tmp_path) == ["scripts/engine/meta/index.py:1 names leg_status in SQL"]
+    path.write_text("SQL = 'SELECT cursor_state FROM meta_cursors'\n", encoding="utf-8")
+    assert w6_no_shadow_meta_columns(tmp_path) == ["scripts/engine/meta/index.py:1 names cursor_state"]

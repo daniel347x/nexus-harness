@@ -27,7 +27,7 @@ sequenceDiagram
     autonumber
     participant K as Keeper.run_pass, every 5 s
     participant B as batch.reconcile_offers, advance, offer_to_desk
-    participant Q as engine store, the inbox queue
+    participant Q as engine store, seats_batches (typed desk_state / offer_token)
     participant U as the wrapper, its own transient unit oc-desk-offer-
     participant R as oc_desk.cmd_run
     participant F as the offer's folder
@@ -35,6 +35,7 @@ sequenceDiagram
     B->>Q: reconcile first: read every unreconciled offering, claimed, accepted or released row with a token
     B->>Q: queue.edit, CAS by token: settle accepted (preserving state+token), stop hung claimed past DESK_TIMEOUT, withdraw dead/unaccepted
     B->>Q: queue.edit, claim a new batch: desk state offering, its token and folder
+    Note over Q: every queue.edit writes the typed seats_batches mirror (12-value desk_state, offer_token, desk_run_id)
     B->>U: start the wrapper, never awaited
     K->>K: the pass goes on: returns, watches, duties, one retention step
     U->>F: started with pid, start time and unit name
@@ -78,7 +79,7 @@ sequenceDiagram
 
 ## The engine's retention, in the same pass
 
-`Keeper._housekeeping` runs at most one retention step or one hourly piece per keeper pass in round-robin (P3 [ap:Y1I5DT] rev 2.6 §E3.2). The five age-pruned tables — `seats_deliveries` and `seats_recoveries` (7 days), `meta_sessions` (30 days, expression index on `COALESCE(recency, created, 0)`), settled `engine_once` (7 days) and `engine_events` (30 days) — each delete at most 500 rows chosen from at most 2,000 bare-index entries in `(age, rowid)` order inside one `BEGIN IMMEDIATE … COMMIT`, evaluating eligibility (`busy`, the program filter, `settled`, `state <> 'sending'`) inside the deleting transaction. Each rule resumes after its last examined key, restarts from the oldest key only when it reaches its end (never on a clock), and sleeps one hour after a cycle that deleted nothing. Each role's `queue.edit` prune, `policy.prune`, `Seats.prune_offers` (`batch.prune_offer_folders`), `Switchboard.housekeeping`, `Meta._history_facts` and Meta's kinds-and-carriers pass each run in a pass of their own (Meta's kinds inserts and carrier updates are stepped in 500-row `ap`-ordered batches over one hourly snapshot's compact carrier map; the once-hourly snapshot JSON read still runs on one pass).
+`Keeper._housekeeping` runs at most one retention step or one hourly piece per keeper pass in round-robin (P3 [ap:Y1I5DT] rev 2.6 §E3.2). The age-pruned tables — `seats_recoveries` (7 days), `meta_sessions` (30 days, expression index on `COALESCE(recency, created, 0)`), settled `engine_once` (7 days) and `engine_events` (30 days) — each delete at most 500 rows chosen from at most 2,000 bare-index entries in `(age, rowid)` order inside one `BEGIN IMMEDIATE … COMMIT`, evaluating eligibility (`busy`, the program filter, `settled`, `state <> 'sending'`) inside the deleting transaction. Each rule resumes after its last examined key, restarts from the oldest key only when it reaches its end (never on a clock), and sleeps one hour after a cycle that deleted nothing. Each role's `queue.edit` prune, `policy.prune`, `Seats.prune_offers` (`batch.prune_offer_folders`), `Switchboard.housekeeping`, `Meta._history_facts` and Meta's kinds-and-carriers pass each run in a pass of their own (Meta's kinds inserts and carrier updates are stepped in 500-row `ap`-ordered batches over one hourly snapshot's compact carrier map; the once-hourly snapshot JSON read still runs on one pass).
 
 ## The Desk seat's commands
 
@@ -89,6 +90,9 @@ flowchart TB
     FATE["desk close, confirm, overrule, wipe<br/>cmd_fate"]
     FIN["desk finish"]
     PROXY["desk ask-proxy, Grill Me"]
+    PROXYW["Desk.claim_proxy_round -> mark_proxy_dispatched -> record_proxy_answers<br/>one desk transaction per round, claim witness before any host contact"]
+    PROXYDB[("desk_proxy_rounds (state claiming|dispatched|answered|abandoned;<br/>proxy_session · round_input_uuid · first_prompt_text · claim witness)<br/>desk_proxy_answers (UNIQUE round_id); rounds/pending.json gone")]
+    FIRSTINPUT["oc_seat.record_first_input / finish_first_input<br/>first-input recovery read back from disk before host contact"]
     EVAL["desk_records.evaluate<br/>opens index.sqlite3 read-only (M1)"]
     RULING["Desk.commit_ruling, one atomic (desk, dk, msg) transaction:<br/>desk_rulings + bodies/notes/evidence + the Docket's decision<br/>+ for a delivering outcome its one msg_messages row (kind='ruling', key='desk:DR-…')"]
     FATEW["Desk.record_fate, one (desk, dk, msg) transaction:<br/>desk_ruling_fates + desk_rulings state/authority + the Docket's fate<br/>and the ruling's unsent Mail row superseded or withdrawn"]
@@ -99,6 +103,11 @@ flowchart TB
     WAKE["desk wake --at &lt;ISO-UTC&gt;<br/>one kind='wake' Mail row with not_before"]
     L5["level-5 ingest: a detached oc-desk-ingest-&lt;pid&gt;-&lt;hex&gt; child, never awaited"]
     SEAT --> PROXY
+    PROXY --> PROXYW
+    PROXYW --> PROXYDB
+    PROXYW -->|"pre-minted proxy_session + round_input_uuid"| FIRSTINPUT
+    FIRSTINPUT -.->|"verified exact receipt dispatches the round"| PROXYW
+    PROXYW -->|"later round: its one steer Mail row in the same tx"| MAILBOX
     SEAT --> RULE
     SEAT --> FIN
     SEAT -.-> FATE
@@ -141,8 +150,8 @@ opt-in, `key='desk:…'`, `wake_landed=0`) in ONE atomic `("desk", "msg")` trans
 prints is read back from `engine.desk.{message_key, delivery_valid, project_delivery_state, mirror_mail}` (the
 `round(s*1000)` sequence witness and `desk_seq_log`, including `'held'` and `'returned'`). The retired owners are
 `DeliverySeam` and `engine/desk/delivery.py`, `oc_desk.cmd_deliver`, `Desk.resolve_legacy_delivery` and the sweep's
-delivery loop; the offer-transfer, explain-run and abandoned-run sweep work stays, and `desk_deliveries` stays until
-W2-C drops it. A deferred Desk wake is now a row — `oc.sh desk wake --at <ISO-UTC>` sets `not_before` — never a
+delivery loop; the offer-transfer, explain-run and abandoned-run sweep work stays, and `desk_deliveries` is dropped
+at W2-C. A deferred Desk wake is now a row — `oc.sh desk wake --at <ISO-UTC>` sets `not_before` — never a
 `desk-wakes/*.sh` file.
 
 ## Where it is fragile today

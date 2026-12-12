@@ -51,7 +51,7 @@ sequenceDiagram
     participant C as Conductor
     participant S as oc.sh step
     participant V as oc.sh switchboard return-arm
-    participant L as ReturnLanes on the engine store
+    participant L as ReturnLanes on the engine store (typed sb_watches / sb_commitments)
     participant W as oc_base_warm
     C->>S: one return page, run in the foreground when adopted
     S->>S: starts recorded with native ids, then _step_wait
@@ -61,8 +61,10 @@ sequenceDiagram
         V->>L: ReturnLanes.arm(request)
         L->>L: parse_then refuses a malformed then before any effect
         L->>L: one return_route watch per target, owner conductor:[ap:P]: each job, each then.waits entry as wait:KEY, a clock holder for scheduled work with no other target
+        L->>L: typed owner_kind/owner_ref/target_kind/target_ref from address.parse_address; one live row per (owner, target, rule)
         L->>L: each page rule's target page planned once, _plan_page: its operation, input digest and jobs
         L->>L: each target commits only the starts whose after names it, after at rules stored once each as schedule items
+        L->>L: each start's commitment stores seat_kind, parent_seat, model_pinned, pinned_model (zero argv sniff)
         L->>W: reconcile_warmth: one watch:ID claim per open watch
         L-->>S: receipts naming every target or the clock holder, armed or adopted; empty custody when there are no obligations
         S-->>C: Wait owner: Switchboard, waits.watches listed
@@ -73,9 +75,9 @@ sequenceDiagram
 
 An identical repeat of the same arming adopts the earlier watches and commitments;
 a different request under the same `(program, operation, label)` is an input
-conflict with nothing written. The watch rows live in `sb_watches`; their body
-holds the armed requests, the episode claims, each episode's snapshot and the
-processing cursor. A return-loop watch carries no `landing`, so the older
+conflict with nothing written. The watch rows live in `sb_watches`, their typed `owner_kind`/`owner_ref` and
+`target_kind`/`target_ref` columns beside the body; their body holds the armed requests, the episode claims, each
+episode's snapshot and the processing cursor. A return-loop watch carries no `landing`, so the older
 held-landing machinery never routes it.
 
 A rule's `after` names the one target whose return it acts on: `job:KEY`,

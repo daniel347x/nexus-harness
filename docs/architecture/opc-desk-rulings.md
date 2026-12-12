@@ -52,12 +52,12 @@ flowchart TB
     end
 
     subgraph SHARED["Engine Room shared SQLite DB (WSL ext4, WAL, synchronous=FULL, Group A online backup)"]
-        SEATS[("seats_* (module 'seats')<br/>seats_batches: batch.confirm_offer latch;<br/>seats.prune_queue retains accepted offer until desk_runs.offer_accepted_at_ms set")]
+        SEATS[("seats_* (module 'seats')<br/>seats_batches: batch.confirm_offer latch on typed desk_state / offer_token / offer_accepted_at_ms;<br/>seats.prune_queue retains accepted offer until desk_runs.offer_accepted_at_ms set")]
         subgraph DESKMOD["desk_* slice (module 'desk', scripts/engine/desk/)"]
-            HOT[("Hot operational tables<br/>desk_rulings (PK ruling_id, partial UNIQUE live_item(run_id,item_ref),<br/>partial idx open_cards & settled, UNIQUE updated_seq,<br/>nullable FK decision_id -> future Docket)<br/>desk_seq_log (immutable PK seq -> chain_hash witness)<br/>desk_runs (offer_accepted_at_ms, partial idx pending_acceptance) · desk_run_items<br/>desk_deliveries DROPPED at W2-C (its Mail rows are msg_messages)<br/>desk_modes · desk_counters (cutover_state) · desk_import_errors")]
+            HOT[("Hot operational tables<br/>desk_rulings (PK ruling_id, partial UNIQUE live_item(run_id,item_ref),<br/>partial idx open_cards & settled, UNIQUE updated_seq,<br/>nullable FK decision_id -> Docket)<br/>desk_seq_log (immutable PK seq -> chain_hash witness)<br/>desk_runs (offer_accepted_at_ms, partial idx pending_acceptance) · desk_run_items<br/>desk_proxy_rounds · desk_proxy_answers (P4 typed Grill Me; UNIQUE round_id)<br/>desk_deliveries DROPPED at W2-C (its Mail rows are msg_messages)<br/>desk_modes · desk_counters (cutover_state) · desk_import_errors")]
             COLD[("Cold payload & audit tables (same DB, same tx)<br/>desk_ruling_bodies · desk_ruling_notes<br/>desk_ruling_evidence · desk_ruling_fates")]
         end
-        META[("meta_* (Program Core: strictly read-only)<br/>dk_* (W3-A Docket: desk_run_items.decision_id and desk_rulings.decision_id)")]
+        META[("meta_* (Program Core: strictly read-only)<br/>dk_* (W3-A Docket: desk_run_items.decision_id and desk_rulings.decision_id)<br/>durable meta_program_truth / meta_leg_landings stay outside meta.index.TABLES")]
     end
 
     subgraph DERIVED["Derived search & vector cache (~/.cache/.../memory/, ext4)"]
@@ -117,7 +117,7 @@ sequenceDiagram
     participant C as Caller (Desk seat, Manager, App)
     participant D as oc_desk.py
     participant API as engine.desk (Store / WAL ext4)
-    participant S as seats_batches (confirm_offer)
+    participant S as seats_batches (confirm_offer on typed desk_state / offer_token)
     participant DEL as Mail (msg_messages + MailWorker)
     participant I as index.sqlite3 (L5 derived)
 
@@ -125,7 +125,7 @@ sequenceDiagram
     C->>D: oc.sh desk rule --run DK-... --file draft.yaml
     D->>I: store.open_reader(cfg) (read-only quote evaluation; no write lock)
     D->>S: batch.confirm_offer(store, offer) if offer_accepted_at_ms IS NULL (irreversible CLAIMED -> ACCEPTED latch)
-    D->>API: BEGIN IMMEDIATE (module 'desk', <5 ms on ext4):<br/>check desk_run_items.ruling_id first (idempotent retry before active-run gate);<br/>on new issue: verify active run & offer_accepted_at_ms, bump desk_counters,<br/>INSERT desk_rulings + bodies/notes/evidence + its msg_messages row + desk_seq_log(seq, chain_hash),<br/>UPDATE desk_run_items.ruling_id -> COMMIT
+    D->>API: BEGIN IMMEDIATE (desk, dk, msg, <5 ms on ext4):<br/>check desk_run_items.ruling_id first (idempotent retry before active-run gate);<br/>on new issue: verify active run & offer_accepted_at_ms, bump desk_counters,<br/>INSERT desk_rulings + bodies/notes/evidence + its msg_messages row + desk_seq_log(seq, chain_hash),<br/>UPDATE desk_run_items.ruling_id -> COMMIT
     opt outcome delivers (TO_PROGRAM or to-manager)
         D->>DEL: the ruling's one msg_messages row (kind='ruling') commits inside the same (desk,msg) tx; MailWorker -> Door.send_prepared -> Door.look performs the native send
         DEL-->>D: Mail state (pending | delivered | uncertain | returned) mirrored onto desk_rulings.delivery_state
@@ -144,13 +144,13 @@ sequenceDiagram
 
 ## The curated slice (`opc-desk-rulings`)
 
-Forty-four symbols carry `opc-desk-rulings` (41 production entry points plus 3 acceptance-test
+Forty-six symbols carry `opc-desk-rulings` (43 production entry points plus 3 acceptance-test
 entry points), kept alongside `opc-memory` / `opc-export` / `opc-desk-delivery` /
 `opc-engine` where already present.
 
 | File | Symbols |
 |---|---|
-| `scripts/engine/desk/store.py` | `Desk`, `ruling_to_dict`, `message_key`, `delivery_valid`, `project_delivery_state`, `mirror_mail` |
+| `scripts/engine/desk/store.py` | `Desk`, `ruling_to_dict`, `message_key`, `delivery_valid`, `project_delivery_state`, `mirror_mail`, `claim_proxy_round`, `record_proxy_answers` |
 | `scripts/engine/desk/schema.py` | `ensure` |
 | `scripts/engine/desk/sweep.py` | `sweep` |
 | `scripts/oc_desk.py` | `cmd_run`, `cmd_rule`, `cmd_finish`, `cmd_cards`, `cmd_settled`, `cmd_history`, `_report_view`, `_ExplainCard`, `cmd_explain`, `cmd_mode`, `cmd_fate`, `ingest_level5`, `proxy_context`, `main` |
