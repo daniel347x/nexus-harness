@@ -319,10 +319,12 @@ class _World:
         self.refresh()
 
     def pause(self):
-        self.records.roots[PROGRAM]["note"] += (
-            "```yaml\nprogram_pause:\n" f'  paused_at: "{_iso(self.clock())}"\n'
-            "  by: Dan\n  via: app:desktop\n  why: Acceptance pause race\n  ref: null\n"
-            "  unpaused_at: null\n  unpaused_by: null\n  unpaused_via: null\n```\n")
+        """Dan's pause through the typed authority the migrated store reads, never the retired root-note block."""
+        from engine.prog import ProgRecords
+        owner = ProgRecords(self.store, clock=self.clock)
+        owner.mark_engine_typed_migrated(at=self.clock())
+        owner.set_pause(PROGRAM, by="Dan", via="app:desktop", paused_at=self.clock(),
+                        why="Acceptance pause race")
         self.refresh()
 
     def close(self):
@@ -871,9 +873,10 @@ def _observe_application(world, monkeypatch, *, fault=None):
         observed["resume"].append(at)
         result = original_resume(root, at=at, halted_only=halted_only)
         if fault == "read-back mismatch":
-            raw = world.cards.load(root, strict=True)
-            raw.update(resumed_how="delivery", resumed_at=at + 10)
-            world.cards._save(raw)  # An explicitly injected later writer, observed by the real read-back.
+            # An explicitly injected later writer, taken through the typed resume authority: a card's resume now lives
+            # in prog_records, never in the retired JSON copy (load merges prog_records over it).
+            from engine.prog import ProgRecords
+            ProgRecords(world.store, clock=world.clock).record_resume(PROGRAM, at=at + 10, how="delivery")
         return result
 
     monkeypatch.setattr(oc_seal, "program_lock", program_lock)

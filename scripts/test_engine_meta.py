@@ -1114,10 +1114,10 @@ def test_program_view_checks_conductor_membership_against_seats_tenures_not_the_
 
 
 def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_step_re_reads():
-    """R7 of [ap:2QSGA4]: ProgramView.records (quick_state's result and question, the 📇 card's state, time, text and
-    Owed) and SocketView.marker and .human, filled where the step already re-reads a root or a socket, never on a clock:
-    a second landing on one socket moves its marker (no second leg.changed: its status did not move); a write under the
-    root re-reads only the card's local file."""
+    """R7 of [ap:2QSGA4]: ProgramView.records (quick_state's result and question, the 📇 card's state, time, text,
+    Owed, Purpose and Progress) and SocketView.marker and .human, filled where the step already re-reads a root or a
+    socket, never on a clock: a second landing on one socket moves its marker (no second leg.changed: its status did
+    not move); a write under the root re-reads only the card's local file."""
     children = [{"id": "sock-uuid", "name": socket_name("SOCK01", "build", 1), "created": T0}]
     meta, f, _ = build(note=QUICK_RESULT, children=children)
     f["records"].cards[P] = {"result": {"state": "running", "at": T0 - 60, "text": "Leg 1 is building."},
@@ -1128,7 +1128,8 @@ def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_ste
     records = meta.program(P).records
     assert records["quick"] == {"state": "running", "result": "[ap:SOCK01]", "question": None, "updated": None}
     assert records["card"] == {"state": "running", "at": T0 - 60, "text": "Leg 1 is building.",
-                               "owed": ["the Manager's call on the backup"], "resumed_at": None, "seal_request": None}
+                               "owed": ["the Manager's call on the backup"], "resumed_at": None, "seal_request": None,
+                               "purpose": None, "progress": None}
     assert records["why"] == [] and meta.socket("[ap:SOCK01]").marker is None
     start = meta.changes().cursor
     f["records"].sockets["[ap:SOCK01]"] = {"name": socket_name("SOCK01", "build", 1), "id": "sock-uuid", "note":
@@ -1154,7 +1155,8 @@ def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_ste
     f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "card-uuid", "parent": "root-uuid"})
     meta.step(T0 + 15)
     assert meta.program(P).records["card"] == {"state": "done", "at": T0 + 12, "text": "Done. For the human → "
-                                               "[ap:HUMAN1]", "owed": [], "resumed_at": T0 - 600, "seal_request": None}
+                                               "[ap:HUMAN1]", "owed": [], "resumed_at": T0 - 600, "seal_request": None,
+                                               "purpose": None, "progress": None}
     # W4-A P3/P8.5: the step re-reads the root to observe the keeper's mirror; the card itself is the local file only.
     assert f["records"].reads - reads == 1 and f["records"].card_reads == card_reads + 1
     f["records"].roots[P]["note"] = QUICK_RESULT.replace("state: running", "state: halted\n  question: May I deploy?")
@@ -1885,7 +1887,20 @@ def test_p22_meta_session_fresh_and_busy_now_parity_across_three_backends(monkey
     assert failed[C1].state.value == "waiting"
 
 
-def test_opencode_quick_start_row_reaches_program_core_and_blank_stays_none(tmp_path, monkeypatch, capsys):
+@pytest.fixture
+def quick_worker_home(tmp_path, monkeypatch):
+    """The managed quick-worker folder as a private fixture: an offline start reads its AGENTS.md, and Claude uses the
+    folder as the session's cwd, so no test needs or writes the live composer folder."""
+    import oc_seat
+    quick = tmp_path / "quick-worker"
+    quick.mkdir()
+    (quick / "AGENTS.md").write_text("fixture quick-worker doctrine\n", encoding="utf-8")
+    monkeypatch.setattr(oc_seat, "QUICK_DIR", str(quick))
+    monkeypatch.setattr(oc_seat, "QUICK_RULES", str(quick / "AGENTS.md"))
+
+
+def test_opencode_quick_start_row_reaches_program_core_and_blank_stays_none(tmp_path, monkeypatch, capsys,
+                                                                             quick_worker_home):
     """OpenCode quick start stamps flat launch-stamp keys (oc_stamp / vocab.opencode); Program Core's _opencode_row
     and oc.sh meta session read that flat row, while a start without a row or declared role stays role None."""
     import json
@@ -1977,7 +1992,7 @@ def test_opencode_dispatch_boom_and_dropped_nested_stamp_roles(tmp_path, monkeyp
     assert not rules.program_work(index.session(meta.store, "ses_boom_flat"), P)
 
 
-def test_claude_and_neon_quick_starts_keep_roles_unchanged(tmp_path, monkeypatch):
+def test_claude_and_neon_quick_starts_keep_roles_unchanged(tmp_path, monkeypatch, quick_worker_home):
     """Claude and Neon (Antigravity) quick starts carry their flat launch-stamp row into Program Core unchanged, and
     stay role None when started without a row or declared socket role."""
     import claude_headless.antigravity as agy_mod
@@ -2009,9 +2024,12 @@ def test_claude_and_neon_quick_starts_keep_roles_unchanged(tmp_path, monkeypatch
     # Neon (Antigravity) quick starts
     fake_agy = RecordingHost()
     monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: fake_agy)
-    monkeypatch.setattr(agy_mod, "compose_quick_worker_prompt", lambda agent, **kw: {
+    doctrine = tmp_path / "doctrine.md"
+    doctrine.write_text("Complete doctrine fixture\n", encoding="utf-8")
+    monkeypatch.setattr(agy_mod, "compose_quick_worker_prompt", lambda agent: {
         "text": "Complete doctrine fixture\n", "kind": "antigravity-quick-worker", "prompt_sha256": "1" * 64,
-        "sources": [{"path": str(kw["source"]), "sha256": "2" * 64}], "warnings": [], "drift": []})
+        "sources": [{"path": str(doctrine), "sha256": "2" * 64}], "warnings": [], "drift": [],
+        "doctrine_source": str(doctrine)})
     agy_row = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCK07]", program=P, row="IMPL.primary")
     agy_none = oc_seat.start_quick(agent="quick-neon-xhigh", socket="[ap:SOCK08]", program=P)
 

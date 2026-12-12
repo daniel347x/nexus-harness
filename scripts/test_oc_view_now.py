@@ -67,8 +67,19 @@ def test_verbose_card_prints_reports_between_result_and_owed():
             "   - +3 earlier, tagged #prog-html under this program\n📇 Owed") in text
 
 
+@pytest.fixture
+def migrated_records():
+    """ProgramCards reads and writes its local sections on the engine store and fails closed before W4-B's cutover
+    gate: this test's own store (conftest's private one) is schema-applied and marked migrated, as the keeper's is."""
+    from engine.prog import ProgRecords, ensure
+    from engine.store import Store
+    with Store.open() as store:
+        ensure(store)
+        ProgRecords(store).mark_migrated(at=NOW / 1000 - 1000)
+
+
 @pytest.mark.parametrize("legacy", ["~98% · report remains", "100% · done"])
-def test_old_finished_card_reaches_both_view_readers_as_done_without_a_write(tmp_path, legacy):
+def test_old_finished_card_reaches_both_view_readers_as_done_without_a_write(tmp_path, legacy, migrated_records):
     from test_program_cards import CORE, store
     current = card("done")
     current.update(core=CORE, progress={"text": legacy, "at": 2 if legacy == "100% · done" else 1, "by": "C"})
@@ -91,9 +102,19 @@ def test_old_finished_card_reaches_both_view_readers_as_done_without_a_write(tmp
 def stores(monkeypatch):
     import oc_pins
     import oc_seal_ledger
+    import oc_meta
+    from engine.meta import Meta
+    from engine.meta.feeds import MemoryHistory
+    from fixtures.w1_fixtures import make_meta_store
     monkeypatch.setattr(oc_pins.SessionPins, "all", lambda self: {})
     monkeypatch.setattr(oc_seal_ledger, "read", lambda: {})
-    monkeypatch.setattr(N, "_program_execution", lambda handles, **kw: {})   # no Room index here: the window's own
+    empty = make_meta_store(now=NOW / 1000)
+    meta = Meta(empty, feeds={"history": MemoryHistory()}, clock=lambda: NOW / 1000)
+    close = empty.close
+    monkeypatch.setattr(empty, "close", lambda: None)
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **kw: meta)
+    yield
+    close()
 
 
 def live(*sids, token="busy", coverage=None, ok=True):
@@ -216,14 +237,25 @@ def test_verbose_lines_carry_the_newest_round_and_the_closing_turn_whole(monkeyp
 
 def paused_meta(monkeypatch, handle="[ap:PROG01]", *, opencode=(), busy=()):
     """The real Meta on in-memory adapters ([ap:2UPBBM] §5.4: never a stubbed answer) holding this program's root with
-    Dan's pause block, so Program Core's index reads it paused; a program not named here has no root and no pause.
-    ``opencode``/``busy`` put the program's live OpenCode members in the same index, exactly as the keeper's step
-    would reach them."""
+    Dan's pause block; a program not named here has no root and no pause. W6-Engine-Typed makes ProgRecords.pause the
+    one authority once the engine-typed gate is set: the typed pause is written on this fixture's own store, and the
+    root's program_pause block is present but never read back. ``opencode``/``busy`` put the program's live OpenCode
+    members in the same index, exactly as the keeper's step would reach them."""
     import oc_meta
-    from test_engine_meta import C1, PAUSED, QUICK_NOTE, card as claude_card, meta_indexed, pause_block
-    meta = meta_indexed(roots={handle: {"name": f"{handle} Demo #prog", "note": QUICK_NOTE + pause_block()}},
-                        claude=[claude_card(C1, program=handle, title=f"{handle}-001 · Demo",
-                                            created=PAUSED - 3600)], opencode=list(opencode), busy=tuple(busy))
+    from engine.prog import ProgRecords
+    from test_engine_meta import C1, PAUSED, QUICK_NOTE, card as claude_card, meta_over, pause_block
+    meta = meta_over(roots={handle: {"name": f"{handle} Demo #prog", "note": QUICK_NOTE + pause_block()}},
+                     claude=[claude_card(C1, program=handle, title=f"{handle}-001 · Demo",
+                                         created=PAUSED - 3600)], opencode=list(opencode))
+    meta.feeds["opencode"].busy = set(busy)
+    ProgRecords.ensure(meta.store)
+    owner = ProgRecords(meta.store, clock=lambda: PAUSED)
+    owner.mark_migrated(at=PAUSED - 1)
+    owner.mark_engine_typed_migrated(at=PAUSED)
+    owner.set_pause(handle, by="Dan", via="app:desktop", paused_at=PAUSED,
+                    why="coming back to it after the trial")
+    for _ in range(2):
+        assert meta.step(NOW / 1000)["errors"] == []
     assert [(c.handle, c.status) for c in meta.overview().programs] == [(handle, "paused")]
     _owned_meta_readers(monkeypatch, meta)
     return meta
@@ -297,27 +329,41 @@ def test_u03_a_paused_programs_star_is_not_beyond_and_a_named_row_is_paused(stor
     assert N.row_line(row, {}, NOW).startswith("⏸ " + paused)
 
 
-def meta_of(monkeypatch, sessions=(), claude=(), *, busy=()):
+def meta_of(monkeypatch, sessions=(), claude=(), *, busy=(), history=None):
     """oc_view_now's Meta (spec VXED27 §5 M3): the real one (test_engine_meta.meta_over) holding these OpenCode
-    sessions and Claude cards, as oc_meta.open_meta answers it."""
+    sessions and Claude cards, its keeper step run over them so the index carries each session's exact program
+    membership (Room.sessions(programs=...) reads that, never a title or metadata substring), with History's batched
+    port answering (``history=None``: an empty archive, so include_history can still answer; never a missing source)."""
     import oc_meta
     from engine.meta import index
     from test_engine_meta import meta_over
-    meta = meta_over(opencode=list(sessions), claude=list(claude))
+    meta = meta_over(opencode=list(sessions), claude=list(claude),
+                     history={} if history is None else history)
     meta.feeds["opencode"].busy = set(busy)
-    # The fixture source has read the complete native inventories; no program row is indexed yet.
+    # The fixture source has read the complete native inventories; first-seen program rows are indexed by this step.
     index.ensure(meta.store)
     with meta.store.write("meta") as tx:
         for backend in ("claude", "opencode", "workflowy", "antigravity", "opencode.history"):
             index.set_cursor(tx, backend, "0", now=NOW / 1000)
+    for _ in range(2):
+        assert meta.step(NOW / 1000)["errors"] == []
     _owned_meta_readers(monkeypatch, meta)
     return meta
 
 
 def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypatch):
     """A running program whose Conductor is idle longer than the window, and a halted -v program whose previous
-    Conductor is older than it, are rebuilt over their sessions of any age (Meta's members, read by id); a finished
-    row is left alone."""
+    Conductor is older than it, are rebuilt over their sessions of any age through ONE batched Room.sessions(programs,
+    include_history): Meta's exact program membership, each OpenCode member then read from the database by id. A
+    finished row is left alone, and no program is drained on its own."""
+    from engine.room import Room
+    batches = []
+    real_sessions = Room.sessions
+
+    def counted_sessions(room, **kwargs):
+        batches.append({key: kwargs.get(key) for key in ("programs", "include_history")})
+        return real_sessions(room, **kwargs)
+    monkeypatch.setattr(Room, "sessions", counted_sessions)
     older = [session("ses_c2", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - 3 * HOUR, program="[ap:AAAAAA]", conductor_n=2),
              session("ses_c1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 30 * HOUR, program="[ap:AAAAAA]", conductor_n=1),
              session("ses_h1", "[ap:BBBBBB]-004 · PROGRAM · Beta", NOW - 40 * HOUR, program="[ap:BBBBBB]", conductor_n=4)]
@@ -338,11 +384,13 @@ def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypat
     assert N.lead_text(alpha, w.status, NOW) == "Conductor busy"      # the window alone: a worker stands in
 
     lean = N.complete_rows(first, window(list(in_window), {"ses_w": "busy"}, live("ses_w")), cards=cards, now_ms=NOW)
+    assert batches == [{"programs": ["[ap:AAAAAA]"], "include_history": True}]   # one batched read, no drain
     assert asked == [{"ses_c1", "ses_c2", "ses_w"}]                    # compact: only the running program's
     assert "C-002 idle 3h +1 busy" in N.row_line(next(r for r in lean if r.handle == "[ap:AAAAAA]"), w.status, NOW)
 
     asked.clear()
     rows = N.complete_rows(first, w, verbose=True, cards=cards, now_ms=NOW)
+    assert batches[-1] == {"programs": ["[ap:AAAAAA]", "[ap:BBBBBB]"], "include_history": True} and len(batches) == 2
     assert asked == [{"ses_c1", "ses_c2", "ses_w", "ses_h1", "ses_h2"}]  # -v: the running and the halted program's
     assert [r.handle for r in rows] == [r.handle for r in first] and rows[-1] is first[-1]
     beta = next(r for r in rows if r.handle == "[ap:BBBBBB]")
@@ -355,29 +403,34 @@ def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypat
 
 
 def test_a_programs_sessions_are_metas_members_each_read_by_id(monkeypatch):
-    """M3 (spec VXED27 §5): which sessions are a program's is Meta's answer (program(p).members, the real Meta),
-    never a title or metadata substring: each OpenCode member read from the database by id, a hundred a read; each
-    Claude member taken from the given list. A session whose title names the program while its stamp names another
-    is that other program's; a program Meta cannot answer qualifies the window, never reads as none."""
+    """M3 (spec VXED27 §5): which sessions are a program's is Meta's answer (Room's indexed program membership, the
+    real Meta), never a title or metadata substring: each OpenCode member read from the database by id, a hundred a
+    read; each Claude member taken from the given list. A session whose title names the program while its stamp names
+    another is that other program's; a program Meta cannot answer qualifies the window, never reads as none."""
     from test_engine_meta import card as claude_card
+    cc_one, cc_two = ("cc-11111111-0000-0000-0000-000000000001",
+                      "cc-22222222-0000-0000-0000-000000000002")
     members = [session(f"ses_{i:03d}", "w", NOW - HOUR, program="[ap:AAAAAA]") for i in range(150)]
     stray = session("ses_stray", "[ap:AAAAAA]-009 · stray", NOW - HOUR, program="[ap:OTHER1]")
-    meta = meta_of(monkeypatch, [*members, stray], [claude_card("cc-1", program="[ap:AAAAAA]"),
-                                                     claude_card("cc-2", program=None, title="[ap:AAAAAA] in a title")])
+    meta = meta_of(monkeypatch, [*members, stray], [claude_card(cc_one, program="[ap:AAAAAA]"),
+                                                    claude_card(cc_two, program=None, title="[ap:AAAAAA] in a title")])
     seen = []
     monkeypatch.setattr(N, "db_sessions", lambda where, params: seen.append(len(params)) or
                         [s for s in [*members, stray] if s["id"] in params])
-    claude = [{"id": "cc-1", "title": "worker"}, {"id": "cc-2", "title": "[ap:AAAAAA] in a title"}]
+    claude = [{"id": cc_one, "title": "worker"}, {"id": cc_two, "title": "[ap:AAAAAA] in a title"}]
     found = N.program_sessions(["[ap:AAAAAA]", "[ap:AAAAAA]"], claude)
-    assert {s["id"] for s in found} == {s["id"] for s in members} | {"cc-1"} and seen == [100, 50]
+    assert {s["id"] for s in found} == {s["id"] for s in members} | {cc_one} and seen == [100, 50]
     seen.clear()
     assert N.program_sessions([], claude) == [] and seen == []
     import oc_meta
     from test_engine_meta import meta_over
-    silent = meta_over(opencode=members, claude=[claude_card("cc-1", program="[ap:AAAAAA]")], silent=("opencode",))
+    silent = meta_over(opencode=members, claude=[claude_card(cc_one, program="[ap:AAAAAA]")],
+                       silent=("opencode",), history={})
+    for _ in range(2):                      # the Claude member is indexed; OpenCode's own reads stay silent
+        silent.step(NOW / 1000)
     monkeypatch.setattr(oc_meta, "open_meta", lambda **_: silent)
     failed = []                                     # OpenCode silent for Meta: the Claude member, and a lower bound
-    assert [s["id"] for s in N.program_sessions(["[ap:AAAAAA]"], claude, failed=failed)] == ["cc-1"]
+    assert [s["id"] for s in N.program_sessions(["[ap:AAAAAA]"], claude, failed=failed)] == [cc_one]
     assert failed == [["[ap:AAAAAA]"]]
     w = window([], {})
     silent.program = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("the store cannot be read"))
@@ -490,35 +543,46 @@ def test_running_line_carries_the_first_relay_marker(stores):
 
 
 def test_program_reach_counts_every_session_of_any_age_and_takes_historys_larger_count(stores, monkeypatch):
-    """Agents = every session the program ever had (window and all-age read, parked seat bases left out) or History's
-    conversation count when larger; first = its earliest activity."""
+    """Agents = Room.program_reach's exact live-plus-archive non-warm member union (every session the program ever
+    had, parked seat bases left out); a stale side count never replaces it. First = the earliest activity Room
+    names. An unreadable batched reach is UNKNOWN and named, never a guessed lower bound."""
     older = [session("ses_o1", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - 100 * HOUR, program="[ap:AAAAAA]", conductor_n=1),
              session("ses_o2", "[ap:AAAAAA]-001 ▸ worker", NOW - 99 * HOUR, parent="ses_o1", program="[ap:AAAAAA]"),
              session("ses_warm", "[ap:AAAAAA] seat base", NOW - 98 * HOUR, kind="warm", program="[ap:AAAAAA]")]
-    monkeypatch.setattr(N, "db_sessions", lambda where, params: [s for s in older if s["id"] in params])
     in_window = [session("ses_c2", "[ap:AAAAAA]-002 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=2),
                  session("ses_b1", "[ap:BBBBBB]-001 · PROGRAM · Beta", NOW - 2 * HOUR, program="[ap:BBBBBB]", conductor_n=1)]
-    meta_of(monkeypatch, [*older, *in_window])
+    history = {"[ap:BBBBBB]": [{"id": f"ses_hist{i:03d}", "backend": "opencode", "kind": "worker", "title": "old beta",
+                                "created": (NOW - 300 * HOUR) / 1000, "pruned_at": (NOW - 200 * HOUR) / 1000}
+                               for i in range(39)]}
+    meta_of(monkeypatch, [*older, *in_window], history=history)
     cards = Cards({"AAAAAA": card("done"), "BBBBBB": card("done")})
     w = window(list(in_window), {})
-    w.history = {"BBBBBB": {"conversations": 40, "first": NOW - 300 * HOUR}}
     rows = N.program_rows(w, cards=cards, now_ms=NOW)
     N.program_reach(rows, w)
     alpha, beta = (next(r for r in rows if r.handle == h) for h in ("[ap:AAAAAA]", "[ap:BBBBBB]"))
     assert (alpha.agents, alpha.first, alpha.agents_partial) == (3, NOW - 101 * HOUR, False)
-    assert (beta.agents, beta.first) == (40, NOW - 300 * HOUR)
+    assert (beta.agents, beta.first) == (40, NOW - 300 * HOUR)    # b1 live + History's 39 archived members
     assert "full · 01-10→01-15 02:00" in N.row_line(alpha, w.status, NOW)
     assert "3 agents" not in N.row_line(alpha, w.status, NOW)
     assert "full · 01-02→01-15 01:00" in N.row_line(beta, w.status, NOW)
     assert w.notes == [] and w.source_status["opencode"] == "ok" and len(w.sessions) == 2   # the window is untouched
 
-    monkeypatch.setattr(N, "db_sessions", lambda where, params: None)
+    w.history = {"BBBBBB": {"conversations": 41, "first": NOW - 400 * HOUR}}
+    N.program_reach(rows, w)
+    beta = next(r for r in rows if r.handle == "[ap:BBBBBB]")
+    assert (beta.agents, beta.first) == (40, NOW - 300 * HOUR)    # a stale side count cannot replace Room's exact union
+
+    import oc_meta
+
+    def unreadable(**kwargs):
+        raise OSError("the session index cannot be read")
     w = window(list(in_window), {})
     rows = N.program_rows(w, cards=cards, now_ms=NOW)
+    monkeypatch.setattr(oc_meta, "open_room", unreadable)
     N.program_reach(rows, w)
     alpha = next(r for r in rows if r.handle == "[ap:AAAAAA]")
-    assert (alpha.agents, alpha.agents_partial) == (1, True) and N.reach_text(alpha) == "≥1 agent"
-    assert any("lower bounds" in n for n in w.notes) and w.source_status["opencode"] == "ok"
+    assert (alpha.agents, alpha.agents_partial) == (None, False) and N.reach_text(alpha) is None
+    assert any("agent counts are lower bounds" in n for n in w.notes) and w.source_status["opencode"] == "ok"
 
 
 def test_a_programs_kind_is_its_cards_else_metas_never_a_title_or_the_sessions_evidence(stores, monkeypatch):
@@ -545,7 +609,7 @@ def test_a_programs_kind_is_its_cards_else_metas_never_a_title_or_the_sessions_e
     rows = N.program_rows(w, cards=Cards({"AAAAAA": card()}), now_ms=NOW)
     N.program_reach(rows, w)
     assert {r.handle: r.program_kind for r in rows} == {"[ap:AAAAAA]": "full", P: "quick", "[ap:LEGACY]": None}
-    assert asked == [sorted([P, "[ap:LEGACY]"])]
+    assert asked == []  # Room's batched program and reach answers already carry the indexed kind.
     legacy = next(r for r in rows if r.handle == "[ap:LEGACY]")
     assert "kind ?" in N.row_line(legacy, w.status, NOW)
 
@@ -564,20 +628,25 @@ def test_activity_stamps_match_eastern_dst_midnight_and_cross_years():
 def test_a_job_is_a_forklift_only_when_a_conductor_names_it_launched_by(monkeypatch):
     """Contract [ap:NO3P6I] §2.2: launched = a Conductor's launched_by. OpenCode Conductors carry it in metadata; a Claude
     Conductor's comes from the host labels the inventory already read (host_record), with no host call. The title and the
-    --forklift hint decide nothing."""
+    --forklift hint decide nothing, and every runtime id is canonical (H19: cc-/agy-/ses_ with a full lowercase UUID)."""
     import oc_claude_view
-    records = {"cc-cond": {"role": "conductor", "labels": {"kind": "conductor", "launched_by": "cc-plain"}},
-               "cc-seat": {"role": "worker", "labels": {"kind": "seat", "launched_by": "cc-seatfork"}}}
+    cc_cond, cc_seat = ("cc-11111111-0000-0000-0000-00000000000a",
+                        "cc-22222222-0000-0000-0000-00000000000b")
+    cc_plain, cc_seatfork = ("cc-33333333-0000-0000-0000-00000000000c",
+                             "cc-44444444-0000-0000-0000-00000000000d")
+    records = {cc_cond: {"role": "conductor", "labels": {"kind": "conductor", "launched_by": cc_plain}},
+               cc_seat: {"role": "worker", "labels": {"kind": "seat", "launched_by": cc_seatfork}}}
     monkeypatch.setattr(oc_claude_view, "host_record", records.get)
-    sessions = [session("cc-cond", "[ap:LAUNCH]-001 · ⚡ quick program", NOW, kind="conductor", program="[ap:LAUNCH]"),
-                session("cc-seat", "[ap:LAUNCH]-001 ▸ ⚡ quick worker · W", NOW, kind="seat"),
+    sessions = [session(cc_cond, "[ap:LAUNCH]-001 · ⚡ quick program", NOW, kind="conductor", program="[ap:LAUNCH]"),
+                session(cc_seat, "[ap:LAUNCH]-001 ▸ ⚡ quick worker · W", NOW, kind="seat"),
                 session("ses_cond", "[ap:OTHER1]-001 · PROGRAM · Other", NOW, kind="conductor", launched_by="ses_fork"),
                 session("ses_old", "[ap:OTHER2]-001 · PROGRAM · Unstamped", NOW), "not a session"]
     launched = N.launchers(sessions)
-    assert launched == {"cc-plain", "ses_fork"}
-    assert N.job_kind({"id": "cc-plain", "title": "Manager-Session-300 ▸ ⚡ quick fork worker · Did it"}, launched) == "forklift"
+    assert launched == {cc_plain, "ses_fork"}
+    assert N.job_kind({"id": cc_plain, "title": "Manager-Session-300 ▸ ⚡ quick fork worker · Did it"}, launched) == "forklift"
     assert N.job_kind({"id": "ses_fork", "title": "Manager-Session-300 ▸ ⚡ quick fork worker · Sol"}, launched) == "forklift"
-    assert N.job_kind({"id": "cc-hint", "title": "Manager-Session-300 ▸ 🚜 forklift · Nothing"}, launched) == "quick worker"
+    assert N.job_kind({"id": "cc-55555555-0000-0000-0000-00000000000e", "title": "Manager-Session-300 ▸ 🚜 forklift · Nothing"},
+                      launched) == "quick worker"
     assert N.job_kind(None, launched) == "quick worker"
 
 

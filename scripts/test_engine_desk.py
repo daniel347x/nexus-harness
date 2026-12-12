@@ -1,42 +1,72 @@
-"""D-1 foundation acceptance. All files are private ext4 fixtures opened through Store, never a live store."""
+"""D-1 foundation acceptance. All files are private ext4 fixtures opened through Store, never a live store.
+
+The world is the current Desk / Mail / Docket contract: Desk stores its rulings in the shared engine store and its
+deliveries in Mail, the retired ``desk_deliveries`` table is dropped as on a post-cutover live store, and Docket owns
+decision facts. No native transport is involved.
+"""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import threading
 from types import SimpleNamespace
 
 import pytest
 
 from engine.store import OnceCancelled, OnceRefused, ReadSnapshot, Store, StoreError, WriteRefused
 from engine.desk import (Desk, OfferWithdrawn, CutoverNotLive, PROTOCOL_VERSION, ensure,
-                         canonical_l5_payload_sha256, seq_chain_hash, ruling_to_dict, VALIDITY_SQL)
-from engine.desk.store import (OPEN_CARDS_SQL, SETTLED_SQL, BY_ID_SQL, RUN_SQL, CHANGES_SQL, ELIGIBLE_SQL, DAY_MS)
-from engine.door import Door, Native, Receipt
+                         canonical_l5_payload_sha256, seq_chain_hash, message_key,
+                         delivery_valid, mirror_mail)
+from engine.desk.store import OPEN_CARDS_SQL, SETTLED_SQL, BY_ID_SQL, RUN_SQL, CHANGES_SQL, ELIGIBLE_SQL
+from engine.dk import Docket
+from engine.msg import Mail
+from engine.msg.store import adapt_desk_valid
 from engine.seats import Seats
 from engine.seats import queue
 
 NOW = 1_796_211_000_000
+DAY_MS = 86_400_000
 RUN = "DK-20261202-111830"
 SESSION = "cc-aaaaaaaa-0000-0000-0000-000000000001"
-SUCCESSOR = "ses_bbbbbbbbbbbbbbbb"
 SCRIPTS = Path(__file__).resolve().parent
+
+
+def wire(desk):
+    """Admit the current Mail and Docket schemas, make Mail live, and retire the table Mail replaced.
+
+    A live store after the W2-C cutover carries no ``desk_deliveries`` table; dropping it here keeps the fixture on
+    that same contract, so any Desk path that still wrote a retired delivery row would fail loudly instead of passing
+    against a table production no longer owns.
+    """
+    store = desk.store
+    Mail.ensure(store)
+    Docket.ensure(store)
+    queue.ensure(store)
+    store.drop_retired_tables(["desk_deliveries"])
+    clock = lambda: NOW / 1000
+    mail = Mail(store, clock=clock, desk_mirror=mirror_mail)
+    mail.desk_valid = adapt_desk_valid(store, delivery_valid)
+    docket = Docket(store, mail=mail, desk=desk, clock=clock)
+    mail.instruction_valid = docket.instruction_valid
+    desk.mail = mail
+    desk.docket = docket
+    with store.write("msg") as tx:
+        tx.execute("UPDATE msg_counters SET value=1,text_value='live' WHERE key='cutover_state'")
+    return desk
 
 
 @pytest.fixture
 def desk():
     with Desk(Store.memory()) as value:
-        yield value
+        yield wire(value)
 
 
 @pytest.fixture
 def file_desk(tmp_path):
     with Desk.open(tmp_path / "desk-test.sqlite3") as value:
-        yield value
+        yield wire(value)
 
 
 @pytest.fixture
@@ -78,8 +108,9 @@ def raw_ruling(desk, rid):
     return dict(desk.store.read("SELECT * FROM desk_rulings WHERE ruling_id=?", (rid,))[0])
 
 
-def raw_delivery(desk, key):
-    return dict(desk.store.read("SELECT * FROM desk_deliveries WHERE delivery_key=?", (key,))[0])
+def raw_message(desk, key):
+    """One Mail row by its full key (a delivery key gets the one ``desk:`` prefix)."""
+    return dict(desk.store.read("SELECT * FROM msg_messages WHERE key=?", (message_key(key),))[0])
 
 
 @pytest.fixture
@@ -186,12 +217,13 @@ def test_intent_guard_is_read_only_and_inside_writer_lock(snapshot_store):
     assert issubclass(OnceCancelled, OnceRefused)
 
 
-def test_schema_has_twelve_tables_seeds_indexes_and_reader_is_noop(file_desk):
+def test_live_schema_seeds_indexes_without_retired_delivery_table_and_reader_is_noop(file_desk):
     desk = file_desk
     names = {r[0] for r in desk.store.read("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'desk_%'")}
     assert names == {"desk_counters", "desk_modes", "desk_runs", "desk_run_items", "desk_rulings",
                      "desk_ruling_bodies", "desk_ruling_notes", "desk_ruling_evidence", "desk_ruling_fates",
-                     "desk_deliveries", "desk_import_errors", "desk_seq_log"}
+                     "desk_import_errors", "desk_seq_log", "desk_proxy_rounds", "desk_proxy_answers"}
+    assert "desk_deliveries" not in names, "the post-cutover live store retires the old delivery table"
     assert desk.cutover_status() == (0, "pre_cutover") and not desk.is_live()
     assert desk.get_modes() == {"default": {"bar": [1, 2], "grill": "auto"}, "programs": {}}
     before = [tuple(r) for r in desk.store.read("SELECT * FROM desk_counters ORDER BY key")]
@@ -203,14 +235,17 @@ def test_schema_has_twelve_tables_seeds_indexes_and_reader_is_noop(file_desk):
             reader.set_mode("default", bar=[1], grill_mode="required")
     ensure(desk.store)
     assert [tuple(r) for r in desk.store.read("SELECT * FROM desk_counters ORDER BY key")] == before
-    # Store's unchanged authorizer treats parameterized PRAGMAs as privileged, including table_info(table).
-    # Read-only cursor metadata proves these columns without broadening that boundary.
-    cols = {c[0] for c in desk.store.db.execute("SELECT * FROM desk_deliveries LIMIT 0").description}
-    assert "delivery_key" in cols and "delivery_id" not in cols
-    assert {"first_claimed_at_ms", "s10_request_id"} <= cols
+    # W2-C's rebuilds removed the retired table from both FK-bearing DDLs; delivery lives in Mail now.
+    for table in ("desk_rulings", "desk_runs"):
+        ddl = desk.store.read("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,))[0][0]
+        assert "desk_deliveries" not in ddl.lower(), table
+    # Read-only cursor metadata proves the Mail delivery columns without a PRAGMA the authorizer refuses.
+    cols = {c[0] for c in desk.store.db.execute("SELECT * FROM msg_messages LIMIT 0").description}
+    assert {"key", "state", "recipient", "delivered_to", "about"} <= cols
     indexes = {r["name"] for r in desk.store.read("SELECT name FROM sqlite_master WHERE type='index'")}
     assert {"desk_runs_pending_acceptance", "desk_runs_explain_pending", "desk_run_items_pending",
-            "desk_rulings_decision", "desk_deliveries_work", "desk_deliveries_legacy_open"} <= indexes
+            "desk_rulings_decision", "desk_rulings_open_cards", "desk_rulings_settled",
+            "desk_rulings_updated_seq", "desk_proxy_rounds_open", "desk_proxy_answers_round"} <= indexes
 
 
 @pytest.mark.parametrize("version,text,live", [(0, "pre_cutover", False), (1, "live", True),
@@ -262,7 +297,7 @@ def test_legacy_projection_round_trip_and_report_modes_decision(desk, ruling_pay
     ruling, delivery, created = issue(desk, ruling_payload)
     expected = {**ruling_payload, "id": ruling["id"], "sent": {**ruling_payload["sent"], "state": "pending"}}
     assert ruling == expected
-    assert created and delivery["delivery_key"] == "ruling:" + ruling["id"]
+    assert created and delivery["key"] == message_key("ruling:" + ruling["id"])
     assert desk.attach_decision(ruling["id"], "docket:D-42")
     assert not desk.attach_decision(ruling["id"], "docket:D-42")
     with pytest.raises(ValueError):
@@ -299,13 +334,15 @@ def test_actual_desk_hydration_does_not_mix_parent_and_fate_generations(file_des
 
 def test_direct_dispatched_identity_cannot_be_rewritten_as_unsent(desk, ruling_payload):
     seed_run(desk)
-    ruling, d, _ = issue(desk, ruling_payload)
+    ruling, message, _ = issue(desk, ruling_payload)
+    # A taken Mail row and the ruling's dispatched projection are the durable identity a fate must not rewrite.
+    with desk.store.write("msg") as tx:
+        tx.execute("UPDATE msg_messages SET state='delivering' WHERE id=?", (message["id"],))
     with desk.store.write("desk") as tx:
-        tx.execute("UPDATE desk_deliveries SET state='claimed', dispatched_message_id='bound', attempt_seq=2"
-                   " WHERE delivery_key=?", (d["delivery_key"],))
+        tx.execute("UPDATE desk_rulings SET delivery_state='dispatched' WHERE ruling_id=?", (ruling["id"],))
     desk.record_fate(ruling["id"], "overrule", actor_kind="manager", now_ms=NOW+1)
-    assert raw_delivery(desk, d["delivery_key"])["state"] == "claimed"
-    assert raw_delivery(desk, d["delivery_key"])["attempt_seq"] == 2
+    assert raw_message(desk, message["key"])["state"] == "delivering"
+    assert desk.ruling_by_id(ruling["id"])["sent"]["state"] == "dispatched"
 
 
 def test_finish_refuses_unruled_items_and_rolls_back_run_state(desk):
@@ -313,19 +350,7 @@ def test_finish_refuses_unruled_items_and_rolls_back_run_state(desk):
     with pytest.raises(ValueError, match="accepted items"):
         desk.finish_run(RUN, now_ms=NOW)
     assert desk.store.read("SELECT state FROM desk_runs")[0][0] == "starting"
-    assert desk.store.read("SELECT * FROM desk_deliveries") == []
-
-
-def test_finish_never_requeues_a_notice_with_a_bound_dispatch_identity(desk, ruling_payload):
-    seed_run(desk)
-    issue(desk, ruling_payload, outcome="to-dan")
-    # A previously failed notice may be reused, but a bound dispatch must remain query-only.
-    with desk.store.write("desk") as tx:
-        desk._new_delivery(tx, "notice:" + RUN, RUN, None, "card_notice",
-                           {"message_text": "Cards"}, NOW)
-        tx.execute("UPDATE desk_deliveries SET state='failed', dispatched_message_id='bound' WHERE kind='card_notice'")
-    _, notice = desk.finish_run(RUN, card_notice_payload={"message_text": "Cards"}, now_ms=NOW+1)
-    assert notice["state"] == "failed" and notice["dispatched_message_id"] == "bound"
+    assert desk.store.read("SELECT * FROM msg_messages") == []
 
 
 def test_delivery_required_and_schema_constraints_rollback_counters(desk, ruling_payload):
@@ -361,13 +386,16 @@ def test_offer_withdrawal_has_zero_issuance_or_finish_writes(desk, ruling_payloa
     seed_run(desk, items=() if method == "finish" else ("B0001.1",),
              offer={"role": "inbox", "batch": "B0001", "token": "token"})
     if method == "commit":
-        call = lambda: desk.commit_ruling(RUN, "B0001.1", ruling_payload, confirm_fn=lambda *a: "withdrawn", now_ms=NOW)
+        call = lambda: desk.commit_ruling(
+            RUN, "B0001.1", ruling_payload,
+            delivery={"target_address": "program:[ap:TE5SN4]", "message_text": "Ruling"},
+            confirm_fn=lambda *a: "withdrawn", now_ms=NOW)
     else:
         call = lambda: desk.finish_run(RUN, confirm_fn=lambda *a: "withdrawn", now_ms=NOW)
     with pytest.raises(OfferWithdrawn):
         call()
     assert desk.store.read("SELECT * FROM desk_rulings") == []
-    assert desk.store.read("SELECT * FROM desk_deliveries") == []
+    assert desk.store.read("SELECT * FROM msg_messages") == []
     assert desk.store.read("SELECT * FROM desk_seq_log") == []
     assert desk.store.read("SELECT state, finished_at_ms FROM desk_runs")[0]["state"] == "withdrawn"
 
@@ -402,11 +430,19 @@ def test_rank_fence_and_adapter_actor_ref(desk, ruling_payload, previous):
     with pytest.raises(PermissionError):
         desk.record_fate(rid, "confirm", actor_kind="desk", by_turn="manager impersonation", now_ms=NOW)
     assert desk.fates_for(rid) == []
-    desk.record_fate(rid, "overrule", actor_kind="manager", actor_ref="docket:D-42", now_ms=NOW+1)
-    desk.record_fate(rid, "close", actor_kind="dan", note="Dan's latest note", now_ms=NOW+2)
-    desk.record_fate(rid, "close", actor_kind="manager", note="The Manager may always transition", now_ms=NOW+3)
+    if previous == "dan":
+        with pytest.raises(PermissionError):
+            desk.record_fate(rid, "overrule", actor_kind="manager", actor_ref="docket:D-42", now_ms=NOW+1)
+        desk.record_fate(rid, "close", actor_kind="dan", actor_ref="docket:D-42",
+                         note="Dan's latest note", now_ms=NOW+2)
+    else:
+        desk.record_fate(rid, "overrule", actor_kind="manager", actor_ref="docket:D-42", now_ms=NOW+1)
+        desk.record_fate(rid, "close", actor_kind="dan", note="Dan's latest note", now_ms=NOW+2)
+    with pytest.raises(PermissionError):
+        desk.record_fate(rid, "close", actor_kind="manager",
+                         note="The Manager may not override Dan", now_ms=NOW+3)
     assert desk.fates_for(rid)[0]["actor_ref"] == "docket:D-42"
-    assert raw_ruling(desk, rid)["authority_rev"] == 4
+    assert raw_ruling(desk, rid)["authority_rev"] == (2 if previous == "dan" else 3)
 
 
 def test_caller_attestation_and_closed_actor_enum(desk, ruling_payload):
@@ -427,22 +463,30 @@ def test_kind_specific_confirmation_and_cards_or_shown(desk, ruling_payload):
     seed_run(desk, items=("B0001.1", "B0001.2", "B0001.3", "B0001.4"))
     card = issue(desk, ruling_payload, item_ref="B0001.1", outcome="to-dan")[0]["id"]
     shown, program, _ = issue(desk, ruling_payload, item_ref="B0001.2", show_dan=True)
-    manager, manager_delivery, _ = issue(desk, ruling_payload, item_ref="B0001.3", outcome="to-manager")
+    manager, manager_message, _ = issue(desk, ruling_payload, item_ref="B0001.3", outcome="to-manager")
     issue(desk, ruling_payload, item_ref="B0001.4", outcome="parked")
     run, notice = desk.finish_run(RUN, enroll_explain=True, card_notice_payload={"message_text": "Cards and information"},
                                   now_ms=NOW+1)
     assert run["state"] == "finished" and run["explain_enrolled_at_ms"] == NOW+1
-    assert notice["kind"] == "card_notice" and notice["target_address"] == "role:primary"
+    assert (notice["key"], notice["kind"], notice["recipient"], notice["about"]) == (
+        "desk:notice:" + RUN, "ruling", "role:primary", "run:" + RUN)
     desk.record_fate(card, "close", actor_kind="manager", now_ms=NOW+2)
-    assert raw_delivery(desk, notice["delivery_key"])["state"] == "pending"
-    assert desk.store.read("SELECT 1 FROM desk_deliveries WHERE delivery_key=? AND " + VALIDITY_SQL,
-                           (notice["delivery_key"],))
+    assert raw_message(desk, notice["key"])["state"] == "pending"
+    with desk.store.write("desk") as tx:
+        assert delivery_valid(tx, "run:" + RUN) is True
     desk.record_fate(shown["id"], "confirm", actor_kind="manager", now_ms=NOW+3)
-    assert raw_delivery(desk, program["delivery_key"])["state"] == "pending"
+    assert raw_message(desk, program["key"])["state"] == "pending"
     desk.record_fate(manager["id"], "confirm", actor_kind="manager", now_ms=NOW+4)
-    assert raw_delivery(desk, manager_delivery["delivery_key"])["state"] == "superseded"
+    assert raw_message(desk, manager_message["key"])["state"] == "withdrawn"
+    assert desk.ruling_by_id(manager["id"])["sent"]["state"] == "superseded"
     desk.record_fate(shown["id"], "overrule", actor_kind="manager", now_ms=NOW+5)
-    assert raw_delivery(desk, notice["delivery_key"])["state"] == "superseded"
+    assert raw_message(desk, program["key"])["state"] == "withdrawn"
+    assert desk.ruling_by_id(shown["id"])["sent"]["state"] == "superseded"
+    # The notice's run identity is now delivery-invalid. Withdrawal of a card notice is MailWorker's validity gate,
+    # not a Desk write: test_engine_mail_c1::test_wo1_... is its canonical coverage, so the Desk leaves the row alone.
+    with desk.store.write("desk") as tx:
+        assert delivery_valid(tx, "run:" + RUN) is False
+    assert raw_message(desk, notice["key"])["state"] == "pending"
 
 
 def test_seq_witness_restore_divergence_clock_clamp_and_730_day_window(file_desk, ruling_payload, tmp_path):
@@ -470,154 +514,6 @@ def test_seq_witness_restore_divergence_clock_clamp_and_730_day_window(file_desk
     assert len(desk.store.read("SELECT * FROM desk_seq_log")) == 10
     assert canonical_l5_payload_sha256(raw_ruling(desk, rid)) == canonical_l5_payload_sha256(raw_ruling(desk, rid))
     assert seq_chain_hash("0"*64, 1, rid, "hash", nonce="fixed") == seq_chain_hash("0"*64, 1, rid, "hash", nonce="fixed")
-
-
-def claim_standing(desk, key, at=NOW):
-    with desk.store.write("desk") as tx:
-        tx.execute("UPDATE desk_deliveries SET state='claimed', attempt_seq=1, first_claimed_at_ms=?, claimed_at_ms=?"
-                   " WHERE delivery_key=?", (at, at, key))
-        tx.execute("UPDATE desk_rulings SET delivery_state='claimed' WHERE delivery_key=?", (key,))
-
-
-def standing_guard(key, attempt=1):
-    """Exact Range 2 contract, exercised through the complete real Seats to Door to Act chain in Range 1."""
-    def guard(snap):
-        return bool(snap.read("SELECT 1 FROM desk_deliveries d JOIN desk_rulings r ON r.ruling_id=d.ruling_id"
-            " WHERE d.delivery_key=? AND d.kind='ruling_to_program' AND d.route_kind='standing_role'"
-            " AND d.state='claimed' AND d.attempt_seq=? AND d.legacy_imported=0 AND r.state IN ('active','confirmed')",
-            (key, attempt)))
-    return guard
-
-
-def seat_transport(store):
-    from test_engine_door import FakeBackend
-    native = FakeBackend("claude")
-    seats = Seats(store, door=Door(store, {"claude": native, "opencode": native}))
-    seats.hand_over("allocator", to=SESSION, tell=False, now=NOW/1000)
-    return seats, native
-
-
-def thread_call(fn):
-    errors, values = [], []
-    def invoke():
-        try:
-            values.append(fn())
-        except BaseException as exc:
-            errors.append(exc)
-    thread = threading.Thread(target=invoke)
-    thread.start()
-    return thread, values, errors
-
-
-def test_standing_order_one_fate_before_intent_cancels_all_four_files(file_desk, ruling_payload):
-    desk = file_desk
-    seed_run(desk)
-    ruling, d, _ = issue(desk, ruling_payload, standing=True)
-    claim_standing(desk, d["delivery_key"])
-    ready, proceed = threading.Event(), threading.Event()
-    with Store.open(desk.store.path) as sender:
-        seats, native = seat_transport(sender)
-        def send():
-            ready.set()
-            assert proceed.wait(10)
-            return seats.deliver("role:allocator", d["message_text"], key=d["door_key"], label="Desk-001",
-                                 guard=standing_guard(d["delivery_key"]))
-        thread, values, errors = thread_call(send)
-        assert ready.wait(10)
-        desk.record_fate(ruling["id"], "overrule", actor_kind="manager", now_ms=NOW+1)
-        proceed.set()
-        thread.join(10)
-        assert not thread.is_alive() and not values
-        assert len(errors) == 1 and isinstance(errors[0], OnceCancelled)
-        assert native.sends == [] and sender.read("SELECT * FROM engine_once") == []
-        assert sender.read("SELECT state FROM seats_deliveries ORDER BY id DESC")[0][0] == "cancelled"
-    assert raw_delivery(desk, d["delivery_key"])["state"] == "superseded"
-
-
-@pytest.mark.parametrize("wire", ["delivered", "refused", "uncertain"])
-def test_standing_order_two_intent_before_fate_preserves_wire_result(file_desk, ruling_payload, wire):
-    desk = file_desk
-    seed_run(desk)
-    ruling, d, _ = issue(desk, ruling_payload, standing=True)
-    claim_standing(desk, d["delivery_key"])
-    intended, proceed = threading.Event(), threading.Event()
-    with Store.open(desk.store.path) as sender:
-        seats, native = seat_transport(sender)
-        def barrier(*args):
-            intended.set()
-            assert proceed.wait(10)
-        native.on_send = barrier
-        if wire == "refused":
-            native.script = ["refuse"]
-        elif wire == "uncertain":
-            native.body = "A different body."
-        thread, values, errors = thread_call(lambda: seats.deliver("role:allocator", d["message_text"],
-            key=d["door_key"], label="Desk-001", guard=standing_guard(d["delivery_key"])))
-        assert intended.wait(10)
-        assert desk.store.read("SELECT key FROM engine_once")
-        desk.record_fate(ruling["id"], "overrule", actor_kind="manager", now_ms=NOW+1)
-        assert raw_delivery(desk, d["delivery_key"])["state"] == "dispatched"
-        proceed.set()
-        thread.join(10)
-        assert not thread.is_alive() and not errors
-        delivery = values[0]
-        actual = desk.record_standing_receipt(d["delivery_key"], delivery.receipt.key, delivery.receipt, now_ms=NOW+2)
-        assert actual["state"] == ("superseded" if wire == "refused" else wire)
-        assert raw_ruling(desk, ruling["id"])["state"] == "overruled"
-        assert len(native.sends) == 1
-
-
-def test_midflight_successor_guard_blocks_handover_but_preserves_predecessor(file_desk, ruling_payload):
-    desk = file_desk
-    seed_run(desk)
-    ruling, d, _ = issue(desk, ruling_payload, standing=True)
-    claim_standing(desk, d["delivery_key"])
-    with Store.open(desk.store.path) as sender:
-        seats, native = seat_transport(sender)
-        def handover_and_fate(*args):
-            native.on_send = None
-            seats.hand_over("allocator", to=SUCCESSOR, tell=False, now=NOW/1000+1)
-            desk.record_fate(ruling["id"], "wipe", actor_kind="manager", now_ms=NOW+1)
-        native.on_send = handover_and_fate
-        with pytest.raises(OnceCancelled):
-            seats.deliver("role:allocator", d["message_text"], key=d["door_key"], label="Desk-001",
-                          guard=standing_guard(d["delivery_key"]))
-        assert len(native.sends) == 1
-        assert [r[0] for r in sender.read("SELECT key FROM engine_once")] == [d["door_key"]]
-        diagnostic = sender.read("SELECT * FROM seats_deliveries ORDER BY id DESC")[0]
-        assert diagnostic["state"] == "cancelled" and diagnostic["session"] == SUCCESSOR
-        first = seats.door.receipt(d["door_key"])
-        assert first.state == "delivered"
-        assert desk.record_standing_receipt(d["delivery_key"], first.key, first, now_ms=NOW+2)["state"] == "delivered"
-
-
-@pytest.mark.parametrize("age", [6 * DAY_MS - 1, 6 * DAY_MS, 8 * DAY_MS])
-def test_standing_supersession_uses_immutable_first_claim_age(desk, ruling_payload, age):
-    seed_run(desk)
-    ruling, d, _ = issue(desk, ruling_payload, standing=True)
-    claim_standing(desk, d["delivery_key"], NOW-age)
-    with desk.store.write("desk") as tx:
-        tx.execute("UPDATE desk_deliveries SET claimed_at_ms=? WHERE delivery_key=?", (NOW, d["delivery_key"]))
-    desk.record_fate(ruling["id"], "close", actor_kind="manager", now_ms=NOW)
-    assert raw_delivery(desk, d["delivery_key"])["state"] == ("superseded" if age < 6 * DAY_MS else "dispatched")
-
-
-def test_refused_standing_receipt_retries_then_exhausts_without_witness_on_passive_pending(desk, ruling_payload):
-    seed_run(desk)
-    ruling, d, _ = issue(desk, ruling_payload, standing=True)
-    key = d["delivery_key"]
-    claim_standing(desk, key)
-    before = desk.seq_witness(1)
-    desk.record_standing_receipt(key, d["door_key"], Receipt(d["door_key"], "pending", SESSION, "m", ""), now_ms=NOW+1)
-    assert desk.seq_witness(1) == before
-    for retry in range(1, 4):
-        with desk.store.write("desk") as tx:
-            tx.execute("UPDATE desk_deliveries SET state='claimed' WHERE delivery_key=?", (key,))
-        result = desk.record_standing_receipt(key, d["door_key"], Receipt(d["door_key"], "refused", SESSION, "m", ""),
-                                              now_ms=NOW+retry)
-        assert result["retry_count"] == retry and result["first_claimed_at_ms"] is None
-        assert (result["next_retry_at_ms"] is None) is (retry == 3)
-    assert raw_ruling(desk, ruling["id"])["delivery_state"] == "failed"
 
 
 @pytest.mark.parametrize("caller", ["prune_queue", "housekeeping", "inbox_tick"])
@@ -665,27 +561,28 @@ def test_queue_barrier_compatibility_missing_run_and_terminal_release(desk):
     assert queue.prune(doc("accepted", RUN), 10, store=desk.store) == 1
 
 
-def test_legacy_delivery_resolution_is_explicit_and_query_only(desk, ruling_payload):
-    seed_run(desk)
-    ruling, d, _ = issue(desk, ruling_payload)
-    with desk.store.write("desk") as tx:
-        tx.execute("UPDATE desk_deliveries SET legacy_imported=1, state='uncertain', dispatched_session=?,"
-                   " dispatched_message_id='bound', message_sha256=? WHERE delivery_key=?",
-                   (SESSION, hashlib.sha256(b"exact").hexdigest(), d["delivery_key"]))
-    assert len(desk.legacy_open_deliveries()) == 1
-    assert desk.resolve_legacy_delivery(d["delivery_key"], action="reconcile",
-        look_fn=lambda *a: Native("delivered", "", text="wrong"))["state"] == "uncertain"
-    cleared = []
-    def clear(verb, keys):
-        assert not desk.store.db.in_transaction
-        assert raw_delivery(desk, d["delivery_key"])["state"] == "delivered"
-        cleared.append((verb, keys))
-    assert desk.resolve_legacy_delivery(d["delivery_key"], action="reconcile",
-        look_fn=lambda *a: Native("delivered", "", text="exact"), standing_fn=clear, now_ms=NOW+1)["state"] == "delivered"
-    assert cleared == [("clear", ["desk:uncertain-delivery:" + d["delivery_key"],
-                                 "desk:failed-delivery:" + d["delivery_key"]])]
+def test_legacy_delivery_read_uses_the_mailbox_and_is_query_only(desk):
     assert desk.legacy_open_deliveries() == []
-    assert raw_ruling(desk, ruling["id"])["delivery_state"] == "delivered"
+    open_legacy = desk.mail.send(
+        key="desk:legacy:1", kind="ruling", sender="desk", recipient="role:primary",
+        body="A pre-cutover delivery.", authority="desk", sender_actor="desk", sender_class="standing_role",
+        author_kind="desk_ruling", about="DR-legacy", wake_landed=False, legacy=True)
+    delivered_legacy = desk.mail.send(
+        key="desk:legacy:2", kind="ruling", sender="desk", recipient="role:primary",
+        body="A settled pre-cutover delivery.", authority="desk", sender_actor="desk",
+        sender_class="standing_role", author_kind="desk_ruling", about="DR-legacy-2", wake_landed=False,
+        legacy=True)
+    desk.mail.send(
+        key="desk:current:1", kind="ruling", sender="desk", recipient="role:primary",
+        body="A current delivery.", authority="desk", sender_actor="desk", sender_class="standing_role",
+        author_kind="desk_ruling", about="DR-current", wake_landed=False)
+    with desk.store.write("msg") as tx:
+        tx.execute("UPDATE msg_messages SET state='delivered' WHERE id=?", (delivered_legacy["id"],))
+    rows = desk.legacy_open_deliveries()
+    assert [row["key"] for row in rows] == [open_legacy["key"]]
+    assert rows[0]["legacy"] == 1 and rows[0]["state"] == "pending"
+    # W2-C retired the delivery resolver with the table; the read is the mailbox query above and nothing writes.
+    assert not hasattr(desk, "resolve_legacy_delivery") and not hasattr(desk, "_new_delivery")
 
 
 def child_exit(script, path, *, extra=()):
@@ -746,39 +643,6 @@ os._exit(1)
         assert fresh.seq_witness(1)[1] == 1
 
 
-@pytest.mark.exclusive
-def test_real_process_intent_crash_recovers_exact_receipt_without_send(file_desk, ruling_payload):
-    seed_run(file_desk)
-    ruling, d, _ = issue(file_desk, ruling_payload, standing=True)
-    claim_standing(file_desk, d["delivery_key"])
-    child_exit("""
-import os, sys
-from engine.store import Store
-from engine.door import Door
-from engine.seats import Seats
-from test_engine_door import FakeBackend
-st = Store.open(sys.argv[1])
-native = FakeBackend('claude')
-native.on_send = lambda *args: os._exit(1)
-s = Seats(st, door=Door(st, {'claude': native}))
-s.hand_over('allocator', to=sys.argv[2], tell=False)
-s.deliver('role:allocator', 'Ruling', key=sys.argv[3], label='Desk-001', guard=lambda snap: True)
-""", file_desk.store.path, extra=(SESSION, d["door_key"]))
-    with Desk.open(file_desk.store.path) as fresh:
-        pending = fresh.store.intents_pending()[0]
-        class QueryOnly:
-            backend = "claude"
-            def look(self, session, message_id):
-                assert (session, message_id) == (SESSION, pending.intent["message_id"])
-                return Native("delivered", "recovered by exact id", pending.intent["message"])
-            def send(self, *a, **k):
-                pytest.fail("crash recovery must not resend")
-        receipt = Door(fresh.store, {"claude": QueryOnly()}).receipt(d["door_key"])
-        assert receipt.state == "delivered"
-        assert fresh.record_standing_receipt(d["delivery_key"], receipt.key, receipt)["state"] == "delivered"
-        assert len(fresh.history()) == 1
-
-
 # ------------------------------------------------------------------ D-2 Chain 1 r1 regressions (WO-4, WO-6)
 
 
@@ -804,17 +668,19 @@ def test_wo4_open_cards_include_all_excludes_wiped(desk, ruling_payload):
     assert every.isdisjoint({cards[(outcome, "wiped")] for outcome in ("to-dan", "to-manager")})
 
 
-def test_wo6_finish_run_idempotent_retry_requeues_unbound_failed_notice(desk, ruling_payload):
+def test_wo6_finish_run_idempotent_retry_never_resurrects_an_uncertain_notice(desk, ruling_payload):
     seed_run(desk)
     issue(desk, ruling_payload, outcome="to-dan")
     run, notice = desk.finish_run(RUN, card_notice_payload={"message_text": "Notice"}, now_ms=NOW + 1)
     original = run["finished_at_ms"]
-    with desk.store.write("desk") as tx:
-        tx.execute("UPDATE desk_deliveries SET state='failed' WHERE delivery_key=?", (notice["delivery_key"],))
+    with desk.store.write("msg") as tx:
+        tx.execute("UPDATE msg_messages SET state='uncertain' WHERE id=?", (notice["id"],))
     again, requeued = desk.finish_run(RUN, card_notice_payload={"message_text": "Notice"},
                                       confirm_fn=lambda *a: pytest.fail("no offer check"), now_ms=NOW + 50)
     assert again["state"] == "finished" and again["finished_at_ms"] == original
-    assert requeued["state"] == "pending"
+    # Mail.send's key returns the stored row unchanged: an uncertain notice is never resurrected as pending.
+    assert requeued["id"] == notice["id"] and requeued["state"] == "uncertain"
+    assert desk.store.read("SELECT COUNT(*) FROM msg_messages WHERE key=?", (notice["key"],))[0][0] == 1
 
     for state in ("abandoned", "failed", "none accepted"):
         run_id = "DK-WO6-" + state.replace(" ", "-")
