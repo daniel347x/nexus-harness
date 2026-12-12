@@ -192,7 +192,7 @@ def test_reader_floor_checks_preserve_non_stale_error_contracts(tmp_path):
     opened = Room.open(path)
     try:
         with pytest.raises(ValueError, match="socket handle"):
-            opened.leg("not a socket")
+            opened.leg("")
         with pytest.raises(CoverageError, match="extended tables"):
             opened.allocator_queue()
         assert opened.boom_answer("[ap:ROOMB6]", "standing")["error"]["code"] == "boom_not_migrated"

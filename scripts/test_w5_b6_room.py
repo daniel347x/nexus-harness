@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from engine.meta import Meta, index, program_data, rules
-from engine.meta.feeds import LibraryHistory, MemoryClaude, MemoryOpenCode, MemoryRecords
+from engine.meta.feeds import LibraryHistory, MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
 from engine.room import Room
 from engine.msg import Mail
 from engine.seats import Seats, load, tenures
@@ -273,7 +273,8 @@ def real_caller_room(tmp_path):
         tenures.bind(store, seats.roles, scope="", role="inbox", to=callers["inbox"], now=T0 - 8)
         tenures.bind(store, seats.roles, scope="", role="desk", to=callers["desk"], now=T0 - 8)
         meta = Meta(store, seats=seats, feeds={"claude": MemoryClaude(cards), "opencode": MemoryOpenCode(),
-                                             "records": MemoryRecords()}, library=tmp_path / "library",
+                                             "records": MemoryRecords(), "journal": MemoryJournal()},
+                    library=tmp_path / "library",
                     snapshot=lambda: (tmp_path / "snapshot.json", []), clock=lambda: T0)
         assert meta.step()["errors"] == []
         yield Room.over(store, meta=meta, seats=seats, clock=lambda: T0), callers
