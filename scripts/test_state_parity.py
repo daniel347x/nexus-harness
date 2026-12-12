@@ -98,10 +98,22 @@ def test_c19_room_cli_posture_and_allocator_share_execution(case, phase, live, r
 @pytest.mark.parametrize("status,owed,expected", [
     ("done", None, "forgettable"), ("done", {"items": ["Dan: read"]}, "needs_you"),
     ("running", None, "running"), ("paused", None, "paused"), ("unknown", None, "unjudged"),
+    ("waiting", None, "running"),
 ])
 def test_surface_groups_keep_obligations_and_unknown_distinct(status, owed, expected):
     from program_cards import surface_group
     assert surface_group(status, owed=owed) == expected
+
+
+def test_surface_group_reads_an_unfulfilled_seal_request_as_needs_you_and_a_scheduled_wait_as_running():
+    """Row 6a is the Manager's act (needs_you) while 6b and bare waiting stay running work."""
+    from program_cards import surface_group
+    asked = {"by": "Conductor -001", "at": T0, "why": "finished"}
+    assert surface_group("waiting", lifecycle={"seal_requested": asked}) == "needs_you"
+    assert surface_group("waiting", lifecycle={"seal_requested": {**asked, "fulfilled": True}}) == "running"
+    assert surface_group("waiting", scheduled_wait={"due_at": T0, "overdue": False}) == "running"
+    assert surface_group({"status": "waiting", "lifecycle": {"seal_requested": asked},
+                          "scheduled_wait": {"due_at": T0, "overdue": False}}) == "needs_you"
 
 
 @pytest.mark.parametrize("method", ["write", "sync", "resume", "stop", "typed_wait", "milestone"])

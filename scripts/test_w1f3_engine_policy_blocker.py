@@ -374,7 +374,8 @@ def test_session_data_promotions_preserve_f2b_fields():
             listed = next(row for row in room.sessions(limit=100)["items"] if row["id"] == card["id"])
             for data in (detail, listed):
                 assert data.get("generation") == 1 and data.get("account") == card["account"]
-                assert data.get("manager_session") == "[ap:MGR001]" and data.get("display") == card["display"]
+                assert data.get("manager_session") == "[ap:MGR001]" and data.get("display") == {
+                    **card["display"], "quota_halt": None}
                 assert data.get("prompt_drift") == ["override skipped", "worker-only marker"]
                 assert data.get("context") == card["context"]
                 assert all(key in data for key in ("tenure", "conductor_n", "is_conductor"))

@@ -295,10 +295,24 @@ def _account(given):
     return built
 
 
-def _display(given):
-    """A card/1's public ``display`` stamp: cwd, actual model/effort and Workflowy readiness, or None.
+def _quota_halt(given):
+    """A display's public quota halt: ``{generation, status}`` when that exact shape is given, else None.
 
-    A dict always reads back as the four-key shape (a caller may ask for one field), other keys are dropped, and a
+    Only those two facts survive (``rate_limit_type``, ``resets_at``, ``authority``, cursors and every other host
+    record key are dropped), and any other shape reads None, never a fault.
+    """
+    if not isinstance(given, dict):
+        return None
+    generation, status = given.get('generation'), given.get('status')
+    if type(generation) is not int or not isinstance(status, str) or not status:
+        return None
+    return {'generation': generation, 'status': status}
+
+
+def _display(given):
+    """A card/1's public ``display`` stamp: cwd, actual model/effort, Workflowy readiness and a quota halt, or None.
+
+    A dict always reads back as the five-key shape (a caller may ask for one field), other keys are dropped, and a
     non-dict is refused. ``None`` stays None so a card omits the key entirely.
     """
     if given is None:
@@ -308,7 +322,8 @@ def _display(given):
     ready = given.get('workflowy_ready')
     return {'cwd': _text(given.get('cwd')), 'actual_model': _text(given.get('actual_model')),
             'actual_effort': _text(given.get('actual_effort')),
-            'workflowy_ready': ready if type(ready) is bool else None}
+            'workflowy_ready': ready if type(ready) is bool else None,
+            'quota_halt': _quota_halt(given.get('quota_halt'))}
 
 
 def _fit_context(out):

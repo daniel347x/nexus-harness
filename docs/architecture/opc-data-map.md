@@ -27,6 +27,10 @@ W3-A's real `engine.dk`.
 The W4-C Boom cutover ([ap:0OECIY]) makes `prog_boom_*` the one standing-account, run, operation and waiter authority
 (`scripts/engine/prog/boom.py`), read through read-only `Room.boom*` and `BoomBridge` and written only by `Boom`,
 and retires the per-program `entry.json`, `run.json` and `program.json`.
+The W5-B.5 delta moves V2's mark reads wholly onto `Room` (`mark_revisions`, `notes(subject_prefix,
+capture_meta)`, `note_versions`, `rulings`), gives each program a `card_summary` in
+`meta_program_summaries` v2, puts the 11-row `rules.program_status` back under one owner, and records
+`manager-v2/v2.sqlite3` as Companion Store #10 (Group `V`, derived UI read model, never an authority).
 
 ## 1. Stores grouped by entity, with their writers
 
@@ -241,6 +245,23 @@ flowchart LR
     RM --> HT & MN & PINS
     MIG -. "single tx version=1" .-> MS
 ```
+
+### 1b. The Manager App V2 boundary: Room-only reads, Companion Store #10 (W5-B.5)
+
+V2 asks the engine only through `Room` and writes only through `MarkStore` mutators (opened via
+`engine.store.default_path()`, closed in `finally:`: `0` idle engine FDs). Its five read extensions are
+`Room.mark_revisions` (canonical `round_reads_since` + `rev:round-reads:<shard>`), `Room.notes(subject_prefix=...)`
+with `capture_meta_json` (≤ 1024 B, allowlisted keys), `Room.note_versions`, `Room.rulings` (newest-first
+composite cursor, `sent.receiptChars`), and the 5-key session `display` (`cwd`, `actual_model`,
+`actual_effort`, `workflowy_ready`, `quota_halt`). `manager-v2/v2.sqlite3` is Companion Store #10, a derived UI
+read model (`sessions`, `turns`, `cursors`; Group `V`, 30-day rolling export) that never backs `Room.turns`; V2
+never reads `host.sqlite3` or `rows.sqlite3`.
+
+Status and card summaries are forwarded, never re-derived: `Room.programs` serves the 11-row
+`rules.program_status` (`turn_live` Row 4 before `done`/`halted` Row 5, unfulfilled `seal_requested` Row 6a and
+an active `scheduled_wait` Row 6b before `open_legs` Row 7, with no `open_work` parameter anywhere) and the
+materialized `card_summary` (`meta_program_summaries` v2, ≤ 200 chars, `None` while the program's records are
+unread) to the V2 Programs pane and the updater's `notify()`.
 
 ## 2. Program and session: the copies, and who answers "which session is live"
 
@@ -485,7 +506,7 @@ flowchart LR
 | Programs | `engine/engine.sqlite3` `meta_programs`, `meta_legs`, `meta_sessions`, `meta_cursors`, and `seats_tenures` as the one tenure authority | one program / socket leg / session / Conductor tenure | rebuildable projection (`seats_tenures` projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; `meta_programs` carries Migration #8's eight policy-cache columns and its `session.context` fingerprint; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step` (read-only toward `seats_tenures`), `Meta.seed_program_policy`, `Meta.upsert_program_policy` |
 | Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record | truth | `oc_launch`, `oc_registry`, Conductors, `oc_seal` |
 | Programs | `engine/engine.sqlite3` `meta_programs`, `meta_tenures`, `meta_legs`, `meta_sessions`, `meta_cursors` | one program / registry row / socket leg / session | rebuildable projection (read via read-only `Room` / `Store.reader` in `oc_meta.py` and `pane_room.py`, zero direct `meta_*` SQL in App readers) | `Meta.step` |
-| Listing summaries | `engine.sqlite3` `meta_program_summaries` (`meta.index`) | one program's listing summary, its semantic `coverage_fingerprint` and its dual-boundary `next_transition_at` | rebuildable (rebuilt by `Meta.step`; never migrated) | `Meta.step` / `engine/meta/index.py`; read by `Room.programs` only |
+| Listing summaries | `engine.sqlite3` `meta_program_summaries` (`meta.index`, schema v2) | one program's listing summary, its semantic `coverage_fingerprint`, its dual-boundary `next_transition_at` and its `card_summary` (≤ 200 chars, display prose only; `None` while the program's records are unread) | rebuildable (rebuilt by `Meta.step`; never migrated) | `Meta.step` / `engine/meta/index.py` (Part B one-time v2 card refresh and the pre-commit `prog.card_changed`/`prog.owed_changed` refresh); read by `Room.programs` only |
 | Events | `engine.sqlite3` `engine_events` (+ `engine_events_kind_id`) | one change-feed row (`program.changed`, `tenure.changed`, `prog.*`, `seat.*`) | durable change feed (RECORD_ONLY) | `Store.Tx.event`; read by `Room.changes` |
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` | one program policy / global or program look | truth after explicit legacy cutover | `Allocator` only; Room reads without migration |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
@@ -515,7 +536,9 @@ flowchart LR
 | Backups | `engine.sqlite3` `engine_restore_receipts` + `restore-marker.json` (Group N write-before-link) | one consumed or quarantined Group N restore marker receipt | truth (deterministic crash-stable quarantine) | `backup.vault.restore_in_place`, `engine.store.Store.open` |
 | Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / mode / sequence witness / counter | truth (W2-C: `commit_ruling`/`finish_run` also commit the ruling's `msg_messages` row in ONE `("desk","msg")` transaction; `desk_rulings.delivery_state` mirrors the Mail state; `desk_deliveries` is dropped) | `engine.desk` (`oc_desk`), `oc-desk-sweep` |
 | Desk (pre-D-4 archive) | `nexus-data/memory/archive/rulings-pre-db/` and `desk-modes-pre-db.yaml` | one pre-cutover ruling file / the old modes file | read-only history | none (archived at the D-4 cutover) |
-| Marks | `engine.sqlite3` `mark_*` (`mark_marks`, `mark_tag_defs`, `mark_notes`, `mark_note_parts`, `mark_views`, `mark_history`, `mark_meta`) | one star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session name, note or saved/recent view | truth (no age deletion: an explicit clear/delete only; every version stays in `mark_history`) | `engine.mark.MarkStore` (writes) and `Room` (reads); the retired `ManagerLibrary/app-marks/*.json`, `round-reads/` and `item-favorites/` are one-time import inputs of `oc.sh room mark import-legacy` |
+| Marks | `engine.sqlite3` `mark_*` (`mark_marks`, `mark_tag_defs`, `mark_notes`, `mark_note_parts`, `mark_views`, `mark_history`, `mark_meta`) | one star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session name, note (with its ≤ 1024 B `capture_meta_json`) or saved/recent view | truth (no age deletion: an explicit clear/delete only; every version stays in `mark_history`) | `engine.mark.MarkStore` (writes) and `Room` (reads, incl. `Room.mark_revisions`/`note_versions`); the retired `ManagerLibrary/app-marks/*.json`, `round-reads/` and `item-favorites/` are one-time import inputs of `oc.sh room mark import-legacy` |
+| Session display | `engine.sqlite3` `meta_sessions`, projected by `Room.sessions(kind='manager')` | one session's 5-key `display` (`cwd`, `actual_model`, `actual_effort`, `workflowy_ready`, `quota_halt`) | projection of `card/1` (OpenCode cards populate it; `Meta._plan` carries a mid-turn model/effort forward) | host `card/1` writes; projected by `Meta._session_view` → `Room._session_data` |
+| Manager App V2 | `manager-v2/v2.sqlite3` (`sessions`, `turns`, `cursors`) | one V2 session / turn / cursor | derived UI read model — Companion Store #10, Group `V` 15m+daily backup, 30-day rolling export | `V2Updater` (sole RW conn); never read outside V2, never backs `Room.turns`, zero `MarkStore` reads and zero idle engine FDs |
 | Memory | `~/.cache/opencode-companion/memory/index.sqlite3`; `nexus-data/memory/claims/` | one indexed document, chunk, vector, edge / one claim | derived / truth | `oc.sh mem ingest`, claim writer |
 | Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` (with `seats_batch_replies` and `sb_unsettled_episodes` beside them) | one tenure (program Conductor or standing role) / duty / coverage / waited-on mark / Manager-answer reply / idle-unsettled episode | truth (every Seats message producer commits through the injected `seats.mail`, never a native Door send; `Seats.deliver` is deleted at W2-C) | `engine/seats/*`, `oc_managers.adopt_primary` |
 | Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |

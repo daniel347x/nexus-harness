@@ -190,7 +190,7 @@ def test_claude_and_neon_card_public_account_and_display_zero_secrets():
     account = {"label": "work", "identity": "u@x", "epoch": 3,
                "config_dir": "/secret", "token": "fixture secret", "credentials": "fixture secret"}
     display = {"cwd": "/fixture/project", "actual_model": "fixture model",
-               "actual_effort": "high", "workflowy_ready": True}
+               "actual_effort": "high", "workflowy_ready": True, "quota_halt": None}
     records = [claude_record(account=deepcopy(account), **display),
                neon_record(account=deepcopy(account), **display)]
     for record, card in zip(records, (

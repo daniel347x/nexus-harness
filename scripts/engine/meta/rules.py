@@ -1320,20 +1320,75 @@ def _quick_updated(value) -> float | None:
     return float(value) if type(value) in (int, float) else None
 
 
-def card_records(card: dict | None) -> dict | None:
-    """The 📇 card's Result part as a ring reads it: ``{state, at, text, owed, resumed_at, seal_request}`` (``owed`` its
-    Owed items; ``seal_request`` its typed request that the Manager seal it, the card's Seal part ``{by, at, why}``, R8:
-    never an Owed line); None when the card holds no Result. Whether it is stale (older than a resume or a watch) is
-    the reader's question (``result_now``)."""
-    result = card.get("result") if isinstance(card, dict) else None
-    if not isinstance(result, dict):
+CARD_SUMMARY_MAX_CHARS = 200
+
+
+def _collapse_trim(text, limit=CARD_SUMMARY_MAX_CHARS) -> str | None:
+    """One bounded display line, or None when there are no words."""
+    text = " ".join(str(text).split())
+    if not text:
         return None
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def card_records(card: dict | None) -> dict | None:
+    """The card's eight-key reading, including Purpose and latest Progress even without a Result.
+
+    Owed remains its item list and Seal its typed request, never inferred from prose. Result freshness belongs
+    to ``result_now``; these display candidates do not decide status.
+    """
+    if not isinstance(card, dict):
+        return None
+    result = card.get("result") if isinstance(card.get("result"), dict) else None
     owed = card.get("owed")
-    asked = card.get("seal_request")
-    return {"state": result.get("state"), "at": result.get("at") or 0,
-            "text": " ".join(str(result.get("text") or "").split()),
-            "owed": (owed or {}).get("items") if isinstance(owed, dict) else None, "resumed_at": card.get("resumed_at"),
-            "seal_request": asked if isinstance(asked, dict) else None}
+    items = owed.get("items") if isinstance(owed, dict) else None
+    asked = card.get("seal_request") if isinstance(card.get("seal_request"), dict) else None
+    resumed_at = card.get("resumed_at")
+    purpose = progress = None
+    p = card.get("purpose")
+    if isinstance(p, dict) and p.get("text"):
+        text = _collapse_trim(p["text"])
+        if text:
+            purpose = {"text": text, "at": p.get("at")}
+    pr = card.get("progress")
+    if isinstance(pr, dict) and pr.get("text"):
+        lines = [line for line in str(pr["text"]).splitlines() if line.strip()]
+        text = _collapse_trim(lines[-1]) if lines else None
+        if text:
+            progress = {"text": text, "at": pr.get("at")}
+    if result is None and not any((purpose, progress, items, asked, resumed_at)):
+        return None
+    return {"state": result.get("state") if result else None,
+            "at": (result.get("at") or 0) if result else None,
+            "text": " ".join(str(result.get("text") or "").split()) if result else "",
+            "owed": items, "resumed_at": resumed_at, "seal_request": asked,
+            "purpose": purpose, "progress": progress}
+
+
+# @beacon[
+#   id=engine-meta@card_summary,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=Project one bounded display-only card line from the eight-key card reading: terminal statuses prefer a non-superseded Result then Progress and Purpose; other statuses prefer Progress then Purpose and Result. Empty or unread cards yield None; no status or ownership is inferred from prose.,
+# ]
+def card_summary(card: dict | None, *, status: str) -> dict | None:
+    """The sole one-line card summary projector; text is at most CARD_SUMMARY_MAX_CHARS characters."""
+    if not isinstance(card, dict):
+        return None
+    candidates = {}
+    for source in ("progress", "purpose"):
+        part = card.get(source)
+        if isinstance(part, dict) and part.get("text"):
+            text = _collapse_trim(part["text"])
+            if text:
+                candidates[source] = {"text": text, "source": source, "at": part.get("at")}
+    if result_now(card) is not None and card.get("text"):
+        text = _collapse_trim(card["text"])
+        if text:
+            candidates["result"] = {"text": text, "source": "result", "at": card.get("at")}
+    order = (("result", "progress", "purpose") if status in ("done", "halted", "sealed")
+             else ("progress", "purpose", "result"))
+    return next((candidates[source] for source in order if source in candidates), None)
 
 
 # ------------------------------------------------------------------------------ a program's lifecycle (R8), its status
@@ -1811,25 +1866,30 @@ def pause_problems(pause: dict | None, *, busy=(), lost: dict | None = None) -> 
 #   id=engine-meta@program_status,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Normative eight-row program status precedence: sealed, unread pause, paused, canonical open work, card verdict, seeded quick state, named quick state, UNKNOWN. Meta excludes retired Conductors before supplying open_work.,
+#   comment=The sole eleven-row program status authority: sealed, unread pause, paused, genuinely live turn, terminal card verdict, unfulfilled seal request, active scheduled wait, open legs or running Result, seeded quick state, named quick state, UNKNOWN. Stale open legs never override terminal or waiting records.,
 # ]
-def program_status(lifecycle_: dict | None, *, open_work: bool, card: dict | None = None,
-                   quick_state: str | None = None, pause: dict | None = None) -> str:
-    """sealed · paused · running · halted · done · UNKNOWN. ``card``: ``card_records``' reading; ``quick_state``: the
-    root's (``seeded``, a quick program whose worker has not started, reads running); ``pause``: ``pause_now``'s answer
-    (None: never paused, or not asked; ``{"unknown": …}``: its record cannot be read, so UNKNOWN, never paused or
-    unpaused)."""
+def program_status(lifecycle_: dict | None, *, turn_live: bool | None, open_legs: bool, card: dict | None = None,
+                   scheduled_wait: dict | None = None, quick_state: str | None = None,
+                   pause: dict | None = None) -> str:
+    """Canonical execution status, including idle seal and scheduled waits, in the locked eleven-row order."""
     if (lifecycle_ or {}).get("sealed"):
         return "sealed"
     if isinstance(pause, dict) and "unknown" in pause:
         return "UNKNOWN"
     if isinstance(pause, dict) and pause.get("in_force"):
         return "paused"
-    if open_work:
+    if turn_live is True:
         return "running"
     verdict = card_verdict(card)
-    if verdict:
+    if verdict in ("halted", "done"):
         return verdict
+    seal_req = (lifecycle_ or {}).get("seal_requested")
+    if isinstance(seal_req, dict) and not seal_req.get("fulfilled"):
+        return "waiting"
+    if isinstance(scheduled_wait, Mapping) and not scheduled_wait.get("overdue"):
+        return "waiting"
+    if bool(open_legs) or result_now(card) == "running":
+        return "running"
     if quick_state == "seeded":
         return "running"
     return quick_state if quick_state in ("running", "halted", "done") else "UNKNOWN"

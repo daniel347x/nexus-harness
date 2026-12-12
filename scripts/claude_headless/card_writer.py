@@ -60,7 +60,8 @@ def _public_account(raw):
 
 
 def _display_fields(record, *, is_neon=False):
-    """The session's own display facts (cwd, actual model/effort, Workflowy readiness), or None when unstated."""
+    """The session's own display facts (cwd, actual model/effort, Workflowy readiness and the generation's quota
+    halt), or None when unstated."""
     choices = record.get('choices') if is_neon and isinstance(record.get('choices'), dict) else {}
     cwd = record.get('cwd') if isinstance(record.get('cwd'), str) else None
     model = (record.get('actual_model') or (choices.get('model') if is_neon else None)
@@ -70,9 +71,14 @@ def _display_fields(record, *, is_neon=False):
     model = model if isinstance(model, str) and model else None
     effort = effort if isinstance(effort, str) and effort else None
     ready = record.get('workflowy_ready') if type(record.get('workflowy_ready')) is bool else None
-    if cwd is None and model is None and effort is None and ready is None:
+    generation = record.get('generation') if type(record.get('generation')) is int else None
+    halt = record.get('quota_halt')
+    halt = ({'generation': generation, 'status': halt.get('status')}
+            if isinstance(halt, dict) and halt.get('generation') == generation else None)
+    if cwd is None and model is None and effort is None and ready is None and halt is None:
         return None
-    return {'cwd': cwd, 'actual_model': model, 'actual_effort': effort, 'workflowy_ready': ready}
+    return {'cwd': cwd, 'actual_model': model, 'actual_effort': effort, 'workflowy_ready': ready,
+            'quota_halt': halt}
 
 
 # @beacon[
@@ -192,7 +198,8 @@ def claude_card(record, *, live):
     The stored generation release checklist, including previous generations, passes through unchanged.
     The optional stored force-close latch passes to the constructor so canonical lifecycle state reflects force closure.
     The account is projected publicly (identity, label, optional int epoch, never ``config_dir`` or credentials); the
-    session's own display facts and its measured-or-unknown prompt-input context are additive fields only."""
+    session's own display facts (a matching-generation quota halt included) and its measured-or-unknown prompt-input
+    context are additive fields only."""
     resident, settled_at = live[0], live[1]
     holds = _settlement_holds(record, require_native=True, automatic=True)
     codes = [code for code, _text, _advisory in holds]

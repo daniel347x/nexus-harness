@@ -118,7 +118,7 @@ SCHEMA = (
 VERSION = "sessions.version"     # meta_cursors' row: the last version a session row was written at
 IDENTITY = "index.identity"      # meta_cursors' row: this index's identity (dropped with the index, then new)
 PROGRAM_SUMMARIES_CURSOR = "program_summaries"   # meta_cursors' row: the materialized summaries' event cursor (W4-E)
-PROGRAM_SUMMARIES_SCHEMA_VERSION = 1             # the summary_json payload's schema version (W4-E P1)
+PROGRAM_SUMMARIES_SCHEMA_VERSION = 2             # canonical status and display-only card_summary (W5-B.5a)
 TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_program_summaries")
 SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", "launched_by", "kind", "role", "place",
                    "line", "leg", "title", "created", "last_input", "last_input_at", "recency", "phase", "phase_at",

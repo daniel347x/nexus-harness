@@ -222,7 +222,7 @@ def test_the_scan_words_and_accepts_read_program_cores_one_reading():
     assert st.card_verdict(resumed) is None and rules.result_now(rules.card_records(resumed)) is None
     assert not st.record_finished({'kind': 'full'}, resumed) and st.record_finished({'kind': 'full'}, card)
     seeded = st.parse_root(quick_root('seeded'))
-    assert rules.program_status(None, open_work=False, quick_state='seeded') == 'running'
+    assert rules.program_status(None, turn_live=False, open_legs=False, quick_state='seeded') == 'running'
     assert (st.status_word(seeded, None, False), st.status_word(seeded, None, None)) == ('Stopped midway', 'Running')
 
 
