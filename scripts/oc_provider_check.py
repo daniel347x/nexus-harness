@@ -2,7 +2,7 @@
 """Dry-run check that a subscription provider is fully hooked up: `oc.sh provider_check PROVIDER`.
 
 PROVIDER is an OpenCode provider id (`opencode-go`, `zai-coding-plan` …). The check reads the
-repository's config, transport routes, agent files and context profiles, OpenCode 2.3's model catalog
+repository's config, transport routes, registered agents and context profiles, OpenCode 2.3's model catalog
 (the v2 feed, snapshot-cached, with the legacy v1 file only as a warned fallback), the
 subscriptions registry and the usage database, and says for each piece of the recipe
 (docs/subscription-providers.md) whether it is in place. `--live` also reads OpenCode's public
@@ -26,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 
+import agent_catalog  # noqa: E402 — the one config/agents.toml reader for registered agent models
 import oc_common  # noqa: E402
 import transport_routes as tr  # noqa: E402
 
@@ -59,13 +60,21 @@ def _live_providers() -> list[str]:
 
 
 def _agents(provider: str, folder: Path | None = None) -> list[tuple[str, str]]:
-    """(agent name, model id) for every agent file whose model line names this provider."""
-    found = []
-    for path in sorted((folder or REPO / "agents/agent").glob("*.md")):
-        match = re.search(r"^model:\s*(\S+)", path.read_text(encoding="utf-8"), re.M)
-        if match and match.group(1).startswith(provider + "/"):
-            found.append((path.stem, match.group(1)[len(provider) + 1:].split("#", 1)[0]))
-    return found
+    """(agent name, model id) for every registered agent, or a temp fixture folder's Markdown files, whose model
+    names this provider."""
+    if folder is not None:
+        found = []
+        for path in sorted(folder.glob("*.md")):
+            text = path.read_text(encoding="utf-8")
+            front = text.split("\n---", 1)[0] if text.startswith("---") else text
+            model = next((line.partition(":")[2].strip().strip("'\"") for line in front.splitlines()
+                          if line.startswith("model:")), None)
+            if model and model.startswith(provider + "/"):
+                found.append((path.stem, model[len(provider) + 1:].split("#", 1)[0]))
+        return found
+    return [(spec.name, spec.model.split("/", 1)[1] + (f"#{spec.effort}" if spec.effort else ""))
+            for spec in agent_catalog.load_catalog().values()
+            if spec.model and spec.model.startswith(provider + "/")]
 
 
 def _readers(provider: str) -> list[str]:
@@ -117,9 +126,9 @@ def _usage_rows(provider: str, db: Path) -> tuple[int, int] | None:
 
 # @beacon[
 #   id=oc-provider-check@check_provider,
-#   slice_labels=opc-basic,opc-provider-billing,opc-proxy-plugins,
+#   slice_labels=opc-basic,opc-agents-prompts,opc-provider-billing,opc-proxy-plugins,
 #   kind=ast,
-#   comment=One row per OpenCode provider recipe piece including config/opencode.json settings, transport routes and the direct-on-purpose map from config/transport_routes.json, agent files, context profiles from config/context_profiles.json with distinct Conductor primary and worker targets, subscriptions, and usage rows; reads the OpenCode 2.3 v2 model catalog, checks config/route parity on a real run, and stays file-only without --live.,
+#   comment=One row per OpenCode provider recipe piece including config/opencode.json settings, transport routes and the direct-on-purpose map from config/transport_routes.json, agent_catalog registered models grouped without their effort suffix, context profiles from config/context_profiles.json with distinct Conductor primary and worker targets, subscriptions, and usage rows; reads the OpenCode 2.3 v2 model catalog, checks config/route parity on a real run, reports legacy or live-integration fallbacks, and stays file-only without --live.,
 # ]
 def check_provider(provider: str, *, config: dict | None = None, catalog: dict | None = None,
                    routes: dict | None = None, agents: list | None = None, profiles: list | None = None,
@@ -202,12 +211,12 @@ def check_provider(provider: str, *, config: dict | None = None, catalog: dict |
 
     agents = agents if agents is not None else _agents(provider)
     if not agents:
-        add("warn", "agents", f"no agent file in agents/agent/ uses {provider}/…")
+        add("warn", "agents", f"no registered agent in config/agents.toml uses {provider}/…")
     else:
         add("ok", "agents", ", ".join(name for name, _ in agents))
     by_model: dict[str, list[str]] = {}
     for name, model in agents:
-        by_model.setdefault(model, []).append(name)
+        by_model.setdefault(model.partition("#")[0], []).append(name)
     catalog_models = source.get("models") or {}
     config_models = (entry or {}).get("models") or {}
     profiles = profiles if profiles is not None else oc_common.context_profiles()
@@ -277,7 +286,7 @@ def check_live(provider: str) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh provider_check", description=__doc__.split("\n\n")[0])
     parser.add_argument("provider", nargs="?", help="an OpenCode provider id, e.g. opencode-go")
-    parser.add_argument("--all", action="store_true", help="every provider in config/opencode.json or an agent file")
+    parser.add_argument("--all", action="store_true", help="every provider in config/opencode.json or a registered agent")
     parser.add_argument("--live", action="store_true", help="also read OpenCode's integration list and the proxy status")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -286,10 +295,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.all:
         config = json.loads((REPO / "config/opencode.json").read_text(encoding="utf-8"))
         names = set(config.get("providers") or {})
-        for path in (REPO / "agents/agent").glob("*.md"):
-            match = re.search(r"^model:\s*([^/\s]+)/", path.read_text(encoding="utf-8"), re.M)
-            if match:
-                names.add(match.group(1))
+        for spec in agent_catalog.load_catalog().values():
+            if spec.model and "/" in spec.model:
+                names.add(spec.model.split("/", 1)[0])
         providers = sorted(names)
     else:
         providers = [args.provider]

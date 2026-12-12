@@ -13,6 +13,7 @@ from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 import native_surface
+import model_catalog
 
 
 def digest(raw):
@@ -1118,9 +1119,9 @@ def clock(now):
 
 # @beacon[
 #   id=opc@agy_context_report,
-#   slice_labels=opc-claude-seats,opc-neon-host,
+#   slice_labels=opc-claude-seats,opc-neon-host,opc-agents-prompts,
 #   kind=ast,
-#   comment=Read the newest completed current-generation invocation by kept-order reverse scan to qualify context occupancy; keep reported window, measured planning reference, advisory target, source age and delivery evidence separate without a launch or Send cutoff.,
+#   comment=Read the newest completed current-generation invocation by kept-order reverse scan to qualify context occupancy; reads native_context_reference launch provenance with model_catalog defaults for missing or invalid counts and fractions, and keeps reported window, measured planning reference, advisory target, source age and delivery evidence separate without a launch or Send cutoff.,
 # ]
 def context_report(store, record, delivery, *, now=None):
     """The bound tool and operator share one qualified report and the actual advisory preparation target."""
@@ -1138,14 +1139,24 @@ def context_report(store, record, delivery, *, now=None):
         reference_config = {}
     if not isinstance(reference_config, dict):
         reference_config = {}
-    reference = reference_config.get('planning_reference', 498303)
-    edge = reference_config.get('first_checkpoint', 544628)
-    reference_source = reference_config.get('source', '[ap:DDJT7J] section 4')
-    target = record.get('context_target') or reference_config.get('preparation_fraction', .90)
+    reference_model = record.get('model') or 'gemini-4-neon'
+    if reference_model not in model_catalog.antigravity_models():
+        reference_model = 'gemini-4-neon'  # Legacy records may carry an unlisted model string.
+    default_ref = model_catalog.neon_context_reference(reference_model)
+    reference = reference_config.get('planning_reference', default_ref['planning_reference'])
+    edge = reference_config.get('first_checkpoint', default_ref['first_checkpoint'])
+    reference_source = reference_config.get('source', default_ref['source'])
+    target = record.get('context_target') or reference_config.get('preparation_fraction', default_ref['preparation_fraction'])
+    strong_landing = reference_config.get('strong_landing_fraction', default_ref['strong_landing_fraction'])
     if not positive_count(reference, zero=False):
-        reference = 498303
+        reference = default_ref['planning_reference']
+    if not positive_count(edge, zero=False):
+        edge = default_ref['first_checkpoint']
     if type(target) not in (int, float) or not math.isfinite(target) or not 0 < target <= 1:
-        target = .90
+        target = default_ref['preparation_fraction']
+    if (type(strong_landing) not in (int, float) or not math.isfinite(strong_landing)
+            or not 0 < strong_landing <= 1):
+        strong_landing = default_ref['strong_landing_fraction']
     reason = None
     if record.get('owner') not in ('owned',):
         reason = 'native input ownership is not currently verified'
@@ -1186,14 +1197,14 @@ def context_report(store, record, delivery, *, now=None):
         'reported_window': window, 'reported_window_source': record.get('reported_window_cursor'),
         'reported_window_room': window - occupancy if window is not None and occupancy is not None else None,
         'planning_reference': {'tokens': reference, 'model': 'gemini-4-neon-xhigh',
-                               'clean_recall': 498303, 'first_checkpoint': edge,
+                               'clean_recall': reference, 'first_checkpoint': edge,
                                'source': reference_source, 'scope': 'measured planning evidence, not a capacity promise'},
         'advisory': {'target_fraction': target, 'target_tokens': int(reference * target),
-                      'preparation_fraction': target, 'strong_landing_fraction': .95,
+                      'preparation_fraction': target, 'strong_landing_fraction': strong_landing,
                      'basis': 'measured planning reference, not the reported native window',
                      'fraction_used': occupancy / reference if occupancy is not None else None,
                      'advice': 'Unknown until a qualified invocation is available' if occupancy is None else
-                     'Finish the current piece and land; strong landing concern' if occupancy >= reference * .95 else
+                     'Finish the current piece and land; strong landing concern' if occupancy >= reference * strong_landing else
                      'Prepare to land after the piece in hand' if occupancy >= reference * target else
                      'Room remains against the advisory planning reference',
                      'enforcement': 'advisory only; no launch or Send refusal'},

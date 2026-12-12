@@ -1,0 +1,1 @@
+Read it first, in full, through mcp_workflowy_node with verb read and params {'node_handle': '[ap:SOCKET]'}. The runtime overlay describes the equivalent lazy MCP route. If Workflowy is unavailable, report that fact in one line and stop; never substitute another source.

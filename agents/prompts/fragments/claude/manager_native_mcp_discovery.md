@@ -1,0 +1,1 @@
+(A native session can come up without its Workflowy MCP tools or discovery: report the missing native connection in one line and stop — never substitute an OpenCode MCP receipt or fabricate a tool result.)

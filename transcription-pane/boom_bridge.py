@@ -19,7 +19,7 @@ child that dies before admitting its row leaves one bounded, short-lived pre-cla
 plain 502. `list` keeps its `oc.sh view --json` child, now
 gated; the read-only `cast` mode answers one program's permitted question-boom cast, computed fresh per request from
 the CLI's own registry and Dan's standing model rulings — never a browser-supplied model: every registered quick agent
-that is neither GPT-6.2 ([ap:TP7NN2], through gpt62_launch_guard.gpt61_twin) nor retired (its own description markers),
+that is neither GPT-6.2 ([ap:TP7NN2], through gpt62_launch_guard.gpt61_twin) nor carrying a non-active catalog status,
 with its provider/model, thinking level and non-Chinese flag (Chinese-provider entries left out for a company-facing
 program), plus each role's environment-aware resolved default and whether it may run. Every choice and every resolved
 default passes the same permitted-agent predicate before any child starts; a forbidden or retired one is refused in
@@ -43,6 +43,7 @@ import threading
 import time
 
 import pane_room  # its import puts scripts/ on sys.path, before the engine imports below
+import agent_catalog  # the one config/agents.toml reader for registered agent identity and status
 from app_room_hub import HubUnavailableError
 from engine.prog.boom import Boom, BoomAnswerError, BoomNotMigrated
 from engine.store import Store, StoreError
@@ -108,20 +109,9 @@ def _touch_bg(db_path, program_uuid, account_key, at, clock):
         pass
 
 
-def _description_pointer(path):
-    """The agent file's `description:` front-matter value, quotes stripped, or None. Those markers are the only
-    machine-readable record of retirement: `[NOT FOR USE …` (Dan's GPT-6.2 ruling) or `retired: …` (the file's
-    own replacement pointer)."""
-    try:
-        text = path.read_text(encoding='utf-8')[:2000]
-    except OSError:
-        return None
-    match = re.search(r'^description:\s*(.+)$', text, re.M)
-    return match[1].strip().strip('"\'').strip() if match else None
-
-
 def _agent_spec(agent):
-    """(provider/model, level) for a host-only native alias or an agent file; never requires a .md file for native."""
+    """(provider/model, level) for a host-only native alias or a catalog-registered agent; never requires a .md file
+    for native."""
     import oc_backend
     import oc_seat as seat
     native = oc_backend.native_quick_worker(agent)
@@ -138,13 +128,19 @@ def _env_agent(role):
     return value if value and _registered_quick(value) else None
 
 
-def _cast_problem(agent, *, chinese_ok):
+# @beacon[
+#   id=boom-bridge@_cast_problem,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Checks quick-agent eligibility for Boom questions via _registered_quick, gpt62_launch_guard.gpt61_twin, non-Chinese checks, and agent_catalog.is_permitted_status with its catalog status_reason — never Markdown description markers.,
+# ]
+def _cast_problem(agent, *, chinese_ok=False):
     """Why this registered quick agent may not run in the question boom, or None when it may. Only Dan's standing
     model rulings refuse anything: GPT-6.2 for every role ([ap:TP7NN2], named by gpt62_launch_guard.gpt61_twin —
-    the guard's own function, never a re-derived pattern), retired agent files (their own description markers),
-    and — on a company-facing program — a Chinese-provider model. Nothing else is filtered and there is no second
-    approval list; one predicate serves the offered entries, host-only native aliases, and explicit overrides alike."""
-    import oc_seat as seat
+    the guard's own function, never a re-derived pattern), a non-active catalog status (config/agents.toml's own
+    status and status_reason), and — on a company-facing program — a Chinese-provider model. Nothing else is
+    filtered and there is no second approval list; one predicate serves the offered entries, host-only native
+    aliases, and explicit overrides alike."""
     from gpt62_launch_guard import gpt61_twin
     from oc_view_research import _registered_quick, non_chinese_agent
     if not _registered_quick(agent):
@@ -157,12 +153,11 @@ def _cast_problem(agent, *, chinese_ok):
     if twin is not None:
         return (f"{agent} runs GPT-6.2 ({model}): Dan's ruling [ap:TP7NN2] is “We're not going to be using GPT-6.2 "
                 f'under any circumstances, for any role, period.” Use its permitted twin {twin}.')
-    described = _description_pointer(seat.REPO / 'agents' / 'agent' / f'{agent}.md')
-    if described:
-        if described.startswith('[NOT FOR USE'):
-            return f'{agent} is marked not for use in its agent file: {described[:200]}'
-        if described.startswith('retired:'):
-            return f'{agent} is retired — its agent file says: {described.split(". ", 1)[0]}.'
+    permitted, reason = agent_catalog.is_permitted_status(agent)
+    if not permitted:
+        spec = agent_catalog.get_agent(agent)
+        state = 'retired' if spec is not None and spec.status == 'retired' else 'not for use'
+        return f'{agent} is {state}: {spec.status_reason if spec is not None else reason}'
     if not chinese_ok and not non_chinese_agent(agent):
         return (f'{agent} runs a Chinese-provider model ({model}); a company-facing program never runs one '
                 '(the no-Chinese rule).')
@@ -603,15 +598,14 @@ class BoomBridge:
     # ------------------------------------------------------------------ the cast (no child, ever)
 
     def _cast(self, handle):
-        """One program's permitted question-boom cast, computed fresh per request in its worker thread: file-backed
-        and host-only native quick aliases read through the same predicates that guard a start, plus each role's
-        environment override, the crunch file's first seat or built-in default without running live posture or
-        Workflowy (actual ladder selection belongs to the run owner)."""
+        """One program's permitted question-boom cast, computed fresh per request in its worker thread:
+        catalog-registered and host-only native quick aliases read through the same predicates that guard a start,
+        plus each role's environment override, the crunch file's first seat or built-in default without running live
+        posture or Workflowy (actual ladder selection belongs to the run owner)."""
         import oc_backend
-        import oc_seat as seat
         from oc_view_research import BOOM_ROLES, _registered_quick, company_facing, crunch_first, non_chinese_agent
         company = company_facing(None, handle)
-        candidates = [path.stem for path in sorted((seat.REPO / 'agents' / 'agent').glob('quick-*.md'))]
+        candidates = [spec.name for spec in agent_catalog.load_catalog().values() if spec.name.startswith('quick-')]
         for agent in sorted(oc_backend.native_quick_workers()):
             if agent not in candidates:
                 candidates.append(agent)

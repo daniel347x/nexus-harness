@@ -101,6 +101,13 @@ to `generation-N/context_mcp.py`**. The latter is a deployed copy, not another s
 An existing frontend's copied adapter and running MCP process keep their old code across
 warm host adoption; a new launch, fork or attachment snapshots the activated adapter.
 
+The prompt it snapshots is composed by `prompt_composer` (`agy_quick_worker`,
+`agy_conductor` or `agy_manager`) through `config/prompt_slots.toml` and
+`agents/prompts/**`. `config/agents.toml` owns the two Antigravity entries in the
+146-agent catalog; `config/models.json` owns their model capabilities and the
+context report's missing-reference defaults via `model_catalog.neon_context_reference()`.
+See [opc-agents-prompts.md](opc-agents-prompts.md).
+
 `build_launch` passes the private execution, generation and binding in the environment,
 built from `service_env.child_environment` (every runtime's inventory names dropped, then the
 seven Google key names), the Workflowy HTTP MCP server and the local context MCP command. It

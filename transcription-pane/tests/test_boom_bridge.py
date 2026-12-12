@@ -18,12 +18,13 @@ import tempfile
 import threading
 import time
 from http.server import ThreadingHTTPServer
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import boom_bridge  # noqa: E402
+import agent_catalog  # noqa: E402
 import server  # noqa: E402
 import oc_view_cache  # noqa: E402
 from engine.store import FILE_NAME, Store  # noqa: E402
@@ -1372,15 +1373,54 @@ AGENTS = {
 }
 
 
+FIXTURE_STATUS = {
+    # The retired alias and the GPT-6.2 entries carry the catalog's own status and its reason, never a description marker.
+    'quick-glm53-flashx': ('retired', 'retired: use quick-glm53-openrouter-flashx. Kept so existing prompts that name '
+                                      'this alias still launch.'),
+    'quick-sol62-xhigh': ('not_for_use', 'GPT-6.2 launch ruling [ap:TP7NN2]'),
+    'quick-sol62-fast-high': ('not_for_use', 'GPT-6.2 launch ruling [ap:TP7NN2]'),
+    'quick-astra62-high': ('not_for_use', 'GPT-6.2 launch ruling [ap:TP7NN2]'),
+}
+
+
+def fixture_spec(name, description, model):
+    """One catalog AgentSpec in the shape config/agents.toml yields: the bare model, the effort split out."""
+    base, _, effort = model.partition('#')
+    backend = ('antigravity' if base.startswith('antigravity/')
+               else 'claude-code' if base.startswith('anthropic/') else 'opencode')
+    status, status_reason = FIXTURE_STATUS.get(name, ('active', None))
+    return agent_catalog.AgentSpec(
+        name=name, mode='subagent', backend=backend, install_in_opencode=backend == 'opencode', model=base,
+        effort=effort or None, model_ref=model, family=None, permission_profile='worker',
+        body_template='quick_worker', status=status, status_reason=status_reason, twin_agent=None,
+        launch_modes=(), description=description.strip("'\""))
+
+
 def fake_agents(monkeypatch, tmp_path):
-    """Point the CLI's own registry functions (oc_seat.REPO and everything that reads it) at a fake agents folder."""
-    root = tmp_path / 'agents' / 'agent'
-    root.mkdir(parents=True)
-    template = '---\ndescription: {description}\nmode: subagent\nmodel: {model}\npermissions: []\n---\n\nBody.\n'
-    for name, (description, model) in AGENTS.items():
-        (root / f'{name}.md').write_text(template.format(description=description, model=model), encoding='utf-8')
-    monkeypatch.setattr('oc_seat.REPO', tmp_path)
-    return root
+    """Point every catalog reader at an explicit AgentSpec fixture instead of config/agents.toml."""
+    specs = {name: fixture_spec(name, description, model) for name, (description, model) in AGENTS.items()}
+    for name, entry in agent_catalog.native_quick_workers_projection().items():
+        model = f"{entry['backend']}/{entry['model']}"
+        specs[name] = agent_catalog.AgentSpec(
+            name=name, mode='subagent', backend=entry['backend'], install_in_opencode=False, model=model,
+            effort=entry['effort'], model_ref=f"{model}#{entry['effort']}", family=entry.get('family'),
+            permission_profile='worker', body_template='quick_worker', status='active', status_reason=None,
+            twin_agent=None, launch_modes=tuple(entry.get('launch') or ()),
+            description=f'{name}, the host-only native quick worker')
+    catalog = MappingProxyType(specs)
+    monkeypatch.setattr(agent_catalog, 'load_catalog', lambda: catalog)
+    monkeypatch.setattr(agent_catalog, 'get_agent', lambda name: catalog.get(name))
+
+    def permitted(name):
+        spec = catalog.get(name)
+        if spec is None:
+            return False, f'unknown agent {name!r}'
+        if spec.status == 'active':
+            return True, None
+        return False, spec.status_reason or spec.status
+
+    monkeypatch.setattr(agent_catalog, 'is_permitted_status', permitted)
+    return catalog
 
 
 def clean_cast_env(monkeypatch):
@@ -1544,24 +1584,18 @@ def test_history_modes_reject_cast_fields(mode, extra):
     assert caught.value.code == 400 and runner.calls == []
 
 
-def test_the_real_agent_folder_offers_no_gpt62_or_retired_file_and_the_twins_are_there():
-    # Against the real agents/agent folder at this pin: every installed 6.2 file and every retired or
-    # not-for-use file is left out, and the permitted twins are offered. No child, no environment, no launch.
-    import oc_seat as seat
+def test_the_real_catalog_offers_no_gpt62_or_retired_agent_and_the_twins_are_there():
+    # Against the real config/agents.toml at this pin: every GPT-6.2 agent and every retired or not-for-use
+    # catalog entry is left out, and the permitted twins are offered. No child, no environment, no launch.
     from gpt62_launch_guard import gpt61_twin
     payload = boom_bridge.BoomBridge(runner=loud_runner(), clock=Clock()).answer(body('cast'))[1]
     agents = {row['agent'] for row in payload['entries']}
     assert isinstance(payload['defaults']['answerer']['runnable'], bool)
-    for path in (boom_bridge.REPO / 'agents' / 'agent').glob('*.md'):
-        if not re.fullmatch(r'quick-[a-zA-Z0-9-]+', path.stem):
+    for name, spec in agent_catalog.load_catalog().items():
+        if not re.fullmatch(r'quick-[a-zA-Z0-9-]+', name):
             continue
-        try:
-            model = seat.agent_model(path.stem)
-        except SystemExit:
-            continue
-        described = boom_bridge._description_pointer(path) or ''
-        if gpt61_twin(model) is not None or described.startswith(('[NOT FOR USE', 'retired:')):
-            assert path.stem not in agents, path.stem
+        if spec.status != 'active' or not spec.model or gpt61_twin(spec.model) is not None:
+            assert name not in agents, name
     assert {'quick-sol61-xhigh', 'quick-sol61-fast-high', 'quick-astra-high',
             'quick-glm53-openrouter-flashx'} <= agents
 
@@ -1583,14 +1617,15 @@ def test_the_route_answers_cast_and_refuses_its_bad_bodies(pane, monkeypatch, tm
 def test_host_only_neon_is_offered_validated_and_permitted_for_company_facing(monkeypatch, tmp_path):
     fake_agents(monkeypatch, tmp_path)
     clean_cast_env(monkeypatch)
-    # Cast lists host-only quick-neon-xhigh (no .md file) without SystemExit, including on company-facing Sample Swarm.
+    # Cast lists host-only quick-neon-xhigh (an Antigravity catalog alias with no OpenCode install) without
+    # SystemExit, including on company-facing Sample Swarm.
     for handle, company in ((P, False), ('[ap:SWSMP1]', True)):
         payload = bridge(loud_runner()).answer(body('cast', handle=handle))[1]
         by_agent = {row['agent']: row for row in payload['entries']}
         assert by_agent['quick-neon-xhigh'] == {
             'agent': 'quick-neon-xhigh', 'model': 'antigravity/gemini-4-neon', 'level': 'xhigh', 'nonChinese': True}
         assert payload['companyFacing'] is company
-    # Environment override pointing at host-only quick-neon-xhigh is runnable without an agent .md file.
+    # Environment override pointing at host-only quick-neon-xhigh is runnable without an OpenCode agent file.
     monkeypatch.setenv('OC_VIEW_RESEARCH_AGENT', 'quick-neon-xhigh')
     payload = bridge(loud_runner()).answer(body('cast', handle='[ap:SWSMP1]'))[1]
     assert payload['defaults']['gatherer'] == {

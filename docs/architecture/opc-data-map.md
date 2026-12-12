@@ -620,6 +620,14 @@ RSS sampler used by `delete_guard`/`backup.decisions`, `backup.vault` and `oc_ce
 `engine.*`, `Room` or `Mail`, so WSL backup capture/restore and the delete guards stay usable
 with `oc-engine.service` stopped; they read raw files and the OS, never the rows above.
 
+**Configuration stores.** Model, agent and prompt definitions are repository configuration
+truth, not runtime state: `config/models.json` (read by `scripts/model_catalog.py`,
+`plugins/companion-schema.ts` and `scripts/agent_catalog.py`), `config/agents.toml` (146
+agents, read by `scripts/agent_catalog.py`), and `config/prompt_slots.toml` with
+`agents/prompts/**` (read by `scripts/prompt_composer.py`). No per-runtime copy is
+authoritative; the browser reads the model descriptors through `GET /api/app/metadata`
+under `models`. See [opc-agents-prompts.md](opc-agents-prompts.md).
+
 ## 5. What the slices select
 
 - **`opc-data-map` (26 entry points):** `engine.store.Store`, `Meta.step`, `engine.seats.tenures.bind`,

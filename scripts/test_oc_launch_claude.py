@@ -805,7 +805,7 @@ def test_two_reservations_or_an_unreadable_binding_refuse(env):
 
 # ------------------------------------------------------------------------------------ before anything is written
 
-def test_dry_run_and_the_admission_checks_write_nothing(env, monkeypatch):
+def test_dry_run_and_the_admission_checks_write_nothing(env, monkeypatch, tmp_path):
     code, out = launch(dry_run=True)
     assert code == 0 and "DRY RUN" in out and not env.wf.edits and not env.host.records
     assert "backend: CLAUDE CODE on Max" in out and "conductor composer" in out and '"kind": "conductor"' in out
@@ -817,11 +817,16 @@ def test_dry_run_and_the_admission_checks_write_nothing(env, monkeypatch):
     assert code == oc_backend.EXIT_QUOTA and not env.wf.edits
     code, out = launch(dry_run=True)                                                    # a dry run reports it instead
     assert code == 0 and "a real launch would refuse now" in out
-    # Doctrine drift (finding #2) never refuses: the dry run goes ahead, and the label would carry the skipped override.
-    monkeypatch.setattr(sp, "CONDUCTOR_OVERRIDES", (("x", "no such doctrine text", "y"),))
+    # Doctrine drift (finding #2) never refuses: the dry run goes ahead, and the label carries the planted slot faults.
+    drifted_agent = tmp_path / "conductor.md"
+    drifted_agent.write_text("---\ndescription: test\n---\nReworded body with no matching anchors.\n",
+                             encoding="utf-8")
+    real_compose = sp.compose_conductor_prompt
+    monkeypatch.setattr(sp, "compose_conductor_prompt", lambda **kw: real_compose(agent_source=drifted_agent, **kw))
     env.host.records.pop(eid_of(8))
     code, out = launch(dry_run=True)
-    assert code == 0 and "DRY RUN" in out and '"prompt_drift": "conductor:x"' in out and not env.wf.edits
+    assert code == 0 and "DRY RUN" in out and not env.wf.edits
+    assert '"prompt_drift": "slot_missing:native_context, slot_missing:native_conductor_wait"' in out
 
 
 def test_a_claude_conductor_launches_while_opencode_is_down_unless_an_opencode_row_may_still_run(env, monkeypatch):

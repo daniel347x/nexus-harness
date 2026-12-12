@@ -79,7 +79,8 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
   const pendingTimers = [];
   const el = id => {
     if (!elements.has(id)) elements.set(id, {
-      value: '', textContent: '', innerHTML: '', selectionStart: 0, selectionEnd: 0, style: {}, options: [], dataset:{},
+      value: '', textContent: '', innerHTML: '', selectionStart: 0, selectionEnd: 0,
+      style: { setProperty() {}, removeProperty() {} }, options: [], dataset:{},
       get ownerDocument() { return ctx.document; },
       replaceChildren(...children) { this.children=children; this.options=children; this.value=children[0]?.value || ''; },
       focus() {}, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; },
@@ -118,7 +119,11 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
       return provider === 'anthropic' ? streamResponse(messageEvents(response)) : { ok: true, json: async () => response };
     },
   };
+  ctx.window = ctx;
   vm.createContext(ctx);
+  const models = JSON.parse(fs.readFileSync(path.join(__dirname, '../../config/models.json'), 'utf8'));
+  // Inherit a ready same-origin descriptor so this offline page has no boot fetch or timer.
+  ctx.parent = { opcModelDescriptors: { state: { status: 'ready', models } } };
   vm.runInContext(defaults + '\n' + core + '\n' + settings + (contextService ? '\n' + contextService : ''), ctx);
   vm.runInContext(browserStorage, ctx);
   vm.runInContext(ocManager, ctx);

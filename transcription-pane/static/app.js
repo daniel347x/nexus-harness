@@ -58,9 +58,24 @@ const K = {
   tokensPane: 'pane_tokens_pane_v1', // 📊 Tokens' own toggle: 'shown' docks the band, else hidden (View's rule)
   tokensSplit: 'pane_tokens_split_v1', // the docked Tokens band's height, percent of the window
 };
-// The one provider/model table lives in refine-settings.js (opcRefineResolver.PROVIDERS);
-// this page keeps only the reference, so no second default table exists here.
-const PROVIDERS = opcRefineResolver.PROVIDERS;
+// The one provider/model table lives in refine-settings.js (opcRefineResolver.PROVIDERS), read live at
+// every use: until the model catalog settles the resolver answers {} and the label falls back to the
+// provider id itself, so this page keeps no parse-time snapshot and no second default table.
+function providerLabel(p) { return opcRefineResolver.PROVIDERS?.[p]?.label || p || 'provider'; }
+function paintModelCatalogHint(host) {
+  const descriptor = globalThis.opcModelDescriptors?.state;
+  if (!host?.querySelector || !host.append || !host.ownerDocument?.createElement) return;
+  let hint = host.querySelector('.model-catalog-status');
+  if (descriptor?.status === 'ready') { hint?.remove(); return; }
+  if (!hint) { hint = host.ownerDocument.createElement('span'); hint.className = 'model-catalog-status dim'; host.append(hint); }
+  hint.textContent = descriptor?.status === 'loading' ? ' Loading model catalog…'
+    : ' Model catalog unavailable (' + (descriptor?.error || '/api/app/metadata') + ') · saved selections remain usable. ';
+  if (descriptor?.status !== 'loading') {
+    const button = host.ownerDocument.createElement('button'); button.type = 'button'; button.textContent = 'Retry';
+    button.onclick = event => { event?.stopPropagation?.(); void globalThis.opcModelDescriptors.retry(); };
+    hint.append(button);
+  }
+}
 const RECOVERY_LIMIT = 2 * 1024 * 1024; // serialized UTF-16 bytes; browser quota is shared with settings/draft
 const RECOVERY_COUNT = 10;
 // Selection Refine sends the rest of the edit box whole: each side (draft before / after the selection)
@@ -1548,11 +1563,22 @@ function getOutputTokens(p = getProvider(), model = getModel(p)) {
 function renderOutputSettings() {
   const p = getProvider(), model = getModel(p), policy = refineOutputPolicy(p, model);
   const resolved = opcRefineResolver.outputTokensFor(settingsStorage, p, model);
-  $('output-tokens').max = String(policy.maxTokens);
-  $('output-tokens').value = ls.get(K.outputTokens, String(policy.defaultTokens));
-  $('output-note').textContent = (ls.get(K.outputTokens) === null ? 'Model default: ' : 'Explicit override (preserved): ')
-    + 'default ' + policy.defaultTokens + ', allowed up to ' + policy.maxTokens + ' tokens. Thinking may share this cap; fixed Claude thinking is added separately. Actual generated tokens cost money; incomplete output never replaces input.'
+  const el = $('output-tokens'), saved = ls.get(K.outputTokens);
+  if (policy) {
+    el.max = String(policy.maxTokens);
+    el.value = saved === null ? String(policy.defaultTokens) : saved;
+    $('output-note').textContent = (saved === null ? 'Model default: ' : 'Explicit override (preserved): ')
+      + 'default ' + policy.defaultTokens + ', allowed up to ' + policy.maxTokens + ' tokens. Thinking may share this cap; fixed Claude thinking is added separately. Actual generated tokens cost money; incomplete output never replaces input.'
+      + (resolved.invalid ? ' ⚠ ' + resolved.invalid : '');
+    return;
+  }
+  // No catalog: no invented cap and no upper clamp. The field stays freely editable; a typed whole number
+  // of 1024 or more is saved verbatim and reaches the provider unchanged once the catalog answers again.
+  if (typeof el.removeAttribute === 'function') el.removeAttribute('max');
+  el.value = saved === null ? '' : saved;
+  $('output-note').textContent = 'No catalog default or ceiling is known: a saved whole number of 1024 or more is used unchanged, including while the catalog is unavailable.'
     + (resolved.invalid ? ' ⚠ ' + resolved.invalid : '');
+  paintModelCatalogHint($('output-note'));
 }
 function thinkClampFor(model, level) {
   return opcRefineCore.thinkClampFor(model, level);
@@ -1599,7 +1625,7 @@ function refineRequest(full, a, b, usingSel, ctx, doubt = '') {
 function ensureKey(p) {
   let key = ls.get(K.key[p]);
   if (!key) {
-    key = (prompt('Enter your ' + PROVIDERS[p].label + ' API key (stored in this browser only):') || '').trim();
+    key = (prompt('Enter your ' + providerLabel(p) + ' API key (stored in this browser only):') || '').trim();
     if (key) ls.set(K.key[p], key);
   }
   return key || null;
@@ -1691,11 +1717,15 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing desktop per-draft Refine job and apply-or-park sequence, bound to its starting Manager. Optional forDraft names a captured dictated draft and exact region as the phone seam does; its Scribe doubt alone reaches refineRequest and its echoed markers alone are removed. Without that argument requests and behavior are unchanged. Existing exact-passage matching composition caret Undo deadlines target checks RA&S and the no-drafts fallback retain their owners. Dictated regions use the same jobs and recovery and schedule the existing structure lane.,
+//   comment=Desktop per-draft Refine waits for the shared model descriptor before resolving saved or catalog settings, then keeps the existing Manager-bound apply-or-park sequence. Optional forDraft names a captured dictated draft and exact region; only its Scribe doubt and echoed markers are processed. Exact-passage matching composition caret Undo deadlines target checks RA&S and the no-drafts fallback retain their owners. Dictated regions use the same jobs recovery and structure lane; missing metadata never blocks unrelated controls.,
 // ]
 async function refine(mode, passage, chainFocus, forDraft = null) {
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
   const chained = mode === 'send', unsent = chained ? ' · Refine & Send: nothing sent' : '';
+  if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return 'cancelled'; }
+  // The catalog's own answer decides this Refine's model and output policy: a click waits for it rather than
+  // reading an unhydrated resolver. A second click meanwhile still reads as Cancel, never as a second job.
+  await globalThis.opcModelDescriptors?.ready?.();
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return 'cancelled'; }
   if (state.sending) return status('a Send is running', 'err');
   if (state.backend === 'claude' && (state.targetValidationAbort || state.pendingTarget) && ls.get(K.nativeNoContext,'false') !== 'true') return status('Connecting to the selected Manager · original retained','info');
@@ -1711,6 +1741,7 @@ async function refine(mode, passage, chainFocus, forDraft = null) {
   if (!full.trim()) return status('nothing to refine' + unsent, 'err');
   if (!target.trim()) return status((sinceBreak ? 'nothing after the last break line (---, ... or …)' : 'the selection is empty') + unsent, 'err');
   const p = getProvider(), model = getModel(p);
+  if (!model) return status('Refine unavailable: no model is saved for ' + providerLabel(p) + ' and the model catalog (/api/app/metadata) has not answered · Retry the catalog in Refine settings, or type a model there; text kept' + unsent, 'err');
   const apiKey = ensureKey(p);
   if (!apiKey) return;
   if (!retainOriginal(full, 'Refine')) return;
@@ -1751,8 +1782,8 @@ async function refine(mode, passage, chainFocus, forDraft = null) {
     // The one invalid-value policy stated in the outcome: substitutions the resolver made
     // (settings lines only, away from the focus/apply witnesses of this function).
     const substitutions = opcRefineResolver.substitutionNote(refineResolved());
-    status(who() + '✨ refining ' + (sinceBreak ? 'after the last break line (---, ... or …)' : usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
-      + ' · output cap ' + getOutputTokens(p, model) + ' tokens (thinking may share it)'
+    status(who() + '✨ refining ' + (sinceBreak ? 'after the last break line (---, ... or …)' : usingSel ? 'selection' : 'everything') + ' via ' + providerLabel(p) + ' · ' + model
+      + ' · output cap ' + (getOutputTokens(p, model) ?? 'provider default') + ' tokens (thinking may share it)'
       + (usingSel ? ' · chat history ' + kb(utf8len(history)) + ' · draft before ' + kb(utf8len(draftBefore)) + ' · after ' + kb(utf8len(draftAfter))
         + (frozen.noContext ? ' · conversation context omitted by explicit choice' : '') :
         (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context'))
@@ -1889,7 +1920,9 @@ function structureBusy(id) {
   return mainDictation?.busy(id) || jobs.has(id) || (!drafts && !!state.refineAbort) || !!state.sending || replySends.has(id) || drafts?.get(id)?.mark === 'sending';
 }
 async function structureRequest(id, text, signal) {
+  await globalThis.opcModelDescriptors?.ready?.();
   const p = getProvider(), model = getModel(p), apiKey = ls.get(K.key[p]) || '';
+  if (!model) throw new Error('Structure pass unavailable: no model is saved and the model catalog (/api/app/metadata) has not answered · Retry the catalog in Refine settings');
   if (!apiKey) throw new Error('no Refine key in this browser');
   const frozen = freezeRefineTarget(id, true);
   // A failed context read still runs the pass without it, as before; a dead Manager handle also starts recovery.
@@ -1982,7 +2015,7 @@ async function showRefineView() {
     usingSelection: usingSel, draftBefore: request.draftBefore, draftAfter: request.draftAfter,
     // A required context that could not be read blocks Refine, so there is no prompt to show.
     request: state.backend === 'claude' && !ctx && !noContext ? null : request, promptNote: missing,
-    promptDetail: PROVIDERS[p].label + ' · ' + getModel(p) + ' · thinking ' + getThink() + (target.trim() ? '' : ' · nothing to refine yet')
+    promptDetail: providerLabel(p) + ' · ' + getModel(p) + ' · thinking ' + getThink() + (target.trim() ? '' : ' · nothing to refine yet')
       + (() => { const note = opcRefineResolver.substitutionNote(refineResolved()); return note ? ' · ' + note : ''; })(),
   }, { historyId: 'ctx-pre', onMode: (mode) => { state.refineViewMode = mode; } });
 }
@@ -2413,32 +2446,54 @@ async function openNewManager(here = false) {
     } else if (form.dataset && !form.dataset.managerSession && typeof d.managerSession === 'string') {
       form.dataset.managerSession = d.managerSession;
     }
-    const agy = nm('manager-new-runtime')?.value === 'antigravity';
-    const defModel = agy ? (d.antigravity?.model || 'gemini-4-neon') : d.model;
-    const defEffort = agy ? (d.antigravity?.effort || 'xhigh') : d.effort;
-    if (typeof defModel === 'string' && !nm('claude-new-model').dataset?.chosen) nm('claude-new-model').value = defModel;
-    if (typeof defEffort === 'string' && !nm('claude-new-effort').dataset?.chosen) nm('claude-new-effort').value = defEffort;
+    const defaults = nativeLaunchDefaults(nm('manager-new-runtime')?.value === 'antigravity' ? 'antigravity' : 'claude');
+    if (typeof defaults.model === 'string' && !nm('claude-new-model').dataset?.chosen) nm('claude-new-model').value = defaults.model;
+    if (typeof defaults.effort === 'string' && !nm('claude-new-effort').dataset?.chosen) nm('claude-new-effort').value = defaults.effort;
   } catch (e) { if (!nm('claude-new-name').value) newManagerStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.'); }
   if ((nm('manager-new-runtime')?.value || 'claude') !== 'claude') await newManagerRuntime();
   if (!windowOverBox() && document.activeElement === focused && focusDocument.activeElement === formFocused) nm('claude-new-name').focus?.();
 }
+// @beacon[
+//   id=opc-pane@nativeLaunchDefaults,
+//   slice_labels=opc-agents-prompts,
+//   kind=ast,
+//   comment=The New Manager form's one launch-defaults read: the App's own /api/claude/launch-defaults when it answered, else the live model catalog's projection (opcModelDescriptors.state.models claude_max or antigravity slice); null model, null effort and empty lists when neither answered, so nothing invents a model id, an effort or a suggestion.,
+// ]
+function nativeLaunchDefaults(runtime) {
+  const agy = runtime === 'antigravity';
+  const app = state.launchDefaults || null, fromApp = app ? (agy ? app.antigravity || null : app) : null;
+  const catalog = globalThis.opcModelDescriptors?.state?.models || null;
+  const block = catalog ? (agy ? catalog.antigravity || null : catalog.claude_max || null) : null;
+  const models = Array.isArray(fromApp?.models) && fromApp.models.length ? fromApp.models.filter(m => typeof m === 'string')
+    : agy ? (block?.models && typeof block.models === 'object' ? Object.keys(block.models) : [])
+      : (Array.isArray(block?.launch_suggestions) ? block.launch_suggestions.map(s => typeof s === 'string' ? s : s?.id).filter(Boolean) : []);
+  const efforts = Array.isArray(fromApp?.efforts) && fromApp.efforts.length ? fromApp.efforts.filter(e => typeof e === 'string')
+    : agy ? (Array.isArray(block?.models?.[block?.launch_default?.model]?.efforts) ? block.models[block.launch_default.model].efforts : [])
+      : (Array.isArray(catalog?.efforts?.canonical) ? catalog.efforts.canonical : []);
+  return { model: (typeof fromApp?.model === 'string' && fromApp.model) || block?.launch_default?.model || null,
+    effort: (typeof fromApp?.effort === 'string' && fromApp.effort) || block?.launch_default?.effort || null, models, efforts };
+}
+// @beacon[
+//   id=opc-pane@applyNativeRuntimeChoices,
+//   slice_labels=opc-agents-prompts,
+//   kind=ast,
+//   comment=Populates desktop New Manager Claude and Antigravity model suggestions and defaults from the App's /api/claude/launch-defaults read or the live catalog in opcModelDescriptors.state.models (nativeLaunchDefaults); when neither answered the inputs stay freely editable, the datalist keeps no invented suggestion and only the typed value is used.,
+// ]
 function applyNativeRuntimeChoices(runtime) {
   const modelEl = nm('claude-new-model'), effortEl = nm('claude-new-effort'), listEl = nm('claude-new-models');
-  const d = state.launchDefaults || {}, agy = runtime === 'antigravity';
-  const defModel = agy ? (d.antigravity?.model || 'gemini-4-neon') : (d.model || 'claude-opus-5-5');
-  const defEffort = agy ? (d.antigravity?.effort || 'xhigh') : (d.effort || 'xhigh');
-  const models = agy ? (d.antigravity?.models || ['gemini-4-neon']) : (d.models || ['claude-opus-5-5','claude-fable-5-1','claude-fable-5-2','claude-sonnet-5-5','claude-haiku-5-5']);
+  const d = nativeLaunchDefaults(runtime);
   if (listEl && typeof listEl.replaceChildren === 'function' && typeof listEl.ownerDocument?.createElement === 'function') {
-    listEl.replaceChildren(...models.map(m => { const o = listEl.ownerDocument.createElement('option'); o.value = m; o.textContent = m; return o; }));
+    listEl.replaceChildren(...d.models.map(m => { const o = listEl.ownerDocument.createElement('option'); o.value = m; o.textContent = m; return o; }));
   }
   if (modelEl && modelEl.dataset?.runtime !== runtime) {
     if (modelEl.dataset) { modelEl.dataset.runtime = runtime; delete modelEl.dataset.chosen; }
-    modelEl.value = defModel;
-  }
+    if (d.model) modelEl.value = d.model;  // no default: the typed value stays, never a guessed id
+  } else if (modelEl && !modelEl.value.trim() && !modelEl.dataset?.chosen && d.model) modelEl.value = d.model;
   if (effortEl && effortEl.dataset?.runtime !== runtime) {
     if (effortEl.dataset) { effortEl.dataset.runtime = runtime; delete effortEl.dataset.chosen; }
-    effortEl.value = defEffort;
-  }
+    if (d.effort) effortEl.value = d.effort;
+  } else if (effortEl && !effortEl.value.trim() && !effortEl.dataset?.chosen && d.effort) effortEl.value = d.effort;
+  paintModelCatalogHint(nm('claude-new-manager-form'));
 }
 // @beacon[
 //   id=opc-pane@newManagerRuntime,
@@ -2567,16 +2622,20 @@ async function adoptOpenCodeLaunch(given=null) {
 async function launchNewManager(given={}) {
   const runtime = nm('manager-new-runtime')?.value || 'claude';
   if (runtime === 'opencode') return launchOpenCodeManager(given);
+  // A New Manager click waits for the catalog's own answer, so the launch reads real defaults or none at all.
+  await globalThis.opcModelDescriptors?.ready?.();
   if (state.claudeLaunch?.phase === 'launching') return false;
   const launchBackend = runtime === 'antigravity' ? 'antigravity' : 'claude';
   const expectedPrefix = launchBackend === 'antigravity' ? 'agy-' : 'cc-';
   const form = given.form || nm('claude-new-manager-form');
   // Free entry: any model the host's own launch rule accepts (a new release needs no pane change).
+  const defaults = nativeLaunchDefaults(runtime);
   const name = String(given.name ?? nm('claude-new-name').value ?? '').trim(),
-    model = String(nm('claude-new-model').value || '').trim() || (launchBackend === 'antigravity' ? 'gemini-4-neon' : 'claude-opus-5-5'),
-    effort = nm('claude-new-effort').value || 'xhigh',
+    model = String(nm('claude-new-model').value || '').trim() || defaults.model || '',
+    effort = String(nm('claude-new-effort').value || '').trim() || defaults.effort || '',
     managerSession = String(('managerSession' in given ? given.managerSession : form?.dataset?.managerSession) || '').trim() || undefined;
   if (!name) { if (form) form.hidden=false; newManagerStatus('Type a name first, e.g. Manager-Session-183.', true); return false; }
+  if (!model) { if (form) form.hidden=false; newManagerStatus('Nothing started: no model is typed and the model catalog (/api/app/metadata) answered no launch defaults · type the model and effort here, or Retry the catalog in Refine settings.', true); return false; }
   if (!globalThis.crypto?.randomUUID) { if (form) form.hidden=false; newManagerStatus('This browser cannot allocate a session UUID; nothing was launched.', true); return false; }
   const launch = {uuid:crypto.randomUUID(), backend:launchBackend, name, model, effort, phase:'launching', started:Date.now()};
   if (form) form.hidden=true;
@@ -2850,13 +2909,17 @@ function addedFlow(which) {
 //   id=opc-pane@refineAdded,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Refine of a session-start box (↳'s reason, ＋'s paragraphs; which = 'sub' | 'manager'), one more ordinary host of the main box's Refine: the shared passage rule (mode 'refine': the selection, else the whole box; 'break': After ---'s), this editor's frozen Send/Refine target (origin-bound: selecting another Manager meanwhile neither stops nor retargets it) and its context read (buildContext, the explicit no-context choice and the main box's refusals), revalidateRefineTarget without the main draft, refineRequest and the page's callWithRetry with a deadline of its own, the cost onto the grand total. The first message never goes to Refine; the main draft, its jobs and Send are never touched. Never read-only: a complete result applies only to an unchanged box (the words before it kept as ⋯ → Undo Refine, and in ↩ Originals), else it waits as ⋯ → Use Refine result. Its status goes to the form's own line; the pressed button reads Cancel (a second press cancels). A dead Manager handle starts a Send's recovery (refineTargetLost) and says so, never retrying. chained = RA&S's Refine, its stops saying nothing was started. A 🎙 dictated chunk comes as an exact region of the box it just wrote (dictation-flow.js o.refine), with ElevenLabs' doubted words turned into the one shared DOUBTED WORDS block (doubtedWords, buildRequest's between; unmarkDoubted after) and applies with keepCaret so typing can continue, never the result selected. mode 'structure' is this box's own addedStructureLane only: the same target, context read and checks, then opcStructure.request instead of the Refine request, returning the raw provider result and touching neither the box nor Undo. Resolves applied, cancelled, discarded, failed or refused.,
+//   comment=Session-start Refine for a sub-session reason or New Manager paragraphs waits for model descriptors before resolving a live or saved selection; missing defaults refuse on the form's own line. Existing shared passage rules frozen origin-bound target context revalidation deadlines cost accounting and second-press Cancel remain. Complete results apply only to unchanged words with Undo and Originals, else park for Use Refine result. Chained RA&S says nothing started on a stop. Dictated regions carry only their Scribe doubts and keep the caret; structure mode uses the same target through its own addedStructureLane and returns the provider result without editing the box. The first message main draft jobs and Send remain untouched.,
 // ]
 async function refineAdded(which, mode = 'refine', chained = false, region = null, doubted = null, signal = null) {
   const host = ADDED[which], box = addedNode(which, 'added'); if (!host || !box) return 'refused';
   const structureMode = mode === 'structure';
   const running = addedRuns.get(which);
   if (running && !structureMode) { running.ctrl.reason_ = 'user'; running.ctrl.abort(); return 'cancelled'; }
+  // The catalog's own answer decides this Refine's model: a click waits for it rather than an unhydrated resolver.
+  await globalThis.opcModelDescriptors?.ready?.();
+  const pressed = addedRuns.get(which);
+  if (pressed && !structureMode) { pressed.ctrl.reason_ = 'user'; pressed.ctrl.abort(); return 'cancelled'; }
   const stop = (text, error = true) => {
     if (structureMode) throw new Error(text);  // the structure lane's own report; never the form's Refine status
     newManagerStatus((chained ? 'Refine & ' + host.start + ' stopped · ' : '') + text + (chained ? ' Nothing started.' : ''), error); return 'refused';
@@ -2872,7 +2935,9 @@ async function refineAdded(which, mode = 'refine', chained = false, region = nul
   const {full, a, b, usingSel, target, sinceBreak} = passage;
   if (!full.trim()) return stop('Nothing to Refine yet.', chained);
   if (!target.trim()) return stop((sinceBreak ? 'Nothing after the last break line (---, ... or …)' : 'The selection is empty') + '; your words are kept.');
-  const p = getProvider(), model = getModel(p), apiKey = structureMode ? (ls.get(K.key[p]) || '') : ensureKey(p);
+  const p = getProvider(), model = getModel(p);
+  if (!model) return stop('Refine unavailable: no model is saved and the model catalog (/api/app/metadata) has not answered · Retry the catalog in Refine settings, or type a model there; your words are kept.');
+  const apiKey = structureMode ? (ls.get(K.key[p]) || '') : ensureKey(p);
   const substitutions = opcRefineResolver.substitutionNote(refineResolved());
   const stated = text => substitutions ? text + ' · ' + substitutions : text;
   if (!apiKey) return stop('Refine needs its key (⚙ Refine settings under the main box) · your words are kept.');
@@ -2902,7 +2967,7 @@ async function refineAdded(which, mode = 'refine', chained = false, region = nul
       return res;
     }
     const request = addedRequest(full, a, b, usingSel, ctx, doubt);
-    newManagerStatus(lead + 'Refining ' + what + ' via ' + PROVIDERS[p].label + ' · ' + model +
+    newManagerStatus(lead + 'Refining ' + what + ' via ' + providerLabel(p) + ' · ' + model +
       (ctx ? ' · with ' + (frozen.target?.title ? frozen.target.title + '’s' : 'its') + ' conversation, ' + kb(ctx.bytes) : ' · without conversation context'));
     const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, refineCacheKey(frozen)), think = getThink();
     if (ctrl.signal.aborted) throw Object.assign(new Error('Refine canceled.'), {userCanceled: true});
@@ -4281,13 +4346,20 @@ function setMoreMenu(open) {
 // ---------------------------------------------------------------- settings UI
 function renderModelSelect() {
   const p = getProvider();
+  const providers = opcRefineResolver.PROVIDERS;
+  if (Object.keys(providers).length && typeof $('provider-select').replaceChildren === 'function')
+    $('provider-select').replaceChildren(...Object.entries(providers).map(([key, row]) => new Option(row.label, key)));
   $('provider-select').value = p;
   const sel = $('model-select'); sel.innerHTML = '';
-  const models = getModels(p), current = getModel(p);
+  const models = getModels(p) || [], current = getModel(p);  // [] until the catalog answers: no second default table
   for (const m of models) sel.add(new Option(m, m));
   if (current && !models.includes(current)) sel.add(new Option(current, current)); // an override outside the catalogue stays visible and selectable
-  sel.value = current;
-  $('think-select').value = getThink();
+  sel.value = current || '';
+  const thinking = getThink(), levels = [...opcRefineCore.THINK_LEVELS];
+  if (thinking && !levels.includes(thinking)) levels.push(thinking);
+  if (typeof $('think-select').replaceChildren === 'function')
+    $('think-select').replaceChildren(...levels.map(level => new Option(globalThis.opcModelDescriptors?.models?.efforts.labels[level] || level, level)));
+  $('think-select').value = thinking || '';
   renderOutputSettings();
 }
 function renderPart() {
@@ -4315,16 +4387,16 @@ function wireSettings() {
   };
   $('think-select').onchange = (e) => { ls.set(K.think, e.target.value); thinkingChanged(); };
   $('model-add').onclick = () => {
-    const p = getProvider(); const m = (prompt('Model id for ' + PROVIDERS[p].label + ':') || '').trim();
-    if (!m) return; const list = getModels(p); if (!list.includes(m)) list.unshift(m);
+    const p = getProvider(); const m = (prompt('Model id for ' + providerLabel(p) + ':') || '').trim();
+    if (!m) return; const list = getModels(p) || []; if (!list.includes(m)) list.unshift(m);
     ls.set(K.models[p], JSON.stringify(list)); ls.set(K.model[p], m); renderModelSelect();
   };
   $('model-remove').onclick = () => {
     const p = getProvider(); const m = $('model-select').value;
-    const list = getModels(p).filter((x) => x !== m); if (!list.length) return status('keep at least one model', 'err');
+    const list = (getModels(p) || []).filter((x) => x !== m); if (!list.length) return status('keep at least one model', 'err');
     ls.set(K.models[p], JSON.stringify(list)); ls.del(K.model[p]); renderModelSelect();
   };
-  $('key-clear').onclick = () => { const p = getProvider(); if (confirm('Clear the stored ' + PROVIDERS[p].label + ' API key?')) { ls.del(K.key[p]); status('key cleared', 'ok'); } };
+  $('key-clear').onclick = () => { const p = getProvider(); if (confirm('Clear the stored ' + providerLabel(p) + ' API key?')) { ls.del(K.key[p]); status('key cleared', 'ok'); } };
   $('history-mode').value = refineHistoryMode();
   $('history-mode').onchange = (e) => {
     ls.set(K.historyMode, e.target.value === 'budgeted' ? 'budgeted' : 'whole'); // one click back to the whole conversation
@@ -4343,11 +4415,12 @@ function wireSettings() {
   $('output-tokens').onchange = (e) => {
     const n = Number(e.target.value);
     const policy = refineOutputPolicy(getProvider(), getModel(getProvider()));
-    if (!Number.isInteger(n) || n < 1024 || n > policy.maxTokens) return status('output budget must be 1024–' + policy.maxTokens + ' tokens for this provider/model', 'err');
+    if (!Number.isInteger(n) || n < 1024) return status('output budget must be a whole number of at least 1024 tokens', 'err');
+    if (policy && n > policy.maxTokens) return status('output budget must be 1024–' + policy.maxTokens + ' tokens for this provider/model', 'err');
     ls.set(K.outputTokens, String(n));
     renderOutputSettings();
   };
-  $('output-reset').onclick = () => { ls.del(K.outputTokens); renderOutputSettings(); status('Refine output budget reset to this model default', 'ok'); };
+  $('output-reset').onclick = () => { ls.del(K.outputTokens); renderOutputSettings(); status(refineOutputPolicy(getProvider(), getModel(getProvider())) ? 'Refine output budget reset to this model default' : 'Refine output budget cleared · no model default is known while the model catalog (/api/app/metadata) is unavailable', 'ok'); };
 
   for (const part of PROMPT_PARTS) $('part-select').add(new Option(part.label, part.id));
   $('part-select').onchange = renderPart;
@@ -4362,6 +4435,13 @@ function wireSettings() {
   renderPart();
   renderModelSelect();
   paintThinking();
+  // The catalog may settle after this page's first paint: repaint the Refine pickers, output settings,
+  // thinking warnings and the New Manager suggestion list when it does (before that, the live getters
+  // answer their empty shapes).
+  globalThis.opcModelDescriptors?.subscribe?.(() => {
+    renderModelSelect(); paintThinking();
+    applyNativeRuntimeChoices(nm('manager-new-runtime')?.value || 'claude');
+  });
 }
 
 // ---------------------------------------------------------------- wiring

@@ -160,6 +160,8 @@ function page(options = {}) {
     opcRefineSettings: () => ({ provider: 'anthropic', model: 'claude-opus-5-5', apiKey: 'offline-fixture-not-a-key', thinking: 'medium', historyMode: 'whole', budgetKb: 64 }) };
   ctx.window = { document, localStorage, innerHeight: 800, innerWidth: 1200, addEventListener() {}, removeEventListener() {} };
   ctx.globalThis = ctx;
+  ctx.parent = { opcModelDescriptors: { state: { status: 'ready',
+    models: JSON.parse(fs.readFileSync(path.join(__dirname, '../../config/models.json'), 'utf8')) } } };
   vm.createContext(ctx);
   vm.runInContext(['refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'context-service.js', 'edit-records.js', 'structure-pass.js',
     'dictation.js', 'dictation-flow.js', 'note-editor.js', 'composer-core.js', 'composer.js', 'composer-view.js', 'reply.js'].map(name => {

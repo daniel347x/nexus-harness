@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 
 import claude_launch
+import model_catalog
 import claude_live
 import item_keys
 import marks
@@ -521,8 +522,8 @@ class NeonManagerAppTests(unittest.TestCase):
         self.assertEqual(code, 200, defaults)
         self.assertEqual(defaults['backend'], 'claude')
         self.assertIn('model', defaults)
-        self.assertEqual(defaults['antigravity']['model'], claude_launch.AGY_DEFAULT_MODEL)
-        self.assertEqual(defaults['antigravity']['effort'], claude_launch.AGY_DEFAULT_EFFORT)
+        self.assertEqual(defaults['antigravity']['model'], model_catalog.antigravity_launch_descriptor()['launch_default']['model'])
+        self.assertEqual(defaults['antigravity']['effort'], model_catalog.antigravity_launch_descriptor()['launch_default']['effort'])
         self.assertIn('gemini-4-neon', defaults['antigravity']['models'])
 
         compose_stub = lambda *, strict=False, **kw: {

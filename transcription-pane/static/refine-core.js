@@ -6,45 +6,44 @@
     openrouter: 'https://openrouter.ai/api/v1/chat/completions',
     deepinfra: 'https://api.deepinfra.com/v1/openai/chat/completions',
   };
-  // Direct API list prices, $/MTok input/output/cache read (not routed-provider prices).
-  const ANTHROPIC_PRICING = [
-    [/^claude-opus-5-5$/, [4, 20, 0.20]],
-    [/^claude-opus-(?:4-[5-8]|5)$/, [5, 25, 0.50]],
-    [/^claude-(?:opus-4(?:-1)?|3-opus)$/, [15, 75, 1.50]],
-    [/^claude-sonnet-5-5$/, [2, 10, 0.10]],
-    [/^claude-sonnet-5$/, [2, 10, 0.20]],
-    [/^claude-(?:sonnet-4(?:-[56])?|3(?:-[57])?-sonnet)$/, [3, 15, 0.30]],
-    [/^claude-haiku-4-5$/, [1, 5, 0.10]],
-    [/^claude-3-5-haiku$/, [0.80, 4, 0.08]],
-  ];
+  // Read descriptors only when called: standalone imports never touch a page or the network.
+  const models = () => globalThis.opcModelDescriptors?.models ?? null;
+  const emptyLevels = Object.freeze([]);
+  function isTransportProvider(p) { return Object.hasOwn(ENDPOINT, p); }
   const ANTHROPIC_CACHE = Object.freeze({ type: 'ephemeral', ttl: '1h' });
   const CACHE_LIFETIME_MS = 60 * 60 * 1000;
   // One placement hint per logical target; never retains prompt text or an API key.
   const cacheMemo = new Map();
-  const MAX_TOKENS = 8192;
 
+  // @beacon[
+  //   id=opc-pane@refineOutputPolicy,
+  //   slice_labels=opc-agents-prompts,
+  //   kind=ast,
+  //   comment=Reads Refine output defaults and exact or prefix overrides from the live models descriptor; absent metadata returns null so saved caps remain unvalidated rather than acquiring a fallback ceiling.,
+  // ]
   function refineOutputPolicy(p, model) {
-    // Manager verified the Anthropic-direct Opus 5.5 catalogue: 1M context / 128,000 output.
-    // Do not infer this allowance for aliases, routed models, or other providers/models.
-    return p === 'anthropic' && model === 'claude-opus-5-5'
-      ? { defaultTokens: 128000, maxTokens: 128000 }
-      : { defaultTokens: MAX_TOKENS, maxTokens: 65536 };
+    const policies = models()?.refine.output_policies;
+    if (!policies) return null;
+    const policy = policies.overrides.find(row => row.provider === p &&
+      (row.model === model || (row.model_prefix && String(model || '').startsWith(row.model_prefix)))) || policies.default;
+    return { defaultTokens: policy.default_tokens, maxTokens: policy.max_tokens };
   }
-  // The Refine thinking choices, lowest first; the API's own names. Both routers accept xhigh/max in their enum
-  // (OpenRouter maps a level a model lacks to its nearest), so the routed clamp below only reshapes low/medium/high.
-  const THINK_LEVELS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
-  // A Refine completed at a costly level says so beneath its completion line (phone and desktop alike), so the
-  // setting is not left on by mistake; high and below say nothing.
-  const COSTLY_THINKING = Object.freeze({ xhigh: 'extra high', max: 'max' });
-  function thinkingReminder(level) { return Object.hasOwn(COSTLY_THINKING, level) ? 'Reminder: you are currently set to ' + COSTLY_THINKING[level] : ''; }
+  // The descriptor owns effort order and which levels warrant a completion reminder.
+  function thinkingReminder(level) {
+    const reminders = models()?.efforts.costly_reminder;
+    return reminders && Object.hasOwn(reminders, level) ? 'Reminder: you are currently set to ' + reminders[level] : '';
+  }
   // @beacon[
   //   id=opc-pane@thinkingWarning,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Pre-click Refine warning shared by the composer, session-start boxes, notes, replies and Read Aloud. Projects the caller's resolved level to orange at xhigh, heavier red at max, and no marker otherwise. Only draws; never gates a call and does not change the completion reminder.,
+  //   comment=Draws the shared pre-click warning from live costly-reminder membership and canonical effort order; the first costly level is orange and later levels red, while unavailable metadata clears the marker without gating any call.,
   // ]
   function thinkingWarning(level, ...buttons) {
-    const color = level === 'xhigh' ? 'orange' : level === 'max' ? 'red' : '';
+    const efforts = models()?.efforts;
+    const costly = efforts?.canonical.filter(key => Object.hasOwn(efforts.costly_reminder, key)) || emptyLevels;
+    const index = costly.indexOf(level);
+    const color = index < 0 ? '' : index === 0 ? 'orange' : 'red';
     for (const button of buttons) {
       if (!button?.dataset) continue;
       if (color) button.dataset.refineWarning = color;
@@ -64,10 +63,20 @@
       if (e.key === null || e.key === settings?.KEYS?.think || e.key === settings?.WRITER_KEYS?.thinking) paint();
     });
   }
+  // @beacon[
+  //   id=opc-pane@thinkClampFor,
+  //   slice_labels=opc-agents-prompts,
+  //   kind=ast,
+  //   comment=Applies live descriptor substring or family-prefix thinking rules in catalog order; missing metadata passes the saved level through unchanged without model-name guesses.,
+  // ]
   function thinkClampFor(model, level) {
     const m = String(model || '').toLowerCase();
-    if (/qwen/.test(m)) return level === 'high' ? 'xhigh' : level;
-    if (/kimi-k3|kimi[-_.]?k[-_.]?3|glm-5[-._][3-9]|glm-[6-9]|deepseek/.test(m)) return level === 'medium' ? 'low' : level;
+    for (const rule of models()?.refine.think_clamps || []) {
+      const matches = rule.tokens.some(token => rule.match_kind === 'substring'
+        ? m.includes(token.toLowerCase())
+        : m.split('/').some(part => part.replace(/[_.]/g, '-').startsWith(token.toLowerCase().replace(/[_.]/g, '-'))));
+      if (matches && level === rule.from) return rule.to;
+    }
     return level;
   }
   function substitute(text, map) { let out = text; for (const k in map) out = out.split(k).join(map[k]); return out; }
@@ -222,20 +231,23 @@
 
   function anthropicRates(model, usage) {
     const m = String(model || '').toLowerCase().replace(/-\d{8}$/, '');
-    if (m === 'claude-haiku-5-5') {
+    const pricing = models()?.refine.anthropic_display_pricing;
+    if (!pricing) return null;
+    const tier = Object.hasOwn(pricing.tiered, m) ? pricing.tiered[m] : null;
+    if (tier) {
       const writes = usage.cache_creation_input_tokens ?? ((usage.cache_creation?.ephemeral_5m_input_tokens || 0)
         + (usage.cache_creation?.ephemeral_1h_input_tokens || 0));
-      return (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + writes > 100000
-        ? [0.50, 2.50, 0.05] : [0.10, 0.50, 0.01];
+      return (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + writes > tier.threshold_tokens
+        ? tier.over : tier.base;
     }
-    return ANTHROPIC_PRICING.find(([pattern]) => pattern.test(m))?.[1] || null;
+    return Object.hasOwn(pricing.exact, m) ? pricing.exact[m] : null;
   }
 
   // @beacon[
   //   id=opc-pane@estimateAnthropicRefineCost,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-agents-prompts,
   //   kind=ast,
-  //   comment=Direct-model input/output/read prices with separate 1.25x five-minute and 2x one-hour writes; never double-charge aggregate creation tokens, and unknown models remain unpriced rather than blocked.,
+  //   comment=Direct-model UI cost estimate from live exact and tiered display pricing with separate five-minute and one-hour cache writes; unavailable metadata and unlisted custom models remain unpriced rather than blocked.,
   // ]
   function estimateAnthropicCost(model, usage) {
     if (!usage) return null;
@@ -431,15 +443,23 @@
   //   id=opc-pane@callOnce,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared provider call with terminal buffering and measured cache counts; Anthropic uses one-hour system/previous/current history breakpoints and model-specific costs while routers retain string prompts unless routerCache is set (Refine on desktop and phone, and Read Aloud's passes: a Claude model through OpenRouter gets the system/history breakpoints in content parts, and a router's cached-token counts are read); deadlines and thinking remain caller-owned.,
+  //   comment=Shared provider call with terminal buffering and measured cache counts; requires explicit model and thinking when metadata is absent, omits unset router max_tokens and refuses unset Anthropic caps before transport. Existing cache placement streaming deadlines and caller-owned thinking remain intact.,
   // ]
-  async function callOnce(options) {
-    const { provider: p, model, apiKey, system, user, anthropicUser, cacheKey, thinking: lvl = 'medium', routerCache = false,
-      outputTokens = refineOutputPolicy(p, model).defaultTokens,
+  async function callOnce(options, dependencies = {}) {
+    const { provider: p, model, apiKey, system, user, anthropicUser, cacheKey,
+      thinking: lvl = models()?.claude_max.note_writer.default.effort ?? null, routerCache = false,
+      outputTokens = refineOutputPolicy(p, model)?.defaultTokens ?? null,
       controller: ctrl = new AbortController(), signal, deadline, now = () => Date.now(),
-      fetch: transport = (...args) => globalThis.fetch(...args),
+      fetch: transport = dependencies.transport || ((...args) => globalThis.fetch(...args)),
       setInterval: startInterval = (...args) => globalThis.setInterval(...args),
       clearInterval: stopInterval = (...args) => globalThis.clearInterval(...args) } = options;
+    if (!isTransportProvider(p) || typeof model !== 'string' || !model.trim() ||
+        typeof lvl !== 'string' || !lvl.trim() || (p === 'anthropic' && !Number.isInteger(outputTokens))) {
+      const error = new Error('GET /api/app/metadata unavailable or selection incomplete; select a provider, model and thinking'
+        + (p === 'anthropic' ? ', and save pane_refine_output_tokens (max_tokens)' : '') + '. Retry the model catalog.');
+      error.noRetry = true;
+      throw error;
+    }
     // Controllers preserve the PC's reason_ flags; a separate caller signal means user cancellation.
     const cancel = () => { ctrl.reason_ = 'user'; ctrl.abort(); };
     if (signal && signal !== ctrl.signal) {
@@ -459,7 +479,7 @@
           ? [{ role: 'system', content: [{ type: 'text', text: system, cache_control: { ...ANTHROPIC_CACHE } }] },
             { role: 'user', content: anthropicUser.map(block => ({ type: 'text', text: block.text, ...(block.cache_control ? { cache_control: { ...ANTHROPIC_CACHE } } : {}) })) }]
           : [{ role: 'system', content: system }, { role: 'user', content: user }];
-        const b = { model, max_tokens: outputTokens, messages, usage: { include: true } };
+        const b = { model, ...(Number.isInteger(outputTokens) ? { max_tokens: outputTokens } : {}), messages, usage: { include: true } };
         if (p === 'openrouter') b.reasoning = { effort: thinkClampFor(model, lvl) }; else b.reasoning_effort = thinkClampFor(model, lvl);
         const resp = await transport(ENDPOINT[p], {
           method: 'POST', signal: ctrl.signal,
@@ -574,6 +594,8 @@
   const unmarkDoubted = (text, doubt, passage) => doubt && !/[⟦⟧]/.test(passage) ? text.replace(/[⟦⟧]/g, '') : text;
 
   globalThis.opcRefineCore = Object.freeze({ buildRequest, noteContext, replyContext, passage, callOnce, callWithRetry, doubtedWords, unmarkDoubted,
-    refineOutputPolicy, thinkClampFor, THINK_LEVELS, thinkingReminder, thinkingWarning, thinkingChanged, watchThinkingWarning, responseText, incompleteResponse,
+    refineOutputPolicy, thinkClampFor, isTransportProvider,
+    get THINK_LEVELS() { return models()?.efforts.canonical ?? emptyLevels; },
+    thinkingReminder, thinkingWarning, thinkingChanged, watchThinkingWarning, responseText, incompleteResponse,
     readAnthropicStream, estimateAnthropicCost, cacheSummary });
 })();

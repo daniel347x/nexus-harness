@@ -31,6 +31,7 @@ import oc_freeze
 import oc_launch
 import oc_meta
 import oc_registry
+import prompt_composer
 from claude_headless import antigravity as agy_mod
 from claude_headless import host as claude_host_mod
 from claude_headless import seat_prompt as sp
@@ -410,7 +411,7 @@ def test_b1_agy_conductor_prompt_composes_strictly_with_doctrine_and_persona_ove
     assert composed == via_agy
     assert composed["kind"] == "agy-conductor"
     assert composed["agent"] == "conductor"
-    assert composed["doctrine_source"].endswith("agents/agent/conductor.md")
+    assert composed["doctrine_source"].endswith("agents/prompts/conductor.md")
     assert Path(composed["doctrine_source"]).is_file()
     assert not composed["warnings"]
     assert not composed["drifted"]
@@ -441,8 +442,8 @@ def test_b1_agy_conductor_prompt_composes_strictly_with_doctrine_and_persona_ove
 
 
 def test_b1_agy_conductor_prompt_carries_no_worker_only_doctrine_and_stays_under_26000_bytes():
-    """Unit 2 C2: the overlay reads the one agents/AGENTS.md without its seven worker-only sections (43,017 B before
-    the cut), so a Neon Conductor starts lean; the guardrails, pagination and the persona override stay."""
+    """Unit 2 C2: the composed worker_doctrine with its worker-only container slots omitted keeps a Neon Conductor
+    lean under 26,000 bytes; the guardrails, pagination and the persona override stay."""
     composed = sp.compose_agy_conductor_prompt(strict=True)
     text = composed["text"]
     assert composed["bytes"] == len(text.encode("utf-8")) <= 26_000, f"{composed['bytes']} B"
@@ -459,10 +460,11 @@ def test_b1_agy_conductor_prompt_drift_warns_without_refusing_unless_strict(tmp_
     drifted_agent = tmp_path / "conductor.md"
     drifted_agent.write_text("---\ndescription: test\n---\nReworded body with no matching anchors.\n", encoding="utf-8")
     res = sp.compose_agy_conductor_prompt(strict=False, agent_source=drifted_agent)
-    assert res["drifted"] == ["conductor:native-context", "conductor:native-conductor-wait"]
+    assert res["drifted"] == ["slot_missing:native_context", "slot_missing:native_conductor_wait"]
     assert len(res["drift"]) == 2
-    assert all("DOCTRINE DRIFT" in w for w in res["drift"])
-    with pytest.raises(ValueError, match="DOCTRINE DRIFT"):
+    assert all("PROMPT SLOT DRIFT" in w for w in res["drift"])
+    assert "Reworded body with no matching anchors." in res["text"]      # non-blocking, text-preserving recovery
+    with pytest.raises(prompt_composer.PromptSlotError, match="PROMPT SLOT DRIFT"):
         sp.compose_agy_conductor_prompt(strict=True, agent_source=drifted_agent)
 
 

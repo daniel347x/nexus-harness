@@ -628,7 +628,7 @@ def test_launch_manager_composition_error_is_exact_and_precedes_all_host_contact
     """Only a restart that composes a prompt (--launch-manager) can be refused by a composition that fails outright."""
     from claude_headless import manager
     source = tmp_path / 'manager.md'
-    source.write_text('# No frontmatter\n', encoding='utf-8')
+    source.write_text('  \n', encoding='utf-8')
     monkeypatch.setattr(manager, 'MANAGER_PATH', source)
     with pytest.raises(ValueError) as error:
         manager.compose_manager_prompt()
@@ -638,29 +638,28 @@ def test_launch_manager_composition_error_is_exact_and_precedes_all_host_contact
     monkeypatch.setattr(restart, 'open_client', forbidden)
     assert restart.main(['--close-idle', *LAUNCH]) == restart.REFUSED_EXIT
     captured = capsys.readouterr()
-    assert 'the Manager source has no YAML frontmatter to strip' in exact
+    assert 'the Manager source is empty' in exact
     assert exact + '\n' in captured.err
     assert json.loads(captured.out)['admitted'] is False
 
 
-@pytest.mark.parametrize('source_change', ['no-frontmatter', 'anchor-drift'])
+@pytest.mark.parametrize('source_change', ['slot-drift', 'empty'])
 def test_plain_restart_never_refused_by_composition(tmp_path, monkeypatch, capsys, source_change):
     """Dan, Manager-Session-185: a restart that composes no prompt (plain, or --resume) only warns about the template."""
     from claude_headless import manager
     source = tmp_path / 'manager.md'
-    body = manager.MANAGER_PATH.read_text(encoding='utf-8')
-    if source_change == 'no-frontmatter':
-        body = '# No frontmatter\n'
+    if source_change == 'empty':
+        source.write_text('  \n', encoding='utf-8')
     else:
-        body = body.replace(manager.BODY_OVERRIDES[0][1], 'drifted tool paragraph', 1)
-    source.write_text(body, encoding='utf-8')
+        source.write_text(manager.MANAGER_PATH.read_text(encoding='utf-8').replace(
+            '<!-- @end:native_workflowy_tools -->', '', 1), encoding='utf-8')
     monkeypatch.setattr(manager, 'MANAGER_PATH', source)
     h = Harness([])
     install(monkeypatch, h)
     monkeypatch.setattr(restart, 'open_client', lambda args: h.client)
     assert restart.main([]) == 0
     captured = capsys.readouterr()
-    assert ('DOCTRINE DRIFT' if source_change == 'anchor-drift' else 'does not compose') in captured.err
+    assert ('does not compose' if source_change == 'empty' else 'PROMPT SLOT DRIFT') in captured.err
     assert h.kills == [HOST_PID]
 
 
@@ -668,13 +667,13 @@ def test_launch_manager_restart_with_doctrine_drift_goes_ahead_with_the_warning(
     from claude_headless import manager
     source = tmp_path / 'manager.md'
     source.write_text(manager.MANAGER_PATH.read_text(encoding='utf-8').replace(
-        manager.BODY_OVERRIDES[0][1], 'drifted tool paragraph', 1), encoding='utf-8')
+        '<!-- @end:native_workflowy_tools -->', '', 1), encoding='utf-8')
     monkeypatch.setattr(manager, 'MANAGER_PATH', source)
     h = Harness([])
     install(monkeypatch, h)
     monkeypatch.setattr(restart, 'open_client', lambda args: h.client)
     assert restart.main(LAUNCH) == 0
-    assert 'DOCTRINE DRIFT' in capsys.readouterr().err
+    assert 'PROMPT SLOT DRIFT' in capsys.readouterr().err
     assert h.kills == [HOST_PID]
 
 
@@ -683,7 +682,7 @@ def test_restart_publishes_and_prints_residual_warning_before_host_contact(
     from claude_headless import manager
     source = tmp_path / 'manager.md'
     source.write_text(manager.MANAGER_PATH.read_text(encoding='utf-8')
-                      + '\n<!-- opencode-only: fork-from -->Use --fork-from.<!-- /opencode-only -->\n',
+                      + "\nPrefer OpenCode's own `grep` tool.\n",
                       encoding='utf-8')
     monkeypatch.setattr(manager, 'MANAGER_PATH', source)
     h = Harness([])
@@ -703,7 +702,7 @@ def test_strict_restart_residual_warning_refuses_without_host_contact(tmp_path, 
     from claude_headless import manager
     source = tmp_path / 'manager.md'
     source.write_text(manager.MANAGER_PATH.read_text(encoding='utf-8')
-                      + '\n<!-- opencode-only: manager-quick -->Call manager-quick.<!-- /opencode-only -->\n',
+                      + "\nPrefer OpenCode's own `grep` tool.\n",
                       encoding='utf-8')
     monkeypatch.setattr(manager, 'MANAGER_PATH', source)
     def forbidden(args):

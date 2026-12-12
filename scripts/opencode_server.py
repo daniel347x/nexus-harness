@@ -6,15 +6,17 @@ Run through restart_oc_server.sh from PowerShell or WSL. The service is OpenCode
 ~/.config/opencode and has the service restart itself:
 
   config/opencode.json → opencode.json (the previous copy kept as opencode.json.bak-prev-sync)
-  agents/AGENTS.md     → ~/AGENTS.md, NOT into ~/.config/opencode (any copy left there is removed). The worker
+  prompt_composer     → ~/AGENTS.md, NOT into ~/.config/opencode (any copy left there is removed). The worker
                          instructions. OpenCode reads it as a PROJECT instruction file for every session located
                          in the home folder (every conductor, seat, helper and worker), and never for a session
                          outside home, such as the Manager's in manager-sessions on /mnt/e (Manager-Session-149,
-                         [ap:1UAPGC]). The Manager's own prompt is the body of agents/agent/manager.md.
+                          [ap:1UAPGC]). The Manager's own prompt is agents/prompts/manager.md.
+                        → ~/.local/share/opencode-companion/quick-worker/AGENTS.md for quick-worker sessions.
   plugins/*.ts         → plugins/ (discovered by OpenCode itself; copy-only, never deletes an installed file)
-  agents/agent/*.md    → agents/ (the cast; copy-only), except a file whose front matter says `backend: claude-code`:
-                         it runs only in Claude Code on Max, so it is never installed (an installed copy is
-                         removed) and the config check does not expect it (decision D6, [ap:0OP1FK])
+  config/agents.toml   → agents/ (rendered in memory by agent_catalog from agents/prompts/). Claude Code and
+                          Antigravity agents are never installed; stale copies are removed by name (D6,
+                          [ap:0OP1FK]). Obsolete companion-managed files are removed by their inline header;
+                          foreign agent files are preserved.
 
 A Workflowy MCP daemon the config dials but cannot reach is a loud warning, not a refusal: the restart goes ahead (the
 agents stay reachable) and ends "READY WITHOUT WORKFLOWY MCP" (Dan, Manager-Session-185).
@@ -95,6 +97,8 @@ PROBE_FAILURES = ('message="configuration normalization diagnostic"', 'message="
 PTY_HANDOFF_ROUTE = '/api/experimental/persistent-pty/handoff'
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_catalog  # noqa: E402
+import prompt_composer  # noqa: E402
 import published_source  # noqa: E402
 from oc_client import oc_call, oc_get, oc_info, oc_status  # noqa: E402  — service auth and OPENCODE_BASE override
 import service_env as service_env_module  # noqa: E402  — the one builder of a service's environment (P5 §3.4)
@@ -155,19 +159,18 @@ def http_post(base: str, path: str, password: str, payload: dict | None = None, 
     return data['data'] if isinstance(data, dict) and 'data' in data else data
 
 
+# @beacon[
+#   id=oc-server@rendered_agent_bytes,
+#   slice_labels=opc-agents-prompts,
+#   kind=ast,
+#   comment=Renders every installable OpenCode agent in memory through agent_catalog with MANAGED_AGENT_HEADER and strict slot-free prompt profiles; Claude Code and Antigravity agents never enter the staged set and no tracked checkout file is mutated.,
+# ]
 def rendered_agent_bytes() -> dict[str, bytes]:
     """Render OpenCode agent files purely in memory without mutating any tracked checkout file."""
-    import build_manager_gpt_agent
-    import build_manager_quick_agent
-
-    agents: dict[str, bytes] = {}
-    for p in opencode_agent_files():
-        agents[p.name] = p.read_bytes()
-    if 'manager-quick.md' in agents or (REPO / 'agents/agent/manager-quick.md').is_file():
-        agents['manager-quick.md'] = build_manager_quick_agent.render().encode('utf-8')
-    if 'manager-gpt.md' in agents or (REPO / 'agents/agent/manager-gpt.md').is_file():
-        agents['manager-gpt.md'] = build_manager_gpt_agent.render().encode('utf-8')
-    return agents
+    return {
+        f'{spec.name}.md': agent_catalog.render_opencode_agent_md(spec.name)
+        for spec in agent_catalog.opencode_agents()
+    }
 
 
 def _is_companion_plugin_entry(entry: object, plugin_dir: Path, canonical_plugins: Path) -> bool:
@@ -308,34 +311,47 @@ def workflowy_gate(cfg: dict) -> tuple[str, int, str, bool] | None:
     return host, port, label, True
 
 
-# @beacon[
-#   id=oc-server@claude_code_only,
-#   slice_labels=opc-basic,opc-claude-seats,
-#   kind=ast,
-#   comment=D6: an agent file whose front matter says backend: claude-code runs only in Claude Code on Max; the installer and the config check skip it (and remove an installed copy), so OpenCode can never bill the Anthropic API for it.,
-# ]
-def claude_code_only(path: Path) -> bool:
-    """True for an agent file whose front matter says `backend: claude-code` (decision D6, [ap:0OP1FK]): it runs only
-    in Claude Code on Dan's Max subscription (oc_backend routes it there) and never exists inside OpenCode, so a stray
-    `subagent` call by its name fails loudly instead of billing the Anthropic API."""
-    text = path.read_text(encoding='utf-8')
-    if not text.startswith('---'):
-        return False
-    m = re.search(r'^backend:\s*(\S+)\s*$', text.split('\n---', 1)[0], re.M)
-    return bool(m) and m.group(1).strip('\'"').lower() in ('claude-code', 'claude')
-
-
 def opencode_agent_files() -> list[Path]:
-    """The repo's agent files OpenCode loads: every agents/agent/*.md except the Claude-Code-only ones."""
-    return [p for p in sorted((REPO / 'agents/agent').glob('*.md')) if not claude_code_only(p)]
+    """The filenames OpenCode loads, projected from the catalog rather than tracked Markdown files."""
+    return [Path(f'{spec.name}.md') for spec in agent_catalog.opencode_agents()]
 
 
 def claude_only_agent_files() -> list[Path]:
-    return [p for p in sorted((REPO / 'agents/agent').glob('*.md')) if claude_code_only(p)]
+    return [Path(f'{spec.name}.md') for spec in agent_catalog.claude_only_agents()]
 
 
 def repo_agents() -> list[str]:
-    return [p.stem for p in opencode_agent_files()]
+    return [spec.name for spec in agent_catalog.opencode_agents()]
+
+
+def is_companion_managed_agent(path: Path) -> bool:
+    """Recognize only regular, non-symlink agent files stamped with the catalog's inline header."""
+    if not path.is_file() or path.is_symlink():
+        return False
+    with path.open('rb') as stream:
+        prefix = stream.read(64)
+    return prefix.replace(b'\r\n', b'\n').startswith(agent_catalog.MANAGED_AGENT_HEADER.encode('utf-8'))
+
+
+# @beacon[
+#   id=oc-server@_cleanup_agent_files,
+#   slice_labels=opc-basic,opc-agents-prompts,
+#   kind=ast,
+#   comment=Reconciles installed or probe agent files against the catalog-rendered names: unlinks D6-excluded names unconditionally and obsolete regular files carrying MANAGED_AGENT_HEADER, while preserving foreign files and non-excluded symlinks without a sidecar manifest.,
+# ]
+def _cleanup_agent_files(agents_dir: Path, rendered: dict[str, bytes]) -> list[str]:
+    """Apply the same D6 and removed-managed-agent cleanup to installation and throwaway staging."""
+    desired = set(rendered)
+    excluded = {
+        f'{spec.name}.md'
+        for spec in (*agent_catalog.claude_only_agents(), *agent_catalog.antigravity_agents())
+    }
+    removed = []
+    for path in sorted(agents_dir.glob('*.md')):
+        if path.name not in desired and (path.name in excluded or is_companion_managed_agent(path)):
+            path.unlink(missing_ok=True)
+            removed.append(path.name)
+    return removed
 
 
 def probe_failures(log_text: str, staged: Path) -> list[str]:
@@ -448,12 +464,14 @@ def move_aside_foreign_plugins(problem: str) -> list[Path]:
 
 # @beacon[
 #   id=oc-server@probe_candidate_config,
-#   slice_labels=opc-basic,opc-runtime-code,opc-runtime-compat,
+#   slice_labels=opc-basic,opc-runtime-code,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Probes staged config and agents on the throwaway server, verifying agent inventory diagnostics and plugin source RPC identity. With snapshots disabled, a private Git location and two native capture attempts around a file edit must write no snapshot and leave their session readable. No live service or tracked file is changed. After an upgrade this is the first run of the new binary: a config or plugin it rejects refuses the restart, and the old service keeps running.,
+#   comment=Strictly validates all prompt profiles before probing atomically staged catalog agents on the throwaway server; preserves D6 cleanup and foreign files, verifies agents and plugin source identity, and proves disabled snapshots stay absent. Slot faults or profile diagnostics refuse before spawn; no live service or tracked file changes.,
 # ]
 def probe_candidate_config() -> str | None:
-    """Check candidate loading and the disabled snapshot capture path on the existing private server."""
+    """Validate prompt profiles, then check candidate loading and disabled snapshot capture on a private server."""
+    if diagnostics := prompt_composer.check_all_profiles():
+        return "prompt profile validation failed:\n  " + "\n  ".join(diagnostics)
     root = Path(tempfile.mkdtemp(prefix='oc-config-probe-'))
     cfg = root / 'config' / 'opencode'
     cfg.mkdir(parents=True)
@@ -462,7 +480,7 @@ def probe_candidate_config() -> str | None:
             shutil.copy2(CONFIG_HOME / 'opencode.json', cfg / 'opencode.json')
         for sub in ('agents', 'plugins'):
             if (CONFIG_HOME / sub).is_dir():
-                shutil.copytree(CONFIG_HOME / sub, cfg / sub)
+                shutil.copytree(CONFIG_HOME / sub, cfg / sub, symlinks=(sub == 'agents'))
         # Remove only owned legacy companion plugin copies; keep foreign plugins so move_aside_foreign_plugins works.
         if (cfg / 'plugins').is_dir():
             for name in COMPANION_LEGACY_PLUGIN_FILES:
@@ -470,10 +488,10 @@ def probe_candidate_config() -> str | None:
         (cfg / 'opencode.json').write_bytes(rendered_opencode_config(REPO / 'plugins'))
         agents_dir = cfg / 'agents'
         agents_dir.mkdir(parents=True, exist_ok=True)
-        for name, content in rendered_agent_bytes().items():
-            (agents_dir / name).write_bytes(content)
-        for p in claude_only_agent_files():              # never staged, as never installed (D6)
-            (agents_dir / p.name).unlink(missing_ok=True)
+        rendered = rendered_agent_bytes()
+        for name, content in rendered.items():
+            write_if_changed(content, agents_dir / name)
+        _cleanup_agent_files(agents_dir, rendered)
         if subprocess.run(['ss', '-H', '-ltn', f'sport = :{PROBE_PORT}'], capture_output=True, text=True, timeout=5).stdout.strip():
             return f'the config-check port {PROBE_PORT} is busy; free it and rerun'
         used, limit = inotify_instances()
@@ -807,21 +825,27 @@ def copy_if_changed(src: Path, dst: Path) -> bool:
 
 
 def write_if_changed(data: bytes, dst: Path) -> bool:
+    """Replace changed bytes atomically with a hidden same-directory temporary file."""
     if dst.is_file() and dst.read_bytes() == data:
         return False
     dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_bytes(data)
+    tmp = dst.with_name(f'.{dst.name}.{secrets.token_hex(8)}.tmp')
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
     return True
 
 
 # @beacon[
 #   id=oc-server@install_files,
-#   slice_labels=opc-basic,opc-runtime-code,
+#   slice_labels=opc-basic,opc-runtime-code,opc-agents-prompts,
 #   kind=ast,
-#   comment=Installs rendered opencode.json (referencing the bound commit's plugins/ directory), in-memory rendered manager agents and ~/AGENTS.md; deletes the eleven legacy copied companion plugins while leaving foreign plugins untouched and writing no sidecar manifest.,
+#   comment=Installs rendered config and atomically writes strict composer outputs to ~/AGENTS.md and the managed quick-worker doctrine file plus catalog-rendered agents; preserves D6 and obsolete-header cleanup, foreign files and legacy plugin removal without a sidecar. Returns only whether opencode.json changed.,
 # ]
 def install_files() -> bool:
-    """Install rendered opencode.json (pointing at REPO/plugins), in-memory rendered agents, and ~/AGENTS.md.
+    """Install rendered config, agents and both marker-free composer-owned runtime doctrine files.
     Deletes the 11 legacy copied companion plugins while preserving foreign plugins; writes no sidecar manifest."""
     dest = CONFIG_HOME / 'opencode.json'
     data = rendered_opencode_config(REPO / 'plugins')
@@ -834,9 +858,15 @@ def install_files() -> bool:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
         print('Installed opencode.json (previous copy kept as opencode.json.bak-prev-sync).', flush=True)
-    prompt = REPO / 'agents/AGENTS.md'
-    if prompt.is_file():
-        print(f"Installed ~/AGENTS.md (the worker instructions): {'updated' if copy_if_changed(prompt, HOME / 'AGENTS.md') else 'already current'}.", flush=True)
+    worker_doctrine = prompt_composer.compose('opencode_worker_doctrine', strict=True)['text'].encode('utf-8')
+    quick_doctrine = prompt_composer.compose('opencode_quick_doctrine', strict=True)['text'].encode('utf-8')
+    quick_path = HOME / '.local' / 'share' / 'opencode-companion' / 'quick-worker' / 'AGENTS.md'
+    for label, data, destination in (
+        ('~/AGENTS.md (the worker instructions)', worker_doctrine, HOME / 'AGENTS.md'),
+        ('managed quick-worker/AGENTS.md', quick_doctrine, quick_path),
+    ):
+        changed = write_if_changed(data, destination)
+        print(f"Installed {label}: {'updated' if changed else 'already current'}.", flush=True)
     stale = CONFIG_HOME / 'AGENTS.md'
     if stale.is_file():
         stale.unlink()
@@ -853,21 +883,16 @@ def install_files() -> bool:
         print(f"Removed legacy copied companion plugin(s) from ~/.config/opencode/plugins/: {', '.join(removed_legacy)}.", flush=True)
     else:
         print('Legacy copied companion plugins: none present.', flush=True)
+    agents_dir = CONFIG_HOME / 'agents'
+    rendered = rendered_agent_bytes()
     changed_agents = [
-        name for name, content in sorted(rendered_agent_bytes().items())
-        if write_if_changed(content, CONFIG_HOME / 'agents' / name)
+        name for name, content in sorted(rendered.items())
+        if write_if_changed(content, agents_dir / name)
     ]
     print(f"Installed agents: {', '.join(changed_agents) if changed_agents else 'already current'}.", flush=True)
-    claude_only = claude_only_agent_files()
-    if claude_only:
-        removed = []
-        for p in claude_only:
-            installed = CONFIG_HOME / 'agents' / p.name
-            if installed.is_file():
-                installed.unlink()
-                removed.append(p.name)
-        print(f"Not installed (Claude Code only, `backend: claude-code`): {', '.join(p.name for p in claude_only)}"
-              + (f"; removed the installed copies of {', '.join(removed)}" if removed else "") + ".", flush=True)
+    removed = _cleanup_agent_files(agents_dir, rendered)
+    print(f"Removed excluded or obsolete companion agents: {', '.join(removed) if removed else 'none present'}.",
+          flush=True)
     return config_changed
 
 

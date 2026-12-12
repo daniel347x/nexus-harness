@@ -216,7 +216,9 @@ test('actual button, restored button and Alt+R / Alt+Shift+R use the same select
     else {
       let prevented = false;
       keydown({key:entry, altKey:true, shiftKey:entry === 'R', ctrlKey:false, target:f.box, preventDefault(){prevented=true;}});
-      for (let i = 0; i < 100 && f.api.state.refineAbort; i++) await new Promise(resolve => setImmediate(resolve));
+      // The click first awaits descriptor readiness, before the existing Refine controller is installed.
+      for (let i = 0; i < 100 && (!f.requests.some(([url]) => url.startsWith('https://')) || f.api.state.refineAbort); i++)
+        await new Promise(resolve => setImmediate(resolve));
       assert.equal(prevented, true); assert.equal(f.api.state.refineAbort, null);
     }
     assert.equal(block(request(f), 'draft-before'), 'Before ' + entry);
