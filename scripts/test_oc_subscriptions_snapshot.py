@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 def no_native_or_network(monkeypatch, tmp_path):
     monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
     monkeypatch.setitem(subs.ADAPTERS, "neon", replace(subs.ADAPTERS["neon"], discover=lambda ctx: []))
+    monkeypatch.delitem(oc_usage.oc_usage_api.PROVIDERS, "neon", raising=False)
     monkeypatch.setattr(claude_native, "account_labels", lambda: [])
     monkeypatch.setattr(claude_native, "selected_account", lambda: {"label": "home", "epoch": 1, "identity": "native"})
     monkeypatch.setattr(chatgpt_accounts, "load_registry", lambda: {})
@@ -317,8 +318,7 @@ def install_cli_fakes(tmp_path, monkeypatch):
 
     def read_provider(provider, **kwargs):
         calls["read_provider"].append((provider, kwargs))
-        return raws.get(f"{provider}:main") or {
-            "status": "unavailable", "ok": False, "error": "No configured fixture", "windows": [], "balances": []}
+        return raws.get(f"{provider}:main")
 
     monkeypatch.setattr(oc_usage, "claude_usage", monthly)
     monkeypatch.setattr(oc_usage, "claude_account_census", census)
