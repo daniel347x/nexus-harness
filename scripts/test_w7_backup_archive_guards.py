@@ -57,10 +57,18 @@ def production_files(root):
 
 def imports(node, module, name=None):
     if isinstance(node, ast.Import):
-        return any(alias.name == module or alias.name.startswith(module + ".") for alias in node.names)
+        if name is None:
+            return any(alias.name == module or alias.name.startswith(module + ".") for alias in node.names)
+        target = f"{module}.{name}"
+        return any(alias.name == target or alias.name.startswith(target + ".") for alias in node.names)
     return (isinstance(node, ast.ImportFrom)
             and (node.module == module or (node.module or "").startswith(module + "."))
-            and (name is None or any(alias.name == name for alias in node.names)))
+            and (name is None or any(alias.name in {name, "*"} for alias in node.names)))
+
+
+def module_attr(node, aliases, name):
+    return (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+            and node.value.id in aliases and node.attr == name)
 
 
 def sidecar_writes(tree):
@@ -134,6 +142,32 @@ def verified_success_suffix_nodes(tree):
     return permitted
 
 
+def witness_singleton_lock_nodes(tree):
+    """capture_witness records Witness.singleton_lock_target without probing live holders."""
+    permitted = set()
+    for node in tree.body:
+        if not (isinstance(node, ast.FunctionDef) and node.name == "capture_witness"):
+            continue
+        returns_witness = any(
+            isinstance(part, ast.Call) and atom(part.func) == "Witness"
+            and any(kw.arg == "singleton_lock_target" for kw in part.keywords)
+            for part in code_nodes(node)
+        )
+        probes_holders = any(
+            (isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef)) and part is not node)
+            or (isinstance(part, ast.Call) and atom(part.func).split(".")[-1] in {
+                "gethostname", "uname", "pid_is_alive", "proc_witness", "kill", "rsplit", "split",
+                "rpartition", "partition", "match", "search", "fullmatch",
+                "find_singleton_locks", "parse_singleton_lock", "scan_proc_fds", "lock_held",
+            })
+            or (isinstance(part, ast.Name) and part.id in {"HolderEvidence", "PROC", "proc_root"})
+            for part in code_nodes(node)
+        )
+        if returns_witness and not probes_holders:
+            permitted.update(id(part) for part in code_nodes(node))
+    return permitted
+
+
 def violations(root, number):
     """Return actionable file:line findings for one locked §5 negative predicate."""
     findings = []
@@ -145,6 +179,13 @@ def violations(root, number):
         relative = path.relative_to(root / "scripts").as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
         nodes = list(code_nodes(tree))
+        oc_common_aliases = {
+            alias.asname or alias.name
+            for node in nodes
+            if isinstance(node, ast.Import)
+            for alias in node.names
+            if alias.name == "oc_common"
+        }
         if number == 1 and relative != "nexus_adapter.py":
             for node in nodes:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in {
@@ -163,13 +204,16 @@ def violations(root, number):
                     hit(path, node, "raw nodes_export decoder")
         elif number == 2:
             if relative in {"backup/decisions.py", "backup/vault.py", "oc_census.py"}:
+                witness_nodes = witness_singleton_lock_nodes(tree) if relative == "backup/decisions.py" else set()
                 for node in nodes:
                     scanning_call = (isinstance(node, ast.Call) and atom(node.func).split(".")[-1] in {
                         "scandir", "iterdir", "glob", "rglob", "readlink", "read_text", "read_bytes", "open"})
                     if isinstance(node, (ast.For, ast.While, ast.comprehension)) or scanning_call:
                         text = " ".join(strings(node))
-                        if ("SingletonLock" in text or "/proc/locks" in text
-                                or ("/proc" in text and any(part in text for part in ("/fd", "statm")))):
+                        singleton_scan = "SingletonLock" in text and id(node) not in witness_nodes
+                        proc_scan = "/proc/locks" in text or (
+                            "/proc" in text and any(part in text for part in ("/fd", "statm")))
+                        if singleton_scan or proc_scan:
                             hit(path, node, "private OS holder or process scan")
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in {
                             "_scan_proc_fds", "_parse_singleton_lock", "_find_singleton_locks",
@@ -204,7 +248,9 @@ def violations(root, number):
                     hit(path, node, "retired success shim remains reachable")
         elif number == 5 and relative == "oc_census.py":
             for node in nodes:
-                if imports(node, "claude_headless.client") or imports(node, "oc_common", "load_config"):
+                if (imports(node, "claude_headless.client")
+                        or imports(node, "oc_common", "load_config")
+                        or module_attr(node, oc_common_aliases, "load_config")):
                     hit(path, node, "private census host or config import")
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_backup_config":
                     if any(isinstance(part, ast.ExceptHandler) and "ImportError" in ast.unparse(part.type)
@@ -223,8 +269,12 @@ def violations(root, number):
                         hit(path, node, "size notice subprocess hop")
         elif number == 7 and relative not in {"oc_common.py", "oc_export.py"} and not relative.startswith("engine/meta/"):
             for node in nodes:
-                if imports(node, "oc_common", "quick_policy") or (
-                        isinstance(node, ast.Call) and atom(node.func).split(".")[-1] == "quick_policy"):
+                if (imports(node, "oc_common", "quick_policy")
+                        or (isinstance(node, ast.Attribute) and node.attr == "quick_policy")
+                        or (isinstance(node, ast.Call) and atom(node.func).split(".")[-1] == "quick_policy")
+                        or (isinstance(node, ast.Call) and atom(node.func).split(".")[-1] == "getattr"
+                            and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+                            and node.args[1].value == "quick_policy")):
                     hit(path, node, "retired quick_policy caller")
         elif number == 8 and relative in {"oc_freeze.py", "oc_archive_alerts.py"}:
             for node in nodes:
@@ -239,7 +289,9 @@ def violations(root, number):
                         hit(path, node, "English hold classification")
         elif number == 9:
             for node in nodes:
-                if relative == "oc_archive_schedule.py" and imports(node, "oc_common", "load_config"):
+                if relative == "oc_archive_schedule.py" and (
+                        imports(node, "oc_common", "load_config")
+                        or module_attr(node, oc_common_aliases, "load_config")):
                     hit(path, node, "local duty reads retired config")
                 if relative == "oc_archive_sealed.py" and isinstance(node, ast.ImportFrom) \
                         and any(alias.name == "SessionPins" for alias in node.names):
@@ -297,6 +349,34 @@ def test_c23_planted_violation_is_detected(tmp_path, number, relative, source):
     path.write_text(source)
     found = violations(tmp_path, number)
     assert found and any(relative in row for row in found), f"guard {number} missed its planted violation"
+    if number == 2:
+        for extra in (
+            'import os\n\ndef scan_locks(root):\n'
+            '    return [os.readlink(e.path) for e in os.scandir(root) if e.name == "SingletonLock"]\n',
+            'import os, socket\n\ndef capture_witness(path):\n'
+            '    for e in os.scandir(path):\n'
+            '        if e.name == "SingletonLock":\n'
+            '            host, pid = os.readlink(e.path).rsplit("-", 1)\n'
+            '            assert host == socket.gethostname()\n'
+            '    return Witness(singleton_lock_target=None)\n',
+            'import os\n\ndef capture_witness(path):\n'
+            '    for entry in os.scandir("/proc/1/fd"):\n'
+            '        pass\n'
+            '    return Witness(singleton_lock_target=None)\n',
+        ):
+            path.write_text(extra)
+            assert violations(tmp_path, 2), f"guard 2 missed secondary planted violation:\n{extra}"
+    elif number == 5:
+        path.write_text("import oc_common\noc_common.load_config()\n")
+        assert violations(tmp_path, 5), "guard 5 missed oc_common.load_config attribute access"
+    elif number == 7:
+        for extra in (
+            "import oc_common\nfn = oc_common.quick_policy\n",
+            'import oc_common as common\ncommon.quick_policy("note")\n',
+            'import oc_common\ngetattr(oc_common, "quick_policy")\n',
+        ):
+            path.write_text(extra)
+            assert violations(tmp_path, 7), f"guard 7 missed secondary planted violation:\n{extra}"
     path.write_text("def clean():\n    return None\n")
     assert violations(tmp_path, number) == [], "the same guard must accept removal of its violation"
 
@@ -322,6 +402,9 @@ def test_c23_secondary_paths_and_indirect_writes_are_not_loopholes(tmp_path, rel
     path.parent.mkdir(parents=True)
     path.write_text(source)
     assert violations(tmp_path, number)
+    if relative.endswith("oc_archive_schedule.py"):
+        path.write_text("import oc_common as common\ncommon.load_config()\n")
+        assert violations(tmp_path, 9)
 
 
 def test_c23_legacy_sidecar_reads_unlinks_and_verify_success_are_permitted(tmp_path):
@@ -333,7 +416,19 @@ def test_c23_legacy_sidecar_reads_unlinks_and_verify_success_are_permitted(tmp_p
     health = path.parent / "backup/health.py"
     health.parent.mkdir()
     health.write_text('def verify(path):\n    return (path / "verify-last-success.json").read_text()\n')
-    assert violations(tmp_path, 6) == violations(tmp_path, 4) == []
+    decisions = path.parent / "backup/decisions.py"
+    decisions.write_text(
+        'import os\n\n'
+        'def capture_witness(path):\n'
+        '    locks = []\n'
+        '    for entry in os.scandir(path):\n'
+        '        if entry.name == "SingletonLock":\n'
+        '            locks.append(os.readlink(entry.path))\n'
+        '    return Witness(singleton_lock_target=locks[0] if locks else None)\n'
+    )
+    desk = path.parent / "oc_desk.py"
+    desk.write_text('import oc_common\nimport oc_common as common\ncommon.cap_line("x", 10)\n')
+    assert violations(tmp_path, 6) == violations(tmp_path, 4) == violations(tmp_path, 2) == violations(tmp_path, 7) == []
 
 
 def test_w7_existing_engine_guard_allowlists_are_narrowed_not_emptied():
