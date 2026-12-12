@@ -174,14 +174,16 @@ class RegistryMapping(unittest.TestCase):
 
 class AccountFilter(unittest.TestCase):
     def test_registry_form_selects_provider_and_label(self):
-        self.assertEqual(account_terms("chatgpt:work"), [("provider", "openai"), ("billing_account", "work")])
-        self.assertEqual(account_terms("grok:main"), [("provider", "xai"), ("billing_account", "main")])
-        self.assertEqual(account_terms("ledger:go"), [("billing_account", "go")])
-        self.assertEqual(account_terms("personal"), [("billing_account", "personal")])
-        self.assertEqual(account_terms("env:XAI_API_KEY"), [("billing_account", "env:XAI_API_KEY")])
+        self.assertEqual(account_terms("chatgpt:work"),
+                         [("billing_provider", "openai"), ("billing_account_label", "work")])
+        self.assertEqual(account_terms("grok:main"),
+                         [("billing_provider", "xai"), ("billing_account_label", "main")])
+        self.assertEqual(account_terms("ledger:go"), [("billing_account_label", "go")])
+        self.assertEqual(account_terms("personal"), [("billing_account_label", "personal")])
+        self.assertEqual(account_terms("env:XAI_API_KEY"), [("billing_account_label", "env:XAI_API_KEY")])
         self.assertEqual(account_terms(None), [])
         clause, params = where_clause(0, 1, account="chatgpt:personal")
-        self.assertEqual(clause, "timestamp>=? AND timestamp<? AND provider=? AND billing_account=?")
+        self.assertEqual(clause, "timestamp>=? AND timestamp<? AND billing_provider=? AND billing_account_label=?")
         self.assertEqual(params, [0, 1, "openai", "personal"])
 
 
