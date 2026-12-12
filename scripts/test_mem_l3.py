@@ -27,9 +27,12 @@ def header(ap="ROOTAP", created="2026-12-01T12:00:00Z"):
     return f"---\nnode: fixture\nap: {ap}\nprogram: ROOTAP\ncreated: {created}\nstate: live\n---\n\n"
 
 
-def fixture_repo(tmp_path):
+def fixture_repo(tmp_path, *, manifested=True):
     repo = Repo(tmp_path / "nexus")
     repo.init()
+    # Every ingest fixture is post-cutover, even when it contains only standalone records.
+    if manifested:
+        commit(repo, {"manifest.json": json.dumps(manifest.empty_index_manifest("2026-12-01T12:01:00Z"))})
     return repo
 
 
@@ -87,11 +90,12 @@ def test_git_ingest_chapters_book_relays_stamps_dates_and_deleted_records(tmp_pa
     commit(repo, {book: changed_book})
     reader = l3.GitRead(repo.path)
     second = l3.ingest(args(db), config(repo), wf=FakeWF([]), repo=reader)
-    assert reader.read_paths == [book] and second["files"] == 1 and second["deleted"] == 2
+    assert [p for p in reader.read_paths if not manifest.is_manifest_path(p)] == [book]
+    assert second["files"] == 1 and second["deleted"] == 2
     assert db.execute("SELECT count(*) FROM docs WHERE path=?", (book,)).fetchone()[0] == 1
     reader = l3.GitRead(repo.path)
     third = l3.ingest(args(db), config(repo), wf=FakeWF([]), repo=reader)
-    assert third["files"] == 0 and reader.read_paths == [] and third["documents"] == 0
+    assert third["files"] == 0 and reader.read_paths == ["manifest.json"] and third["documents"] == 0
     db.close()
 
 
@@ -265,7 +269,7 @@ def test_manifested_record_kind_is_projected_into_the_locked_l3_vocabulary(tmp_p
                                   **files})
     result = l3.ingest(args(db), config(repo), wf=FakeWF([]), repo=l3.GitRead(repo.path))
     assert result["documents"] == 6  # the five records plus the unit's README index page
-    rows = {row["path"]: dict(row) for row in db.execute("SELECT path,kind,state,meta_json FROM docs WHERE level=3")}
+    rows = {row["path"]: dict(row) for row in db.execute("SELECT path,kind,export_state,meta_json FROM docs WHERE level=3")}
     kinds = {path.rsplit("--", 1)[-1].removesuffix(".md"): row["kind"] for path, row in rows.items()
              if path != f"{folder}/README.md"}
     assert kinds == {"socket": "result", "human": "for-human", "verdict": "result", "spec": "spec", "page": "other"}
@@ -290,15 +294,17 @@ def test_a_manifest_only_commit_refreshes_its_unit_incrementally(tmp_path):
     first = l3.ingest(args(db, full=True), cfg, wf=FakeWF([]), repo=l3.GitRead(repo.path))
     assert first["documents"] == 2  # the chapter and the unit's README index page
     key = "nx:" + chapter
-    before = dict(db.execute("SELECT kind,state,modified_ts FROM docs WHERE key=?", (key,)).fetchone())
-    assert before["state"] == "live" and before["modified_ts"] > 0
+    before = dict(db.execute("SELECT kind,export_state,modified_ts FROM docs WHERE key=?", (key,)).fetchone())
+    assert before["export_state"] == "live" and before["modified_ts"] > 0
     # A manifest-only commit: the Markdown file does not change, only the record's export state does.
     frozen = record(chapter, node="00000003-0000-4000-8000-000000000000", ap="[ap:CHAP01]", state="frozen")
     commit_manifests(repo, unit_manifest(folder, [frozen]), {}, message="Manifest-only export_state flip")
-    second = l3.ingest(args(db), cfg, wf=FakeWF([]), repo=l3.GitRead(repo.path))
-    assert second["documents"] == 2 and second["files"] == 2   # both expanded paths, never the manifest
-    after = dict(db.execute("SELECT kind,state,modified_ts FROM docs WHERE key=?", (key,)).fetchone())
-    assert after["state"] == "frozen" and after["kind"] == before["kind"]
+    reader = l3.GitRead(repo.path)
+    second = l3.ingest(args(db), cfg, wf=FakeWF([]), repo=reader)
+    assert second["documents"] == 1 and second["files"] == 1
+    assert [p for p in reader.read_paths if not manifest.is_manifest_path(p)] == [chapter]
+    after = dict(db.execute("SELECT kind,export_state,modified_ts FROM docs WHERE key=?", (key,)).fetchone())
+    assert after["export_state"] == "frozen" and after["kind"] == before["kind"]
     assert json.loads(db.execute("SELECT meta_json FROM docs WHERE key=?", (key,)).fetchone()[0])[
         "export_state"] == "frozen"
     assert db.execute("SELECT count(*) FROM docs WHERE path LIKE '%manifest.json'").fetchone()[0] == 0
@@ -327,9 +333,9 @@ def test_an_expanded_record_with_an_old_creation_date_keeps_a_nonzero_modified_t
     touched = {**aged, "export_state": "frozen"}
     commit_manifests(repo, unit_manifest(folder, [touched]), {}, message="Manifest-only metadata update")
     second = l3.ingest(args(db), cfg, wf=FakeWF([]), repo=l3.GitRead(repo.path))
-    assert second["documents"] == 2 and second.get("expired_skipped", 0) == 0
-    row = dict(db.execute("SELECT path,state,modified_ts,event_ts FROM docs WHERE path=?", (old,)).fetchone())
-    assert row["state"] == "frozen" and row["modified_ts"] > 0
+    assert second["documents"] == 1 and second.get("expired_skipped", 0) == 0
+    row = dict(db.execute("SELECT path,export_state,modified_ts,event_ts FROM docs WHERE path=?", (old,)).fetchone())
+    assert row["export_state"] == "frozen" and row["modified_ts"] > 0
     assert row["event_ts"] < row["modified_ts"]
     db.close()
 
@@ -353,7 +359,7 @@ def test_a_standalone_manifested_html_report_indexes_with_zero_unit_records(tmp_
     assert "Visible standalone report prose." in text
     assert "Do not index this script" not in text
     assert "Hidden CSS" not in text and "Hidden vector text" not in text
-    assert store.get_meta(db, "l3_commit") == reader.sha
+    assert store.get_watermark(db, "l3_nexus")["cursor_text"] == reader.sha
     db.close()
 
 
@@ -382,7 +388,7 @@ def test_a_unit_manifested_html_report_beside_a_unit_record_indexes(tmp_path):
     assert "Visible unit report words." in text
     assert "Do not index this script" not in text
     assert "Hidden CSS" not in text and "Hidden vector text" not in text
-    assert store.get_meta(db, "l3_commit") == reader.sha
+    assert store.get_watermark(db, "l3_nexus")["cursor_text"] == reader.sha
     db.close()
 
 

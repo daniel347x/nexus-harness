@@ -83,6 +83,7 @@ CREATE INDEX docs_program ON docs(program);
 CREATE INDEX docs_session ON docs(session);
 CREATE INDEX docs_source ON docs(source_kind, source_id);
 CREATE INDEX docs_level_adj ON docs(level, adjudication_state);
+CREATE INDEX IF NOT EXISTS docs_level_path ON docs(level, path);
 CREATE TABLE chunks(
   chunk_id INTEGER PRIMARY KEY,
   doc_id INTEGER NOT NULL REFERENCES docs(doc_id) ON DELETE CASCADE,
@@ -189,10 +190,10 @@ class Index(sqlite3.Connection):
 #   id=opc-memory@open_index,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=The one read-write opener for ingest and CLI readers: creates a fresh schema-v3 index (index_manifest singleton, typed watermarks, split doc state axes, integer canonical chunk pairs) under WAL with incremental reclaim, or migrates a v2 file through the atomic migrate_v2_to_v3 transaction; Index.commit can wait on another writer and reclaim converted files. Callers needing a strictly read-only existing index use open_reader instead.,
+#   comment=The one read-write opener creates or atomically migrates the schema-v3 index under WAL with incremental reclaim and idempotently adds docs_level_path for indexed L3 path reads without a version bump. Index.commit can wait on another writer and reclaim converted files; strictly read-only callers use open_reader instead.,
 # ]
 def open_index(path: Path | str | None = None, *, cfg: dict | None = None) -> Index:
-    """Open a schema-v3 index, creating a fresh one or migrating a v2 file atomically."""
+    """Open or migrate v3 and ensure its additive level/path index without changing the version."""
     if path is None:
         from memory.config import load
         cfg = cfg or load()
@@ -230,6 +231,7 @@ def open_index(path: Path | str | None = None, *, cfg: dict | None = None) -> In
     if "page_sha" not in {r["name"] for r in db.execute("PRAGMA table_info(vec)")}:
         db.execute("ALTER TABLE vec ADD COLUMN page_sha TEXT")
     db.execute(EMBED_SCHEMA)
+    db.execute("CREATE INDEX IF NOT EXISTS docs_level_path ON docs(level, path)")
     db.commit()
     return db
 

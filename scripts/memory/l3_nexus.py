@@ -19,6 +19,10 @@ from oc_export_manifest import (ManifestMissingError, is_manifest_path, unit_ide
 
 
 ROOTS = ("programs", "reports", "docks")
+BATCH_FILES = 64
+BATCH_BYTES = 16 * 1024 * 1024
+UNIT_RECORD_FIELDS = ("unit_id", "unit_core", "program_profile", "title", "node_uuid",
+                      "created_at", "created_day_ny")
 RECORD_HEADING = re.compile(r"^(#{1,6}) (?:\[ap:([A-Z0-9]{4,8})\] (.*)|(📇 Card.*))$")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
@@ -27,10 +31,10 @@ FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 #   id=opc-memory@GitRead,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Pins one nexus-data commit for changed-path selection and exact blob reads; reuses the first-fill log for file dates and limits incremental metadata walks to the changed commit range without reading the working tree.,
+#   comment=Pins one nexus-data commit for changed paths and exact blob reads; reads prior manifests in one revision-addressed cat-file batch and obtains blob sizes before bounded payload batches. Reuses scoped Git logs for dates without reading the working tree.,
 # ]
 class GitRead:
-    """One pinned Git snapshot, read only; no working-tree enumeration."""
+    """Pinned current and explicit prior Git blobs, with size-aware batches and no working-tree reads."""
 
     def __init__(self, path):
         self.path = Path(path)
@@ -71,11 +75,15 @@ class GitRead:
 
     def read(self, paths):
         """Read exactly these paths at the pinned SHA in one cat-file process."""
+        self.read_paths.extend(paths)
+        return self.read_at(self.sha, paths)
+
+    def read_at(self, rev, paths):
+        """Read exactly these paths at one revision in a single cat-file batch."""
         if not paths:
             return {}
-        self.read_paths.extend(paths)
         raw = self.git("cat-file", "--batch", binary=True,
-                       input_bytes="".join(f"{self.sha}:{path}\n" for path in paths).encode("utf-8"))
+                       input_bytes="".join(f"{rev}:{path}\n" for path in paths).encode("utf-8"))
         stream, files = io.BytesIO(raw), {}
         for path in paths:
             header = stream.readline().decode("utf-8", "replace").rstrip("\n")
@@ -89,6 +97,15 @@ class GitRead:
                 raise RuntimeError("git cat-file returned an incomplete object")
             files[path] = blob.decode("utf-8", "replace") if kind == "blob" else None
         return files
+
+    def sizes(self, paths):
+        """Get pinned blob sizes without materializing their text; missing paths weigh zero."""
+        if not paths:
+            return {}
+        text = self.git("cat-file", "--batch-check=%(objecttype) %(objectsize)",
+                        input_bytes="".join(f"{self.sha}:{path}\n" for path in paths).encode("utf-8"))
+        return {path: int(line.split()[1]) if line.startswith("blob ") else 0
+                for path, line in zip(paths, text.splitlines(), strict=True)}
 
     def _log_times(self):
         """One scoped range walk supplies both path selection and file dates."""
@@ -370,9 +387,13 @@ def document(db, path, item, modified, program_title=None, *, unit_manifest=None
     return built
 
 
-def delete_path(db, path, retained=(), *, level=3):
-    gone = [row[0] for row in db.execute("SELECT key FROM docs WHERE level=? AND path=?", (level, path))
-            if row[0] not in retained]
+def delete_path(db, path, retained=(), *, level=3, keys=None):
+    """Reconcile vanished records using prefetched keys, or one indexed standalone path read."""
+    if keys is None:
+        keys = [row[0] for row in db.execute(
+            "SELECT key FROM docs WHERE level=? AND path=?", (level, path))]
+    retained = set(retained)
+    gone = [key for key in keys if key not in retained]
     for key in gone:
         store.delete_doc(db, key)
     return len(gone)
@@ -453,16 +474,55 @@ def _record_path(path: str) -> bool:
         path.endswith(".md") or labels.kind_of_title("", path=path) == "html-report")
 
 
-def _unit_markdown_paths(db, unit_manifest, folder):
-    """Every Markdown path one unit's manifest — or its already-indexed L3 docs — names under `folder`; a
-    removed or renamed record is re-read (and so reconciled) by this one list."""
+def _unit_markdown_paths(unit_manifest, indexed_paths=()):
+    """All manifest-named and prefetched indexed Markdown paths for a full unit refresh."""
     named = [unit_manifest.get(name) for name in ("card_path", "book_path", "index_path")]
     named.extend(record.get("path") for record in unit_manifest.get("records") or ())
-    named.extend(row[0] for row in db.execute(
-        "SELECT DISTINCT path FROM docs WHERE level=3 AND substr(path, 1, ?) = ?",
-        (len(folder) + 1, folder + "/")))
+    named.extend(indexed_paths)
     return sorted({str(path) for path in named
                    if path and str(path).endswith(".md") and not is_manifest_path(str(path))})
+
+
+def _manifest_changed_paths(old, new, indexed_paths=()):
+    """Ignore timestamp-only noise; refresh changed record entries or the whole affected unit."""
+    if old is None or any(old.get(field) != new.get(field) for field in UNIT_RECORD_FIELDS):
+        paths = set(_unit_markdown_paths(new, indexed_paths)) | (
+            set(_unit_markdown_paths(old)) if old else set())
+        # HTML reports use the same unit metadata in document/context as Markdown records.
+        paths.update(path for path in indexed_paths if _record_path(path))
+        for unit in (old, new):
+            for artifact in (unit or {}).get("artifacts") or ():
+                paths.update(f"{artifact['repo_dir']}/{name}" for name in artifact.get("files") or ()
+                             if _record_path(f"{artifact['repo_dir']}/{name}"))
+        return paths
+    before = {r["path"]: {k: v for k, v in r.items() if k != "updated_at"}
+              for r in old.get("records") or ()}
+    after = {r["path"]: {k: v for k, v in r.items() if k != "updated_at"}
+             for r in new.get("records") or ()}
+    paths = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    for field in ("card_path", "book_path", "index_path"):
+        if old.get(field) != new.get(field):
+            paths.update(path for path in (old.get(field), new.get(field)) if path)
+    return paths
+
+
+def _path_batches(paths, sizes, groups=None):
+    """Bound aggregate payloads by count and bytes, keeping unit groups separate.
+
+    An indivisible blob larger than the byte budget travels alone, never refused or truncated.
+    """
+    batch, total, group = [], 0, None
+    for path in paths:
+        current = groups[path] if groups is not None else None
+        size = sizes.get(path, 0)
+        if batch and (current != group or len(batch) >= BATCH_FILES or total + size > BATCH_BYTES):
+            yield batch
+            batch, total = [], 0
+        batch.append(path)
+        total += size
+        group = current
+    if batch:
+        yield batch
 
 
 def _manifest_added(reader, previous):
@@ -476,9 +536,10 @@ def _manifest_added(reader, previous):
 #   id=opc-memory@l3_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads changed program Markdown and HTML reports at one pinned Git commit with shared scoped logs for paths and dates, skipping sources past L3's retention window, replacing vanished records and verifying relays; reads the root manifest.json first (a missing one raises ManifestMissingError naming manifest-backfill), takes unit/record identity from <unit>/manifest.json blobs at the same commit and raises ManifestMissingError for an advertised folder without one instead of a live frontmatter fallback, never indexes a manifest.json, and partitions cache-only Manager stream exports and unchanged pages. A changed unit manifest, or a root manifest added since the previous commit, expands that unit's card, book, index, records and indexed doc paths into this run with a non-zero modification date, so a manifest-only commit refreshes L3's metadata without admitting the manifest itself.,
+#   comment=Reads manifest-authoritative L3 records at one pinned commit and fails closed without root or advertised unit manifests. Diffs prior manifests to expand only changed records unless unit-wide metadata changed or the manifest is new; ignores updated_at noise. Prefetches indexed paths and dates once, then reads and reconciles unit-grouped 64-file / 16 MiB batches with explicit transactions and per-batch commits; oversized individual blobs travel alone. Publishes the Git watermark only after every batch and Manager stream succeeds, so interrupted backfills retain completed batches without claiming full coverage.,
 # ]
 def ingest(args, cfg, *, wf=None, repo=None):
+    """Diff manifest metadata and stream resumable L3 batches; publish coverage only on complete success."""
     db = args.store
     now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     reader = repo or GitRead(cfg["nexus_data"])
@@ -489,7 +550,15 @@ def ingest(args, cfg, *, wf=None, repo=None):
             "Root manifest.json is missing at HEAD; run `oc.sh export manifest-backfill` first.")
     index = validate_index_manifest(json.loads(raw_index))
     changed = reader.changed(previous, full=getattr(args, "full", False),
-                             since=first_since(args, cfg) if not previous else None)
+                              since=first_since(args, cfg) if not previous else None)
+    indexed_modified = {row[0]: row[1] for row in db.execute(
+        "SELECT path, MAX(modified_ts) FROM docs WHERE level=3 AND path IS NOT NULL GROUP BY path")}
+    indexed_keys = {}
+    for row in db.execute("SELECT path, key FROM docs WHERE level=3 AND path IS NOT NULL"):
+        indexed_keys.setdefault(row[0], []).append(row[1])
+    indexed_units = {}
+    for path in indexed_keys:
+        indexed_units.setdefault(unit_ident_for_path(index, path), []).append(path)
     paths = sorted({path for path in changed if _record_path(path)})
     folders = {}
     for path in paths:
@@ -509,79 +578,95 @@ def ingest(args, cfg, *, wf=None, repo=None):
             folder = str((entry or {}).get("folder") or "")
             if folder:
                 advertised.setdefault(folder, core)
-    raw_units = reader.read([f"{folder}/manifest.json" for folder
-                             in sorted(set(folders.values()) | set(advertised)) if folder])
+    manifest_paths = [f"{folder}/manifest.json" for folder
+                      in sorted(set(folders.values()) | set(advertised)) if folder]
+    manifest_cores = {f"{folder}/manifest.json": core for core, folder in folders.items() if folder}
+    manifest_cores.update({f"{folder}/manifest.json": core for folder, core in advertised.items()})
     units_by_core, records_by_path, expanded = {}, {}, {}
-    for core, folder in folders.items():
-        raw = raw_units.get(f"{folder}/manifest.json")
-        if raw is None:
-            raise ManifestMissingError(
-                f"{folder}/manifest.json is missing; run `oc.sh export manifest-backfill` first.")
-        units_by_core[core] = validate_unit_manifest(json.loads(raw))
+    for batch in _path_batches(manifest_paths, reader.sizes(manifest_paths)):
+        raw_units = reader.read(batch)
+        for path in batch:
+            raw = raw_units.pop(path)
+            if raw is None:
+                raise ManifestMissingError(
+                    f"{path} is missing; run `oc.sh export manifest-backfill` first.")
+            units_by_core[manifest_cores[path]] = validate_unit_manifest(json.loads(raw))
+            del raw
+        del raw_units
+    old_units = reader.read_at(previous, [f"{folder}/manifest.json" for folder in sorted(advertised)]) \
+        if previous and advertised else {}
     for folder, core in sorted(advertised.items()):
-        raw = raw_units.get(f"{folder}/manifest.json")
-        if raw is None:
-            raise ManifestMissingError(
-                f"{folder}/manifest.json is missing; run `oc.sh export manifest-backfill` first.")
-        unit_manifest = units_by_core.get(core) or validate_unit_manifest(json.loads(raw))
-        units_by_core[core] = unit_manifest
+        unit_manifest = units_by_core[core]
+        old_raw = old_units.pop(f"{folder}/manifest.json", None)
+        old_manifest = validate_unit_manifest(json.loads(old_raw)) if old_raw is not None else None
         stamp = reader.modified([f"{folder}/manifest.json"]).get(f"{folder}/manifest.json") or now
-        for path in _unit_markdown_paths(db, unit_manifest, folder):
+        for path in _manifest_changed_paths(old_manifest, unit_manifest, indexed_units.get(core, ())):
             expanded.setdefault(path, stamp)
+        del old_raw, old_manifest
+    del old_units
     for unit_manifest in units_by_core.values():
         for record_entry in unit_manifest.get("records") or ():
             records_by_path[record_entry["path"]] = record_entry
-    paths = sorted({path for path in set(paths) | set(expanded) if _record_path(path)})
-    files = reader.read(paths)
-    modified = reader.modified([path for path, text in files.items() if text is not None])
+    paths = {path for path in set(paths) | set(expanded) if _record_path(path)}
+    groups = {path: unit_ident_for_path(index, path) or "" for path in paths}
+    paths = sorted(paths, key=lambda path: (groups[path], path))
+    modified = reader.modified(paths)
     for path, stamp in expanded.items():
         if not modified.get(path):
-            stored = db.execute("SELECT MAX(modified_ts) FROM docs WHERE level=3 AND path=?", (path,)).fetchone()[0]
-            modified[path] = int(stored or 0) or stamp
+            modified[path] = int(indexed_modified.get(path) or 0) or stamp
     counts = {"files": len(paths), "documents": 0, "unchanged": 0, "deleted": 0,
               "commit": reader.sha}
-    parsed = {}
     titles = {row["program"]: row["title"] for row in db.execute(
         "SELECT program,title FROM docs WHERE level=3 AND kind='root' AND program IS NOT NULL")}
-    for path, text in files.items():
-        if text is None:
-            continue
-        core = unit_ident_for_path(index, path)
-        unit_manifest = units_by_core.get(core) if core else None
-        record_manifest = records_by_path.get(path)
-        if path.endswith(".html"):
-            parser = ReportText()
-            parser.feed(text)
-            parser.close()
-            body = parser.markdown()
-            ident = Path(path).parent.name
-            item = record(parser.title or ident, body, {})
-            item["ap"] = ident
-            parsed[path] = [item]
-        else:
-            parsed[path] = split_records(
-                text, path, manifest_meta=_manifest_meta(unit_manifest, record_manifest, path))
-        if unit_manifest and unit_manifest.get("unit_id"):
-            titles.setdefault(unit_manifest["unit_id"], unit_manifest.get("title"))
-    for path, text in files.items():
-        retained = []
-        file_mod = modified.get(path, 0)
-        core = unit_ident_for_path(index, path)
-        unit_manifest = units_by_core.get(core) if core else None
-        record_manifest = records_by_path.get(path)
-        program = unit_manifest["unit_id"] if unit_manifest else None
-        for item in parsed.get(path, []):
-            built = document(db, path, item, file_mod, titles.get(program),
-                             unit_manifest=unit_manifest, record_manifest=record_manifest)
-            if retention.is_expired(3, built[0]["event_ts"], built[0].get("modified_ts"), now, cfg, admission=True):
-                counts["expired_skipped"] = counts.get("expired_skipped", 0) + 1
-                continue
-            retained.append(built[0]["key"])
-            if pages.write_doc(db, built):
-                counts["documents"] += 1
-            else:
-                counts["unchanged"] += 1
-        counts["deleted"] += delete_path(db, path, retained)
+    titles.update({unit["unit_id"]: unit.get("title") for unit in units_by_core.values() if unit.get("unit_id")})
+    for batch in _path_batches(paths, reader.sizes(paths), groups):
+        files = reader.read(batch)
+        # Enclose the first upsert's savepoint as well as edges.copy_of in this batch transaction.
+        if not db.in_transaction:
+            db.execute("BEGIN")
+        try:
+            for path in batch:
+                text = files.pop(path)
+                unit_manifest = units_by_core.get(groups[path])
+                record_manifest = records_by_path.get(path)
+                program = unit_manifest["unit_id"] if unit_manifest else None
+                items = []
+                if text is not None:
+                    if path.endswith(".html"):
+                        parser = ReportText()
+                        parser.feed(text)
+                        parser.close()
+                        ident = Path(path).parent.name
+                        item = record(parser.title or ident, parser.markdown(), {})
+                        item["ap"] = ident
+                        items = [item]
+                        del parser
+                    else:
+                        items = split_records(
+                            text, path, manifest_meta=_manifest_meta(unit_manifest, record_manifest, path))
+                del text
+                retained = []
+                for item in items:
+                    built = document(db, path, item, modified.get(path, 0), titles.get(program),
+                                     unit_manifest=unit_manifest, record_manifest=record_manifest)
+                    if retention.is_expired(3, built[0]["event_ts"], built[0].get("modified_ts"),
+                                            now, cfg, admission=True):
+                        counts["expired_skipped"] = counts.get("expired_skipped", 0) + 1
+                        continue
+                    retained.append(built[0]["key"])
+                    if pages.write_doc(db, built):
+                        counts["documents"] += 1
+                    else:
+                        counts["unchanged"] += 1
+                counts["deleted"] += delete_path(db, path, retained, keys=indexed_keys.get(path, ()))
+                # Do not carry the last parsed record or chunk payload into the next read batch.
+                del items
+                item = built = None
+            del files
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
     counts.update(asyncio.run(stream_roots(args, cfg, wf=wf)))
     counts.update(git_seconds=round(reader.seconds, 3), git_bytes=reader.bytes_read)
     if previous != reader.sha:

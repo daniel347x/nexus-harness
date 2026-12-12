@@ -16,9 +16,12 @@ L5_PAGE_SIZE = 200
 L5_INCREMENTAL_PAGES = 5
 
 
-def edge(src, rel, dst, level, *, dst_level=None, how="declared", ts=None):
-    return {"src": src, "rel": rel, "dst": dst, "src_level": level,
+def edge(src, rel, dst, level, *, dst_level=None, how="declared", ts=None, meta_json=None):
+    item = {"src": src, "rel": rel, "dst": dst, "src_level": level,
             "dst_level": dst_level, "how": how, "ts": ts}
+    if meta_json is not None:
+        item["meta_json"] = meta_json
+    return item
 
 
 def program_ref(value):
@@ -106,9 +109,10 @@ def claim_document(db, claim, topic, path, modified):
 #   id=opc-memory@ruling_document,
 #   slice_labels=opc-memory-time,opc-desk-rulings,
 #   kind=ast,
-#   comment=Builds DB-backed L5 docs at desk:DR ids with the authoritative update clock; filters the raw Desk state into the locked v3 adjudication_state while the raw state stays verbatim in meta_json, and content fingerprints include current fate delivery and report metadata while immutable summary and grill text keep page_sha and existing vectors unchanged.,
+#   comment=Builds DB-backed L5 docs at desk:DR ids with the authoritative update clock; filters the raw Desk state into the locked v3 adjudication_state while the raw state stays verbatim in meta_json, and content fingerprints include current fate delivery and report metadata while immutable summary and grill text keep page_sha and existing vectors unchanged; a verified rests_on edge carries its exact quotation in edge metadata, chosen from a note whose quotation actually verifies, so a later level-one rechunk can recover it without guessing.,
 # ]
 def ruling_document(db, ruling, path=None, modified=0):
+    """Build L5 text and keep the exact verified rests_on quotation on its edge for L1 migrations."""
     meta = deepcopy({key: value for key, value in ruling.items() if key not in {"title", "notes"}})
     # Desk rulings legitimately use confirmed/overruled, which the locked v3
     # adjudication_state CHECK does not allow; the raw state stays in meta_json.
@@ -136,18 +140,20 @@ def ruling_document(db, ruling, path=None, modified=0):
             linked.extend(edges.mentions(chunk["text"], f"{key}¶{chunk['seq']}", 5, ts))
     for rest in meta.get("rests_on", []):
         target = rest["ref"] if isinstance(rest, dict) else rest
+        climbs_to = rest.get("climbs_to") if isinstance(rest, dict) else None
         matching = [note for note in notes if note.get("basis") == "quoted"
                     and note.get("load_bearing") and note.get("ref") == target and note.get("quote")]
-        verified = any(
-            quote.check(note["quote"], db.doc_text(target)) and
-            (verified_quote(db, note["quote"], target) if target.startswith("h:") else
-             quote.find(db, note["quote"], source_ref=rest.get("climbs_to")).found)
-            for note in matching)
+        chosen = next((note for note in matching
+                       if quote.check(note["quote"], db.doc_text(target)) and
+                       (verified_quote(db, note["quote"], target) if target.startswith("h:") else
+                        quote.find(db, note["quote"], source_ref=climbs_to).found)), None)
+        verified = chosen is not None
         if isinstance(rest, dict):
             rest["verified"] = verified
         linked.append(edge(key, "rests_on", target, 5,
                            dst_level=rest.get("level") if isinstance(rest, dict) else None,
-                           how="verified" if verified else "declared", ts=ts))
+                           how="verified" if verified else "declared", ts=ts,
+                           meta_json={"quote": chosen["quote"]} if chosen else None))
     item = (meta.get("item") or {}).get("ref")
     if item:
         linked.append(edge(key, "for_item", "item:" + item, 5, ts=ts))
