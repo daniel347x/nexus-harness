@@ -418,6 +418,7 @@ def test_read_facts_and_real_plan_keep_the_typed_live_hold(monkeypatch, hold_cod
     monkeypatch.setattr(oc_freeze, "live_sockets", sockets)
     monkeypatch.setattr(oc_freeze, "live_sessions", lambda *a, **kw: {
         "readable": False, "sessions": [], "notes": ["A typed coverage failure"], "hold_codes": {hold_code}})
+    monkeypatch.setattr(cut, "_all_room_tenures", lambda *a, **kw: [])
     bundle = asyncio.run(cut.read_facts(None, PROGRAM, copy.deepcopy(ROOT), [], {}))
     plan = cut.plan_cut(copy.deepcopy(ROOT), [], bundle, interface={})
     assert hold_code in {row["kind"] for row in plan["hold_records"]}

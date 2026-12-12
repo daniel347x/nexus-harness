@@ -265,6 +265,9 @@ def cfg_for(folder, store):
     nexus.mkdir(exist_ok=True)
     if not (nexus / ".git").exists():
         subprocess.run(["git", "init", "--quiet", str(nexus)], check=True, capture_output=True, timeout=30)
+    import oc_export_manifest
+    (nexus / "manifest.json").write_bytes(
+        oc_export_manifest.dump_manifest(oc_export_manifest.empty_index_manifest("2026-12-12T00:00:00Z")))
     return {"state_dir": str(folder / "state"), "nexus_data": str(nexus),
             "engine_store_path": str(store.path), "index_path": str(folder / "memory.sqlite3"),
             "fresh_days": 30, "seats": {"proxy": {"agent": "quick-grok47sub-xhigh", "context_target": 0.6}}}

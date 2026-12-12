@@ -208,7 +208,7 @@ def test_programless_pinned_visible_seat_records_actual_id_before_delivery_and_i
     assert launches == [{"agent": expected["agent"], "socket": "[ap:GATHER]", "model": expected["model"],
                          "variant": expected["variant"], "program": None, "parent_seat": None, "lookup_conductor": False,
                          "map_handles": [], "title": "Boom research · Gapless handoff",
-                         "launcher": "oc_view.research", "default_row": "MGR_TOOL.boom"}]
+                         "launcher": "oc_view.research", "default_row": "MGR_TOOL.boom", "kind": "boom"}]
     assert waits == [("ses_ACTUAL_NATIVE_ID", 540)] * 3
     assert wf.calls == [("anchor", "point.capture", {"parent_handle": "[ap:MGRDOC]",
                                                      "name": "🔬 Boom research · Gapless handoff",

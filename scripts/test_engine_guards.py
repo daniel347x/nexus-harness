@@ -406,6 +406,41 @@ STORE_FILE_READERS = frozenset({           # established read-only evidence read
 })
 
 
+def _sqlite_connection_targets_store(tree: ast.AST) -> bool:
+    """Judge each SQLite target, not unrelated provenance or a different database elsewhere in the file."""
+    parents = {id(child): parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
+    def scope(node):
+        while node is not None and not isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
+            node = parents.get(id(node))
+        return id(node)
+
+    bindings = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name) and node.value is not None:
+                    bindings.setdefault((scope(node), target.id), []).append(node.value)
+
+    def engine_target(node, owner, seen=frozenset()):
+        if any(place in ast.unparse(node) for place in STORE_PLACE):
+            return True
+        for name in (part.id for part in ast.walk(node) if isinstance(part, ast.Name)):
+            key = (owner, name)
+            if key in seen:
+                continue
+            values = bindings.get(key, bindings.get((id(tree), name), ()))
+            if any(engine_target(value, owner, seen | {key}) for value in values):
+                return True
+        return False
+
+    return any(isinstance(node, ast.Call) and ast.unparse(node.func) == "sqlite3.connect"
+               and any(engine_target(arg, scope(node))
+                       for arg in [*node.args, *(keyword.value for keyword in node.keywords)])
+               for node in ast.walk(tree))
+
+
 def store_file_openers(repo: Path, engine: Path, *, besides: tuple[Path, ...] = ()) -> list[str]:
     """Python outside the engine that names the store's file, or opens SQLite while naming the store's place.
 
@@ -425,7 +460,7 @@ def store_file_openers(repo: Path, engine: Path, *, besides: tuple[Path, ...] = 
         text = path.read_text(encoding="utf-8", errors="replace")
         if STORE_FILE in text and rel not in STORE_FILE_MENTIONS:
             found.append(f"{rel} names {STORE_FILE}")
-        elif "sqlite3.connect" in text and any(place in text for place in STORE_PLACE):
+        elif "sqlite3.connect" in text and _sqlite_connection_targets_store(ast.parse(text)):
             found.append(f"{rel} opens SQLite where the engine's store lives")
     return found
 
@@ -508,6 +543,13 @@ def test_no_caller_outside_the_engine_opens_the_store_file(planted):
     assert not any("claude_crunch.py" in hit for hit in store_file_openers(planted, engine))
     (scripts / "claude_crunch.py").write_text(
         f"import sqlite3\nDB = sqlite3.connect('/x/{STORE_FILE}')\n", encoding="utf-8")
+    assert "scripts/claude_crunch.py opens SQLite where the engine's store lives" in store_file_openers(
+        planted, engine)
+    (scripts / "claude_crunch.py").write_text(
+        f"import sqlite3\nSOURCE = '{STORE_FILE}'\nDB = sqlite3.connect('usage.sqlite')\n", encoding="utf-8")
+    assert not any("claude_crunch.py" in hit for hit in store_file_openers(planted, engine))
+    (scripts / "claude_crunch.py").write_text(
+        f"import sqlite3\npath = '/x/{STORE_FILE}'\nDB = sqlite3.connect(path)\n", encoding="utf-8")
     assert "scripts/claude_crunch.py opens SQLite where the engine's store lives" in store_file_openers(
         planted, engine)
     _w2c_assert_no_new_findings(store_file_openers(REPO, ENGINE, besides=(Path(__file__).resolve(),)),
@@ -2952,6 +2994,7 @@ W2C_BASE_PIN_KNOWN_RED = {
     ),
     "meta_tables": (
         'engine/keeper.py names meta_sessions',
+        'engine/keeper.py names meta_programs',   # W6-Alloc's indexed quiet-system reconcile in the keeper owner
         'engine/mark/migrate.py names meta_sessions',   # W5-A's legacy marks importer reads the index it migrates from
         'oc_steer.py names meta_records',
     ),
@@ -4290,7 +4333,10 @@ def _h05_record_kinds_reader_findings(root: Path) -> list[str]:
     for path in _w2c_production_python(root):
         if path in allowed:
             continue
-        if "record_kinds.toml" in path.read_text(encoding="utf-8", errors="replace"):
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        prose = _w2c_docstrings(tree)
+        if any(isinstance(node, ast.Constant) and isinstance(node.value, str)
+               and id(node) not in prose and "record_kinds.toml" in node.value for node in ast.walk(tree)):
             found.append(f"{path.relative_to(root).as_posix()} names record_kinds.toml")
     return found
 
@@ -4344,6 +4390,9 @@ def test_h05_no_duplicate_record_kinds_map(tmp_path):
 
     (scripts / "oc_planted.py").write_text("PATH = 'config/record_kinds.toml'\n", encoding="utf-8")
     assert _h05_record_kinds_reader_findings(scripts) == ["oc_planted.py names record_kinds.toml"]
+    (scripts / "oc_planted.py").write_text('"""Vocabulary comes from config/record_kinds.toml."""\n',
+                                          encoding="utf-8")
+    assert _h05_record_kinds_reader_findings(scripts) == []
 
     (scripts / "record_kinds.py").write_text("import yaml\n", encoding="utf-8")
     assert _h05_record_kinds_import_findings(scripts / "record_kinds.py") == ["record_kinds.py imports yaml"]

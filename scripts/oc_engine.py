@@ -1066,7 +1066,7 @@ def claude_processes() -> int:
 #   id=oc-engine@process_cpu,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Read OpenCode process CPU ticks from WSL proc without a sleep or PowerShell, taking the exact boot/PID/start identity from the shared proc_witness (honoring a patched oc_engine.PROC seam when tests redirect proc). A saved identity must match both the sampled PID and proc_witness.witness_matches, so a replaced, mismatched, or unreadable process stays unavailable and never becomes an alarm.,
+#   comment=Read OpenCode process identity and CPU counters through the shared proc_witness owner without a sleep or PowerShell, honoring the caller's explicit proc root. A saved PID and start identity must match witness_matches before the counter sample; replaced, mismatched or unreadable processes stay unavailable rather than becoming alarms.,
 # ]
 def process_cpu(pid: int, expected: dict | None = None) -> dict:
     """One cheap CPU counter sample; the process identity comes from proc_witness and a saved identity is checked
@@ -1095,12 +1095,9 @@ def process_cpu(pid: int, expected: dict | None = None) -> dict:
             _proc_witness.PROC = prev_proc
             _proc_witness.BOOT_ID_PATH = prev_boot
     try:
-        stat = (PROC / str(pid) / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
         return {"pid": witness["pid"], "start_ticks": witness["start_ticks"],
-                "ticks": int(stat[11]) + int(stat[12]),
                 "boot": witness["boot_id"],
-                "at": float((PROC / "uptime").read_text(encoding="utf-8").split()[0]),
-                "hz": os.sysconf("SC_CLK_TCK")}
+                **_proc_witness.read_cpu_counters(pid, proc=PROC)}
     except (OSError, ValueError, IndexError):
         return {"error": "OpenCode CPU counters are unavailable in proc"}
 

@@ -152,7 +152,7 @@ def test_workflowy_statuses_drain_room_pages_and_primary_uses_holder(monkeypatch
     pages = [call[1] for call in room.calls if call[0] == "programs"]
     assert len(pages) == 2 and all(page.get("include_sealed") is True for page in pages)
     assert pages[1]["cursor"] == "second"
-    assert census._workflowy_primary() == 412
+    assert census._workflowy_primary() == "412"
     assert ("holder", "primary") in room.calls
 
 

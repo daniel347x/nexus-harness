@@ -154,9 +154,15 @@ def process_group_alive(pgid, boot=None) -> bool:
     return False
 
 
-def _stat_fields(pid: int) -> list[str] | None:
+def _stat_fields(pid: int, *, proc: Path | None = None) -> list[str] | None:
     """Fields 3 onward of one ``/proc/<pid>/stat`` line, or None when the pid is absent or malformed."""
-    text = _read_stat(pid)
+    if proc is None:
+        text = _read_stat(pid)
+    else:
+        try:
+            text = (proc / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = None
     if text is None:
         return None
     end = text.rfind(")")
@@ -166,6 +172,23 @@ def _stat_fields(pid: int) -> list[str] | None:
     if len(fields) < 20:
         return None
     return fields
+
+
+# @beacon[
+#   id=proc-witness@read_cpu_counters,
+#   slice_labels=opc-engine,opc-host-callers,
+#   kind=ast,
+#   comment=Read one process's CPU ticks and the proc uptime through the shared stat parser, honoring an explicit proc root for isolated callers and tests. Missing or malformed counters raise rather than inventing a low CPU reading; identity admission remains with proc_witness and witness_matches.,
+# ]
+def read_cpu_counters(pid: int, *, proc: Path | None = None) -> dict:
+    """One counter sample without a sleep; the caller owns its identity check and interval calculation."""
+    root = PROC if proc is None else proc
+    fields = _stat_fields(pid, proc=root)
+    if fields is None:
+        raise ValueError("process counters unavailable")
+    return {"ticks": int(fields[11]) + int(fields[12]),
+            "at": float((root / "uptime").read_text(encoding="utf-8").split()[0]),
+            "hz": os.sysconf("SC_CLK_TCK")}
 
 
 def _rss_bytes(pid: int) -> int:

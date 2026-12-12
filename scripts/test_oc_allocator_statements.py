@@ -104,6 +104,10 @@ def _room_policy(monkeypatch):
         def policy(self, handle, **kw):
             return policy(self, handle, **kw)
 
+        def program_sensitivity(self, *handles, **kwargs):
+            """These statement fixtures describe known standard programs, not company-restricted programs."""
+            return {"ok": True, "error": None, "data": {"company_facing": False}}
+
         def _reader(self):
             """The typed reads go to this test's own engine store; only `policy` is served from the notes."""
             if self._typed is None:

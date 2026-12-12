@@ -1368,7 +1368,12 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
     assert set(oc_inbox_agent.RECORD_ONLY) == records
     # The Delivery table's mail kinds, the allocator's policy records, the strand's record and the review retry are
     # records of their own tables, never inbox-log lines (render_journal answers None for each).
-    not_lines = {"alloc.policy_changed", "alloc.look_recorded", "mail.sent", "mail.delivered", "mail.withdrawn",
+    not_lines = {"alloc.policy_changed", "alloc.look_recorded",
+                 "alloc.queue_changed", "alloc.hold_changed", "alloc.spike_changed", "alloc.ladder_changed",
+                 "alloc.directive_committed", "alloc.actuation_recorded", "alloc.actuation_resolved",
+                 "alloc.look_checkpoint_committed", "alloc.price_run_recorded", "alloc.artifact_registered",
+                 "alloc.notice_recorded", "alloc.reconciled",
+                 "mail.sent", "mail.delivered", "mail.withdrawn",
                  "mail.returned", "mail.held", "mail.resolved", "mail.answered", "mail.handover_opened",
                  "mail.handover_resolved", "review_presentation_retry", "strand.recorded",
                  # the Docket's and the program record's own records: their tables and the Desk's card carry them,

@@ -371,6 +371,13 @@ def test_failed_root_discovery_is_evidence_not_a_silent_skip(monkeypatch):
 
 
 def test_only_a_known_young_clock_makes_an_age_hold(seal_fixture):
+    # The pause probe is a typed authority after W6; this age-only fixture has a known, unpaused store.
+    from engine.prog import ProgRecords
+    with Store.open() as store:
+        ProgRecords.ensure(store)
+        owner = ProgRecords(store)
+        owner.mark_migrated()
+        owner.mark_engine_typed_migrated()
     root = seal_fixture.nodes["root"]
     root["modifiedAt"] = int(time.time()) - 86400
     age, = seal_fixture_run(seal_fixture)["quick_seals"]

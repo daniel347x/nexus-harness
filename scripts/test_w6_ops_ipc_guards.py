@@ -20,6 +20,7 @@ from test_w6_ops_ipc_p1_prelude import ROOT, SCRIPT_WRAPPERS
 
 
 BASE = "fa0fcedf717fa08b0027567ab4cc3edc8453a757"
+UNIT_TIP = "eab946698977f5569713cbc55876c6429e67ee99"
 SHARED = {"scripts/_published_source_prelude.sh", "scripts/source_entry.sh"}
 PROXY = "proxy/oc_payload_proxy.sh"
 PANE = "transcription-pane/start.sh"
@@ -253,7 +254,9 @@ def test_b4_w2c_assignments_have_zero_edits(path, name):
 
 
 def test_b4_implementation_commits_do_not_edit_peer_units():
-    commits = git("rev-list", "--no-merges", f"{BASE}..HEAD", "--", *sorted(UNIT_PRODUCTION)).splitlines()
+    # The immutable certified unit owns this scope proof. Later joins and independently authorized main fixes
+    # are not Ops implementation commits; all live negative postconditions above still scan the joined tree.
+    commits = git("rev-list", "--no-merges", f"{BASE}..{UNIT_TIP}", "--", *sorted(UNIT_PRODUCTION)).splitlines()
     bad = {}
     for commit in commits:
         paths = git("diff-tree", "--no-commit-id", "--name-only", "-r", commit).splitlines()

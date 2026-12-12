@@ -151,3 +151,17 @@ def test_process_group_alive_keeps_unreadable_evidence_unknown(tmp_path, monkeyp
     monkeypatch.setattr(proc_witness, "PROC", tmp_path / "absent-proc")
     with pytest.raises(OSError, match="proc_unreadable"):
         proc_witness.process_group_alive(73)
+
+
+def test_cpu_counters_use_the_explicit_proc_root(tmp_path):
+    proc = tmp_path / "proc"
+    (proc / "4242").mkdir(parents=True)
+    text = _stat_line(4242, "S", 7, comm="worker (child)")
+    fields = text.rsplit(")", 1)[1].split()
+    fields[11:13] = ["5", "9"]
+    (proc / "4242" / "stat").write_text("4242 (worker (child)) " + " ".join(fields))
+    (proc / "uptime").write_text("123.5 42.0\n")
+    assert proc_witness.read_cpu_counters(4242, proc=proc) == {
+        "ticks": 14, "at": 123.5, "hz": os.sysconf("SC_CLK_TCK")}
+    with pytest.raises(ValueError, match="unavailable"):
+        proc_witness.read_cpu_counters(9999, proc=proc)

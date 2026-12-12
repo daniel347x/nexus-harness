@@ -397,8 +397,8 @@ def test_actuation_resolve_refuses_a_bare_worker_and_admits_manager_and_dan(tmp_
         with store.write("seats") as tx:
             tx.execute("CREATE TABLE IF NOT EXISTS seats_tenures (number INTEGER, role TEXT, session TEXT, "
                        "ended_at REAL, state TEXT, scope TEXT)")
-            tx.execute("INSERT INTO seats_tenures(number,role,session,ended_at,state) "
-                       "VALUES (1,'primary','ses_manager_on_duty',NULL,'open')")
+            tx.execute("INSERT INTO seats_tenures(number,role,session,ended_at,state,scope) "
+                       "VALUES (1,'primary','ses_manager_on_duty',NULL,'open','')")
         monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_manager_on_duty")
         assert cli_exit(monkeypatch, manager_path, *argv) == 0
         assert rows(store, "alloc_actuations")[0]["resolution_basis"] == "operator_uncertainty_override"
