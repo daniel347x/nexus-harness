@@ -200,10 +200,12 @@ class Migration:
         name = next((n for n in ("active_old_writers", "_active_old_writers") if hasattr(self.module, n)), None)
         assert name, "The complete admitted-launch cohort predicate must exist"
         original = getattr(self.module, name)
+        original = getattr(original, "_w6_original", original)
 
         def real_cohort(*args, **kwargs):
             return H.adapt(original, proc_root=str(self.proc_root), required_ancestor=self.required_ancestor)
 
+        real_cohort._w6_original = original
         monkeypatch.setattr(self.module, name, real_cohort)
         self.cohort = real_cohort
 
@@ -306,6 +308,8 @@ def test_typed_migrate_seeds_sample_swarm_and_idempotent(db, tmp_path, monkeypat
 
 def old_pause_main():
     """Child bootstrap: execute the exact pinned old oc_pause, with private external IO."""
+    import inspect
+    from engine.room import Room
     import oc_meta
     import oc_pause
     import oc_seal
@@ -317,16 +321,31 @@ def old_pause_main():
     spec = importlib.util.spec_from_file_location("w6_pinned_old_pause", script)
     old = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(old)
+    parsed = old.parser().parse_args(args)
+    engine_path = os.environ["W6_ENGINE_FILE"]
     wf = G.FileWorkflowy(os.environ["W6_EXTERNAL_FILE"])
     oc_seal.client = lambda: wf
     oc_seal.quiescence = lambda *a, **kw: (True, ["Fixture hosts are quiet."], [])
+    orig_registry_history = oc_seal.registry_history
+    if list(inspect.signature(orig_registry_history).parameters)[1:2] == ["program"]:
+        async def compat_registry_history(client, target):
+            if not (isinstance(target, str) and target.startswith("[ap:") and target.endswith("]")):
+                return await orig_registry_history(client, parsed.program)
+            return await orig_registry_history(client, target)
+        oc_seal.registry_history = compat_registry_history
     old.clock = lambda: H.T + 1
-    with Store.open(os.environ["W6_ENGINE_FILE"]) as store:
-        meta = H.meta_for(store, G.FileRecords(wf))
+
+    def isolated_room(cls, path=None):
+        own = Store.reader(path or engine_path)
+        return Room.over(own, meta=H.meta_for(own, G.FileRecords(wf), now=H.T + 1), clock=lambda: H.T + 1)
+
+    Room.open = classmethod(isolated_room)
+    with Store.open(engine_path) as store:
+        meta = H.meta_for(store, G.FileRecords(wf), now=H.T + 1)
         oc_meta.open_meta = lambda **kw: meta
         # These are native read observations; the old production act, OS lock and
         # exact-text Workflowy write path remain intact.
-        raise SystemExit(asyncio.run(old.run(old.parser().parse_args(args))))
+        raise SystemExit(asyncio.run(old.run(parsed)))
 
 
 @contextmanager
