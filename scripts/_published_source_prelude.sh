@@ -9,8 +9,12 @@
 #
 # Decisions, in order:
 #   • OPC_PRELUDE_SKIP=1 → continue in place; a fast path never pays for a published source.
+#   • OPC_SOURCE_ENTERED_ROOT — the one-shot marker source_entry.sh exports with the physical root it just handed
+#     this entry to — is consumed (unset) immediately on every path: a refreshing re-entry from that same root
+#     continues in place, while a child launcher started later still runs its own full prelude normally.
 #   • the tree's own .published-source.json says "mode": "published" and no refresh is asked → continue in place.
-#   • anything else (no manifest, "checkout_local", or a requested refresh) → exec scripts/source_entry.sh,
+#   • a published tree asked for a refresh from the root source_entry.sh just entered → continue in place.
+#   • anything else (no manifest, "checkout_local", or a refresh from another root) → exec scripts/source_entry.sh,
 #     which selects or materializes origin/main and re-executes the same entry with the same arguments.
 #
 # This file defines only _opc_* names, changes no shell options, and is sourced (never executed). A launcher
@@ -18,6 +22,9 @@
 # source_entry.sh --read-mode and rebinds only when the copy is not a published tree. Every real tree — a
 # checkout or a materialized snapshot — carries this file beside its wrappers.
 _opc_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || exit 1
+_opc_root="$(cd -- "$_opc_dir/.." && pwd -P)" || exit 1
+_opc_entered_root="${OPC_SOURCE_ENTERED_ROOT:-}"
+unset OPC_SOURCE_ENTERED_ROOT
 
 if [ "${OPC_PRELUDE_SKIP:-0}" = "1" ]; then
   return 0
@@ -31,8 +38,10 @@ else
   exit "$_opc_rc"
 fi
 
-if [ "$_opc_mode" = "published" ] && [ "${OPC_PRELUDE_REFRESH:-0}" != "1" ]; then
-  return 0
+if [ "$_opc_mode" = "published" ]; then
+  if [ "${OPC_PRELUDE_REFRESH:-0}" != "1" ] || [ "$_opc_entered_root" = "$_opc_root" ]; then
+    return 0
+  fi
 fi
 
 _opc_args=()

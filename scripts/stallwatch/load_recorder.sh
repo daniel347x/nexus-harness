@@ -7,8 +7,9 @@
 # any). Recorded beside a stall watch so any stall carries the load at that moment; 100% main thread =
 # OpenCode saturated.
 #
-# The pid is the service's own MainPID from systemd, and the CPU/RSS reading is proc_witness.py's
-# pid-cpu verb: no pattern search, no raw task-stat awk.
+# The pid is the service's own MainPID from systemd, or OpenCode's structured service.json "pid" registration when
+# systemd has none; the CPU/RSS reading is proc_witness.py's pid-cpu verb: no pattern search, no raw task-stat awk,
+# and never a credential printed.
 #
 # usage: load_recorder.sh [--interval SECONDS] [--hours HOURS] [--log FILE]   (defaults: 60 s, 48 h)
 #        load_recorder.sh --once                                              (one sample to stdout)
@@ -35,12 +36,37 @@ while [ $# -gt 0 ]; do
 done
 if [ "$ONCE" = 1 ]; then SAMPLE_MS=1000; else SAMPLE_MS=5000; fi
 
-main_pid() {  # the OpenCode service's own MainPID, empty when systemd has none or cannot be asked
-  local pid
+main_pid() {  # OpenCode's own PID: systemd MainPID first, else structured service.json "pid"
+  local pid reg
   pid="$(systemctl --user show -p MainPID --value opencode.service 2>/dev/null || true)"
   pid="${pid#MainPID=}"
   pid="${pid%%$'\n'*}"
-  printf '%s' "$(printf '%s' "$pid" | tr -d '[:space:]')"
+  pid="$(printf '%s' "$pid" | tr -d '[:space:]')"
+  if [ -n "$pid" ] && [ "$pid" != "0" ] && [[ "$pid" =~ ^[0-9]+$ ]]; then
+    printf '%s' "$pid"
+    return 0
+  fi
+  reg="${XDG_STATE_HOME:-$HOME/.local/state}/opencode/service.json"
+  if [ -f "$reg" ]; then
+    pid="$(python3 -I - "$reg" 2>/dev/null <<'PY' || true
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        data = json.load(handle)
+except Exception:
+    raise SystemExit(0)
+raw = data.get("pid") if isinstance(data, dict) else None
+if type(raw) is int and raw > 0:
+    print(raw)
+PY
+)"
+    pid="$(printf '%s' "$pid" | tr -d '[:space:]')"
+    if [ -n "$pid" ] && [ "$pid" != "0" ] && [[ "$pid" =~ ^[0-9]+$ ]]; then
+      printf '%s' "$pid"
+      return 0
+    fi
+  fi
+  return 0
 }
 
 sample() {

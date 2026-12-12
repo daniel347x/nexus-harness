@@ -83,6 +83,7 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+import proc_witness as _proc_witness
 from proc_witness import proc_witness, witness_matches
 from published_source import commit_from_cmdline, identity_from_file, stable_entry
 
@@ -1065,19 +1066,34 @@ def claude_processes() -> int:
 #   id=oc-engine@process_cpu,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Read OpenCode process CPU ticks from WSL proc without a sleep or PowerShell, taking the exact boot/PID/start identity from the shared proc_witness (the one zombie- and PID-reuse-aware reader). A saved identity is checked by proc_witness.witness_matches, so a replaced or unreadable process stays unavailable and never becomes an alarm.,
+#   comment=Read OpenCode process CPU ticks from WSL proc without a sleep or PowerShell, taking the exact boot/PID/start identity from the shared proc_witness (honoring a patched oc_engine.PROC seam when tests redirect proc). A saved identity must match both the sampled PID and proc_witness.witness_matches, so a replaced, mismatched, or unreadable process stays unavailable and never becomes an alarm.,
 # ]
 def process_cpu(pid: int, expected: dict | None = None) -> dict:
     """One cheap CPU counter sample; the process identity comes from proc_witness and a saved identity is checked
-    through witness_matches, so interval percent is calculated only from the previous minute's same process."""
-    witness = proc_witness(pid)
-    if witness is None:
-        return {"error": "the saved OpenCode process has been replaced"}
-    if expected is not None:
-        saved = {"pid": expected.get("pid"), "start_ticks": expected.get("start_ticks"),
-                 "boot_id": expected.get("boot")}
-        if witness_matches(saved) is not True:
+    for exact PID match and through witness_matches, so interval percent is calculated only from the previous
+    minute's same process."""
+    custom_proc = PROC != Path("/proc")
+    if custom_proc:
+        prev_proc = _proc_witness.PROC
+        prev_boot = _proc_witness.BOOT_ID_PATH
+        _proc_witness.PROC = PROC
+        _proc_witness.BOOT_ID_PATH = PROC / "sys" / "kernel" / "random" / "boot_id"
+    try:
+        witness = proc_witness(pid)
+        if witness is None:
             return {"error": "the saved OpenCode process has been replaced"}
+        if expected is not None:
+            expected_pid = expected.get("pid")
+            if type(expected_pid) is not int or expected_pid != witness["pid"]:
+                return {"error": "the saved OpenCode process has been replaced"}
+            saved = {"pid": expected_pid, "start_ticks": expected.get("start_ticks"),
+                     "boot_id": expected.get("boot")}
+            if witness_matches(saved) is not True:
+                return {"error": "the saved OpenCode process has been replaced"}
+    finally:
+        if custom_proc:
+            _proc_witness.PROC = prev_proc
+            _proc_witness.BOOT_ID_PATH = prev_boot
     try:
         stat = (PROC / str(pid) / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
         return {"pid": witness["pid"], "start_ticks": witness["start_ticks"],

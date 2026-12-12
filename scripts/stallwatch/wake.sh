@@ -40,6 +40,7 @@ view = load(sys.argv[1])
 room = load(sys.argv[2])
 skip = re.compile(r"anthropic/|deepseek|openrouter", re.IGNORECASE)
 sids = []
+rejected = set()
 
 
 def keep(sid, *evidence):
@@ -49,13 +50,22 @@ def keep(sid, *evidence):
 
 
 for row in view.get("sessions") or []:
-    if not isinstance(row, dict) or row.get("backend") != "opencode":
+    if not isinstance(row, dict):
+        continue
+    sid = row.get("sid")
+    if row.get("backend") != "opencode":
+        if isinstance(sid, str):
+            rejected.add(sid)
         continue
     status = str(row.get("status") or "")
     if status and status not in ("running", "active", "starting", "open"):
+        if isinstance(sid, str):
+            rejected.add(sid)
         continue
-    if keep(row.get("sid"), row.get("model"), row.get("agent")):
-        sids.append(row["sid"])
+    if keep(sid, row.get("model"), row.get("agent")):
+        sids.append(sid)
+    elif isinstance(sid, str):
+        rejected.add(sid)
 if not sids:
     for row in room.get("items") or []:
         if not isinstance(row, dict) or row.get("backend") != "opencode":
@@ -64,13 +74,16 @@ if not sids:
         if state and state not in ("open", "starting", "running", "active"):
             continue
         sid = row.get("id") or row.get("sid")
+        if sid in rejected:
+            continue
         if keep(sid, row.get("model"), row.get("agent"), row.get("role")):
             sids.append(sid)
-print("\n".join(sids))
+if sids:
+    print("\n".join(sids))
 PY
 )
 
-for s in "${RUN[@]}"; do
+for s in ${RUN[@]+"${RUN[@]}"}; do
   [ -n "$s" ] || continue
   bash "$OC" peek --sid "$s" --turns 1 --crop 80 --json > "$SCRATCH/$s.peek" 2>/dev/null &
 done
@@ -79,7 +92,7 @@ wait
 curl -s --max-time 10 http://127.0.0.1:4097/_proxy/status > "$SCRATCH/observer.json" 2>/dev/null || true
 tail -1 "$DIR/load_minute.log" 2>/dev/null > "$SCRATCH/load.txt" || true
 
-python3 -I - "$SCRATCH" "$SCRIPTS_DIR" <<'PY'
+python3 -I - "$SCRATCH" "$SCRIPTS_DIR" ${RUN[@]+"${RUN[@]}"} <<'PY'
 import json
 import sys
 import time
@@ -89,6 +102,7 @@ sys.path.insert(0, sys.argv[2])
 import oc_receipt
 
 scratch = Path(sys.argv[1])
+run_sids = [sid for sid in sys.argv[3:] if sid]
 
 
 def load(path):
@@ -109,12 +123,19 @@ except OSError:
 rows = {}
 for row in view.get("sessions") or []:
     if isinstance(row, dict) and row.get("sid"):
-        rows[row["sid"]] = row
+        rows[row["sid"]] = dict(row)
 for row in room.get("items") or []:
     if isinstance(row, dict):
         sid = row.get("id") or row.get("sid")
-        if sid and sid not in rows:
-            rows[sid] = row
+        if not sid:
+            continue
+        if sid not in rows:
+            rows[sid] = dict(row)
+        else:
+            merged = rows[sid]
+            for field in ("recency", "created", "state", "title"):
+                if not merged.get(field) and row.get(field) is not None:
+                    merged[field] = row[field]
 
 summary = f"RUNNING {len(rows)} sessions"
 if isinstance(view.get("managers_active"), int):
@@ -133,8 +154,8 @@ else:
 print(f"load: {load_line}")
 
 now = time.time()
-for sid in sorted(rows):
-    row = rows[sid]
+for sid in sorted(run_sids):
+    row = rows.get(sid) or {}
     raw = ""
     try:
         raw = (scratch / f"{sid}.peek").read_text(encoding="utf-8", errors="replace")
@@ -152,7 +173,7 @@ for sid in sorted(rows):
         names, active, observed = "none", False, False
     stamp = row.get("last_call_at") or row.get("recency") or row.get("created")
     age = None
-    if isinstance(stamp, (int, float)) and stamp > 0:
+    if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and stamp > 0:
         seconds = stamp / 1000.0 if stamp > 1e11 else float(stamp)
         age = max(0, int(now - seconds))
     flag = "  <<< STALL SIGNATURE" if age is not None and age >= 600 and observed and not active else ""
