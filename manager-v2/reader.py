@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import db as v2db
+import marks_bridge
 
 DEFAULT_HISTORY_DB = Path.home() / ".local/state/opencode-companion/history/archive.sqlite3"
 DEFAULT_CACHE_MAX = 20
@@ -36,7 +37,13 @@ def _is_program_archived_or_sealed(prog: dict[str, Any]) -> bool:
     return False
 
 
-def _row_to_turn(row: sqlite3.Row) -> dict[str, Any]:
+def _row_to_turn(
+    row: sqlite3.Row,
+    *,
+    session_id: str = "",
+    runtime: str = "",
+    native_id: str | None = None,
+) -> dict[str, Any]:
     tools = json.loads(row["tools_json"]) if row["tools_json"] else []
     # Strip native lookup refs from list payloads? No: keep compact ref only server-side, send clean UI fields.
     public_tools = [
@@ -52,9 +59,12 @@ def _row_to_turn(row: sqlite3.Row) -> dict[str, Any]:
         }
         for t in tools
     ]
+    native_turn_id = row["native_turn_id"]
+    subject = marks_bridge.turn_subject(session_id, runtime, native_id, native_turn_id) if session_id else None
     return {
         "seq": int(row["seq"]),
-        "native_turn_id": row["native_turn_id"],
+        "native_turn_id": native_turn_id,
+        "subject": subject,
         "role": row["role"],
         "ts": int(row["ts"]),
         "text": row["text"] or "",
@@ -76,7 +86,7 @@ def _public_turn(turn: dict[str, Any]) -> dict[str, Any]:
 #   id=opc-v2@V2Reader,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU, and in-memory Room programs/context snapshot (archived/sealed excluded; canonical Room status and turn_live passed through without V2 derivation) refreshed exclusively via updater notify() with zero reader polling threads.,
+#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU, and in-memory Room programs/context/marks snapshot (archived/sealed excluded; canonical Room status, turn_live, and program/session marks + tag_defs passed through without V2 derivation; turns stamped with canonical V1 subjects including deterministic Neon UUIDv5) refreshed via updater notify() or immediate mark writeback with zero reader polling threads.,
 # ]
 class V2Reader:
     def __init__(
@@ -97,9 +107,16 @@ class V2Reader:
         self._cond = threading.Condition(self._cache_lock)
         self._lru: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
-        # In-memory Room programs snapshot (Room owns program state; never stored in v2.sqlite3).
+        # In-memory Room programs & global marks snapshot (Room owns program/mark state; never stored in v2.sqlite3).
         self._programs_list: list[dict[str, Any]] = []
         self._room_sessions: dict[str, dict[str, Any]] = {}
+        self._marks_snapshot: dict[str, Any] = {
+            "available": False,
+            "tag_defs": [],
+            "round_reads_since": None,
+            "programs": {},
+            "sessions": {},
+        }
         self._programs_rev: int = 0
         self._programs_payload_cache: dict[str, Any] | None = None
 
@@ -123,8 +140,9 @@ class V2Reader:
         *,
         programs_snapshot: list[dict[str, Any]] | None = None,
         room_sessions: dict[str, dict[str, Any]] | None = None,
+        marks_snapshot: dict[str, Any] | None = None,
     ) -> None:
-        """Called by V2Updater after a commit to mark cached conversations dirty and refresh RAM programs."""
+        """Called by V2Updater after a commit to mark cached conversations dirty and refresh RAM programs/marks."""
         seq_map = changed_seqs if isinstance(changed_seqs, dict) else {sid: 0 for sid in changed_seqs}
         with self._cond:
             for sid, min_seq in seq_map.items():
@@ -137,9 +155,19 @@ class V2Reader:
                 self._programs_list = programs_snapshot
             if room_sessions is not None:
                 self._room_sessions = room_sessions
-            if programs_snapshot is not None or room_sessions is not None or seq_map:
+            if marks_snapshot is not None:
+                self._marks_snapshot = marks_snapshot
+            if programs_snapshot is not None or room_sessions is not None or marks_snapshot is not None or seq_map:
                 self._programs_rev += 1
                 self._programs_payload_cache = None
+            self._cond.notify_all()
+
+    def set_marks_snapshot(self, marks_snapshot: dict[str, Any]) -> None:
+        """Immediately update in-memory global marks snapshot after a V2 MarkStore write."""
+        with self._cond:
+            self._marks_snapshot = marks_snapshot
+            self._programs_rev += 1
+            self._programs_payload_cache = None
             self._cond.notify_all()
 
     def cache_stats(self) -> dict[str, Any]:
@@ -166,13 +194,19 @@ class V2Reader:
         return {"session_count": s_cnt, "turn_count": t_cnt, "db_bytes": size}
 
     def get_programs(self) -> dict[str, Any]:
-        """Return programs accordion + recent/freestanding sessions directly from RAM snapshot."""
+        """Return programs list + per-program sessions + recent/freestanding sessions + marks directly from RAM snapshot."""
         with self._cache_lock:
             if self._programs_payload_cache is not None:
                 return self._programs_payload_cache
             programs_copy = [dict(p) for p in self._programs_list]
             room_sess_copy = {k: dict(v) for k, v in self._room_sessions.items()}
+            marks_snap = dict(self._marks_snapshot)
             rev = self._programs_rev
+
+        prog_marks_map: dict[str, dict[str, Any]] = marks_snap.get("programs") or {}
+        sess_marks_map: dict[str, dict[str, Any]] = marks_snap.get("sessions") or {}
+        tag_defs = list(marks_snap.get("tag_defs") or [])
+        round_reads_since = marks_snap.get("round_reads_since")
 
         # Merge recent sessions known in v2.sqlite3 so standalone/unmanaged sessions also appear.
         db_sessions: list[dict[str, Any]] = []
@@ -240,6 +274,19 @@ class V2Reader:
         by_program: dict[str, list[dict[str, Any]]] = {}
         freestanding: list[dict[str, Any]] = []
         for sess in merged_sessions.values():
+            sm = sess_marks_map.get(sess["id"])
+            sess["marks"] = (
+                {
+                    "starred": bool(sm.get("starred")),
+                    "pinned": bool(sm.get("pinned")),
+                    "name": sm.get("name"),
+                    "manager_session": sm.get("manager_session"),
+                    "tags": list(sm.get("tags") or []),
+                }
+                if isinstance(sm, dict)
+                else {"starred": False, "pinned": False, "name": None, "manager_session": None, "tags": []}
+            )
+            sess["display_name"] = sess["marks"]["name"] or sess.get("title") or sess["id"]
             prog = sess.get("program")
             if prog:
                 by_program.setdefault(prog, []).append(sess)
@@ -267,6 +314,18 @@ class V2Reader:
             p["updated_at"] = max_upd
             p["open_count"] = int(p.get("open_count") if p.get("open_count") is not None else len(active_sessions))
             p["session_count"] = max(int(p.get("session_count") or 0), len(slist))
+            pm = prog_marks_map.get(h)
+            p["marks"] = (
+                {
+                    "starred": bool(pm.get("starred")),
+                    "keep": bool(pm.get("keep")),
+                    "pinned": bool(pm.get("pinned")),
+                    "bookmarked": bool(pm.get("bookmarked")),
+                    "tags": list(pm.get("tags") or []),
+                }
+                if isinstance(pm, dict)
+                else {"starred": False, "keep": False, "pinned": False, "bookmarked": False, "tags": []}
+            )
             prog_map[h] = p
 
         programs_out = sorted(
@@ -283,6 +342,8 @@ class V2Reader:
             "rev": rev,
             "programs": programs_out,
             "recent": freestanding[:150],
+            "tag_defs": tag_defs,
+            "round_reads_since": round_reads_since,
         }
         with self._cache_lock:
             if self._programs_rev == rev:
@@ -353,11 +414,13 @@ class V2Reader:
                     meta["state"] = rm["state"]
 
         # Merge incrementally fetched turns onto existing RAM turn list.
+        rt = str(meta.get("runtime") or "")
+        nat_id = meta.get("native_id")
         if dirty_from == 0 or not existing_turns:
-            merged_turns = [_row_to_turn(r) for r in new_turn_rows]
+            merged_turns = [_row_to_turn(r, session_id=sid, runtime=rt, native_id=nat_id) for r in new_turn_rows]
         else:
             prefix = [t for t in existing_turns if t["seq"] < dirty_from]
-            merged_turns = prefix + [_row_to_turn(r) for r in new_turn_rows]
+            merged_turns = prefix + [_row_to_turn(r, session_id=sid, runtime=rt, native_id=nat_id) for r in new_turn_rows]
 
         entry = {
             "meta": meta,
@@ -416,6 +479,7 @@ class V2Reader:
                     turns_out.append({
                         "seq": idx,
                         "native_turn_id": f"hist-{idx}",
+                        "subject": None,
                         "role": role,
                         "ts": int(rt.get("ts") or rt.get("time") or srow["last_at"] or 0),
                         "text": str(rt.get("text") or ""),
@@ -473,6 +537,19 @@ class V2Reader:
                 meta["context"] = dict(ctx) if isinstance(ctx, dict) else None
             else:
                 meta.setdefault("context", None)
+            sm = (self._marks_snapshot.get("sessions") or {}).get(sid)
+            meta["marks"] = (
+                {
+                    "starred": bool(sm.get("starred")),
+                    "pinned": bool(sm.get("pinned")),
+                    "name": sm.get("name"),
+                    "manager_session": sm.get("manager_session"),
+                    "tags": list(sm.get("tags") or []),
+                }
+                if isinstance(sm, dict)
+                else {"starred": False, "pinned": False, "name": None, "manager_session": None, "tags": []}
+            )
+            meta["display_name"] = meta["marks"]["name"] or meta.get("title") or sid
         return meta
 
     def get_session(
@@ -573,4 +650,24 @@ class V2Reader:
             for raw_tool in turn.get("_raw_tools") or []:
                 if raw_tool.get("id") == call_id:
                     return entry["meta"], raw_tool
+        return None
+
+    def get_turn_by_subject(
+        self,
+        raw_id: str,
+        subject: str,
+        *,
+        on_demand_ingest: Callable[[str], bool] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Locate one turn and its live session metadata by canonical V1 turn subject."""
+        sid = v2db.extract_session_id(raw_id)
+        if not sid or not subject:
+            return None
+        entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
+        if entry is None:
+            return None
+        meta = self._overlay_live_meta(sid, entry["meta"])
+        for turn in reversed(entry["turns"]):
+            if turn.get("subject") == subject:
+                return meta, _public_turn(turn)
         return None

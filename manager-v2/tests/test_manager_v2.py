@@ -845,8 +845,304 @@ def test_v2_static_ui_includes_legend_context_and_new_session_buttons():
     assert 'id="v2-conv-context"' in html
     assert 'id="v2-new-manager-btn"' in html
     assert 'id="v2-new-sub-btn"' in html
+    assert 'id="v2-program-detail-view"' in html
+    assert 'id="v2-program-back"' in html
+    assert 'id="v2-prog-filters"' in html
+    assert 'id="v2-conv-session-marks"' in html
+    assert 'id="v2-unread-pill"' in html
+    assert 'id="v2-mark-all-read-btn"' in html
+    assert 'id="v2-tag-popover"' in html
     assert 'data-turn-live="true"' in css
     assert 'data-running="true"' not in css
     assert "v2-new-session" in js
     assert "paintConvContext" in js
-    assert "det.dataset.turnLive" in js
+    assert "card.dataset.turnLive" in js
+    assert "openProgramDetail" in js
+    assert "closeProgramDetail" in js
+    assert "postMark" in js
+    assert "isTurnRead" in js
+    assert 'document.createElement("details")' not in js or 'className = "v2-prog"' not in js
+
+
+def _init_isolated_engine_marks_db(path: Path) -> None:
+    """Create a fresh isolated engine.sqlite3 initialized with migrated MarkStore tables."""
+    scripts_dir = V2_DIR.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from engine.mark import MarkStore  # type: ignore[import-not-found]
+
+    store = MarkStore.open(path)
+    try:
+        store.mark_migrated_for_test()
+        store.set_meta("round_reads_since", "1793566384.424836")
+    finally:
+        store.close()
+
+
+def test_marks_bridge_v1_parity_neon_uuidv5_and_zero_idle_engine_fds(tmp_path: Path):
+    """V2 marks read via Room.marks and write via MarkStore with exact V1 subjects (incl. Neon UUIDv5) and 0 idle FDs."""
+    import uuid as _uuid
+
+    import marks_bridge
+
+    scripts_dir = V2_DIR.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from engine.mark import MarkStore  # type: ignore[import-not-found]
+    from engine.mark import addresses as mark_addresses  # type: ignore[import-not-found]
+
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+
+    v2_path = tmp_path / "v2.sqlite3"
+    cc_uid = "11111111-2222-3333-4444-555555555501"
+    cc_sid = f"cc-{cc_uid}"
+    oc_sid = "ses_abcdef0123456789"
+    agy_host = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee1"
+    agy_brain = "99999999-8888-7777-6666-555555555501"
+    agy_sid = f"agy-{agy_host}"
+    now = v2db.now_ms()
+
+    conn = v2db.open_rw(v2_path)
+    try:
+        v2db.upsert_session(conn, sid=cc_sid, runtime="claude", native_id=cc_uid, program="[ap:KHCNY3]", role="Manager", title="Manager-Session-398", state="open", created_at=now, updated_at=now)
+        v2db.upsert_turn(conn, session_id=cc_sid, role="assistant", ts=now, text="Claude canonical reply", native_turn_id="msg_cc_1", model="claude-opus-5-5")
+        v2db.upsert_session(conn, sid=oc_sid, runtime="opencode", native_id=oc_sid, program="[ap:KHCNY3]", role="worker", title="OC worker", state="open", created_at=now, updated_at=now)
+        v2db.upsert_turn(conn, session_id=oc_sid, role="assistant", ts=now, text="OpenCode canonical reply", native_turn_id="msg_oc_1", model="deepseek-v4.1")
+        v2db.upsert_session(conn, sid=agy_sid, runtime="antigravity", native_id=agy_brain, program="[ap:KHCNY3]", role="quick", title="Neon worker", state="open", created_at=now, updated_at=now)
+        v2db.upsert_turn(conn, session_id=agy_sid, role="assistant", ts=now, text="Neon deterministic reply", native_turn_id="step-4", model="gemini-4-neon-xhigh")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Exact V1 subject verification across all 3 runtimes (Neon matches agy_reads.py:766 with ZERO host.sqlite3 reads!).
+    expected_agy_row = str(
+        _uuid.uuid5(
+            _uuid.UUID(agy_host),
+            json.dumps([agy_brain, 4], ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        )
+    )
+    cc_subj = marks_bridge.turn_subject(cc_sid, "claude", cc_uid, "msg_cc_1")
+    oc_subj = marks_bridge.turn_subject(oc_sid, "opencode", oc_sid, "msg_oc_1")
+    agy_subj = marks_bridge.turn_subject(agy_sid, "antigravity", agy_brain, "step-4")
+    assert cc_subj == f"turn:{cc_sid}@msg_cc_1"
+    assert oc_subj == f"turn:{oc_sid}@msg_oc_1"
+    assert agy_subj == f"turn:{agy_sid}@{expected_agy_row}"
+    assert marks_bridge.turn_subject(f"agy-native:{agy_brain}", "antigravity", agy_brain, "step-4") is None
+    assert marks_bridge.turn_subject(cc_sid, "claude", cc_uid, "hist-0") is None
+
+    rdr = v2reader.V2Reader(v2_path, history_db_path=None)
+    try:
+        # Reader stamps exact canonical subjects onto all turns.
+        assert rdr.get_turns(cc_sid)["turns"][0]["subject"] == cc_subj
+        assert rdr.get_turns(oc_sid)["turns"][0]["subject"] == oc_subj
+        assert rdr.get_turns(agy_sid)["turns"][0]["subject"] == agy_subj
+
+        # 1. Create shared tag definition.
+        created = marks_bridge.mutate_mark(engine_db, {"action": "create_tag", "name": "Follow up", "color": "amber"})
+        assert created["ok"] is True and created["scope"] == "global"
+        tag_id = created["tag_def"]["tag_id"]
+
+        # 2. Turn marks: read/unread, batch_read, star (with V1 ItemStars captured note + retain/restore), tag.
+        r1 = marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": cc_subj, "kind": "read", "value": True})
+        assert r1["value"] is True
+        r2 = marks_bridge.mutate_mark(engine_db, {"action": "toggle", "subject": cc_subj, "kind": "read"})
+        assert r2["value"] is False
+        b1 = marks_bridge.mutate_mark(engine_db, {"action": "batch_read", "session": cc_sid, "items": {cc_subj: True}})
+        assert b1["updated"] == 1
+
+        st_cc = marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": cc_subj, "kind": "star"}, reader=rdr)
+        assert st_cc["active"] is True and st_cc["saved"] == "captured"
+        st_agy = marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": agy_subj, "kind": "star"}, reader=rdr)
+        assert st_agy["active"] is True and st_agy["saved"] == "captured"
+        marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": agy_subj, "kind": "tag", "value": tag_id})
+
+        # Verify V1 ItemStars captured note in engine.sqlite3 (schemaVersion 1, wire key, exact text, sha256).
+        ms = MarkStore.open(engine_db)
+        try:
+            note = ms.get_note("turn", agy_subj[len("turn:"):])
+            assert note is not None and note.captured is not None and note.captured_sha256
+            body = json.loads(note.captured)
+            assert body["schemaVersion"] == 1
+            assert body["key"] == mark_addresses.to_wire(agy_subj)
+            assert body["text"] == "Neon deterministic reply"
+            assert body["source"]["backend"] == "antigravity"
+            # Seed manager_session metadata on cc_sid name mark to verify rename preserves it!
+            ms.set_mark(f"session:{cc_sid}", "name", value="", meta={"manager_session": "Manager-Session-398"})
+        finally:
+            ms.close()
+
+        # Unstar retains note; re-star restores without re-capturing.
+        un_cc = marks_bridge.mutate_mark(engine_db, {"action": "clear", "subject": cc_subj, "kind": "star"})
+        assert un_cc["active"] is False
+        re_cc = marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": cc_subj, "kind": "star"}, reader=rdr)
+        assert re_cc["active"] is True and re_cc["saved"] == "restored"
+
+        # 3. Program marks: star, keep, showcase (pin), bookmark, tag.
+        prog_subj = "program:[ap:KHCNY3]"
+        marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": prog_subj, "kind": "star"})
+        marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": prog_subj, "kind": "keep"})
+        marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": prog_subj, "kind": "showcase"})
+        marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": prog_subj, "kind": "bookmark"})
+        marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": prog_subj, "kind": "tag", "value": tag_id})
+
+        # 4. Session marks: star, showcase, tag, and name (preserving manager_session on set & clear).
+        sess_subj = f"session:{cc_sid}"
+        marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": sess_subj, "kind": "star"})
+        marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": sess_subj, "kind": "showcase"})
+        marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": sess_subj, "kind": "tag", "value": tag_id})
+        marks_bridge.mutate_mark(engine_db, {"action": "set", "subject": sess_subj, "kind": "name", "value": "Renamed Manager"})
+
+        # Read back strictly through Room.marks!
+        g = marks_bridge.read_global_marks(engine_db)
+        assert g["available"] is True
+        assert g["round_reads_since"] == pytest.approx(1793566384.424836)
+        assert any(d["tag_id"] == tag_id and d["name"] == "Follow up" for d in g["tag_defs"])
+        assert g["programs"]["[ap:KHCNY3]"] == {
+            "starred": True,
+            "keep": True,
+            "pinned": True,
+            "bookmarked": True,
+            "tags": [tag_id],
+        }
+        assert g["sessions"][cc_sid] == {
+            "starred": True,
+            "pinned": True,
+            "name": "Renamed Manager",
+            "manager_session": "Manager-Session-398",
+            "tags": [tag_id],
+        }
+
+        # Clearing display name must preserve manager_session metadata.
+        marks_bridge.mutate_mark(engine_db, {"action": "clear", "subject": sess_subj, "kind": "name"})
+        g2 = marks_bridge.read_global_marks(engine_db)
+        assert g2["sessions"][cc_sid]["name"] is None
+        assert g2["sessions"][cc_sid]["manager_session"] == "Manager-Session-398"
+
+        # Session-scoped turn marks readback via Room.marks.
+        sm_cc = marks_bridge.read_session_marks(engine_db, cc_sid)
+        assert sm_cc["turns"][cc_subj]["read"] is True
+        assert sm_cc["turns"][cc_subj]["starred"] is True
+        sm_agy = marks_bridge.read_session_marks(engine_db, agy_sid)
+        assert sm_agy["turns"][agy_subj]["starred"] is True
+        assert sm_agy["turns"][agy_subj]["tags"] == [tag_id]
+
+        # 0 idle engine.sqlite3 FDs after all reads & writes!
+        assert v2server.inspect_process_fds()["engine_fds"] == 0
+    finally:
+        rdr.close()
+
+
+def test_marks_http_endpoints_program_sessions_and_no_card_sentence_fetch(tmp_path: Path):
+    """HTTP GET/POST /api/v2/marks enforces same-origin JSON, updates /api/v2/programs immediately, and keeps 0 engine FDs."""
+    engine_db = tmp_path / "engine.sqlite3"
+    _init_isolated_engine_marks_db(engine_db)
+
+    db_path = tmp_path / "v2.sqlite3"
+    now = v2db.now_ms()
+    sid = "cc-55555555-6666-7777-8888-999999999901"
+    conn = v2db.open_rw(db_path)
+    try:
+        v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=sid[3:], program="[ap:KHCNY3]", role="worker", title="Leg 6 Worker", state="open", created_at=now, updated_at=now)
+        v2db.upsert_turn(conn, session_id=sid, role="assistant", ts=now, text="Ready for marks", native_turn_id="msg_http_1")
+        conn.commit()
+    finally:
+        conn.close()
+
+    httpd = v2server.build_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        start_updater=False,
+        updater_kwargs={"engine_db_path": engine_db},
+        history_db_path=None,
+        quiet_logs=True,
+    )
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        httpd.v2_reader.notify(
+            set(),
+            programs_snapshot=[{
+                "handle": "[ap:KHCNY3]",
+                "name": "Manager App version two",
+                "kind": "quick",
+                "status": "running",
+                "turn_live": True,
+                "active_sessions": [sid],
+                "open_count": 1,
+                "session_count": 1,
+                "updated_at": now,
+            }],
+            room_sessions={
+                sid: {
+                    "id": sid,
+                    "runtime": "claude",
+                    "program": "[ap:KHCNY3]",
+                    "role": "worker",
+                    "state": "open",
+                    "title": "Leg 6 Worker",
+                    "updated_at": now,
+                }
+            },
+        )
+
+        def req(method: str, path: str, body: dict | None = None, headers: dict[str, str] | None = None):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                raw = json.dumps(body).encode("utf-8") if body is not None else None
+                hdrs = dict(headers or {})
+                if raw is not None and "Content-Type" not in hdrs:
+                    hdrs["Content-Type"] = "application/json"
+                c.request(method, path, body=raw, headers=hdrs)
+                r = c.getresponse()
+                return r.status, json.loads(r.read().decode("utf-8"))
+            finally:
+                c.close()
+
+        # CSRF & method guards.
+        st, _ = req("POST", "/api/v2/health", {"x": 1})
+        assert st == 405
+        st, _ = req("POST", "/api/v2/marks", {"action": "toggle", "subject": "program:[ap:KHCNY3]", "kind": "star"}, headers={"Content-Type": "text/plain"})
+        assert st == 403
+        st, _ = req("POST", "/api/v2/marks", {"action": "toggle", "subject": "program:[ap:KHCNY3]", "kind": "star"}, headers={"Content-Type": "application/json", "Origin": "https://evil.example"})
+        assert st == 403
+        st, _ = req("POST", "/api/v2/marks", {"action": "toggle", "subject": "program:[ap:KHCNY3]", "kind": "star"}, headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"})
+        assert st == 403
+
+        # Valid same-origin POSTs update program & session marks immediately in /api/v2/programs.
+        st, res = req("POST", "/api/v2/marks", {"action": "set", "subject": "program:[ap:KHCNY3]", "kind": "star"})
+        assert st == 200 and res["ok"] is True and res["active"] is True
+        st, res = req("POST", "/api/v2/marks", {"action": "set", "subject": "program:[ap:KHCNY3]", "kind": "bookmark"})
+        assert st == 200 and res["active"] is True
+        st, res = req("POST", "/api/v2/marks", {"action": "set", "subject": f"session:{sid}", "kind": "name", "value": "Custom Worker Name"})
+        assert st == 200 and res["value"] == "Custom Worker Name"
+
+        st, progs = req("GET", "/api/v2/programs")
+        assert st == 200
+        prog = progs["programs"][0]
+        assert prog["marks"]["starred"] is True
+        assert prog["marks"]["bookmarked"] is True
+        assert prog["sessions"][0]["display_name"] == "Custom Worker Name"
+        assert prog["sessions"][0]["marks"]["name"] == "Custom Worker Name"
+        # Item 3 hard rule: Room.programs() carries no card sentence; V2 must not fabricate one.
+        assert "card_sentence" not in prog and "progress" not in prog
+
+        # Turn read + star over HTTP.
+        turn_subj = f"turn:{sid}@msg_http_1"
+        st, res = req("POST", "/api/v2/marks", {"action": "set", "subject": turn_subj, "kind": "read", "value": True})
+        assert st == 200 and res["session_marks"]["turns"][turn_subj]["read"] is True
+        st, res = req("POST", "/api/v2/marks", {"action": "set", "subject": turn_subj, "kind": "star"})
+        assert st == 200 and res["saved"] == "captured"
+        st, sm = req("GET", f"/api/v2/marks?session={sid}")
+        assert st == 200 and sm["turns"][turn_subj]["starred"] is True and sm["turns"][turn_subj]["read"] is True
+
+        # Zero idle engine.sqlite3 FDs confirmed via /api/v2/health!
+        st, health = req("GET", "/api/v2/health")
+        assert st == 200 and health["engine_fds"] == 0
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        httpd.v2_reader.close()
+        thread.join(timeout=2)

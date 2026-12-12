@@ -6156,12 +6156,14 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-v2@Handler._v2_proxy,
     #   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
     #   kind=ast,
-    #   comment=Stateless HTTP reverse-proxy pass-through from V1 (:9911) to V2 (:9912) for /v2/* and /api/v2/* behind V1's _claude_origin auth gate (zero V2 logic in V1; clean 503 JSON when V2 is stopped).,
+    #   comment=Stateless HTTP reverse-proxy pass-through from V1 (:9911) to V2 (:9912) for /v2/* and /api/v2/* behind V1's _claude_origin auth gate: GET/HEAD everywhere and bounded JSON POST/PUT/DELETE for /api/v2/* strictly behind _claude_origin + Content-Type: application/json CSRF checks (zero V2 logic in V1; clean 503 JSON when V2 is stopped).,
     # ]
     def _v2_proxy(self, parsed):
         import http.client
-        if self.command not in ("GET", "HEAD"):
-            return self._json(405, {"ok": False, "error": "Manager v2 routes are GET/HEAD only"})
+        is_api = parsed.path.startswith("/api/v2/")
+        is_write = self.command in ("POST", "PUT", "DELETE")
+        if self.command not in ("GET", "HEAD") and not (is_api and is_write):
+            return self._json(405, {"ok": False, "error": "Manager v2 route method not allowed"})
         try:
             self._claude_origin(page=(parsed.path in ("/v2", "/v2/")))
         except ReaderError as e:
@@ -6174,9 +6176,26 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self._reply_status, self._reply_bytes = 302, 0
             return
+        req_body = None
+        fwd_headers = {}
+        if is_write:
+            ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return self._json(403, envelope(status="origin", error="same-origin JSON v2 write only"))
+            length_str = self.headers.get("Content-Length", "")
+            dup_len = hasattr(self.headers, "get_all") and len(self.headers.get_all("Content-Length", [])) != 1
+            if self.headers.get("Transfer-Encoding") or dup_len or not re.fullmatch(r"[0-9]{1,10}", length_str):
+                return self._json(400, {"ok": False, "status": "schema", "error": "a bounded Content-Length JSON body is required"})
+            n = int(length_str)
+            if n > 512 * 1024:
+                return self._json(413, {"ok": False, "status": "body-limit", "error": "request body exceeds size bound"})
+            req_body = self.rfile.read(n) if n else b""
+            if len(req_body) != n:
+                return self._json(400, {"ok": False, "status": "schema", "error": "incomplete request body"})
+            fwd_headers["Content-Type"] = self.headers.get("Content-Type") or "application/json"
+            fwd_headers["Content-Length"] = str(len(req_body))
         base = urlsplit(getattr(self.server, "v2_base", None) or V2_BASE)
         target_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
-        fwd_headers = {}
         for name in ("Accept", "Accept-Encoding"):
             val = self.headers.get(name)
             if val:
@@ -6184,7 +6203,7 @@ class Handler(BaseHTTPRequestHandler):
         conn = None
         try:
             conn = http.client.HTTPConnection(base.hostname or "127.0.0.1", base.port or 9912, timeout=10)
-            conn.request(self.command, target_path, headers=fwd_headers)
+            conn.request(self.command, target_path, body=req_body, headers=fwd_headers)
             resp = conn.getresponse()
             body = b"" if self.command == "HEAD" else resp.read()
             self.send_response(resp.status)
@@ -6241,7 +6260,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._claude_origin(page=path.lstrip("/") in NAVIGATION_PAGES)
                 except ReaderError as e:
                     return self._json(e.code, envelope(status=e.status, error=str(e)))
-            counted = self.command == "POST" and (path in MUTATION_PATHS or path.startswith("/oc/"))
+            counted = (
+                (self.command == "POST" and (path in MUTATION_PATHS or path.startswith("/oc/")))
+                or (self.command in ("POST", "PUT", "DELETE") and path.startswith("/api/v2/"))
+            )
             if counted:
                 _activity.begin(path)
             try:
@@ -7294,16 +7316,91 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = do_HEAD = _route
 
 
+class _TimestampedDiagnosticStream:
+    """Line-buffered, pipe-safe text stream that timestamps every line and writes via DiagnosticLog.
+
+    Replaces transcription-pane/start.sh's external awk + diagnostic_log.py process substitutions so
+    V1 runs with zero pipe helper subprocesses, zero leaked caller binding env vars or FDs, and
+    identical %Y-%m-%dT%H:%M:%S%z timestamps + 4 MiB / 2 MiB bounded tails.
+    """
+
+    encoding = "utf-8"
+
+    def __init__(self, diag_log, *, lock: threading.Lock | None = None, clock=time.localtime) -> None:
+        self._diag = diag_log
+        self._lock = lock or threading.Lock()
+        self._clock = clock
+        self._pending = ""
+
+    def isatty(self) -> bool:
+        return False
+
+    def _stamp(self) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%S%z", self._clock())
+
+    def _emit_lines(self, lines: list[str]) -> None:
+        if not lines:
+            return
+        stamp = self._stamp()
+        payload = "".join(f"{stamp} {line}\n" for line in lines)
+        try:
+            self._diag.write(payload)
+        except OSError:
+            pass
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        text = str(data)
+        with self._lock:
+            combined = self._pending + text
+            parts = combined.split("\n")
+            self._pending = parts.pop()
+            if parts:
+                self._emit_lines(parts)
+        return len(text)
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._pending:
+                pending = self._pending
+                self._pending = ""
+                self._emit_lines([pending])
+
+
+def _install_diagnostic_log(log_path: str | pathlib.Path) -> _TimestampedDiagnosticStream:
+    """Route stdout, stderr, and stdout/stderr logging StreamHandlers through bounded timestamped DiagnosticLog."""
+    import logging
+    import diagnostic_log  # type: ignore[import-not-found]
+    diag = diagnostic_log.DiagnosticLog(pathlib.Path(log_path))
+    shared_lock = threading.Lock()
+    old_out, old_err = sys.stdout, sys.stderr
+    out_stream = _TimestampedDiagnosticStream(diag, lock=shared_lock)
+    err_stream = _TimestampedDiagnosticStream(diag, lock=shared_lock)
+    sys.stdout = out_stream  # type: ignore[assignment]
+    sys.stderr = err_stream  # type: ignore[assignment]
+    for h in list(logging.getLogger().handlers):
+        if isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) in (old_out, old_err):
+            h.stream = err_stream
+    return err_stream
+
+
 # @beacon[
 #   id=opc-pane@main,
 #   slice_labels=opc-runtime-code,opc-pane,opc-view,
 #   kind=ast,
-#   comment=Starts PaneHTTPServer (whose shutdown wakes parked /api/cards requests with 503), resident readers, the pane-sampler, background C0 server-Python-closure precomputation (preventing post-push ast.parse request stampedes) and the one program-cards-builder from the bound companion snapshot; card routes read only that builder publication. Each waiting View owns one request thread. Startup companion_source (C0) and nexus_source (N0, honoring --nexus-commit) remain the running-code identities on /api/pane-quiet while HTML routes follow the newest server-compatible published snapshot via _page_source_plan; activation retains the quiet restart.,
+#   comment=Starts PaneHTTPServer (whose shutdown wakes parked /api/cards requests with 503), optional pipe-free --log-file timestamped DiagnosticLog redirection, resident readers, the pane-sampler, background C0 server-Python-closure precomputation (preventing post-push ast.parse request stampedes) and the one program-cards-builder from the bound companion snapshot; card routes read only that builder publication. Each waiting View owns one request thread. Startup companion_source (C0) and nexus_source (N0, honoring --nexus-commit) remain the running-code identities on /api/pane-quiet while HTML routes follow the newest server-compatible published snapshot via _page_source_plan; activation retains the quiet restart.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Transcription pane HTTP server")
     parser.add_argument("--nexus-commit", default=None, help="Pinned 40-hex NEXUS commit materialized before restart")
+    parser.add_argument("--log-file", default=None, help="Bounded timestamped diagnostic log path (pipe-free)")
     args = parser.parse_args(argv)
+
+    if args.log_file:
+        _install_diagnostic_log(args.log_file)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
     store = published_source.SourceStore()
     companion_source = published_source.identity_from_file(__file__)

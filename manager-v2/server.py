@@ -27,6 +27,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import db as v2db
+import marks_bridge
 import reader as v2reader
 import tool_fetch
 import updater as v2updater
@@ -36,6 +37,7 @@ DEFAULT_PORT = 9912
 DEFAULT_REQUEST_QUEUE_SIZE = 128
 DEFAULT_SOCKET_TIMEOUT = 30.0
 GZIP_MIN_BYTES = 1024
+MARK_BODY_LIMIT = 256 * 1024
 ALLOWED_STATIC = frozenset(("index.html", "app.js", "markdown.js", "style.css"))
 _CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
@@ -293,7 +295,7 @@ def inspect_process_fds() -> dict[str, int]:
 #   id=opc-v2@V2Handler,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, and loud 500/error reporting serving / and /v2/ static UI plus /api/v2/{health,programs,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through the single V2Reader and on-demand tool_fetch.,
+#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, and loud 500/error reporting serving / and /v2/ static UI plus /api/v2/{health,programs,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, Room.marks reads, and MarkStore writes.,
 # ]
 class V2Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -391,6 +393,15 @@ class V2Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self._dispatch()
 
+    def do_POST(self) -> None:
+        self._dispatch()
+
+    def do_PUT(self) -> None:
+        self._dispatch()
+
+    def do_DELETE(self) -> None:
+        self._dispatch()
+
     def _dispatch(self) -> None:
         self._headers_sent = False
         try:
@@ -427,6 +438,12 @@ class V2Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self._headers_sent = True
             self.end_headers()
+            return
+
+        if path == "/api/v2/marks":
+            return self._handle_marks(query)
+        if self.command not in ("GET", "HEAD"):
+            self._json(405, {"ok": False, "error": "method not allowed"})
             return
 
         if path == "/api/v2/health":
@@ -484,6 +501,90 @@ class V2Handler(BaseHTTPRequestHandler):
 
     def _handle_programs(self) -> None:
         self._json(200, self.server.v2_reader.get_programs())
+
+    def _check_write_origin(self) -> tuple[int, str] | None:
+        """Same-origin JSON guard for standalone :9912 writes (V1's _v2_proxy also enforces _claude_origin)."""
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return 403, "same-origin JSON mark request only"
+        site = self.headers.get("Sec-Fetch-Site")
+        if site not in (None, "same-origin", "none"):
+            return 403, "cross-site mark write refused"
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            port = self.server.server_address[1]
+            allowed = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+            if origin not in allowed:
+                return 403, "foreign origin mark write refused"
+        return None
+
+    def _read_json_body(self, limit: int = MARK_BODY_LIMIT) -> tuple[dict[str, Any] | None, tuple[int, str] | None]:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return None, (400, "Content-Length required")
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return None, (400, "invalid Content-Length")
+        if length < 0 or length > limit:
+            return None, (413, f"request body exceeds {limit} bytes")
+        raw = self.rfile.read(length)
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None, (400, "invalid JSON body")
+        if not isinstance(parsed, dict):
+            return None, (400, "JSON body must be an object")
+        return parsed, None
+
+    def _handle_marks(self, query: dict[str, list[str]]) -> None:
+        engine_db = getattr(self.server, "engine_db_path", marks_bridge.DEFAULT_ENGINE_DB)
+        if self.command in ("GET", "HEAD"):
+            session_vals = query.get("session")
+            try:
+                if session_vals and session_vals[0]:
+                    sid = v2db.extract_session_id(session_vals[0]) or session_vals[0]
+                    data = marks_bridge.read_session_marks(engine_db, sid)
+                else:
+                    snap = marks_bridge.read_global_marks(engine_db)
+                    data = {"ok": True, **{k: v for k, v in snap.items() if k != "witness"}}
+            except marks_bridge.MarkBridgeError as exc:
+                self._json(exc.code, {"ok": False, "status": exc.status, "error": str(exc)})
+                return
+            self._json(200, data)
+            return
+
+        if self.command != "POST":
+            self._json(405, {"ok": False, "error": "marks endpoint supports GET and POST only"})
+            return
+
+        err = self._check_write_origin()
+        if err is not None:
+            self._json(err[0], {"ok": False, "status": "origin", "error": err[1]})
+            return
+        body, berr = self._read_json_body(MARK_BODY_LIMIT)
+        if berr is not None:
+            self._json(berr[0], {"ok": False, "status": "schema", "error": berr[1]})
+            return
+        assert body is not None
+
+        try:
+            res = marks_bridge.mutate_mark(engine_db, body, reader=self.server.v2_reader)
+            if res.get("scope") == "global":
+                snap = marks_bridge.read_global_marks(engine_db)
+                self.server.v2_reader.set_marks_snapshot(snap)
+                res["marks"] = {k: v for k, v in snap.items() if k != "witness"}
+            else:
+                subj = str(res.get("subject") or "")
+                sid = res.get("session")
+                if not sid and subj.startswith("turn:"):
+                    sid = subj[len("turn:"):].partition("@")[0]
+                if sid:
+                    res["session_marks"] = marks_bridge.read_session_marks(engine_db, sid)
+        except marks_bridge.MarkBridgeError as exc:
+            self._json(exc.code, {"ok": False, "status": exc.status, "error": str(exc)})
+            return
+        self._json(200, res)
 
     def _handle_sessions(self, tail: str, query: dict[str, list[str]]) -> None:
         parts = [unquote(p) for p in tail.split("/") if p != ""]
@@ -591,6 +692,8 @@ def build_server(
     httpd.v2_reader = rdr
     httpd.v2_updater = upd
     httpd.opencode_db_path = Path(ukw.get("opencode_db_path", tool_fetch.DEFAULT_OPENCODE_DB))
+    raw_engine_db = ukw["engine_db_path"] if "engine_db_path" in ukw else marks_bridge.DEFAULT_ENGINE_DB
+    httpd.engine_db_path = Path(raw_engine_db) if raw_engine_db is not None else None
     httpd.source_info = detect_source_identity()
     httpd.started_mono = time.monotonic()
     httpd.quiet_logs = quiet_logs

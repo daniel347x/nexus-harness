@@ -14,19 +14,42 @@
                placeholder="Paste ID (cc-…, ses_…, agy-…, UUID, or v1 summary)">
         <button id="v2-paste-go" type="button">Go</button>
       </div>
-      <div class="v2-side-meta">
-        <span id="v2-programs-status">Loading…</span>
-        <button id="v2-programs-refresh" type="button" class="v2-mini" title="Refresh list">⟳</button>
+
+      <div id="v2-programs-list-view" class="v2-programs-view">
+        <div class="v2-side-meta">
+          <span id="v2-programs-status">Loading…</span>
+          <button id="v2-programs-refresh" type="button" class="v2-mini" title="Refresh list">⟳</button>
+        </div>
+        <div id="v2-prog-filters" class="v2-prog-filters" role="group" aria-label="Filter programs by mark">
+          <button type="button" class="v2-filter-btn active" data-filter="all">All</button>
+          <button type="button" class="v2-filter-btn" data-filter="starred" title="Starred programs">★</button>
+          <button type="button" class="v2-filter-btn" data-filter="pinned" title="Pinned programs">📌</button>
+          <button type="button" class="v2-filter-btn" data-filter="bookmarked" title="Bookmarked programs">🔖</button>
+        </div>
+        <div class="v2-prog-legend" title="A yellow border means Room reports an active turn (turn_live) on this program right now.">
+          <span class="v2-legend-swatch" aria-hidden="true"></span>
+          <span>Yellow border = active turn right now</span>
+        </div>
+        <div id="v2-programs-scroll" class="v2-programs-scroll">
+          <div class="v2-section-head">Programs</div>
+          <div id="v2-programs-list"></div>
+          <div class="v2-section-head">Recent / Freestanding</div>
+          <div id="v2-recent-list"></div>
+        </div>
       </div>
-      <div class="v2-prog-legend" title="A yellow border means Room reports an active turn (turn_live) on this program right now.">
-        <span class="v2-legend-swatch" aria-hidden="true"></span>
-        <span>Yellow border = active turn right now</span>
-      </div>
-      <div id="v2-programs-scroll" class="v2-programs-scroll">
-        <div class="v2-section-head">Programs</div>
-        <div id="v2-programs-list"></div>
-        <div class="v2-section-head">Recent / Freestanding</div>
-        <div id="v2-recent-list"></div>
+
+      <div id="v2-program-detail-view" class="v2-programs-view" hidden>
+        <div class="v2-detail-nav">
+          <button id="v2-program-back" type="button" class="v2-btn v2-back-btn" title="Back to Programs (Esc)">← Programs</button>
+          <span id="v2-detail-handle" class="v2-meta-chip"></span>
+          <span class="v2-spacer"></span>
+          <button id="v2-detail-refresh" type="button" class="v2-mini" title="Refresh">⟳</button>
+        </div>
+        <div id="v2-detail-header" class="v2-detail-header"></div>
+        <div id="v2-program-sessions-scroll" class="v2-programs-scroll">
+          <div id="v2-detail-sessions-head" class="v2-section-head">Sessions</div>
+          <div id="v2-program-sessions-list"></div>
+        </div>
       </div>
     </aside>
 
@@ -35,6 +58,18 @@
         <div class="v2-conv-title-row">
           <span id="v2-conv-runtime" class="v2-badge" hidden></span>
           <strong id="v2-conv-title" class="v2-conv-title">Select or paste a session</strong>
+          <form id="v2-conv-rename-form" class="v2-rename-form" hidden>
+            <input id="v2-conv-rename-input" type="text" maxlength="80" spellcheck="false" autocomplete="off"
+                   placeholder="Session display name (empty clears)">
+            <button type="submit" class="v2-mini">Save</button>
+            <button id="v2-conv-rename-cancel" type="button" class="v2-mini">✕</button>
+          </form>
+          <div id="v2-conv-session-marks" class="v2-session-marks" hidden>
+            <button id="v2-conv-rename-btn" type="button" class="v2-mark-btn" title="Rename session (shared with V1)">✎</button>
+            <button id="v2-conv-star-btn" type="button" class="v2-mark-btn" title="Star session">☆</button>
+            <button id="v2-conv-pin-btn" type="button" class="v2-mark-btn" title="Pin session (showcase)">📌</button>
+            <button id="v2-conv-tag-btn" type="button" class="v2-mark-btn" title="Tag session">🏷</button>
+          </div>
           <span id="v2-conv-context" class="v2-context-chip" hidden></span>
           <span id="v2-conv-program" class="v2-meta-chip" hidden></span>
           <span id="v2-conv-state" class="v2-meta-chip" hidden></span>
@@ -48,7 +83,10 @@
           <button id="v2-first-btn" type="button" class="v2-btn" title="Jump to first turn">⤒ First</button>
           <button id="v2-latest-btn" type="button" class="v2-btn" title="Jump to latest turn">↓ Latest</button>
           <button id="v2-thinking-all-btn" type="button" class="v2-btn" aria-pressed="false" title="Expand or collapse all thinking blocks">Thinking ▸</button>
+          <button id="v2-unread-pill" type="button" class="v2-btn v2-unread-pill" hidden title="Jump to first unread assistant round"></button>
+          <button id="v2-mark-all-read-btn" type="button" class="v2-btn v2-mark-all-btn" hidden title="Mark all unread assistant rounds read">✓ Mark all read</button>
           <span id="v2-conv-counts" class="v2-dim"></span>
+          <span id="v2-conv-tags" class="v2-tags-inline"></span>
           <span class="v2-spacer"></span>
           <form id="v2-conv-paste-form" class="v2-inline-paste">
             <input id="v2-conv-paste-input" type="text" spellcheck="false" autocomplete="off"
@@ -63,6 +101,31 @@
       </div>
     </section>
   </div>
+
+  <div id="v2-tag-popover" class="v2-tag-popover" role="dialog" aria-label="Tags" hidden>
+    <div class="v2-tag-pop-head">
+      <span id="v2-tag-pop-title">Tags</span>
+      <button id="v2-tag-pop-close" type="button" class="v2-mini" title="Close">✕</button>
+    </div>
+    <div id="v2-tag-pop-list" class="v2-tag-pop-list"></div>
+    <form id="v2-tag-create-form" class="v2-tag-create-form">
+      <input id="v2-tag-create-name" type="text" maxlength="40" placeholder="New tag…" autocomplete="off">
+      <select id="v2-tag-create-color" aria-label="Tag color">
+        <option value="blue">blue</option>
+        <option value="red">red</option>
+        <option value="orange">orange</option>
+        <option value="amber">amber</option>
+        <option value="green">green</option>
+        <option value="teal">teal</option>
+        <option value="cyan">cyan</option>
+        <option value="purple">purple</option>
+        <option value="pink">pink</option>
+        <option value="gray">gray</option>
+      </select>
+      <button type="submit" class="v2-mini">Add</button>
+    </form>
+  </div>
+
   <script src="markdown.js"></script>
   <script src="app.js"></script>
 </body>
