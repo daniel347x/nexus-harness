@@ -19,7 +19,7 @@ import mark_document
 import note_saves
 
 SCHEMA = 1
-NOTE_LIMIT = 16000
+NOTE_LIMIT = note_saves.NOTE_LIMIT
 EXCERPT = 200
 LABEL_FIELDS = {'title': 400, 'role': 40, 'program': 6, 'managerSession': 80}
 

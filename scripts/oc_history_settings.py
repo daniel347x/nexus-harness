@@ -51,23 +51,24 @@ DEFAULTS = {
 }
 CONFIG_PATH = Path(__file__).resolve().parents[1] / 'config' / 'session-history.json'
 _PATH_KEYS = ('export_dir', 'originals_dir', 'archive_path', 'library_dir', 'lock_dir', 'measure_dir')
-MARK_FILES = {
-    'stars': 'session-pins.json',
-    'showcase': 'sidebar-showcase.json',
-    'bookmarks': 'program-bookmarks.json',
-    'session_notes': 'session-notes.json',
-    'names': 'session-names.json',
-    'first_messages': 'first-messages.json',
-    'view_roots': 'view-roots.json',
-    'cards': 'program-cards',
-    'seals': 'program-seals.jsonl',
-    'round_reads': 'round-reads',
-    'view_saved': 'view-saved.json',
-    'model_choices': 'model-choices.json',
-    'item_tags': 'item-tags.json',
+MARK_STORAGE = {
+    'stars': {'file': 'session-pins.json', 'is_folder': False},
+    'showcase': {'file': 'sidebar-showcase.json', 'is_folder': False},
+    'bookmarks': {'file': 'program-bookmarks.json', 'is_folder': False},
+    'session_notes': {'file': 'session-notes.json', 'is_folder': False},
+    'names': {'file': 'session-names.json', 'is_folder': False},
+    'first_messages': {'file': 'first-messages.json', 'is_folder': False},
+    'view_roots': {'file': 'view-roots.json', 'is_folder': False},
+    'cards': {'file': 'program-cards', 'is_folder': True},
+    'seals': {'file': 'program-seals.jsonl', 'is_folder': False},
+    'round_reads': {'file': 'round-reads', 'is_folder': True},
+    'view_saved': {'file': 'view-saved.json', 'is_folder': False},
+    'model_choices': {'file': 'model-choices.json', 'is_folder': False},
+    'item_tags': {'file': 'item-tags.json', 'is_folder': False},
 }
+MARK_FILES = {key: storage['file'] for key, storage in MARK_STORAGE.items()}
 # Folder marks: one Library folder of documents, and one WSL lock folder of the same name.
-FOLDER_MARKS = frozenset({'cards', 'round_reads'})
+FOLDER_MARKS = frozenset(key for key, storage in MARK_STORAGE.items() if storage['is_folder'])
 
 
 @dataclass(frozen=True)

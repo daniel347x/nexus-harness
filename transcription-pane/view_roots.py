@@ -35,6 +35,14 @@ OPTIONAL = {'visit': {'root_kind', 'root_ref', 'render_spec', 'root_title', 'roo
             'open': {'device'}, 'note': set()}
 NAME_MAX, DESCRIPTION_MAX, DESCRIBE_MAX = 2048, 320, 12
 HANDLE = re.compile(r'(?:\[ap:[A-Za-z0-9]{3,16}\]|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})?)')
+VIEW_SUMMARY_SKIP_HEADINGS = (
+    'task', 'purpose', 'result', 'overview', 'description', 'contents', 'summary',
+    'context', 'background', 'introduction',
+)
+_SKIP_HEADING_RE = re.compile(
+    r'#{1,6}\s+(?:' + '|'.join(re.escape(heading) for heading in VIEW_SUMMARY_SKIP_HEADINGS) + r')\s*',
+    re.I,
+)
 
 
 def _middle(text, maximum):
@@ -46,10 +54,10 @@ def _middle(text, maximum):
 #   id=opc-pane@view_roots._description,
 #   slice_labels=opc-app-surface,opc-pane,opc-marks,
 #   kind=ast,
-#   comment=Extract the first meaningful note line for a View root card, skipping 10 generic Markdown headings (Task, Purpose, Result, Overview, Description, Contents, Summary, Context, Background, Introduction) mirrored verbatim in static/view-history.js.,
+#   comment=Extract the first meaningful note line for a View root card; compile the generic-heading filter from VIEW_SUMMARY_SKIP_HEADINGS, the same ten headings published by app_metadata for browser consumers.,
 # ]
 def _description(note):
-    """First meaningful note line; leave its words intact, drop only Markdown heading/quote decoration."""
+    """First meaningful note line, skipping the shared generic headings and dropping only Markdown decoration."""
     comment = False
     for line in note.splitlines():
         line = line.strip()
@@ -61,7 +69,7 @@ def _description(note):
             continue
         if not line or re.match(r'^(?:↩|```|~~~|[-*_]{3,}\s*$)', line):
             continue
-        if re.fullmatch(r'#{1,6}\s+(?:Task|Purpose|Result|Overview|Description|Contents|Summary|Context|Background|Introduction)\s*', line, re.I):
+        if _SKIP_HEADING_RE.fullmatch(line):
             continue
         return _middle(re.sub(r'^>\s?', '', re.sub(r'^#{1,6}\s+', '', line)), DESCRIPTION_MAX)
     return ''

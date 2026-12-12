@@ -3,6 +3,9 @@
 The private SQLite journal claims an intent before its ONE upstream POST. A crash
 between claim and reply is uncertain, never permission to repeat it. Reads reconcile
 the recorded native id. Browser clocks never determine native message ordering.
+The journal promotes its Manager ordinal, intent kind and target session into indexed
+typed columns, additive-migrated in one transaction and backfilled from the existing
+rows' JSON without rewriting a stored byte.
 """
 from __future__ import annotations
 
@@ -19,9 +22,11 @@ import time
 from urllib.parse import urlencode
 
 import conversation_rows
+import manager_session_ids
 import oc_client
 import oc_doorbells
 import opencode_conversation
+import session_ids
 from oc_common import context_profile
 from oc_running import MANAGER_AGENTS, is_manager_session
 from claude_reader import HistoryBlocks, ReaderError, check_history_mode
@@ -33,6 +38,18 @@ SID = re.compile(r"ses_[A-Za-z0-9]{8,64}")
 OP = re.compile(r"[A-Za-z0-9_-]{8,80}")
 TARGET_KEYS = {"backend", "sessionId", "witness"}
 BASE = {"schemaVersion", "backend", "operationId"}
+# The closed intent vocabulary promoted onto operations.intent_kind; a live control is not one.
+INTENT_KINDS = ("launch", "send", "fork", "adopt", "switch")
+OPERATIONS_SCHEMA_VERSION = 1
+# Additive typed columns (name, SQLite declaration) in the order they are added.
+OPERATIONS_COLUMNS = (
+    ("manager_ordinal", "INTEGER NULL CHECK(manager_ordinal IS NULL OR manager_ordinal >= 1)"),
+    ("manager_sub_ordinal", "TEXT NULL CHECK(manager_sub_ordinal IS NULL OR "
+                            "(length(manager_sub_ordinal) = 1 AND manager_sub_ordinal GLOB '[a-z]'))"),
+    ("intent_kind", "TEXT NULL CHECK(intent_kind IS NULL OR intent_kind IN ("
+                    + ", ".join(f"'{kind}'" for kind in INTENT_KINDS) + "))"),
+    ("target_session_id", "TEXT NULL"),
+)
 # ECMAScript String.trim, not Python's broader/different Unicode whitespace set.
 JS_TRIM = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 
@@ -94,7 +111,7 @@ def message_row_refs(message):
 #   id=opc-pane@OpenCodeManagers,
 #   slice_labels=opc-pane,opc-app-surface,
 #   kind=ast,
-#   comment=Own durable OpenCode Manager intents with registry-stamped Manager births actual root-agent authority server-clock ids and one create send or control POST followed by exact read-only reconciliation across pane restarts. Browser responses carry no process lifecycle or credentials.,
+#   comment=Own durable OpenCode Manager intents with registry-stamped Manager births actual root-agent authority server-clock ids and one create send or control POST followed by exact read-only reconciliation across pane restarts. The journal's additive migration promotes manager_ordinal manager_sub_ordinal intent_kind and target_session_id as indexed typed columns, backfilling existing JSON rows in one transaction without touching their bytes. Browser responses carry no process lifecycle or credentials.,
 # ]
 class OpenCodeManagers:
     def __init__(self, path=None, client=oc_client, clock=time.time, workspace=WORKSPACE):
@@ -109,17 +126,109 @@ class OpenCodeManagers:
         db.execute("PRAGMA synchronous=FULL")
         db.execute("CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY, stamp INTEGER, counter INTEGER)")
+        try:
+            self._migrate(db)
+        except BaseException:
+            db.close()
+            raise
         return db
+
+    @classmethod
+    def _migrate(cls, db):
+        """One idempotent BEGIN IMMEDIATE pass adding the promoted operations columns.
+
+        PRAGMA user_version marks a migrated journal, so later opens are one header read.
+        Inside the transaction PRAGMA table_info decides each still-missing additive column,
+        then every legacy row is projected from its JSON value and updated in place; a
+        mid-transaction failure rolls back every DDL and write, and the stored JSON is never
+        rewritten.
+        """
+        if db.execute("PRAGMA user_version").fetchone()[0] >= OPERATIONS_SCHEMA_VERSION:
+            return
+        if db.in_transaction:
+            db.commit()  # our own BEGIN IMMEDIATE cannot start inside an implicit one
+        isolation = db.isolation_level
+        db.isolation_level = None
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                present = {row[1] for row in db.execute("PRAGMA table_info(operations)")}
+                for name, declaration in OPERATIONS_COLUMNS:
+                    if name not in present:
+                        db.execute(f"ALTER TABLE operations ADD COLUMN {name} {declaration}")
+                db.execute("CREATE INDEX IF NOT EXISTS operations_manager_idx "
+                           "ON operations(manager_ordinal, manager_sub_ordinal) "
+                           "WHERE manager_ordinal IS NOT NULL")
+                db.execute("CREATE INDEX IF NOT EXISTS operations_target_idx "
+                           "ON operations(target_session_id) WHERE target_session_id IS NOT NULL")
+                rows = db.execute("SELECT id, value, manager_ordinal, manager_sub_ordinal, intent_kind, "
+                                  "target_session_id FROM operations").fetchall()
+                for operation_id, raw, *current in rows:
+                    promoted = cls._promoted(raw)
+                    if promoted is None or tuple(current) == promoted:
+                        continue
+                    db.execute("UPDATE operations SET manager_ordinal=?, manager_sub_ordinal=?, intent_kind=?, "
+                               "target_session_id=? WHERE id=?", (*promoted, operation_id))
+                db.execute(f"PRAGMA user_version = {OPERATIONS_SCHEMA_VERSION}")
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        finally:
+            db.isolation_level = isolation
+
+    @staticmethod
+    def _projection(record):
+        """The four promoted columns for one journal record, from its live and legacy shapes."""
+        intent = record.get("intent") if isinstance(record.get("intent"), dict) else {}
+        target = record.get("target") if isinstance(record.get("target"), dict) else {}
+        intended = intent.get("target") if isinstance(intent.get("target"), dict) else {}
+        manager = next((value for value in (
+            record.get("managerSession"), record.get("manager_session"),
+            intent.get("managerSession"), intent.get("manager_session")) if value not in (None, "")), None)
+        manager_ordinal = manager_sub_ordinal = None
+        if manager is not None:
+            try:
+                parsed = manager_session_ids.parse_manager_session(manager, allow_bare=True)
+            except (TypeError, ValueError):
+                parsed = None
+            if parsed is not None:
+                manager_ordinal, manager_sub_ordinal = parsed.ordinal, parsed.sub_ordinal or None
+        kind = next((value for value in (record.get("kind"), record.get("intent_kind"), intent.get("kind"))
+                     if value is not None), None)
+        intent_kind = kind if isinstance(kind, str) and kind in INTENT_KINDS else None
+        target_session_id = None
+        for candidate in (record.get("target_session_id"), record.get("sessionId"), target.get("sessionId"),
+                          intent.get("sessionId"), intended.get("sessionId")):
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            try:
+                target_session_id = session_ids.parse_session_id(candidate, allow_subagent=False).canonical_id
+            except ValueError:
+                continue
+            break
+        return manager_ordinal, manager_sub_ordinal, intent_kind, target_session_id
+
+    @classmethod
+    def _promoted(cls, raw):
+        """The projection for one stored value, or None when that legacy value is not a record."""
+        try:
+            record = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return cls._projection(record) if isinstance(record, dict) else None
 
     @staticmethod
     def _read(db, operation_id):
         row = db.execute("SELECT value FROM operations WHERE id=?", (operation_id,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    @staticmethod
-    def _write(db, record):
+    @classmethod
+    def _write(cls, db, record):
         raw = json.dumps(record, ensure_ascii=True, separators=(",", ":"))
-        db.execute("INSERT OR REPLACE INTO operations VALUES (?,?)", (record["operationId"], raw))
+        db.execute("INSERT OR REPLACE INTO operations "
+                   "(id, value, manager_ordinal, manager_sub_ordinal, intent_kind, target_session_id) "
+                   "VALUES (?,?,?,?,?,?)", (record["operationId"], raw, *cls._projection(record)))
 
     def _native_id(self, db, kind):
         row = db.execute("SELECT stamp,counter FROM clock WHERE id=1").fetchone()
