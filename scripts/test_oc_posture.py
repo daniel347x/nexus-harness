@@ -12,6 +12,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import allocator_providers  # noqa: E402
 import oc_posture as posture  # noqa: E402
 import usage_db_store  # noqa: E402
 
@@ -294,7 +295,7 @@ def test_new_deepseek_pools_keep_separate_families_without_inventing_missing_led
     pools = program(report, "[ap:NEWONE]")["spend"]["families"]
     assert {f: row["usd"] for f, row in pools.items()} == {"ollama": 2.0, "cmdcode": 3.0, "opendesign": 4.0}
     assert pools["cmdcode"]["points"] is None and pools["opendesign"]["points"] is None
-    assert posture.PEAK_FAMILIES == {"glm", "go"}  # the existing peak policy is unchanged
+    assert allocator_providers.peak_families() == {"glm", "go"}  # the existing peak policy is unchanged
     conn.close()
 
 

@@ -187,7 +187,7 @@ def test_cli_wiring_files_and_json_without_any_live_call(usage, ledger, db_path,
     assert rc == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["pools"]["schema"] == "allocator-status/1"
-    assert doc["allocation"] is None and doc["state"] is None
+    assert doc["allocation"] is None and doc["state"]["last_allocation"] is None
     assert (tmp_path / "out" / "cockpit.txt").exists()
 
 
