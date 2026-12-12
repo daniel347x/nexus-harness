@@ -15,6 +15,7 @@ import usage_db_phases
 from test_conductor_bookkeeping_forms import run_block
 from test_oc_step import StepRuntime, episode, execute, full_job, install, start_for
 from test_oc_handoff import (
+    _legacy_room_seam,
     test_handoff_carries_without_recounting,
     test_handoff_state_and_open_prefix_size_tracking,
 )
@@ -121,11 +122,12 @@ def test_interrupted_final_line_is_repaired_from_the_durable_pending_record(tmp_
 def test_native_episode_adapters_use_owner_clocks_and_ignore_copied_calls(monkeypatch):
     import oc_client
     import oc_claude
-    import oc_seat
+    import seat_turn
     born = 1800000000000
     messages = [{"id": "msg_own", "type": "assistant", "time": {"created": born + 10, "completed": born + 20}},
                 {"id": "msg_idle", "type": "idle", "time": {"created": born + 30}}]
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda target: ("done", messages, ""))
+    monkeypatch.setattr(seat_turn, "turn_end", lambda target: seat_turn.TurnEnd(
+        phase="done", reasons=("The newest turn is complete.",), evidence={"messages": messages}))
     monkeypatch.setattr(oc_client, "oc_get", lambda *args, **kwargs: {"time": {"created": born}})
     first = B.seat_return_evidence("ses_worker", program="[ap:PROG]")
     assert first["returned_at"] == B._utc(born + 30, milliseconds=True)

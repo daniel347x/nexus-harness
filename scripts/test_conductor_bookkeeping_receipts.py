@@ -9,7 +9,7 @@ import pytest
 
 import conductor_bookkeeping as B
 from test_conductor_bookkeeping_forms import run_block
-from test_oc_handoff import HandoffRuntime, request_for
+from test_oc_handoff import HandoffRuntime, request_for, _legacy_room_seam
 from test_oc_step import StepRuntime, full_job, install, start_for
 
 

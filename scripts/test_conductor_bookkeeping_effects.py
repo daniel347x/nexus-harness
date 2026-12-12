@@ -13,6 +13,13 @@ import yaml
 from test_conductor_bookkeeping_forms import ReadRuntime, fenced, handoff_request, page, run_block
 
 
+@pytest.fixture(autouse=True)
+def _legacy_handoff_boundary(monkeypatch):
+    """Import the explicit legacy-double boundary only at fixture time, avoiding the fixture modules' cycle."""
+    from test_oc_handoff import _legacy_room_seam
+    yield from _legacy_room_seam.__wrapped__(monkeypatch)
+
+
 def engine():
     return importlib.import_module("conductor_bookkeeping")
 
@@ -608,3 +615,259 @@ def test_concurrent_plans_keep_the_current_log_chain(tmp_path):
     second_log = second_journal.data["produce"]["log"]
     assert B._record(runtime.notes[second_log][1], "conductor_log")["previous"] == first_log
     assert B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["log_head"] == second_log
+
+
+@pytest.mark.parametrize("title,record,kind,status,act", [
+    ("⚖️ RESULT · Returned work", {}, "result", "landed", None),
+    ("⚖️ PARTIAL · RESULT · Returned work", {}, "result", "partial", None),
+    ("⚖️ DISPATCHED · RESULT · Returned work", {}, "result", "dispatched", None),
+    ("⚖️ DRAFT · CONSOLIDATION · PREFIX", {}, "consolidation", "draft", None),
+    ("⚖️ DECISION · A Result mentioned later", {}, "decision", "landed", None),
+    ("⚖️ RESULT · Misleading title", {"artifact": "DECISION"}, "decision", "landed", None),
+    *[(f"⚖️ {act} · Ruling", {}, "verdict", "landed", act.lower().replace("-", "_"))
+      for act in ("GO", "AMEND", "NO-GO", "REVISE", "UPHOLD", "AGREE", "DISAGREE")],
+])
+def test_typed_row_projection_reuses_record_tuple(tmp_path, title, record, kind, status, act):
+    B, runtime = engine(), EffectRuntime()
+    runtime.notes["[ap:OLD]"] = "[ap:OLD] " + title, (
+        "session_role: IMPLEMENTER\n" + (fenced({"gate_record": record}) if record else "The authored result."))
+    plan = prepare(runtime)
+    rows, ledger = B._returned_rows(plan)
+    assert ledger == [] and len(rows) == 1
+    assert rows[0] == {
+        "ap": "[ap:OLD]", "row_kind": kind, "status": status, "act_kind": act,
+        "session_role": "IMPLEMENTER", "scope_kind": None, "human_ap": None,
+        "payload": {"version": "rev 1", "disposition": "resolved", "scope": "[ap:PROG]",
+                    "operation": "return-17", "title": title},
+    }
+
+
+def test_typed_row_projection_skips_uuid_and_unclassified_titles():
+    B, runtime = engine(), EffectRuntime()
+    plan = prepare(runtime)
+    uuid = "c1c1c1c1-0000-4000-8000-000000000000"
+    plan["context"]["tree"]["nodes"].append(
+        {"id": uuid, "ap_id": None, "parent": "[ap:PROG]", "name": "⚖️ RESULT · No AP", "note": ""})
+    plan["input"]["run"]["returned"] = [
+        {"socket": uuid, "version": "rev 1", "disposition": "resolved"},
+        {"socket": "[ap:SPEC]", "version": "rev 3", "disposition": "resolved"},
+    ]
+    assert B._returned_rows(plan) == ([], [])
+
+
+def test_typed_ledger_projection_uses_before_after_not_before_start():
+    B, runtime = engine(), EffectRuntime()
+    plan = prepare(runtime)
+    entry = {"scope": "[ap:PROG]", "fact": "An explicit obligation.", "next": "Discharge it.",
+             "source": "[ap:OLD]", "leaves": "When its evidence lands."}
+    plan["state_plan"]["before"]["memory"] = {"owed": {"kept": entry, "retired": entry, "updated": entry}}
+    plan["state_plan"]["after"]["memory"] = {"owed": {
+        "kept": entry, "added": {**entry, "source": "c1c1c1c1"}, "updated": {**entry, "fact": "The amended obligation."}}}
+    plan["state_plan"]["before_start"] = {"memory": {"owed": {"never": entry}}}
+    plan["state_plan"]["retired"] = [
+        {"class": "owed", "id": "retired", "retirement_source": "[ap:PAGE]"}]
+    _rows, ledger = B._returned_rows(plan)
+    assert [row["item_id"] for row in ledger] == ["added", "retired", "updated"]
+    assert ledger[0]["status"] == ledger[2]["status"] == "open" and ledger[0]["ref_ap"] is None
+    assert ledger[1] == {"item_id": "retired", "item_kind": "obligation", "status": "discharged",
+                         "ref_ap": "[ap:OLD]",
+                         "payload": {**entry, "retired": True, "retirement_source": "[ap:PAGE]"}}
+
+
+def _typed_batch(tmp_path):
+    B, runtime = engine(), EffectRuntime()
+    plan = prepare(runtime)
+    journal = journal_for(plan, tmp_path)
+    rows, _ = B._returned_rows(plan)
+    ledger = [{"item_id": "owed-1", "item_kind": "obligation", "status": "open",
+               "ref_ap": "[ap:OLD]", "payload": {"fact": "An authored obligation."}}]
+    return B, runtime, plan, journal, rows, ledger
+
+
+@pytest.mark.parametrize("boundary", ["before batch", "after batch"])
+def test_typed_batch_crash_recovery_is_atomic_and_idempotent(tmp_path, monkeypatch, boundary):
+    from engine.prog.rows import RowsStore
+    from test_engine_bookkeeping import _snapshot
+    B, runtime, plan, journal, rows, ledger = _typed_batch(tmp_path)
+    store = B._runtime_store(runtime)
+    RowsStore(store)
+    before = _snapshot(store)
+    commit, save = RowsStore.commit_batch, journal.save
+    if boundary == "before batch":
+        def interrupted(*args, **kwargs):
+            raise Interrupted("The process stopped before the SQLite batch.")
+        monkeypatch.setattr(RowsStore, "commit_batch", interrupted)
+    else:
+        def interrupted():
+            if journal.data.get("rows_commit", {}).get("status") == "committed":
+                raise Interrupted("The SQLite batch committed before the journal save.")
+            save()
+        journal.save = interrupted
+    with pytest.raises(Interrupted):
+        B._commit_rows(journal, runtime, rows=rows, ledger=ledger)
+    saved = json.loads(journal.journal_path.read_text())["rows_commit"]
+    assert saved["status"] == "pending" and saved["basis"] == {
+        "rows": {"[ap:OLD]": 0}, "ledger": {"owed-1": 0}}
+    monkeypatch.setattr(RowsStore, "commit_batch", commit)
+    resumed = journal_for(plan, tmp_path)
+    B._commit_rows(resumed, runtime, rows=rows, ledger=ledger)
+    assert resumed.data["rows_commit"]["status"] == "committed"
+    assert RowsStore.get_row(store, "[ap:PROG]", "[ap:OLD]")["version"] == 1
+    assert RowsStore.get_ledger_item(store, "[ap:PROG]", "owed-1")["version"] == 1
+    assert len(store.read("SELECT * FROM engine_events WHERE kind='prog.row_changed'")) == 2
+    B._commit_rows(journal_for(plan, tmp_path), runtime, rows=rows, ledger=ledger)
+    assert RowsStore.get_row(store, "[ap:PROG]", "[ap:OLD]")["version"] == 1
+    assert _snapshot(store) == before
+    store.close()
+
+
+def test_typed_batch_stale_ledger_cas_rolls_back_earlier_row(tmp_path, monkeypatch):
+    from engine.prog.rows import RowsStore
+    B, runtime, _plan, journal, rows, ledger = _typed_batch(tmp_path)
+    store = B._runtime_store(runtime)
+    commit = RowsStore.commit_batch
+    def raced(writer, program, **kwargs):
+        writer.put_ledger_item(program, "owed-1", item_kind="debt", status="open",
+                               payload={"fact": "The competing writer owns this version."}, expected_version=0)
+        return commit(writer, program, **kwargs)
+    monkeypatch.setattr(RowsStore, "commit_batch", raced)
+    with pytest.raises(B.BookkeepingError) as error:
+        B._commit_rows(journal, runtime, rows=rows, ledger=ledger)
+    assert error.value.code == "state_conflict" and error.value.step == "phase2"
+    assert RowsStore.get_row(store, "[ap:PROG]", "[ap:OLD]") is None
+    assert RowsStore.get_ledger_item(store, "[ap:PROG]", "owed-1")["item_kind"] == "debt"
+    assert len(store.read("SELECT * FROM engine_events WHERE kind='prog.row_changed'")) == 1
+    store.close()
+
+
+def test_typed_batch_first_insert_race_is_not_adopted_as_a_replay(tmp_path):
+    from engine.prog.rows import RowsStore
+    B, runtime, _plan, journal, rows, ledger = _typed_batch(tmp_path)
+    store = B._runtime_store(runtime)
+    writer, save = RowsStore(store), journal.save
+    def raced():
+        save()
+        if journal.data.get("rows_commit", {}).get("status") == "pending":
+            writer.put_row("[ap:PROG]", expected_version=0, **rows[0])
+    journal.save = raced
+    with pytest.raises(B.BookkeepingError, match="expected_version=0"):
+        B._commit_rows(journal, runtime, rows=rows, ledger=ledger)
+    assert RowsStore.get_ledger_item(store, "[ap:PROG]", "owed-1") is None
+    assert RowsStore.get_row(store, "[ap:PROG]", "[ap:OLD]")["version"] == 1
+    store.close()
+
+
+def test_typed_batch_updates_use_the_stored_positive_basis(tmp_path):
+    from engine.prog.rows import RowsStore
+    B, runtime, plan, journal, rows, ledger = _typed_batch(tmp_path)
+    B._commit_rows(journal, runtime, rows=rows, ledger=ledger)
+    store = B._runtime_store(runtime)
+    plan["input"]["run"]["id"] = "return-18"
+    rows[0]["status"], ledger[0]["status"] = "closed", "discharged"
+    later = journal_for(plan, tmp_path)
+    B._commit_rows(later, runtime, rows=rows, ledger=ledger)
+    assert later.data["rows_commit"]["basis"] == {"rows": {"[ap:OLD]": 1}, "ledger": {"owed-1": 1}}
+    assert RowsStore.get_row(store, "[ap:PROG]", "[ap:OLD]")["version"] == 2
+    assert RowsStore.get_ledger_item(store, "[ap:PROG]", "owed-1")["status"] == "discharged"
+    store.close()
+
+
+def test_typed_projection_canonicalizes_store_identity_for_crash_replay(tmp_path):
+    from engine.prog.rows import RowsStore
+    B, runtime, plan, journal, _rows, _ledger = _typed_batch(tmp_path)
+    for row in plan["context"]["tree"]["nodes"]:
+        if row["ap_id"] == "[ap:OLD]":
+            row["note"] = fenced({"dispatch": {"role": " IMPLEMENTER "}})
+    plan["state_plan"]["after"]["memory"] = {"owed": {
+        " owed-1 ": {"source": "[ap:old]", "fact": "An authored obligation."}}}
+    rows, ledger = B._returned_rows(plan)
+    assert rows[0]["session_role"] == "IMPLEMENTER"
+    assert ledger[0]["item_id"] == "owed-1" and ledger[0]["ref_ap"] == "[ap:OLD]"
+    B._commit_rows(journal, runtime, rows=rows, ledger=ledger)
+    journal.data["rows_commit"]["status"] = "pending"
+    journal.save()
+    B._commit_rows(journal_for(plan, tmp_path), runtime, rows=rows, ledger=ledger)
+    store = B._runtime_store(runtime)
+    assert RowsStore.get_ledger_item(store, "[ap:PROG]", "owed-1")["version"] == 1
+    store.close()
+
+
+@pytest.mark.parametrize("divergence", ["partial", "changed", "changed batch"])
+def test_typed_batch_pending_replay_rejects_divergence(tmp_path, monkeypatch, divergence):
+    from engine.prog.rows import RowsStore
+    B, runtime, plan, journal, rows, ledger = _typed_batch(tmp_path)
+    store = B._runtime_store(runtime)
+    commit = RowsStore.commit_batch
+    def interrupted(*args, **kwargs):
+        raise Interrupted("The process stopped after saving its basis.")
+    monkeypatch.setattr(RowsStore, "commit_batch", interrupted)
+    with pytest.raises(Interrupted):
+        B._commit_rows(journal, runtime, rows=rows, ledger=ledger)
+    monkeypatch.setattr(RowsStore, "commit_batch", commit)
+    writer = RowsStore(store)
+    if divergence != "changed batch":
+        writer.put_row("[ap:PROG]", expected_version=0, **rows[0])
+        if divergence == "changed":
+            writer.put_row("[ap:PROG]", expected_version=1, **{**rows[0], "status": "closed"})
+    else:
+        ledger[0]["status"] = "discharged"
+    with pytest.raises(B.BookkeepingError) as error:
+        B._commit_rows(journal_for(plan, tmp_path), runtime, rows=rows, ledger=ledger)
+    assert error.value.code == "state_conflict"
+    assert RowsStore.get_ledger_item(store, "[ap:PROG]", "owed-1") is None
+    store.close()
+
+
+def test_full_step_commits_rows_before_human_mirrors_and_keeps_w4d_ownership(tmp_path, monkeypatch):
+    from engine.prog.rows import RowsStore
+    from fixtures.w1_fixtures import mark_cutovers
+    from test_engine_bookkeeping import _execute, _install_step, _world, PAGE, P, OLD
+    env = _world(tmp_path, monkeypatch)
+    mark_cutovers(env.store)
+    run = _install_step(env)
+    run["state"]["memory"]["owed"]["owed-1"] = {
+        "scope": P, "fact": "An obligation to retain.", "next": "Discharge it.",
+        "source": OLD, "leaves": "After its evidence lands."}
+    env.wf.rows[PAGE]["note"] = page(run)
+    call, observed = env.wf.call, []
+    async def boundary(family, verb, params, **kwargs):
+        if verb == "point.capture" and params.get("record_kind") == "human":
+            assert RowsStore.get_row(env.store, P, OLD)["version"] == 1
+            assert RowsStore.get_ledger_item(env.store, P, "owed-1")["status"] == "open"
+            observed.append("SQLite facts preceded the human projection.")
+        return await call(family, verb, params, **kwargs)
+    env.wf.call = boundary
+    try:
+        result = _execute(env, "step")
+        assert result["outcome"] == "completed", result
+        assert observed and result["rows_commit"]["status"] == "committed"
+        assert result["rows_commit"]["basis"]["rows"] == {OLD: 0}
+        assert env.b.Bookkeeping.get_state(env.store, P)["version"] == result["phase2_state_version"]
+        writes = len(env.wf.writes)
+        assert _execute(env, "step") == result
+        assert len(env.wf.writes) == writes and RowsStore.get_row(env.store, P, OLD)["version"] == 1
+    finally:
+        env.store.close()
+
+
+def test_full_step_cards_gate_precedes_journal_and_all_writes(tmp_path, monkeypatch, capsys):
+    from engine.prog.cards import CardsStore
+    from test_engine_bookkeeping import _install_step, _snapshot, _world, PAGE
+    import oc_step
+    env = _world(tmp_path, monkeypatch)
+    CardsStore(env.store)
+    _install_step(env)
+    plan = asyncio.run(engine().plan_step(PAGE, runtime=env.runtime))
+    def forbidden(*args, **kwargs):
+        raise AssertionError("The cards gate must precede OperationJournal.")
+    monkeypatch.setattr(engine(), "OperationJournal", forbidden)
+    async def invoke(args):
+        return await engine()._execute_step_saga(plan, PAGE, runtime=env.runtime, max_s=None)
+    monkeypatch.setattr(oc_step, "run", invoke)
+    before, writes = _snapshot(env.store, all_tables=True), len(env.wf.writes)
+    try:
+        assert oc_step.main([PAGE, "--json"]) == 75
+        assert "cards_migration_pending" in capsys.readouterr().err
+        assert len(env.wf.writes) == writes and _snapshot(env.store, all_tables=True) == before
+    finally:
+        env.store.close()

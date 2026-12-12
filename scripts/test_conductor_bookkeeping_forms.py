@@ -369,10 +369,10 @@ def test_preflight_reports_state_pointer_and_registry_history_errors():
         asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
     assert not runtime.writes
     runtime = ReadRuntime()
-    name, note = runtime.notes["[ap:PROG]"]
-    runtime.notes["[ap:PROG]"] = name, note.replace("program_interface:", "program_interface:\n  sessions_archive: '[ap:ARCHIVE]'")
+    # The tenure registry is now the Room-backed authority; a hand-over naming a
+    # session no bound tenure row carries is the registry-history preflight error.
     with pytest.raises(B.BookkeepingError, match="registry"):
-        asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
+        asyncio.run(B.plan_handoff("[ap:PROG]", handoff_request(session_number=4), runtime=runtime))
     assert not runtime.writes
 
 
