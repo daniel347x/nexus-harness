@@ -1641,6 +1641,21 @@ ROLE_TEXT = {"step_down_implementer": "step-down implementer",
              "step_up_implementer": "step-up implementer", "implementer": "implementer"}
 
 
+def encode_first_input_answer(value):
+    """Keep a complete native answer in its declared TEXT column, not a whole-series blob."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True) if isinstance(value, (dict, list)) else value
+
+
+def decode_first_input_answer(value):
+    if not isinstance(value, str):
+        return value
+    try:
+        decoded = json.loads(value)
+    except ValueError:
+        return value
+    return decoded if isinstance(decoded, (dict, list)) else value
+
+
 def handup_addendum(row):
     """Render a committed hand-up and its typed references into the landing table's working form."""
     if row is None:
@@ -1694,6 +1709,8 @@ def evaluation_view(row):
         view["running_command"] = row["running_command"]
     locator = {"file": row["evidence_file"], "json_path": row.get("evidence_json_path") or ["facts"],
                "bytes": row["evidence_bytes"], "sha256": row["evidence_sha256"]}
+    if row["ledger_path"] and row["ledger_sha256"]:
+        view["_body_artifact"] = {"file": row["ledger_path"], "sha256": row["ledger_sha256"]}
     if row["evidence_file"]:
         view["_artifact"] = locator
     view["facts"] = facts
@@ -1707,14 +1724,21 @@ def evaluation_view(row):
 
 def load_evaluation_detail(view):
     """Load raw immutable evidence only for the current publication or a requested evidence projection."""
-    locator = view.get("_artifact") or view.get("evidence") or {}
+    body_artifact = view.get("_body_artifact")
+    locator = body_artifact or view.get("_artifact") or view.get("evidence") or {}
     if not locator.get("file") or view.get("_detail_loaded"):
         return view
     try:
-        selected, problem = file_records.read_locator(locator)
-        require(problem is None, problem or "Evaluation evidence is unavailable")
-        payload = json.loads(Path(locator["file"]).read_bytes())
-        facts = json.loads(selected)
+        raw = Path(locator["file"]).read_bytes()
+        payload = json.loads(raw)
+        if body_artifact:
+            require(hashlib.sha256(raw).hexdigest() == locator["sha256"],
+                    f"Evaluation body hash mismatch: {locator['file']}")
+            facts = payload["facts"]
+        else:
+            selected, problem = file_records.read_locator(locator)
+            require(problem is None, problem or "Evaluation evidence is unavailable")
+            facts = json.loads(selected)
         view["facts"], view["gathered"] = facts, facts
         view["git"] = facts.get("git", view.get("git"))
         if payload.get("relay_record"):
@@ -1733,7 +1757,7 @@ def load_evaluation_detail(view):
 #   id=oc-relay@project_series,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Projects one normalized Room graph into the existing owner's transient working vocabulary, excluding retired pieces from active plans while retaining checks and histories; it never writes a snapshot or reads live prose.,
+#   comment=Projects Room rows into active plans and retained history, restoring native answer values and split pre-screen fields and deriving P0 baseline availability from its committed evaluation; no snapshot or live prose is authoritative.,
 # ]
 def project_series(snapshot, series):
     """One transient working view of normalized Room rows; it is never persisted as a state blob."""
@@ -1805,6 +1829,22 @@ def project_series(snapshot, series):
              "ordered_hand_ups": [], "acceptance_recordings": [], "addenda": [],
              "unstarted_legs": [], "unstarted_step_ups": [], "lumped_records": [],
              "test_runs": rows("test_runs"), "_piece_rows": pieces}
+    if root["acceptance_baseline_status"] is None and root.get("acceptance_baseline") is not None:
+        recordings = rows("acceptance_recordings")
+        latest_recording = recordings[-1] if recordings else {}
+        baseline_evaluation = next((item for item in rows("evaluations")
+                                    if item["leg_num"] == latest_recording.get("after_leg_num")
+                                    and item["evaluation_num"] == latest_recording.get("after_evaluation_num")), {})
+        state["acceptance_baselines"] = {
+            "status": baseline_evaluation.get("git_status") or "unknown",
+            "detail": baseline_evaluation.get("git_detail") or "",
+            "value": root["acceptance_baseline"]}
+    if state["prescreen_run"] is not None:
+        state["prescreen_run"] = {
+            **state["prescreen_run"], "handle": root["prescreen_ap"],
+            "base": root["prescreen_base_sha"], "head": root["prescreen_head_sha"]}
+        if root["prescreen_open_handle"] is not None:
+            state["prescreen_run"]["open_handle"] = root["prescreen_open_handle"]
     if root["audit_partial_role"]:
         state["audit_progress"]["partial"] = root["audit_partial_role"]
     slots = {role: {"handle": root[f"audit_{role}_socket_ap"], "after": root[f"audit_{role}_slot_after"],
@@ -1845,10 +1885,12 @@ def project_series(snapshot, series):
         elif row["order_kind"] == "stop":
             state["stops"].append({"code": row["code"], "reason": row["reason"], "detail": row["detail"],
                                    "landing_stop": row["landing_stop"], "at": utc_stamp(row["recorded_at"])})
+        elif row["order_kind"] == "reopen":
+            state["reopen_orders"].append({"piece": row["piece_id"], "ruling": row["ruling_ap"],
+                                           "check": row["check_ap"]})
         else:
-            state["reopen_orders" if row["order_kind"] == "reopen" else "ordered_hand_ups"].append({
-                "piece": row["piece_id"], "ruling": row["ruling_ap"], "check": row["check_ap"],
-                "reason": row["reason"]})
+            state["ordered_hand_ups"].append({"piece": row["piece_id"], "ruling": row["ruling_ap"],
+                                             "reason": row["reason"]})
     for row in rows("legs"):
         attempts = [{"agent": a["agent"], "session": a["session_id"], "status": a["status"],
                      "start": utc_stamp(a["started_at"]), "end": utc_stamp(a["ended_at"]),
@@ -1901,7 +1943,8 @@ def project_series(snapshot, series):
         if row["back_check"] is not None:
             leg["back"] = {key: row.get("back_" + key) for key in ("check", "reason", "message", "phase", "scope")}
         if row["first_input_session"]:
-            leg["first_input"] = {"session": row["first_input_session"], "answer": row["first_input_answer"],
+            leg["first_input"] = {"session": row["first_input_session"],
+                                   "answer": decode_first_input_answer(row["first_input_answer"]),
                                    "witness": row.get("first_input_witness"), "retained": bool(row["first_input_retained"]),
                                    "at": utc_stamp(row["first_input_at"])}
         if row["destructive_ruling_ap"]:
@@ -1977,7 +2020,8 @@ def project_series(snapshot, series):
         if row["last_wait_code"] is not None:
             run["last_wait"] = {"code": row["last_wait_code"], "text": row["last_wait_text"]}
         if row["first_input_session"]:
-            run["first_input"] = {"session": row["first_input_session"], "answer": row["first_input_answer"],
+            run["first_input"] = {"session": row["first_input_session"],
+                                   "answer": decode_first_input_answer(row["first_input_answer"]),
                                    "witness": row.get("first_input_witness"), "retained": bool(row["first_input_retained"]),
                                    "at": utc_stamp(row["first_input_at"])}
         state["audit_progress"][row["role"]] = run
@@ -2033,16 +2077,33 @@ def owner_alive(state: dict) -> bool:
     return RelayStore.owner_is_alive(state)
 
 
+# @beacon[
+#   id=oc-relay@spawn_owner,
+#   slice_labels=opc-relay-series,opc-engine,
+#   kind=ast,
+#   comment=Detaches the existing owner and journals the child's full process witness under series CAS, without reinstalling ownership after a fast terminal completion.,
+# ]
 def spawn_owner(store: RelayRun) -> tuple[int, str | None, str | None]:
-    """The owner inherits caller identity but no caller-owned pipe or terminal."""
+    """Detach without caller pipes, retaining the full child witness before the caller returns."""
     command = ["bash", str(Path(__file__).with_name("oc.sh")), "relay", "--owner", store.series]
     process = subprocess.Popen(command, cwd=str(Path(__file__).resolve().parent.parent),
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                close_fds=True, start_new_session=True)
-    # The child claims itself in owner(); the parent never overwrites a finished child.
     from proc_witness import proc_witness
     witness = proc_witness(process.pid)
-    return (process.pid, str(witness["start_ticks"]), witness["boot_id"]) if witness else (process.pid, None, None)
+    if witness and witness.get("boot_id") is not None:
+        state = store.read()
+        if not state.get("outcome"):
+            try:
+                store.writer.claim_owner(
+                    store.series, owner_pid=process.pid, owner_start=str(witness["start_ticks"]),
+                    owner_boot_id=witness["boot_id"], expected_version=state["revision"])
+            except RelayConflict:
+                # The child already claimed or finished, or a concurrent request
+                # changed the root. Its own owner() still claims its exact witness.
+                pass
+        return process.pid, str(witness["start_ticks"]), witness["boot_id"]
+    return process.pid, None, None
 
 
 def plain_code(code):
@@ -2809,12 +2870,17 @@ def recorded_receipts(state, leg_num):
             "scripts/run_tests.sh" in state["plan"]["series"]["tests"]["run"]) else Evidence(
                 "unknown", detail="No structured tree measurement is recorded for the configured runner")
     trees = []
+    current_attempt = next((leg.get("handup_attempt") for leg in state["legs"] if leg["leg"] == leg_num), None)
     try:
         for row in runs:
             raw = Path(row["artifact_path"]).read_bytes()
             require(hashlib.sha256(raw).hexdigest() == row["artifact_sha256"],
                     f"Test artifact hash mismatch: {row['artifact_path']}")
-            tree = json.loads(raw)["test_run"].get("tree_hash")
+            measurement = json.loads(raw)["test_run"]
+            if (measurement.get("recorded_by") == "relay_owner"
+                    and measurement.get("handup_attempt") != current_attempt):
+                continue
+            tree = measurement.get("tree_hash")
             if tree is not None:
                 require(isinstance(tree, str), "A structured tree measurement must be text")
                 trees.append(tree)
@@ -2882,7 +2948,9 @@ def measured_claims(state, runtime, git, *, leg_num=None, scope="landing", relay
         def measured(item, pin):
             observation = execute(item, pin)
             if observation.status == "available" and git.status == "available":
-                observation = known({**observation.value, "tree_hash": git.value.get("tree")})
+                attempt = next((leg.get("handup_attempt") for leg in state["legs"] if leg["leg"] == leg_num), None)
+                observation = known({**observation.value, "tree_hash": git.value.get("tree"),
+                                     "recorded_by": "relay_owner", "handup_attempt": attempt})
             return record_test_measurement(state, observation, scope=scope, leg_num=leg_num,
                                             selector=item["run"], relay_run=relay_run)
         yield measured
@@ -4086,7 +4154,8 @@ def save_audit_progress(store, progress):
             session_id=run.get("session"),
             agent=run.get("agent"), unknown_since=run.get("unknown_since"),
             last_wait_code=last.get("code"), last_wait_text=last.get("text"),
-            first_input_session=first.get("session"), first_input_answer=first.get("answer"),
+            first_input_session=first.get("session"),
+            first_input_answer=encode_first_input_answer(first.get("answer")),
             first_input_witness=first.get("witness"), first_input_retained=first.get("retained"),
             first_input_at=epoch(first.get("at")), detail=run.get("detail"), finished_at=epoch(run.get("end")))
 
@@ -4462,9 +4531,7 @@ def save_evaluation(store, leg, evaluation, *, completed=False):
         artifact = stage_record_artifact(
             store, store.read(), f"evidence/observations/leg-{leg['leg']}-evaluation-{evaluation['number']}-{digest}.json", body)
     git_value = git.get("value") or {}
-    selected = (file_records.file_locator(pointer.get("handle"), pointer.get("key"), artifact,
-                                         payload if evaluation.get("file_payload") else body, ["facts"])
-                if artifact else {})
+    published = pointer if pointer.get("file") else {}
     store.writer.upsert_evaluation(
         store.series, leg["leg"], evaluation["number"],
         status="abandoned" if evaluation.get("abandoned") else "completed" if completed else "pending",
@@ -4484,9 +4551,9 @@ def save_evaluation(store, leg, evaluation, *, completed=False):
         result_complete=bool(result.get("complete")), result_causes=measurement_summary(result.get("causes") or []),
         result_flags=measurement_summary(result.get("flags") or []), addendum=evaluation.get("addendum"),
         raw_addendum=evaluation.get("raw_addendum"), pub_key=pointer.get("key"),
-        evidence_handle=pointer.get("handle"), evidence_file=artifact["file"] if artifact else None,
-        evidence_json_path=["facts"] if artifact else None, evidence_bytes=selected.get("bytes"),
-        evidence_sha256=selected.get("sha256"),
+        evidence_handle=pointer.get("handle"), evidence_file=published.get("file"),
+        evidence_json_path=published.get("json_path"), evidence_bytes=published.get("bytes"),
+        evidence_sha256=published.get("sha256"),
         summary_written=bool(evaluation.get("written")), credited=bool(evaluation.get("credited")),
         abandoned=bool(evaluation.get("abandoned")))
 
@@ -4495,7 +4562,7 @@ def save_evaluation(store, leg, evaluation, *, completed=False):
 #   id=oc-relay@save_leg,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Persists typed start, BACK, witness, attempt and evaluation fields without overwriting a concurrently submitted hand-up head; raw evidence is hashed on disk and head credit stays with its named atomic writer.,
+#   comment=Persists typed leg transitions and complete native first-input answers without overwriting submitted heads; textual failures retain unknown numeric exit codes, evidence stays on disk and head credit stays with its atomic writer.,
 # ]
 def save_leg(store: RelayRun, leg: dict, **fields) -> dict:
     """Persist a leg transition, not a mutable series snapshot or arbitrary callback."""
@@ -4512,7 +4579,8 @@ def save_leg(store: RelayRun, leg: dict, **fields) -> dict:
               "start_error": leg.get("start_error"), "unknown_since": leg.get("unknown_since"),
               "last_wait_code": wait.get("code"), "last_wait_text": wait.get("text"),
               "stall_status": stall.get("status"), "stall_detail": stall.get("detail"), "stall_value": stall.get("value"),
-              "first_input_session": first.get("session"), "first_input_answer": first.get("answer"),
+              "first_input_session": first.get("session"),
+              "first_input_answer": encode_first_input_answer(first.get("answer")),
               "first_input_witness": first.get("witness"), "first_input_retained": first.get("retained"),
               "first_input_at": epoch(first.get("at")), "back_check": back_state.get("check"),
               "back_reason": back_state.get("reason"), "back_message": back_state.get("message"),
@@ -4539,7 +4607,7 @@ def save_leg(store: RelayRun, leg: dict, **fields) -> dict:
             session_id=attempt.get("session"), status=attempt.get("status", "running"),
             started_at=epoch(attempt.get("start")) or epoch(leg.get("start")),
             ended_at=epoch(attempt.get("end")), detail=attempt.get("detail") or attempt.get("start_error"),
-            exit_code=plain_code(attempt.get("exit_code")))
+            exit_code=int(attempt["exit_code"]) if isinstance(attempt.get("exit_code"), int) else None)
     pending = leg.get("evaluation_pending")
     for evaluation in (leg.get("evaluations") or [])[-1:]:
         if pending is None or pending["number"] != evaluation["number"]:
@@ -5092,6 +5160,7 @@ def owner(store: RelayRun, *, runtime: Runtime | None = None) -> int:
                     recording = acceptance_columns(record_acceptance(
                         "P0", {}, baseline["value"] or {}, state["plan"]["series"]["acceptance_files"],
                         (facts.value or {}).get("head"), after_landing=[leg["leg"], pending_eval["number"]]))
+                    recording["after"] = baseline["value"] or {}
                 # Evaluation metadata is durable before the one atomic credit transaction.
                 save_leg(store, leg)
                 try:
@@ -5595,9 +5664,15 @@ def commit_resume(store, args, admitted, *, expected_version, require_owner_pid=
               "deferred_report_ap": state.get("report") if getattr(args, "audit_deferred", False) else None,
               "finish_piece_check_phase": finish_piece_check_phase, "phase_outcome": phase_outcome}
     if admitted:
+        recording = acceptance_columns(admitted["recording"]) if admitted.get("recording") else None
+        if recording is not None:
+            # The recording's paths identify the authorized changes. Its after
+            # value is the full new baseline, including every unchanged path.
+            recording["before"] = (state.get("acceptance_baselines") or {}).get("value") or {}
+            recording["after"] = (admitted.get("baseline") or {}).get("value") or {}
         kwargs.update(standing_prompt_sha256=admitted["digest"], plan_series=admitted["plan"]["series"],
                       pieces=admitted["plan"]["pieces"], standing_lines=stored_standing(admitted["standing_lines"]),
-                      acceptance_recording=acceptance_columns(admitted["recording"]) if admitted.get("recording") else None)
+                      acceptance_recording=recording)
         if admitted["git"].status == "available" and admitted["git"].value.get("head"):
             kwargs["head_sha"] = admitted["git"].value["head"]
     store.writer.apply_resume(store.series, **kwargs)
