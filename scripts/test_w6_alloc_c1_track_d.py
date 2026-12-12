@@ -6,6 +6,7 @@ paths and real file locks; only external Workflowy HTTP and the cutover drain ob
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 from pathlib import Path
@@ -775,3 +776,150 @@ def test_two_look_fresh_process_round_trip_preserves_dwell_credit_and_ledger(tmp
         capture_output=True, text=True, timeout=180)
     assert child.returncode == 0, (child.stdout, child.stderr)
     assert json.loads(child.stdout.strip().splitlines()[-1])["ok"] is True
+
+
+# --------------------------------------------------------------------------- WO-C2-1 · actuation replay
+
+
+def _commit_recorded_steer(writer, store, *, ident, line_changed, seat_changed, credit_at_change,
+                           line_credit_at_change, at, lines=None, seats=(), audit_level=None):
+    """One steer's directive and actuation committed through the real writer as a live act."""
+    from engine.alloc import ActuationRecord, DirectiveRecord
+    look_id = "look-" + ident
+    directive = DirectiveRecord(program=P, verb="run", look_id=look_id,
+                                has_lines=1 if lines is not None else 0, lines=lines,
+                                has_audit_level=1 if audit_level else 0, audit_level=audit_level,
+                                has_seats=1 if seats else 0, why="The recorded steering decision.",
+                                created_at=at, created_by="fixture")
+    actuation = ActuationRecord(actuation_id=ident, look_id=look_id, slot=0, kind="steer", subject=P,
+                                mode="live", line_changed=1 if line_changed else 0,
+                                seat_changed=1 if seat_changed else 0,
+                                credit_at_change=dict(credit_at_change),
+                                line_credit_at_change=dict(line_credit_at_change),
+                                detail={"why": "The recorded steering decision.", "loop_mode": "acting"},
+                                at=at)
+    writer.mail = live_mail(store)
+    return writer.commit_directive_and_notify(
+        program=P, directive=directive, seats=tuple(seats), actuation=actuation, directive_id=ident,
+        actuation_id=ident, look_id=look_id, slot=0, message_body="The recorded steering decision.",
+        message_key="w6-c2-" + ident, source="allocator_loop", updated_by="fixture", now=at)
+
+
+def test_seat_only_steer_replay_keeps_the_credit_baseline_and_the_overrun(tmp_path):
+    """A steer recorded as no line change never moves the credit basis it was measured against."""
+    import oc_allocator_loop as loop
+    from engine.alloc import DirectiveSeat
+    from test_w6_alloc_p5_loop_cockpit import look_inputs
+
+    directory = tmp_path / "engine-dir"
+    directory.mkdir()
+    steered_at, baseline_at, stand_since = NOW - 900, NOW - 2400, NOW - 3000
+    f, _ = look_inputs("steer")
+    windows = [window["id"] for window in f["windows"]]
+    accounts = [window["account"] for window in f["windows"]]
+    zero = {wid: 0.0 for wid in windows}
+    credit_at_change = {wid: -8.0 for wid in windows}
+    line_credit_at_change = {wid: -2.0 for wid in windows}
+
+    with database(tmp_path / "engine.sqlite3") as (store, writer):
+        queue(store, words=f["programs"]["programs"][0]["words"], lines_fixed=1, stand_since=stand_since,
+              last_steer_at=steered_at, line_change_at=baseline_at, line_credit_initialized=1)
+        _commit_recorded_steer(
+            writer, store, ident="steer-seat-only", line_changed=0, seat_changed=0,
+            credit_at_change=credit_at_change, line_credit_at_change=line_credit_at_change,
+            seats=(DirectiveSeat(role_or_ladder="auditor", rank_order=0, agent="quick-neon-xhigh",
+                                 slot_count=1),), audit_level="thorough", at=steered_at)
+        history = loop.attempted_actions(str(directory), allocator=writer)
+
+        # Look 2 in the process that made the steer: its own credit basis is already in hand.
+        live = loop._load_loop_state(store)
+        saved = live["programs"][P]
+        saved.update(state="running", lines=1, running_accounts=accounts,
+                     credit_hours=dict(credit_at_change), credit_units=dict(credit_at_change),
+                     credit_rates={wid: 1.0 for wid in windows},
+                     credit_at_last_change=dict(zero),
+                     line_credit_hours=dict(line_credit_at_change),
+                     line_credit_at_last_change=dict(zero), line_credit_initialized=True,
+                     overhead_seats={wid: ["claude-opus-5-5@max"] for wid in windows},
+                     since=stand_since, last_steer_at=NOW - 7200, line_change_at=baseline_at)
+        loop.reconcile_actions(live, history)
+        assert saved["credit_at_last_change"] == zero
+        assert saved["line_credit_at_last_change"] == zero
+        assert saved["line_change_at"] == baseline_at
+        assert saved["since"] == stand_since, "a steer recorded as no seat change never restarts the stand"
+        problem = loop.build_problem(f["windows"], f["programs"], f["prices"], live, f["now"])
+        loop.apply_rules(problem, live)
+        decision = next(row for row in problem["programs"] if row["key"] == P)
+        assert decision["rule"]["overhead_overruns"], (
+            "the Conductor overrun stands: a non-line steer resets no credit basis")
+
+        # A fresh process: the loaded state carries no credit basis, and the replay invents none.
+        fresh = loop._load_loop_state(store)
+        loaded = fresh["programs"][P]
+        assert loaded["lines"] == 1
+        loop.reconcile_actions(fresh, history)
+        assert "credit_at_last_change" not in loaded
+        assert "line_credit_at_last_change" not in loaded
+        assert loaded["line_change_at"] == baseline_at
+        assert loaded["since"] == stand_since
+
+
+def test_line_changing_steer_replay_restores_the_credit_baseline_in_a_fresh_load(tmp_path):
+    """The recorded change basis comes back even when the serving lines already match it."""
+    import oc_allocator_loop as loop
+
+    directory = tmp_path / "engine-dir"
+    directory.mkdir()
+    at = NOW - 900
+    credit = {"chatgpt:personal/weekly": 1.25}
+    line_credit = {"chatgpt:personal/weekly": 0.5}
+    with database(tmp_path / "engine.sqlite3") as (store, writer):
+        queue(store, words="A real W6 acceptance program", lines_fixed=2, stand_since=NOW - 3000,
+              last_steer_at=at, line_change_at=at, line_credit_initialized=1)
+        _commit_recorded_steer(writer, store, ident="steer-two-lines", lines=2, line_changed=1,
+                               seat_changed=1, credit_at_change=credit, line_credit_at_change=line_credit,
+                               at=at)
+        history = loop.attempted_actions(str(directory), allocator=writer)
+
+        fresh = loop._load_loop_state(store)
+        saved = fresh["programs"][P]
+        assert saved["lines"] == 2, "the serving lines already equal the directive's after"
+        loop.reconcile_actions(fresh, history)
+        assert saved["credit_at_last_change"] == credit
+        assert saved["line_credit_at_last_change"] == line_credit
+        assert saved["line_change_at"] == at
+        assert saved["since"] == at
+
+        # An older line-changing action never clobbers a strictly newer baseline already in hand.
+        newer = loop._load_loop_state(store)
+        held = newer["programs"][P]
+        held.update(credit_at_last_change={"chatgpt:personal/weekly": 9.0},
+                    line_credit_at_last_change={"chatgpt:personal/weekly": 8.0}, line_change_at=at + 300)
+        loop.reconcile_actions(newer, history)
+        assert held["credit_at_last_change"] == {"chatgpt:personal/weekly": 9.0}
+        assert held["line_credit_at_last_change"] == {"chatgpt:personal/weekly": 8.0}
+        assert held["line_change_at"] == at + 300
+
+
+def test_synthetic_steer_without_a_lines_field_keeps_the_credit_baseline():
+    """The in-memory fallback never treats an omitted 'lines' as a line change, and still sees one."""
+    import oc_allocator_loop as loop
+
+    state = loop.initial_state()
+    state["programs"][P] = {"lines": 2, "credit_at_last_change": {"window-1": 1.0},
+                            "line_credit_at_last_change": {"window-1": 0.5}, "line_change_at": 100.0,
+                            "since": 50.0, "last_steer_at": 0}
+    loop.reconcile_actions(state, [{"id": "steer-without-lines", "kind": "steer", "key": P, "at": 200.0,
+                                    "after": {}, "credit_at_change": {"window-1": 9.0},
+                                    "line_credit_at_change": {"window-1": 9.0}}])
+    saved = state["programs"][P]
+    assert saved["credit_at_last_change"] == {"window-1": 1.0}
+    assert saved["line_credit_at_last_change"] == {"window-1": 0.5}
+    assert saved["line_change_at"] == 100.0
+    assert saved["since"] == 50.0
+    loop.reconcile_actions(state, [{"id": "steer-with-lines", "kind": "steer", "key": P, "at": 300.0,
+                                    "after": {"lines": 3}, "credit_at_change": {"window-1": 4.0},
+                                    "line_credit_at_change": {"window-1": 2.0}}])
+    assert saved["credit_at_last_change"] == {"window-1": 4.0}
+    assert saved["line_credit_at_last_change"] == {"window-1": 2.0}
+    assert saved["line_change_at"] == 300.0

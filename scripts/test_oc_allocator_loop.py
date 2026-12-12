@@ -2818,24 +2818,9 @@ def test_notice17_one_batch_for_three_recommendations_then_silence(fixture, tmp_
     original_needs = [n for n in first["allocation"]["needs_you"] if "line-independent spend" in n]
     assert len(original_needs) == 2
     fixture["now"] += 900
-    second, state, _ = run_fixture(fixture, tmp_path, state=state)
-    # W6-Alloc WO-10 stores the credit snapshot taken at the steer (credit_at_change /
-    # line_credit_at_change), so the next look replays the true change basis: the
-    # line-independent overrun reads as cleared once instead of being re-observed.
-    # That is one factual clear, never a repeat — the login recommendation is untouched
-    # and the look after it is silent again.
-    if mode == "acting":
-        assert len(calls) == 2
-        assert "Cleared:" in calls[1] and "New:" not in calls[1] and "Changed:" not in calls[1]
-        assert "third → personal" not in calls[1]
-        assert [n for n in second["allocation"]["needs_you"] if "line-independent spend" in n] == []
-        fixture["now"] += 900
-        run_fixture(fixture, tmp_path, state=state)
-        assert len(calls) == 2, "a cleared recommendation is never resent, and no further batch is due"
-    else:
-        assert len(calls) == 1
-        assert [n for n in second["allocation"]["needs_you"]
-                if "line-independent spend" in n] == original_needs
+    second, _, _ = run_fixture(fixture, tmp_path, state=state)
+    assert len(calls) == 1
+    assert [n for n in second["allocation"]["needs_you"] if "line-independent spend" in n] == original_needs
 
 
 def test_notice17_one_cleared_overrun_sends_only_that_diff(fixture, tmp_path, monkeypatch):
