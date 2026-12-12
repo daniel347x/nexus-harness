@@ -2505,19 +2505,20 @@ stall-watch routine, is [ap:BQ5UWS] in Workflowy.
 
 ## The wall-clock optimizer: `oc.sh optimizer`
 
-A non-Neon frontier seat (the `wallclock_optimizers` ladder [ap:UM3CSW]: Sol 6.1 or Opus 5.5 at xhigh, by room) that a
-program's Conductor starts in two modes: **clock mode** (default, every two to six hours to find any way the program
-could finish sooner; rewrites `🏎️ Wall-clock hot list`) and **Tower mode** (`--mode tower`, clearing non-trivial
-specifications on mapped source in one combined flight by default, or optional takeoff and landing; reports in its socket without touching the hot list or clock
-cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]; the Conductor's rule ⚖️ Authority [ap:P7G3HA] §🏎️. Code:
-`scripts/oc_optimizer.py`.
+A frontier seat (the `wallclock_optimizers` ladder [ap:UM3CSW]: Sol 6.1 or Opus 5.5 at xhigh/max, then Neon xhigh behind
+the H2 start gate, by room) that a program's Conductor starts in two modes: **clock mode** (default, every two to six hours
+to find any way the program could finish sooner; rewrites `🏎️ Wall-clock hot list`) and **Tower mode** (`--mode tower`,
+clearing non-trivial specifications on mapped source in one combined flight by default, or optional takeoff and landing;
+reports in its socket without touching the hot list or clock cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual
+[ap:3XGMY1]; the Conductor's rule ⚖️ Authority [ap:P7G3HA] §🏎️. Code: `scripts/oc_optimizer.py`.
 
-Neon is never an optimizer, Tower or scheduled once-over seat, including explicit `--agent` overrides.
-`background_seat_policy` enforces Dan's standing/background exclusion independently of posture and editable or
-cached ladders. The same policy covers the inbox, allocator, watch, memory/Desk seats, automatic Desk report writers, engine daily pass,
+`background_seat_policy` enforces Dan's standing/background Neon exclusion independently of posture and editable or
+cached ladders for the inbox, allocator, watch, memory/Desk seats, automatic Desk report writers, engine daily pass,
 boom finder, sealed writers and background/tool-mode helpers; other model families remain subject only to their existing rules.
-Boom gatherers and boom answerers (`MGR_TOOL.boom`, `oc_view.research`, `oc_view.answer`) are allowed on Neon again
-(Dan, 2026-12-11), counted by `oc.sh neon_switch quiet`/`drain` and skipped to the next open rung whenever the H2 start gate is closed.
+Boom gatherers and boom answerers (`MGR_TOOL.boom`, `oc_view.research`, `oc_view.answer`) and wall-clock optimizers,
+Towers and the scheduled once-over (`ANALYST.wallclock`, `ANALYST.tower`) are allowed on Neon again (Dan, 2026-12-11;
+both sides of the Tower may run on Neon), counted as host `job` sessions by `oc.sh neon_switch quiet`/`drain` and
+skipped to the next open rung whenever the H2 start gate is closed.
 Retained background Neon executions cannot create a new resume/load generation. Ordinary program workers,
 Conductors and Dan's own Manager conversation are not banned.
 

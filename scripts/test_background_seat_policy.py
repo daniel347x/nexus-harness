@@ -8,9 +8,9 @@ import oc_seat
 
 @pytest.mark.parametrize("stamp", [
     {"standing_role": "inbox"}, {"standing_role": "allocator"}, {"standing_role": "watch"},
-    {"row": "MGR_TOOL"}, {"row": "MGR_TOOL.finder"}, {"row": "MGR_TOOL.desk_report"}, {"row": "ANALYST.wallclock"},
-    {"row": "ANALYST.tower"},
-    {"launcher": "oc_optimizer.fleet"}, {"launcher": "oc_view.find"}, {"launcher": "oc_view.helper"},
+    {"row": "MGR_TOOL"}, {"row": "MGR_TOOL.finder"}, {"row": "MGR_TOOL.desk_report"},
+    {"row": "HELPER.Manager tools and relays"},
+    {"launcher": "oc_view.find"}, {"launcher": "oc_view.helper"},
     {"launcher": "oc_view.sealed"},
     {"launcher": "memory.claim-writer"}, {"role": "engine-daily"}, {"role": "boom finder"}, {"role": "background helper"},
 ])
@@ -48,13 +48,17 @@ def test_every_non_neon_provider_remains_allowed(model):
 
 
 @pytest.mark.parametrize("alias", ["quick-neon-xhigh", "quick-neon-high"])
-def test_ordinary_neon_workers_conductors_booms_and_human_managers_remain_allowed(alias):
+def test_ordinary_neon_workers_conductors_booms_optimizers_and_human_managers_remain_allowed(alias):
     for stamp in (
         {}, {"row": "IMPL.primary"}, {"standing_role": "conductor"}, {"standing_role": "primary"},
         {"row": "MGR_TOOL.boom"}, {"launcher": "oc_view.research"}, {"launcher": "oc_view.answer"},
         {"row": "MGR_TOOL.boom", "launcher": "oc_view.research"},
         {"row": "MGR_TOOL.boom", "launcher": "oc_view.answer"},
         {"role": "boom gatherer"}, {"role": "boom answerer"},
+        {"row": "ANALYST.wallclock"}, {"row": "ANALYST.tower"}, {"row": "HELPER.Analysts"},
+        {"role": "wall-clock optimizer"}, {"role": "wallclock optimizer"},
+        {"role": "tower"}, {"role": "the tower"}, {"role": "fleet-optimizer"},
+        {"launcher": "oc_optimizer.fleet"},
     ):
         policy.check_launch(agent=alias, **stamp)
 
@@ -64,7 +68,7 @@ def test_shared_native_start_refuses_before_any_host_or_first_input(start, monke
     monkeypatch.setattr(oc_seat.oc_agy, "connect", lambda **kw: pytest.fail("host contact"))
     monkeypatch.setattr(oc_seat, "record_first_input", lambda *a, **kw: pytest.fail("first-input write"))
     with pytest.raises(oc_backend.SeatError, match="Neon is forbidden"):
-        start(agent="quick-neon-xhigh", socket="[ap:BG0001]", row="ANALYST.wallclock")
+        start(agent="quick-neon-xhigh", socket="[ap:BG0001]", row="MGR_TOOL.finder")
 
 
 def test_memory_launcher_refuses_neon_before_any_effect(tmp_path):
@@ -177,8 +181,7 @@ def test_legacy_standing_lifetime_stamp_alone_is_enough_to_refuse_a_new_generati
 
 
 @pytest.mark.parametrize("role", [
-    "TEST_ANALYST", "test sidecar", "sidecar", "parallelization sidecar", "THE_TOWER",
-    "INBOX_AGENT", "ALLOCATOR_AGENT",
+    "INBOX_AGENT", "ALLOCATOR_AGENT", "desk-proxy", "claim-writer", "delete-reviewer",
 ])
 def test_legacy_background_role_spellings_do_not_restore_neon(role):
     with pytest.raises(ValueError, match="Neon is forbidden"):

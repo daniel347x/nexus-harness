@@ -2572,7 +2572,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@start_quick_agy,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Launch the host-only Neon alias with registered kind and birth attribution while preserving existing background admission. Keep exact input identity file-only results native ownership and the typed never-written preload retry; carry explicit kind through that retry and publish only the ready execution.,
+#   comment=Launch the host-only Neon alias with registered kind and birth attribution while preserving existing background admission; ANALYST.tower also stamps optimizer_mode tower. Keep exact input identity file-only results native ownership and the typed never-written preload retry; carry explicit kind through that retry and publish only the ready execution.,
 # ]
 def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=None, variant=None, target=None,
                     parent_seat=None, helper=False, force=False, lookup_conductor=True, conductor_n=None,
@@ -2674,6 +2674,8 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
                                                                       ensure_ascii=False, separators=(",", ":")),
                                            native_context_reference=json.dumps(choice["context_reference"],
                                                                                ensure_ascii=False, separators=(",", ":")))
+    if row == "ANALYST.tower":
+        labels["optimizer_mode"] = "tower"
     host = oc_agy.connect()
     try:
         record = oc_agy.call(host, "launch", host_uuid=eid[4:], model=choice["model"], effort=choice["effort"],

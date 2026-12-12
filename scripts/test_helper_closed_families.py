@@ -716,44 +716,36 @@ def test_followup_role_ladders_differ_recon_and_adjudicator_step_along_own_ladde
     assert "wallclock_optimizers ladder [ap:UM3CSW]" in capsys.readouterr().out
 
 
-def test_followup_stale_cached_wallclock_ladder_skips_neon_to_open_non_neon_rung(start, role_worker, capsys):
-    """Desk-399: even if a cached/stale wallclock_optimizers ladder names neon-xhigh first, posture skips Neon and
-    steps to the open non-Neon rung (or refuses as no-open-rung when none is open, never seating on Neon)."""
+def test_followup_wallclock_ladder_allows_neon_step_down_when_claude_and_sol_closed(start, role_worker, capsys):
+    """Wall-clock optimizers and Towers allow Neon again (Dan, 2026-12-11) once Claude and Sol are closed."""
     role_worker["note"] = "plain quick prompt with no role line\n"
     start["bands"].update(claude="cold", chatgpt="cold", glm="cold", neon=None)
-
-    # 1. Neon named ahead of the open non-Neon rung (immediately after sol61-xhigh): skips Neon -> opus55-xhigh.
     role_worker["block"]["seat_ladders"]["wallclock_optimizers"] = {
-        "preferred": ["sol61-xhigh", "neon-xhigh", "opus55-xhigh"],
+        "preferred": ["sol61-xhigh", "opus55-xhigh"],
         "acceptable": ["sol61-max", "opus55-max"],
-        "last_resort": [],
+        "last_resort": ["neon-xhigh"],
     }
+
+    # 1. With only chatgpt closed, Claude stays ahead of Neon -> opus55-xhigh.
     start["closure"] = posture.Closure({"chatgpt": ST})
     assert role_worker["run"]("quick-sol61-xhigh", row="ANALYST.wallclock") == 0
     assert started_agent(start) == "quick-opus55-xhigh"
-    out = capsys.readouterr().out
-    assert "wallclock_optimizers ladder [ap:UM3CSW]" in out
-    assert "neon-xhigh (Neon forbidden for standing or background work)" in out
+    assert "wallclock_optimizers ladder [ap:UM3CSW]" in capsys.readouterr().out
 
-    # 2. Neon named first with no sol61 rung in the cached ladder: skips Neon -> opus55-xhigh.
-    start["created"].clear()
-    start["claude"].clear()
-    role_worker["agy"].clear()
-    role_worker["block"]["seat_ladders"]["wallclock_optimizers"] = {
-        "preferred": ["neon-xhigh", "opus55-xhigh"],
-        "acceptable": [],
-        "last_resort": [],
-    }
-    start["closure"] = posture.Closure({"chatgpt": ST})
-    assert role_worker["run"]("quick-sol61-xhigh", row="ANALYST.wallclock") == 0
-    assert started_agent(start) == "quick-opus55-xhigh"
-    assert "neon-xhigh (Neon forbidden for standing or background work)" in capsys.readouterr().out
-
-    # 3. With chatgpt and claude closed, only stale neon-xhigh remains -> waits (SystemExit no open rung, never SeatError/GLM).
+    # 2. With chatgpt and claude closed, wallclock_optimizers steps down to neon-xhigh.
     start["created"].clear()
     start["claude"].clear()
     role_worker["agy"].clear()
     start["closure"] = posture.Closure({"chatgpt": ST, "claude": ST})
+    assert role_worker["run"]("quick-sol61-xhigh", row="ANALYST.wallclock") == 0
+    assert started_agent(start) == "quick-neon-xhigh"
+    assert "wallclock_optimizers ladder [ap:UM3CSW]" in capsys.readouterr().out
+
+    # 3. With chatgpt, claude and neon closed, waits cleanly (never falls through to GLM).
+    start["created"].clear()
+    start["claude"].clear()
+    role_worker["agy"].clear()
+    start["closure"] = posture.Closure({"chatgpt": ST, "claude": ST, "neon": ST})
     with pytest.raises(SystemExit, match=r"no rung of the wallclock_optimizers ladder \[ap:UM3CSW\] is on an open family"):
         role_worker["run"]("quick-sol61-xhigh", row="ANALYST.wallclock")
     assert start["created"] == [] and start["claude"] == [] and role_worker["agy"] == []
@@ -878,7 +870,7 @@ def test_background_parent_helper_skips_neon_on_helpers_ladder_while_ordinary_pa
     start["bands"].update(go="wall", claude="cold", neon=None)
 
     # 1. Background parent in _BACKGROUND_PARENTS: skips neon-xhigh -> starts quick-haiku55-max.
-    monkeypatch.setitem(oc_seat._BACKGROUND_PARENTS, "ses_bg_lead", "ANALYST.wallclock")
+    monkeypatch.setitem(oc_seat._BACKGROUND_PARENTS, "ses_bg_lead", "MGR_TOOL.desk_report")
     start["closure"] = posture.Closure({"go": ST})
     assert oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]",
                                parent_seat="ses_bg_lead") == "cc-00000000-0000-0000-0000-000000000001"
@@ -896,7 +888,7 @@ def test_background_parent_helper_skips_neon_on_helpers_ladder_while_ordinary_pa
     # 3. Background helper row without --parent-seat uses the same background_seat_policy rule and skips Neon.
     start["closure"] = posture.Closure({"go": ST})
     assert oc_seat.start_quick(agent="quick-ds41go-flash", socket="[ap:SOCKET]", program=PROG,
-                               helper=True, row="HELPER.Analysts") == "cc-00000000-0000-0000-0000-000000000001"
+                               helper=True, row="HELPER.Manager tools and relays") == "cc-00000000-0000-0000-0000-000000000001"
     assert start["claude"][0]["agent"] == "quick-haiku55-max"
     assert agy_started == []
 
