@@ -413,7 +413,9 @@ test("subscriber scope return requires its exact ephemeral FIFO boundary, not an
 async function testTapModuleReloadReportsActualObserver(t) {
   const f = await tapLocationsFixture(t)
   const reload = join(f.home, "reload.ts")
-  await writeFile(reload, await readFile(new URL("../plugins/openai-usage-tap.ts", import.meta.url), "utf8") + "\n// private changed-module hash fixture\n")
+  const tapSource = (await readFile(new URL("../plugins/openai-usage-tap.ts", import.meta.url), "utf8"))
+    .replace('"./companion-schema.ts"', `"${new URL("../plugins/companion-schema.ts", import.meta.url).href}"`)
+  await writeFile(reload, tapSource + "\n// private changed-module hash fixture\n")
   const source = pathToFileURL(reload)
   const a = await f.setup(A, { module: "old" }), b = await f.setup(B, { module: "new", source })
   const old = a.request()

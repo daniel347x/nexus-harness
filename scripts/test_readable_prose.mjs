@@ -3,8 +3,7 @@ import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 
 const source = await readFile(new URL("../plugins/readable-prose.ts", import.meta.url), "utf8")
-// This plugin deliberately uses JavaScript syntax only, with JSDoc for its hook.
-const module = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"))
+const module = await import("../plugins/readable-prose.ts")
 const { applyReadableProse, applyGptVerbosity, READABLE_PROSE_RULE, READABLE_PROSE_REMINDER } = module
 
 test("adds one system part without mutating baseline, history, tools or options", () => {

@@ -43,7 +43,7 @@ test("one model.request hook per credential-dependent provider, no other registr
   const f = await fixture(t, () => undefined)
   assert.equal(f.Plugin.id, "opencode-companion.billing-identity")
   assert.deepEqual(f.inventory.map(({ name, filter }) => ({ name, filter })),
-    ["openai", "xai", "opencode-go", "openrouter"].map(providerID => ({ name: "model.request", filter: { providerID } })))
+    ["openai", "xai", "openrouter", "opencode-go"].map(providerID => ({ name: "model.request", filter: { providerID } })))
   assert.equal(f.cleanup, undefined)
 })
 
