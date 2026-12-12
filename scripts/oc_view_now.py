@@ -818,9 +818,9 @@ def first_activity(members, history_first=None) -> int | None:
 
 
 def program_kind(card=None, held=None) -> str | None:
-    """Quick or full by the one authority, ``oc_common.quick_policy`` on the root note (spec [ap:VXED27] §5, ruling
-    [ap:72T3YU]): the 📇 card's recorded kind (that test's answer at the card's last write), else Meta's when it holds
-    the program (``held``: ``oc_meta.kinds``), else None: unknown, never a title's words or the sessions' evidence."""
+    """Quick or full by the one authority (spec [ap:VXED27] §5, ruling [ap:72T3YU]): the 📇 card's recorded kind
+    (that test's answer at the card's last write), else Meta's typed index kind when it holds the program (``held``:
+    ``oc_meta.kinds`` over ``ProgramView.kind``), else None: unknown, never a title's words or the sessions' evidence."""
     if card and card.get("kind") in ("full", "quick"):
         return card["kind"]
     return held if held in ("full", "quick") else None

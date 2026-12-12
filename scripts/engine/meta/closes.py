@@ -458,10 +458,13 @@ class Close:
                 changes["last_error"] = None
             else:
                 if absent:
+                    # W6-Engine-Typed (§6.3): the typed session row's end time is read before the card's or the
+                    # facts' copy (both are the same fact, the typed column is the authority once the index holds it).
                     changes.update(absence_proved=1, state="process_absent", last_error=None,
                                    process_absent_at=row["process_absent_at"] or now,
                                    exited_at=row["exited_at"] or (release or {}).get("exited_at") or
-                                   card.get("exited_at") or facts.get("exited_at") or now)
+                                   (source or {}).get("ended_at") or card.get("exited_at") or
+                                   facts.get("exited_at") or now)
                 elif same and row["state"] == "admitted" and (card.get("close") or {}).get("state") == "closing":
                     close = card.get("close") or {}
                     if (close.get("close_id") == row["close_id"] and type(requested_at) in (int, float)

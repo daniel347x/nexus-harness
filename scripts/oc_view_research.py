@@ -44,10 +44,10 @@ from seat_turn import TurnEnd, turn_end
 
 DEFAULT_RESEARCH_AGENT = "quick-grok47sub-xhigh"
 RESEARCH_AGENT_ENV = "OC_VIEW_RESEARCH_AGENT"
-# The no-Chinese rule (--no-chinese, OC_VIEW_NO_CHINESE=1, or a program below): no Chinese-provider model runs for
-# the boom. Company-facing programs carry it automatically, whoever starts the boom (CAST [ap:DDXU5A]'s exception):
-# root AP core -> root UUID. The providers are an allow-list, so a new Chinese provider never slips through.
-NO_CHINESE_PROGRAMS = {"SWSMP1": "8b4e2f91-a3c7-4d62-9e51-3f7a8c2d6b44"}  # Sample Swarm
+# The no-Chinese rule (--no-chinese, OC_VIEW_NO_CHINESE=1, or a company-facing program below): no Chinese-provider
+# model runs for the boom. A company-facing program is read from the engine's durable typed truth (meta_program_truth
+# behind prog_meta['engine_typed_migrated_at']), fail-closed; the providers are an allow-list, so a new Chinese
+# provider never slips through.
 NO_CHINESE_ENV = "OC_VIEW_NO_CHINESE"
 COMPANY_HELPER_AGENT = "quick-haiku55-high"
 NON_CHINESE_PROVIDERS = ("anthropic", "openai", "xai", "antigravity")
@@ -111,16 +111,43 @@ def non_chinese_agent(agent) -> bool:
     return _registered_quick(agent) and non_chinese_model(posture.model_of_agent(agent, _agents_dir()))
 
 
-def company_facing(*handles) -> bool:
-    """Whether any handle (an [ap:CORE], a bare core, the root UUID or its 8-hex segment) names a NO_CHINESE_PROGRAMS root."""
-    for handle in handles:
-        value = str(handle or "").strip()
-        core = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]", value)
-        value = core.group(1) if core else value
-        for key, uuid in NO_CHINESE_PROGRAMS.items():
-            if value.upper() == key or (len(value) >= 8 and uuid.startswith(value.lower())):
-                return True
-    return False
+class SensitivityUnreadableError(RuntimeError):
+    """A company-facing decision that could not be read: an unreadable store, an unmigrated engine_typed gate, an
+    ambiguous UUID prefix or a handle-shaped token no durable program truth resolves (FM-1 / FM-10)."""
+
+
+# @beacon[
+#   id=oc-view-research@company_facing,
+#   slice_labels=opc-basic,opc-program-core,
+#   kind=ast,
+#   comment=W6-Engine-Typed fail-closed company-facing owner: empty/None handles answer False without a store read, non-handle slugs are ignored, and every handle-shaped token is resolved by Room.program_sensitivity over durable program truth and its child inheritance; an unreadable store, unmigrated gate, ambiguous prefix or (under the default strict_program=True) any unresolved handle raises SensitivityUnreadableError, never a silent False, and only a distinct non-program target may opt out.,
+# ]
+def company_facing(*handles, room=None, strict_program: bool = True) -> bool:
+    """Whether any handle names a company_restricted program; fail-closed over the typed truth (strict by default)."""
+    if all(handle is None or not str(handle).strip() for handle in handles):
+        return False
+    opened = room
+    try:
+        if opened is None:
+            from engine.room import Room
+            opened = Room.open()
+        answer = opened.program_sensitivity(*handles, strict_program=strict_program)
+    except SensitivityUnreadableError:
+        raise
+    except Exception as error:  # noqa: BLE001 — any unreadable store becomes the one typed refusal
+        raise SensitivityUnreadableError(
+            f"company-facing could not be read ({type(error).__name__}: {error})") from None
+    finally:
+        if room is None and opened is not None:
+            try:
+                opened.store.close()
+            except Exception:  # noqa: BLE001 — a close failure never hides the answer
+                pass
+    if (not isinstance(answer, dict) or answer.get("error") is not None
+            or not isinstance(answer.get("data"), dict)):
+        raise SensitivityUnreadableError(
+            f"company-facing could not be read ({(answer or {}).get('error') or 'no typed answer'})")
+    return bool(answer["data"].get("company_facing"))
 
 
 def no_chinese_requested(flag=False) -> bool:
@@ -129,8 +156,16 @@ def no_chinese_requested(flag=False) -> bool:
 
 
 def run_no_chinese(run: dict) -> bool:
-    """The owner's own reading: the run record's rule, or the program's, so no receipt can drop it."""
-    return bool(run.get("noChinese")) or company_facing(run.get("program"), run.get("target"))
+    """The owner's own reading: the run record's rule, its PROGRAM's strict rule, or a distinct non-program target's."""
+    if bool(run.get("noChinese")):
+        return True
+    program = run.get("program")
+    if program and company_facing(program, strict_program=True):
+        return True
+    target = run.get("target")
+    if target and target != program and company_facing(target, strict_program=False):
+        return True
+    return False
 
 
 # @beacon[

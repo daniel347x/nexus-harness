@@ -9,7 +9,7 @@ The authority table (§4), and the function that decides each row:
 | Fact | Decided by, in order | Here |
 |---|---|---|
 | a program exists | its root in Workflowy (the registry note) | ``Meta.program`` through its records |
-| its kind and promotion | the root note's ``policy.profile`` (``oc_common.quick_policy``, kept) | ``program_kind`` |
+| its kind and promotion | the root note's ``policy.profile``, read locally (no shared reader) | ``program_kind`` |
 | its Conductor now | the registry rows by number: the newest row bound to a session, if its backend reports that session live; never an older row; that backend unreadable → UNKNOWN; a row's closed state does not enter it; a sealed program has none (R9 as amended, [ap:S0QDQS]) | ``conductor_now`` |
 | its lifecycle | the Program Seal record: the Library's seal index line (its outcome, completed or stopped; a reopen unseals), the root's ``program_interface.seal`` pointer (with no index line, the note it names, when read: a seal to finish), and the 📇 card's typed seal request (its Seal part), fulfilled once a seal record exists (R8, [ap:R8L9XH]); a pointer the index lacks and no one read is a problem, never a pick | ``lifecycle``, ``seal_pointer`` |
 | its status and activity | sealed from the lifecycle; paused from the root's ``program_pause`` record while no unpause, later seal, resume or real work has ended it (U03, [ap:2UPBBM] §5.2; a record that cannot be read: UNKNOWN); running while a leg is open or a member busy; halted or done from the card's current Result (a resume after it supersedes it), else ``quick_state``; activity read over these, its Conductor and their sessions' readings ([ap:JRXE4M]); the seal's outcome when none is named (done and nothing owed: completed) | ``program_status``, ``pause_record``, ``pause_now``, ``worked_at``, ``result_now``, ``card_verdict``, ``auto_outcome``, ``program_activity`` |
@@ -1212,10 +1212,30 @@ def marker_status(marker: str | None) -> tuple[str | None, str | None]:
     return ("partial" if heading.startswith("## PARTIAL") else "done"), heading
 
 
+def _quick_block(root_note: str | None) -> tuple[dict, dict] | None:
+    """A quick program's root ``policy`` block as (policy, quick_state), read here from the note's own fences: None
+    unless the block's ``profile`` is ``quick`` (the one quick test; another program's policy block is not one)."""
+    import yaml
+    for info, body in _yaml_fences(root_note or ""):
+        if info not in ("", "yaml", "yml") or not re.search(r"(?m)^[ \t]*policy[ \t]*:", body):
+            continue
+        try:
+            parsed = yaml.safe_load(body)
+        except yaml.YAMLError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        pol = parsed.get("policy")
+        if not isinstance(pol, dict) or str(pol.get("profile") or "").strip() != "quick":
+            continue
+        state = parsed.get("quick_state")
+        return pol, (state if isinstance(state, dict) else {})
+    return None
+
+
 def program_kind(root_note: str | None) -> str:
-    """quick · full, from the root note's ``policy.profile`` (``oc_common.quick_policy``, the one test kept)."""
-    from oc_common import quick_policy
-    return "quick" if quick_policy(root_note or "") else "full"
+    """quick · full, from the root note's ``policy.profile`` (read here, one local YAML test, no shared reader)."""
+    return "quick" if _quick_block(root_note) is not None else "full"
 
 
 # ------------------------------------------------------------------------------ a socket's marks, a root's records (R7)
@@ -1269,9 +1289,8 @@ def _section_human(lines: list[str], at: int) -> str | None:
 def quick_records(root_note: str | None) -> dict | None:
     """A quick program's ``quick_state`` as a ring reads it: ``{state, result, question, updated}`` (``result`` the
     Result socket's handle; ``updated`` its time in epoch seconds, U04 [ap:06TT8A] §6.3: null when absent or
-    unparseable); None for a full program (``oc_common.quick_policy``, the one test)."""
-    from oc_common import quick_policy
-    found = quick_policy(root_note or "")
+    unparseable); None for a full program (the same local quick test ``program_kind`` reads)."""
+    found = _quick_block(root_note)
     if not found:
         return None
     st = found[1] or {}
@@ -1391,10 +1410,13 @@ def auto_outcome(card: dict | None) -> str:
 # ------------------------------------------------------------------------------ a program's pause (U03, [ap:2UPBBM] §5)
 
 # The program_pause block (§5.1): Dan's acts only (when he paused the program, by whom, through which door, why; when he
-# unpaused it), written only by oc.sh pause (scripts/oc_pause.py) into the root note. It never asserts a state: whether
-# a pause is in force is pause_now's answer. This file is the only reader Program Core has (§2.1, guard: the block's
-# words appear nowhere else but the writer and oc_records_check).
-PAUSE_KEYS = ("paused_at", "by", "via", "why", "ref", "unpaused_at", "unpaused_by", "unpaused_via")
+# unpaused it; an optional timed expiry), written only by oc.sh pause (scripts/oc_pause.py) into the root note. It never
+# asserts a state: whether a pause is in force is pause_now's answer. This file is the only reader Program Core has
+# (§2.1, guard: the block's words appear nowhere else but the writer and oc_records_check).
+_CORE_PAUSE_KEYS = ("paused_at", "by", "via", "why", "ref", "unpaused_at", "unpaused_by", "unpaused_via")
+# W6-Engine-Typed (LG-197): the optional `until` is admitted beside the eight U03 keys, so a timed pause can be written
+# and re-read from the record (pause_now ends it at its time); a record without it answers exactly as before.
+PAUSE_KEYS = (*_CORE_PAUSE_KEYS, "until")
 PAUSE_ENDS = ("unpause", "seal", "resume", "work", "until")   # what ends a pause; the earliest wins, a tie in this order
 # The scheduled-wait grace (W4-E §6.2): the second boundary after a wait's due_at, matching program_cards.QUIET_GRACE = 600
 # without importing it — due_at + this is when an unmarked due wait reads overdue.
@@ -1480,7 +1502,7 @@ def _pause_value(key: str, value):
 #   id=engine-meta@pause_record,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U03 (2UPBBM §5.1, §5.2): the root note's program_pause block as written, the only reader Program Core has: None with no block; the record (paused_at, by, via, why, ref, unpaused_at, unpaused_by, unpaused_via) normalized to JSON text, so the index's copy compares equal on a re-read; {problem: why} for a block that cannot be read (doubled, not fenced YAML, unparseable, not a mapping, an unknown key, no readable UTC paused_at, by other than Dan, half an unpause, an unpause before the pause). It decides nothing: whether a pause is in force is pause_now's.,
+#   comment=U03 (2UPBBM §5.1, §5.2) with W6's optional timed until (LG-197): the root note's program_pause block as written, the only reader Program Core has: None with no block; the record (paused_at, by, via, why, ref, unpaused_at, unpaused_by, unpaused_via, and until only when the block carries a valid one) normalized to JSON text, so the index's copy compares equal on a re-read; {problem: why} for a block that cannot be read (doubled, not fenced YAML, unparseable, not a mapping, an unknown key, no readable UTC paused_at, by other than Dan, half an unpause, an unpause before the pause, an until that is not a UTC instant or not after its paused_at). It decides nothing: whether a pause is in force is pause_now's.,
 # ]
 def pause_record(root_note: str | None) -> dict | None:
     """The root's ``program_pause`` block as written (§5.1), its eight fields normalized to JSON text (a missing field
@@ -1508,11 +1530,18 @@ def pause_record(root_note: str | None) -> dict | None:
     if extra:
         return {"problem": f"has a key the record does not hold: {', '.join(extra)}"}
     try:
-        record = {key: _pause_value(key, block.get(key)) for key in PAUSE_KEYS}
+        record = {key: _pause_value(key, block.get(key)) for key in _CORE_PAUSE_KEYS}
     except ValueError as error:
         return {"problem": str(error)}
     if _utc_seconds(record["paused_at"]) is None:
         return {"problem": "has no paused_at as a UTC time (ISO 8601, …Z)"}
+    if block.get("until") is not None:
+        until = _epoch_or_utc(block["until"])
+        if until is None:
+            return {"problem": "has no until as a UTC time (ISO 8601, …Z)"}
+        if until <= _utc_seconds(record["paused_at"]):
+            return {"problem": "has its until not after its paused_at"}
+        record["until"] = _utc_text(until)
     if record["by"] != "Dan":
         return {"problem": f"says by: {record['by'] or 'nobody'}: a pause is Dan's word only"}
     lifted = [record[k] for k in ("unpaused_at", "unpaused_by", "unpaused_via")]

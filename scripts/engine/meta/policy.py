@@ -1,10 +1,10 @@
 """The one authoritative program policy: pure resolution, dry/stale-safe live reads, and the exact
 superseded-root-stub edit (W1-F3 §6.1.2).
 
-Nothing here writes anything. Workflowy-write orchestration lives in ``scripts/oc_policy.py``; the
-``meta_programs`` SQLite writer is ``Meta.upsert_program_policy``.  The precedence is:
+Nothing here writes anything. Workflowy-write orchestration lives in ``scripts/oc_policy.py``; the typed
+``prog_records(kind='program_config')`` writer is ``ProgRecords.set_program_config``. The precedence is:
 
-1. a quick program's root ``policy:`` block (``quick_policy``);
+1. a quick program's root ``policy:`` block (``profile: quick``, read locally);
 2. a distinct live ``ConductorState.stage_configuration`` handle (never the historical
    ``program_interface.seed.stage_configuration``);
 3. the root ``policy:`` block itself (a seed stub or a deliberate root policy).
@@ -80,10 +80,16 @@ def _extract_block_status(note: str, key: str) -> tuple[str, dict | None]:
 
 
 def _quick_policy(root_note: str | None):
-    """``oc_common.quick_policy`` (the one quick test), imported lazily to keep this module light."""
-    from oc_common import quick_policy
-
-    return quick_policy(root_note or "")
+    """A quick program's parsed ``policy`` and ``quick_state`` (``profile: quick``), read here from the note's own
+    fences: the one quick test, with no shared reader imported."""
+    status, parsed = _extract_block_status(root_note or "", "policy")
+    if status != "ok" or not isinstance(parsed, dict):
+        return None
+    pol = parsed.get("policy")
+    if not isinstance(pol, dict) or str(pol.get("profile") or "").strip() != "quick":
+        return None
+    state = parsed.get("quick_state")
+    return pol, (state if isinstance(state, dict) else {})
 
 
 def _reading(*, program: str, kind: str | None, stage_config_handle: str | None, policy_source: str | None,

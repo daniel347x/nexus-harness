@@ -321,7 +321,7 @@ def on_sockets(handles, *, meta=None) -> tuple[set, list]:
 #   id=oc-meta@kinds,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
-#   comment=Quick or full of the programs Meta holds, for a display reader whose 📇 card names no kind (ruling 72T3YU: oc_common.quick_policy is the one authority, and Meta's program(p).kind reads it): one read of Meta's index (overview(): no fresh read, no Workflowy call), asked only for the programs a reader could not answer itself. → {handle: quick|full}; a program Meta does not hold, or Meta unreadable, is absent (the reader shows it unknown, never a guess).,
+#   comment=Quick or full of the programs Meta holds, for a display reader whose 📇 card names no kind (ruling 72T3YU: Meta's typed program(p).kind is the one authority, from durable meta_program_truth): one read of Meta's index (overview(): no fresh read, no Workflowy call), asked only for the programs a reader could not answer itself. → {handle: quick|full}; a program Meta does not hold, or Meta unreadable, is absent (the reader shows it unknown, never a guess).,
 # ]
 def kinds(handles, *, meta=None) -> dict:
     """{handle: ``quick`` | ``full``} for each of these programs Meta's index holds, from ``meta`` (default:
@@ -968,7 +968,7 @@ def compare(meta, reader: str, handle: str) -> dict:
         new = meta.program(handle, fresh=True).kind
     elif reader == "peek":
         # oc_peek's quick-or-full test before M1a (a quick_state block present in the root note) beside Meta's kind
-        # (rules.program_kind: oc_common.quick_policy, the root's policy.profile, which oc_peek now calls)
+        # (rules.program_kind: the root note's policy.profile, read locally by the rule)
         from engine.meta.feeds import WorkflowyRecords
         from oc_common import extract_yaml_block
         root = WorkflowyRecords().root(handle) or {}
@@ -1114,11 +1114,11 @@ def compare(meta, reader: str, handle: str) -> dict:
                 "only_old": sorted(set(old) - set(new)), "only_meta": sorted(set(new) - set(old)),
                 "sockets": len(sockets), **({"unread": sorted(inv.unread)} if inv.unread else {})}
     elif reader in ("nowkind", "findkind"):
-        # quick or full ([ap:72T3YU]: oc_common.quick_policy the one authority). nowkind: NOW's, posture's read_view's
+        # quick or full ([ap:72T3YU]: Meta's typed kind the one authority). nowkind: NOW's, posture's read_view's
         # and oc_view's named program's reader before Leg 6 (_old_kind: the card, a root heading's title words, the
         # sessions' evidence over NOW's window) beside oc_view_now.fill_kinds now (the card's recorded kind, else
         # Meta's index); findkind: the same old rule beside --find's index entry now (oc_view_find.program_index: the
-        # card's kind, else UNKNOWN). "truth" triages a difference: the root note's quick_policy read now (nowkind),
+        # card's kind, else UNKNOWN). "truth" triages a difference: the root note's local policy reading now (nowkind),
         # Meta's index kind where it holds the program (findkind; "not held" when it does not)
         import types
         import oc_view_now

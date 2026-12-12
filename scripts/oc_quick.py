@@ -569,24 +569,60 @@ async def write_root(root: str, note: str, *, purpose: str, owed=None, by: str =
         await write_birth(wf, root, purpose=purpose, owed=owed, by=by, kind='full' if full else 'quick')
 
 
+def _birth_sensitivity(parent: str | None) -> str:
+    """company_restricted when the no-Chinese rule is requested or the parent handle reads company-facing; else standard."""
+    try:
+        import oc_view_research
+        if oc_view_research.no_chinese_requested():
+            return "company_restricted"
+        if parent:
+            try:
+                if oc_view_research.company_facing(parent, strict_program=False):
+                    return "company_restricted"
+            except oc_view_research.SensitivityUnreadableError:
+                return "company_restricted"     # fail closed: an unreadable parent keeps the restriction
+    except Exception:  # noqa: BLE001 — an unreadable decision seeds standard; every reader stays fail-closed
+        return "standard"
+    return "standard"
+
+
 # @beacon[
-#   id=oc-quick@seed_program_policy,
+#   id=oc-quick@seed_program_birth,
 #   slice_labels=opc-program-core,opc-room-api,
 #   kind=ast,
-#   comment=Seed a brand-new root's authoritative policy into the engine at birth through Meta's sole policy writer, so Room.policy(index_only=True) answers before the keeper's first pass; an unreadable or absent engine is one warning on stderr, never a failed or half-written launch.,
+#   comment=W6-Engine-Typed synchronous birth seed: writes the new root's durable meta_program_truth (kind, job/SkyView/Brief/Project Map pointers, sensitivity_class) and, once the root note exists, its typed policy authority prog_records(kind='program_config') resolved by policy.resolve_policy_docs — BEFORE any seat starts, so company_facing(root) and Room.policy are authoritative from birth; an unreadable engine is one warning on stderr, never a failed launch.,
 # ]
-def seed_program_policy(program: str, *, kind: str, root_note: str) -> None:
-    """Cache this root's policy immediately after the root note is written (SQLite only; no Workflowy write)."""
+def seed_program_birth(program: str, *, kind: str | None = None, root_note: str | None = None,
+                       job_ap: str | None = None, skyview_ap: str | None = None, brief_ap: str | None = None,
+                       project_map_ap: str | None = None,
+                       sensitivity_class: str | None = None) -> None:
+    """Seed this root's typed birth now (durable truth, and its policy once the note exists); never a Workflowy write."""
     try:
-        from engine.meta import Meta
+        from engine.meta import Meta, policy as meta_policy
+        from engine.prog import ProgRecords
         from engine.store import Store
         store = Store.open()
         try:
-            Meta(store).seed_program_policy(program, kind=kind, root_note=root_note)
+            ProgRecords.ensure(store)
+            if kind is not None and root_note is not None:
+                resolved = meta_policy.resolve_policy_docs(program_handle=program, root_note=root_note,
+                                                           kind_hint=kind)
+                if resolved.get("policy_coverage") == "ok" and isinstance(resolved.get("policy"), dict):
+                    ProgRecords(store).set_program_config(
+                        program, kind=resolved.get("kind") or kind,
+                        stage_config_handle=resolved.get("stage_config_handle"),
+                        policy_source=resolved.get("policy_source") or "quick_policy",
+                        policy=resolved["policy"],
+                        superseded_root_policy=int(bool(resolved.get("superseded_root_policy"))))
+            fields = {key: value for key, value in (("kind", kind), ("sensitivity_class", sensitivity_class),
+                                                    ("job_ap", job_ap), ("skyview_ap", skyview_ap),
+                                                    ("brief_ap", brief_ap),
+                                                    ("project_map_ap", project_map_ap)) if value is not None}
+            Meta(store).set_program_meta(program, **fields)
         finally:
             store.close()
     except Exception as error:  # noqa: BLE001 — the root is already written; the keeper will index it too
-        print(f"⚠️ {program}: the program policy row was not seeded "
+        print(f"⚠️ {program}: the typed program birth was not seeded "
               f"({' '.join(str(error).split())[:160]})", file=sys.stderr)
 
 
@@ -867,6 +903,11 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
         from oc_allocator_queue import event
         asyncio.run(event(root, a, words=a.title))
 
+    # ---- 3a. the typed birth truth, BEFORE any seat starts (company_facing(root) is authoritative from here)
+    seed_program_birth(root, kind="full" if a.full else "quick", job_ap=job, skyview_ap=skyview,
+                       brief_ap=a.brief_handle, project_map_ap=(map_handles[0] if map_handles else None),
+                       sensitivity_class=_birth_sensitivity(a.parent))
+
     # ---- 3. the worker, before the Conductor (fork and fresh)
     worker_sid, record, state, worker_limit = None, None, "seeded", False
     if a.route in ("fork", "fresh"):
@@ -898,7 +939,7 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
                           **({"full": True, "brief": a.brief_handle, "launcher": launcher} if a.full else {}))
     asyncio.run(write_root(root, note, purpose=a.purpose, owed=a.owed, by=a.card_by, full=a.full))
     # The keeper's first pass is seconds away; the new root's policy is answerable from this moment on.
-    seed_program_policy(root, kind="full" if a.full else "quick", root_note=note)
+    seed_program_birth(root, kind="full" if a.full else "quick", root_note=note)
     if worker_limit:
         import oc_receipt
         rec.update(outcome="failed", bound=False, ignited=False,

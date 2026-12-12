@@ -23,7 +23,8 @@ from proc_witness import boot_id, witness_matches
 import session_card
 import session_ids
 from .meta import (Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, _SEALS_FAILED, calling_session, index,
-                   program_data, rules, semantic_coverage_fingerprint)
+                   program_data, records as record_kinds, rules, semantic_coverage_fingerprint,
+                   sensitivity_program)
 from .meta import closes as close_state
 from .meta.holds import decider as make_decider, is_decider
 from .meta.views import coverage_entry, coverage_state, format_coverage
@@ -277,7 +278,15 @@ def _session_data(view):
             "display": dict(view.display) if isinstance(view.display, dict) else None,
             "prompt_drift": list(view.prompt_drift) if isinstance(view.prompt_drift, (list, tuple)) else None,
             "context": copy.deepcopy(view.context) if isinstance(view.context, dict) else None,
-            "fork_at": getattr(view, "fork_at", None)}
+            "fork_at": getattr(view, "fork_at", None),
+            # W6-Engine-Typed (§6.3): the seven typed session columns every reader projects
+            "has_card1": int(getattr(view, "has_card1", 0) or 0),
+            "job_root_ap": getattr(view, "job_root_ap", None),
+            "worktree_path": getattr(view, "worktree_path", None),
+            "repo_root": getattr(view, "repo_root", None),
+            "seat_role_id": getattr(view, "seat_role_id", None),
+            "record_dock_uuid": getattr(view, "record_dock_uuid", None),
+            "assignment_purpose": getattr(view, "assignment_purpose", None)}
 
 
 def _program_data(view):
@@ -311,6 +320,21 @@ def _program_data(view):
                        "open_legs": len(view.running), "active_sessions": len(view.active_sessions)}}
 
 
+def _program_typed_data(view) -> dict:
+    """W6-Engine-Typed (§6.2): the eight typed program columns and the typed policy body, detail answers only.
+
+    ``Room.programs`` listing rows keep their exact W4-E key set (a materialized summary is not the detail answer);
+    ``Room.program(P)`` adds these beside its canonical projection.
+    """
+    return {"sensitivity_class": getattr(view, "sensitivity_class", "standard") or "standard",
+            "job_ap": getattr(view, "job_ap", None), "card_node_uuid": getattr(view, "card_node_uuid", None),
+            "working_notes_uuid": getattr(view, "working_notes_uuid", None),
+            "skyview_ap": getattr(view, "skyview_ap", None), "brief_ap": getattr(view, "brief_ap", None),
+            "project_map_ap": getattr(view, "project_map_ap", None),
+            "source_commit": getattr(view, "source_commit", None),
+            "config": copy.deepcopy(getattr(view, "config", None))}
+
+
 def _policy_record(row: dict) -> dict:
     """The cached policy columns of one program row in their resolved (non-SQL) vocabulary."""
     return {"kind": row.get("kind"), "stage_config_handle": row.get("stage_config_handle"),
@@ -333,6 +357,27 @@ def _policy_data(program: str, record: dict, *, status: str, coverage: dict) -> 
             "policy_coverage": record.get("policy_coverage"), "policy_last_error": error,
             "policy_error_code": (cov if (cov := record.get("policy_coverage")) in POLICY_ERROR_CODES else None),
             "observation": {"status": status, "as_of": record.get("policy_as_of"), "coverage": coverage}}
+
+# W6-Engine-Typed: the handle shapes a company-facing question may carry (`[ap:CORE]`, a bare 6-char core, a 36-char
+# UUID or an 8–32 hex root_id prefix). Every other string — a directory slug, prose — names no program and is ignored.
+_SENSITIVITY_AP = re.compile(r"^\[ap:([A-Za-z0-9]{2,})\]$", re.I)
+_SENSITIVITY_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_SENSITIVITY_PREFIX = re.compile(r"^[0-9a-fA-F]{8,32}$")
+_SENSITIVITY_CORE = re.compile(r"^[A-Za-z0-9]{6}$")
+
+
+def _sensitivity_kind(token: str) -> str | None:
+    """One token's handle shape (``ap`` · ``uuid`` · ``prefix`` · ``core``), or None for a non-handle."""
+    if _SENSITIVITY_AP.fullmatch(token):
+        return "ap"
+    if _SENSITIVITY_UUID.fullmatch(token):
+        return "uuid"
+    if _SENSITIVITY_PREFIX.fullmatch(token):
+        return "prefix"
+    if _SENSITIVITY_CORE.fullmatch(token):
+        return "core"
+    return None
+
 
 # ----------------------------------------------------------------------------- Boom read facade (W4-C §5.4)
 
@@ -811,6 +856,7 @@ class Room:
                                  sessions=sessions and (fresh or include_history or not index_only))
         reading = rules.acting_conductor(view)
         data = _program_data(view)
+        data.update(_program_typed_data(view))
         allocator = self.allocator(p)
         data.update(allocator=allocator["data"] if allocator["ok"] and not allocator["error"] else None,
                     work_facts=view.work_facts, clock_passes=view.clock_passes, records=view.records,
@@ -911,10 +957,10 @@ class Room:
     #   id=engine-room@Room.policy,
     #   slice_labels=opc-room-api,opc-program-core,opc-engine,
     #   kind=ast,
-    #   comment=The one authoritative program policy read: index-only, default cache-first with zero Workflowy HTTP on an indexed read, or explicit fresh; strictly read-only, strips allocator line caps, preserves a valid cached policy as stale across transient outages, and fails closed on an unindexed, missing or unparseable authority.,
+    #   comment=W6-Engine-Typed: the one authoritative program policy read over typed prog_records(kind='program_config') ALONE — strictly read-only with ZERO live Workflowy HTTP in every mode (default, fresh and index_only read the same typed row); fail-closed in Room's stable policy shape with policy_error_code not_indexed while prog_meta['engine_typed_migrated_at'] is unset and stage_config_missing when the migrated store holds no config row.,
     # ]
     def policy(self, program: str, *, fresh: bool = False, index_only: bool = False) -> dict:
-        """Read policy in three strictly read-only modes (cache, cold fallback, or explicit fresh)."""
+        """Read the typed policy authority; fresh/index_only stay accepted and never change the reading."""
         try:
             return self._policy(program, fresh=fresh, index_only=index_only)
         except ValueError:
@@ -926,56 +972,125 @@ class Room:
     def _policy(self, program: str, *, fresh: bool, index_only: bool) -> dict:
         _modes(fresh, index_only)
         p = _handle(program)
-        if not fresh:
-            row = index.program(self.store, p)
-            if row is not None and row.get("policy_as_of") is not None:
-                record = _policy_record(row)
-                indexed = {"index": coverage_entry("ok")}
-                if (row.get("policy_coverage") == "stale_workflowy_unreadable"
-                        and record.get("policy") is not None):
-                    return self._policy_answer(p, record, status="stale", coverage=indexed)
-                if record.get("policy") is None:
-                    reason = (record.get("policy_last_error") or record.get("policy_coverage")
-                              or "program policy is unavailable")
-                    return self._policy_answer(p, record, status="unknown", coverage=indexed, reason=reason)
-                return self._policy_answer(p, record, status="current", coverage=indexed)
-            missing = {"kind": (row or {}).get("kind"), "policy": None, "policy_coverage": "not_indexed",
-                       "policy_last_error": "program policy is not indexed", "policy_as_of": None,
-                       "stage_config_handle": None, "policy_source": None, "policy_revision": None,
-                       "superseded_root_policy": 0}
-            if index_only:
-                return self._policy_answer(p, missing, status="unknown",
-                                           coverage={"index": coverage_entry("not_indexed")},
-                                           reason="program policy is not indexed")
+        missing = {"program": p, "kind": None, "stage_config_handle": None, "policy_source": None, "policy": None,
+                   "superseded_root_policy": 0, "policy_revision": None, "policy_as_of": None}
         try:
-            record = self.meta._fresh_policy(p)
-        except Exception as error:  # noqa: BLE001 — a failed read is typed coverage, never an exception
-            record = {"program": p, "kind": None, "stage_config_handle": None, "policy_source": None,
-                      "policy": None, "superseded_root_policy": 0, "policy_revision": None,
-                      "policy_coverage": "workflowy_unreadable", "policy_as_of": None,
-                      "policy_last_error": f"{type(error).__name__}: {error}"}
-        fresh_state = "silent" if record.get("policy_coverage") == "workflowy_unreadable" else "ok"
-        if fresh:
-            coverage = {"workflowy": coverage_entry(fresh_state, why=record.get("policy_last_error"),
-                                                    fresh=True)}
-        else:
-            coverage = {"index": coverage_entry("not_indexed"),
-                        "workflowy": coverage_entry(fresh_state, why=record.get("policy_last_error"),
-                                                    fresh=True)}
-        if record.get("policy") is None:
-            reason = (record.get("policy_last_error") or record.get("policy_coverage")
-                      or "program policy is unavailable")
-            return self._policy_answer(p, record, status="unknown", coverage=coverage, reason=reason)
-        return self._policy_answer(p, record, status="current", coverage=coverage)
+            migrated = ProgRecords.engine_typed_migrated_at(self.store)
+            record = ProgRecords.program_config(self.store, p) if migrated is not None else None
+        except (sqlite3.Error, StoreError) as error:
+            return self._typed_policy_answer(
+                {**missing, "policy_coverage": "workflowy_unreadable",
+                 "policy_last_error": f"{type(error).__name__}: {error}"},
+                status="unknown", coverage={"index": coverage_entry("silent")}, reason=str(error))
+        if migrated is None:
+            return self._typed_policy_answer(
+                {**missing, "policy_coverage": "not_indexed", "policy_last_error": "engine_typed migration pending"},
+                status="unknown", coverage={"index": coverage_entry("not_indexed")},
+                reason="engine_typed migration pending")
+        if record is None:
+            return self._typed_policy_answer(
+                {**missing, "policy_coverage": "stage_config_missing",
+                 "policy_last_error": "stage configuration missing"},
+                status="unknown", coverage={"index": coverage_entry("ok")},
+                reason="stage configuration missing")
+        return self._typed_policy_answer(
+            {**record.body, "program": p, "policy_coverage": "ok", "policy_last_error": None,
+             "policy_as_of": record.updated_at, "version": record.version},
+            status="current", coverage={"index": coverage_entry("ok")})
 
-    def _policy_answer(self, program: str, record: dict, *, status: str, coverage: dict,
-                       reason: str | None = None) -> dict:
-        data = _policy_data(program, record, status=status, coverage=coverage)
+    def _typed_policy_answer(self, record: dict, *, status: str, coverage: dict,
+                             reason: str | None = None) -> dict:
+        """Room.policy's stable data shape over the one typed authority (or its fail-closed absence)."""
+        data = {"program": (record.get("program") or ""), "kind": record.get("kind"),
+                "stage_config_handle": record.get("stage_config_handle"),
+                "policy_source": record.get("policy_source"),
+                "policy": copy.deepcopy(record.get("policy")),
+                "policy_revision": record.get("policy_revision"),
+                "superseded_root_policy": int(bool(record.get("superseded_root_policy"))),
+                "policy_error_code": (code if (code := record.get("policy_coverage")) in POLICY_ERROR_CODES else None),
+                "observation": {"status": status, "source": "prog_records" if status == "current" else "none",
+                                "version": record.get("version"),
+                                "as_of": record.get("policy_as_of") or record.get("updated_at"),
+                                "coverage": coverage}}
         stale = [reason] if status == "unknown" and reason else []
-        answer = self._answer(data=data, coverage=data["observation"]["coverage"], stale=stale,
+        answer = self._answer(data=data, coverage=coverage, stale=stale,
                               error=("unknown_coverage", reason) if status == "unknown" else None)
         answer["ok"] = status in ("current", "stale") and record.get("policy") is not None
         return answer
+
+    # @beacon[
+    #   id=engine-room@program_sensitivity,
+    #   slice_labels=opc-room-api,opc-program-core,opc-engine,
+    #   kind=ast,
+    #   comment=W6-Engine-Typed fail-closed company-facing answer over the DURABLE meta_program_truth (never a projected default): empty/None handles answer False without a read; a handle-shaped token ([ap:CORE], 6-char core, UUID, 8–32 hex root_id prefix) resolves exactly or by ONE prefix, else through a durable record kind or a leg's program; an unmigrated gate, an ambiguous prefix, a known indexed program without truth and (under the default strict_program=True) any unresolved handle are typed unknown_coverage errors, and only a distinct non-program target may opt out with strict_program=False.,
+    # ]
+    def program_sensitivity(self, *handles: str, strict_program: bool = True) -> dict:
+        """Whether any of these handles names a company-facing program; strictly read-only over durable truth."""
+        tokens = [(str(handle).strip(),) for handle in handles if handle is not None and str(handle).strip()]
+        shaped = [(token, kind) for (token,) in tokens if (kind := _sensitivity_kind(token)) is not None]
+        empty = {"company_facing": False, "sensitivity_class": "standard", "matched": []}
+        if not shaped:
+            return self._answer(data=dict(empty))
+        failed = {"company_facing": None, "sensitivity_class": None, "matched": []}
+        try:
+            migrated = ProgRecords.engine_typed_migrated_at(self.store)
+        except (sqlite3.Error, StoreError) as error:
+            return self._answer(data=dict(failed),
+                                error=("unknown_coverage", f"engine_typed migration pending: {error}"))
+        if migrated is None:
+            return self._answer(data=dict(failed), error=("unknown_coverage", "engine_typed migration pending"))
+        matched: list[str] = []
+        for token, kind in shaped:
+            try:
+                state, program = sensitivity_program(self.store, token, kind)
+            except (sqlite3.Error, StoreError) as error:
+                return self._answer(data=dict(failed), error=("unknown_coverage", str(error)))
+            if state == "ambiguous":
+                return self._answer(data=dict(failed),
+                                    error=("unknown_coverage", f"ambiguous UUID prefix: {token}"))
+            if state == "unseeded":
+                return self._answer(data=dict(failed), error=(
+                    "unknown_coverage", f"unknown or unseeded program handle: {token}"))
+            if state == "unknown":
+                if strict_program:
+                    return self._answer(data=dict(failed), error=(
+                        "unknown_coverage", f"unknown or unseeded program handle: {token}"))
+                continue
+            if program not in matched:
+                matched.append(program)
+        restricted = []
+        for program in matched:
+            truth = record_kinds.program_truth(self.store, program) or {}
+            if truth.get("sensitivity_class") == "company_restricted":
+                restricted.append(program)
+        data = {"company_facing": bool(restricted),
+                "sensitivity_class": "company_restricted" if restricted else "standard",
+                "matched": matched}
+        return self._answer(data=data)
+
+    # @beacon[
+    #   id=engine-room@leg,
+    #   slice_labels=opc-room-api,opc-program-core,
+    #   kind=ast,
+    #   comment=W6-Engine-Typed one socket's landing truth: the DURABLE meta_leg_landings row (status, outcome, landing source and sequence, heading, episode ids, the reopened episode, note revision, landed time) overlaid onto the rebuildable leg projection, so a rebuild's empty index answers the same truth; not_found when neither holds the socket.,
+    # ]
+    def leg(self, socket: str) -> dict:
+        """Read one socket's durable landing truth over its index projection; never a write."""
+        canonical = index.socket_handle(socket)
+        if not canonical:
+            raise ValueError("expected a socket handle ([ap:CORE])")
+        durable = record_kinds.leg_landing(self.store, canonical)
+        projected = index.leg(self.store, canonical)
+        if durable is None and projected is None:
+            return self._answer(error=("not_found", f"no leg holds the socket {canonical}"))
+        data = {key: None for key in ("socket", "program", "status", "outcome", "landing_source", "landing_seq",
+                                      "landing_heading_line", "landing_heading_text", "human_ap",
+                                      "result_execution_id", "result_input_uuid", "reopened_from_execution_id",
+                                      "reopened_from_input_uuid", "reopened_at", "note_revision", "landed_at")}
+        data.update(projected or {})
+        data.update(durable or {})
+        data["socket"] = canonical
+        return self._answer(data=data)
 
     #   id=engine-room@Room.prog_records,
     #   slice_labels=opc-room-api,opc-engine,opc-program-core,
