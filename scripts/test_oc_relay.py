@@ -3022,16 +3022,18 @@ def audit_args(*flags):
 
 
 def test_rsm02_cli_accepts_exact_quick_twin_and_reports_cast_refusal(resume_store, process_fixture, monkeypatch, capsys):
+    from dataclasses import replace
+    import agent_catalog
     import oc_backend
     import oc_seat
 
-    agents = process_fixture / "agents" / "agent"
-    agents.mkdir(parents=True)
-    for name, level in (("opus55-max", "max"), ("quick-opus55-max", "max"),
-                        ("opus55-other", "max"), ("quick-opus55-other", "xhigh")):
-        (agents / f"{name}.md").write_text(
-            f"---\nmodel: anthropic/claude-opus-5-5#{level}\nbackend: claude-code\n---\n", encoding="utf-8")
-    monkeypatch.setattr(oc_backend, "AGENT_DIR", agents)
+    base = agent_catalog.require_agent("opus55-max")
+    agents = {
+        name: replace(base, name=name, effort=level, model_ref=f"{base.model}#{level}")
+        for name, level in (("opus55-max", "max"), ("quick-opus55-max", "max"),
+                            ("opus55-other", "max"), ("quick-opus55-other", "xhigh"))
+    }
+    monkeypatch.setattr(agent_catalog, "get_agent", lambda name: agents.get(name))
     monkeypatch.setattr(oc_seat, "REPO", process_fixture)
     monkeypatch.setenv("OC_CLAUDE_BACKEND", "claude")
     monkeypatch.setattr(oc_seat, "compose_quick_prompt", lambda agent: None)
