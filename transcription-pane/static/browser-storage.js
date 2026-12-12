@@ -21,7 +21,7 @@
   const bytes=(key,value)=>2*(key.length+value.length);
   // @beacon[
   //   id=opc-pane@measureBrowserStorage,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-app-surface,
   //   kind=ast,
   //   comment=Counts origin-local key and value UTF-16 bytes by kind without returning text or secrets; unreadable storage is explicitly partial. Marks live on the server and add no browser-local cache here.,
   // ]
@@ -51,7 +51,7 @@
   const quota=error=>error?.name==='QuotaExceededError' || error?.name==='NS_ERROR_DOM_QUOTA_REACHED' || error?.code===22 || error?.code===1014;
   // @beacon[
   //   id=opc-pane@writeBrowserStorage,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-app-surface,
   //   kind=ast,
   //   comment=Writes and verifies exact bytes before returning; only a quota error invokes the caller's finished-journal collector and retries once. Remaining failures report size-only storage kinds beside the existing draft-copy guidance; no transport or draft deletion.,
   // ]

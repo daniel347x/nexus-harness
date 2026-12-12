@@ -501,7 +501,7 @@ class Snapshot:
 
 # @beacon[
 #   id=opc-pane@pane_program_cards.snapshot,
-#   slice_labels=opc-programs,opc-host-callers,opc-room-api,
+#   slice_labels=opc-programs,opc-host-callers,opc-room-api,opc-cards-reports,
 #   kind=ast,
 #   comment=The builder joins canonical Room program work pause and lifecycle with local cards pins seals and queue; Room names and kinds fill only missing authored display fields. Reuse cached inputs unchanged core witnesses and quiet-grace deadlines; resident process presence never proves work and HTTP requests never build snapshots.,
 # ]
@@ -603,7 +603,7 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
 
 # @beacon[
 #   id=opc-pane@SnapshotBuilder,
-#   slice_labels=opc-programs,opc-host-callers,opc-room-api,
+#   slice_labels=opc-programs,opc-host-callers,opc-room-api,opc-cards-reports,
 #   kind=ast,
 #   comment=One builder joins change-marked local cards pins seals and canonical Room program projections including missing display names and kinds. The production program reader is one read-only pane_room follower driven by Room.changes(kinds=engine.room.PROGRAM_CARD_EVENT_KINDS) that closes its Room reader at the end of every lap (zero idle FDs so SQLite POSIX pUnused drains and WAL checkpoints advance): a cold start, a store_identity change or a retention reset performs one fast meta_program_summaries drain, while an idle lap makes zero Room.programs and zero seal-ledger/queue SQLite reads (prog.sealed, prog.reopened, prog.seal_request_changed and prog.record_changed/prog.wait_changed advance their Room-event witnesses) and a changed program refreshes only its own handles, skipping full snapshot rebuilds when projected card fields did not move. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation. Room's prog_migration_pending envelope raises ProgNotMigrated (never an empty program cache).,
 # ]
@@ -1013,6 +1013,12 @@ class SnapshotBuilder:
                 if current.programs[identity]['starred'] and current.programs[identity]['group'] == 'forgettable'] if current else []
 
 
+# @beacon[
+#   id=opc-pane@pane_program_cards.progress,
+#   slice_labels=opc-cards-reports,opc-programs,opc-pane,
+#   kind=ast,
+#   comment=Read selected programs' progress and report items from local ProgramCards; real ProgramCards takes a _read_raw fast path after one require_prog_migrated check to skip N+1 Store.reader opens.,
+# ]
 def progress(cards, cores):
     """Read the listed programs' progress and report items together from the stat-keyed local store.
 

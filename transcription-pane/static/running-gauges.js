@@ -39,6 +39,12 @@ const opcRunningGauges = (() => {
     'readiness reader': '#f7b3e6', 'strictness pass': '#c76fb0', 'series author': '#f5d0ee'};
   const SPARE = ['#d98880', '#85c1e9', '#f7dc6f', '#82e0aa', '#bb8fce', '#f0b27a', '#76d7c4', '#f1948a'];   // a role named later: by its name, so it keeps its colour
   const ROLE_ORDER = Object.keys(ROLE_COLORS);
+  // @beacon[
+  //   id=opc-pane@runningGauges.roleColor,
+  //   slice_labels=opc-app-surface,opc-pane,
+  //   kind=ast,
+  //   comment=Map a ledger seat role to its stack color using the hardcoded 30-entry ROLE_COLORS table and SPARE hash fallback; matchEntry reads server g.standing lanes directly.,
+  // ]
   function roleColor(role) {
     if (!role || role.tag === 'missing') return C.TAG_COLORS.missing;
     if (ROLE_COLORS[role.key]) return ROLE_COLORS[role.key];
@@ -199,7 +205,7 @@ const opcRunningGauges = (() => {
 
   // @beacon[
   //   id=opc-pane@mountRunningGauges,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-app-surface,
   //   kind=ast,
   //   comment=The Running strip's token gauges: slot gives each running or finished row its canvas; sync(items, visible, finished) receives only finished rows showing, programs and worker trees alike through the same matchEntry; drop forgets a row; card gives its tokens by seat role and per-model bars. The running request stays gaugeRequest (last and bucket); finishedRequest uses the route's existing from/to support for the same duration ending at each endedAt. Equal ends share an answer. One request is in flight, including historical reads; the strip tick and tokens-core nextCheck/PROBE follow the ledger, with no extra timer. Fixed answers stay until their window or the ledger build changes; failures retain the last good numbers and retry after the existing minute, unsupported windows leave only a baseline. Hidden or folded lists ask nothing. Repaint matches ledger keys, draws the same seat-role stacks in whole device pixels and fits one shared role key; running gauges retain their own largest-bar scale, finished gauges share a separate largest-bar scale so they never flatten the live charts. Each model carries its own answer so role/model indexes and the hover's exact end time stay local to its window. Reads only.,
   // ]

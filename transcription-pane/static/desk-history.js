@@ -167,7 +167,7 @@ const opcDeskHistory = (() => {
 
   // @beacon[
   //   id=opc-pane@deskModel,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-app-surface,
   //   kind=ast,
   //   comment=The Desk view's DOM-free model: six hours initially and device-saved non-window filters including a boolean Sent to you (off for older sets). Each window or exact-id slot has a refresh floor so a pre-refresh reply cannot replace a successful refresh despite a later readAt; ordinary replies retain their ordering. shown borrows only wider windows cut by written.at; reveal clears filters and reads one id. Week/All counts use held readings.,
   // ]

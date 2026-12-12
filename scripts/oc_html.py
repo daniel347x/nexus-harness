@@ -189,6 +189,12 @@ def first_line(head: dict) -> str:
     return line + (f" · being written since {head['since']}" if head.get('since') else '')
 
 
+# @beacon[
+#   id=oc-html@read_head,
+#   slice_labels=opc-cards-reports,opc-html-report,
+#   kind=ast,
+#   comment=Parse an HTML report Workflowy page's **HTML report** header, trigger, landed/since stamps, About/Home/For the human/Also on/Address links, and latest --reuse taker from prose.,
+# ]
 def read_head(note: str) -> dict | None:
     """The door's head, as data; None when the note does not open with one."""
     lines = note.split('\n')
@@ -320,7 +326,7 @@ def _briefs(note: str) -> str:
 
 # @beacon[
 #   id=oc-html@gather_words,
-#   slice_labels=opc-html-report,opc-basic,
+#   slice_labels=opc-html-report,opc-basic,opc-cards-reports,
 #   kind=ast,
 #   comment=The report page's list of Dan's words (D §1.1 as leg 6 amends it), which open writes between the head and the brief: one whole-tree scry of the home program (a nested program and completed nodes left out) finds his ↪ Follow-up and Ruling nodes and the recorded steers whose label is his (oc_steer.dans_words), dated by createdAt. Since the program's last landed report (the report heads in its tree, and the card's Reports part), newest first, each marked when another report's brief quotes its handle or it sits under another report's page; older ones on one Earlier line. Never stops an open: a tree it cannot read is said in the section.,
 # ]
@@ -421,7 +427,7 @@ async def _gather(wf, home: dict, ident: str) -> list[str]:
 
 # @beacon[
 #   id=oc-html@_card_lines,
-#   slice_labels=opc-html-report,
+#   slice_labels=opc-html-report,opc-cards-reports,
 #   kind=ast,
 #   comment=The report-to-card seam: read the report Anchor Point's own createdAt once from the cache and carry optional created_at through the existing card item. Never infer creation from open reuse publication or file clocks; unavailable metadata stays optional. Update live cards only and skip identical retained items on repeated landing.,
 # ]
@@ -478,7 +484,7 @@ async def _programs(wf, home: dict, also: list[str]) -> tuple[list[tuple[str, st
 
 # @beacon[
 #   id=oc-html@open_report,
-#   slice_labels=opc-html-report,opc-basic,opc-addressing,
+#   slice_labels=opc-html-report,opc-basic,opc-addressing,opc-cards-reports,
 #   kind=ast,
 #   comment=Prepare the existing HTML report page folder card lines and exact start receipt using stable launchers; choose kind seat for a live program or desk_report without one. Preserve home brief and reuse rules Dan's gathered words and existing output shape.,
 # ]
@@ -820,7 +826,7 @@ def _lead_render(nodes, *, in_link=False, inline=False, marker=None) -> str:
 
 # @beacon[
 #   id=oc-html@lead_markdown,
-#   slice_labels=opc-html-report,
+#   slice_labels=opc-html-report,opc-cards-reports,
 #   kind=ast,
 #   comment=Lift the first exact id="lead" into readable Markdown with lists and inline formatting; tolerate broken markup, omit diagrams and scripts, and distinguish no element (None) from no retained text ("").,
 # ]
@@ -836,6 +842,12 @@ def lead_markdown(html: str) -> str | None:
 
 # ----------------------------------------------------------------------------- the For-the-human line
 
+# @beacon[
+#   id=oc-html@link_human,
+#   slice_labels=opc-cards-reports,opc-html-report,
+#   kind=ast,
+#   comment=Insert the landed HTML report line immediately above Full record -> on a writable For the human Workflowy page, skipping frozen, archived, or already-linked pages.,
+# ]
 async def link_human(wf, page: str, line: str, ident: str) -> str:
     """The report's line above the page's `Full record →` line (appended when it has none). Looked at first, never
     tried: a frozen or archived page is skipped. One edit; a page already carrying the identifier is left alone."""
@@ -860,7 +872,7 @@ async def link_human(wf, page: str, line: str, ident: str) -> str:
 
 # @beacon[
 #   id=oc-html@land_report,
-#   slice_labels=opc-html-report,opc-basic,opc-export,
+#   slice_labels=opc-html-report,opc-basic,opc-export,opc-cards-reports,
 #   kind=ast,
 #   comment=oc.sh html land: checks index.html and extracts its lead before any write (desk requires a usable lead); submits a durable S10.2 artifact request carrying lead.json bytes (or removal) through MemoryWriter so lead.json is written and committed only under Repo.foreground() writer.lock (timeout raises Queued -> exit 4 with the request standing). Marks the head landed or updated and adds Result unless read_landing already sees a current Result; frozen or archived pages stay untouched. Updates live cards and writable human pages and checks the address; identical repeated landings repeat nothing.,
 # ]

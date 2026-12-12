@@ -33,7 +33,7 @@ BASE_REF = "retained base"       # a base claim's reference (one per session; th
 
 # @beacon[
 #   id=engine-meta-holds@decider,
-#   slice_labels=opc-program-core,
+#   slice_labels=opc-program-core,opc-app-surface,
 #   kind=ast,
 #   comment=Build and validate the typed decider recorded beside a close, forget, or hold-release proof: {kind, ref, attested} with kind in DECIDER_KINDS, ref one short scalar reference or None, and attested bool (true only where the host proved the caller); raises ValueError on invalid shapes so deciders are never prose.,
 # ]

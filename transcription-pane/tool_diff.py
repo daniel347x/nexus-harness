@@ -78,7 +78,7 @@ def _new_content(path, content, status):
 
 # @beacon[
 #   id=opc-pane@claude_diff,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-app-surface,
 #   kind=ast,
 #   comment=Normalize recorded Claude structuredPatch or creation content without reconstructing history; unavailable evidence never alters raw snapshots.,
 # ]
@@ -160,7 +160,7 @@ def _unified(patch):
 
 # @beacon[
 #   id=opc-pane@opencode_diff,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-app-surface,
 #   kind=ast,
 #   comment=Normalize all recorded OpenCode files patches for direct and mailbox snapshots; write content is explicitly not a recorded before/after.,
 # ]

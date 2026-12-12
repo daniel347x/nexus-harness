@@ -54,6 +54,12 @@ ENTITY = {
 }
 
 
+# @beacon[
+#   id=opc-marks@entity,
+#   slice_labels=opc-app-surface,opc-marks,opc-pane,
+#   kind=ast,
+#   comment=Validate and classify a mark entity key against ENTITY (program, session, item, view, model, tag); currently duplicated in browser JS prefixes until GET /api/app/metadata projects descriptors.,
+# ]
 def entity(key):
     """The form of an entity key: 'program', 'session', 'item', 'view', 'model' or 'tag'; ValueError for anything else."""
     if isinstance(key, str) and len(key) <= 512:
@@ -131,7 +137,7 @@ class RoundReadsKind:
 
 # @beacon[
 #   id=opc-pane@DocumentKind,
-#   slice_labels=opc-pane,opc-marks,
+#   slice_labels=opc-pane,opc-marks,opc-app-surface,
 #   kind=ast,
 #   comment=The single-document kind interface (the marks layer's second shape; LegacyKind answers the same envelope over the marks that predate the layer): shard_of answers None, a GET takes rev= or uncached=1, a POST is {schemaVersion: 1, set: {entity key of the kind's forms: value | null}} (1 to max_keys); read and write go to one mark_document.MarkDocument over the engine store, whose entries the kind's check(key, value, old, now) validates and stamps on write and valid(key, value) keeps on read. uncached=1 re-reads even when the stamp matches. A new single-document kind is a subclass naming its MARK_FILES entry, forms and check, and a KINDS entry.,
 # ]
@@ -982,7 +988,7 @@ KINDS = {kind.name: kind for kind in (RoundReadsKind, ViewSavedKind, ModelChoice
 
 # @beacon[
 #   id=opc-marks@Registry,
-#   slice_labels=opc-pane,opc-marks,
+#   slice_labels=opc-pane,opc-marks,opc-app-surface,
 #   kind=ast,
 #   comment=The marks layer's kind registry: one instance of each kind KINDS declares (round-reads, view-saved, model-choices, item-tags, U2's stars, showcase, bookmarks, session-notes and view-roots, and item-favorites over the pane's ItemStars), made on its first request unless the server handed it in with its shared store, so every route and tab of one pane server writes through one store instance per store. item-favorites must be handed in: constructing it with no store is refused, never a second ItemStars. Promised-batch kinds answer their writes with the one operation receipt shape (marks.operation_receipt: operation id, captured kind, confirmed|uncertain, per-key prior and result values).,
 # ]

@@ -1166,6 +1166,12 @@ def busy_sessions(host: Any, *, wait: bool | None = None) -> list[dict]:
     return [row for row in list_all(_host_call(host, wait), live=True, summary=True) if seat_busy(row)]
 
 
+# @beacon[
+#   id=oc-backend@conductor_fork,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
+#   kind=ast,
+#   comment=Identify Conductor forks (fork_source == conductor) excluded from SEAT_ROLES concurrency caps alongside the duplicate SEAT_ROLES tuple in claude_headless/catalog/launch.py.,
+# ]
 def conductor_fork(labels) -> bool:
     """Whether a session's launch labels make it a Conductor fork (`fork_source: conductor`, oc_seat fork --self;
     contract [ap:CCKOJZ] §9.4): left out of the Claude seat cap, never counted toward it and never refused by it
@@ -1473,7 +1479,7 @@ def _annual_guard_snapshot(rows, account, binding, now) -> dict:
 
 # @beacon[
 #   id=oc-backend@quota_guard,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-fork-lane,
 #   kind=ast,
 #   comment=D5 admission on the actual captured route. RESEARCH.explain support writers require subscription room from native or current same-login meter evidence and never use paid extra usage; Manager admission is unchanged. Annual quota retains its monthly-first meter and exact native rejection. Other stored OAuth and follow-up rules remain unchanged. The seat cap excludes Conductor forks; capable hosts supply quota_rows and the busy set, with the old one-read fallback.,
 # ]

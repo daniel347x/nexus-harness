@@ -97,7 +97,7 @@
   }
   // @beacon[
   //   id=opc-pane@mountRunningStrip,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-app-surface,
   //   kind=ast,
   //   comment=One desktop and phone Running and Recently finished component with keyed rows filters gauges and shared Programs actions and selection. Desktop Programs rollover is attached only to the time widget, not the row body; spark gauges and keyboard focus keep their existing handlers. Reports keep their sibling button and owner. A pinned program card carries its shape through opcSidebar.programShape, read on pin and refreshed only when that item's list facts change, never on a tick or hover. Recently finished keeps its existing filters windows and counts, and shared seal markers admit before counting. No new server read store or poll here. A held list is never relabelled live: a degraded read marks the strip stale with its count and reason, a first hard failure shows unavailable, and a throwing recent() reader is named in the finished header until a read answers.,
   // ]

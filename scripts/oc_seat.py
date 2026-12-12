@@ -3268,7 +3268,7 @@ async def receipt_dock(wf, session: str, deliberate: bool) -> str | None:
 
 # @beacon[
 #   id=oc-seat@fork_receipt,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
 #   comment=Pre-create a Manager fork's socket-kind result AP (🍴 Result or, with the forklift hint, 🚜 Forklift · title, ap_id auto, tagged sift-programs--expand plus the typed prog-fork-result or prog-forklift tag, one stub line naming the fork) in the session Dock the cache shows for certain, through the light stdlib client under a hard FORK_RECEIPT_WAIT_S bound; any doubt, failure or timeout falls back with one ⚠️ line and None, so the fork creates its own. Never blocks the fork.,
 # ]
@@ -3317,7 +3317,7 @@ def drop_fork_receipt(receipt: str) -> None:
 
 # @beacon[
 #   id=oc-seat@cmd_report,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
 #   comment=Finish a Manager fork in one call: literal file/stdin readers preserve the existing newline-only trim. Validate ROUTE and Programs, capture the linked child as record_kind human unless --no-human, append below the receipt stub, retitle a launched forklift, and print a two-line receipt (receipt AP-ID, human child AP-ID, size, retitle status) without echoing the report body. The fork ends with its own report for the doorbell.,
 # ]
@@ -3457,6 +3457,12 @@ def _display_body(name: str) -> str:
     return text
 
 
+# @beacon[
+#   id=oc-seat@retitle_launched,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
+#   kind=ast,
+#   comment=Scrape Worker: (cc-|ses_) from a Manager fork report, check launched_conductors, and rename/re-tag a launched #prog-fork-result receipt to 🚜 Forklift (#prog-forklift).,
+# ]
 def retitle_launched(receipt: str, report: str, *, title: str | None = None) -> str | None:
     """A fork that launched (launched_conductors names the id on its report's `Worker:` line) whose receipt page
     carries the typed `#prog-fork-result` tag (and not `#prog-forklift`) is renamed `🚜 Forklift · T` and re-tagged
@@ -6859,6 +6865,12 @@ def fork_flag(doorbell: str | None) -> str:
 forklift_flag = fork_flag   # the older name
 
 
+# @beacon[
+#   id=oc-seat@ring_choice,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
+#   kind=ast,
+#   comment=Parse RING_LINE (NOW or AT END) from a Manager fork final message for auto doorbell routing; NOW wins and missing or unreadable lines default to now.,
+# ]
 def ring_choice(report: str) -> tuple[str, str]:
     """An auto fork's RING line for the one quick program it launched → ("now" | "end", its reason). A NOW anywhere
     wins; no RING line, or one this pattern cannot read, rings now: the call never infers the choice from prose."""
@@ -7032,7 +7044,7 @@ def claim_identity(caller) -> tuple[dict | None, str]:
 
 # @beacon[
 #   id=oc-seat@fork_wait,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
 #   comment=The Manager fork bell requires a leading receipt and populated Programs block, allowing healthy restated narrative without ROUTE or Worker metadata. Strips routine polling, turn-ended, and warm cache-HIT chatter before a done fork's report while keeping warnings, cache misses, and full non-done diagnostics. A zero-tool native fork gets one continuation; re-arms wait on its existing receipt UUID. Retain launch lookup, RING, handover and Inbox claims.,
 # ]

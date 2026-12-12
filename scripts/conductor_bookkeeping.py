@@ -1636,7 +1636,7 @@ class _Tree:
 
     # @beacon[
     #   id=conductor-bookkeeping@record_row,
-    #   slice_labels=opc-basic,opc-program-core,
+    #   slice_labels=opc-basic,opc-program-core,opc-cards-reports,
     #   kind=ast,
     #   comment=Classify a bookkeeping activity row by its own typed artifact and status, else the anchored canonical title head; DISPATCHED PARTIAL and DRAFT remain open records and later title words never turn a DECISION into a RESULT.,
     # ]
@@ -4943,7 +4943,7 @@ def _after_witness(note, search, replacement):
 
 # @beacon[
 #   id=conductor-bookkeeping@exact_edit,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-cards-reports,
 #   kind=ast,
 #   comment=Use a fresh live note for one exact search replacement requiring one applied matched edit and intended readback; preserve disjoint text and retain conflicts or bad acknowledgements without a broad repair.,
 # ]
@@ -6763,7 +6763,7 @@ async def _flush_finished_observations(data):
 
 # @beacon[
 #   id=conductor-bookkeeping@execute_step,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-cards-reports,
 #   kind=ast,
 #   comment=Fail closed pre-cutover, hold the shared migration lock, and run the A->B-safe Phase 0-4 saga for a full program: one pinned history Dock, one Phase-2 SQLite commit, Dock-parented log/human/receipt, a monotonic mirror and a compact <=2 KiB receipt; a finished repeat repairs only pending observations. A Conductor that no longer holds the plan's program is refused before the first effect, a superseded root policy stub is stripped once a distinct StageConfiguration is the live authority, and only the final exact receipt is frozen with its full input cut to identity. Quick programs and bare test doubles keep the legacy orchestration seam.,
 # ]

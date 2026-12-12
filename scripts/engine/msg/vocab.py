@@ -59,6 +59,12 @@ def _values(payload: dict, table: str) -> tuple[str, ...]:
     return values
 
 
+# @beacon[
+#   id=engine-msg-vocab@_load_vocabulary,
+#   slice_labels=opc-cards-reports,opc-mail,
+#   kind=ast,
+#   comment=Cached loader for config/actors.toml's 5 live mailbox tables (authorities, actors, sender_classes, author_kinds, policy_kinds); currently has no [owed_actors] table.,
+# ]
 @functools.lru_cache(maxsize=1)
 def _load_vocabulary() -> dict[str, Any]:
     import tomllib

@@ -91,6 +91,12 @@ const opcTokensCore = (() => {
     return {last: 86400};
   }
   // The request body for the pane's choices (state) and one window ({last} or {from,to}).
+  // @beacon[
+  //   id=opc-pane@tokensCore.buildRequest,
+  //   slice_labels=opc-app-surface,opc-pane,
+  //   kind=ast,
+  //   comment=DOM-free Tokens request builder and display tables; FAMILY_NAMES and familyName at the top of this module currently hardcode subscription labels instead of reading server provider metadata.,
+  // ]
   function buildRequest(state, window_, extra = {}) {
     const body = {schemaVersion: SCHEMA, ...window_, bucket: state.bucket || 'auto', mode: state.mode || 'window',
       programs: Array.isArray(state.programs) ? state.programs.map(p => p.key) : (state.programs || 'all'),

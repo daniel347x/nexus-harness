@@ -203,7 +203,7 @@ const opcViewHistory = (() => {
 
   // @beacon[
   //   id=opc-pane@viewHistory,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-app-surface,
   //   kind=ast,
     //   comment=Owns View's inner history, shared Recent roots, saved views and the name-first header. Recent and saved roots are the server's opaque view:<view_id>; the back/forward trail lives only in this device's typed localStorage view_trail wrapper (no entries/cursor ever reaches the server) and each root also keeps its own copy under <storageKey>:view:<vid> in a 30-entry LRU, so switching roots restores that root's digging. A bare old record upgrades in place on read. Saved views and typed Recent cards paint from descriptors with no server trail (group/parcel/estate rebuild their pick selection from renderSpec) and their note ops ride the opaque key. Snapshot and restore carry the local trail through a report's frame navigation; saved doors keep their opening-only mode and cards keep whole Markdown notes with 256-character name/description cuts. A render that resolves the active handle root's own name or description persists them with one typed descriptor-only visit, and posts nothing once the listed card already carries the same words.,
   // ]

@@ -85,7 +85,7 @@ def _terms(preconditions):
 
 # @beacon[
 #   id=opc@catalog.launch.check_launch,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-fork-lane,
 #   kind=ast,
 #   comment=Host.launch's preconditions under the launch lock, before any admission or spawn, from cards: socket_idle refuses socket_busy naming the busy non-Manager sessions on that socket; seats_below refuses seat_cap naming the busy seats (worker, helper, base, less Conductor forks by their card's fork_source label: quota_guard's count). Nothing written either way; no preconditions judges nothing; an unjudgeable one is a ValueError, never ignored.,
 # ]

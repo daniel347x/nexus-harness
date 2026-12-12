@@ -131,7 +131,7 @@ class Settings:
 
 # @beacon[
 #   id=opc-history@oc_history_settings.load,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-app-surface,
 #   kind=ast,
 #   comment=The one flat settings reader including measurement output directory and keep count: repository or env-selected JSON over DEFAULTS with diagnostics and no range gates; paths expand at load. Mark homes derive from library_dir and locks from lock_dir; relative originals_dir follows export_dir.,
 # ]

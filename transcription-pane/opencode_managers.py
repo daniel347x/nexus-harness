@@ -92,7 +92,7 @@ def message_row_refs(message):
 
 # @beacon[
 #   id=opc-pane@OpenCodeManagers,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-app-surface,
 #   kind=ast,
 #   comment=Own durable OpenCode Manager intents with registry-stamped Manager births actual root-agent authority server-clock ids and one create send or control POST followed by exact read-only reconciliation across pane restarts. Browser responses carry no process lifecycle or credentials.,
 # ]

@@ -136,6 +136,12 @@ def _done_progress(text):
     return '100% · done' + (f' — {summary}' if summary and summary != '…' else '')
 
 
+# @beacon[
+#   id=program-cards@_owed,
+#   slice_labels=opc-cards-reports,opc-basic,
+#   kind=ast,
+#   comment=Validate Owed card lines against ^(Dan|Manager):\s*\S (or none); both surface_group and group currently place any non-empty Owed list into needs_you regardless of Dan vs Manager owner.,
+# ]
 def _owed(value):
     """Accept CLI repeatable strings or note-style lines; []/none means none."""
     lines = value.splitlines() if isinstance(value, str) else list(value)
@@ -275,7 +281,7 @@ def _report_refusal(reports):
 
 # @beacon[
 #   id=program-cards@parse_note,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-cards-reports,
 #   kind=ast,
 #   comment=Parse stamped Purpose/Progress/Result/Seal/Reports/Owed without hand-edit length gates; exclude the footer wherever it occurs, accept Done/Halted/Running case variants, retain revision reasons and allow the door to repair a supplied part with damaged stamp syntax. The Seal part (stamped · requested) is the typed seal request, {why, at, by} under seal_request (R8). Reports lines become items: {id, name, address} or {id, name, since} for the door's lines, {earlier: N} for the counting line, {text} for any other (a hand edit, kept as written).,
 # ]
@@ -334,7 +340,7 @@ def parse_note(note: str, *, replacing=()) -> dict:
 
 # @beacon[
 #   id=program-cards@render_note,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-cards-reports,
 #   kind=ast,
 #   comment=Render the locked short card note in Purpose/Progress/Result/Seal/Reports/Owed order with Eastern minute stamps and its one closing line; absent parts remain absent, so a card with no Seal or Reports part renders exactly as before. The Seal part is stamped · requested above its why; Reports items render through report_line.,
 # ]
@@ -364,7 +370,7 @@ def render_note(parts: dict) -> str:
 
 # @beacon[
 #   id=program-cards@replace_parts,
-#   slice_labels=opc-basic,opc-pane,opc-html-report,
+#   slice_labels=opc-basic,opc-pane,opc-html-report,opc-cards-reports,
 #   kind=ast,
 #   comment=Replace supplied card parts with the existing done Progress fallback and writer limits. seal_request writes the typed Seal part (the program's request that the Manager seal it, one line, R8), 'none' withdraws it; never an Owed line. The HTML door's report_add retains ten newest report creations with optional exact creation metadata, preserves undated legacy lines and hand edits, and counts earlier reports. Landing still clears the Result's being-written mark without changing its stamp; report/no_report and the done rule keep their existing ownership.,
 # ]
@@ -554,7 +560,7 @@ def pauses(cores, *, meta=None) -> dict:
 
 # @beacon[
 #   id=program-cards@surface_group,
-#   slice_labels=opc-basic,opc-pane,opc-programs,
+#   slice_labels=opc-basic,opc-pane,opc-programs,opc-cards-reports,
 #   kind=ast,
 #   comment=One action-group projection for Room program status and card obligations; paused needs_you and unjudged stay distinct from forgettable while unknown work never becomes finished.,
 # ]
@@ -581,7 +587,7 @@ def surface_group(status, *, card=None, owed=None, unjudged=False) -> str:
 
 # @beacon[
 #   id=program-cards@group,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-cards-reports,
 #   kind=ast,
 #   comment=The sole five-group rule, reading Program Core's one reading (R8 e of R8L9XH): the lifecycle (engine.meta.rules.lifecycle: the seal's outcome and the card's typed seal request), its pause (pause=, every caller passing meta.program(p).pause, U03 2UPBBM §6.8) and the card's current Result (rules.result_now). A stopped seal is Dan's answer (forgettable unless kept); a pause in force is the group Paused (reason paused since …, with a halted card's question), outranking halt/Owed/Keep/done but never a stopped or completed seal; a completed seal ends the liveness questions (no stuck, no superseded or missing Result read as running), while halt/Owed/Keep still outrank it; otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank a current running Result and unjudged fallbacks; a done card owing nothing whose seal request no seal has fulfilled reads forgettable · done; seal requested (the Manager's act, not Dan's obligation); a current running Result is progress not a stop and keeps the quiet-grace stuck check, and liveness never overrides a current done/halted verdict.,
 # ]
@@ -859,7 +865,7 @@ def _ending(value, what):
 
 # @beacon[
 #   id=program-cards@ProgramCards,
-#   slice_labels=opc-basic,opc-pane,opc-data-map,
+#   slice_labels=opc-basic,opc-pane,opc-data-map,opc-cards-reports,
 #   kind=ast,
 #   comment=One per-program projection over the rebuildable Workflowy cache (program-cards/CORE.json) and the engine's prog_records: every local-only section (stop · waits · milestones · resumed_at/resumed_how) is read and written there through ProgRecords and merged on load/all, so deleting the cache loses none of them, and an unmigrated store fails closed ProgNotMigrated. write/sync hold the WSL lock only around Workflowy read/edit/sync and the stripped cache publish; the local writers take no program flock. A bound Conductor's Room hold is checked before local or Workflowy writes, including a new root's card; preserve strict previous-card reads, verified atomic publication and cache-only healing. Cheap display reads never persist a view; no polling or private liveness verdict.,
 # ]
@@ -1046,7 +1052,7 @@ class ProgramCards:
 
     # @beacon[
     #   id=program-cards@ProgramCards.write,
-    #   slice_labels=opc-basic,opc-pane,
+    #   slice_labels=opc-basic,opc-pane,opc-cards-reports,
     #   kind=ast,
     #   comment=Verify a bound Conductor's Room hold before lock or card writes; then preserve raw part clocks and report metadata under the existing program flock and publish the rebuildable cache with no local-only section (prog_records owns stop, waits, milestones and the resume stamp). Births retain ap_id auto and record_kind card while progress-only healing and quick-done queue removal stay unchanged.,
     # ]

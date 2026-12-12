@@ -1162,6 +1162,12 @@
   // is all summary, cut only at a blank line past SUMMARY_MAX, a length the six-line clamp never shows.
   const BREAK = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/, UNDERLINE = /^ {0,3}-+[ \t]*$/, FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
   const BLOCK_START = /^ {0,3}(?:[-*+][ \t]|\d{1,9}[.)][ \t]|#{1,6}(?:[ \t]|$)|>)/, SUMMARY_MAX = 2000;
+  // @beacon[
+  //   id=opc-pane@noteSummary,
+  //   slice_labels=opc-app-surface,opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=Extract a note opening summary up to the first unfenced Markdown horizontal rule (BREAK) or SUMMARY_MAX for the Rounds and Starred 6-line fold preview.,
+  // ]
   function noteSummary(text) {
     const source = String(text || '').replace(/\r\n?/g, '\n'), lines = source.split('\n');
     let fence = '', words = false, size = 0;

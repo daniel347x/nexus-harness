@@ -194,7 +194,7 @@ class _SessionLost(Exception):
 
 # @beacon[
 #   id=opc-pane@GlimpseClient,
-#   slice_labels=opc-pane,opc-view,
+#   slice_labels=opc-pane,opc-view,opc-app-surface,
 #   kind=ast,
 #   comment=Request-local stdlib MCP client retains serial handshake exact replies replay and socket timeouts; read_refresh_activity independently reads the broker with server-only credentials and conservative response age. No pool background sampler or cross-request status cache.,
 # ]

@@ -142,7 +142,7 @@
     }
   // @beacon[
   //   id=opc-conversation@conversationPresenter,
-  //   slice_labels=opc-conversation,opc-pane,
+  //   slice_labels=opc-conversation,opc-pane,opc-app-surface,
   //   kind=ast,
    //   comment=The one keyed conversation-row painter for the desktop viewer and phone Programs (phone Chat joins at U30): createConversationPresenter takes host, itemActions, replyOpener and rounds and returns mountRow, upsertRow, paintRow and disposeView. Final user Desk messages use the shared compact ruling links; stored words and source Copy stay unchanged. Every head keeps its fixed six-slot rail. While selected, only the held words thinking call preview and focused leaving call wait; facts and controls follow current records. It reads no geometry and moves no focus.,
   // ]
