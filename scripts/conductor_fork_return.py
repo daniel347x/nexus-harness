@@ -266,7 +266,7 @@ def fork_title(*, program: str, n: int, record: dict) -> str:
 #   id=oc-seat@conductor_fork_return_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The return-triggered Conductor fork's one first message, common to every backend (spec [ap:1AJIEE] §6.4 items 1 and 7 around the action's stored packet, sent verbatim; §10.1 supersedes the manual door's separate-account message on the adopted path): identity and source boundary, the packet as stored, then read, judge, write U1's one return page, stop — no separate account, no successor starts or waits, the CONDUCTOR PAGE transport line. Runtime-neutral: the Claude, Antigravity and OpenCode doors, return and adopted manual alike, send the same text.,
+#   comment=The return-triggered Conductor fork's one first message, common to every backend (spec [ap:1AJIEE] §6.4 items 1 and 7 around the action's stored packet, sent verbatim; §10.1 supersedes the manual door's separate-account message on the adopted path): identity and source boundary, the packet as stored, then read, judge, write U1's one return page, register it through oc.sh switchboard fork-register-page, stop — no separate account, no successor starts or waits. Runtime-neutral: the Claude, Antigravity and OpenCode doors, return and adopted manual alike, send the same text.,
 # ]
 def conductor_fork_return_prompt(*, sid: str, base: str, n: int, program: str, record: dict,
                                  runtime: str = "claude") -> str:
@@ -274,8 +274,9 @@ def conductor_fork_return_prompt(*, sid: str, base: str, n: int, program: str, r
     §10.1 supersedes the manual door's separate-account message on the adopted path): identity and source boundary
     (item 1), the action's stored packet exactly as the engine stored it (items 2–6, already assembled), and the one
     work instruction (item 7) — read and judge the return, preserve the authority/DECISION/Ledger duties, write U1's
-    one return page and stop, with the ``CONDUCTOR PAGE`` transport line. ``runtime`` spells nothing here: the
-    instruction names no runtime's tool, so every backend reads the same text (as the manual prompt's ruling R12)."""
+    one return page and stop, registering it with ``oc.sh switchboard fork-register-page`` so the engine reads the
+    page from the action row. ``runtime`` spells nothing here: the instruction names no runtime's tool, so every
+    backend reads the same text (as the manual prompt's ruling R12)."""
     what = ", ".join(record["returns"])
     return (
         f"You are a CONDUCTOR FORK (session {sid}) of {base}, Conductor -{n:03d} of {program}, forked at a worker's "
@@ -292,5 +293,8 @@ def conductor_fork_return_prompt(*, sid: str, base: str, n: int, program: str, r
         "names its form — and stop. Use no separate account, and start or wait on no successor work: short legwork "
         "already within the Conductor's authority remains yours and is collected before you finish. No nested "
         "Conductor fork, no registry rewrite, no map refresh, no self-resume, no direct Manager question.\n\n"
-        "Your final transport line is exactly:\n\nCONDUCTOR PAGE · [ap:PAGE]\n\nwith [ap:PAGE] the page you wrote: "
-        "it points to the page and never repeats its account.")
+        f"Register the return page you wrote before stopping by running:\n\n"
+        f"bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh switchboard "
+        f"fork-register-page --action-id {record['action']} --page \"[ap:PAGE]\" "
+        f"--attempt {record['attempt']} --session {sid}\n\n"
+        f"with [ap:PAGE] the page you wrote: it points to the page and never repeats its account.")

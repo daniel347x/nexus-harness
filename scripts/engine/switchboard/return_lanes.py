@@ -461,7 +461,7 @@ def due_items(store: Store, program: str | None, now: float) -> list[dict]:
         if program is not None and core != _core(program):
             continue
         rows = _switch(store)
-        if rows.get(core or "", (0, 0))[0] or rows.get("*", (0, 0))[0]:
+        if _switch_off(rows, w.get("program")):
             continue
         for key, item in sorted((w.get("scheduled") or {}).items()):
             if item.get("state") != "waiting" or float(item.get("at") or 0) > now:
@@ -482,7 +482,32 @@ def _scheduled_of(store: Store, cid) -> dict | None:
 
 
 def _switch(store: Store) -> dict:
-    return {r["scope"]: (r["off"], r["opted_in"]) for r in store.read("SELECT * FROM sb_switch")}
+    """The switch by canonical scope: ``manager`` for the global row, ``program:[ap:P]`` for each program."""
+    return {_norm_scope(r["scope"]): (r["off"], r["opted_in"]) for r in store.read("SELECT * FROM sb_switch")}
+
+
+def _switch_scope(program) -> str:
+    """The row a program's switch lives on: canonical ``program:[ap:P]``, or ``manager`` for the global row."""
+    core = _core(program)
+    return f"program:[ap:{core}]" if core else "manager"
+
+
+def _norm_scope(raw) -> str:
+    """One stored scope in canonical spelling: ``*``/``manager`` is manager, a program spelling becomes
+    ``program:[ap:P]``, anything else (a pre-P6 bare core row) is kept as it reads."""
+    text = str(raw or "").strip()
+    if text in ("*", "manager"):
+        return "manager"
+    core = _core(text)
+    return f"program:[ap:{core}]" if core else text
+
+
+def _switch_off(rows: dict, program) -> bool:
+    """One program's off, global or its own; a pre-P6 bare-core row still answers for its program."""
+    mine = rows.get(_switch_scope(program))
+    if mine is None:
+        mine = rows.get(_core(program) or "")
+    return bool((mine or (0, 0))[0] or rows.get("manager", (0, 0))[0])
 
 
 def _same_clock_plan(stored: dict, item: dict) -> bool:
@@ -838,7 +863,12 @@ class ReturnLanes:
         if after:                                                               # list
             refs["event_session"] = after
         compiled = compile_then_start(rule, refs=refs)
-        agent = (compiled.get("parsed") or {}).get("agent")
+        parsed = compiled.get("parsed") or {}
+        agent = parsed.get("agent")
+        parent_seat = parsed.get("parent_seat") or None
+        seat_kind = "helper" if (parsed.get("helper") or parent_seat) else "seat"
+        pinned_model = parsed.get("model") or None
+        model_pinned = bool(pinned_model)
         command = [compiled["verb"], *compiled.get("argv")]   # the commitment's command is the whole launcher line
         held = commitments.armed_on(self.store, action["socket"])
         if held is not None:
@@ -852,6 +882,8 @@ class ReturnLanes:
                 code="input_conflict", field=f"then.rules[{rule['id']}].action.socket")
         c = commitments.make(self.store, program=program, socket=action["socket"], watch=None, agent=agent,
                              command=command, made_by=by, rule="return_start", now=now,
+                             seat_kind=seat_kind, parent_seat=parent_seat, model_pinned=model_pinned,
+                             pinned_model=pinned_model,
                              body={"after": after, "author_socket": None, "rule_id": rule["id"]})
         return c["id"]
 
