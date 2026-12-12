@@ -36,7 +36,7 @@ flowchart TB
     subgraph STORE["engine.sqlite3 · module 'relay' (Store.MODULES 12th · OWNERS['relay']='relay' · 16 tables + relay_meta)"]
         RS["relay_series (unit label · worktree/scratch · nullable branch/base/head + credited_head · cancel/ruling/round_mode/plan_*/cast_* · _handle_check prescreen/report/audit recovery · outcome/interim · owner_boot_id) + relay_meta"]
         RP["relay_standing_lines (S1..Sn) · relay_pieces (risk='low' -&gt; route IS NULL | risk='high' -&gt; decide|tests-first|frontier; state incl. 'retired'; _handle_check reopened_check_ap; UPSERT-only refresh)"]
-        RL["relay_legs (canonical handle · role · status · session_id · own_sessions_json · destructive_ruling_findings · git_*/git_acceptance/facts_* · BACK/first_input/stall) · relay_leg_attempts (paired 'imported' CHECK) · relay_unstarted_legs<br/>relay_leg_handups (nullable SHAs) · relay_leg_refs · relay_evaluations (pending/history + git_integrity/receipts_*/facts_* + format-3 locators)"]
+        RL["relay_legs (canonical handle · role · status · session_id · own_sessions_json · destructive_ruling_findings · git_*/git_acceptance/facts_* · BACK/first_input/stall) · relay_leg_attempts (paired 'imported' CHECK) · relay_unstarted_legs<br/>relay_leg_handups (nullable SHAs · authored step_up / doubts / flag_detail) · relay_leg_refs · relay_evaluations (pending/history + git_integrity/receipts_*/facts_* + format-3 locators)"]
         RC["relay_piece_check_phases · relay_piece_checks (phase superset · _handle_check socket/application · action: release|reopen|escalate|not_applied · staged observation_{value,published,error} · ON DELETE RESTRICT)"]
         RA["relay_audits (canonical handle · slot_phase/first_input · verdict: GO|AMEND|NO-GO; conf: high|medium|low) · relay_work_order_items"]
         RT["relay_test_runs · relay_acceptance_recordings (arming|P0|rerecorded) · relay_series_orders (reopen|hand_up|stop|flag + _handle_check check_ap + flag_id/landing_stop/data_json/step_up_json)"]
@@ -72,12 +72,12 @@ flowchart TD
     OWN --> NEXT["prepare_next() · next_seat()<br/>reads relay_pieces (P0 or route=='frontier' -&gt; implementer; low/route NULL -&gt; step-down)"]
     NEXT -->|"all done or cap"| CLOSE["close_series() · build_prescreen()<br/>reads relay_test_runs &amp; relay_evaluations · stages format-3 blind+open JSON (SHA-256)"]
     NEXT -->|"next leg prepared"| RUN["start_with_fallback() / defer_step_up()<br/>records relay_leg_attempts + session_id/own_sessions_json (or archives to relay_unstarted_legs); adopts via first_input_witness"]
-    RUN --> LAND["Leg calls oc.sh relay land -&gt; commits relay_leg_handups + relay_leg_refs"] --> GATE["landing_check(): fixed table C1..C17<br/>(C2 destructive_scan · C10 test_integrity_delta · C14a row_c14a)<br/>commits relay_evaluations, relay_test_runs &amp; credit_landing (advancing credited_head_sha); renders facts one-way"]
+    RUN --> LAND["Leg calls oc.sh relay land -&gt; commits relay_leg_handups + relay_leg_refs<br/>--step-up · --doubts / --doubts-file · --flag-detail / --flag-detail-file<br/>Authored columns, never an evaluation or note fallback"] --> GATE["landing_check(): fixed table C1..C17<br/>(C2 destructive_scan · C10 test_integrity_delta · C14a row_c14a)<br/>commits relay_evaluations, relay_test_runs &amp; credit_landing (advancing credited_head_sha); renders facts one-way"]
     GATE -->|"BACK (1 retry)"| BACK["send_back() / observe_back()"] --> GATE
     GATE -->|"credited"| OWN
     GATE -->|"C14a held + delegation armed"| PC["relay_piece_checks.advance_piece_checks()<br/>updates relay_piece_check_phases + relay_piece_checks; checker calls oc.sh relay piece-check submit<br/>_finish_phase() applies cheap reopens via RelayStore.apply_resume CAS"]
     PC -->|"continued"| OWN
-    PC -->|"escalated / stop"| STOP["Journaled stop in relay_series (Conductor woken)<br/>resumed via oc.sh relay resume (RelayStore.apply_resume CAS)"]
+    PC -->|"escalated / stop"| STOP["Journaled stop in relay_series (Conductor woken)<br/>Working resume via RelayStore.apply_resume CAS<br/>Plan + leg re-entry + explicit reopen clearing commit atomically"]
     CLOSE --> AUDIT["run_audit_pair()<br/>updates relay_audits slots; finder calls oc.sh relay audit finder-complete -&gt;<br/>adjudicator calls oc.sh relay audit verdict (GO|AMEND|NO-GO + relay_work_order_items)"]
     AUDIT --> REP["write_report() · complete_report_links() (STRICTLY ONE-WAY render from SQLite; report_key/artifact recovery)"]
 ```
@@ -106,6 +106,15 @@ flowchart TD
 2. **Prose/YAML parsing as operational authority:** Structured CLI verbs (`land`, `piece-check submit`, `audit finder-complete|verdict`) and `relay_test_runs` replace live YAML/prose/title/runner scrapers.
 3. **Internal enum drift (without invented values):** `relay_audits` adds `NO-GO` and aligns `confidence` to `high|medium|low` while `relay_pieces.route` preserves live `NULL` on `risk = 'low'` (no invented `'cheap'` value).
 4. **Raw `/proc/<pid>/stat` witness:** `process_start` replaced by shared `proc_witness` (`owner_boot_id`).
+
+`relay_leg_handups` owns the three authored columns: `step_up TEXT NULL`,
+`doubts TEXT NOT NULL DEFAULT ''` and `flag_detail TEXT NOT NULL DEFAULT ''`.
+`RelayStore.record_handup` commits them with the submission and refs; the importer
+preserves them, and Room projects them unchanged. `none` becomes SQL NULL for
+`step_up`. Addendum and stronger-seat consumers use these columns directly, with
+no evaluation overlay or note fallback. Working `RelayStore.apply_resume` also
+commits leg re-entry metadata and explicit reopen clearing in its one series CAS;
+clearing markers preserves historical orders, flags, piece state and both heads.
 
 ### Preserved deliberate policies
 1. **Immutable format-3 disk evidence by SHA-256:** Large leg evaluations, pre-screen bundles, and test artifacts stay as immutable canonical JSON files under `SCRATCH/relay/<CORE>/` referenced by path + SHA-256.

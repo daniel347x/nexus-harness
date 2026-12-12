@@ -8,6 +8,7 @@ LOCKED contract: [ap:MBG56M] rev 7 and the T3-P7b micro-contract, with
 - A terminal relay return keeps its deterministic source key end to end: the real series projects through Room to
   one route row (``sb:route_return:-:watch:<id>``), and its held lane-2 notice is one Mail note under
   ``u2:notice:sb:wake:-:return:watch:<id>``; a repeated child run and a rebuilt board add neither row nor note.
+  The joined production U1 helper supplies and persists the return identity without a test substitute.
 """
 from __future__ import annotations
 
@@ -63,20 +64,6 @@ def relay_arm(operation="relay-A"):
 def nobody_home(*args, **kw):
     """Meta's answer with no Conductor bound: lane 2 holds its notice for the successor."""
     return SimpleNamespace(conductor=None, tenures=(), coverage={}, lifecycle={})
-
-
-def relay_evidence(store):
-    """U1's relay stop identity over the same typed projection the lane reads: series, outcome and ended come from
-    the real RelayStore through Room, with only the return-id digest computed here (U1's owner reads its own store)."""
-    def evidence(series, *, program, observed_at=None):
-        state = return_lanes._series_state(series, store=store)
-        if not state.get("outcome") or not state.get("ended"):
-            return None
-        return {"program": program,
-                "return_id": B._digest([program, state["series"], state["ended"], state["outcome"]]),
-                "returned_at": B._utc(state["ended"]), "kind": "relay", "series": series,
-                "completion_basis": "The relay owner's terminal outcome and ended clock"}
-    return evidence
 
 
 def mail_rows(store):
@@ -171,6 +158,10 @@ def test_terminal_relay_return_keeps_one_line_per_stop(tmp_path, monkeypatch):
                             finished_at=ENDED)
         state = return_lanes._series_state(SERIES, store=store)
         assert state["ended"] == B._utc(ENDED) and state["outcome"]["reason"] == "completed"
+        evidence = B.relay_return_evidence(SERIES, program=P)
+        assert evidence["return_id"] == B._digest([P, SERIES, state["ended"], state["outcome"]])
+        assert evidence["returned_at"] == state["ended"]
+        assert evidence["completion_basis"] == "The relay owner's terminal outcome and ended clock"
 
         board = Board(store, mail)
         watch = board.sb.returns.arm(relay_arm(), by=COND, now=T0)["watches"][0]
@@ -185,7 +176,6 @@ def test_terminal_relay_return_keeps_one_line_per_stop(tmp_path, monkeypatch):
         monkeypatch.setattr(return_lanes, "BOARD", lambda s: board.sb)
         monkeypatch.setattr(return_lanes, "NOTE_READER", lambda handle: "")
         monkeypatch.setattr(return_lanes, "POLICY_READER", lambda program: {"conductor_fork": "off"})
-        monkeypatch.setattr(B, "relay_return_evidence", relay_evidence(store))
         monkeypatch.setattr(board.sb.meta, "program", nobody_home)     # nobody home: the line waits in Mail
 
         board.run(row["id"])
@@ -193,7 +183,11 @@ def test_terminal_relay_return_keeps_one_line_per_stop(tmp_path, monkeypatch):
         assert [line["key"] for line in lines] == [line_key]
         assert lines[0]["program"] == P and lines[0]["recipient"] == f"program:{P}"
         assert f"{SERIES} returned" in lines[0]["body"] and "Return id:" in lines[0]["body"]
-        assert board.watch(watch)["episode"]["route_action"] == row["id"]
+        episode = board.watch(watch)["episode"]
+        assert episode["route_action"] == row["id"]
+        assert episode["return_id"] == evidence["return_id"]
+        assert episode["owner_returned_at"] == evidence["returned_at"]
+        assert evidence["return_id"] in lines[0]["body"]
         held = return_actions._view(store.read("SELECT * FROM sb_actions WHERE id=?", (row["id"],))[0])
         assert held["receipt"]["delivery"]["digest_id"] == lines[0]["id"]     # the route names its one line
 
@@ -212,6 +206,7 @@ def test_terminal_relay_return_keeps_one_line_per_stop(tmp_path, monkeypatch):
         report = rebuilt.step(T0 + 100)
         assert report["errors"] == [], report
         assert rebuilt.watch(watch)["episode"]["hold"]["kind"] == "delivery"   # still the one held notice
+        assert rebuilt.watch(watch)["episode"]["return_id"] == evidence["return_id"]
         rebuilt.run(row["id"], now=T0 + 102)  # the same stop after the restart: the same key, the same note
         assert [line["key"] for line in mail_rows(reopened)] == [line_key]
         restarted = return_actions._view(reopened.read("SELECT * FROM sb_actions WHERE id=?", (row["id"],))[0])

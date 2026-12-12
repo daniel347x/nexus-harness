@@ -170,7 +170,16 @@ row reached and any command the pending evaluation is running.
    `--step-up-reason-file W` for anything long or carrying a quote).
    `--step-up` with `--step-up-reason` (or `--step-up-reason-file`) names an undone piece not re-opened.
 
-An admitted working resume installs the refreshed plan and prompt hash. It
+An admitted working resume installs the refreshed plan and prompt hash through
+one `RelayStore.apply_resume` compare-and-set transaction. The same transaction
+commits leg re-entry metadata (including agent position, `resumed_after`, paired
+destructive ruling and the interrupted evaluation to abandon), clears the
+explicit completed-reopen markers and, when requested, clears the delegated
+piece-check phase. Clearing a reopen marker preserves the piece state, historical
+orders, flags and both heads. A caller interrupted before commit leaves none of
+the transition; one interrupted after commit leaves the complete transition for
+its successor. The unfinished-close audit continuation remains a separate path.
+The working resume
 advances a fully evaluated landing, or advances without credit after a BACK
 that failed again or could not be sent. A ruled `destructive` stop runs the
 table again with C2 ruled. A stop with no landing normally needs no ruling;
@@ -295,6 +304,11 @@ The full authoring forms are on the operating pages above.
   `new_facts`, `dead_ends`, `stale`, `confidence`, `doubts`, `done_when_unsure`,
   `departures`, `step_up`, `flag`, `flag_detail` and `submission_attempt`; it is a
   mirror, so a hand-edited fence is never read as the submission.
+  `step_up` is nullable (`none` is stored as SQL NULL); `doubts` and `flag_detail`
+  are authored text columns with empty-string defaults. The addendum and
+  stronger-seat consumers read those columns directly, never an evaluation
+  overlay or a note fallback. The inline and file flags above write the same
+  columns; file text retains its line breaks.
 - **Facts:** one immutable `facts` fence per evaluation, written after the
   ordered checks finish. It records `leg`, `evaluation`, `ledger`, `git`,
   `receipts`, `sessions`, `totals`, `tests`, `last_errors`, `claims`, `attempts`,
