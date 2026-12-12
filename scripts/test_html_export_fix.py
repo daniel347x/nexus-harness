@@ -95,11 +95,18 @@ def test_open_lookup_land_and_http_without_a_unit_manifest(html_world, git_none,
 
 
 @pytest.mark.parametrize("ident", ["RPT001", "3e03f393"])
-def test_apply_never_sweeps_an_unlanded_report_but_keeps_other_artifacts(export_world, ident):
+@pytest.mark.parametrize("unit_kind", ["program", "dock"])
+def test_apply_never_sweeps_an_unlanded_report_but_keeps_other_artifacts(export_world, ident, unit_kind):
     world = export_world
     repo, ex, src = world["repo"], world["ex"], world["src"]
     program(src)
-    first = export(world)
+    if unit_kind == "dock":
+        src.nodes[uid(1)]["name"] = "[ap:EU5RD2] Desk report Dock #wfy-ns #git--nexus"
+
+    def apply():
+        return run(ex.export_unit(E.Unit(unit_kind, uid(1)), reason="Timer export", journal_through=None))
+
+    first = apply()
     assert first.error is None, first.error
     folder = repo.path / first.folder / "artifacts" / ident
     folder.mkdir(parents=True)
@@ -111,7 +118,7 @@ def test_apply_never_sweeps_an_unlanded_report_but_keeps_other_artifacts(export_
     (other / "draft.nexus-tmp").write_text("Not ready")
     (other / "huge.bin").write_bytes(b"x" * (E.L.ARTIFACT_LIMIT + 1))
     src.nodes[uid(3)]["note"] = "A real unit change forces a timer commit."
-    again = export(world)
+    again = apply()
     assert again.error is None and again.commit, again.error
     assert repo.ls_files(folder.relative_to(repo.path).as_posix()) == []
     assert (folder / "index.html").read_text() == "An unfinished report"

@@ -235,9 +235,9 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
     lines = opened(world, human=['[ap:HUMAN1]'])
     quick = 'programs/2026/11/quick/28--PROGAA--a-scratch-program/artifacts/RPT001'
     assert lines == ['🖼️ report [ap:RPT001] · The design · being written',
-                     f"folder   {world['repo'].path / quick}", f"address  {ADDRESS.format('RPT001')}",
-                     f'start    bash {H.stable_entry("scripts/oc_seat.sh", origin=H.__file__)} quick --agent quick-opus55-xhigh --socket "[ap:RPT001]" '
-                     '--program "[ap:PROGAA]" --no-map --row RESEARCH.explain --no-wait',
+                      f"folder   {world['repo'].path / quick}", f"address  {ADDRESS.format('RPT001')}",
+                      f'start    bash {H.stable_entry("scripts/oc_seat.sh", origin=H.__file__)} quick --agent quick-opus55-xhigh --socket "[ap:RPT001]" '
+                      '--kind seat --program "[ap:PROGAA]" --no-map --row RESEARCH.explain --no-wait',
                      f'land     bash {H.stable_entry("scripts/oc.sh", origin=H.__file__)} html land "[ap:RPT001]"']
     tree = world['tree']
     page = tree.nodes[tree.resolve('[ap:RPT001]')]
@@ -277,6 +277,7 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
 def test_report_start_receipt_and_printed_command_reach_the_same_allocator_aware_worker(world, monkeypatch, update):
     import oc_seat
     import oc_seat_posture as posture
+    import oc_view_research
     if update:
         opened(world)
     receipt = {}
@@ -290,6 +291,7 @@ def test_report_start_receipt_and_printed_command_reach_the_same_allocator_aware
     monkeypatch.setattr(posture, 'read_ladders', lambda: (
         {'prose_writers': {'preferred': ['opus55-xhigh', 'neon-xhigh']}}, posture.LADDERS_PAGE))
     monkeypatch.setattr(posture, 'posture_lines', lambda *a, **kw: [])
+    monkeypatch.setattr(oc_view_research, 'company_facing', lambda _p: False)  # not company restricted
     monkeypatch.setattr(oc_seat, 'seal_warning', lambda _p: None)
     monkeypatch.setattr(oc_seat, 'then_start', lambda *a: None)
     monkeypatch.setattr(oc_seat, 'no_doorbell', lambda _sid: 0)
@@ -825,7 +827,9 @@ def test_lead_landing_writes_all_fields_in_the_page_commit_and_is_idempotent(wor
     rel = sidecar.relative_to(repo.path).as_posix()
     assert rel in writes
     assert sorted(repo.git('show', '--format=', '--name-only', 'HEAD').split()) == [
-        rel.replace('lead.json', 'index.html'), rel]
+        'manifest.json', rel.replace('lead.json', 'index.html'), rel]
+    index = json.loads(repo.show('manifest.json'))
+    assert index['artifacts']['RPT001']['repo_dir'] == sidecar.parent.relative_to(repo.path).as_posix()
     assert int(repo.git('rev-list', '--count', 'HEAD')) == before + 1
     assert not any('lead     none:' in line for line in lines)
     snapshot, head, payload = deepcopy(tree.nodes), repo.head(), sidecar.read_bytes()
