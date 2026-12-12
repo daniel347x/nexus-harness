@@ -22,6 +22,7 @@ import usage_db_store  # noqa: E402
 STAMPED = 'cc-11111111-2222-4333-8444-555555555555'   # a Claude worker launched with a stamp
 READ = 'cc-22222222-2222-4333-8444-555555555555'      # an older Claude seat: no stamp, a backfilled read row
 OC_STAMPED = 'ses_stampedopencode01'                  # an OpenCode helper launched with a stamp
+NEON_STAMPED = 'agy-44444444-2222-4333-8444-555555555555'  # a Neon execution launched with a stamp
 NOTHING = 'ses_nothingrecorded01'                      # an OpenCode session nothing records a row for
 LATER = 'cc-33333333-2222-4333-8444-555555555555'     # gains a ledger row after its first lookup
 
@@ -42,6 +43,8 @@ class Sources:
         db.executemany('INSERT INTO sessions VALUES (?, ?)', [
             (STAMPED[3:], json.dumps({'role': 'worker', 'labels': {'kind': 'seat', **stamp('IMPL.primary')}})),
             (READ[3:], json.dumps({'role': 'worker', 'labels': {'kind': 'seat'}}))])
+        db.execute('CREATE TABLE agy_sessions(host_uuid TEXT PRIMARY KEY, labels_json TEXT NOT NULL)')
+        db.execute('INSERT INTO agy_sessions VALUES (?, ?)', (NEON_STAMPED[4:], json.dumps(stamp('IMPL.repair'))))
         db.commit()
         db.close()
         db = sqlite3.connect(self.opencode)
@@ -78,6 +81,11 @@ class LaunchRows(unittest.TestCase):
             STAMPED: {'code': 'IMPL.primary', 'label': 'builds something new', 'source': 'stamp'},
             READ: {'code': 'PROSE.docs', 'label': 'documentation', 'source': 'read'},
             OC_STAMPED: {'code': 'HELPER.quick', 'label': 'helper of a quick worker', 'source': 'stamp'}})
+
+    def test_a_neon_execution_stamp_is_read_from_its_typed_labels(self):
+        found = self.sources.rows().rows([NEON_STAMPED])
+        self.assertEqual(found, {NEON_STAMPED: {'code': 'IMPL.repair', 'label': 'fixes a defect, outside a chain',
+                                                'source': 'stamp'}})
 
     def test_the_session_s_own_stamp_wins_over_the_ledger(self):
         self.sources.ledger_row(STAMPED, 'RESEARCH.measure')

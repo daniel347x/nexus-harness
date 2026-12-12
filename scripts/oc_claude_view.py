@@ -704,19 +704,16 @@ def _agy_msg_has_text(m: dict) -> bool:
 #   id=oc-claude-view@agy_events_to_messages,
 #   slice_labels=opc-basic,opc-claude-seats,opc-manager,
 #   kind=ast,
-#   comment=Shared CLI row projector from host stored events v2 rows to OpenCode-shaped message dicts: folds verified SYSTEM_SDK BEGIN TOOL RESULT DATA frames via agy_delivery_evidence.result_frame, maps USER_EXPLICIT to user, other SYSTEM_SDK and SYSTEM_MESSAGE to synthetic, non-empty PLANNER_RESPONSE (with optional stored usage) to assistant, and GENERIC tool-step carriers to assistant tool parts with optional lazy tool_step hydration (bodyLimit and outputFailure explicit, event_not_retained re-raised) without ever adding, omitting, merging or reordering messages.,
+#   comment=Project the shared on-disk Neon adapter rows into OpenCode messages; fold verified BTRD frames, preserve native turn identities and usage, and hydrate existing tool parts from adapter-provided bodies with explicit combined body limits and output failures, never host events or tool_step IPC.,
 # ]
 def agy_events_to_messages(rows, *, host=None, eid: str | None = None, include_tool_bodies: bool = False,
                            tool_name_filter: str | None = None, agent: str | None = None) -> list[dict]:
-    """Project host `events` v2 rows into OpenCode-shaped message dicts shared by peek, search and boom readers.
+    """Project shared native-file rows into messages for peek, search and boom.
 
     Hydration (`include_tool_bodies` / `tool_name_filter`) only populates `state.input`/`state.content` inside
     existing `GENERIC/MODEL` tool parts and never adds, drops, merges or reorders any message (A4).
     """
-    from claude_headless.agy_delivery_evidence import result_frame
-    from claude_headless.errors import EVENT_NOT_RETAINED
-    import oc_agy
-    from oc_backend import SeatError
+    from adapters.agy_transcript import BODY_LIMIT_MARKER, result_chunk
 
     out: list[dict] = []
     for row in rows or ():
@@ -730,12 +727,13 @@ def agy_events_to_messages(rows, *, host=None, eid: str | None = None, include_t
                     "native_session_id": row.get("native_session_id")}
         if (ntype, nsrc) == ("USER_INPUT", "USER_EXPLICIT"):
             text = row.get("text") if isinstance(row.get("text"), str) else ""
-            out.append({"id": row.get("uuid"), "type": "user", "time": {"created": at},
+            out.append({"id": row.get("uuid"), "type": "synthetic" if row.get("origin") == "synthetic" else "user",
+                        "time": {"created": at},
                         "text": text, "_agy": meta_agy})
             continue
         if (ntype, nsrc) == ("USER_INPUT", "SYSTEM_SDK"):
             text = row.get("text") if isinstance(row.get("text"), str) else ""
-            if result_frame(text, row.get("native_session_id")) is not None:
+            if row.get("result_frame") or result_chunk(text, row.get("native_session_id")) is not None:
                 continue
             out.append({"id": row.get("uuid"), "type": "synthetic", "time": {"created": at},
                         "text": text, "_agy": meta_agy})
@@ -774,7 +772,7 @@ def agy_events_to_messages(rows, *, host=None, eid: str | None = None, include_t
         if (ntype, nsrc) == ("GENERIC", "MODEL"):
             calls = row.get("calls") or []
             parts: list[dict] = []
-            for call in calls:
+            for number, call in enumerate(calls):
                 if not isinstance(call, dict):
                     continue
                 name = call.get("name") or "?"
@@ -788,51 +786,41 @@ def agy_events_to_messages(rows, *, host=None, eid: str | None = None, include_t
                     state["input"] = call["previewData"]
                 if call.get("hookEvidence") is not None:
                     state["hookEvidence"] = call["hookEvidence"]
-                if (include_tool_bodies and host is not None and eid
+                if (include_tool_bodies
                         and (tool_name_filter is None or name == tool_name_filter)):
-                    try:
-                        step_data = oc_agy.tool_step(
-                            host, eid, row.get("native_session_id"),
-                            row.get("step_index"), block=call.get("block", 0),
-                        )
-                    except SeatError as error:
-                        if error.code == EVENT_NOT_RETAINED:
-                            raise
-                        state["content"] = [{"type": "text", "text": f"[tool_step unavailable: {error}]"}]
-                    except (OSError, ValueError) as error:
-                        state["content"] = [{"type": "text", "text": f"[tool_step unavailable: {error}]"}]
+                    bodies = row.get("_tool_bodies") or []
+                    step_data = bodies[number] if number < len(bodies) else None
+                    if not isinstance(step_data, dict):
+                        state["content"] = [{"type": "text", "text": "[tool body unavailable: step not retained]"}]
                     else:
-                        if not isinstance(step_data, dict):
-                            state["content"] = [{"type": "text", "text": "[tool_step unavailable: step not found]"}]
+                        step_call = step_data.get("call") if isinstance(step_data.get("call"), dict) else {}
+                        if "outputBytes" in step_call:
+                            state["outputBytes"] = step_call["outputBytes"]
+                        if "outputSource" in step_call:
+                            state["outputSource"] = step_call["outputSource"]
+                        if step_data.get("bodyLimit"):
+                            marker = BODY_LIMIT_MARKER
+                            if step_data.get("outputFailure"):
+                                marker += f" ({step_data['outputFailure']})"
+                            state["content"] = [{"type": "text", "text": marker}]
                         else:
-                            step_call = step_data.get("call") if isinstance(step_data.get("call"), dict) else {}
-                            if "outputBytes" in step_call:
-                                state["outputBytes"] = step_call["outputBytes"]
-                            if "outputSource" in step_call:
-                                state["outputSource"] = step_call["outputSource"]
-                            if step_data.get("bodyLimit"):
-                                marker = "[body omitted by host 8 MiB tool_step limit]"
-                                if step_data.get("outputFailure"):
-                                    marker += f" ({step_data['outputFailure']})"
-                                state["content"] = [{"type": "text", "text": marker}]
-                            else:
-                                raw_in = step_data.get("input")
-                                if isinstance(raw_in, str):
-                                    try:
-                                        parsed_in = json.loads(raw_in)
-                                    except ValueError:
-                                        parsed_in = raw_in
-                                    state["input"] = parsed_in
-                                elif raw_in is not None:
-                                    state["input"] = raw_in
-                                raw_out = step_data.get("output")
-                                text_out = raw_out if isinstance(raw_out, str) else ("" if raw_out is None else str(raw_out))
-                                if step_data.get("outputFailure"):
-                                    note = f"[outputFailure: {step_data['outputFailure']}]"
-                                    text_out = f"{text_out}\n{note}" if text_out else note
-                                state["content"] = [{"type": "text", "text": text_out}]
-                                if status == "error" and text_out:
-                                    state["error"] = text_out[:2000]
+                            raw_in = step_data.get("input")
+                            if isinstance(raw_in, str):
+                                try:
+                                    parsed_in = json.loads(raw_in)
+                                except ValueError:
+                                    parsed_in = raw_in
+                                state["input"] = parsed_in
+                            elif raw_in is not None:
+                                state["input"] = raw_in
+                            raw_out = step_data.get("output")
+                            text_out = raw_out if isinstance(raw_out, str) else ("" if raw_out is None else str(raw_out))
+                            if step_data.get("outputFailure"):
+                                note = f"[outputFailure: {step_data['outputFailure']}]"
+                                text_out = f"{text_out}\n{note}" if text_out else note
+                            state["content"] = [{"type": "text", "text": text_out}]
+                            if status == "error" and text_out:
+                                state["error"] = text_out[:2000]
                 parts.append({
                     "type": "tool",
                     "id": call.get("nativeCallId") or call.get("id"),
@@ -851,52 +839,36 @@ def agy_events_to_messages(rows, *, host=None, eid: str | None = None, include_t
 
 
 def agy_messages(sid: str, *, host=None, tail: int | None = None, types=None,
-                 need_user_boundary: bool = False, include_tool_bodies: bool = False,
-                 tool_name_filter: str | None = None, agent: str | None = None) -> list[dict]:
-    """One live Antigravity conversation from stored host `events` v2, oldest first.
-
-    When `tail` is None, reads the finite whole snapshot via `oc_agy.events_all`. When `tail` is an int,
-    walks backward via `oc_agy.events_tail_until` until at least `tail` matching projected messages
-    (plus a preceding `user` round boundary when `need_user_boundary` is True) are collected or lo == 0 (A3).
-    Never fabricates `[]` on error: host, order_pending, forgotten and malformed-page errors propagate.
-    """
-    import oc_agy
-    conn = host if host is not None else oc_agy.connect(wait=False)
+                  need_user_boundary: bool = False, include_tool_bodies: bool = False,
+                  tool_name_filter: str | None = None, agent: str | None = None,
+                  record=None, runs_root=None, brain_root=None, host_db_path=None, room=None) -> list[dict]:
+    """One finite disk-backed Neon prefix, optionally a tail with its preceding user boundary."""
+    from adapters import agy_transcript
+    page = agy_transcript.read_session(sid, record=record, runs_root=runs_root, brain_root=brain_root,
+                                        room=room, include_tool_bodies=include_tool_bodies)
+    attribution = agy_transcript.read_synthetic_steps(
+        host_db_path or (record or {}).get("host_db") or agy_transcript.state_root() / "host.sqlite3",
+        page["host_uuid"])
+    for row in page["rows"]:
+        if agy_transcript.synthetic(row, attribution, single_brain=len(page["sources"]) == 1):
+            row["origin"] = "synthetic"
+    msgs = agy_events_to_messages(page["rows"], include_tool_bodies=include_tool_bodies,
+                                 tool_name_filter=tool_name_filter, agent=agent)
     if tail is None:
-        page = oc_agy.events_all(conn, sid)
-        return agy_events_to_messages(
-            page["rows"], host=conn, eid=sid,
-            include_tool_bodies=include_tool_bodies,
-            tool_name_filter=tool_name_filter, agent=agent,
-        )
+        return msgs
     type_set = set(types) if types else None
-    last_projected: list = [None, []]
-
-    def _stop(rows: list[dict]) -> bool:
-        msgs = agy_events_to_messages(rows, include_tool_bodies=False, agent=agent)
-        last_projected[0] = len(rows)
-        last_projected[1] = msgs
-        matching = [m for m in msgs if type_set is None or (m.get("type") or "?") in type_set]
-        if len(matching) < tail:
-            return False
-        if not need_user_boundary:
-            return True
+    count, start = 0, len(msgs)
+    for i in range(len(msgs) - 1, -1, -1):
+        count += type_set is None or (msgs[i].get("type") or "?") in type_set
+        start = i
+        if count >= tail:
+            break
+    if need_user_boundary:
         last_prose = next((i for i in range(len(msgs) - 1, -1, -1)
                            if msgs[i].get("type") == "assistant" and _agy_msg_has_text(msgs[i])), None)
-        if last_prose is None:
-            return False
-        return any(msgs[i].get("type") == "user" for i in range(last_prose))
-
-    page = oc_agy.events_tail_until(conn, sid, _stop)
-    rows = page["rows"]
-    if include_tool_bodies:
-        return agy_events_to_messages(
-            rows, host=conn, eid=sid,
-            include_tool_bodies=True, tool_name_filter=tool_name_filter, agent=agent,
-        )
-    if last_projected[0] == len(rows):
-        return last_projected[1]
-    return agy_events_to_messages(rows, include_tool_bodies=False, agent=agent)
+        if last_prose is not None and not any(m.get("type") == "user" for m in msgs[start:last_prose]):
+            start = next((i for i in range(start - 1, -1, -1) if msgs[i].get("type") == "user"), 0)
+    return msgs[start:]
 
 
 def history_messages(turns):

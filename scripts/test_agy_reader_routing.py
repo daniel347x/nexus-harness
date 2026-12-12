@@ -154,7 +154,7 @@ def test_reader_bound_names_the_stored_reads_and_nothing_else():
         assert reader.reader_bound({'method': 'antigravity', 'params': {'operation': operation}})
     assert reader.reader_bound({'method': 'antigravity', 'params': {'operation': 'context', 'execution_id': 'x'}})
     for operation in ('context', 'launch', 'send', 'close', 'fork', 'resume', 'load', '_hook', '_hook_emitted',
-                      'fork_call', 'export', None, 7, ['state']):
+                      'fork_call', 'export', 'events', 'tool_step', None, 7, ['state']):
         params = {'operation': operation, **({'binding': 'b'} if operation == 'context' else {})}
         assert not reader.reader_bound({'method': 'antigravity', 'params': params}), operation
     for packet in ({'method': 'antigravity', 'params': 'state'}, {'method': 'antigravity'}, {'method': 'health'},
@@ -192,7 +192,7 @@ def _operations(facts):
               {'operation': 'receipt', 'execution_id': eid, 'message_uuid': facts['mid']},
               {'operation': 'resolve', 'prefix': facts['on_socket'][0]['host_uuid'][:8]},
               {'operation': 'context', 'execution_id': eid, 'generation': 1},
-              {'operation': 'inputs', 'execution_id': eid}, {'operation': 'events', 'execution_id': eid},
+               {'operation': 'inputs', 'execution_id': eid},
               {'operation': 'turn_reply', 'execution_id': eid, 'message_uuid': facts['mid']},
               {'operation': 'delivery', 'execution_id': eid}]
     core = [{'operation': 'close', 'execution_id': 'agy-' + str(uuid.uuid4())},
@@ -211,6 +211,7 @@ def _handed(sock):
     return health(sock)['reader']['handed_off']
 
 
+@pytest.mark.exclusive
 def test_each_stored_operation_reaches_the_reader_and_each_mutation_the_core(tmp_path):
     """Through the core's own front door (a Reader without its door) and through the door process: every stored
     operation is handed off; no mutation or native boundary is; the Reader counts its answers under §5.2's keys."""
@@ -625,44 +626,21 @@ def test_a_receipt_read_right_after_an_acknowledged_send_sees_it(tmp_path):
     asyncio.run(scenario())
 
 
-def test_the_range_reads_and_a_two_megabyte_event_row_through_the_reader(tmp_path):
-    """R3's range reads answered on a Reader worker's connection equal the core path's; a 2 MB native event row is
-    answered whole, a page by itself, and an events page stops before 1 MiB with at least one row (§5.8), its
-    ``next_offset`` the caller's continuation."""
-    from test_agy_kept_order import put_native, put_receipt, simple
+def test_typed_input_and_verified_turn_reply_ranges_equal_the_core_path(tmp_path):
+    """Surviving control ranges use one exact read boundary on the Reader and the core."""
+    from test_agy_kept_order import put_receipt, simple
     root = tmp_path / 'state'
     store = Store(root)
     reads = reader._Reads(root, {'root': str(root)})
     try:
         kept = simple(store)
-        for step in range(10, 13):
-            put_native(store, kept, step, 'w' * (600 * 1024))
-        put_native(store, kept, 13, 'z' * MB2)
         mid = put_receipt(store, kept, accepted_at=40.0, consumption_step=6)
         runtime, eid = Runtime(SimpleNamespace(store=store)), kept['execution_id']
-        for params in ({'operation': 'events', 'execution_id': eid},
-                       {'operation': 'events', 'execution_id': eid, 'limit': 200},
-                       {'operation': 'events', 'execution_id': eid, 'offset': 12, 'limit': 1},
-                       {'operation': 'events', 'execution_id': 'agy-' + str(uuid.uuid4())},
-                       {'operation': 'events', 'execution_id': eid, 'limit': 201},
-                       {'operation': 'inputs', 'execution_id': eid},
+        for params in ({'operation': 'inputs', 'execution_id': eid},
                        {'operation': 'inputs', 'execution_id': eid, 'limit': 1},
                        {'operation': 'turn_reply', 'execution_id': eid, 'message_uuid': mid}):
             on_reader = reader.reply_bytes(reads.answer({'method': 'antigravity', 'params': dict(params)}))
             assert on_reader == _core_bytes(runtime, params), params
-        whole = agy_reads.events_page(store.db, eid, 0, 200)['rows']  # R3's page, before the byte rule
-        found, offset = [], 0
-        while True:
-            page = reads.answer({'method': 'antigravity', 'params': {
-                'operation': 'events', 'execution_id': eid, 'offset': offset, 'limit': 200}})['result']
-            size = len(json.dumps({'ok': True, 'result': page}, ensure_ascii=False, separators=(',', ':')).encode())
-            assert page['rows'] and (size < 1024 * 1024 or len(page['rows']) == 1), size
-            found += page['rows']
-            if not page['has_more']:
-                break
-            offset = page['next_offset']
-        assert found == whole and len(found) == 14
-        assert any(MB2 <= len(json.dumps(row)) for row in found)  # the 2 MB row, whole
     finally:
         reads.db.close()
         store.db.close()
@@ -854,7 +832,7 @@ def test_claude_card_rows_carry_their_currency_flat(tmp_path, monkeypatch):
 def test_every_neon_reader_operation_has_an_agy_reads_answer_branch(tmp_path):
     """WorkOrder [ap:B3ZNMJ] point 3 pin: every member of ``reader.NEON_READER_OPERATIONS`` has a working branch in
     ``agy_reads.answer`` (and core dispatch), so no routed operation can raise ``not a stored Antigravity read``."""
-    from test_agy_kept_order import put_native, put_receipt, simple
+    from test_agy_kept_order import put_receipt, simple
     assert reader.NEON_READER_OPERATIONS - {'receipt'} <= set(agy_reads.OPERATIONS)
     root = tmp_path / 'pin-state'
     store = Store(root)
@@ -863,7 +841,6 @@ def test_every_neon_reader_operation_has_an_agy_reads_answer_branch(tmp_path):
         kept = simple(store)
         kept['run_dir'] = str(root / 'native' / kept['host_uuid'])
         store.agy_put('execution', kept['host_uuid'], kept)
-        put_native(store, kept, 10, 'step text')
         mid = put_receipt(store, kept, accepted_at=40.0, consumption_step=6)
         sid, eid = kept['host_uuid'], kept['execution_id']
         store.agy_put('result', sid, {'result_id': 'result-001', 'required': True, 'state': 'delivered',
@@ -886,14 +863,10 @@ def test_every_neon_reader_operation_has_an_agy_reads_answer_branch(tmp_path):
             'changes': {'since': 0},
             'select': {'by': 'execution_id', 'value': eid},
             'inputs': {'execution_id': eid},
-            'events': {'execution_id': eid},
-            'tool_step': {'execution_id': eid, 'native_session_id': kept['native_session_id'],
-                          'step_index': 999999, 'block': 0},
             'turn_reply': {'execution_id': eid, 'message_uuid': mid},
             'receipt': {'execution_id': eid, 'message_uuid': mid},
             'resolve': {'prefix': sid[:8]},
             'delivery': {'execution_id': eid},
-            'export_original': {'execution_id': eid, 'part': 'records'},
         }
         assert set(samples) == set(reader.NEON_READER_OPERATIONS)
         for operation, params in samples.items():
@@ -903,8 +876,7 @@ def test_every_neon_reader_operation_has_an_agy_reads_answer_branch(tmp_path):
             assert on_reader == on_core, (operation, on_reader[:300], on_core[:300])
             decoded = json.loads(on_reader[8:])
             assert decoded.get('error') != 'ValueError: not a stored Antigravity read', operation
-            if operation != 'tool_step':
-                assert decoded['ok'] is True, (operation, decoded)
+            assert decoded['ok'] is True, (operation, decoded)
     finally:
         reads.db.close()
         store.db.close()
@@ -969,8 +941,8 @@ def test_delivery_pages_in_result_id_order_and_enforces_bounds(tmp_path, monkeyp
 
         # Verify SQLite uses the primary key range (no table scan or temp B-tree).
         plan = ' '.join(str(row[-1]) for row in store.db.execute(
-            "EXPLAIN QUERY PLAN SELECT record_key, body FROM agy_records "
-            "WHERE kind='result' AND host_uuid=? AND record_key>? ORDER BY record_key LIMIT ?",
+            "EXPLAIN QUERY PLAN SELECT result_id,body_json FROM agy_delivery "
+            "WHERE host_uuid=? AND result_id>? ORDER BY result_id LIMIT ?",
             (sid, 'result-099', 101)))
         assert 'SEARCH' in plan and 'SCAN' not in plan and 'TEMP B-TREE' not in plan, plan
 

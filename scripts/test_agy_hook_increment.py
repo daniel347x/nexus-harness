@@ -96,26 +96,27 @@ def test_duplicate_detection_decodes_no_historical_hook(tmp_path, monkeypatch, s
 
 
 @pytest.mark.parametrize('adopted', [False, True])
-def test_the_first_hook_indexes_every_generation_once(tmp_path, monkeypatch, adopted):
+def test_the_first_hook_indexes_only_the_open_active_generation_once(tmp_path, monkeypatch, adopted):
     fx = HookFixture(tmp_path, adopted=adopted)
     try:
         raw = fx.raw()
         fx.seed(raw, 'Earlier generation callback', generation=1)
+        assert fx.store.agy_get('hook', fx.sid, 'Earlier generation callback') is None
         fx.seed(raw, 'Current generation callback')
         other = fx.seed(fx.raw(1), 'Another historical callback')
         counts = counted_reads(monkeypatch, fx.store)
         answer = fx.hook(raw)
         assert answer['callback_id'] == 'Current generation callback'
-        assert counts['walk:hook'] == 3
+        assert counts['walk:hook'] == 2
         assert fx.store.agy_get('execution', fx.sid)['hook_index'] == 1
         if fx.native:
             assert fx.native.record['hook_index'] == 1
             fx.native.save()
         for generation, callback, fingerprint in (
-                (1, 'Earlier generation callback', sha(raw.encode())),
                 (2, 'Current generation callback', sha(raw.encode())),
                 (2, other['callback_id'], other['raw_sha256'])):
             assert fx.store.agy_get('hook_sha', fx.sid, f'{generation}:{fingerprint}') == {'callback_id': callback}
+        assert fx.store.agy_get('hook_sha', fx.sid, '1:' + sha(raw.encode())) is None
         counts.clear()
         fx.hook(raw)
         assert counts['walk:hook'] == 0
@@ -143,10 +144,8 @@ def test_a_new_hook_and_its_key_are_visible_in_the_same_commit(tmp_path):
 
         def committed(deferred):
             with sqlite3.connect(f'file:{fx.store.root / "host.sqlite3"}?mode=ro', uri=True) as db:
-                hooks = db.execute("SELECT body FROM agy_records WHERE kind='hook' AND host_uuid=?",
-                                   (fx.sid,)).fetchall()
-                for text, in hooks:
-                    hook = json.loads(text)
+                db.row_factory = sqlite3.Row
+                for hook in agy_reads.records(db, 'hook', fx.sid):
                     index = agy_reads.get(db, 'hook_sha', fx.sid,
                                           f'{hook["generation"]}:{hook["raw_sha256"]}')
                     snapshots.append(index)
@@ -359,8 +358,7 @@ def test_completed_open_call_reads_only_its_native_step_range(tmp_path, monkeypa
         reference = source_at(tmp_path, fx.record, rows)
         fx.native.last_hook_reference = reference
         fx.native.transcript.observe(reference)
-        call = workflowy_call_row('Completed call', native_status='completed', native_step_index=size,
-                                 native_update={'rawOutput': output})
+        call = workflowy_call_row('Completed call', native_status='completed', native_step_index=size)
         fx.store.agy_put('call', fx.sid, call, call['tool_call_id'])
         fx.record['open_calls'] = [call['tool_call_id']]
         fx.native.save()
@@ -372,7 +370,8 @@ def test_completed_open_call_reads_only_its_native_step_range(tmp_path, monkeypa
         fx.runtime.missing_hooks(view, 99)
         assert counts['walk:call'] == 0
         assert counts['walk:native'] == 0
-        assert counts['get:native'] == 2
+        assert counts['get:native'] == 0  # Phase 4b proves the range from the verified file, not native bodies
+        assert counts['get:source'] >= 1
         assert view.record['open_calls'] == []
         assert view.store.agy_get('call', fx.sid, call['tool_call_id'])['native_verified_without_post_hook']
         assert view.store.agy_get('result', fx.sid, expected['result_id']) == expected
@@ -389,14 +388,13 @@ def test_a_shadow_completed_call_sees_the_buffered_native_increment(tmp_path):
         reference = source_at(tmp_path, fx.record, [model_row(0)])
         fx.native.last_hook_reference = reference
         fx.native.transcript.observe(reference)
-        call = workflowy_call_row('Delayed result', native_status='completed', native_step_index=1,
-                                 native_update={'rawOutput': 'Exact delayed Workflowy result.'})
+        call = workflowy_call_row('Delayed result', native_status='completed', native_step_index=1)
         fx.store.agy_put('call', fx.sid, call, call['tool_call_id'])
         fx.record['open_calls'] = [call['tool_call_id']]
         fx.native.save()
         source_at(tmp_path, fx.record, [
             model_row(0), {'step_index': 1, 'status': 'DONE', 'type': 'GENERIC', 'source': 'MODEL',
-                           'content': call['native_update']['rawOutput']}, model_row(2)])
+                           'content': 'Exact delayed Workflowy result.'}, model_row(2)])
         view = view_of(fx, True)
         assert view.transcript.observe(reference)['last_step'] == 2
         fx.runtime.missing_hooks(view, 99)
@@ -489,8 +487,7 @@ def test_reverted_missing_hook_reader_accepts_new_call_and_result_records(tmp_pa
             model_row(0), {'step_index': 1, 'status': 'DONE', 'type': 'GENERIC', 'source': 'MODEL',
                            'content': output}, model_row(2)])
         fx.native.transcript.observe(reference)
-        call = workflowy_call_row('Revert candidate', native_status='completed', native_step_index=1,
-                                 native_update={'rawOutput': output})
+        call = workflowy_call_row('Revert candidate', native_status='completed', native_step_index=1)
         fx.store.agy_put('call', fx.sid, call, call['tool_call_id'])
         fx.record['open_calls'] = [call['tool_call_id']]
         fx.runtime.missing_hooks(fx.native, 99)

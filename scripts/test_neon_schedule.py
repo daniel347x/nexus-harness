@@ -1,6 +1,7 @@
 """P2 [ap:DSXMTG] §4.5, H2.2: deny, effective calls, and one complete per-execution scan."""
 import asyncio
 import copy
+import hashlib
 import json
 from pathlib import Path
 import threading
@@ -119,8 +120,13 @@ def capture(session, generation, rows, *, attached_from=None, attached_step=None
     path = run / f'transcript-{generation}.bin'
     raw = b''.join((json.dumps(row) + '\n').encode() for row in rows)
     path.write_bytes(raw)
+    stat = path.stat()
     source = {'generation': generation, 'offset': len(raw), 'last_step': rows[-1]['step_index'] if rows else -1,
-              'capture_path': str(path)}
+              'capture_path': str(path), 'path': str(path), 'artifact_root': str(run.parent),
+              'prefix_sha256': hashlib.sha256(raw).hexdigest(),
+              'tail_sha256': hashlib.sha256(raw[-65536:]).hexdigest(),
+              'file_identity': [stat.st_dev, stat.st_ino],
+              'pending': False, 'prefix_ok': True, 'reconciled': True}
     if attached_from is not None:
         source.update(attached_from_generation=attached_from, attached_prior_last_step=attached_step)
     session.store.agy_put('source', session.sid, source, generation)
@@ -136,7 +142,7 @@ def test_an_earlier_generation_is_scanned_from_its_retained_transcript(seat, cap
     elif capture_state == 'short':
         path.write_bytes(b'')
     elif capture_state == 'no source':
-        session.store.db.execute("DELETE FROM agy_records WHERE kind='source' AND host_uuid=?", (session.sid,))
+        session.store.db.execute('DELETE FROM agy_sources WHERE host_uuid=?', (session.sid,))
         session.store.db.commit()
     session.record.update(generation=2, generation_history=[{'generation': 1}])
     session.record['schedule_scan'] = {'requests': {}, 'prefix_through': -1,
@@ -231,15 +237,3 @@ def test_the_prefix_parser_runs_off_the_loop(seat, monkeypatch):
     monkeypatch.setattr(antigravity, '_scan_schedule_prefix', measured)
     asyncio.run(runtime.scan_schedule_prefix(session))
     assert threads and threads[0] != threading.get_ident()
-
-
-def test_legacy_normalized_rows_are_not_claimed_as_live_coverage(seat):
-    runtime, session = seat
-    session.store.agy_put('native', session.sid, {
-        'generation': 1, 'status': 'DONE', 'normalized': {
-            'step_index': 0, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'cursor': 'legacy',
-            'content_texts': []}}, 'legacy')
-    reference = {'conversationId': session.record['native_session_id']}
-    runtime.reconcile_owned(session.view(reference))
-    assert session.record['schedule_scan']['live_from'] is None
-    assert card(session)['schedule']['coverage'] == 'unknown'

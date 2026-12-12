@@ -13,7 +13,7 @@ import sys
 import time
 import uuid
 
-from . import agy_reads, host_enums
+from . import agy_control, agy_reads, host_enums
 from .agy_reads import ORDER_BATCH
 from .errors import EVENT_NOT_RETAINED, RAW_UNAVAILABLE, coded, error_code
 from .lexical import parse_record
@@ -22,9 +22,8 @@ from .wire import member_raw
 
 FORGET_TABLES = ('receipts', 'controls', 'recoveries', 'results', 'stream_ends',
                  'workflowy_invocations', 'background_task_inputs', 'escalations')
-# An agy- forget's rows (P4 rev 2.7 §6.1 N1.2), by host_uuid: every agy_records row but the execution row (the
-# tombstone stays), and every agy_events row. The Claude forget's FORGET_TABLES never name them.
-NEON_FORGET_TABLES = ('agy_records', 'agy_events')
+# Neon forget preserves the typed session tombstone and versions, not control evidence or byte indexes.
+NEON_FORGET_TABLES = ('agy_sends', 'agy_sources', 'agy_delivery', 'agy_live', 'agy_events', 'agy_event_order')
 # N2 piece 2 (P4 rev 2.7 §12): observations sit under sid='' and name their owner session; a forget deletes them by
 # owner ('cc-' + sid, as observations.py stores it) through this partial expression index. The json_valid guard keeps
 # a body another writer stored unreadable insertable (the agenda reads such a row as owing nothing), where a bare
@@ -183,7 +182,7 @@ def private_dir(path):
     return path
 
 
-AGY_KINDS = ('execution', 'receipt', 'control', 'hook', 'hook_sha', 'call', 'result', 'batch', 'source', 'native')
+AGY_KINDS = agy_control.KINDS
 
 
 def agy_execution_facts(record):
@@ -193,23 +192,27 @@ def agy_execution_facts(record):
 
 
 def agy_order_facts(entry):
-    """A native row's kept-order facts, as ``agy_event_order`` keeps them: (generation, native_session_id,
-    step_index, cursor); None for a body without them, which has no place in a conversation (the kept order skips
-    it, as ``agy_reads.native_facts`` does)."""
+    """Native identity and byte-range metadata for the body-free kept-order index."""
     normalized = entry.get('normalized') if isinstance(entry, dict) else None
     facts = (entry.get('generation'), entry.get('native_session_id'),
              *((normalized.get('step_index'), normalized.get('cursor')) if isinstance(normalized, dict) else (None, None))) \
         if isinstance(entry, dict) else (None,) * 4
-    return facts if agy_reads.orderable(*facts) else None
+    if not agy_reads.orderable(*facts):
+        return None
+    start, end = entry.get('offset'), entry.get('end')
+    if type(start) is not int or type(end) is not int:
+        parts = facts[3].split(':')
+        try:
+            start, end = int(parts[1]), int(parts[2])
+        except (IndexError, ValueError):
+            start, end = 0, 0
+    return (*facts, start, end, normalized.get('type'), normalized.get('source'), entry.get('status'))
 
 
 def agy_record_facts(kind, key, body):
-    """The facts a Neon write indexes beside its body, taken where the body is still decoded (``agy_put``, or the
-    observer's worker): an execution record's launch facts, a native row's order facts, else None."""
+    """An execution's indexed launch identity; native byte facts have their own body-free append seam."""
     if kind == 'execution' and str(key) == '':
         return agy_execution_facts(body)
-    if kind == 'native':
-        return agy_order_facts(body)
     return None
 
 
@@ -254,7 +257,7 @@ def private_file(path, data):
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Own the control-only Claude WAL store with typed facts, compact billing witnesses and active task inputs; drop retired v1 conversation payloads directly while preserving Neon data and group-sync publication.,
+#   comment=Own the shared control-only WAL store and group-sync funnel: Claude typed facts, compact billing witnesses and active task inputs, plus five typed Neon control tables with exact Send rehydration, direct write-on-change versions and a body-free byte index. Drop dead v1 payloads directly after the verified surviving Neon control transfer.,
 # ]
 class Store:
     # Stand-in read stores share the same control durability defaults; __init__ sets the same values.
@@ -286,10 +289,6 @@ class Store:
         # the WAL file to this size, so a log that grew (a VACUUM, a device stall) gives its disk back.
         self.db.execute(f'PRAGMA journal_size_limit={HOST_WAL_LIMIT}')
         self.db.execute('PRAGMA synchronous=FULL')
-        startup_index = self.db.execute(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND name='agy_records_by_startup'").fetchone()
-        if startup_index is not None and 'setup_failed' not in startup_index[0]:
-            self.db.execute('DROP INDEX agy_records_by_startup')
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS sessions(sid TEXT PRIMARY KEY, record TEXT NOT NULL,
@@ -338,25 +337,6 @@ class Store:
           PRIMARY KEY(sid, generation, stream));
         -- Antigravity uses this same connection and commit funnel, never Claude's
         -- sessions, Catalog hooks, rows, account walks or effects receipts.
-        CREATE TABLE IF NOT EXISTS agy_records(
-          kind TEXT NOT NULL, host_uuid TEXT NOT NULL, record_key TEXT NOT NULL,
-          body TEXT NOT NULL, PRIMARY KEY(kind,host_uuid,record_key));
-        CREATE INDEX IF NOT EXISTS agy_records_by_owner ON agy_records(host_uuid,kind);
-        CREATE INDEX IF NOT EXISTS agy_records_by_role
-          ON agy_records(json_extract(body,'$.role'),host_uuid)
-          WHERE kind='execution' AND record_key='';
-        CREATE INDEX IF NOT EXISTS agy_records_by_startup
-          ON agy_records(host_uuid)
-          WHERE kind='execution' AND record_key=''
-          AND json_extract(body,'$.forgotten') IS NULL
-          AND (
-            COALESCE(json_extract(body,'$.owner'),'') != 'gone'
-            OR COALESCE(json_extract(body,'$.state'),'') IN ('closing','setup_failed','setup failed')
-            OR COALESCE(json_extract(body,'$.close.state'),'') = 'closing'
-            OR COALESCE(json_extract(body,'$.close_pending'),'') != ''
-            OR (json_type(body,'$.start_failure') = 'object'
-                AND COALESCE(json_extract(body,'$.start_failure.closed'),0) = 0)
-          );
         CREATE TABLE IF NOT EXISTS agy_events(
           seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
           generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL,
@@ -375,24 +355,16 @@ class Store:
         CREATE TABLE IF NOT EXISTS agy_cards(host_uuid TEXT PRIMARY KEY, version INTEGER NOT NULL, body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS agy_backfill(host_uuid TEXT PRIMARY KEY, card INTEGER NOT NULL,
           ordered INTEGER NOT NULL, order_epoch INTEGER NOT NULL DEFAULT 0, building_epoch INTEGER, schedule TEXT);
-        -- The kept order (§6 R3): each execution's conversation rows in the pin's order, under order epochs; reads
-        -- use agy_backfill.order_epoch (0: none yet). cursor holds the native cursor text, the pin's sort key.
+        -- Body-free native byte ranges. Epoch and conversation retain the existing atomic rebuild protocol.
         CREATE TABLE IF NOT EXISTS agy_event_order(
           host_uuid TEXT NOT NULL, epoch INTEGER NOT NULL, ord INTEGER NOT NULL, conversation INTEGER NOT NULL,
           native_session_id TEXT NOT NULL, step_index INTEGER NOT NULL, generation INTEGER NOT NULL,
-          cursor INTEGER NOT NULL, record_key TEXT NOT NULL,
+          offset INTEGER NOT NULL, end INTEGER NOT NULL, type TEXT, source TEXT, status TEXT,
           PRIMARY KEY(host_uuid, epoch, ord), UNIQUE(host_uuid, epoch, native_session_id, step_index));
-        CREATE INDEX IF NOT EXISTS agy_receipts_by_acceptance
-          ON agy_records(host_uuid, COALESCE(json_extract(body,'$.accepted_at'),0), record_key)
-          WHERE kind='receipt';
         INSERT OR IGNORE INTO agy_meta VALUES ('version','0');
         INSERT OR IGNORE INTO agy_meta VALUES ('derived_version','0');
         ''')
-        self.agy_records_version_schema()
-        self.agy_forgotten_schema()
         self.observations_owner_index()
-        self.seed_agy_versions()
-        self.mark_underived_agy()
         self.db.execute('INSERT OR IGNORE INTO meta VALUES (?,?)', ('identity', uuid.uuid4().hex))
         self.db.commit()
         self.identity = self.db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
@@ -445,6 +417,12 @@ class Store:
         # (the host's, once the Catalog serves), and then nothing in production fills it again.
         self.inventory = None
         self.unreadable_sessions = {}  # in-memory inventory only; exact lookups never substitute a record
+        self.agy_control_schema()
+        self.agy_forgotten_schema()
+        self.seed_agy_versions()
+        self.agy_order_schema()
+        self.mark_underived_agy()
+        self.db.commit()
         self.phase1_control_schema()
         self.phase2_columns()
         self.older_writer = False
@@ -926,7 +904,7 @@ class Store:
     #   id=opc@Store.forget_batch,
     #   slice_labels=opc-basic,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Delete a bounded exact-owner batch from surviving control tables, owned observations or the independent Neon tables; adaptive timing and deferred Neon publication remain unchanged.,
+    #   comment=Delete exact owner rows in indexed 64-rowid steps within existing row and time budgets, including typed Neon control evidence with direct records_version accounting; preserve session tombstones and indexed forgotten-session observation cleanup.,
     # ]
     def forget_batch(self, table, sid, limit=2000):
         """One committed deletion slice; the caller yields before asking for another.
@@ -941,15 +919,12 @@ class Store:
         empty-sid diagnostics even when deleting a single selected rowid.
 
         ``sid`` names the owner in each table's own terms: a Claude native sid for ``FORGET_TABLES``; an Antigravity
-        host_uuid for ``NEON_FORGET_TABLES`` (``agy_records`` keeps the execution row, the tombstone; its indexes are
-        ``agy_records_by_owner`` and ``agy_events_by_owner``); the owner's execution id (``'cc-' + sid``) for
+        host_uuid for ``NEON_FORGET_TABLES`` (the session tombstone and version stay); the owner's execution id (``'cc-' + sid``) for
         ``observations``, read through ``observations_by_owner`` (P4 rev 2.7 §12 piece 2).
         """
         if table in FORGET_TABLES:
             where = 'sid=?'
-        elif table == 'agy_records':
-            where = "host_uuid=? AND NOT (kind='execution' AND record_key='')"
-        elif table == 'agy_events':
+        elif table in NEON_FORGET_TABLES:
             where = 'host_uuid=?'
         elif table == 'observations' and self.observations_indexed:
             where = f"sid='' AND {OBSERVATION_OWNER}=?"
@@ -969,6 +944,9 @@ class Store:
                 deleted += changed
                 if changed < step or time.monotonic() - started >= .002:
                     break
+            if deleted and table in ('agy_sends', 'agy_sources', 'agy_delivery', 'agy_live'):
+                self.db.execute('UPDATE agy_versions SET records_version=records_version+? WHERE host_uuid=?',
+                                (deleted, sid))
         return deleted, (time.monotonic() - started) * 1000
 
     def get(self, table, sid, key=None):
@@ -996,42 +974,138 @@ class Store:
     #   id=opc@Store.seed_agy_versions,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Seed indexed native versions once for pre-feed executions without rewriting their records or Claude tables; historical last-write times stay unknown until an execution is actually written.,
+    #   comment=Seed indexed Neon versions once from typed session launch columns without rewriting control rows or Claude tables; historical last-write times remain unknown until an execution is actually written.,
     # ]
     def seed_agy_versions(self):
         """Index pre-feed executions once; their historical last-write time is unknown, not now."""
         if self.db.execute("SELECT 1 FROM agy_meta WHERE key='seeded'").fetchone():
             return
         from .catalog.rules import socket_core
-        version = self.agy_version()
-        for sid, text in self.db.execute(
-                "SELECT host_uuid, body FROM agy_records WHERE kind='execution' AND record_key='' ORDER BY host_uuid"):
-            record = json.loads(text)
+        version = max(self.agy_version(), self.db.execute(
+            'SELECT COALESCE(MAX(version),0) FROM agy_versions').fetchone()[0])
+        for sid, program, socket, parent in self.db.execute(
+                'SELECT host_uuid,program,socket,parent FROM agy_sessions AS s '
+                'WHERE NOT EXISTS (SELECT 1 FROM agy_versions AS v WHERE v.host_uuid=s.host_uuid) ORDER BY host_uuid'):
             version += 1
             self.db.execute('INSERT INTO agy_versions(host_uuid,version,updated_at,program,socket,parent) '
                             'VALUES (?,?,?,?,?,?)',
-                            (sid, version, None, record.get('program'), socket_core(record.get('socket')),
-                             record.get('parent')))
+                             (sid, version, None, program, socket_core(socket), parent))
         self.db.execute("UPDATE agy_meta SET value=? WHERE key='version'", (str(version),))
         self.db.execute("INSERT INTO agy_meta VALUES ('seeded','1')")
 
-    def agy_records_version_schema(self):
-        """``agy_versions.records_version`` and the three triggers that move it ([ap:NQ6Z23] §5.4): every insert,
-        update or delete of an execution's ``agy_records`` advances it, whatever code path wrote, and nothing else
-        does (a card publication writes no record). The observer's frame guard reads it (§5.6). Additive: an older
-        store gains the column with 0; an older writer's statements fire the triggers too."""
-        columns = {row[1] for row in self.db.execute('PRAGMA table_info(agy_versions)')}
-        if 'records_version' not in columns:
-            self.db.execute('ALTER TABLE agy_versions ADD COLUMN records_version INTEGER NOT NULL DEFAULT 0')
-        self.db.executescript('''
-        CREATE TRIGGER IF NOT EXISTS agy_records_version_insert AFTER INSERT ON agy_records BEGIN
-          UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid=NEW.host_uuid; END;
-        CREATE TRIGGER IF NOT EXISTS agy_records_version_update AFTER UPDATE ON agy_records BEGIN
-          UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid IN (NEW.host_uuid, OLD.host_uuid);
-        END;
-        CREATE TRIGGER IF NOT EXISTS agy_records_version_delete AFTER DELETE ON agy_records BEGIN
-          UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid=OLD.host_uuid; END;
-        ''')
+    # @beacon[
+    #   id=opc-neon-host@Store.agy_control_schema,
+    #   slice_labels=opc-host-store,opc-neon-host,
+    #   kind=ast,
+    #   comment=In one explicit Store.batch transaction create five typed Neon control tables, transfer only surviving control rows with canonical states and exact Send packing, verify each kind count, remove legacy version triggers and directly drop agy_records; dead native bodies are never decoded or migrated.,
+    # ]
+    def agy_control_schema(self):
+        """The direct v1 cutover is all-or-nothing, including DDL and count verification."""
+        legacy = self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agy_records'").fetchone() is not None
+        with self.batch(defer_sync=True):
+            self.db.execute('BEGIN')
+            self.db.execute(f'''CREATE TABLE IF NOT EXISTS agy_sessions(
+                host_uuid TEXT PRIMARY KEY, execution_id TEXT NOT NULL, native_session_id TEXT,
+                native_tier_name TEXT, role TEXT,
+                state TEXT NOT NULL CHECK(state IN {host_enums.sql_in(host_enums.AGY_EXECUTION_STATES)}),
+                owner TEXT, model TEXT, effort TEXT, agent TEXT, program TEXT, socket TEXT, parent TEXT,
+                run_dir TEXT, forgotten INTEGER NOT NULL DEFAULT 0 CHECK(forgotten IN (0,1)),
+                first_launched_at REAL, labels_json TEXT NOT NULL DEFAULT '{{}}' CHECK(json_valid(labels_json)),
+                body_json TEXT NOT NULL CHECK(json_valid(body_json)))''')
+            self.db.execute('''CREATE TABLE IF NOT EXISTS agy_sends(
+                host_uuid TEXT NOT NULL, message_uuid TEXT NOT NULL, generation INTEGER NOT NULL,
+                accepted_at REAL NOT NULL, status TEXT NOT NULL,
+                write_intent INTEGER NOT NULL DEFAULT 0 CHECK(write_intent IN (0,1)),
+                original TEXT NOT NULL, submitted TEXT NULL, body_sha256 TEXT NOT NULL,
+                stamp_sender_kind TEXT, consumption_step INTEGER,
+                consumed INTEGER NOT NULL DEFAULT 0 CHECK(consumed IN (0,1)),
+                completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0,1)),
+                body_json TEXT NOT NULL CHECK(json_valid(body_json)), PRIMARY KEY(host_uuid,message_uuid))''')
+            self.db.execute('''CREATE TABLE IF NOT EXISTS agy_sources(
+                host_uuid TEXT NOT NULL, generation INTEGER NOT NULL, native_session_id TEXT,
+                path TEXT, artifact_root TEXT, offset INTEGER NOT NULL DEFAULT 0,
+                prefix_sha256 TEXT, tail_sha256 TEXT, last_step INTEGER, file_identity TEXT,
+                pending INTEGER NOT NULL DEFAULT 0, prefix_ok INTEGER NOT NULL DEFAULT 1,
+                reconciled INTEGER NOT NULL DEFAULT 0, continuity_lost INTEGER NOT NULL DEFAULT 0,
+                reason TEXT, attached_prior_offset INTEGER, attached_prior_last_step INTEGER,
+                last_model_invocation_json TEXT NULL
+                    CHECK(last_model_invocation_json IS NULL OR json_valid(last_model_invocation_json)),
+                body_json TEXT NOT NULL CHECK(json_valid(body_json)), PRIMARY KEY(host_uuid,generation))''')
+            self.db.execute('''CREATE TABLE IF NOT EXISTS agy_delivery(
+                host_uuid TEXT NOT NULL, result_id TEXT NOT NULL, generation INTEGER NOT NULL,
+                native_session_id TEXT, step_index INTEGER, tool_call_id TEXT, route TEXT, state TEXT,
+                completion_cursor TEXT, artifact_path TEXT, source_bytes INTEGER, source_sha256 TEXT,
+                observation_pending INTEGER NOT NULL DEFAULT 0,
+                body_json TEXT NOT NULL CHECK(json_valid(body_json)), PRIMARY KEY(host_uuid,result_id))''')
+            self.db.execute('''CREATE TABLE IF NOT EXISTS agy_live(
+                host_uuid TEXT NOT NULL, generation INTEGER NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('control','hook','hook_sha','batch','call')),
+                record_key TEXT NOT NULL, body_json TEXT NOT NULL CHECK(json_valid(body_json)),
+                PRIMARY KEY(host_uuid,generation,kind,record_key))''')
+            for sql in (
+                'CREATE INDEX IF NOT EXISTS agy_sessions_by_role ON agy_sessions(role,host_uuid)',
+                "CREATE INDEX IF NOT EXISTS agy_sessions_by_startup ON agy_sessions(host_uuid) "
+                "WHERE forgotten=0 AND (COALESCE(owner,'')!='gone' OR state IN ('closing','setup_failed'))",
+                'CREATE INDEX IF NOT EXISTS agy_receipts_by_acceptance '
+                'ON agy_sends(host_uuid,accepted_at,message_uuid)',
+            ):
+                self.db.execute(sql)
+            columns = {row[1] for row in self.db.execute('PRAGMA table_info(agy_versions)')}
+            if 'records_version' not in columns:
+                self.db.execute('ALTER TABLE agy_versions ADD COLUMN records_version INTEGER NOT NULL DEFAULT 0')
+            if legacy:
+                expected = {kind: 0 for kind in AGY_KINDS}
+                # Never SELECT or decode native rows. Control generations are admitted by the session owner.
+                sessions = {}
+                for sid, key, raw in self.db.execute(
+                        "SELECT host_uuid,record_key,body FROM agy_records WHERE kind='execution' AND record_key=''"):
+                    body = json.loads(raw)
+                    sessions[sid] = body
+                    self._agy_insert(agy_control.encode('execution', sid, key, body))
+                    expected['execution'] += 1
+                for kind in AGY_KINDS:
+                    if kind == 'execution':
+                        continue
+                    for sid, key, raw in self.db.execute(
+                            'SELECT host_uuid,record_key,body FROM agy_records WHERE kind=?', (kind,)):
+                        body = json.loads(raw)
+                        session = sessions.get(sid, {})
+                        if kind in agy_control.LIVE_KINDS and sid not in sessions:
+                            continue
+                        item = agy_control.encode(kind, sid, key, body, generation=session.get('generation'))
+                        if kind in agy_control.LIVE_KINDS and not self._agy_live_current(session, item.cols['generation']):
+                            continue
+                        self._agy_insert(item)
+                        expected[kind] += 1
+                self._agy_verify_transfer(expected)
+                for suffix in ('insert', 'update', 'delete'):
+                    self.db.execute(f'DROP TRIGGER IF EXISTS agy_records_version_{suffix}')
+                self.db.execute('DROP TABLE agy_records')
+
+    def _agy_verify_transfer(self, expected):
+        """Verify each surviving source kind against its destination in the same transfer transaction."""
+        for kind, count in expected.items():
+            table = agy_control.TABLES[kind]
+            where, args = (' WHERE kind=?', (kind,)) if kind in agy_control.LIVE_KINDS else ('', ())
+            actual = self.db.execute(f'SELECT COUNT(*) FROM {table}{where}', args).fetchone()[0]
+            if actual != count:
+                raise ValueError(f'Neon control transfer count mismatch for {kind}: source {count}, target {actual}')
+
+    @staticmethod
+    def _agy_live_current(session, generation):
+        """Only the open active generation retains callback and call bindings."""
+        return (not session.get('forgotten') and session.get('owner') != 'gone'
+                and session.get('state') not in ('closed', 'ended', 'exited')
+                and generation == (session.get('generation') or generation))
+
+    def _agy_insert(self, item):
+        """One prepared typed row; callers own the transaction and version accounting."""
+        columns = agy_control.COLUMNS[item.kind]
+        table = agy_control.TABLES[item.kind]
+        self.db.execute(f"INSERT OR REPLACE INTO {table} ({','.join(columns)}) "
+                        f"VALUES ({','.join('?' for _ in columns)})",
+                        [item.cols[column] for column in columns])
 
     def agy_forgotten_schema(self):
         """``agy_backfill.forgotten`` (P4 rev 2.7 §6.1 N1.2; P1 §5.4 and §5.7 by seam 7): an additive column, 1 for an
@@ -1040,6 +1114,66 @@ class Store:
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(agy_backfill)')}
         if 'forgotten' not in columns:
             self.db.execute('ALTER TABLE agy_backfill ADD COLUMN forgotten INTEGER NOT NULL DEFAULT 0')
+
+    # @beacon[
+    #   id=opc@Store.agy_order_schema,
+    #   slice_labels=opc-host-store,opc-neon-host,
+    #   kind=ast,
+    #   comment=Replace legacy order keys with byte ranges and seed missing invocation scalars from typed agy_sources and verified files once at startup; never query the dropped body table and retain epoch and identity uniqueness for atomic rebuilds.,
+    # ]
+    def agy_order_schema(self):
+        """Admit the byte index and verified scalar cache before runtime readers start."""
+        columns = {row[1] for row in self.db.execute('PRAGMA table_info(agy_event_order)')}
+        if 'offset' not in columns:
+            self.db.execute('ALTER TABLE agy_event_order RENAME TO agy_event_order_v1')
+            self.db.execute('''CREATE TABLE agy_event_order(
+                host_uuid TEXT NOT NULL, epoch INTEGER NOT NULL, ord INTEGER NOT NULL, conversation INTEGER NOT NULL,
+                native_session_id TEXT NOT NULL, step_index INTEGER NOT NULL, generation INTEGER NOT NULL,
+                offset INTEGER NOT NULL, end INTEGER NOT NULL, type TEXT, source TEXT, status TEXT,
+                PRIMARY KEY(host_uuid,epoch,ord), UNIQUE(host_uuid,epoch,native_session_id,step_index))''')
+            for row in self.db.execute(
+                    'SELECT host_uuid,epoch,ord,conversation,native_session_id,step_index,generation,cursor '
+                    'FROM agy_event_order_v1'):
+                try:
+                    parts = str(row[7]).split(':')
+                    start, end = int(parts[1]), int(parts[2])
+                except (IndexError, ValueError):
+                    start, end = 0, 0
+                self.db.execute('INSERT INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                                (*row[:7], start, end, None, None, None))
+            self.db.execute('DROP TABLE agy_event_order_v1')
+        if self.db.execute("SELECT 1 FROM agy_meta WHERE key='byte_order'").fetchone():
+            return
+        from . import agy_context
+        # These are surviving source/control rows, not the dead native body inventory.
+        sources = self.db.execute(
+            f"SELECT {','.join(agy_control.COLUMNS['source'])} FROM agy_sources").fetchall()
+        for typed in sources:
+            sid, generation = typed['host_uuid'], typed['generation']
+            source = agy_control.decode('source', typed)
+            if type(generation) is not int or not source.get('path') or not source.get('native_session_id'):
+                continue
+            record = self.agy_get('execution', sid) or {}
+            record = {**record, 'host_uuid': sid, 'generation': generation,
+                      'native_session_id': source['native_session_id']}
+            entries = agy_context.native_entries_range(self, record, include_prior_generations=True)
+            latest = None
+            for entry in entries:
+                row = entry['normalized']
+                self.db.execute(
+                    'UPDATE agy_event_order SET offset=?,end=?,type=?,source=?,status=? '
+                    'WHERE host_uuid=? AND generation=? AND native_session_id=? AND step_index=?',
+                    (entry['offset'], entry['end'], row['type'], row['source'], entry['status'],
+                     sid, entry['generation'], entry['native_session_id'], row['step_index']))
+                if (entry['generation'] == generation and row['type'] == 'PLANNER_RESPONSE'
+                        and row['source'] == 'MODEL' and entry['status'] == 'DONE'):
+                    latest = entry
+            if latest is not None and source.get('last_model_invocation_json') is None:
+                source['last_model_invocation_json'] = agy_context.invocation_scalar(latest)
+                self._agy_insert(agy_control.encode('source', sid, generation, source))
+                self.db.execute('UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid=?', (sid,))
+                self.db.execute('UPDATE agy_backfill SET card=0 WHERE host_uuid=?', (sid,))
+        self.db.execute("INSERT INTO agy_meta VALUES ('byte_order','1')")
 
     def observations_owner_index(self):
         """N2 piece 2 (P4 rev 2.7 §12): ``observations_by_owner``, a partial expression index on the owner session of
@@ -1079,34 +1213,48 @@ class Store:
     #   id=opc@Store.agy_put,
     #   slice_labels=opc-claude-seats,opc-host-store,opc-neon-host,opc-data-map,
     #   kind=ast,
-    #   comment=One v1 Neon body through the per-frame write-on-change funnel: no commit for equal text, one host version and card mark for changed text, existing launch/order facts and records_version triggers preserved; wake only after the outer deferred transaction commits.,
+    #   comment=Pack one surviving Neon control row through the typed write-on-change funnel; equal values make no commit, changed values share one host version and card mark, and closed generations immediately lose their live bindings with direct records_version accounting.,
     # ]
     def agy_put(self, kind, host_uuid, body, key=''):
-        """Write one v1 body through the same no-op-aware batch funnel as observer frames."""
+        """Write one typed control dictionary through the observer's no-op-aware batch funnel."""
         if kind not in AGY_KINDS:
             raise ValueError('unsupported Antigravity record kind')
         key = str(key)
-        return self._agy_write_batch([host_enums.AgyEncodedPut(
-            kind, host_uuid, key, json.dumps(body, ensure_ascii=False), agy_record_facts(kind, key, body))])
+        session = body if kind == 'execution' else self.agy_get('execution', host_uuid) or {}
+        return self.agy_put_encoded([agy_control.encode(kind, host_uuid, key, body,
+                                                       generation=session.get('generation'))])
 
     # @beacon[
     #   id=opc@Store.agy_put_encoded,
     #   slice_labels=opc-host-store,opc-neon-host,
     #   kind=ast,
-    #   comment=Accept typed or legacy five-field observer puts, compare text including intra-frame rewrites before opening a batch, and write changed v1 bodies in one deferred transaction with one +K version bump and one metadata/card update per changed host; an equal frame makes no commit or wake.,
+    #   comment=Apply prepared typed control puts in one deferred transaction after canonical no-op preflight; preserve intra-frame rewrites, one +K feed bump and one card update per changed host, and bump records_version directly per changed row without triggers or native-body writes.,
     # ]
-    def agy_put_encoded(self, puts):
-        """One frame of AgyEncodedPut or legacy five-tuples; return its changed-put count."""
-        return self._agy_write_batch(puts)
+    def agy_put_encoded(self, puts, *, order=()):
+        """One prepared frame, with direct version accounting and no commit for an unchanged frame."""
+        return self._agy_write_batch(puts, order=order)
 
-    def _agy_write_batch(self, items):
-        """Preflight text changes, retaining A→B→A order; no body decoding or v2 columns."""
+    def _agy_write_batch(self, items, *, order=()):
+        """Preflight typed changes, retaining A→B→A order and the WO-4 zero-commit no-op."""
         current, effective, hosts = {}, [], {}
+        sessions = {}
         for item in items:
             item = item if isinstance(item, host_enums.AgyEncodedPut) else host_enums.AgyEncodedPut(*item)
             if item.kind not in AGY_KINDS:
                 raise ValueError('unsupported Antigravity record kind')
-            item = host_enums.AgyEncodedPut(item.kind, item.host_uuid, str(item.key), item.text, item.facts)
+            if item.cols is None:
+                if item.host_uuid not in sessions:
+                    sessions[item.host_uuid] = self.agy_get('execution', item.host_uuid) or {}
+                item = agy_control.encode(item.kind, item.host_uuid, item.key, json.loads(item.text),
+                                          generation=sessions[item.host_uuid].get('generation'))
+            if item.kind == 'execution':
+                sessions[item.host_uuid] = {name: item.cols[name] for name in ('owner', 'state', 'forgotten')}
+                sessions[item.host_uuid]['generation'] = item.cols.get('_generation')
+            elif item.kind in agy_control.LIVE_KINDS:
+                if item.host_uuid not in sessions:
+                    sessions[item.host_uuid] = self.agy_get('execution', item.host_uuid) or {}
+                if not self._agy_live_current(sessions[item.host_uuid], item.cols['generation']):
+                    continue
             identity = (item.kind, item.host_uuid, item.key)
             if identity not in current:
                 current[identity] = agy_reads.record_text(self.db, *identity)
@@ -1138,19 +1286,32 @@ class Store:
                 self.db.execute('INSERT INTO agy_backfill(host_uuid,card,ordered,order_epoch) VALUES (?,0,1,1) '
                                 'ON CONFLICT(host_uuid) DO UPDATE SET card=0', (host_uuid,))
             for item in effective:
-                self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)',
-                                (item.kind, item.host_uuid, item.key, item.text))
-                if item.kind == 'native':
-                    self._agy_order_put(item.host_uuid, item.key, item.facts)
+                self._agy_insert(item)
+                self.db.execute('UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid=?',
+                                (item.host_uuid,))
+            for host_uuid, fact in order:
+                self._agy_order_put(host_uuid, fact[3], fact)
+            for host_uuid, session in sessions.items():
+                if host_uuid in hosts:
+                    generation = session.get('generation')
+                    if not self._agy_live_current(session, generation):
+                        self._agy_retire_live(host_uuid, generation)
+                    if generation is not None:
+                        deleted = self.db.execute(
+                            'DELETE FROM agy_live WHERE host_uuid=? AND generation!=?',
+                            (host_uuid, generation)).rowcount
+                        if deleted:
+                            self.db.execute('UPDATE agy_versions SET records_version=records_version+? WHERE host_uuid=?',
+                                            (deleted, host_uuid))
             self.db.execute("UPDATE agy_meta SET value=? WHERE key='derived_version'", (str(end),))
             self.agy_wakes.update(hosts)
         return len(effective)
 
     def agy_retire(self, host_uuid, rows):
         """Delete ``rows`` (``(kind, record_key)``) of one execution: P4 rev 2.8 §6.1 N1.1's closure point. Only the
-        four retired kinds (never an execution, receipt, native, source, result or call row, never an ``agy_events``
+        four retired kinds (never an execution, receipt, source or result row, never an ``agy_events``
         row), and only inside the caller's batch, the one that carries the record's ``retired`` coverage, so a delete
-        never commits without it. ``records_version`` moves by the delete trigger; no card is marked (no card reads
+        never commits without it. ``records_version`` moves directly; no card is marked (no card reads
         these kinds)."""
         if not self.depth:
             raise RuntimeError('the closure point deletes inside the batch that carries its coverage')
@@ -1158,28 +1319,57 @@ class Store:
         for kind, key in rows:
             if kind not in agy_reads.CLOSURE_KINDS:
                 raise ValueError('the closure point retires hook, hook_sha, batch and control rows only')
-            deleted += self.db.execute('DELETE FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?',
-                                       (kind, host_uuid, str(key))).rowcount
+            deleted += self.db.execute('DELETE FROM agy_live WHERE kind=? AND host_uuid=? AND record_key=?',
+                                        (kind, host_uuid, str(key))).rowcount
+        if deleted:
+            self.db.execute('UPDATE agy_versions SET records_version=records_version+? WHERE host_uuid=?',
+                            (deleted, host_uuid))
         return deleted
 
+    def _agy_retire_live(self, host_uuid, generation):
+        """Immediate generation-exit wipe, inside the execution write's own transaction."""
+        deleted = self.db.execute('DELETE FROM agy_live WHERE host_uuid=? AND generation=?',
+                                  (host_uuid, generation)).rowcount
+        if deleted:
+            self.db.execute('UPDATE agy_versions SET records_version=records_version+? WHERE host_uuid=?',
+                            (deleted, host_uuid))
+        return deleted
+
+    # @beacon[
+    #   id=opc-neon-host@Store.agy_index_entries,
+    #   slice_labels=opc-host-store,opc-neon-host,
+    #   kind=ast,
+    #   comment=Append native byte-range facts only inside the observation's transaction; typed source and execution puts own version and card accounting, and no native text or body record is stored.,
+    # ]
+    def agy_index_entries(self, host_uuid, entries):
+        """Append only native byte facts; source and execution puts own the observation's version."""
+        facts = [fact for entry in entries if (fact := agy_order_facts(entry)) is not None]
+        if facts:
+            with self.batch(defer_sync=True):
+                for fact in facts:
+                    self._agy_order_put(host_uuid, fact[3], fact)
+
     def _agy_order_put(self, host_uuid, key, facts):
-        """Inside a native write's own transaction ([ap:NQ6Z23] §6 R3): the row's place in the current kept order,
-        ``INSERT OR IGNORE`` at one past the epoch's last ``ord``, its conversation the first-appearance index of its
-        native session; the first source generation keeps an identity. A row that does not provably sort after the
-        last row in the pin's order (or that must displace an identity's first source) marks the order owed
-        (``agy_backfill.ordered = 0``): it is appended all the same, reads keep this epoch, and the backfill's rebuild
-        reorders it. With no current epoch yet, the first build catches the row up at its flip."""
+        """Index one native identity and byte range in its write's transaction, never a text body.
+
+        The first source generation keeps an identity. Out-of-order ranges mark the existing
+        epoch rebuild owed; readers keep the current epoch until that atomic flip."""
         if facts is None:
             return  # a body without order facts (agy_order_facts) has no place in the conversation
-        generation, native, step, cursor = facts
+        generation, native, step, cursor = facts[:4]
+        start, end, kind, source, status = facts[4:] if len(facts) > 4 else (0, 0, None, None, None)
         epoch = agy_reads.order_state(self.db, host_uuid)[1]
         if not epoch:
             return
         held = agy_reads.order_identity(self.db, host_uuid, epoch, native, step)
         if held is not None:
-            if (held[0], held[1]) > (generation, cursor):
+            if (held[0], held[1]) > (generation, f'{generation}:{start}:{end}'):
+                self.db.execute(
+                    'UPDATE agy_event_order SET generation=?,offset=?,end=?,type=?,source=?,status=? '
+                    'WHERE host_uuid=? AND epoch=? AND native_session_id=? AND step_index=?',
+                    (generation, start, end, kind, source, status, host_uuid, epoch, native, step))
                 self.db.execute('UPDATE agy_backfill SET ordered=0 WHERE host_uuid=?', (host_uuid,))
-            return  # the first source generation keeps its identity (a rewrite of that row changes nothing here)
+            return  # The earlier source replaces only byte metadata, never a body or an ordinal.
         last = agy_reads.order_last(self.db, host_uuid, epoch)
         conversation = agy_reads.order_conversation(self.db, host_uuid, epoch, native)
         if last is None:
@@ -1190,9 +1380,9 @@ class Store:
         else:
             # The same session as the last row, a later step, no older generation: its first key is unchanged.
             in_order = native == last[2] and step > last[3] and generation >= last[4]
-        self.db.execute('INSERT OR IGNORE INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?)',
+        self.db.execute('INSERT OR IGNORE INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                         (host_uuid, epoch, 0 if last is None else last[0] + 1, conversation, native, step, generation,
-                         cursor, key))
+                         start, end, kind, source, status))
         if not in_order:
             self.db.execute('UPDATE agy_backfill SET ordered=0 WHERE host_uuid=?', (host_uuid,))
 
@@ -1200,10 +1390,10 @@ class Store:
     #   id=opc-neon-host@Store.agy_order_rebuild,
     #   slice_labels=opc-neon-host,opc-host-store,
     #   kind=ast,
-    #   comment=The one rebuild function of the kept order, one bounded step per backfill tick: a plan computed off the loop starts a build under a new epoch named by agy_backfill.building_epoch; each step writes at most 500 rows; the flip takes the native rows written since the snapshot's high-water mark in canonical order, appends them only if all sort after the new epoch's last row (else refused, rebuilt from a new snapshot), and in one small transaction with an empty delta sets order_epoch, ordered and the schedule note. Never renumbers in place; reads keep the old epoch until the flip.,
+    #   comment=Rebuild the body-free byte index in bounded epoch batches from metadata planned off the loop; catch up only appended current-epoch identities, then atomically flip order_epoch and schedule qualification. Native bodies are never read or copied, and old or interrupted epochs remain sweepable.,
     # ]
     def agy_order_rebuild(self, host_uuid, plan=None, delta=None):
-        """One bounded step of ``host_uuid``'s new kept order, on the loop ([ap:NQ6Z23] §6 R3). ``plan``
+        """One bounded step of ``host_uuid``'s body-free byte order, on the loop. ``plan``
         (``agy_reads.order_plan``, computed off the loop) starts a build; ``delta`` (``agy_reads.order_delta``) hands
         over a catch-up the flip found too large for one transaction. Answers ``'building'`` (call again next
         tick), ``'delta'`` (compute the delta off the loop and pass it), ``'flipped'``, ``'refused'`` (a row arrived
@@ -1286,9 +1476,9 @@ class Store:
     def _order_insert(self, build, rows):
         """Append ``[(conversation, fact)]`` to the build's epoch, ``ord`` continuing."""
         for conversation, fact in rows:
-            self.db.execute('INSERT OR IGNORE INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?)',
+            self.db.execute('INSERT OR IGNORE INTO agy_event_order VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                             (build.host_uuid, build.epoch, build.next_ord, conversation, fact.native, fact.step,
-                             fact.generation, fact.cursor, fact.key))
+                             fact.generation, fact.offset, fact.end, fact.kind, fact.source, fact.status))
             build.next_ord, build.last = build.next_ord + 1, (conversation, fact.step)
 
     def _order_accept(self, build, facts):
@@ -1412,7 +1602,7 @@ class Store:
     #   id=opc-neon-host@Store.agy_forget_finish,
     #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Final Neon forget batch: in one transaction deletes any remaining non-execution agy_records and agy_events, and once empty writes the final tombstone (clearing forgotten.pending after forget or forgotten.reinstating after an aborted restore) and republishes its card at a new version so History observes completion.,
+    #   comment=Finish Neon forget by deleting remaining typed control evidence, native hook pointers and byte indexes in one bounded batch; when empty, publish the completed session tombstone at a new version so History observes completion.,
     # ]
     def agy_forget_finish(self, host_uuid, record):
         """The deleter's last batch (N1.2): ``pending`` is cleared in the transaction that finds no row left. Answers
@@ -1423,10 +1613,12 @@ class Store:
         with self.deferred(), self.batch(defer_sync=True):
             left = 0
             for table in NEON_FORGET_TABLES:
-                where = ("host_uuid=? AND NOT (kind='execution' AND record_key='')" if table == 'agy_records'
-                         else 'host_uuid=?')
-                left += self.db.execute(f'DELETE FROM {table} WHERE rowid IN '
-                                        f'(SELECT rowid FROM {table} WHERE {where} LIMIT 64)', (host_uuid,)).rowcount
+                deleted = self.db.execute(f'DELETE FROM {table} WHERE rowid IN '
+                                         f'(SELECT rowid FROM {table} WHERE host_uuid=? LIMIT 64)', (host_uuid,)).rowcount
+                left += deleted
+                if deleted and table in ('agy_sends', 'agy_sources', 'agy_delivery', 'agy_live'):
+                    self.db.execute('UPDATE agy_versions SET records_version=records_version+? WHERE host_uuid=?',
+                                    (deleted, host_uuid))
             if left:
                 return False
             self.agy_put('execution', host_uuid, record)
@@ -1439,60 +1631,10 @@ class Store:
         rows = self.db.execute('SELECT host_uuid FROM agy_backfill WHERE forgotten=1 ORDER BY host_uuid').fetchall()
         pending = []
         for (host_uuid,) in rows:
-            flag = self.db.execute("SELECT json_extract(body,'$.forgotten.pending') FROM agy_records "
-                                   "WHERE kind='execution' AND host_uuid=? AND record_key=''", (host_uuid,)).fetchone()
-            if flag is not None and flag[0]:
+            record = self.agy_get('execution', host_uuid) or {}
+            if (record.get('forgotten') or {}).get('pending'):
                 pending.append(host_uuid)
         return pending
-
-    def agy_reinstating(self):
-        """The host_uuids of every tombstone still marked ``forgotten.reinstating`` (P4 rev 2.8 §6.1 N1.3): a restore
-        that stopped before its commit. A start hands each to the forget's deleter."""
-        return [row[0] for row in self.db.execute(
-            "SELECT b.host_uuid FROM agy_backfill b JOIN agy_records r ON r.kind='execution' AND r.host_uuid=b.host_uuid "
-            "AND r.record_key='' WHERE b.forgotten=1 AND json_type(r.body,'$.forgotten.reinstating') IS NOT NULL "
-            'ORDER BY b.host_uuid')]
-
-    # @beacon[
-    #   id=opc-neon-host@Store.agy_reinstate_page,
-    #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
-    #   kind=ast,
-    #   comment=Write one Neon restore page in one transaction under the tombstone: the first page marks forgotten.reinstating and republishes its card; inserts non-execution agy_records or agy_events (at new global seq numbers in original order) while keeping agy_backfill.forgotten=1 so publishers and backfill skip half-restores.,
-    # ]
-    def agy_reinstate_page(self, host_uuid, part, rows, tombstone=None):
-        """One restore page (P4 rev 2.8 §6.1 N1.3), one transaction. ``rows`` are already checked and encoded:
-        ``records`` ``[(kind, record_key, text)]``, ``events`` ``[(generation, time, kind, text)]`` in the original's
-        ``seq`` order (the original's ``seq`` itself is not kept: ``AUTOINCREMENT`` numbers them after every seq ever
-        used). ``tombstone`` (the first page only) is the execution record with ``forgotten.reinstating`` set; it is
-        written, and its card published, in the same transaction. Answers nothing."""
-        if self.depth:
-            raise RuntimeError('a restore page is its own transaction')
-        with self.deferred(), self.batch(defer_sync=True):
-            if tombstone is not None:
-                self.agy_put('execution', host_uuid, tombstone)
-                self._agy_publish(host_uuid, agy_reads.tombstone_card(tombstone))
-            if part == 'records':
-                self.db.executemany('INSERT INTO agy_records VALUES (?,?,?,?)',
-                                    [(kind, host_uuid, key, text) for kind, key, text in rows])
-            else:
-                self.db.executemany('INSERT INTO agy_events(host_uuid,generation,time,kind,body) VALUES (?,?,?,?,?)',
-                                    [(host_uuid, generation, at, kind, text) for generation, at, kind, text in rows])
-
-    # @beacon[
-    #   id=opc-neon-host@Store.agy_reinstate_commit,
-    #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
-    #   kind=ast,
-    #   comment=Final Neon restore commit in one small transaction: restores the original execution row (clearing forgotten) and resets agy_backfill (card=0, ordered=0, forgotten=0) so the card publisher and backfill rebuild derived state from the restored rows.,
-    # ]
-    def agy_reinstate_commit(self, host_uuid, record):
-        """The restore's commit (P4 rev 2.8 §6.1 N1.3): ``record`` (the original's execution row, without
-        ``forgotten``) put back, and the execution's card and kept order owed again, in one transaction."""
-        if self.depth:
-            raise RuntimeError('a restore commit is its own transaction')
-        with self.deferred(), self.batch(defer_sync=True):
-            self.agy_put('execution', host_uuid, record)
-            self.db.execute('UPDATE agy_backfill SET card=0, ordered=0, forgotten=0, building_epoch=NULL '
-                            'WHERE host_uuid=?', (host_uuid,))
 
     def agy_file_put(self, path, data, *, exclusive=False, deferred=None):
         """The one seam for the files Delivery retains (its originals and manifests, [ap:NQ6Z23] §5.6). The file is
@@ -1552,7 +1694,7 @@ class Store:
     #   id=opc@Store.agy_records,
     #   slice_labels=opc-host-store,opc-neon-host,
     #   kind=ast,
-    #   comment=Read and JSON-decode every matching Neon record in rowid order without paging (a delegate to agy_reads.records); kind and optional owner constrain the query. No Neon reply walks a kind whole without a host_uuid; context_report requests one execution's retained native records before filtering its generation.,
+    #   comment=Read surviving typed Neon control rows through the shared exact decoder in rowid order; kind and optional owner constrain the table query, with no native-body kind or dropped-table fallback.,
     # ]
     def agy_records(self, kind, host_uuid=None):
         """Complete matching records or an explicit decode error; never a cropped inventory."""
@@ -2095,12 +2237,12 @@ class Store:
     #   id=opc@Store.expire_control_step,
     #   slice_labels=opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=One rowid step per surviving control table: expire receipts 30 days after session closure, resolved escalations after 30 days, quota checks after 90 days and Neon events after 30 days; retire terminal controls of closed generations, with one deferred deletion batch and no unbounded scan.,
+    #   comment=One rowid step per surviving control table: expire Claude receipts and Neon Sends 30 days after closure, resolved escalations after 30 days, quota checks after 90 days and native hook pointers after 30 days; retire terminal controls in one deferred batch without an unbounded scan.,
     # ]
     def expire_control_step(self, now):
         """Bounded rolling maintenance, independent of event-history retention and page reclamation."""
         doomed = []
-        for table in ('receipts', 'escalations', 'quota_checks', 'agy_events', 'controls'):
+        for table in ('receipts', 'escalations', 'quota_checks', 'agy_events', 'controls', 'agy_sends'):
             after = self.control_ttl_after.get(table, 0)
             if table == 'receipts':
                 columns = 'rowid,sid,created_at'
@@ -2108,6 +2250,8 @@ class Store:
                 columns = 'rowid,status,resolved_at'
             elif table == 'agy_events':
                 columns = 'rowid,time'
+            elif table == 'agy_sends':
+                columns = 'rowid,host_uuid,accepted_at'
             else:
                 columns = 'rowid,sid,body'
             row = self.db.execute(f'SELECT {columns} FROM {table} WHERE rowid>? ORDER BY rowid LIMIT 1',
@@ -2117,8 +2261,9 @@ class Store:
                 continue
             self.control_ttl_after[table] = row[0]
             expired = False
-            if table == 'receipts':
-                session = self.get('sessions', row[1]) or {}
+            if table in ('receipts', 'agy_sends'):
+                session = (self.agy_get('execution', row[1]) if table == 'agy_sends'
+                           else self.get('sessions', row[1])) or {}
                 stamps = ((session.get('close') or {}).get('closed_at'), session.get('exited_at'), session.get('ended_at'))
                 closed = max((stamp for stamp in stamps if type(stamp) in (int, float)), default=None)
                 ended = session.get('owner') == 'gone' or session.get('state') in ('closed', 'ended', 'exited')
@@ -2145,6 +2290,9 @@ class Store:
         if doomed:
             with self.batch(defer_sync=True):
                 for table, rowid in doomed:
+                    if table == 'agy_sends':
+                        self.db.execute('UPDATE agy_versions SET records_version=records_version+1 '
+                                        'WHERE host_uuid=(SELECT host_uuid FROM agy_sends WHERE rowid=?)', (rowid,))
                     self.db.execute(f'DELETE FROM {table} WHERE rowid=?', (rowid,))
         return {table: 1 for table, _ in doomed}
 

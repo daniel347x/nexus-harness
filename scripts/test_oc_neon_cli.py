@@ -37,19 +37,28 @@ def test_neon_script_entry_keeps_one_module_and_hand_import_offline(tmp_path, js
     native = {"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "step_index": 1,
               "model": "gemini-4-neon-xhigh", "created_at": now - 60,
               "input_tokens": 1_000_000, "cache_read_tokens": 2_000_000, "output_tokens": 100_000}
-    transcript.write_text(json.dumps(native) + "\n")
-    with sqlite3.connect(host_db) as db:
-        db.execute("CREATE TABLE agy_records (kind TEXT, host_uuid TEXT, record_key TEXT, body TEXT,"
-                   " PRIMARY KEY(kind,host_uuid,record_key))")
-        for kind, key, body in (
-            ("execution", "", {"native_session_id": "offline-native"}),
-            ("receipt", "input", {"write_intent": True, "status": "responded"}),
-            ("source", "1", {"native_session_id": "offline-native", "path": str(transcript)}),
-            ("native", "1:0:100:fixture", {"native_session_id": "offline-native", **native,
-                                         "normalized": {key: native[key] for key in
-                                                        ("type", "source", "step_index", "model")}}),
-        ):
-            db.execute("INSERT INTO agy_records VALUES (?,?,?,?)", (kind, "offline-host", key, json.dumps(body)))
+    from claude_headless.agy_context import Transcript
+    from claude_headless.store import Store
+    from test_agy_context import record_at, source_at
+    store = Store(host_db.parent)
+    try:
+        record = record_at(host_db.parent, native="offline-native")
+        record.update(host_uuid="offline-host", execution_id="agy-offline-host", generation=1,
+                      model="gemini-4-neon", effort="xhigh", agent="quick-neon-xhigh",
+                      program="[ap:PROG]", socket="[ap:SOCK]", parent=None, labels={},
+                      choices={"verified": True}, own_turn="idle",
+                      tasks={"coverage": "complete", "items": []}, first_launched_at=now - 100)
+        store.agy_put("execution", "offline-host", record)
+        rows = [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+                 "content": "offline CLI fixture input", "created_at": now - 120}, native]
+        payload = source_at(host_db.parent, record, rows)
+        assert Transcript(store, record).observe(payload)["ok"]
+        store.agy_put("receipt", "offline-host", {
+            "message_uuid": "input", "generation": 1, "write_intent": True, "status": "responded",
+            "original": "offline CLI fixture input", "submitted": "offline CLI fixture input",
+            "accepted_at": now - 50}, "input")
+    finally:
+        store.db.close()
 
     invocations = tmp_path / "native-invocations.txt"
     payload = {"status": "success", "command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [

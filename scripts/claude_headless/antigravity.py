@@ -714,17 +714,16 @@ def _origin_generation(generation, step, sources):
 #   id=opc-session-lifecycle@scan_schedule_prefix,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Read every generation's retained committed transcript prefix in a worker thread; union requests by step with their origin generation, including the current pre-H2 prefix, and distinguish empty captures from lost committed rows.,
+#   comment=Scan every generation's source-verified native transcript prefix in a worker thread, union schedule requests by step and origin generation, and report lost or mismatched prefixes without reading stored native bodies or unverified capture files.,
 # ]
 def _scan_schedule_prefix(path, sid):
-    """P2 §4.5's one-time prefix job: one read-only snapshot, no live store or file write."""
+    """One read-only source-verified prefix scan, off the loop, with no file or store write."""
     with contextlib.closing(sqlite3.connect(f'file:{path}?mode=ro', uri=True)) as db:
         db.execute('BEGIN')
-        row = db.execute("SELECT body FROM agy_records WHERE kind='execution' AND host_uuid=? AND record_key=''",
-                         (sid,)).fetchone()
-        record = json.loads(row[0]) if row else {}
-        sources = {int(key): json.loads(body) for key, body in db.execute(
-            "SELECT record_key, body FROM agy_records WHERE kind='source' AND host_uuid=?", (sid,))}
+        store = agy_reads.StoredRecords(db)
+        record = store.agy_get('execution', sid) or {}
+        sources = {source['generation']: source for source in store.agy_records('source', sid)
+                   if type(source.get('generation')) is int}
         requests, lost, through = {}, [], -1
         first = (record.get('fork_boundary') or {}).get('child_start_step')
         if type(first) is not int:
@@ -736,32 +735,19 @@ def _scan_schedule_prefix(path, sid):
                 base = 0
             if not offset or offset <= base:
                 continue  # No source, or no new bytes captured in this generation, is not a lost capture.
-            expected_len = offset - base
-            capture = source.get('capture_path')
-            if not capture:
-                capture = str(Path(record['run_dir']).parent / f'generation-{generation}'
-                              / f'transcript-{generation}.bin')
-            try:
-                with Path(capture).open('rb') as handle:
-                    raw = handle.read(expected_len)
-                if len(raw) != expected_len or not raw.endswith(b'\n'):
-                    raise ValueError('retained capture is shorter than its committed prefix')
-                last = first - 1
-                for line in raw.splitlines():
-                    row = json.loads(line)
-                    step = row['step_index']
-                    if type(step) is not int:
-                        raise ValueError('retained row has no step identity')
-                    last = max(last, step)
-                    if step >= first and row.get('type') == 'PLANNER_RESPONSE' and any(
-                            isinstance(call, dict) and call.get('name') == 'schedule'
-                            for call in row.get('tool_calls') or []):
-                        requests.setdefault(str(step), _origin_generation(generation, step, sources))
-                if last != source.get('last_step', last):
-                    raise ValueError('retained capture does not reach the committed last step')
-                through = max(through, last)
-            except (OSError, ValueError, KeyError, TypeError):
+            selected = {**record, 'host_uuid': sid, 'generation': generation,
+                        'native_session_id': source.get('native_session_id') or record.get('native_session_id')}
+            entries = agy_context.native_entries_range(store, selected)
+            last = max((entry['normalized']['step_index'] for entry in entries), default=first - 1)
+            if not entries or last != source.get('last_step', last):
                 lost.append(generation)
+                continue
+            for entry in entries:
+                row = entry['normalized']
+                step = row['step_index']
+                if step >= first and row.get('type') == 'PLANNER_RESPONSE' and 'schedule' in (row.get('tool_names') or []):
+                    requests.setdefault(str(step), _origin_generation(generation, step, sources))
+            through = max(through, last)
         return {'requests': requests, 'prefix_through': max(through, first - 1), 'lost': lost,
                 'checked': list(sources)}
 
@@ -1156,7 +1142,7 @@ class ReconcileView:
 #   id=opc@AntigravityNative,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Own one ACP writer with immutable turn receipts and generation binding on channels or pipes; verify native identity and choices before input, retain frames and evidence without replay, and hand every failed setup and terminal release to the host-owned close task.,
+#   comment=Own one ACP writer with exact typed Send receipts and generation-local bindings; load the immutable prompt snapshot only for setup or attachment, keep scalar ACP call facts without native_update copies, and retire live bindings immediately at frontend exit while preserving the host-owned release protocol.,
 # ]
 class Native:
     """One ACP writer, pre-input native failure check and independent drains under the existing Host owner."""
@@ -1378,7 +1364,7 @@ class Native:
             session_caps = initialized.get('agentCapabilities', {}).get('sessionCapabilities') or {}
             meta_payload = {'antigravity': {
                 'eagerMcpServers': [s['name'] for s in servers],
-                'systemPrompt': {'append': self.record['system_prompt']},
+                'systemPrompt': {'append': system_prompt_for(self.record)},
             }}
             if origin_op == 'fork':
                 if 'fork' not in session_caps:
@@ -1872,7 +1858,7 @@ class Native:
     #   id=opc-neon-host@Native.project,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Stamp the native frame boundary and project correlated ACP responses and typed session updates in frame order; bind native identity before later updates, retain usage and tool facts, maintain open Workflowy candidates including ACP-only calls, and keep loaded history separate from new spend or delivery.,
+    #   comment=Project correlated ACP responses and scalar session or tool bindings in frame order, including ACP-only Workflowy candidates; never store call.native_update, and keep loaded history separate from new spend or delivery.,
     # ]
     def project(self, frame, cursor):
         """Bind session/new in frame order and keep open call membership; ACP updates never acknowledge input."""
@@ -1973,7 +1959,7 @@ class Native:
             prior = self.store.agy_get('call', self.sid, call_id) or {}
             prior.update(tool_call_id=call_id, tool_name=update.get('name'),
                          tool_args=update.get('args', update.get('rawInput')), native_status=update.get('status'),
-                         native_cursor=cursor, native_update=update)
+                         native_cursor=cursor, generation=self.record['generation'])
             self.store.agy_put('call', self.sid, prior, call_id)
             open_workflowy_calls(self, prior)
             # An ACP observation independently exposes absent tool hooks. Final
@@ -1989,12 +1975,16 @@ class Native:
     #   id=opc-neon-host@Native.exited,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Witness frontend exit, cancel unstarted unwritten prompt_tasks, clear active_responses without marking unresponded receipts responded, fail pending RPC futures, and start census and idempotent release checklist on every terminal path.,
+    #   comment=Reconcile the final verified native prefix before retiring its call bindings, then persist frontend exit and wipe active-generation live rows before any census await; preserve exact unstarted receipt flags and finish the idempotent release checklist.,
     # ]
     async def exited(self):
         from . import close_task
         self._exit_task = asyncio.current_task()
         code = await self.process.wait()
+        if self.last_hook_reference:
+            # Finish proofs while the generation's bindings still exist. The following gone write and
+            # live-row wipe are synchronous, before another callback or observer can enter the loop.
+            self.runtime.reconcile_owned(self.view())
         # Exit and full output retention are separate facts. No next owner can
         # inherit an unobserved suffix as though it had been projected.
         self.record.update(exit_code=None if getattr(self.process, 'exit_code_unknown', False) else code,
@@ -2024,6 +2014,8 @@ class Native:
                     if isinstance(self.record.get('unconsumed_inputs'), list):
                         self.record['unconsumed_inputs'] = [
                             x for x in self.record['unconsumed_inputs'] if x != mid]
+        # The gone record and generation-local wipe commit together, before the asynchronous census.
+        self.save()
         close_task.begin_release(self.runtime, self)
         found = await close_task.census_once(self.runtime, self)
         await asyncio.gather(*self.tasks[1:3], return_exceptions=True)
@@ -2302,7 +2294,7 @@ class Native:
     #   id=opc-neon-host@Native.reconcile_receipts,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Read unsettled current-generation receipts (skipping terminal not-admitted and never-written pre-write refusals) and each unconsumed receipt's bounded native step range via agy_event_order; match consumption only to a DONE USER_EXPLICIT step so a failed, invalid or canceled input never consumes a receipt; maintain both pending_inputs and unconsumed_inputs and save the execution.,
+    #   comment=Select unsettled current-generation agy_sends through typed columns and match only source-verified DONE USER_EXPLICIT steps; preserve terminal pre-write refusals, exact receipt flags and both pending and unconsumed membership without a native-body query.,
     # ]
     def reconcile_receipts(self):
         """Reconcile only unsettled current-generation receipts inside each receipt's bounded turn step range."""
@@ -2361,10 +2353,8 @@ class Native:
         # and ShadowStore overlay puts; completed historical receipts and terminal pre-write refusals are skipped.
         unsettled_map = {}
         for (mid,) in db.execute(
-            "SELECT record_key FROM agy_records INDEXED BY agy_receipts_by_acceptance "
-            "WHERE kind='receipt' AND host_uuid=? AND json_extract(body,'$.generation')=? "
-            "AND COALESCE(json_extract(body,'$.completed'),0)=0 "
-            "ORDER BY COALESCE(json_extract(body,'$.accepted_at'),0), record_key",
+            'SELECT message_uuid FROM agy_sends INDEXED BY agy_receipts_by_acceptance '
+            'WHERE host_uuid=? AND generation=? AND completed=0 ORDER BY accepted_at,message_uuid',
             (self.sid, generation),
         ).fetchall():
             rec = self.store.agy_get('receipt', self.sid, mid)
@@ -2469,11 +2459,11 @@ class Native:
     #   id=opc-manager@Native.send,
     #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Linearize only_if_idle admission through one synchronous pre_write_gate in Native.writer after the final durable() with zero awaits before stdin.write; admit active mid-turn inputs when only_if_idle=False and no input is unconsumed; reconcile the transcript before capturing native_before_step on parked-wait sends (Condition 4a) so turn_reply never reads empty; keep unconsumed_inputs, active_responses, typed pre-input pending_input, the original turn step, running tasks on concurrent prompts and the named active/parked-wait boundaries across continuous turns and multi-RPC tasks; strictly pre-input SendBusy with exact duplicate re-admission after not-admitted rollback; persist validated mail_meta separate from stamp and stamp the generation context epoch beside the accepted clock.,
+    #   comment=Linearize idle-gated Send after durable admission with no await before stdin.write; keep active responses and parked-wait reconciliation intact, persist exact original and submitted bytes, validated mail and native-session identity for deterministic cross-generation synthetic attribution without host receipt IPC.,
     # ]
     async def send(self, generation, message_uuid, original, submitted, stamp=None,
                    only_if_idle=False, result_boundary=None, mail_meta=None):
-        """Durably admit exact input once, joining active turns without hiding their reads; persist validated mail."""
+        """Admit exact input once with native identity, mail and generation-bound consumption evidence."""
         from .host import SendBusy, validate_mail_meta, validate_stamp
         import session_card
         if type(generation) is not int or generation != self.record['generation']:
@@ -2571,6 +2561,7 @@ class Native:
             identity = str(uuid.uuid4())
             receipt = {'backend': 'antigravity', 'execution_id': self.record['execution_id'],
                        'message_uuid': message_uuid, 'generation': generation,
+                       'native_session_id': self.record.get('native_session_id'),
                        'original': original, 'submitted': submitted,
                        'original_sha256': sha(original.encode()), 'submitted_sha256': sha(submitted.encode()),
                        'stamp': validate_stamp(stamp), 'rpc_id': identity,
@@ -2830,7 +2821,7 @@ class Native:
     #   id=opc-neon-host@Native.prompt_response,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Correlate an ACP prompt reply by (generation, rpc_id), pop only that entry and refresh C18 mirrors; a superseded early end_turn with sibling RPCs still open preserves the continuous running turn and observed hook coverage; validate each RPC's hook baseline, update final_response monotonically by seq, retain close interruption handling and reconcile delivery and receipts without clobbering siblings or running tasks.,
+    #   comment=Correlate an ACP reply against typed generation-scoped Sends and exact residual rpc_id, preserving sibling RPCs and continuous-turn hook coverage; retain monotone final responses, close interruption and delivery reconciliation without JSON body predicates or a legacy-table fallback.,
     # ]
     def prompt_response(self, identity, frame, cursor):
         """Commit one correlated response; a superseded positive reply cannot complete a still-running sibling turn."""
@@ -2852,13 +2843,9 @@ class Native:
         if receipt is None:
             db = getattr(self.store, 'db', None)
             if db is not None:
-                row = db.execute(
-                    "SELECT record_key FROM agy_records WHERE kind='receipt' AND host_uuid=? "
-                    "AND json_extract(body,'$.generation')=? AND json_extract(body,'$.rpc_id')=? LIMIT 1",
-                    (self.sid, generation, identity),
-                ).fetchone()
-                if row is not None:
-                    receipt = self.store.agy_get('receipt', self.sid, row[0])
+                receipt = next((rec for _, _, _, rec in agy_reads.record_rows(
+                    db, 'receipt', self.sid, clause='generation=?', args=(generation,))
+                    if rec.get('rpc_id') == identity), None)
             else:
                 receipt = next((row for row in self.store.agy_records('receipt', self.sid)
                                 if row.get('rpc_id') == identity and row['generation'] == generation), None)
@@ -2997,6 +2984,14 @@ def _current_generation_last_input(record):
     return prior is None or prior.get('last_input_uuid') != current
 
 
+def system_prompt_for(record):
+    """Use the immutable launch snapshot on explicit setup, fork or attach, never on a control read."""
+    prompt = record.get('system_prompt')
+    if isinstance(prompt, str):
+        return prompt
+    return (Path(record['run_dir']).parent / 'generation-1' / 'system-prompt.txt').read_text(encoding='utf-8')
+
+
 def _has_current_generation_receipt(store, sid, generation):
     """O(1) check whether any stored or shadow-overlaid receipt belongs to ``generation``."""
     overlay = getattr(store, 'overlay', None) or {}
@@ -3009,8 +3004,7 @@ def _has_current_generation_receipt(store, sid, generation):
     if db is None:
         return any(r.get('generation') == generation for r in store.agy_records('receipt', sid))
     row = db.execute(
-        "SELECT 1 FROM agy_records WHERE kind='receipt' AND host_uuid=? "
-        "AND json_extract(body,'$.generation')=? LIMIT 1",
+        'SELECT 1 FROM agy_sends WHERE host_uuid=? AND generation=? LIMIT 1',
         (sid, generation),
     ).fetchone()
     return row is not None
@@ -3233,7 +3227,7 @@ def unconsumed_inputs_checkpoint_excluded(store, record, *, generation, turn_ste
 #   id=opc@AntigravityRuntime,
 #   slice_labels=opc-claude-seats,opc-manager,
 #   kind=ast,
-#   comment=One host-attached native owner for Managers and seats: launch, fork, resume, load and warm attachment share existing proofs; stored cards, immutable conversation pages, inputs and turn replies do not create another lifecycle or App owner.,
+#   comment=One host-attached Neon owner for Managers and seats, with five typed control tables, exact Send receipts and verified native proof ranges; launch, fork, resume and warm attachment share existing proofs, while conversation and tool display belong to the pure on-disk adapter rather than host verbs.,
 # ]
 class Runtime:
     """The shared native execution owner and stored evidence interface, not an App backend."""
@@ -3739,7 +3733,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.apply_frame,
     #   slice_labels=opc-neon-host,opc-host-core,
     #   kind=ast,
-    #   comment=Apply one observer frame under its existing generation/version/digest and birth proof, then write exclusive files, capture bytes and typed v1 AgyEncodedPut bodies in one deferred transaction; preserve source-marker registration and in-memory key assignment without v2 column extraction.,
+    #   comment=Apply one checked observer frame with worker-prepared typed control columns and body-free native index facts in one deferred transaction; preserve generation, version, digest, birth proof, exclusive files and source-marker registration without extracting columns on the host loop.,
     # ]
     def apply_frame(self, header, payload):
         """One frame, in one synchronous loop step (§5.6 step 3). Answers True when it was written."""
@@ -3767,7 +3761,7 @@ class Runtime:
                     self.store.agy_file_put(path, data, exclusive=True, deferred=getattr(self.host, 'syncer', None))
                 if frame['raw'] is not None:
                     self.store.agy_raw_append(*frame['raw'])
-                self.store.agy_put_encoded(frame['puts'])
+                self.store.agy_put_encoded(frame['puts'], order=frame.get('order', ()))
                 register = getattr(self.host, 'native_register', None)
                 if register is not None:
                     for item in frame['puts']:
@@ -4129,14 +4123,10 @@ class Runtime:
         live_records = {}
         for sid, session in self.sessions.items():
             live_records[sid] = session.record
-        for row_sid, raw_body in self.store.db.execute(
-                "SELECT host_uuid, body FROM agy_records WHERE kind='execution' "
-                "AND json_extract(body, '$.owner') IN ('owned', 'unknown')"):
+        for _, row_sid, _, record in agy_reads.record_rows(
+                self.store.db, 'execution', clause="owner IN ('owned','unknown')"):
             if row_sid not in live_records:
-                try:
-                    live_records[row_sid] = json.loads(raw_body)
-                except ValueError:
-                    continue
+                live_records[row_sid] = record
         all_records = dict(live_records)
         for proc in scan['processes']:
             sess_eid = proc.get('session')
@@ -4653,7 +4643,7 @@ class Runtime:
     #   id=opc-manager@Runtime.health,
     #   slice_labels=opc-manager,
     #   kind=ast,
-    #   comment=Advertise the existing native lifecycle and idle Send plus Manager role, stored events (and antigravity_events_usage for optional DONE planner token counts) and invocation-bound Manager fork-call evidence (antigravity_interface is the capability flag); health.antigravity.backfill counts the cards and orders still owed and the publisher's failures, health.antigravity.observer reports the owner-side observer, and health.antigravity.card_computes_on_read counts card computations made under a read on the core and its Reader workers (§7 T3: always 0). Capability readiness and actual execution remain separate facts.,
+    #   comment=Advertise the surviving typed control and native lifecycle operations, exact Send and Manager fork bindings; conversation and tool-step host verbs are retired, while card publication, observer, order and zero-compute read health retain their existing meanings.,
     # ]
     def health(self):
         """Capabilities of the one native owner, including Manager reads and current-call evidence."""
@@ -4671,17 +4661,15 @@ class Runtime:
                 'antigravity_interface': 1,
                 'antigravity_feed': 1,
                 'antigravity_manager': 1,
-                'antigravity_events': 1,
-                'antigravity_events_usage': 1,
                 'antigravity_manager_fork_call': 1,
                 'antigravity_send_only_if_idle': 1,
                 'antigravity_native_fork': 1,
                 'antigravity_native_resume': 1,
                 'antigravity_native_load': 1,
                 'antigravity_operations': ['launch', 'send', 'state', 'list', 'receipt', 'context',
-                                          'changes', 'select', 'inputs', 'events', 'tool_step', 'turn_reply', 'close',
+                                          'changes', 'select', 'inputs', 'turn_reply', 'close',
                                           'hold', 'release', 'fork', 'resume', 'load', 'fork_call', 'card',
-                                          'resolve', 'delivery', 'export_original', 'neon_gate', 'drain', 'quota_read'],
+                                          'resolve', 'delivery', 'neon_gate', 'drain', 'quota_read'],
                 'antigravity_native_lifecycle': 'fresh, fork, resume and load implemented (section 3.5.5)',
                 'antigravity_transport': 'channels', 'antigravity_warm_adoption': True,
                 'antigravity_warm': copy.deepcopy(self.warm), 'warm': continuity}
@@ -4706,38 +4694,24 @@ class Runtime:
         return isinstance(start_failure, dict) and not start_failure.get('closed')
 
     def reconstruct_startup(self):
-        """Reconstruct only owned, unknown, closing, or setup-failed executions at start; leave gone untouched."""
-        rows = self.store.db.execute(
-            "SELECT body FROM agy_records INDEXED BY agy_records_by_startup "
-            "WHERE kind='execution' AND record_key='' "
-            "AND json_extract(body,'$.forgotten') IS NULL "
-            "AND ("
-            "  COALESCE(json_extract(body,'$.owner'),'') != 'gone' "
-            "  OR COALESCE(json_extract(body,'$.state'),'') IN ('closing','setup_failed','setup failed') "
-            "  OR COALESCE(json_extract(body,'$.close.state'),'') = 'closing' "
-            "  OR COALESCE(json_extract(body,'$.close_pending'),'') != '' "
-            "  OR (json_type(body,'$.start_failure') = 'object' "
-            "      AND COALESCE(json_extract(body,'$.start_failure.closed'),0) = 0)"
-            ") "
-            "ORDER BY host_uuid"
-        ).fetchall()
-        releases = self.store.db.execute(
-            "SELECT body FROM agy_records WHERE kind='execution' AND record_key='' "
-            "AND (json_array_length(json_extract(body,'$.release.outstanding')) > 0 "
-            "OR EXISTS (SELECT 1 FROM json_each(body,'$.release.previous') "
-            "WHERE json_array_length(json_extract(value,'$.outstanding')) > 0))").fetchall()
-        for (body,) in releases:
-            record = json.loads(body)
-            from . import close_task
+        """Read only small typed session controls; adopt or recover owed work, never settled gone owners."""
+        from . import close_task
+        rows = list(agy_reads.record_rows(self.store.db, 'execution', clause='forgotten=0', order='host_uuid'))
+        for _, _, _, record in rows:
+            release = record.get('release') or {}
+            if not (release.get('outstanding') or any(row.get('outstanding')
+                    for row in release.get('previous') or ())):
+                continue
             close_task.reconstruct_releases(self, record)
-        for (body,) in rows:
-            self.reconstruct(json.loads(body), startup=True)
+        for _, _, _, record in rows:
+            if self._needs_startup_reconstruct(record):
+                self.reconstruct(record, startup=True)
 
     # @beacon[
     #   id=opc-neon-host@Runtime._warm_backfill_slice,
     #   slice_labels=opc-neon-host,opc-host-store,
     #   kind=ast,
-    #   comment=Reuse the bounded startup warm-list walk to mark every published non-forgotten execution whose stored release is missing from its card (gone rows only) or whose card1.context is not yet an object (both owned and gone rows). The existing publisher repairs that cache; no lifecycle state changes or second historical scan.,
+    #   comment=Walk typed session controls in bounded startup slices, decode only small channel and release metadata, and restage published non-forgotten cards missing release or context; preserve warm-list ownership without JSON predicates over control bodies.,
     # ]
     def _warm_backfill_slice(self, *, budget_s=0.015):
         """Fill warm lists and repair omitted release or card1.context publication in the existing <= 20 ms,
@@ -4747,18 +4721,23 @@ class Runtime:
         started = time.monotonic()
         added = 0
         while True:
-            rows = self.store.db.execute(
-                "SELECT e.host_uuid, json_extract(e.body,'$.owner'), json_extract(e.body,'$.channels') IS NULL, "
-                "json_type(e.body,'$.release')='object' "
-                "AND COALESCE(json_type(c.body,'$.card1.release'),'null')!='object' "
-                "AND b.card=1 AND b.forgotten=0, "
-                "COALESCE(json_type(c.body,'$.card1.context'),'null')!='object' AND b.card=1 AND b.forgotten=0 "
-                "FROM agy_records e LEFT JOIN agy_cards c ON c.host_uuid=e.host_uuid "
+            stored = self.store.db.execute(
+                'SELECT e.host_uuid,e.owner,e.body_json,c.body,b.card,b.forgotten '
+                "FROM agy_sessions e LEFT JOIN agy_cards c ON c.host_uuid=e.host_uuid "
                 "LEFT JOIN agy_backfill b ON b.host_uuid=e.host_uuid "
-                "WHERE e.kind='execution' AND e.record_key='' AND e.host_uuid>? "
+                "WHERE e.host_uuid>? "
                 "ORDER BY e.host_uuid LIMIT 64",
                 (self._warm_cursor,),
             ).fetchall()
+            rows = []
+            for sid, owner, raw, card_raw, published, forgotten in stored:
+                body = json.loads(raw)
+                c1 = (json.loads(card_raw).get('card1') or {}) if card_raw else {}
+                current = published == 1 and not forgotten
+                rows.append((sid, owner, body.get('channels') is None,
+                             current and isinstance(body.get('release'), dict)
+                             and not isinstance(c1.get('release'), dict),
+                             current and not isinstance(c1.get('context'), dict)))
             if not rows:
                 self._warm_done = True
                 break
@@ -5510,13 +5489,10 @@ class Runtime:
                     if not admitted:
                         db = getattr(self.store, 'db', None)
                         if db is not None:
-                            admitted = db.execute(
-                                "SELECT 1 FROM agy_records WHERE kind='receipt' AND host_uuid=? "
-                                "AND json_extract(body,'$.generation')=? "
-                                "AND json_extract(body,'$.admitted')=1 "
-                                "AND COALESCE(json_extract(body,'$.responded'),0)=0 LIMIT 1",
-                                (sid, generation),
-                            ).fetchone() is not None
+                            admitted = any(receipt.get('admitted') and not receipt.get('responded')
+                                           for _, _, _, receipt in agy_reads.record_rows(
+                                               db, 'receipt', sid, clause='generation=? AND completed=0',
+                                               args=(generation,)))
                         else:
                             admitted = any(
                                 receipt.get('generation') == generation and receipt.get('admitted')
@@ -5911,10 +5887,10 @@ class Runtime:
     #   id=opc-neon-host@Runtime.missing_hooks,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Read only keyed open Workflowy calls, including ACP-only candidates; failed or unfinished calls read no transcript, and completed calls verify only their kept-order native step range on the live or shadow view.,
+    #   comment=Read keyed open Workflowy bindings and derive failed-step text or completed inline proof only from source-verified native ranges on the live or shadow view; never read the duplicated call.native_update payload.,
     # ]
     def missing_hooks(self, session, cursor):
-        """Record or verify missing PostToolUse hooks from open calls and completed calls' native ranges.
+        """Record or verify missing PostToolUse hooks using source-verified native ranges.
 
         Every effect goes through the live session's or shadow view's store. Legacy open membership is built once;
         an ACP-only call with no known step retains the full current trajectory as its verification range."""
@@ -5932,7 +5908,11 @@ class Runtime:
             status = call.get('native_status')
             if status == 'failed':
                 if not call.get('missing_hook_recorded'):
-                    err_text = (call.get('native_update') or {}).get('rawOutput')
+                    step = call.get('native_step_index')
+                    failed_rows = agy_context.native_rows_range(
+                        store, session.record, start_step=step, end_step=step) if type(step) is int else []
+                    err_text = next(('\n'.join(row.get('content_texts') or []) for row in failed_rows
+                                     if (row.get('type'), row.get('source')) == ('GENERIC', 'MODEL')), None)
                     session.delivery.failure(
                         {'conversationId': session.record['native_session_id'],
                          'toolCall': {'id': call['tool_call_id'], **native},
@@ -5988,7 +5968,7 @@ class Runtime:
     #   id=opc@agy_fork,
     #   slice_labels=opc-claude-seats,opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Refuse a forgotten source with code forgotten (P4 N1.2) and admit through admit_generation against the source's account stamp before writing anything, then fork through the existing ACP owner: self-binding admits a live Manager or Conductor; the worker child owns its workspace, lock, binding, generation, spawn-stamped account and schedule scan starting at the fork boundary while parent delivered results stay provenance-only.,
+    #   comment=Fork through the existing account, ownership and native-prefix proofs, loading the immutable generation-1 prompt file only when no replacement is supplied; preserve child-local workspace, binding and schedule facts while parent delivered results remain provenance-only.,
     # ]
     async def fork(self, *, execution_id, host_uuid, model=None, effort=None, system_prompt=None,
                    doctrine_source=None, agent=None, program=None, socket=None, parent=None,
@@ -6024,7 +6004,7 @@ class Runtime:
                 raise coded(RuntimeError('the base cannot be forked now: ' + '; '.join(blockers)), FORK_UNAVAILABLE)
             chosen_model = source_record['model'] if model is None else model
             chosen_effort = source_record['effort'] if effort is None else effort
-            chosen_prompt = source_record['system_prompt'] if system_prompt is None else system_prompt
+            chosen_prompt = system_prompt_for(source_record) if system_prompt is None else system_prompt
             chosen_doctrine = source_record['doctrine_source'] if doctrine_source is None else doctrine_source
             chosen_agent = source_record['agent'] if agent is None else agent
             chosen_program = source_record.get('program') if program is None else program
@@ -6249,7 +6229,7 @@ class Runtime:
             cwd = private_dir(Path(record['cwd']))
             lock_fd = owner_lock(run / 'owner.lock')
             binding = secrets.token_urlsafe(48)
-            snapshots = self._write_generation_files(run, cwd, record['system_prompt'])
+            snapshots = self._write_generation_files(run, cwd, system_prompt_for(record))
             chosen_model = record['model'] if model is None else model
             chosen_effort = record['effort'] if effort is None else effort
             for stale_key in ('terminal_error', 'start_failure', 'close_timed_out', 'close_requested_at',
@@ -6430,10 +6410,10 @@ class Runtime:
     #   id=opc-manager@Runtime.dispatch,
     #   slice_labels=opc-manager,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch stored reads (state, list, changes, select, unbound context, inputs, events, tool_step, turn_reply, card, resolve, export_original) via agy_reads.answer without observation or clock changes; mutations (launch, fork, resume, load, hold, release, and decider-bearing close) await the ACP owner and card publication; routes neon_gate, drain and quota_read through the shared spawn lock. Native boundaries (hooks, generation-bound context) stamp the writer's clock, run reconcile_owned, and answer bound context from the fresh report. _hook_emitted for a generation N1.1 retired (its hook row gone, retired names it) answers emitted false with code event_not_retained and writes nothing.,
+    #   comment=Dispatch surviving typed control reads through agy_reads.answer without observation; native conversation and tool-step host verbs and original export are deleted, mutations retain their ACP owner and publication waits, and native boundaries still reconcile fresh context.,
     # ]
     async def dispatch(self, operation, **params):
-        """Dispatch native work and exact Manager call evidence; stored reads including events and tool_step delegate to agy_reads.answer."""
+        """Dispatch native work and exact Manager call evidence; typed control reads use agy_reads.answer."""
         if operation in agy_reads.OPERATIONS and (operation != 'context' or 'binding' not in params):
             return agy_reads.answer(self.store.db, operation, **params)
         if operation == 'launch':

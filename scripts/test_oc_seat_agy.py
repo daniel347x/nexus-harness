@@ -462,7 +462,8 @@ def test_fresh_quick_and_collection(host, capsys, monkeypatch, effort):
 
     assert oc_seat.main(["info", eid]) == 0
     info = capsys.readouterr().out
-    assert "No completed native invocation" in info and "--- diagnostics ---" not in info
+    # Fresh stored state truthfully reports delivery coverage as unknown; the detail stays behind --diagnostics.
+    assert "delivery: status unknown" in info and "--- diagnostics ---" not in info
     assert oc_seat.main(["info", eid, "--diagnostics"]) == 0
     diag = capsys.readouterr().out
     assert "native-not-the-host-uuid" in diag and "--- diagnostics ---" in diag

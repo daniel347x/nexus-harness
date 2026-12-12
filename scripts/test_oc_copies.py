@@ -913,85 +913,14 @@ def test_peek_continues_after_one_unreadable_selected_conversation(copies, monke
     assert 'not-archived' in out and "copy: History's reduced copy" in out
 
 
-def test_agy_events_all_a2_finite_cut_epoch_retry_and_malformed():
-    """U06-L5 A2: events_all fixes cut_total on page 0, ignores live appends past cut_total, retries once on epoch
-    flip/shrink, fails on 2nd flip or malformed/incomplete page, and aborts cleanly on event_not_retained."""
-    import oc_agy
-    from oc_backend import SeatError
-
-    eid = 'agy-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
-    rows = [{'seq': i, 'step_index': i, 'native_type': 'PLANNER_RESPONSE', 'native_source': 'MODEL',
-             'native_status': 'DONE', 'text': f'm{i}'} for i in range(6)]
-
-    # Finite cut + live append past cut_total (total grows from 4 -> 6 mid-walk; only [0..4) returned)
-    calls = []
-    class AppendingHost:
-        def call(self, method, **p):
-            calls.append((p['offset'], p['limit']))
-            off = p['offset']
-            if off == 0:
-                return {'execution_id': eid, 'epoch': 'ep1', 'store': 's', 'generation': 1,
-                        'offset': 0, 'total': 4, 'has_more': True, 'next_offset': 2, 'rows': rows[:2]}
-            return {'execution_id': eid, 'epoch': 'ep1', 'store': 's', 'generation': 1,
-                    'offset': off, 'total': 6, 'has_more': False, 'next_offset': None, 'rows': rows[off:]}
-
-    res = oc_agy.events_all(AppendingHost(), eid, page_size=2)
-    assert [r['seq'] for r in res['rows']] == [0, 1, 2, 3] and res['total'] == 4 and res['epoch'] == 'ep1'
-
-    # 1 epoch flip retries once cleanly; 2 flips raise epoch_changed
-    class FlipHost:
-        def __init__(self, max_flips):
-            self.flips, self.max_flips, self.ep = 0, max_flips, 'ep1'
-        def call(self, method, **p):
-            off = p['offset']
-            if off == 2 and self.flips < self.max_flips:
-                self.flips += 1
-                self.ep = f'ep{self.flips + 1}'
-                return {'execution_id': eid, 'epoch': self.ep, 'store': 's', 'generation': 1,
-                        'offset': 2, 'total': 3, 'has_more': False, 'next_offset': None, 'rows': rows[2:3]}
-            part = rows[off:min(off + 2, 3)]
-            more = off + len(part) < 3
-            return {'execution_id': eid, 'epoch': self.ep, 'store': 's', 'generation': 1,
-                    'offset': off, 'total': 3, 'has_more': more, 'next_offset': off + len(part) if more else None,
-                    'rows': part}
-
-    retried = oc_agy.events_all(FlipHost(1), eid, page_size=2)
-    assert retried['epoch'] == 'ep2' and [r['seq'] for r in retried['rows']] == [0, 1, 2]
-    with pytest.raises(SeatError) as exc:
-        oc_agy.events_all(FlipHost(2), eid, page_size=2)
-    assert exc.value.code == 'epoch_changed'
-
-    # Non-advancing page -> malformed_page; truncated page -> incomplete_prefix; forgotten -> event_not_retained
-    class BadPageHost:
-        def __init__(self, mode): self.mode = mode
-        def call(self, method, **p):
-            if self.mode == 'stall':
-                return {'execution_id': eid, 'epoch': 'ep1', 'total': 4, 'has_more': True, 'next_offset': 0, 'rows': rows[:1]}
-            if self.mode == 'trunc':
-                return {'execution_id': eid, 'epoch': 'ep1', 'total': 4, 'has_more': False, 'next_offset': None, 'rows': rows[:1]}
-            if p['offset'] == 0:
-                return {'execution_id': eid, 'epoch': 'ep1', 'total': 4, 'has_more': True, 'next_offset': 2, 'rows': rows[:2]}
-            raise SeatError('conversation was forgotten', code='event_not_retained')
-
-    with pytest.raises(SeatError) as e1:
-        oc_agy.events_all(BadPageHost('stall'), eid, page_size=2)
-    assert e1.value.code == 'malformed_page'
-    with pytest.raises(SeatError) as e2:
-        oc_agy.events_all(BadPageHost('trunc'), eid, page_size=2)
-    assert e2.value.code == 'incomplete_prefix'
-    with pytest.raises(SeatError) as e3:
-        oc_agy.events_all(BadPageHost('forgot'), eid, page_size=2)
-    assert e3.value.code == 'event_not_retained'
-
-
-def test_agy_events_tail_until_a3_and_projection_a4_with_history_fallback(tmp_path, monkeypatch):
-    """U06-L5 A2/A3/A4: backward-paged events_tail_until crosses >50 tool/chunk rows & byte-cut slices;
-    agy_events_to_messages folds verified result_frame, keeps lazy vs hydrated tool_step position parity, marks
-    bodyLimit/outputFailure inline, and falls back to antigravity: History on event_not_retained."""
-    import hashlib
+def test_agy_disk_projection_a4_with_history_fallback(tmp_path, monkeypatch):
+    """U06-L5 A3/A4 on native files: the adapter's finite snapshot is sliced backward, agy_events_to_messages
+    folds a verified result_frame, keeps lazy vs hydrated body position parity, marks bodyLimit/outputFailure
+    inline from adapter envelopes, and falls back to antigravity: History when the live transcript is gone."""
     import oc_agy
     import oc_claude_view as cv
-    from oc_backend import SeatError
+    import oc_history_settings
+    from adapters import agy_transcript
 
     eid = 'agy-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
     nat = 'nat-conv-1'
@@ -1013,6 +942,12 @@ def test_agy_events_tail_until_a3_and_projection_a4_with_history_fallback(tmp_pa
         f'{chunk_body}\n'
         f'END TOOL RESULT DATA · result-1 · 0'
     )
+    read_call = {'block': 0, 'id': 'agy-step-2', 'name': 'mcp_workflowy_node', 'nativeCallId': 'call_1',
+                 'inputBytes': 20, 'previewData': {'verb': 'read'}, 'status': 'stored',
+                 'outputBytes': 276500, 'outputSource': 'retained-original'}
+    big_call = {'block': 0, 'id': 'agy-step-4', 'name': 'run_command', 'nativeCallId': 'call_2',
+                'inputBytes': 15, 'previewData': {'cmd': 'ls'}, 'status': 'stored',
+                'outputBytes': 9000000, 'outputSource': 'committed-step'}
     rows = [
         {'seq': 0, 'uuid': 'u0', 'time': '2026-12-08T01:00:00Z', 'generation': 1, 'native_session_id': nat,
          'step_index': 0, 'native_type': 'USER_INPUT', 'native_source': 'USER_EXPLICIT', 'native_status': 'DONE',
@@ -1023,17 +958,18 @@ def test_agy_events_tail_until_a3_and_projection_a4_with_history_fallback(tmp_pa
          'usage': {'input_tokens': 1000, 'cache_read_tokens': 9000, 'output_tokens': 50}},
         {'seq': 2, 'uuid': 'u2', 'time': '2026-12-08T01:00:02Z', 'generation': 1, 'native_session_id': nat,
          'step_index': 2, 'native_type': 'GENERIC', 'native_source': 'MODEL', 'native_status': 'DONE',
-         'text': '', 'calls': [{'block': 0, 'id': 'agy-step-2', 'name': 'mcp_workflowy_node', 'nativeCallId': 'call_1',
-                                'inputBytes': 20, 'previewData': {'verb': 'read'}, 'status': 'stored',
-                                'outputBytes': 276500, 'outputSource': 'retained-original'}]},
+         'text': '', 'calls': [read_call], '_tool_bodies': [
+             {'call': read_call, 'bodyLimit': False,
+              'input': '{"verb":"read","params":{"node_handle":"[ap:X]"}}',
+              'output': 'full body text', 'outputFailure': None}]},
         {'seq': 3, 'uuid': 'u3', 'time': '2026-12-08T01:00:03Z', 'generation': 1, 'native_session_id': nat,
          'step_index': 3, 'native_type': 'USER_INPUT', 'native_source': 'SYSTEM_SDK', 'native_status': 'DONE',
          'text': injected, 'calls': []},
         {'seq': 4, 'uuid': 'u4', 'time': '2026-12-08T01:00:04Z', 'generation': 1, 'native_session_id': nat,
          'step_index': 4, 'native_type': 'GENERIC', 'native_source': 'MODEL', 'native_status': 'DONE',
-         'text': '', 'calls': [{'block': 0, 'id': 'agy-step-4', 'name': 'run_command', 'nativeCallId': 'call_2',
-                                'inputBytes': 15, 'previewData': {'cmd': 'ls'}, 'status': 'stored',
-                                'outputBytes': 9000000, 'outputSource': 'committed-step'}]},
+         'text': '', 'calls': [big_call], '_tool_bodies': [
+             {'call': big_call, 'bodyLimit': True, 'input': None, 'output': None,
+              'outputFailure': 'size exceeded'}]},
         {'seq': 5, 'uuid': 'u5', 'time': '2026-12-08T01:00:05Z', 'generation': 1, 'native_session_id': nat,
          'step_index': 5, 'native_type': 'SYSTEM_MESSAGE', 'native_source': 'SYSTEM', 'native_status': 'DONE',
          'text': 'Task finished', 'calls': []},
@@ -1042,82 +978,57 @@ def test_agy_events_tail_until_a3_and_projection_a4_with_history_fallback(tmp_pa
          'text': '   ', 'calls': []},  # empty planner skipped
     ]
 
-    step_calls = []
-    class FakeHost:
-        def __init__(self, *, forget_step=False):
-            self.forget_step = forget_step
-        def call(self, method, **p):
-            op = p['operation']
-            if op == 'events':
-                off, lim = p['offset'], p['limit']
-                # Force byte-cut continuation (max 2 rows per page)
-                take = min(lim, 2)
-                part = rows[off:off + take]
-                more = off + len(part) < len(rows)
-                return {'execution_id': eid, 'epoch': 'ep1', 'store': 's', 'generation': 1,
-                        'offset': off, 'total': len(rows), 'has_more': more,
-                        'next_offset': off + len(part) if more else None, 'rows': part}
-            if op == 'tool_step':
-                step_calls.append(p['step_index'])
-                if self.forget_step:
-                    raise SeatError('conversation was forgotten', code='event_not_retained')
-                if p['step_index'] == 2:
-                    return {'call': rows[2]['calls'][0], 'bodyLimit': False,
-                            'input': '{"verb":"read","params":{"node_handle":"[ap:X]"}}',
-                            'output': 'full body text', 'outputFailure': None}
-                return {'call': rows[4]['calls'][0], 'bodyLimit': True,
-                        'input': None, 'output': None, 'outputFailure': 'size exceeded'}
-            raise AssertionError(op)
+    def page(sid, **kwargs):
+        return {'execution_id': sid, 'host_uuid': sid[4:], 'rows': [dict(row) for row in rows],
+                'total': len(rows), 'epoch': 'agy-files/1:test', 'witness': {},
+                'sources': [{'native_session_id': nat, 'generation': 1}]}
 
-    # Lazy (include_tool_bodies=False): ZERO tool_step calls, injected frame folded, empty planner skipped
-    lazy = cv.agy_messages(eid, host=FakeHost(), include_tool_bodies=False)
-    assert step_calls == []
+    monkeypatch.setattr(agy_transcript, 'read_session', page)
+    monkeypatch.setattr(agy_transcript, 'read_synthetic_steps',
+                        lambda *args, **kwargs: {'steps': set(), 'step_index': set(), 'hashes': set()})
+
+    # Lazy: the injected frame is folded, the empty planner skipped, no body materialized
+    lazy = cv.agy_messages(eid, include_tool_bodies=False)
     assert [m['id'] for m in lazy] == ['u0', 'u1', 'u2', 'u4', 'u5']
     assert [m['type'] for m in lazy] == ['user', 'assistant', 'assistant', 'assistant', 'synthetic']
     assert lazy[1]['tokens'] == {'input': 1000, 'output': 50, 'reasoning': 0, 'cache': {'read': 9000, 'write': 0}}
     assert lazy[2]['content'][0]['state']['input'] == {'verb': 'read'}
+    assert 'content' not in lazy[2]['content'][0]['state']
 
-    # Hydrated (include_tool_bodies=True): exact same message count & order (A4 parity invariant)
-    hydrated = cv.agy_messages(eid, host=FakeHost(), include_tool_bodies=True)
+    # Hydrated: exact same message count & order (A4 parity invariant)
+    hydrated = cv.agy_messages(eid, include_tool_bodies=True)
     assert [m['id'] for m in hydrated] == [m['id'] for m in lazy]
-    assert step_calls == [2, 4]
     assert hydrated[2]['content'][0]['state']['input'] == {'verb': 'read', 'params': {'node_handle': '[ap:X]'}}
     assert hydrated[2]['content'][0]['state']['content'][0]['text'] == 'full body text'
-    assert '[body omitted by host 8 MiB tool_step limit]' in hydrated[3]['content'][0]['state']['content'][0]['text']
+    assert ('[body omitted by 8 MiB tool-body limit] (size exceeded)'
+            in hydrated[3]['content'][0]['state']['content'][0]['text'])
 
-    # tool_name_filter hydrates only matching tool, never changing message positions (A4)
-    step_calls.clear()
-    filtered = cv.agy_messages(eid, host=FakeHost(), include_tool_bodies=True, tool_name_filter='mcp_workflowy_node')
-    assert step_calls == [2] and [m['id'] for m in filtered] == [m['id'] for m in lazy]
+    # tool_name_filter hydrates only the matching tool, never changing message positions (A4)
+    filtered = cv.agy_messages(eid, include_tool_bodies=True, tool_name_filter='mcp_workflowy_node')
+    assert [m['id'] for m in filtered] == [m['id'] for m in lazy]
+    assert 'content' not in filtered[3]['content'][0]['state']
 
-    # event_not_retained on tool_step aborts live read cleanly (no partial live emission)
-    with pytest.raises(SeatError) as exc:
-        cv.agy_messages(eid, host=FakeHost(forget_step=True), include_tool_bodies=True)
-    assert exc.value.code == 'event_not_retained'
-
-    # events_tail_until walks backward past 60+ tool/chunk rows in page_size=25 slices
+    # events_tail_until selects backward from one fixed snapshot, past 60+ tool rows in page_size=25 slices
     big_rows = [rows[0], rows[1]] + [
-        {'seq': 2 + i, 'uuid': f't{i}', 'time': '2026-12-08T01:01:00Z', 'generation': 1, 'native_session_id': nat,
-         'step_index': 2 + i, 'native_type': 'GENERIC', 'native_source': 'MODEL', 'native_status': 'DONE',
-         'text': '', 'calls': [{'block': 0, 'id': f'agy-step-{2 + i}', 'name': 'read_file', 'status': 'stored',
-                                'outputBytes': 10, 'outputSource': 'committed-step'}]}
-        for i in range(60)
-    ]
-    class BigHost:
-        def call(self, method, **p):
-            off, lim = p['offset'], p['limit']
-            part = big_rows[off:off + min(lim, 15)]  # also exercises forward continuation inside each backward slice
-            more = off + len(part) < len(big_rows)
-            return {'execution_id': eid, 'epoch': 'ep1', 'store': 's', 'generation': 1,
-                    'offset': off, 'total': len(big_rows), 'has_more': more,
-                    'next_offset': off + len(part) if more else None, 'rows': part}
-    tail = oc_agy.events_tail_until(BigHost(), eid, lambda rs: any(r['native_type'] == 'USER_INPUT' for r in rs), page_size=25)
+        {'seq': 2 + i, 'uuid': f't{i}', 'time': '2026-12-08T01:01:00Z', 'generation': 1,
+         'native_session_id': nat, 'step_index': 2 + i, 'native_type': 'GENERIC',
+         'native_source': 'MODEL', 'native_status': 'DONE', 'text': '', 'calls': [
+             {'block': 0, 'id': f'agy-step-{2 + i}', 'name': 'read_file', 'status': 'stored',
+              'outputBytes': 10, 'outputSource': 'committed-step'}]}
+        for i in range(60)]
+
+    def big_page(sid, **kwargs):
+        return {'execution_id': sid, 'host_uuid': sid[4:], 'rows': big_rows, 'total': len(big_rows),
+                'epoch': 'agy-files/1:big', 'witness': {},
+                'sources': [{'native_session_id': nat, 'generation': 1}]}
+
+    monkeypatch.setattr(agy_transcript, 'read_session', big_page)
+    tail = oc_agy.events_tail_until(None, eid, lambda rs: any(r['native_type'] == 'USER_INPUT' for r in rs),
+                                    page_size=25)
     assert tail['complete'] is True and tail['rows'][0]['uuid'] == 'u0' and len(tail['rows']) == 62
 
-    # conversation() keys agy- as antigravity:<sid> (never opencode:<sid>) and falls back to History when forgotten
-    import dataclasses
-    import oc_history_settings
-    settings = dataclasses.replace(
+    # conversation() keys agy- as antigravity:<sid> and falls back to History when the live transcript is gone
+    settings = replace(
         oc_history_settings.load(), archive_path=tmp_path / 'history.sqlite3',
         originals_dir=tmp_path / 'orig', lock_dir=tmp_path / 'locks')
     con = h.open_archive(settings.archive_path)
@@ -1132,8 +1043,12 @@ def test_agy_events_tail_until_a3_and_projection_a4_with_history_fallback(tmp_pa
                           'source_json': json.dumps({'execution_id': eid})},
                     reduced, ledger={}, unit_telemetry={}, settings=settings)
     con.close()
-    monkeypatch.setattr(oc_agy, 'connect', lambda **kw: FakeHost(forget_step=True))
+
+    def gone(sid, **kwargs):
+        raise FileNotFoundError(f'no native transcript for {sid}')
+
+    monkeypatch.setattr(agy_transcript, 'read_session', gone)
     res = cv.conversation('antigravity:' + eid, include_tool_bodies=True, _settings=settings)
     assert res['key'] == 'antigravity:' + eid and res['copy'] == 'History'
     assert [m['type'] for m in res['messages']] == ['user', 'assistant']
-    assert 'event_not_retained' in res['notes'][0] or 'forgotten' in res['notes'][0]
+    assert 'live unavailable' in res['notes'][0]

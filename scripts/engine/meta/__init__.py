@@ -3454,9 +3454,9 @@ class Meta:
 
     # @beacon[
     #   id=engine-meta@_session_view,
-    #   slice_labels=opc-program-core,opc-engine,
+    #   slice_labels=opc-program-core,opc-engine,opc-room-api,
     #   kind=ast,
-    #   comment=Project one index or cold-read row into the canonical SessionView every listing and card reads: birth class and accounting owner, orthogonal assessment, card phase, Conductor tenure from seats_tenures (a primary-role tenure's title then number naming manager_session, ahead of a card label) and the kept legacy Reading beside it, with the batch's grouped legs, closes and tenures reused so a page is never one query per session. W6-Engine-Typed: the seven typed meta_sessions columns (has_card1, job_root_ap, worktree_path, repo_root, seat_role_id, record_dock_uuid, assignment_purpose) are projected beside them, with safe defaults on a row read before the cutover.,
+    #   comment=Project indexed and cold-read rows into canonical SessionView with birth class, accounting owner, assessment, card phase and primary-role tenure identity; reuse grouped legs/closes/tenures and preserve all seven typed meta_sessions columns. Native conversation identity comes directly from source-owned facts rather than display-card inference.,
     # ]
     def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None, *,
                       legs: dict | None = None, closes: dict | None = None,
@@ -3468,7 +3468,8 @@ class Meta:
         the index once per session; None keeps the per-row reads. Canonical phase and metadata come
         from this answer's row, including fresh rows, never a reverse mapping of the legacy Reading. A History prune
         is terminal evidence from History itself, independent of the live backend's current availability. P3b projects
-        the card's generation, account, manager_session, display, prompt_drift and (deep-copied) context beside it."""
+        the card's generation, account, manager_session, display, prompt_drift and (deep-copied) context beside it.
+        Native conversation identity comes from this indexed or fresh row's source-owned facts."""
         catalog = session_kinds.catalog() if catalog is None else catalog
         facts = row.get("facts") or {}
         evidence = {"history": coverage.get("history")} if row.get("history") == "pruned" else coverage
@@ -3554,6 +3555,8 @@ class Meta:
                            tenure=tenure, is_conductor=is_conductor, fork_source=fork_source,
                            generation=generation, account=account, manager_session=manager_session,
                            display=display, prompt_drift=prompt_drift, context=context,
+                           native_session_id=facts.get("native_session_id")
+                           if isinstance(facts.get("native_session_id"), str) else None,
                            fork_at=rules.fork_boundary_epoch((facts or row) if isinstance(facts, dict) else row,
                                                              catalog=catalog),
                            has_card1=int(row.get("has_card1") or 0),

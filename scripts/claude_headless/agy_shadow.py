@@ -18,7 +18,7 @@ from pathlib import Path
 import sqlite3
 
 from .agy_delivery import Delivery
-from . import host_enums
+from . import agy_control, agy_reads, host_enums
 from .agy_lifecycle import LifecycleTranscript
 from .store import AGY_KINDS, agy_execution_facts, agy_order_facts
 
@@ -42,7 +42,7 @@ def value_digest(record, key):
 #   id=opc-neon-host@ShadowStore,
 #   slice_labels=opc-neon-host,opc-host-store,
 #   kind=ast,
-#   comment=A read-only snapshot with buffered puts and raw appends: the store a shadow reconciliation runs on; it writes nothing. One read transaction for the whole job; reads see the snapshot overlaid with the job's puts in live rowid order; agy_file_put compares an existing original and buffers only a create.,
+#   comment=Overlay canonical typed Neon control reads in one read-only snapshot and buffer prepared puts, native byte-index facts and file effects for the observer; no native body copy or legacy-table fallback is read or written.,
 # ]
 class ShadowStore:
     """The Store surface the sequence uses, over one read-only snapshot, with every effect buffered.
@@ -75,9 +75,7 @@ class ShadowStore:
         return None if row is None else row[0]
 
     def stored_text(self, kind, host_uuid, key=''):
-        row = self.db.execute('SELECT body FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?',
-                              (kind, host_uuid, str(key))).fetchone()
-        return row[0] if row else None
+        return agy_reads.record_text(self.db, kind, host_uuid, key)
 
     def current_text(self, kind, host_uuid, key=''):
         entry = self.overlay.get((kind, host_uuid, str(key)))
@@ -90,11 +88,8 @@ class ShadowStore:
         return json.loads(text) if text is not None else None
 
     def agy_records(self, kind, host_uuid=None):
-        sql, args = 'SELECT rowid, host_uuid, record_key, body FROM agy_records WHERE kind=?', (kind,)
-        if host_uuid is not None:
-            sql += ' AND host_uuid=?'
-            args += (host_uuid,)
-        rows = [(rowid, text) for rowid, owner, key, text in self.db.execute(sql + ' ORDER BY rowid', args)
+        rows = [(rowid, agy_control.text(body)) for rowid, owner, key, body in agy_reads.record_rows(
+            self.db, kind, host_uuid)
                 if (kind, owner, key) not in self.overlay]
         rows += [(_OVERLAY_BASE + order, text) for (k, owner, key), (order, text) in self.overlay.items()
                  if k == kind and (host_uuid is None or owner == host_uuid)]
@@ -104,12 +99,21 @@ class ShadowStore:
         if kind not in AGY_KINDS:
             raise ValueError('unsupported Antigravity record kind')
         key = str(key)
-        text = json.dumps(body, ensure_ascii=False)
+        session = body if kind == 'execution' else self.agy_get('execution', host_uuid) or {}
+        item = agy_control.encode(kind, host_uuid, key, body, generation=session.get('generation'))
+        text = item.text
         if self.current_text(kind, host_uuid, key) == text:
             return  # the live store's write-on-change: no statement, no move
         self.order += 1
         self.overlay[(kind, host_uuid, key)] = (self.order, text)
         self.log.append(('put', self.phase, kind, host_uuid, key))
+
+    def agy_index_entries(self, host_uuid, entries):
+        """Buffer byte coordinates only; they travel with the observation unit, not as native puts."""
+        for entry in entries:
+            facts = agy_order_facts(entry)
+            if facts is not None:
+                self.log.append(('order', self.phase, host_uuid, facts))
 
     def agy_raw_append(self, path, offset, data):
         self.log.append(('raw', self.phase, str(path), offset, bytes(data)))
@@ -220,7 +224,7 @@ def nothing_new(store, sid, generation, record):
     the source's offset, pending, prefix_ok, reconciled and reason as stored: only the source's observation stamp
     may differ. (The execution record carries no context report: ``card_body`` computes it, DECISION [ap:MBACWL].)"""
     observation, effects, files = changed_puts(store, sid, generation)
-    if observation or effects or files or any(entry[0] == 'raw' for entry in store.log):
+    if observation or effects or files or any(entry[0] in ('raw', 'order') for entry in store.log):
         return False  # a capture append, or a cut of an uncommitted capture tail, is an effect
     stored_source = store.stored_text('source', sid, generation)
     final_source = store.current_text('source', sid, generation)
@@ -237,21 +241,19 @@ class Unit:
 
     def __init__(self, kind):
         self.kind = kind
-        self.puts, self.files, self.raw, self.keys = [], [], None, []
+        self.puts, self.files, self.raw, self.keys, self.order = [], [], None, [], []
 
     @property
     def put_count(self):
-        return len(self.puts)
+        return len(self.puts) + len(self.order)
 
     @property
     def size(self):
         return (sum(len(text.encode('utf-8')) for _, text, _ in self.puts) + sum(len(data) for _, data in self.files)
-                + (len(self.raw[2]) if self.raw else 0))
+                + (len(self.raw[2]) if self.raw else 0) + len(agy_control.text(self.order).encode('utf-8')))
 
 
 def _put(key, text, facts=None):
-    if facts is None and key[0] == 'native':
-        facts = agy_order_facts(json.loads(text))  # the kept order's facts ([ap:NQ6Z23] §6 R3), decoded here, never on the loop
     return key, text, facts
 
 
@@ -274,6 +276,7 @@ def plan(store, view, snapshot_record, *, frame_puts=FRAME_PUTS, frame_bytes=FRA
     # as the job read it with only the keys that step changed.
     first = Unit('observation')
     first.puts = [_put(key, text) for key, text in observation]
+    first.order = [(entry[2], entry[3]) for entry in store.log if entry[0] == 'order']
     raws = [entry for entry in store.log if entry[0] == 'raw']
     if raws:
         _, _, path, offset, data = raws[-1]
@@ -310,7 +313,7 @@ def plan(store, view, snapshot_record, *, frame_puts=FRAME_PUTS, frame_bytes=FRA
     # The closing unit: the source with reconciled true, the encoded execution record, the keys that changed.
     closing = Unit('closing')
     rest_keys = _key_entries(seen['record_after'], final_record)
-    record_text = json.dumps(final_record, ensure_ascii=False)
+    record_text = agy_control.encode('execution', sid, '', final_record).text
     stored_record_text = store.stored_text(*record_key)
     record_facts = agy_execution_facts(final_record)
 
@@ -324,11 +327,12 @@ def plan(store, view, snapshot_record, *, frame_puts=FRAME_PUTS, frame_bytes=FRA
             frame_puts_list.append(_put(source_key, final_source))
         if record_text != stored_record_text:
             frame_puts_list.append(_put(record_key, record_text, record_facts))
-        frame = {'puts': [host_enums.AgyEncodedPut(*key, text, facts) for key, text, facts in frame_puts_list],
+        frame = {'puts': [_encoded(key, text, generation) for key, text, facts in frame_puts_list],
+                 'order': first.order,
                  'files': [item for unit in units for item in unit.files], 'raw': first.raw,
                  'keys': _key_entries(snapshot_record, final_record), 'units': ['observation', 'closing'],
                  'oversize': False}
-        if not frame['puts'] and not frame['files'] and not frame['raw'] and not frame['keys']:
+        if not frame['puts'] and not frame['files'] and not frame['raw'] and not frame['keys'] and not frame['order']:
             return []
         frame['oversize'] = len(frame['puts']) > frame_puts or _frame_size(frame) > frame_bytes
         return [frame]
@@ -348,10 +352,10 @@ def plan(store, view, snapshot_record, *, frame_puts=FRAME_PUTS, frame_bytes=FRA
     frames, packed = [], []
     for unit in [first, *units, closing]:
         if packed and not _fits([*packed, unit], frame_puts, frame_bytes):
-            frames.append(_frame(packed, frame_puts, frame_bytes))
+            frames.append(_frame(packed, frame_puts, frame_bytes, generation))
             packed = []
         packed.append(unit)
-    frames.append(_frame(packed, frame_puts, frame_bytes))
+    frames.append(_frame(packed, frame_puts, frame_bytes, generation))
     return frames
 
 
@@ -372,11 +376,18 @@ def _fits(units, frame_puts, frame_bytes, extra=(0, 0)):
 
 def _frame_size(frame):
     return (sum(len(item.text.encode('utf-8')) for item in frame['puts']) + sum(len(d) for _, d in frame['files'])
-            + (len(frame['raw'][2]) if frame['raw'] else 0))
+            + (len(frame['raw'][2]) if frame['raw'] else 0)
+            + len(agy_control.text(frame.get('order', ())).encode('utf-8')))
 
 
-def _frame(units, frame_puts, frame_bytes):
-    frame = {'puts': [host_enums.AgyEncodedPut(*key, text, facts) for unit in units for key, text, facts in unit.puts],
+def _encoded(key, text, generation=None):
+    """Extract typed columns in the observer, never in the host's frame-apply loop."""
+    return agy_control.encode(*key, json.loads(text), generation=generation)
+
+
+def _frame(units, frame_puts, frame_bytes, generation=None):
+    frame = {'puts': [_encoded(key, text, generation) for unit in units for key, text, facts in unit.puts],
+             'order': [row for unit in units for row in unit.order],
              'files': [item for unit in units for item in unit.files],
              'raw': next((unit.raw for unit in units if unit.raw), None),
              'keys': [entry for unit in units for entry in unit.keys],

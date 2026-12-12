@@ -259,7 +259,14 @@ def _attempt_summary(row, *, include_body: bool = False) -> dict:
     return data
 
 
+# @beacon[
+#   id=engine-room@_session_data,
+#   slice_labels=opc-room-api,opc-engine,
+#   kind=ast,
+#   comment=Serialize the same SessionView for detail and listings, projecting the source-owned native_session_id scalar without new storage or private caller SQL; preserve lifecycle, context and attribution fields.,
+# ]
 def _session_data(view):
+    """The common read-only session projection, including native conversation identity."""
     assessment = view.assessment or {}
     work, lifecycle = assessment.get("work") or {}, assessment.get("lifecycle") or {}
     tenure = getattr(view, "tenure", None)
@@ -281,6 +288,7 @@ def _session_data(view):
             # P3b: the card's projected display facts, strictly additive. ``context`` is deep-copied so a caller that
             # mutates its answer never touches the cached SessionView; an OpenCode row has no card context (None).
             "generation": view.generation,
+            "native_session_id": view.native_session_id,
             "account": dict(view.account) if isinstance(view.account, dict) else None,
             "manager_session": view.manager_session,
             "display": dict(view.display) if isinstance(view.display, dict) else None,

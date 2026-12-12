@@ -6,18 +6,19 @@ character compact-JSON input preview for each tool call, with its status and any
 child conversation link. It saves **no thinking, tool output or attachments**.
 Native fork transcripts retain their copied base conversation, in file order.
 
-Neon keys are `antigravity:agy-<host UUID>`. The shared reducer reads committed
-Host conversation pages, also used by live Manager memory, rather than parsing
-native transcripts again. Exact row UUIDs, native clocks and first-source resume
-identity are retained; meta, thinking and injected tool-result bodies are omitted.
-The native History reduction still carries no tool previews. Its witness
-identifies the Store, conversation epoch, generation and hashed committed prefix;
-an older overlapping capture cannot replace a longer prefix.
+Neon keys are `antigravity:agy-<host UUID>`. History and live Manager memory use
+the same pure on-disk adapter, `scripts/adapters/agy_transcript.py`, without waiting
+for a host card or copying native bodies into the host store. Exact UUID5 turn
+identities and native clocks are retained; metadata, thinking and injected tool
+results are omitted, and the reduction still carries no tool previews. Automated
+inputs are attributed from read-only Send metadata, never host receipt IPC.
+Each capture witnesses the native files' identities and complete-line prefix
+hashes; an older overlapping capture cannot replace a longer prefix.
 
 Neon participates in capture, sweep, monthly export, rebuild, verification and
 the App's read-only History view. Its execution can be trimmed after a current
-closed-with-proof card, while the host advertises `export_original` and
-`forget_neon`. Native conversation removal is separate: History requests it
+closed-with-proof card, while the host advertises `forget_neon`. Native
+conversation removal is separate: History requests it
 only while the host advertises `forget_native`; History never deletes a native file.
 
 Archiving and dry runs delete nothing. Only an explicit `history prune`, or a
@@ -257,7 +258,7 @@ The 15-minute host pruner shares these gates. Both planners retain the
    active-session API; Neon uses seam 1's `card/1` phase and closed-with-proof
    predicate (`process.state == 'absent'`, `process.absence_proved`, and
    `close.state != 'closing'`), and stays held under R3 until the host
-   advertises both `export_original` and `forget_neon`.
+   advertises `forget_neon`.
 4. **R4:** the ★ store must be present, readable, parseable and carry `lineage`;
     otherwise every program is held. With that standing, a program's **Keep**
     mark holds a sealed program whole (`program is kept`), and so does its
@@ -852,19 +853,23 @@ drive backup). One gzip tar per conversation, filed by the UTC month of its
   conversation files (`native/conversations/<conversationId>.db` with any `-wal`
    and `-shm`, `native/brain/<conversationId>/`, and
    `native/annotations/<conversationId>.pbtxt`; omitted when the execution
-  never got a `native_session_id`), and `agy-records.json` + `agy-events.json`
-   read from P1's `export_original` under one consistent `cut` (no derived rows).
-   `agy-cut.json` records that cut. `native-index.json` copies the conversation's
-   summary, parent and full-text chunk rows through a read-only committed SQLite
-   snapshot, WAL included, plus its metadata-cache entry. Restore writes no index row.
+  never got a `native_session_id`), `agy-meta.json` (the execution's identity,
+  run folder, cwd and labels) and `native-index.json`, which copies the
+  conversation's summary, parent and full-text chunk rows through a read-only
+  committed SQLite snapshot, WAL included, plus its metadata-cache entry.
+  Restore writes no index row.
    SQLite BLOB values, including `raw_summary`, are lossless `{"$bytes":"<base64>"}` values.
+   A format-1 original written before this layout — `agy-records.json`,
+   `agy-events.json` and `agy-cut.json` read from the host under one consistent
+   cut — stays readable and file-restorable; those members are never written again.
 - `full-originals/YYYY-MM/antigravity-native-<UUID>.tar.gz`: an unnamed
   conversation's own files and `native-index.json`. Aside originals are named
   `antigravity-aside-<UUID>-<boot id>-<folder number>-<free number>.tar.gz`;
   their members retain each file's whole path under the parked root.
 - Every file carries `manifest.json`: key, backend, program, title,
   `created_at`, `written_at`, the stored witnesses, and each member's source,
-  size and SHA-256.
+  size and SHA-256. A Neon execution original is format 2; every other original
+  is format 1, and format 1 Neon originals stay readable.
 
 Each file is written to a temp file in its month folder, fsynced, atomically
 replaced, then read back member by member against the SHA-256 of what was
@@ -902,23 +907,22 @@ through OpenCode's own import route. Claude restores the transcript, its folder
 and the host run files, then asks the host's `reinstate` verb to lift the tombstone
 or insert the original record. Neon restores its run folder (rebased under
 `<state_root>/antigravity/<uuid>`) and native conversation files under
-`~/.gemini/antigravity-cli/` without replacing existing files, then sends the
-original's `records` (excluding the execution row) and `events` rows in pages
-(at most 200 rows and 1 MiB each) followed by `commit: {record}` to `reinstate`
-(N1.3), printing `resumable` or `readable, not resumable`. Only `run_dir` and
-the expected transcript path move to those restored locations; cwd, program,
-labels and other fields stay as stored. Nothing is launched and no login is copied.
+`~/.gemini/antigravity-cli/` without replacing existing files, and reports
+`readable, not resumable: native and run-folder files restored on disk; host rows
+are not reinstated` — the forgotten tombstone stays, but the host's rows are not
+reinstated, so its turns read from History and the original and new work starts
+in a fresh seat.
+Nothing is launched and no login is copied.
 
-On a host advertising `forget_native`, restore first sends its initial
-`reinstate` page with the native witness. The host returns the restore id and
-`prior`, and holds the conversation as `restoring` before History writes a file.
-History writes native files only for `prior: removed`, from archive bytes through
-`antigravity-restoring/<restore id>/`, by a hard link that replaces nothing.
-For `released` or `none`, it only compares the standing native files, stopping
-with `conflict` if they differ. Later pages and the commit carry that restore id.
-An interrupted restore is the host's rollback, not a second History deleter.
-`history restore antigravity-native:UUID` uses the same order through
-`restore_native`. No restore opens a parked file or modifies the original.
+`history restore antigravity-native:UUID` restores an unnamed conversation through
+the host's `restore_native` verb. Its first call carries the native witness; the
+host returns the restore id and `prior`, and holds the conversation as `restoring`
+before History writes a file. History writes native files only for `prior: removed`,
+from archive bytes through `antigravity-restoring/<restore id>/`, by a hard link
+that replaces nothing. For `released` or `none`, it only compares the standing
+native files, stopping with `conflict` if they differ. The commit carries that
+restore id. An interrupted restore is the host's rollback, not a second History
+deleter. No restore opens a parked file or modifies the original.
 
 A Claude original without its run folder (the folder was already gone when the
 conversation was trimmed) restores too: the transcript and its folder come back
@@ -930,12 +934,14 @@ run folder; new work goes to a fresh seat.
 
 The command reads and verifies the original without changing it. Existing files
 and sessions are compared, never overwritten (a transcript that has grown from
-the original is accepted). After verifying the live conversation, it clears
-History's trim mark for exactly those keys and republishes their backup images,
-so the normal archiver follows later turns under the same keys. No mark store is
-touched. A re-run verifies what is already back and completes an interruption;
-after completion it reports `already restored` without changing conversation
-data, History rows or images. Each conversation has one plain outcome line and
+the original is accepted). After verifying a conversation back as live (Claude,
+OpenCode or an unnamed Neon conversation), it clears History's trim mark for
+exactly those keys and republishes their backup images, so the normal archiver
+follows later turns under the same keys; a Neon execution restore clears nothing
+because the host rows stay forgotten. No mark store is touched. A re-run verifies
+what is already back and completes an interruption; after completion it reports
+`already restored` without changing conversation data, History rows or images.
+Each conversation has one plain outcome line and
 one log entry; a compact JSON result follows. Exit 0 means every conversation is
 restored/already restored, 1 means an incomplete outcome, 2 a usage error. There
 is no confirmation, preparatory step or extra flag.

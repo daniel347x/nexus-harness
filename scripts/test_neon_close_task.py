@@ -754,7 +754,7 @@ def _run_birth_worker_job(store, record):
     ('state_initializing', {'state': 'initializing'}, None),
     ('own_turn_running', {'own_turn': 'running'}, None),
     ('last_hook_reference_set', {'last_hook_reference': {'conversationId': 'c', 'transcriptPath': '/tmp/t'}}, None),
-    ('committed_native_row', {}, 'native'),
+    ('source_last_step', {}, 'source'),
     ('current_gen_receipt', {}, 'receipt'),
 ])
 def test_birth_proof_strictly_excludes_every_first_input_and_turn_fact(tmp_path, case, overrides, extra_kind):
@@ -764,11 +764,10 @@ def test_birth_proof_strictly_excludes_every_first_input_and_turn_fact(tmp_path,
     try:
         record = _birth_record(tmp_path, **overrides)
         store.agy_put('execution', record['host_uuid'], record)
-        if extra_kind == 'native':
-            store.agy_put('native', record['host_uuid'], {
-                'generation': record['generation'], 'status': 'DONE',
-                'normalized': {'step_index': 0, 'cursor': '1:0:10:aa', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT'},
-            }, '1:0:10:aa')
+        if extra_kind == 'source':
+            store.agy_put('source', record['host_uuid'], {
+                'generation': record['generation'], 'offset': 0, 'last_step': 0,
+                'prefix_ok': True, 'reconciled': True}, record['generation'])
         elif extra_kind == 'receipt':
             mid = '00000000-0000-4000-8000-000000000299'
             store.agy_put('receipt', record['host_uuid'], {
@@ -986,10 +985,7 @@ def test_reconcile_background_tasks_uses_never_turned_record_excludes_receipts_a
         wake_pending=None,
     )
     session.save()
-    feed.store.agy_put('native', session.sid, {
-        'generation': 2, 'origin_generation': 1, 'replayed_history': True, 'status': 'DONE',
-        'normalized': {'step_index': 0, 'cursor': '1:0:10:aa', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT'},
-    }, '2:0:10:aa')
+    # Phase 4c stores no replayed native bodies at all; the same quiet resumed record still proves complete.
     assert never_turned_record(session.record) is True
     session.reconcile_background_tasks()
     assert session.record['tasks']['coverage'] == 'complete'

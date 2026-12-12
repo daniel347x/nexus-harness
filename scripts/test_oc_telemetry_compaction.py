@@ -176,19 +176,15 @@ def compacted_host(tmp_path):
     """A host database holding one Neon Conductor whose hooks.bin and stored events show the compacted run above."""
     path = tmp_path / "host.sqlite3"
     con = sqlite3.connect(path)
-    con.executescript("""
-        CREATE TABLE agy_records(kind TEXT NOT NULL, host_uuid TEXT NOT NULL, record_key TEXT NOT NULL,
-          body TEXT NOT NULL, PRIMARY KEY(kind,host_uuid,record_key));
-        CREATE TABLE agy_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, host_uuid TEXT NOT NULL,
-          generation INTEGER NOT NULL, time REAL NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);
+    con.executescript(A.CONTROL_SCHEMA + """
         CREATE TABLE agy_backfill(host_uuid TEXT PRIMARY KEY, order_epoch INTEGER NOT NULL);
-        CREATE TABLE agy_versions(host_uuid TEXT PRIMARY KEY, version INTEGER NOT NULL);
+        CREATE TABLE agy_versions(host_uuid TEXT PRIMARY KEY, version INTEGER NOT NULL,
+          records_version INTEGER NOT NULL DEFAULT 0);
     """)
     root = tmp_path / "antigravity"
-    con.execute("INSERT INTO agy_records VALUES ('execution', ?, '', ?)",
-                (A.HOST, json.dumps({**A.execution(A.HOST), "run_dir": str(root / A.HOST / "generation-1")})))
+    A.add_execution(con, A.HOST, {**A.execution(A.HOST), "run_dir": str(root / A.HOST / "generation-1")})
     con.execute("INSERT INTO agy_backfill VALUES (?, 1)", (A.HOST,))
-    con.execute("INSERT INTO agy_versions VALUES (?, 10)", (A.HOST,))
+    con.execute("INSERT INTO agy_versions(host_uuid, version) VALUES (?, 10)", (A.HOST,))
     hooks = [(0.0, "SessionStart", {"conversationId": NAT[0], "lastUserInput": A.LAUNCH})]
     # Six invocations (seconds after the host clock's T0, the steps they start at, their one tool call's step):
     # the fourth is the CHECKPOINT's own (nothing pairs to it), the fifth is the first after it.
@@ -223,7 +219,7 @@ def test_a_hooks_and_events_read_carries_the_count_to_the_pane_line(tmp_path, mo
 
 
 def test_steps_cached_before_the_count_existed_are_read_again(tmp_path, monkeypatch):
-    assert T.AGY_STEPS_VERSION == 5
+    assert T.AGY_STEPS_VERSION == 6
     monkeypatch.setattr(T, "CACHE_DIR", tmp_path / "cache")
     s, events = compacted_host(tmp_path)
     stale = {"host_ident": [T.AGY_STEPS_VERSION - 1, "written before the count existed"], "steps": [], "reason": None}

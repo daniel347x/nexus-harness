@@ -7,6 +7,7 @@ and ``Host.dispatch``, the route stored reads take on the core until R4's Reader
 Reader's ``data_version`` watcher) and a tombstone's publication are R4's and P4's, by the Conductor's ruling
 (DECISION [ap:MBACWL] item 1): R4 extends this file with them."""
 import asyncio
+import json
 import threading
 
 from claude_headless import agy_reads
@@ -46,7 +47,13 @@ def test_publication_answers_changes_above_the_pending_version(tmp_path, monkeyp
             v = row['version']
             assert first['version'] == v
             assert (await changes(v))['rows'] == []  # nothing newer than v yet
-            native = store.db.execute('SELECT kind, host_uuid, record_key, body FROM agy_records ORDER BY rowid').fetchall()
+            def control_rows():
+                return [(kind, owner, key, json.dumps(body, ensure_ascii=False, sort_keys=True))
+                        for kind in ('execution', 'receipt', 'source', 'result',
+                                     'control', 'hook', 'hook_sha', 'batch', 'call')
+                        for _rowid, owner, key, body in agy_reads.record_rows(store.db, kind)]
+
+            native = control_rows()
 
             held.set()  # the publisher finishes; no native write follows
             await until(lambda: not agy_reads.card_owed(store.db, record['host_uuid']))
@@ -57,8 +64,7 @@ def test_publication_answers_changes_above_the_pending_version(tmp_path, monkeyp
             assert row['phase'] != 'unknown' and row['delivery']['complete'] is not None
             assert answer['version'] == row['version'] and not answer['has_more']
             # Publication wrote the card and its version, never a native record (§5.7: plain statements, no agy_put).
-            assert store.db.execute('SELECT kind, host_uuid, record_key, body FROM agy_records '
-                                    'ORDER BY rowid').fetchall() == native
+            assert control_rows() == native
             assert (await changes(row['version']))['rows'] == []
             health = await rig.client.acall('health')
             assert health['antigravity']['backfill']['cards_pending'] == 0

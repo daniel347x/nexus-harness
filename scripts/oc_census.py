@@ -1492,7 +1492,7 @@ def _newest_backup(group, local_root):
 #   id=oc-census@tables,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Measure dbstat only on the newest backup copy of the line's backup group when that group is declared kind "sqlite" in the backup catalog (the SQLite group set is discovered, never a letter literal, and any other kind returns {}), decompressed at idle priority into a private temporary census-cache folder and removed on success or failure. Report table and index bytes; the Sunday host-Neon step uses agy_records and never opens the live host store.,
+#   comment=Measure dbstat only on the newest backup copy of a group declared kind "sqlite" by the backup catalog; discover the group set rather than hard-code letters, and return {} for other kinds. Decompress at idle priority into a private temporary census-cache folder and remove it on success or failure. Report table/index bytes, including typed Neon controls, without opening the live host store.,
 # ]
 def tables(line, *, backup_config=None, cache=None):
     group = line.get("backup_group")

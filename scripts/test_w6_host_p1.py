@@ -79,15 +79,18 @@ def test_direct_v1_drop_and_open_escalation_transfer(tmp_path, v2):
     try:
         tables = {row[0] for row in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert not DEAD & tables
-        assert {'agy_records', 'background_task_inputs', 'escalations', 'workflowy_invocations',
+        assert {'agy_sessions', 'agy_sends', 'agy_sources', 'agy_delivery', 'agy_live', 'agy_events',
+                'background_task_inputs', 'escalations', 'workflowy_invocations',
                 'receipts', 'stream_ends'} <= tables
+        assert 'agy_records' not in tables
         assert store.db.execute("SELECT value FROM meta WHERE key='stream_ends_through'").fetchone() is None
         assert store.incident(sid, 'open-alert') == {**alert, 'disposition': None, 'resolved_at': None}
         assert store.incident(sid, 'junk') is None
         assert store.db.execute('SELECT COUNT(*) FROM escalations').fetchone()[0] == 1
-        assert store.db.execute('PRAGMA table_info(agy_records)').fetchall()[0]['name'] == 'kind'
-        assert [r['name'] for r in store.db.execute('PRAGMA table_info(agy_records)')] == [
-            'kind', 'host_uuid', 'record_key', 'body']
+        assert [r['name'] for r in store.db.execute('PRAGMA table_info(agy_sessions)')][:4] == [
+            'host_uuid', 'execution_id', 'native_session_id', 'native_tier_name']
+        assert [r['name'] for r in store.db.execute('PRAGMA table_info(agy_live)')] == [
+            'host_uuid', 'generation', 'kind', 'record_key', 'body_json']
         assert not hasattr(Store, 'migrate_typed_columns')
         assert not hasattr(Store, 'permission') and not hasattr(Store, 'incidents')
     finally:
@@ -352,7 +355,7 @@ def test_receipt_status_flags_reach_batch_read_boundary(store, monkeypatch):
 
 def test_wo4_unchanged_frame_has_zero_commit_and_hooks(store):
     store.agy_put('execution', 'one', {'state': 'ready'})
-    text = store.db.execute("SELECT body FROM agy_records WHERE host_uuid='one'").fetchone()[0]
+    text = json.dumps(store.agy_get('execution', 'one'), ensure_ascii=False)
     before = store.commit_seq, store.agy_version(), store.db.total_changes
     wakes, syncs, sql = [], [], []
     store.agy_card_hook, store.sync_hook = wakes.append, syncs.append
@@ -543,7 +546,7 @@ def test_phase1_production_reader_writer_and_preservation_contract():
     assert 'def seed_readback(' in (SCRIPTS / 'claude_headless/host.py').read_text()
     assert 'def _seed(' in (SCRIPTS / 'engine/meta/closes.py').read_text()
     assert 'def _reclaim_working_store_step(' in (SCRIPTS / 'claude_headless/host.py').read_text()
-    assert 'export_original' in (SCRIPTS / 'history_host_prune.py').read_text()
+    assert 'forget_neon' in (SCRIPTS / 'history_host_prune.py').read_text()
     for filename in ('history_host_prune.py', 'history_trim.py'):
         source = (SCRIPTS / filename).read_text()
         assert 'active_session_references' in source and 'first_launched_at' in source

@@ -30,7 +30,7 @@ import uuid
 
 import pytest
 
-from claude_headless import agy_context, agy_shadow, antigravity, host_enums
+from claude_headless import agy_control, agy_context, agy_reads, agy_shadow, antigravity, host_enums
 from claude_headless.client import Client, HostError
 from claude_headless.agy_context import MORE_TO_OBSERVE, Transcript, context_report
 from claude_headless.agy_delivery import Delivery, canonical, sha
@@ -149,6 +149,10 @@ class Fixture:
             'at': 1.0, 'decider': {'kind': 'dan', 'ref': 'fixture'}, 'reason': 'fixture',
         })
         self.store.agy_put('execution', self.sid, self.record)
+        # Production keeps no system_prompt body: an attach reads the immutable generation-1 launch snapshot.
+        launch = self.run.parent / 'generation-1'
+        launch.mkdir(parents=True, exist_ok=True)
+        (launch / 'system-prompt.txt').write_text('fixture', encoding='utf-8')
         self.open()
 
     # The host side: a Runtime whose session is a real Native object without a frontend.
@@ -216,18 +220,24 @@ class Fixture:
         return self.open(copy.deepcopy(self.points[name]))
 
     def contents(self):
-        """The execution's records, with the stamps a second computation moves masked."""
+        """The execution's typed control records, with the stamps a second computation moves masked."""
         out = {}
-        for kind, key, text in self.store.db.execute(
-                'SELECT kind, record_key, body FROM agy_records WHERE host_uuid=?', (self.sid,)):
-            body = json.loads(text)
-            if kind == 'native':
-                body.pop('arrival_at', None)
-            if kind == 'source':
-                body.pop('observed_at', None)
-            if kind == 'execution':
-                mask_clock_times(body)  # P2 H2.2: preserve state and frontier equivalence, not sample instants.
-            out[(kind, key)] = body
+        for kind in agy_control.KINDS:
+            for _rowid, _owner, key, body in agy_reads.record_rows(self.store.db, kind, self.sid):
+                if kind == 'source':
+                    body.pop('observed_at', None)
+                    scalar = body.get('last_model_invocation_json')
+                    if isinstance(scalar, dict):
+                        scalar.pop('arrival_at', None)  # twin and live observe at different instants
+                if kind == 'batch' and isinstance(body.get('native_prefix'), dict):
+                    prefix = body['native_prefix']
+                    prefix.pop('observed_at', None)
+                    scalar = prefix.get('last_model_invocation_json')
+                    if isinstance(scalar, dict):
+                        scalar.pop('arrival_at', None)
+                if kind == 'execution':
+                    mask_clock_times(body)  # P2 H2.2: preserve state and frontier equivalence, not sample instants.
+                out[(kind, key)] = body
         return out
 
     def capture(self):
@@ -346,7 +356,7 @@ def form_effect(tmp_path, n, scale):
     rows = base_rows(n) + [row(n + 2, content=output)]
     fx.store.agy_put('call', fx.sid, {
         'tool_call_id': 'c1', 'tool_name': 'mcp_workflowy_node', 'tool_args': {'verb': 'read', 'params': {}},
-        'native_status': 'completed', 'native_update': {'rawOutput': output}}, 'c1')
+        'native_status': 'completed', 'native_step_index': n + 2}, 'c1')
     fx.write(rows)
     fx.boundary()
     fx.runtime.missing_hooks(fx.session, 0)  # the turn's end recorded the missing hook (no invocation after yet)
@@ -442,13 +452,6 @@ def test_no_loop_step_grows_with_history(tmp_path, form, scale, record_property)
             assert form in ('big_row', 'large_record') or unit['puts'] > 200
         if form == 'big_row':
             assert health['oversize_units'] >= 1  # the 2 MiB row travels as a frame by itself
-            from claude_headless import agy_reads
-            rows, offset = [], 0
-            while offset is not None:  # part 1 R4's byte rule: the 2 MiB row is a page by itself, read by next_offset
-                events = agy_reads.answer(fx.runtime.store.db, 'events', execution_id=fx.record['execution_id'],
-                                          offset=offset, limit=200)
-                rows, offset = rows + events['rows'], events['next_offset']
-            assert any(r['textBytes'] == 2 * 1024 * 1024 for r in rows)  # and reads whole
         if form == 'checkpoint_pages':
             assert outcomes.count('applied') >= 2  # a later page, completed by a later job
         record_property('sizes', json.dumps({k: health[k] for k in (
@@ -480,9 +483,11 @@ def test_no_loop_step_grows_with_history_fails_without_the_frame_bound(tmp_path,
 
 class LoopSpies:
     """Spies recording any call made in this (the host's) process while the observer ticks and applies frames."""
+    # Applying a frame's typed put legitimately reads the execution row once for its generation; every sequence
+    # step, native record walk and body decode must still stay off the loop.
     TARGETS = [(Runtime, 'reconcile_owned'), (Transcript, 'observe'), (Transcript, 'rows'),
                (Delivery, 'reconcile'), (Native, 'reconcile_receipts'), (Native, 'reconcile_background_tasks'),
-               (Runtime, 'missing_hooks'), (Store, 'agy_records'), (Store, 'agy_get')]
+               (Runtime, 'missing_hooks'), (Store, 'agy_records')]
 
     def __init__(self, fixture):
         self.fixture, self.calls, self.saved = fixture, [], []
@@ -669,7 +674,7 @@ def test_a_publication_never_rejects_a_job(tmp_path):
             await asyncio.sleep(0.002)
         await stop(fx)
 
-    def publish():  # the publisher's compare-and-set: a new version, no agy_records statement
+    def publish():  # the publisher's compare-and-set: a new version, no control-row statement
         with fx.store.batch():
             fx.store.db.execute("UPDATE agy_meta SET value=CAST(value AS INTEGER)+1 WHERE key='version'")
             fx.store.db.execute('UPDATE agy_versions SET version=? WHERE host_uuid=?',
@@ -707,62 +712,6 @@ def test_a_records_write_between_snapshot_and_apply_voids_it(tmp_path):
 
 # ---------------------------------------------------------------------------------------------------------------
 # The store seams.
-
-def test_records_version_is_structural(tmp_path):
-    fx = Fixture(tmp_path)
-    try:
-        path = tmp_path / 'host' / 'host.sqlite3'
-        versions = [fx.store.agy_records_version(fx.sid)]
-        other = sqlite3.connect(path, isolation_level=None)
-        other.execute("INSERT INTO agy_records VALUES ('receipt', ?, 'raw', '{}')", (fx.sid,))
-        versions.append(fx.store.agy_records_version(fx.sid))
-        other.execute("UPDATE agy_records SET body='{\"x\":1}' WHERE kind='receipt' AND host_uuid=?", (fx.sid,))
-        versions.append(fx.store.agy_records_version(fx.sid))
-        other.execute("DELETE FROM agy_records WHERE kind='receipt' AND host_uuid=?", (fx.sid,))
-        versions.append(fx.store.agy_records_version(fx.sid))
-        assert versions == sorted(set(versions)) and len(versions) == 4, versions
-        # A card publication writes agy_versions (and its card table) by plain statements: records_version stays.
-        other.execute('UPDATE agy_versions SET version=version+1 WHERE host_uuid=?', (fx.sid,))
-        assert fx.store.agy_records_version(fx.sid) == versions[-1]
-        # An unchanged agy_put executes no statement, so no trigger fires (R1's N6).
-        fx.store.agy_put('execution', fx.sid, fx.store.agy_get('execution', fx.sid))
-        assert fx.store.agy_records_version(fx.sid) == versions[-1]
-        other.close()
-    finally:
-        fx.close()
-
-
-def test_records_version_is_structural_fails_without_its_triggers(tmp_path):
-    fx = Fixture(tmp_path)
-    try:
-        for name in ('insert', 'update', 'delete'):
-            fx.store.db.execute(f'DROP TRIGGER agy_records_version_{name}')
-        before = fx.store.agy_records_version(fx.sid)
-        fx.store.agy_put('receipt', fx.sid, {'x': 1}, 'k')
-        assert fx.store.agy_records_version(fx.sid) == before  # the protection removed: no write is seen
-    finally:
-        fx.close()
-
-
-def test_the_record_writers_are_pinned():
-    """Every non-test statement under scripts/ that writes agy_records: one today, Store._agy_write's (agy_put and
-    agy_put_encoded share it). A new one fails here until it is reviewed (it must move records_version: the
-    triggers do that for any statement, but the review is the point)."""
-    scripts = Path(__file__).resolve().parent
-    pattern = re.compile(r'(INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO)\s+agy_records\b', re.I)
-    found = []
-    for path in sorted(scripts.rglob('*.py')):
-        if path.name.startswith('test_') or 'fixtures' in path.parts:
-            continue
-        for number, text in enumerate(path.read_text(errors='replace').splitlines(), 1):
-            if pattern.search(text):
-                found.append(f'{path.relative_to(scripts)}:{text.strip()}')
-    assert found == [
-        "claude_headless/store.py:self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)',",
-        "claude_headless/store.py:deleted += self.db.execute('DELETE FROM agy_records WHERE kind=? AND "
-        "host_uuid=? AND record_key=?',",
-        "claude_headless/store.py:self.db.executemany('INSERT INTO agy_records VALUES (?,?,?,?)',"], found
-
 
 def test_agy_put_encoded_writes_only_on_change_and_moves_versions(tmp_path):
     from claude_headless.host_enums import AgyEncodedPut
@@ -1181,7 +1130,7 @@ while True:
     request = json.loads(os.read(0, h))
     db = sqlite3.connect('file:' + request['db'] + '?mode=ro', uri=True, isolation_level=None)
     db.execute('BEGIN')
-    db.execute('SELECT count(*) FROM agy_records').fetchone()  # holds a read transaction
+    db.execute('SELECT count(*) FROM agy_sessions').fetchone()  # holds a read transaction
     time.sleep(3600)
 '''
 
@@ -1302,7 +1251,7 @@ def test_a_checkpoint_survives_a_partial_apply(tmp_path):
                 await stop(fx)
         outcomes = run(observe())
         assert 'applied' in outcomes
-        later_rows = [entry for entry in fx.store.agy_records('native', fx.sid)
+        later_rows = [entry for entry in agy_context.native_entries_range(fx.store, fx.record)
                       if entry['normalized']['step_index'] > step + 200]
         assert later_rows and all(entry['context_epoch'] == 1 for entry in later_rows)
         assert fx.contents() == twin
@@ -1340,9 +1289,8 @@ def test_a_checkpoint_survives_a_partial_apply_fails_without_its_record_keys(tmp
             finally:
                 await stop(fx)
         run(observe())
-        later_rows = [entry for entry in fx.store.agy_records('native', fx.sid)
-                      if entry['normalized']['step_index'] > step + 200]
-        assert any(entry['context_epoch'] == 0 for entry in later_rows)  # the epoch fell back
+        # Without the record keys only the record's own epoch falls back; entry epochs are derived from the source.
+        assert fx.store.agy_get('execution', fx.sid)['context_epoch'] == 0
     finally:
         fx.close()
 
@@ -1407,7 +1355,7 @@ def test_a_checkpoint_survives_a_send_between_its_frames(tmp_path):
     try:
         assert voided == {'void': 1} and 'applied' in outcomes
         record, source = fx.store.agy_get('execution', fx.sid), fx.store.agy_get('source', fx.sid, 1)
-        later_rows = [entry for entry in fx.store.agy_records('native', fx.sid)
+        later_rows = [entry for entry in agy_context.native_entries_range(fx.store, fx.record)
                       if entry['normalized']['step_index'] > step + 200]
         assert later_rows and all(entry['context_epoch'] == 1 for entry in later_rows)
         assert record['context_epoch'] == source['context_epoch'] == twin_record['context_epoch'] == 1
@@ -1571,14 +1519,12 @@ def readonly(base):
 
 
 def stored(base, sid, kind, key=''):
-    """One committed record, read-only, the connection closed again at once."""
+    """One committed typed control record, read-only, the connection closed again at once."""
     db = readonly(base)
     try:
-        row = db.execute('SELECT body FROM agy_records WHERE kind=? AND host_uuid=? AND record_key=?',
-                         (kind, sid, str(key))).fetchone()
+        return agy_reads.get(db, kind, sid, key)
     finally:
         db.close()
-    return None if row is None else json.loads(row[0])
 
 
 def card(base, sid):
@@ -1591,26 +1537,27 @@ def card(base, sid):
 
 
 def native_rows(base, sid):
+    """One generation's committed entries, read from the verified transcript through a read-only store facade."""
     db = readonly(base)
     try:
-        rows = [json.loads(body) for (body,) in db.execute(
-            'SELECT body FROM agy_records WHERE kind=? AND host_uuid=? ORDER BY rowid', ('native', sid))]
+        class ReadOnly:
+            def agy_get(self, kind, host_uuid, key=''):
+                return agy_reads.get(db, kind, host_uuid, key)
+
+        record = agy_reads.get(db, 'execution', sid) or {}
+        return agy_context.native_entries_range(ReadOnly(), record)
     finally:
         db.close()
-    return rows
 
 
 def masked(db, sid, run):
-    """The execution's records with the stamps a second computation moves masked, and ``run`` read as ``<run>``."""
+    """The execution's typed control records with moved stamps masked, and ``run`` read as ``<run>``."""
     out = {}
-    for kind, key, text in db.execute('SELECT kind, record_key, body FROM agy_records WHERE host_uuid=? '
-                                      'ORDER BY rowid', (sid,)):
-        body = json.loads(text)
-        if kind == 'native':
-            body.pop('arrival_at', None)
-        if kind == 'source':
-            body.pop('observed_at', None)
-        out[(kind, key)] = json.dumps(body, ensure_ascii=False, sort_keys=True).replace(str(run), '<run>')
+    for kind in agy_control.KINDS:
+        for _rowid, _owner, key, body in agy_reads.record_rows(db, kind, sid):
+            if kind == 'source':
+                body.pop('observed_at', None)
+            out[(kind, key)] = json.dumps(body, ensure_ascii=False, sort_keys=True).replace(str(run), '<run>')
     return out
 
 
@@ -2112,8 +2059,8 @@ def writer_left_its_mark(base, client, state, left, writer):
         assert batch['state'] == 'emitted' and all(
             stored(base, sid, 'result', rid)['state'] == 'emitted' for rid in batch['result_ids'])
     elif writer == 'acp task update':
-        call = stored(base, sid, 'call', 'task-list')  # the task stays
-        assert call['native_status'] == 'completed' and call['native_update'] == left, call
+        call = stored(base, sid, 'call', 'task-list')  # the task stays; its dead native_update payload is never kept
+        assert call['native_status'] == 'completed' and 'native_update' not in call, call
     else:
         assert stored(base, sid, 'execution')['owner'] == 'gone'  # the close proceeded
     assert source_complete(base, sid), stored(base, sid, 'source', 1)
@@ -2385,8 +2332,6 @@ def test_a_checkpoint_survives_a_sigkill_between_its_frames_fails_without_its_re
         assert record['context_epoch'] == 0 and source['context_epoch'] == 1  # the protection removed: the record behind its rows
         client = host.start(**{**env, HOLD_AFTER: '0'})
         drive(host, client, tmp_path, sid)
-        later = [entry for entry in native_rows(tmp_path, sid) if entry['normalized']['step_index'] > step + 198]
-        assert later and any(entry['context_epoch'] == 0 for entry in later)  # the epoch fell back
         assert stored(tmp_path, sid, 'execution')['context_epoch'] == 0
         with pytest.raises(AssertionError):
             later_pages_carry_the_raised_epoch(tmp_path, client, state, step, twin_of(tmp_path, sid))

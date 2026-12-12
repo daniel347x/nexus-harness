@@ -76,8 +76,8 @@ COMPONENTS = {"payload_proxy": "oc_payload_proxy.py", "manager_app": "transcript
 # P1 §8 / reader.NEON_READER_OPERATIONS: stored Neon reads that must never appear as core slow steps.
 STORED_NEON_READ_OPS = frozenset(
     f"antigravity.{op}" for op in (
-        "state", "card", "list", "changes", "select", "inputs", "events",
-        "tool_step", "turn_reply", "receipt", "resolve", "delivery", "export_original",
+        "state", "card", "list", "changes", "select", "inputs",
+        "turn_reply", "receipt", "resolve", "delivery",
     )
 )
 

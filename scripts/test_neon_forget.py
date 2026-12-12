@@ -21,7 +21,7 @@ from claude_headless.agy_lifecycle import FORGOTTEN_BLOCKER, agy_attach_blockers
 from claude_headless.antigravity import Runtime
 from claude_headless.errors import EVENT_NOT_RETAINED, FORGOTTEN, error_code, error_extra, failure_envelope
 from claude_headless.host import Host
-from claude_headless.store import Store, private_dir
+from claude_headless.store import NEON_FORGET_TABLES, Store, private_dir
 
 UID = '22222222-2222-4222-8222-222222222222'
 EID = 'agy-' + UID
@@ -60,15 +60,26 @@ def closed_record(store, *, uid=UID, conv=CONV, generation=2, alive=False):
 
 
 def seed(store, record):
-    """One execution with a row of every kind, an event, a kept order and its published card."""
+    """Create active controls, then close the generation and retain only Sends, source and delivery evidence."""
     uid = record['host_uuid']
+    generation = record['generation']
+    store.agy_put('execution', uid, {**record, 'owner': 'owned', 'state': 'ready'})
+    for kind in ('receipt', 'control', 'hook', 'hook_sha', 'call', 'result', 'batch', 'source'):
+        body = {'kind': kind, 'generation': generation}
+        if kind == 'receipt':
+            body.update(message_uuid='fixture', accepted_at=1)
+        elif kind == 'result':
+            body.update(state='delivered', result_id='fixture', required=False)
+        elif kind == 'source':
+            body.update(native_session_id=record['native_session_id'], offset=0, prefix_ok=True,
+                        reconciled=True, pending=False)
+        store.agy_put(kind, uid, body, generation if kind == 'source' else 'fixture')
+    store.agy_index_entries(uid, [{
+        'generation': generation, 'native_session_id': record['native_session_id'],
+        'offset': 0, 'end': 1, 'status': 'DONE',
+        'normalized': {'step_index': 0, 'cursor': f'{generation}:0:1:fixture',
+                       'type': 'USER_INPUT', 'source': 'USER_EXPLICIT'}}])
     store.agy_put('execution', uid, record)
-    for kind in ('receipt', 'control', 'hook', 'hook_sha', 'call', 'result', 'batch', 'source', 'native'):
-        body = ({'kind': kind, 'generation': record['generation'], 'native_session_id': record['native_session_id'],
-                 'normalized': {'step_index': 0, 'cursor': '1', 'type': 'USER_INPUT'}} if kind == 'native'
-                else {'kind': kind, 'state': 'delivered', 'result_id': 'fixture', 'required': False} if kind == 'result'
-                else {'kind': kind})
-        store.agy_put(kind, uid, body, 'fixture')
     store.agy_event(uid, record['generation'], 'process_exit', {'exit_code': 0}, at=1)
     body = agy_reads.card_body(agy_reads.StoredRecords(store.db), store.agy_get('execution', uid))
     with store.batch():
@@ -139,7 +150,7 @@ def test_forget_tombstone_deleter_summaries_untouched_and_typed_answer(tmp_path)
             assert tuple(row) == (1, 1, 1, None)
             assert history_forgotten(store) == 'pending'
             # A reader of a removed row gets the typed answer, never an empty page or a crash.
-            for operation, params in (('events', {}), ('inputs', {}), ('turn_reply', {})):
+            for operation, params in (('inputs', {}), ('turn_reply', {})):
                 with pytest.raises(ValueError) as caught:
                     agy_reads.answer(store.db, operation, execution_id=EID, **params)
                 assert error_code(caught.value) == EVENT_NOT_RETAINED
@@ -153,7 +164,9 @@ def test_forget_tombstone_deleter_summaries_untouched_and_typed_answer(tmp_path)
             await host.forget_task
             assert host.forget_status == 'complete' and host.forget_failed == []
             # Only the tombstone row remains; every event is gone; the versions row and the card stay.
-            assert [tuple(r) for r in store.db.execute('SELECT kind, record_key FROM agy_records')] == [('execution', '')]
+            assert [r[0] for r in store.db.execute('SELECT host_uuid FROM agy_sessions')] == [UID]
+            assert all(store.db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0
+                       for table in NEON_FORGET_TABLES)
             assert store.db.execute('SELECT COUNT(*) FROM agy_events').fetchone()[0] == 0
             final = store.agy_get('execution', UID)['forgotten']
             assert 'pending' not in final
@@ -265,11 +278,13 @@ def test_late_hook_for_a_forgotten_execution_writes_nothing(tmp_path):
             runtime.host, runtime.store, runtime.sessions = host, store, {}
             host.queue_forget = lambda sid: 'job'
             assert (await host.forget({'execution_ids': [EID]}))['accepted'] == [EID]
-            rows = store.db.execute('SELECT COUNT(*) FROM agy_records').fetchone()[0]
+            rows = {table: store.db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+                    for table in ('agy_sessions', *NEON_FORGET_TABLES)}
             answer = await runtime.hook(execution_id=EID, generation=2, binding=BINDING,
                                         raw=json.dumps({'hookEventName': 'PostToolUse'}), instance_id='late')
             assert answer['forgotten'] is True and answer['callback_id'] is None
-            assert store.db.execute('SELECT COUNT(*) FROM agy_records').fetchone()[0] == rows
+            assert {table: store.db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+                    for table in ('agy_sessions', *NEON_FORGET_TABLES)} == rows
             assert store.agy_get('execution', UID)['forgotten']['pending'] is True
         finally:
             store.db.close()
@@ -296,7 +311,7 @@ def test_resume_load_and_fork_of_a_forgotten_execution_refused_before_any_write_
             runtime.host, runtime.store, runtime.sessions, runtime.setup_tasks = host, store, {}, {}
 
             def stored():
-                tables = ('agy_records', 'agy_events', 'agy_versions', 'agy_cards', 'agy_backfill', 'agy_event_order')
+                tables = ('agy_sessions', *NEON_FORGET_TABLES, 'agy_versions', 'agy_cards', 'agy_backfill')
                 rows = {table: [tuple(r) for r in store.db.execute(f'SELECT * FROM {table} ORDER BY 1, 2')]
                         for table in tables}
                 folders = tree(store.root / 'antigravity') if (store.root / 'antigravity').exists() else {}

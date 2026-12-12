@@ -32,7 +32,7 @@ def injected_frame():
     origin = dict(native_session_id=NATIVE, tool_call_id="native-call-2", result_id="fixture-result",
                   tool_name="mcp_workflowy_node", original_error=dict(state="not_error", native_error=None),
                   source_bytes=len(raw), source_sha256=hashlib.sha256(raw).hexdigest(), context_epoch=0)
-    return "<USER_REQUEST>\n" + render_chunks(origin, partition_utf8(raw))[0] + "\n</USER_REQUEST>"
+    return "<USER_REQUEST>\n" + render_chunks(origin, partition_utf8(raw), version=1)[0] + "\n</USER_REQUEST>"
 
 
 def host_row(step, *, kind="assistant", text="", native_type="PLANNER_RESPONSE", source="MODEL",
@@ -110,6 +110,25 @@ class ToolHost(bridge.AgyHostFixture):
                 outputFailure=None)
             return copy.deepcopy({**response, **self.responses})
         return super()._antigravity(operation, **params)
+
+
+    def agy_session(self, execution_id, *, include_tool_bodies=False, **kwargs):
+        """Serve the fixture rows through the shared adapter's snapshot shape, with tool bodies on demand."""
+        snapshot = super().agy_session(execution_id, include_tool_bodies=False)
+        if include_tool_bodies:
+            for row in snapshot['rows']:
+                bodies = []
+                for block in range(len(row.get('calls') or [])):
+                    response = self._antigravity('tool_step', execution_id=execution_id,
+                                                 native_session_id=row['native_session_id'],
+                                                 step_index=row['step_index'], block=block)
+                    if response is None:
+                        continue
+                    bodies.append({key: response[key] for key in (
+                        'call', 'bodyLimit', 'input', 'inputProvenance', 'output',
+                        'outputProvenance', 'outputFailure')})
+                row['_tool_bodies'] = bodies
+        return snapshot
 
 
 @pytest.fixture
@@ -237,7 +256,7 @@ def test_tool_record_route_and_star_capture_use_agy_snapshot(rig):
         assert snapshot["provenance"] == "host-agy-stored"
         assert snapshot["outputBytes"] == len(snapshot["output"].encode())
         assert snapshot["inputBytes"] == (len(INPUT.encode()) if step != 5 else None)
-        assert snapshot["liveState"] == rig.facade._live_state(rig.host.agy[EXEC])
+        assert snapshot["liveState"] == page["targetInfo"]["liveState"]
         code, saved = rig.req("POST", "/api/item-stars", dict(schemaVersion=1,
              key=call["star"]["key"], ref=call["star"]["ref"], starred=True))
         assert code == 200, saved
@@ -259,10 +278,16 @@ def test_agy_call_refusals(rig):
     rig.host.missing = True
     refuses(404, "missing")
     rig.host.missing = False
-    for change in ({"uuid": str(uuid.uuid4())}, {"call": host_call(999)}):
-        rig.host.responses = change
-        refuses(409, "ambiguous")
-    rig.host.responses = {}
+    row = rig.host.rows[EXEC][2]
+    original = copy.deepcopy(row)
+    row['uuid'] = str(uuid.uuid4())
+    refuses(409, "ambiguous")
+    row.clear()
+    row.update(original)
+    row['calls'] = [host_call(999)]
+    refuses(409, "ambiguous")
+    row.clear()
+    row.update(original)
     rig.host.body_limit = True
     refuses(413, "body-limit")
     rig.host.body_limit = False
@@ -391,8 +416,8 @@ def test_multi_chunk_btrd_and_tail_open_host_byte_cut(rig):
     assert all(e["text"] == "" and e["textBytes"] == 0 and e.get("toolResults") == 1 for e in btrd_events)
 
 
-def test_real_cross_seam_store_to_app_and_inspect(tmp_path):
-    """Cross-seam proof: real Store + Transcript.observe + agy_reads.answer -> ClaudeFacade -> ToolMailbox -> HTTP."""
+def test_real_cross_seam_store_to_app_and_inspect(tmp_path, monkeypatch):
+    """Cross-seam proof: real Store + Transcript.observe + shared adapter -> ClaudeFacade -> ToolMailbox -> HTTP."""
     from pathlib import Path
     import sys
     scripts = str(Path(__file__).resolve().parents[2] / "scripts")
@@ -401,6 +426,23 @@ def test_real_cross_seam_store_to_app_and_inspect(tmp_path):
     from claude_headless import agy_reads
     from test_neon_tool_steps import FINAL, HUMAN, build_tool_rig
     tool_rig = build_tool_rig(tmp_path)
+    monkeypatch.setenv("OC_AGY_BRAIN_ROOT", str(Path(tool_rig.source["transcriptPath"]).parents[3]))
+    run_dir = Path(tool_rig.record["run_dir"])
+    host_root = run_dir.parent if run_dir.name.startswith("generation-") else run_dir
+    generation = host_root / "generation-1"
+    generation.mkdir(parents=True, exist_ok=True)
+    (generation / "native-acp.log").write_text(f"front: session {tool_rig.native} served by worker\n")
+    hooks = [{"hookEventName": "PreToolUse", "conversationId": tool_rig.native,
+              "stepIdx": step, "toolCall": copy.deepcopy(tool_rig.calls[step])}
+             for step in sorted(tool_rig.calls)]
+    (generation / "hooks.bin").write_text("".join(json.dumps(hook) + "\n" for hook in hooks))
+    if not (generation / "results").exists():
+        (generation / "results").symlink_to(host_root / "results", target_is_directory=True)
+    state_root = tmp_path / "state"
+    antigravity = state_root / "antigravity"
+    antigravity.mkdir(parents=True)
+    (antigravity / tool_rig.sid).symlink_to(host_root, target_is_directory=True)
+    monkeypatch.setenv("OC_CLAUDE_STATE_ROOT", str(state_root))
     try:
         card = agy_reads.card_body(agy_reads.StoredRecords(tool_rig.store.db), tool_rig.record)
         tool_rig.runtime.store_card(tool_rig.sid, agy_reads.version_of(tool_rig.store.db, tool_rig.sid)[0], card)
@@ -408,6 +450,7 @@ def test_real_cross_seam_store_to_app_and_inspect(tmp_path):
         import sqlite3
         db_file = tool_rig.store.db.execute("PRAGMA database_list").fetchone()[2]
         db_uri = f"file:{db_file}?mode=ro"
+        real_read_session = claude_live.agy_transcript.read_session
 
         class RealStoreHost(bridge.AgyHostFixture):
             def _antigravity(self, operation, **params):
@@ -416,6 +459,15 @@ def test_real_cross_seam_store_to_app_and_inspect(tmp_path):
                     return agy_reads.answer(conn, operation, **params)
                 finally:
                     conn.close()
+
+            def agy_session(self, execution_id, *, include_tool_bodies=False, **kwargs):
+                conn = sqlite3.connect(db_uri, uri=True)
+                try:
+                    record = agy_reads.answer(conn, "state", execution_id=execution_id)
+                finally:
+                    conn.close()
+                return real_read_session(execution_id, record=record,
+                                         include_tool_bodies=include_tool_bodies)
 
         harness = bridge.NeonManagerAppTests(methodName="runTest")
         state = agy_reads.answer(tool_rig.store.db, "state", execution_id=tool_rig.eid)

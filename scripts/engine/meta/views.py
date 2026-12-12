@@ -273,6 +273,8 @@ class SessionView:
     seat_role_id: str | None = None
     record_dock_uuid: str | None = None
     assignment_purpose: str | None = None
+    # Native conversation identity is an indexed source fact, independent of the display card.
+    native_session_id: str | None = None
 
 
 @dataclass(frozen=True)

@@ -680,44 +680,22 @@ def add_turn(reduced, value):
 #   id=opc-history@reduce_antigravity,
 #   slice_labels=opc-history,opc-memory,opc-host-callers,
 #   kind=ast,
-#   comment=Shared History and memory reducer reads every stored Neon events page of 200 rows then every inputs page (oc_agy.pages) and one receipt per automation-stamped input before comparing the archive witness; retains exact committed-prefix identities clocks and synthetic attribution without live state observation or native wake.,
+#   comment=Shared History and memory reducer reads the pure disk-backed Neon adapter and read-only Send attribution; exact native UUID5 identities and complete-line prefix witnesses no longer depend on card publication or host events and receipt IPC.,
 # ]
-def reduce_antigravity(call, execution_id, *, record=None, page_size=200):
-    """Reduce stored host pages, never parse native transcripts or reinterpret native row types."""
+def reduce_antigravity(call, execution_id, *, record=None, page_size=200,
+                       host_db_path=None, runs_root=None, brain_root=None, room=None):
+    """Reduce one complete on-disk prefix; ``call`` is retained only as a caller signature."""
+    from adapters import agy_transcript
     record = record or {}
+    snapshot = agy_transcript.read_session(execution_id, record=record, runs_root=runs_root,
+                                           brain_root=brain_root, room=room)
+    automated = agy_transcript.read_synthetic_steps(
+        host_db_path or record.get('host_db') or agy_transcript.state_root() / 'host.sqlite3',
+        snapshot['host_uuid'])
     reduced = Reduced(cwd=record.get('cwd'), created_at=stamp_ms(record.get('first_launched_at')),
-                      last_at=stamp_ms(record.get('recency') or record.get('last_input_at') or
-                                       record.get('updated_at') or record.get('first_launched_at')))
-    first, rows, offset = None, [], 0
-    while True:
-        page = call('antigravity', operation='events', execution_id=execution_id,
-                    offset=offset, limit=page_size)
-        if page is None:
-            raise FileNotFoundError(execution_id)
-        if first is None:
-            first = page
-        if page.get('execution_id') != execution_id or page.get('epoch') != first.get('epoch'):
-            raise ValueError('native stored conversation changed identity during capture')
-        remaining = first['total'] - len(rows)
-        part = page['rows'][:remaining]
-        rows.extend(part)
-        if len(rows) >= first['total']:
-            break
-        if not part or page.get('next_offset') is None:
-            raise ValueError('native stored conversation prefix is incomplete')
-        offset = page['next_offset']
-    automated = set()
-    import oc_agy
-    for inputs in oc_agy.pages(lambda **cursor: call('antigravity', operation='inputs', execution_id=execution_id,
-                                                     **cursor)):
-        for item in inputs.get('inputs', []):
-            stamp = item.get('stamp') or {}
-            if stamp.get('sender_kind') in ('script', 'engine', 'desk', 'inbox', 'allocator',
-                                            'worker', 'helper', 'conductor', 'seat'):
-                receipt = call('antigravity', operation='receipt', execution_id=execution_id, message_uuid=item['id'])
-                if receipt and receipt.get('consumed') and type(receipt.get('consumption_step')) is int:
-                    automated.add((receipt['generation'], receipt['consumption_step']))
-    for row in rows:
+                       last_at=stamp_ms(record.get('recency') or record.get('last_input_at') or
+                                        record.get('updated_at') or record.get('first_launched_at')))
+    for row in snapshot['rows']:
         if row.get('kind') not in ('user', 'assistant') or row.get('isMeta'):
             continue
         text = row.get('text') or ''
@@ -725,7 +703,7 @@ def reduce_antigravity(call, execution_id, *, record=None, page_size=200):
             continue
         ts = stamp_ms(row.get('time'))
         value = turn(row['kind'], ts, text, row['uuid'])
-        if row['kind'] == 'user' and (row.get('generation'), row.get('step_index')) in automated:
+        if agy_transcript.synthetic(row, automated, single_brain=len(snapshot['sources']) == 1):
             value['origin'] = 'synthetic'
         if row['kind'] == 'assistant' and row.get('model'):
             value['model'] = row['model']
@@ -734,12 +712,10 @@ def reduce_antigravity(call, execution_id, *, record=None, page_size=200):
         if ts is not None:
             reduced.created_at = min(reduced.created_at, ts) if reduced.created_at is not None else ts
             reduced.last_at = max(reduced.last_at, ts) if reduced.last_at is not None else ts
-    reduced.facts = {'status': 'complete', 'source': 'committed native conversation rows'}
+    reduced.facts = {'status': 'complete', 'source': 'complete on-disk native transcript prefix'}
     reduced.witness = compact({
-        'kind': 'antigravity-native', 'store': first['store'], 'epoch': first['epoch'],
-        'execution': execution_id, 'generation': first['generation'], 'rows': len(rows),
-        'automation': sorted(automated),
-        'sha256': hashlib.sha256(compact([rows, sorted(automated)], sort_keys=True).encode('utf-8')).hexdigest(),
+        **snapshot['witness'],
+        'automation': {key: sorted(values) for key, values in automated.items()},
     }, sort_keys=True)
     return reduced
 
@@ -1794,7 +1770,7 @@ def _older_capture(new, old):
     is an earlier reading. OpenCode's clocks only advance: an older time_updated is
     earlier; at the same time_updated, fewer messages or an older idle marker is. A newer
     time_updated with fewer messages is a revert, a later reading. Native stored
-    prefixes in the same epoch compare by row count and generation.
+    disk prefixes compare complete byte frontiers for the same file identities.
     """
     try:
         new, old = json.loads(new), json.loads(old)
@@ -1811,6 +1787,23 @@ def _older_capture(new, old):
     if new['kind'] == 'opencode-session':
         names = ('time_updated', 'messages', 'time_idle')
         return clocks(new, *names) < clocks(old, *names)
+    if new['kind'] == 'antigravity-native' and new.get('files') is not None and old.get('files') is not None:
+        files = {item['path']: item for item in new['files']}
+        for previous in old['files']:
+            current = files.get(previous['path'])
+            if current is None:
+                return True
+            if current['file_identity'][0] == previous['file_identity'][0] and (
+                    current['offset'] < previous['offset']
+                    or current['file_identity'][2] < previous['file_identity'][2]):
+                return True
+        if new['files'] == old['files']:
+            for key, values in (old.get('automation') or {}).items():
+                # Step pairs become lists in JSON; compare canonical values for every attribution kind.
+                if not {compact(item) for item in values}.issubset(
+                        {compact(item) for item in (new.get('automation') or {}).get(key, [])}):
+                    return True
+        return False
     if new['kind'] == 'antigravity-native' and new.get('epoch') == old.get('epoch'):
         if clocks(new, 'rows', 'generation') < clocks(old, 'rows', 'generation'):
             return True
@@ -3392,8 +3385,8 @@ def _neon_ended(card_or_answer, *, store_identity=None):
 
 
 
-def _neon_read_original(manifest, members, mtimes, names, damaged, missing):
-    """Validate and decode a format-1 Antigravity full original (P4 rev 2.7 §6.2)."""
+def _neon_read_original(manifest, members, mtimes, names, damaged, missing, version):
+    """Validate and decode a Neon full original: format 2's agy-meta.json, or a read-only format 1."""
     import uuid
     key, ident = manifest['key'], manifest['id']
     host_uuid = ident.removeprefix('agy-')
@@ -3402,6 +3395,56 @@ def _neon_read_original(manifest, members, mtimes, names, damaged, missing):
             damaged('Antigravity id is not a canonical agy- UUID')
     except ValueError:
         damaged('Antigravity id is not a canonical agy- UUID')
+
+    def safe_native(value):
+        return (isinstance(value, str) and bool(value) and '/' not in value and '\\' not in value
+                and value not in ('.', '..'))
+
+    def native_allowed(name, native_id):
+        parts = name.split('/')
+        conv_allowed = {native_id + suffix for suffix in ('.db', '.db-wal', '.db-shm')} if native_id else set()
+        return (
+            (bool(native_id) and parts[0] == 'native' and len(parts) == 3
+             and parts[1] == 'conversations' and parts[2] in conv_allowed)
+            or (bool(native_id) and parts[0] == 'native' and len(parts) >= 4
+                and parts[1] == 'brain' and parts[2] == native_id)
+            or (bool(native_id) and parts == ['native', 'annotations', native_id + '.pbtxt'])
+        )
+
+    def run_allowed(name):
+        parts = name.split('/')
+        return len(parts) >= 3 and parts[0] == 'run' and parts[1] == host_uuid
+
+    if version == 2:
+        if 'agy-meta.json' not in members:
+            missing('agy-meta.json')
+        try:
+            meta = json.loads(members['agy-meta.json'])
+        except ValueError:
+            damaged('agy-meta.json is not JSON')
+        if not isinstance(meta, dict):
+            damaged('agy-meta.json is not an object')
+        if meta.get('execution_id') != ident or meta.get('host_uuid') != host_uuid:
+            missing('agy-meta.json execution_id/host_uuid equal to manifest id')
+        native_id = meta.get('native_session_id')
+        if native_id is not None and native_id != '' and not safe_native(native_id):
+            damaged('invalid native_session_id in agy-meta.json')
+        if not isinstance(meta.get('labels') or {}, dict):
+            damaged('invalid labels in agy-meta.json')
+        if any(meta.get(field) is not None and not isinstance(meta[field], str) for field in ('run_dir', 'cwd')):
+            damaged('invalid run_dir or cwd in agy-meta.json')
+        for name in names:
+            if not (name in ('agy-meta.json', 'native-index.json') or run_allowed(name)
+                    or native_allowed(name, native_id or None)):
+                damaged('invalid Antigravity member ' + name)
+        witnesses = manifest.get('witnesses')
+        if not isinstance(witnesses, dict) or key not in witnesses:
+            missing('manifest witnesses for the main key')
+        return {'manifest': manifest, 'members': members, 'mtimes': mtimes,
+                'record': meta, 'records': [], 'events': [],
+                'run_folder': any(name.startswith('run/' + host_uuid + '/') for name in names),
+                'native_files': [name for name in names if name.startswith('native/')]}
+
     if 'agy-records.json' not in members:
         missing('agy-records.json')
     if 'agy-events.json' not in members:
@@ -3515,7 +3558,7 @@ class OriginalUnusable(ValueError):
 #   id=opc-history@read_original,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Read a format-1 full original without extracting: unique regular members, exact manifest sizes and hashes, runtime paths and restore fields. Native-only and aside originals retain their recorded own-file paths and derived index snapshot. Claude requires its prompt only when a run folder was archived. Damaged and missing remain distinct answers.,
+#   comment=Read a full original without extracting: unique regular members, exact manifest sizes and hashes, runtime paths and restore fields. Neon admits format 2 (agy-meta.json) and still reads frozen format-1 archives; every other backend is format 1. Native-only and aside originals retain their recorded own-file paths and derived index snapshot. Claude requires its prompt only when a run folder was archived. Damaged and missing remain distinct answers.,
 # ]
 def read_original(path):
     """Return manifest, member bytes/mtimes and parsed native data; never extract or write."""
@@ -3539,9 +3582,12 @@ def read_original(path):
                 members[member.name] = tar.extractfile(member).read()
                 mtimes[member.name] = member.mtime
         manifest = json.loads(members.get('manifest.json', b'null'))
-        if not isinstance(manifest, dict) or manifest.get('format') != 'session-history-original' or (
-                type(manifest.get('format_version')) is not int or manifest['format_version'] != 1):
-            damaged('not a format-1 session-history-original')
+        if not isinstance(manifest, dict) or manifest.get('format') != 'session-history-original':
+            damaged('not a session-history-original')
+        version = manifest.get('format_version')
+        if (type(version) is not int or version not in (1, 2)
+                or (version == 2 and manifest.get('backend') != 'antigravity')):
+            damaged('unsupported format_version (1, or 2 for Antigravity)')
         key, backend, ident = (manifest.get(k) for k in ('key', 'backend', 'id'))
         native_only = backend in ('antigravity-native', 'antigravity-aside')
         if backend not in ('opencode', 'claude', 'antigravity', 'antigravity-native', 'antigravity-aside') or not isinstance(ident, str) or (
@@ -3584,7 +3630,7 @@ def read_original(path):
             return {'manifest': manifest, 'members': members, 'mtimes': mtimes,
                     'native_files': [name for name in names if name.startswith('native/')]}
         if backend == 'antigravity':
-            return _neon_read_original(manifest, members, mtimes, names, damaged, missing)
+            return _neon_read_original(manifest, members, mtimes, names, damaged, missing, version)
         if backend == 'opencode':
             if set(names) != {'session.json', 'messages.json'}:
                 damaged('OpenCode needs exactly session.json and messages.json')
@@ -3988,7 +4034,7 @@ def parser():
     trim.add_argument('--dry-run', action='store_true', help='report only; JSON beside the archive')
     trim.add_argument('--key', type=_restore_key, help='trim one recorded conversation with the shared rule')
     trim.add_argument('--now', action='store_true', help='with --key, set aside age only; every other hold remains')
-    hprune = verbs.add_parser('host-prune', help='prune closed, History-verified host sessions (Neon agy_records and Claude orphan/sealed/free events) via Host.forget')
+    hprune = verbs.add_parser('host-prune', help='prune closed, History-verified host sessions (Neon typed controls and Claude orphan/sealed/free events) via Host.forget')
     hprune.add_argument('--dry-run', action='store_true', help='report candidates and holds without writing originals or calling Host.forget')
     hprune.add_argument('--wait', action='store_true', help='wait for the host background deleter to finish and stamp pruned_at')
     hprune.add_argument('--limit', type=int, default=None, help='maximum sessions to admit in this run')

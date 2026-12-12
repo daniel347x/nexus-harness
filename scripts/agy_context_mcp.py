@@ -25,15 +25,15 @@ DESCRIPTION = (
 #   id=opc-neon-host@project_model_context_report,
 #   slice_labels=opc-neon-host,
 #   kind=ast,
-#   comment=Pure MCP-only context projection: omit delivered pending rows without errors and internal source paths or digests; keep incomplete evidence and host qualification unchanged without mutating the shared report or stored cards.,
+#   comment=Pure MCP-only context projection: omit delivered pending rows without errors and internal source paths, digests or the redundant scalar invocation cache; keep incomplete evidence and host qualification unchanged without mutating the shared report or stored cards.,
 # ]
 def project_model_context_report(report):
-    """Slim model output only; host reports, stored evidence and completion facts stay intact."""
+    """Slim model output only, including the internal cache; host evidence and completion stay intact."""
     projected = dict(report)
     source = report.get('source')
     if isinstance(source, dict):
         omitted = {'path', 'artifact_root', 'capture_path', 'file_identity',
-                   'prefix_sha256', 'tail_sha256'}
+                    'prefix_sha256', 'tail_sha256', 'last_model_invocation_json'}
         # Only equal top-level copies are redundant; a differing identity stays visible.
         omitted.update(key for key in ('native_session_id', 'generation', 'context_epoch')
                        if key in report and source.get(key) == report[key])

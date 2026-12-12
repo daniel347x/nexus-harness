@@ -54,20 +54,13 @@ def _frozen_reconcile_history_on_attach(store, record, prior_gen, new_gen, *, mo
         attached_prior_offset=prior_offset, attached_prior_last_step=prior_last_step,
     )
     with store.batch(defer_sync=True):
-        for entry in store.agy_records('native', sid):
-            if entry.get('generation') != new_gen:
-                continue
-            step = (entry.get('normalized') or {}).get('step_index')
-            if type(step) is int and step <= prior_last_step:
-                entry['replayed_history'] = True
-                entry['origin_generation'] = prior_gen
-            else:
-                entry['observed_at_attach'] = True
-            store.agy_put('native', sid, entry, entry['normalized']['cursor'])
+        # The frozen pre-H3.3 reference once wrote replayed native bodies; the verified transcript is now
+        # the only native evidence, so it records only the source and reconciles the same new-generation rows.
         store.agy_put('source', sid, source, new_gen)
     delivery = Delivery(store, record, create=True)
     rows = sorted(
-        (entry['normalized'] for entry in store.agy_records('native', sid) if entry['generation'] == new_gen),
+        (entry['normalized'] for entry in transcript._last_observed_entries
+         if entry['generation'] == new_gen),
         key=lambda row: row['step_index'],
     )
     delivery.reconcile(rows, source, incremental=False)
@@ -145,6 +138,9 @@ def _setup_gen1_session(root, *, turns, native, pad_bytes=1200, include_bg_task=
         cwd=str(root / 'cwd'), system_prompt='fixture',
     )
     Path(record['cwd']).mkdir(parents=True, exist_ok=True)
+    launch = Path(record['run_dir']).parent / 'generation-1'
+    launch.mkdir(parents=True, exist_ok=True)
+    (launch / 'system-prompt.txt').write_text('fixture', encoding='utf-8')
     store.agy_put('execution', record['host_uuid'], record)
     rows = _build_history_rows(turns, pad_bytes=pad_bytes, include_bg_task=include_bg_task, native=native)
     payload = source_at(root, record, rows)
@@ -192,8 +188,8 @@ def _setup_gen1_session(root, *, turns, native, pad_bytes=1200, include_bg_task=
 
 # --------------------------------------------------------------------------- Tests
 
-def test_attach_writes_o1_native_rows_at_n_and_10n_and_checks_full_prefix_chain(tmp_path):
-    """Resume at N and 10 N history (> 64 KiB) writes 0 replayed_history rows and O(1) native puts,
+def test_attach_writes_o1_byte_index_rows_at_n_and_10n_and_checks_full_prefix_chain(tmp_path):
+    """Resume at N and 10 N history (> 64 KiB) writes 0 replayed byte facts and O(1) control puts,
     and full-prefix verification catches byte-0 tampering across multi-generation captures."""
     counts = {}
     for label, turns in (('N', 10), ('10N', 100)):
@@ -205,7 +201,8 @@ def test_attach_writes_o1_native_rows_at_n_and_10n_and_checks_full_prefix_chain(
             src1 = store.agy_get('source', session.sid, 1)
             if label == '10N':
                 assert src1['offset'] > TAIL_WINDOW
-                assert src1['prefix_sha256'] is None  # H3.2 dropped full hash past 64 KiB
+                # Phase 4b keeps the exact full-prefix witness at every committed offset.
+                assert isinstance(src1['prefix_sha256'], str) and len(src1['prefix_sha256']) == 64
 
             # Transition to generation 2
             gen2_dir = Path(session.record['run_dir']).parent / 'generation-2'
@@ -254,10 +251,11 @@ def test_attach_writes_o1_native_rows_at_n_and_10n_and_checks_full_prefix_chain(
             assert src2['attached_prior_last_step'] == src1['last_step']
             assert isinstance(src2['prefix_sha256'], str) and len(src2['prefix_sha256']) == 64
 
-            # ZERO replayed_history rows written in generation 2!
-            gen2_native = [e for e in store.agy_records('native', session.sid) if e['generation'] == 2]
-            assert gen2_native == []
-            assert not any(e.get('replayed_history') for e in store.agy_records('native', session.sid))
+            # ZERO replayed native bodies or byte facts written in generation 2!
+            gen2_order = store.db.execute(
+                'SELECT COUNT(*) FROM agy_event_order WHERE host_uuid=? AND generation=2',
+                (session.sid,)).fetchone()[0]
+            assert gen2_order == 0
             assert put_kinds.get('native', 0) == 0
             counts[label] = {'puts': put_kinds, 'decoded': decoded_kinds}
 
@@ -286,11 +284,11 @@ def test_attach_writes_o1_native_rows_at_n_and_10n_and_checks_full_prefix_chain(
             assert cap2.stat().st_size == tpath.stat().st_size - src1['offset']
 
             # Attach gen 3 across the 2-segment capture chain; then tamper with byte 0 (outside 64 KiB tail)
-            # and verify full-prefix check catches it even when gen 2's prefix_sha256 is None!
+            # and verify the full-prefix check catches it.
             src2_after = store.agy_get('source', session.sid, 2)
             assert src2_after['last_step'] == next_step + 1
             if label == '10N':
-                assert src2_after['prefix_sha256'] is None
+                assert isinstance(src2_after['prefix_sha256'], str) and len(src2_after['prefix_sha256']) == 64
                 # First: clean gen 3 attach succeeds across transcript-1.bin + transcript-2.bin
                 gen3_dir = gen2_dir.parent / 'generation-3'
                 gen3_dir.mkdir()
@@ -393,10 +391,12 @@ def test_attach_matches_frozen_legacy_verdicts_for_delivery_and_tasks(tmp_path, 
         assert l_card['work'] == f_card['work']
         assert may_close(l_card, mode='operator') == may_close(f_card, mode='operator')
 
-        # Post-exit CANCELED step is visible in Transcript.rows(), and live wrote ONLY that 1 row in gen 2
+        # Post-exit CANCELED step is visible in Transcript.rows(), and the byte index holds ONLY that 1 row in gen 2
         assert [r['status'] for r in l_s2.transcript.rows() if r['step_index'] == post_step] == ['CANCELED']
-        gen2_live = [e for e in l_store.agy_records('native', l_s2.sid) if e['generation'] == 2]
-        assert len(gen2_live) == 1 and gen2_live[0].get('observed_at_attach') is True
+        gen2_live = l_store.db.execute(
+            'SELECT generation,step_index,status FROM agy_event_order WHERE host_uuid=? AND generation=2',
+            (l_s2.sid,)).fetchall()
+        assert [tuple(row) for row in gen2_live] == [(2, post_step, 'CANCELED')]
     finally:
         for st, _, _ in stores.values():
             st.db.close()
@@ -462,9 +462,9 @@ def test_attach_rebuilds_order_pending_in_worker_thread_before_input(tmp_path, m
         store.db.close()
 
 
-def test_out_of_order_fallback_counted_in_health_until_backfill_reorders(tmp_path):
-    """An out-of-order row (ordered == 0) makes range reads fall back to full decode without refusal and
-    increments health.antigravity.order_fallbacks until backfill_tick reorders it."""
+def test_order_pending_range_reads_do_not_consult_the_kept_order(tmp_path):
+    """A pending kept order (ordered == 0) never changes source-verified range reads or context, and no
+    range path increments health.antigravity.order_fallbacks; backfill still reorders the execution."""
     native = str(uuid.uuid4())
     store, runtime, session, payload, rows = _setup_gen1_session(
         tmp_path / 'fallback', turns=4, native=native, pad_bytes=100, include_bg_task=False)
@@ -477,15 +477,13 @@ def test_out_of_order_fallback_counted_in_health_until_backfill_reorders(tmp_pat
         before = runtime.health()['antigravity']['order_fallbacks']
         got = session.transcript.rows(start_step=2, end_step=5)
         assert [r['step_index'] for r in got] == [2, 3, 4, 5]
-        after_rows = runtime.health()['antigravity']['order_fallbacks']
-        assert after_rows == before + 1
+        assert runtime.health()['antigravity']['order_fallbacks'] == before
 
         report = context_report(store, session.record, session.delivery)
         assert report['ok'] is True and report['occupancy'] is not None
-        after_ctx = runtime.health()['antigravity']['order_fallbacks']
-        assert after_ctx == after_rows + 1
+        assert runtime.health()['antigravity']['order_fallbacks'] == before
 
-        # Backfill reorders the execution; subsequent range reads stay on kept order (no fallback increment)
+        # Backfill still reorders the execution independently of the file-backed range owner.
         async def drive_backfill():
             from concurrent.futures import ThreadPoolExecutor
             runtime.card_pool = ThreadPoolExecutor(max_workers=1)
@@ -503,9 +501,8 @@ def test_out_of_order_fallback_counted_in_health_until_backfill_reorders(tmp_pat
 
         asyncio.run(drive_backfill())
         assert agy_reads.order_state(store.db, sid)[0] == 1
-        stable_before = runtime.health()['antigravity']['order_fallbacks']
         got2 = session.transcript.rows(start_step=2, end_step=5)
         assert [r['step_index'] for r in got2] == [2, 3, 4, 5]
-        assert runtime.health()['antigravity']['order_fallbacks'] == stable_before
+        assert runtime.health()['antigravity']['order_fallbacks'] == before
     finally:
         store.db.close()

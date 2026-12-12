@@ -410,7 +410,7 @@ def test_incremental_inventory_cursor_page_commits_identity_reset_and_ceiling(tm
         con.close()
 
 
-def test_neon_forget_witness_is_advertised_only_and_contains_cut_and_annotation(tmp_path, native_vocab):
+def test_neon_forget_witness_is_advertised_only_and_contains_native_witness_and_annotation(tmp_path, native_vocab):
     host = NeonHostFixture(tmp_path)
     annotation = host.native_root / 'annotations' / (host.native_id + '.pbtxt')
     annotation.parent.mkdir()
@@ -429,7 +429,7 @@ def test_neon_forget_witness_is_advertised_only_and_contains_cut_and_annotation(
         adapter.health['antigravity_operations'].append('forget_native')
         adapter.forget(row, original)
         params = next(p for m, p, _ in host.calls if m == 'forget')
-        assert params['witness']['cut'] == json.loads(h.read_original(original['path'])['members']['agy-cut.json'])
+        assert set(params['witness']) == {'native'}
         assert {'path': 'annotations/' + annotation.name, 'size': len(annotation.read_bytes()),
                 'sha256': hashlib.sha256(annotation.read_bytes()).hexdigest()} in params['witness']['native']['files']
     finally:
@@ -491,104 +491,73 @@ def test_native_admission_refusal_keeps_its_meaning(tmp_path, native_vocab, answ
         con.close()
 
 
-@pytest.mark.parametrize('prior', ['removed', 'released', 'none'])
-def test_managed_restore_first_page_before_files_id_on_pages_and_commit(tmp_path, native_vocab, prior, monkeypatch):
+def test_execution_restore_writes_files_only_and_reports_readable_not_resumable(tmp_path, native_vocab):
     import shutil
     base = NeonHostFixture(tmp_path)
-    for n in range(205):
-        base.store.agy_event(base.host_uuid, 2, 'test', {'n': n})
-    base.publish()
     con, settings, sources, pins, wf = archive_neon(tmp_path, base)
     key = 'antigravity:' + base.eid
-    row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
-    original = t._write_originals(con, settings, row, [key], sources=sources, host=base)[0]
-    parsed = h.read_original(original['path'])
-    expected = {sources.antigravity_root.joinpath(*name.split('/')[1:]): data
-                for name, data in parsed['members'].items() if name.startswith('native/')}
-    shutil.rmtree(base.exec_root)
-    if prior == 'removed':
-        for path in expected:
-            path.unlink()
-    base.forgotten_map[base.eid] = {'at': MS, 'pending': False, 'decider': {'kind': 'history'}}
-    rid, calls, totals = str(uuid.uuid4()), [], {'records': 0, 'events': 0}
-
-    class Door:
-        def call(self, method, **params):
-            if method == 'health':
-                health = base.call(method, **params)
-                health['antigravity_operations'].append('forget_native')
-                return health
-            if method != 'reinstate':
-                return base.call(method, **params)
-            calls.append(copy.deepcopy(params))
-            if 'native' in params:
-                assert not base.exec_root.exists(), 'first page must precede the run folder'
-                assert 'restore' not in params
-                assert params['native']['conversation'] == base.native_id
-                if prior == 'removed':
-                    assert all(not p.exists() for p in expected)
-            else:
-                assert params['restore'] == rid
-            if 'part' in params:
-                totals[params['part']] += len(params['rows'])
-                if 'native' in params:
-                    return {'restore': rid, 'prior': prior}
-                return {'restored': {**totals, 'extra_detail': 'not a counter'}}
-            assert 'commit' in params and params['restore'] == rid
-            assert all(p.read_bytes() == data for p, data in expected.items())
-            base.forgotten_map.clear()
-            return {'reinstated': True, 'resumable': True}
-
-    links, real_link = [], os.link
-
-    def linked(source, target):
-        target = Path(target)
-        if target.is_relative_to(base.native_root):
-            assert Path(source).is_relative_to(base.state_root / 'antigravity-restoring' / rid)
-            links.append(target)
-        return real_link(source, target)
-    monkeypatch.setattr(t.os, 'link', linked)
     try:
+        row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
+        original = t._write_originals(con, settings, row, [key], sources=sources, host=base)[0]
+        parsed = h.read_original(original['path'])
+        expected = {sources.antigravity_root.joinpath(*name.split('/')[1:]): data
+                    for name, data in parsed['members'].items() if name.startswith('native/')}
+        expected.update({base.state_root.joinpath('antigravity', *name.split('/')[1:]): data
+                         for name, data in parsed['members'].items() if name.startswith('run/')})
+        shutil.rmtree(base.exec_root)
+        for path in expected:
+            path.unlink(missing_ok=True)
+        base.forgotten_map[base.eid] = {'at': MS, 'pending': False, 'decider': {'kind': 'history'}}
+        calls = []
+
+        class Door:
+            def call(self, method, **params):
+                calls.append((method, params))
+                return base.call(method, **params)
+
         result = t.restore(key, con=con, settings=settings, sources=sources, host=Door())
-        assert result['conversations'][0]['outcome'] == 'restored', result
-        assert result['conversations'][0]['resumability'] == 'resumable'
-        assert calls[0]['native'] and calls[-1]['commit']
-        assert len(links) == (len(expected) if prior == 'removed' else 0)
-        assert all(p.read_bytes() == data for p, data in expected.items())
-        assert t.restore(key, con=con, settings=settings, sources=sources, host=Door())['conversations'][0]['outcome'] == 'already-restored'
+        item = result['conversations'][0]
+        assert item['outcome'] == 'restored', result
+        assert item['resumability'] == 'readable, not resumable'
+        assert 'host rows are not reinstated' in item['detail']
+        assert all(method != 'reinstate' and params.get('operation') != 'restore_native'
+                   for method, params in calls), 'an execution restore never reinstates host rows'
+        assert result['history_cleared'] == []
+        assert all(path.read_bytes() == data for path, data in expected.items())
+        calls.clear()
+        again = t.restore(key, con=con, settings=settings, sources=sources, host=Door())
+        assert again['conversations'][0]['outcome'] == 'already-restored'
+        assert all(method != 'reinstate' and params.get('operation') != 'restore_native'
+                   for method, params in calls)
     finally:
         con.close()
         base.close()
 
 
-def test_managed_restore_conflict_after_begin_writes_no_native_or_run_file(tmp_path, native_vocab):
+def test_execution_restore_conflict_writes_no_native_or_run_file(tmp_path, native_vocab):
     import shutil
     base = NeonHostFixture(tmp_path)
     con, settings, sources, pins, wf = archive_neon(tmp_path, base)
-    key = 'antigravity:' + base.eid
-    row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
-    t._write_originals(con, settings, row, [key], sources=sources, host=base)
-    shutil.rmtree(base.exec_root)
-    changed = base.native_root / 'conversations' / (base.native_id + '.db')
-    changed.write_bytes(b'new use after the original')
-    base.forgotten_map[base.eid] = {'at': MS, 'pending': False, 'decider': {'kind': 'history'}}
-    calls = []
-
-    class Door:
-        def call(self, method, **params):
-            if method == 'health':
-                health = base.call(method, **params)
-                health['antigravity_operations'].append('forget_native')
-                return health
-            if method == 'reinstate':
-                calls.append(params)
-                return {'restore': str(uuid.uuid4()), 'prior': 'released'}
-            return base.call(method, **params)
     try:
+        key = 'antigravity:' + base.eid
+        row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
+        t._write_originals(con, settings, row, [key], sources=sources, host=base)
+        shutil.rmtree(base.exec_root)
+        changed = base.native_root / 'conversations' / (base.native_id + '.db')
+        changed.write_bytes(b'new use after the original')
+        base.forgotten_map[base.eid] = {'at': MS, 'pending': False, 'decider': {'kind': 'history'}}
+        calls = []
+
+        class Door:
+            def call(self, method, **params):
+                calls.append((method, params))
+                return base.call(method, **params)
         result = t.restore(key, con=con, settings=settings, sources=sources, host=Door())
         assert result['conversations'][0]['outcome'] == 'conflict'
-        assert len(calls) == 1 and not base.exec_root.exists()
+        assert not base.exec_root.exists()
         assert changed.read_bytes() == b'new use after the original'
+        assert all(method != 'reinstate' and params.get('operation') != 'restore_native'
+                   for method, params in calls)
     finally:
         con.close()
         base.close()

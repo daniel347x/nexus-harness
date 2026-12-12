@@ -8,6 +8,8 @@ import asyncio
 from copy import deepcopy
 import hashlib
 import json
+import math
+import sqlite3
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -190,17 +192,20 @@ def test_five_part_checkpoint_exclusion_and_pre_upgrade_hook_reconstruction(tmp_
     try:
         fx.write([row(0), row(1, "PLANNER_RESPONSE", model=MODEL, input_tokens=10, cache_read_tokens=2),
                   row(2, "CHECKPOINT"), row(3), row(4, "PLANNER_RESPONSE", model=MODEL)])
-        assert fx.observe()["prefix_ok"] is True
+        source = fx.observe()
+        assert source["prefix_ok"] is True
         receipts = {}
         mid = str(uuid.UUID(int=101))
-        receipt = {"message_uuid": mid, "generation": 1, "native_before_step": -1,
-                   "accepted_at": NOW - 20, "context_epoch": 0, "consumed": False,
-                   "responded": True, "response_error": None, "response": {"stopReason": "end_turn"},
-                   "response_at": NOW - 10}
+        # The generation's one real observation stamp is the checkpoint's arrival: the committed prefix is
+        # evidence from disk, never a body override. The turn window sits just after that observed arrival.
         entries = agy_context.native_entries_range(fx.store, fx.record)
         cp = next(e for e in entries if e["normalized"]["type"] == "CHECKPOINT")
-        cp["arrival_at"] = NOW - 15
-        fx.store.agy_put("native", fx.session.sid, cp, cp["normalized"]["cursor"])
+        observed_at = cp["arrival_at"]
+        turn_at = observed_at + 10
+        receipt = {"message_uuid": mid, "generation": 1, "native_before_step": -1,
+                   "accepted_at": observed_at - 20, "context_epoch": 0, "consumed": False,
+                   "responded": True, "response_error": None, "response": {"stopReason": "end_turn"},
+                   "response_at": observed_at - 10}
         fx.record["unconsumed_inputs"] = [mid]
         fx.session.save()
         exclude = getattr(antigravity, "unconsumed_inputs_checkpoint_excluded", None)
@@ -213,7 +218,7 @@ def test_five_part_checkpoint_exclusion_and_pre_upgrade_hook_reconstruction(tmp_
 
         def check(*, store_like=None, **overrides):
             reading = fx.store if store_like is None else store_like
-            kwargs = {"generation": 1, "turn_step": 3, "turn_at": NOW, "done_step": 4, **overrides}
+            kwargs = {"generation": 1, "turn_step": 3, "turn_at": turn_at, "done_step": 4, **overrides}
             before = deepcopy(reading.agy_get("receipt", fx.session.sid, mid))
             result = exclude(reading, fx.record, **kwargs)
             assert reading.agy_get("receipt", fx.session.sid, mid) == before
@@ -239,41 +244,70 @@ def test_five_part_checkpoint_exclusion_and_pre_upgrade_hook_reconstruction(tmp_
             assert check() is False, changes
         fx.store.agy_put("result", fx.session.sid, {**linked, "input_uuid": "another input"}, "linked")
         put(receipt)
+
+        def check_with(body):
+            """`exclude` over a store that serves this one malformed receipt and delegates everything else."""
+            class ReceiptOverride:
+                def agy_get(self, kind, host_uuid, key=''):
+                    if kind == "receipt" and str(key) == mid:
+                        return deepcopy(body)
+                    return fx.store.agy_get(kind, host_uuid, key)
+                def agy_records(self, kind, host_uuid=None):
+                    return fx.store.agy_records(kind, host_uuid)
+            return check(store_like=ReceiptOverride())
+
         for name in ("native_before_step", "accepted_at"):
             for bad in (None, True, "0", float("nan"), float("inf")):
-                put({**receipt, name: bad})
-                assert check() is False, (name, bad)
+                assert check_with({**receipt, name: bad}) is False, (name, bad)
             missing = dict(receipt)
             missing.pop(name)
-            put(missing)
-            assert check() is False
+            assert check_with(missing) is False
+        # The typed control table stores strict JSON, so a non-finite promoted clock cannot even be written.
+        for name in ("native_before_step", "accepted_at"):
+            with pytest.raises(sqlite3.IntegrityError):
+                fx.store.agy_put("receipt", fx.session.sid, {**receipt, name: float("nan")}, mid)
+            put(receipt)
         for changes in ({"accepted_at": NOW + 1}, {"native_before_step": 3}, {"context_epoch": 1},
-                        {"message_uuid": "another input"}, {"response_at": NOW},
-                        {"response_at": True}, {"response_error": "error"},
+                        {"response_at": NOW}, {"response_at": True}, {"response_error": "error"},
                         {"response": {"stopReason": "max_tokens"}}):
             put({**receipt, **changes})
             assert check() is False, changes
+        # A typed receipt's message_uuid is its primary key; only the guard itself can see a tampered body identity.
+        assert check_with({**receipt, "message_uuid": "another input"}) is False
         put(receipt)
-        for changes in ({"arrival_at": NOW - 20}, {"arrival_at": True},
-                        {"arrival_at": float("nan")}, {"context_epoch": None},
-                        {"context_epoch": 0}, {"generation": 2}):
+        for changes in ({"observed_at": receipt["accepted_at"]}, {"observed_at": True},
+                        {"observed_at": float("nan")}):
             from claude_headless.agy_shadow import ShadowStore
             shadow = ShadowStore(Path(fx.store.root) / "host.sqlite3")
             try:
-                shadow.agy_put("native", fx.session.sid, {**cp, **changes}, cp["normalized"]["cursor"])
+                shadow.agy_put("source", fx.session.sid, {**source, **changes}, 1)
                 assert check(store_like=shadow) is False, changes
             finally:
                 shadow.close()
+
+        def check_entry_with(changes):
+            """The guard over this generation's verified entries, one checkpoint's own facts altered."""
+            entries = agy_context.native_entries_range(fx.store, fx.record)
+            next(e for e in entries if e["normalized"]["step_index"] == 2).update(changes)
+            original = agy_context.native_entries_range
+            agy_context.native_entries_range = lambda *a, **k: entries
+            try:
+                return check()
+            finally:
+                agy_context.native_entries_range = original
+
+        for changes in ({"context_epoch": None}, {"context_epoch": 0}, {"generation": 2}):
+            assert check_entry_with(changes) is False, changes
         assert check() is True
         for changes in ({"turn_step": None}, {"turn_step": True}, {"turn_at": None},
                         {"turn_at": True}, {"turn_at": float("nan")},
                         {"done_step": True}, {"done_step": 3}):
             assert check(**changes) is False
         fx.record["unconsumed_inputs"] = [mid, "missing receipt"]
-        assert exclude(fx.store, fx.record, generation=1, turn_step=3, turn_at=NOW, done_step=4) is False
+        assert exclude(fx.store, fx.record, generation=1, turn_step=3, turn_at=turn_at, done_step=4) is False
         for value, expected in (([], True), (None, False), ("not a list", False), ([False], False)):
             fx.record["unconsumed_inputs"] = value
-            assert exclude(fx.store, fx.record, generation=1, turn_step=3, turn_at=NOW, done_step=4) is expected
+            assert exclude(fx.store, fx.record, generation=1, turn_step=3, turn_at=turn_at, done_step=4) is expected
 
         seq = fx.store.agy_event(fx.session.sid, 1, "native hook", {"event": "PreInvocation"}, at=NOW)
         hook = {"cursor": seq, "payload": {"initialNumSteps": 4}}

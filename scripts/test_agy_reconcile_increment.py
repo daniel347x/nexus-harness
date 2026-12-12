@@ -23,7 +23,7 @@ import uuid
 
 import pytest
 
-from claude_headless import agy_context, agy_shadow
+from claude_headless import agy_control, agy_context, agy_reads, agy_shadow
 from claude_headless.agy_context import GENERIC_ENDS, TAIL_WINDOW, Transcript, context_report, digest
 from claude_headless.agy_delivery import Delivery, canonical, sha
 from claude_headless.antigravity import Native, ReconcileView, Runtime, _origin_generation, _settled_clock
@@ -41,6 +41,8 @@ FIXED_NOW = 1796650000.0
 def _frozen_observe(store, record, payload, *, arrival=FIXED_NOW):
     """Frozen pre-H3.2 Transcript.observe: whole-file read, full prefix SHA-256, rows() scan."""
     sid, generation = record['host_uuid'], record['generation']
+    # The frozen leg writes no native bodies; the parsed page stays in memory for its one reconcile pass.
+    store._frozen_last_entries = []
     source = store.agy_get('source', sid, generation) or {
         'ok': False, 'reason': 'no hook-supplied native transcript has been observed',
         'generation': generation, 'offset': 0, 'prefix_sha256': digest(b''),
@@ -94,7 +96,8 @@ def _frozen_observe(store, record, payload, *, arrival=FIXED_NOW):
         return unavailable('native transcript unavailable: ' + type(error).__name__)
 
     old_rows = sorted(
-        (entry['normalized'] for entry in store.agy_records('native', sid) if entry['generation'] == generation),
+        (entry['normalized'] for entry in agy_context.native_entries_range(store, record)
+         if entry['generation'] == generation),
         key=lambda row: row['step_index'],
     )
     last_step = old_rows[-1]['step_index'] if old_rows else -1
@@ -268,12 +271,12 @@ def _frozen_observe(store, record, payload, *, arrival=FIXED_NOW):
             k: v for k, v in previous.items() if k not in ('observed_at', 'reconciled')}:
         source['reconciled'] = False
     with store.batch(defer_sync=True):
-        for entry in parsed:
-            store.agy_put('native', sid, entry, entry['normalized']['cursor'])
+        # Native bytes live in the verified transcript prefix only; this leg writes no body rows.
         store.agy_put('source', sid, source, generation)
         record['context_epoch'] = epoch
         _settled_clock(record, source)
         store.agy_put('execution', sid, record)
+    store._frozen_last_entries = parsed
     return source
 
 
@@ -281,7 +284,8 @@ def _frozen_reconcile_receipts(store, record):
     from claude_headless.antigravity import _match_receipt_rows
     sid, generation = record['host_uuid'], record['generation']
     rows = sorted(
-        (entry['normalized'] for entry in store.agy_records('native', sid) if entry['generation'] == generation),
+        (entry['normalized'] for entry in agy_context.native_entries_range(store, record)
+         if entry['generation'] == generation),
         key=lambda row: row['step_index'],
     )
     receipts = sorted(
@@ -341,10 +345,17 @@ def _frozen_reconcile_background_tasks(store, record):
         return (close.get('state') == 'closed'
                 or evidence.get('process_absent') is True and evidence.get('lock_held') is False)
 
-    entries = sorted(
-        (e for e in store.agy_records('native', sid) if e.get('generation') == generation),
-        key=lambda e: (e.get('normalized') or {}).get('step_index', -1),
-    )
+    by_step = {}
+    for entry in agy_context.native_entries_range(store, record):
+        step = (entry.get('normalized') or {}).get('step_index')
+        if entry.get('generation') == generation and type(step) is int:
+            by_step[step] = entry
+    # The boundary's just-parsed page carries settlements proved by rows beyond the committed prefix.
+    for entry in getattr(store, '_frozen_last_entries', ()):
+        step = (entry.get('normalized') or {}).get('step_index')
+        if entry.get('generation') == generation and type(step) is int:
+            by_step[step] = entry
+    entries = sorted(by_step.values(), key=lambda e: e['normalized']['step_index'])
     started, completed = {}, {}
     latest_model_step, max_entry_step, current_progress = -1, -1, False
     for entry in entries:
@@ -491,7 +502,7 @@ def _frozen_reconcile_owned(runtime, session, payload):
     scan = record.setdefault('schedule_scan', {'requests': {}, 'prefix_through': None, 'live_from': None})
     sources = {entry['generation']: entry for entry in store.agy_records('source', sid)
                if type(entry.get('generation')) is int}
-    for entry in store.agy_records('native', sid):
+    for entry in agy_context.native_entries_range(store, record):
         if entry.get('generation') != generation:
             continue
         row = entry.get('normalized') or {}
@@ -504,7 +515,8 @@ def _frozen_reconcile_owned(runtime, session, payload):
             origin = _origin_generation(entry.get('origin_generation', entry['generation']), step, sources)
             scan['requests'].setdefault(str(step), origin)
     rows = sorted(
-        (entry['normalized'] for entry in store.agy_records('native', sid) if entry['generation'] == generation),
+        (entry['normalized'] for entry in agy_context.native_entries_range(store, record)
+         if entry['generation'] == generation),
         key=lambda row: row['step_index'],
     )
     session.delivery.reconcile(rows, source, incremental=False)
@@ -518,9 +530,9 @@ def _frozen_reconcile_owned(runtime, session, payload):
 
 
 def _frozen_context_report(store, record, delivery):
-    """Frozen pre-H3.2 context_report lookup (full native scan)."""
+    """Frozen pre-H3.2 context_report lookup (full verified on-disk native scan)."""
     original = agy_context.latest_model_invocation
-    entries = [entry for entry in store.agy_records('native', record['host_uuid'])
+    entries = [entry for entry in agy_context.native_entries_range(store, record)
                if entry['generation'] == record['generation']
                and entry['normalized']['type'] == 'PLANNER_RESPONSE'
                and entry['normalized']['source'] == 'MODEL'
@@ -557,6 +569,7 @@ def _mask_for_frozen(contents, root, *, ignore_prefix_over_window=True):
             b.pop('tail_sha256', None)
             b.pop('reconciled_through_step', None)
             b.pop('inline_awaiting_invocation', None)
+            b.pop('last_model_invocation_json', None)
             if ignore_prefix_over_window and (b.get('offset') or 0) > TAIL_WINDOW:
                 b.pop('prefix_sha256', None)
         elif kind == 'batch' and isinstance(b.get('native_prefix'), dict):
@@ -565,11 +578,14 @@ def _mask_for_frozen(contents, root, *, ignore_prefix_over_window=True):
             np.pop('tail_sha256', None)
             np.pop('reconciled_through_step', None)
             np.pop('inline_awaiting_invocation', None)
+            np.pop('last_model_invocation_json', None)
             if ignore_prefix_over_window and (np.get('offset') or 0) > TAIL_WINDOW:
                 np.pop('prefix_sha256', None)
         elif kind == 'execution':
             mask_clock_times(b)
             b.pop('task_scan', None)
+            # The frozen pre-H3.2 reference predates the unconsumed-input proof; the live leg adds it.
+            b.pop('unconsumed_inputs', None)
         out[(kind, key)] = b
     return out
 
@@ -583,8 +599,14 @@ def _mask_for_shadow_parity(contents, root):
             b.pop('arrival_at', None)
         elif kind == 'source':
             b.pop('observed_at', None)
+            scalar = b.get('last_model_invocation_json')
+            if isinstance(scalar, dict):
+                scalar.pop('arrival_at', None)  # the two legs observe at different wall-clock instants
         elif kind == 'batch' and isinstance(b.get('native_prefix'), dict):
             b['native_prefix'].pop('observed_at', None)
+            scalar = b['native_prefix'].get('last_model_invocation_json')
+            if isinstance(scalar, dict):
+                scalar.pop('arrival_at', None)  # the two legs observe at different wall-clock instants
         elif kind == 'execution':
             mask_clock_times(b)
         out[(kind, key)] = b
@@ -689,8 +711,9 @@ class Trio:
 
     def contents(self, name):
         _, store, _, _ = self.legs[name]
-        return {(kind, key): json.loads(text) for kind, key, text in store.db.execute(
-            'SELECT kind, record_key, body FROM agy_records WHERE host_uuid=?', (self.sid,))}
+        return {(kind, key): body
+                for kind in agy_control.KINDS
+                for _rowid, _owner, key, body in agy_reads.record_rows(store.db, kind, self.sid)}
 
     def step_and_assert(self):
         f_root, f_store, f_rt, f_sess = self.legs['frozen']
@@ -732,9 +755,15 @@ class Trio:
             src.pop('tail_sha256', None)
             src.pop('reconciled_through_step', None)
             src.pop('inline_awaiting_invocation', None)
+            src.pop('last_model_invocation_json', None)
             if (src.get('offset') or 0) > TAIL_WINDOW:
                 src.pop('prefix_sha256', None)
             rep['source'] = src
+            # The frozen full scan keeps the raw entry's normalized row; both projections share its identity,
+            # status and model, while content_texts is empty in the durable scalar.
+            inv = dict(rep.get('invocation') or {})
+            rep['invocation'] = {key: inv.get(key) for key in (
+                'cursor', 'step_index', 'type', 'source', 'status', 'model', 'content_texts')}
         assert l_ctx == f_ctx, 'live context_report diverged from frozen full scan'
         assert s_ctx == l_ctx, 'shadow context_report diverged from live context_report'
 
@@ -942,7 +971,8 @@ def test_incremental_reconcile_background_tasks_and_wakes(tmp_path):
 
 
 def test_tail_window_over_64kib_and_bounded_context_and_receipt_reads(tmp_path, monkeypatch):
-    """Over 64 KiB: observe reads only the 64 KiB tail + new suffix, detects tail tampering, and bounds decodes."""
+    """Over 64 KiB: observe re-proves the whole committed prefix before extending it, detects tail tampering,
+    and context_report reads no transcript bytes and decodes no historical native entry or receipt."""
     trio = Trio(tmp_path)
     try:
         # 20 rows * ~6 KiB = ~120 KiB (> TAIL_WINDOW = 65536)
@@ -972,8 +1002,9 @@ def test_tail_window_over_64kib_and_bounded_context_and_receipt_reads(tmp_path, 
         total_size = trio.transcript_path.stat().st_size
         assert total_size > TAIL_WINDOW + 40000
 
-        reads, decoded = [], {'native': 0, 'receipt': 0}
+        reads, decoded = [], {'native_entries': 0, 'receipt': 0}
         orig_open, orig_records, orig_get = Path.open, live_store.agy_records, live_store.agy_get
+        orig_entries = agy_context.native_entries_range
 
         class SpyFile:
             def __init__(self, f):
@@ -996,26 +1027,35 @@ def test_tail_window_over_64kib_and_bounded_context_and_receipt_reads(tmp_path, 
 
         def spy_records(kind, sid=None):
             res = orig_records(kind, sid)
-            if kind in decoded:
+            if kind == 'receipt':
                 decoded[kind] += len(res)
             return res
 
         def spy_get(kind, sid, key=''):
             res = orig_get(kind, sid, key)
-            if kind in decoded and res is not None:
+            if kind == 'receipt' and res is not None:
                 decoded[kind] += 1
             return res
+
+        def spy_entries(store, record, **kwargs):
+            decoded['native_entries'] += 1
+            return orig_entries(store, record, **kwargs)
 
         with monkeypatch.context() as mp:
             mp.setattr(Path, 'open', spy_open)
             mp.setattr(live_store, 'agy_records', spy_records)
             mp.setattr(live_store, 'agy_get', spy_get)
+            mp.setattr(agy_context, 'native_entries_range', spy_entries)
             live_rt.reconcile_owned(live_sess.view(trio.payload))
+            observe_reads = sum(reads)
+            reads.clear()
             rep = context_report(live_store, live_sess.record, live_sess.delivery, now=FIXED_NOW)
+            report_reads = list(reads)
 
-        assert sum(reads) < total_size - 30000, f'read full file instead of tail window: {reads} vs {total_size}'
-        assert sum(reads) <= TAIL_WINDOW + 1024, reads
-        assert decoded['native'] <= 2, decoded  # at most 1 decode for context_report!
+        # Any append forces a fresh full-prefix proof (the witnesses alone cannot see a same-length rewrite).
+        assert observe_reads >= total_size - 1024, (observe_reads, total_size)
+        assert report_reads == [], report_reads  # context_report reads no transcript bytes
+        assert decoded['native_entries'] == 0, decoded  # no stored-body/committed-prefix re-read
         assert decoded['receipt'] == 0, decoded  # 0 of the 50 completed receipts decoded!
         assert rep['ok'] is True and rep['occupancy'] == 1000
 

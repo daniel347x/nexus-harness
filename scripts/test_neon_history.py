@@ -1,6 +1,7 @@
 """Native Store fixtures only: the shared reducer, archival lifecycle and explicit trim exemption."""
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,18 +12,24 @@ from claude_headless import agy_reads
 from claude_headless.antigravity import Runtime
 from claude_headless.store import Store
 from test_agy_feed import execution
-from test_agy_manager import _native
 from test_oc_history import FakeSources, FakeTelemetry, body, isolated_settings  # noqa: F401
 from test_agy_runtime import stored
 
 
 @pytest.fixture
-def native(tmp_path):
+def native(tmp_path, monkeypatch):
+    monkeypatch.setattr(h.oc_seal_ledger, 'read', lambda: {})
+    monkeypatch.setattr(h, '_room_names', lambda: {})
+    monkeypatch.setattr(t, '_active_session_references', lambda active_refs=None: {
+        'ok': True, 'error': None, 'coverage': {'store': 'ok'}, 'data': {'sessions': []}})
     store = Store(tmp_path / 'native-store')
     record = execution(role='Manager')
     record.update(first_launched_at=1796526000.0, recency=1796527800.0,
                   labels={'manager_session': '365', 'title': 'Manager-Session-365'}, program=None,
-                  run_dir=str(tmp_path / 'native-run'))
+                  run_dir=str(tmp_path / 'native-run'),
+                  host_db=str(store.root / 'host.sqlite3'),
+                  transcript_path=str(tmp_path / 'transcript_full.jsonl'))
+    Path(record['transcript_path']).write_bytes(b'')
     sid = record['host_uuid']
     store.agy_put('execution', sid, record)
     runtime = Runtime(SimpleNamespace(store=store))
@@ -34,13 +41,27 @@ def native(tmp_path):
         calls.append(operation)
         if operation == 'receipt':
             return store.agy_get('receipt', sid, params['message_uuid'])
-        assert operation in ('events', 'inputs', 'select', 'changes')
+        assert operation in ('inputs', 'select', 'changes')
         if operation in ('select', 'changes'):
             return stored(runtime, operation, **params)  # part 1 R2: stored reads, once the publisher has run
         return agy_reads.answer(store.db, operation, **params)  # part 1 R3: the range reads
 
     yield SimpleNamespace(store=store, record=record, runtime=runtime, call=call, calls=calls)
     store.db.close()
+
+def _native(store, record, step, text, *, generation=1, kind='PLANNER_RESPONSE',
+            source='MODEL', payload=None):
+    """Write only native files; external History must not depend on stored native body copies."""
+    path = Path(record['transcript_path'])
+    rows = [json.loads(line) for line in path.read_bytes().splitlines() if line]
+    if any(row['step_index'] == step for row in rows):
+        return  # Resume references the same brain, not a second copy of its prior steps.
+    row = {'step_index': step, 'type': kind, 'source': source, 'status': 'DONE',
+           'content': text, 'model': 'gemini-4-neon-xhigh', 'created_at': '2026-12-06T03:30:00Z'}
+    if payload is not None:
+        row['payload_texts'] = payload
+    with path.open('ab') as stream:
+        stream.write((json.dumps(row) + '\n').encode())
 
 
 def populate(n):
@@ -64,7 +85,7 @@ def test_shared_reducer_uses_native_classification_ids_clocks_and_resume_prefix(
     assert r.turns[1]['id'] != r.turns[2]['id']
     assert h.valid_turns(r.turns)
     assert 'BEGIN TOOL RESULT DATA' not in h.compact(r.turns)
-    assert all(op in ('events', 'inputs') for op in native.calls)
+    assert native.calls == []  # Card publication and forgotten host reads are irrelevant to a capture.
     native.record['generation'] = 2
     native.store.agy_put('execution', native.record['host_uuid'], native.record)
     _native(native.store, native.record, 0, 'A copied prompt cannot rewrite the original.',
@@ -90,7 +111,7 @@ def test_stamped_automated_explicit_input_never_becomes_dan(native):
     from memory.l1_history import classify_turn
     assert classify_turn(reduced.turns[0]).kind == 'drop'
     earlier = json.loads(reduced.witness)
-    earlier['automation'] = []
+    earlier['automation'] = {}
     assert h._older_capture(h.compact(earlier), reduced.witness)
     assert not h._older_capture(reduced.witness, h.compact(earlier))
 
@@ -104,7 +125,12 @@ class NativeSources(FakeSources):
         return [copy.deepcopy(self.native.record)]
 
     def antigravity_reduce(self, record):
-        return h.reduce_antigravity(self.native.call, record['execution_id'], record=record, page_size=2)
+        return h.reduce_antigravity(self.native.call, record['execution_id'],
+                                   record={**self.native.record, **record}, page_size=2)
+
+    def sessions(self, **params):
+        assert params == {'backend': 'antigravity', 'kind': 'manager', 'limit': 200, 'cursor': None}
+        return {'items': [{**self.native.record, 'id': self.native.record['execution_id']}], 'more': False}
 
 
 def test_archive_verify_export_rebuild_and_overlap_use_one_native_witness(native, tmp_path):
@@ -145,13 +171,14 @@ def test_archive_verify_export_rebuild_and_overlap_use_one_native_witness(native
 
 
 def test_native_rows_are_explicitly_exempt_from_every_trim(native, tmp_path):
-    """Without closed-with-proof / export_original / forget_neon, Neon rows stay held under R3 and write_originals keeps live."""
+    """Without closed-with-proof and forget_neon, Neon rows stay held under R3."""
     populate(native)
     settings = h.oc_history_settings.load()
     sources = NativeSources(tmp_path / 'projects', native)
     con = h.open_archive(settings.archive_path)
     pins = SimpleNamespace(standing=lambda: {'state': 'ok', 'pins': {}, 'path': '/fixture/stars', 'detail': None})
-    host = SimpleNamespace(call=lambda *a, **k: {'implemented': ['forget'], 'state_root': str(tmp_path / 'host')})
+    host = SimpleNamespace(call=lambda *a, **k: {'implemented': ['forget'], 'state_root': str(tmp_path / 'host'),
+                                                'open_escalations': 0, 'open_escalation_sessions': []})
     try:
         h.archive(con, h.Selection(all=True), sources=sources, telemetry=FakeTelemetry(), settings=settings)
         plan = t.plan(con=con, settings=settings, sources=sources, host=host, pins=pins, ledger={},
@@ -160,8 +187,8 @@ def test_native_rows_are_explicitly_exempt_from_every_trim(native, tmp_path):
         assert key not in plan['eligible']
         row = next(r for r in plan['freestanding'] if r['key'] == key)
         assert row['rule'] == 'R3' and 'not ended on the host' in row['reason']
-        with pytest.raises(t.OriginalChanged, match='live copy kept'):
-            t._write_originals(con, settings, row, [key], sources=sources, host=host)
+        written = t._write_originals(con, settings, row, [key], sources=sources, host=host)
+        assert h.read_original(written[0]['path'])['manifest']['format_version'] == 2
         result = t.run(con=con, settings=settings, sources=sources, host=host, pins=pins,
                          print_report=False, automatic=True)
         assert result['deleted'] == [] and key not in result['plan']['eligible']
@@ -188,7 +215,8 @@ def test_actual_shared_store_reader_feeds_memory_and_verified_quotes(native, tmp
     ), 8):
         _native(native.store, native.record, step, text, kind='USER_INPUT', source='USER_EXPLICIT')
     monkeypatch.setattr(l1_history.time, 'time', lambda: 1796527900.0)
-    source = manager_turns.AntigravityLive(NativeSources(tmp_path / 'projects', native))
+    sources = NativeSources(tmp_path / 'projects', native)
+    source = manager_turns.AntigravityLive(sources, room=sources)
     index = store.open_index(tmp_path / 'memory.sqlite3')
     try:
         result = l1_history.ingest(SimpleNamespace(store=index, full=True), {}, sessions=[], agy=source)

@@ -95,8 +95,8 @@ READER_VERBS = QUESTIONS | frozenset((
 CATALOG_VERBS = QUESTIONS | frozenset(('list', 'state', 'program_activity'))
 # Part 1 R4 ([ap:NQ6Z23] §6 R4): the stored Neon reads, answered by agy_reads.answer on a worker's read-only connection.
 NEON_READER_OPERATIONS = frozenset((
-    'state', 'card', 'list', 'changes', 'select', 'inputs', 'events', 'tool_step', 'turn_reply', 'receipt', 'resolve',
-    'delivery', 'export_original'))
+    'state', 'card', 'list', 'changes', 'select', 'inputs', 'turn_reply', 'receipt', 'resolve',
+    'delivery'))
 
 
 # @beacon[

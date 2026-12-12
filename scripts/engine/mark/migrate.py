@@ -268,6 +268,12 @@ def _render_spec(entry, root_kind, root_ref):
 
 # --------------------------------------------------------------------- the three-store name resolver
 
+# @beacon[
+#   id=opc-marks@session_name_sets,
+#   slice_labels=opc-marks,
+#   kind=ast,
+#   comment=Read the bare-UUID backend sets for the three-store session-name resolver from meta_sessions, the host's Claude sessions plus typed Neon agy_sessions, and the archive's sessions, tolerantly; an unreadable store contributes no evidence.,
+# ]
 def _session_name_sets(store, settings):
     """Bare-UUID backend sets from meta_sessions, host.sqlite3 and archive.sqlite3, tolerantly."""
     claude, antigravity = set(), set()
@@ -300,7 +306,7 @@ def _session_name_sets(store, settings):
             with sqlite3.connect(f"{host_db.resolve().as_uri()}?mode=ro", uri=True) as db:
                 for (sid,) in db.execute("SELECT sid FROM sessions"):
                     absorb(sid, "claude")
-                for (host_uuid,) in db.execute("SELECT DISTINCT host_uuid FROM agy_records"):
+                for (host_uuid,) in db.execute("SELECT host_uuid FROM agy_sessions"):
                     absorb(host_uuid, "antigravity")
         except sqlite3.Error:
             pass

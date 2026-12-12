@@ -1,13 +1,13 @@
 """Pure standard-library vocabularies and internal values for surviving host control state.
 
-Neon execution reads accept historical spaced spellings until the Phase 4c transfer;
-writers use canonical snake_case. This module owns no table migration or promoted columns.
+The one-time Neon control transfer accepts historical spaced states; all typed
+storage uses canonical snake_case. This module owns no migration or column registry.
 """
 # @beacon[
 #   id=opc@host_enums,
 #   slice_labels=opc-host-store,opc-basic,
 #   kind=span,
-#   comment=Surviving host control vocabularies, legacy Neon wire normalizers and immutable internal values; standard library only, with no dead-table schema or column registry.,
+#   comment=Surviving host control vocabularies, one-time legacy Neon state normalization and worker-prepared typed put values; standard library only, with no dead-table schema or column registry.,
 # ]
 from dataclasses import dataclass, fields
 from typing import Any
@@ -142,7 +142,7 @@ class _Record:
 
 @dataclass(frozen=True)
 class AgyEncodedPut(_Record):
-    """One worker-prepared v1 Neon body and its existing order or launch facts."""
+    """One worker-prepared typed Neon control row, canonical public text and launch facts."""
     kind: str
     host_uuid: str
     key: str
