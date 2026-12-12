@@ -1369,3 +1369,107 @@ def test_runtime_prune_status_line_raises_stale_failed_and_unknown_worktrees(cen
     prune_reasons = {i["reason"] for i in bad["items"] if i["key"][0] == "runtime:prune"}
     assert prune_reasons == {"rule_stale", "rule_failed"}
 
+
+
+# --------------------------------------------------------------------------- W7-Backup-Archive WO-1
+# A real Store + Meta + Room behind oc_meta.open_room: the live coverage omits "index" and reports
+# program status "UNKNOWN" in capitals, which must fail closed instead of clearing an open alarm.
+
+def _real_room(store, now):
+    """The contextmanager oc_meta.open_room returns: one real Room over the fixture's in-memory store."""
+    from contextlib import contextmanager
+    from engine.meta import Meta
+    from engine.room import Room
+
+    @contextmanager
+    def open_room(*args, **kwargs):
+        yield Room.over(store, meta=Meta(store, feeds={}, clock=lambda: now), clock=lambda: now)
+
+    return open_room
+
+
+def _real_programs(store, now, **kwargs):
+    from engine.meta import Meta
+    from engine.room import Room
+    room = Room.over(store, meta=Meta(store, feeds={}, clock=lambda: now), clock=lambda: now)
+    return room.programs(**kwargs)
+
+
+def test_workflowy_statuses_healthy_live_store_without_index_and_uppercase_unknown(census, monkeypatch):
+    """A healthy Room.programs omits "index" and reports a statusless program as "UNKNOWN": the census reads
+    both programs and marks only the unknown one, instead of failing the whole read or clearing the alarm."""
+    from fixtures.w1_fixtures import make_meta_store
+    import oc_meta
+    store = make_meta_store(
+        programs=[{"handle": "[ap:W7DN01]", "kind": "full", "status": "done", "records": {}},
+                  {"handle": "[ap:W7UK01]", "kind": "full", "status": None, "records": {}}],
+        now=NOW, heartbeat_at=NOW)
+    ans = _real_programs(store, NOW, include_sealed=True, limit=500)
+    assert "index" not in ans["coverage"]
+    by_handle = {item["program"]: item for item in ans["items"]}
+    assert by_handle["[ap:W7UK01]"]["status"] == "UNKNOWN"
+    monkeypatch.setattr(oc_meta, "open_room", _real_room(store, NOW))
+    result = census._workflowy_statuses({"programs": [{"handle": "[ap:W7DN01]"}, {"handle": "[ap:W7UK01]"}]})
+    assert result is not None
+    assert result["W7DN01"] == {"kind": "full", "finished": True, "sealed": False, "unknown": False}
+    assert result["W7UK01"]["unknown"] is True
+    assert result["W7UK01"]["finished"] is False
+
+
+def test_workflowy_finished_uppercase_unknown_retains_the_open_alarm_end_to_end(census, monkeypatch, tmp_path):
+    """measure() + judge() over a real Room keep the open over_line alarm on workflowy:finished: the unknown
+    program is named, the reading stays None and the previous item is neither cleared nor replaced."""
+    from fixtures.w1_fixtures import make_meta_store
+    import oc_meta
+    config = census.load_table()
+    [line] = [dict(row) for row in config["lines"] if row["id"] == "workflowy:finished"]
+    state = tmp_path / "state"
+    folder = state / "workflowy-size"
+    (folder / "reports").mkdir(parents=True)
+    report_path = folder / "reports/2026-12-11.json"
+    report_path.write_text(json.dumps({
+        "programs": [{"handle": "[ap:W7DN01]", "id": "W7DN01", "title": "Fixture done", "bytes": 100_000},
+                     {"handle": "[ap:W7UK01]", "id": "W7UK01", "title": "Fixture unknown", "bytes": 4_000_001}],
+        "manager_sessions": []}), encoding="utf-8")
+    (folder / "status.json").write_text(json.dumps({"checked_at": census.stamp(NOW), "report": str(report_path)}))
+    daily = state / "archive/daily"
+    daily.mkdir(parents=True)
+    (daily / "daily-20261211T190000Z.json").write_text(json.dumps({
+        "schema": "archive-daily-receipt/1",
+        "programs": [{"program": "[ap:W7UK01]", "freeze_facts": {"release": None}}]}), encoding="utf-8")
+    line["source"] = {**line["source"], "path": str(folder / "status.json"), "daily_path": str(daily)}
+    finished_cfg = {**config, "roots": [], "lines": [line]}
+    previous = census.judge(finished_cfg, {
+        "lines": [{**line, "value": 4_000_001, "matches": [{"handle": "[ap:W7UK01]", "bytes": 4_000_001}],
+                   "measured_at": census.stamp(NOW)}], "activations": {}}, now=NOW)
+    assert previous["items"][0]["reason"] == "over_line"
+    store = make_meta_store(
+        programs=[{"handle": "[ap:W7DN01]", "kind": "full", "status": "done", "records": {}},
+                  {"handle": "[ap:W7UK01]", "kind": "full", "status": None, "records": {}}],
+        now=NOW + 1, heartbeat_at=NOW + 1)
+    monkeypatch.setattr(oc_meta, "open_room", _real_room(store, NOW + 1))
+    measured_now = census.measure(finished_cfg, home=tmp_path, now=NOW + 1, sources=None, previous=previous)
+    report = census.judge(finished_cfg, measured_now, previous=previous, now=NOW + 1)
+    [reading] = report["lines"]
+    assert reading["value"] is None
+    assert reading["judgment"] == "unknown"
+    assert reading["unknown"] == ["[ap:W7UK01]"]
+    assert reading["missing"] == "some program states are unknown"
+    assert report["items"] == previous["items"] and report["cleared"] == []
+
+
+@pytest.mark.parametrize("degraded", ["silent", "stale"])
+def test_workflowy_statuses_degraded_workflowy_coverage_fails_closed(census, monkeypatch, degraded):
+    """Room coverage workflowy silent or stale must return None: no program facts are claimed from a feed
+    that is not reading."""
+    from fixtures.w1_fixtures import make_meta_store
+    import oc_meta
+    programs = [{"handle": "[ap:W7DN01]", "kind": "full", "status": "done", "records": {}}]
+    if degraded == "silent":
+        store = make_meta_store(programs=programs, silent_feeds=("workflowy",), now=NOW, heartbeat_at=NOW)
+    else:
+        store = make_meta_store(programs=programs, now=NOW, heartbeat_at=NOW - 3600.0)
+    ans = _real_programs(store, NOW, include_sealed=True, limit=500)
+    assert ans["coverage"]["workflowy"] == degraded
+    monkeypatch.setattr(oc_meta, "open_room", _real_room(store, NOW))
+    assert census._workflowy_statuses({"programs": [{"handle": "[ap:W7DN01]"}]}) is None

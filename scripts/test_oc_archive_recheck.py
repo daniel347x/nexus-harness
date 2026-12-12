@@ -198,6 +198,32 @@ def test_confirmed_moves_still_record_a_stopped_cut_on_a_later_recheck_error():
     assert receipt["bytes"] == 10
 
 
+class _RecheckRoom:
+    """In-memory Room for one_program: full unpaused program and no bound Conductor for owner_probe."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def policy(self, handle, **kwargs):
+        return {"ok": True, "coverage": {"store": "ok"}, "error": None,
+                "data": {"program": handle, "kind": "full", "policy": {}, "policy_coverage": "ok",
+                         "policy_last_error": None}}
+
+    def program(self, handle, **kwargs):
+        return {"ok": True, "coverage": {"store": "ok"}, "error": None,
+                "data": {"program": handle, "kind": "full", "pause": {}}}
+
+    def holder(self, target, **kwargs):
+        return {"ok": True, "coverage": {"store": "ok"}, "error": None,
+                "data": {"status": "no_row", "session": None}}
+
+    def session(self, sid, **kwargs):
+        return {"ok": True, "coverage": {"store": "ok"}, "error": None, "data": {}}
+
+
 SWEPT = {"apply": False, "matches": [], "would_freeze": [], "applied": [], "problems": [], "live": {"sessions": [], "notes": []},
          "work": None, "title": "P", "program": "[ap:ROOT]", "settings": {}}
 
@@ -223,6 +249,7 @@ def test_daily_all_kept_rechecks_are_held_without_a_pending_export():
 
     with patch.object(A, "read_program", read_program), patch.object(A, "read_facts", read_facts), \
             patch.object(A, "read_move_evidence", kept), patch.object(D.oc_freeze_sweep, "sweep", sweep), \
+            patch.object(D.oc_meta, "open_room", lambda *a, **kw: _RecheckRoom()), \
             patch.object(A.time, "time", return_value=NOW):
         result = asyncio.run(D.one_program(wf, "[ap:ROOT]", args))
     assert result["outcome"] == "held"
@@ -248,6 +275,7 @@ def test_daily_empty_plan_never_calls_apply_even_with_zero_minimum():
         return SWEPT
 
     with patch.object(A, "read_program", read_program), patch.object(A, "read_facts", read_facts), \
-            patch.object(D.oc_freeze_sweep, "sweep", sweep), patch.object(A, "apply_cut", side_effect=AssertionError("No cut")):
+            patch.object(D.oc_freeze_sweep, "sweep", sweep), patch.object(D.oc_meta, "open_room", lambda *a, **kw: _RecheckRoom()), \
+            patch.object(A, "apply_cut", side_effect=AssertionError("No cut")):
         result = asyncio.run(D.one_program(None, "[ap:ROOT]", args))
     assert result["outcome"] == "nothing_to_cut"
