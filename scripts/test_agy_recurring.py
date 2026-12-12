@@ -834,7 +834,9 @@ def test_c6_honesty_guards_truncated_unhooked_and_post_gap_results_stay_attentio
 
         class FixedHost:
             def call(self, method, **params):
-                return st
+                assert method == 'antigravity'
+                answer = agy_reads.answer(store.db, params.pop('operation'), **params)
+                return {**answer, 'writer': {'tick_age_ms': 0}} if isinstance(answer, dict) else answer
 
         assert oc_agy.wait(record['execution_id'], max_s=5, host=FixedHost(), out=lambda _: None) == oc_backend.EXIT_ATTENTION
     finally:
