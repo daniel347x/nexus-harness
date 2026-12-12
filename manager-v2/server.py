@@ -213,6 +213,8 @@ class V2HTTPServer(ThreadingHTTPServer):
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:
             self.finish_request(request, client_address)
+        except _CLIENT_GONE:
+            self.record_client_disconnect()
         except Exception:  # noqa: BLE001
             try:
                 self.handle_error(request, client_address)
@@ -221,10 +223,16 @@ class V2HTTPServer(ThreadingHTTPServer):
         finally:
             try:
                 self.shutdown_request(request)
+            except _CLIENT_GONE:
+                pass
             except Exception as exc:  # noqa: BLE001
                 self.v2_log.error(f"shutdown_request faulted for {client_address}: {exc}", exc_info=True)
 
     def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, _CLIENT_GONE):
+            self.record_client_disconnect()
+            return
         self.record_http_error(f"unhandled request exception from {client_address}", exc_info=True)
 
     def server_health_metrics(self) -> dict[str, Any]:

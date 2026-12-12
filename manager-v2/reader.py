@@ -174,7 +174,7 @@ def _public_turn(turn: dict[str, Any]) -> dict[str, Any]:
 #   id=opc-v2@V2Reader,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU with generation-safe invalidation, exact per-session min_dirty_seq delta tracking and reset_epoch convergence, Room.turns fallback (zero raw archive.sqlite3 SQL), and in-memory Room programs/managers/context/marks/turn-items snapshot refreshed via updater notify() or immediate mark writeback with zero reader polling threads.,
+#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU with generation-safe invalidation, C13/C15 commit-before-notify convergence (meta_only never absorbs sessions.rev changes and dirty turn reloads monotonically advance published rev with exact min_dirty_seq _rev_changes), reset_epoch convergence, Room.turns fallback (zero raw archive.sqlite3 SQL), and in-memory Room programs/managers/context/marks/turn-items snapshot refreshed via updater notify() or immediate mark writeback with zero reader polling threads.,
 # ]
 class V2Reader:
     def __init__(
@@ -199,6 +199,7 @@ class V2Reader:
         self._dirty_history: dict[str, list[tuple[int, int]]] = {}
         self._rev_changes: dict[str, list[tuple[int, int]]] = {}
         self._rev_changes_floor: dict[str, int] = {}
+        self._last_rev: OrderedDict[str, tuple[int, int]] = OrderedDict()
         self._reset_epoch: dict[str, int] = {}
 
         # In-memory Room programs, recent Managers & global marks/turn-items snapshots (Room owns all; never stored in v2.sqlite3).
@@ -276,6 +277,7 @@ class V2Reader:
                 self._dirty_history.pop(sid, None)
                 self._rev_changes.pop(sid, None)
                 self._rev_changes_floor.pop(sid, None)
+                self._last_rev.pop(sid, None)
                 self._notify_gen[sid] = self._notify_gen.get(sid, 0) + 1
                 self._evict_gen[sid] = self._evict_gen.get(sid, 0) + 1
             for sid in reset_set:
@@ -589,11 +591,14 @@ class V2Reader:
                 dirty_from = int(cached.get("dirty_from_seq") or 0) if not meta_only else -1
                 existing_turns = list(cached["turns"])
                 prev_rev: int | None = int(cached["rev"])
+                raw_db_rev = cached.get("db_rev")
+                prev_db_rev: int | None = int(raw_db_rev) if raw_db_rev is not None else prev_rev
             else:
                 meta_only = False
                 dirty_from = 0
                 existing_turns = []
                 prev_rev = None
+                prev_db_rev = None
 
         # Single serialized DB read (outside _cache_lock; guarded by start_gen/start_evict on writeback).
         meta_row = None
@@ -602,13 +607,18 @@ class V2Reader:
             with self._db_lock:
                 con = self._ro_conn()
                 meta_row = con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
-                if meta_row is not None and not meta_only:
-                    new_turn_rows = con.execute(
-                        "SELECT seq, native_turn_id, role, ts, text, thinking, thinking_z, tools_json, "
-                        "model, input_tokens, output_tokens, cache_read_tokens "
-                        "FROM turns WHERE session_id = ? AND seq >= ? ORDER BY seq ASC",
-                        (sid, dirty_from),
-                    ).fetchall()
+                if meta_row is not None:
+                    # C13/C15: meta_only must never absorb a sessions.rev bump without reloading turns.
+                    if meta_only and prev_db_rev is not None and int(meta_row["rev"]) != prev_db_rev:
+                        meta_only = False
+                        dirty_from = 0
+                    if not meta_only:
+                        new_turn_rows = con.execute(
+                            "SELECT seq, native_turn_id, role, ts, text, thinking, thinking_z, tools_json, "
+                            "model, input_tokens, output_tokens, cache_read_tokens "
+                            "FROM turns WHERE session_id = ? AND seq >= ? ORDER BY seq ASC",
+                            (sid, dirty_from),
+                        ).fetchall()
 
         if meta_row is None and on_demand_ingest is not None:
             if on_demand_ingest(sid):
@@ -652,10 +662,12 @@ class V2Reader:
             prefix = [t for t in existing_turns if t["seq"] < dirty_from]
             merged_turns = prefix + [_row_to_turn(r, session_id=sid, runtime=rt, native_id=nat_id) for r in new_turn_rows]
 
-        new_rev = int(meta["rev"])
+        db_rev = int(meta["rev"])
         entry: dict[str, Any] = {
             "meta": meta,
-            "rev": new_rev,
+            "rev": db_rev,
+            "db_rev": db_rev,
+            "_gen": start_gen,
             "turns": merged_turns,
             "dirty": False,
             "dirty_from_seq": None,
@@ -665,17 +677,56 @@ class V2Reader:
         with self._cache_lock:
             if self._evict_gen.get(sid, 0) != start_evict:
                 return None
-            if not meta_only and prev_rev is not None and new_rev > prev_rev:
+            cur_cached = self._lru.get(sid)
+            if cur_cached is not None and not cur_cached.get("dirty") and not cur_cached.get("meta_dirty"):
+                cur_cached_db_rev = int(cur_cached["db_rev"]) if cur_cached.get("db_rev") is not None else int(cur_cached["rev"])
+                if cur_cached.get("_gen", -1) >= start_gen and cur_cached_db_rev >= db_rev:
+                    self._lru.move_to_end(sid)
+                    return cur_cached
+
+            if prev_rev is None:
+                prev_pub = self._last_rev.get(sid)
+                if prev_pub is not None:
+                    last_pub_rev, last_db_rev = prev_pub
+                    if db_rev != last_db_rev:
+                        new_rev = max(db_rev, last_pub_rev + 1)
+                        self._rev_changes_floor.setdefault(sid, last_pub_rev)
+                        changes = self._rev_changes.setdefault(sid, [])
+                        changes.append((new_rev, 0))
+                        if len(changes) > 64:
+                            drop = changes[:-48]
+                            self._rev_changes_floor[sid] = drop[-1][0]
+                            self._rev_changes[sid] = changes[-48:]
+                    else:
+                        new_rev = last_pub_rev
+                        self._rev_changes_floor.setdefault(sid, new_rev)
+                else:
+                    new_rev = db_rev
+                    self._rev_changes_floor.setdefault(sid, new_rev)
+            elif meta_only:
+                base_rev = max(prev_rev, int(cur_cached["rev"])) if cur_cached is not None else prev_rev
+                new_rev = base_rev
+            else:
+                # C13/C15: any dirty turn reload advances published rev monotonically and records exact dirty_from,
+                # so a commit-before-notify partial reload (e.g. dirty_from=18 missing seq=5) never strands clients
+                # behind prev_rev == db_rev -> changed: False once notify({sid: 5}) arrives.
+                base_rev = max(prev_rev, int(cur_cached["rev"])) if cur_cached is not None else prev_rev
+                new_rev = max(db_rev, base_rev + 1)
                 if sid not in self._rev_changes_floor:
-                    self._rev_changes_floor[sid] = prev_rev
+                    self._rev_changes_floor[sid] = base_rev
                 changes = self._rev_changes.setdefault(sid, [])
                 changes.append((new_rev, max(0, dirty_from)))
                 if len(changes) > 64:
                     drop = changes[:-48]
                     self._rev_changes_floor[sid] = drop[-1][0]
                     self._rev_changes[sid] = changes[-48:]
-            elif prev_rev is None:
-                self._rev_changes_floor.setdefault(sid, new_rev)
+
+            entry["rev"] = new_rev
+            self._last_rev[sid] = (new_rev, db_rev)
+            self._last_rev.move_to_end(sid)
+            max_last_rev = max(256, self.cache_max * 16)
+            while len(self._last_rev) > max_last_rev:
+                self._last_rev.popitem(last=False)
 
             cur_gen = self._notify_gen.get(sid, 0)
             if cur_gen != start_gen:

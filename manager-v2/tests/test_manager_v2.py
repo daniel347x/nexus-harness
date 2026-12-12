@@ -4426,3 +4426,475 @@ def test_stageb_reports_endpoint_fail_closed_and_invalid_state(tmp_path: Path):
         assert v2server.inspect_process_fds(engine_db)["engine_fds"] == 0
     finally:
         _stop_stageb_server(httpd, thread)
+
+
+def test_c13_c15_meta_only_never_absorbs_rev_bump_in_commit_before_notify_window(tmp_path: Path):
+    """C13/C15 Path 1 (production order commit() before notify()): a meta_dirty cache entry must never
+    absorb a sessions.rev bump without loading turns; polling in the commit-before-notify window must
+    deliver both in-place streaming prose on the last turn and an earlier patch_tool_result."""
+    db_path = tmp_path / "v2.sqlite3"
+    sid = "cc-c1315a01-1111-2222-3333-444444444401"
+    conn = v2db.open_rw(db_path)
+    v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=sid[3:], title="MetaDirtyRace", state="open")
+    for i in range(21):
+        tools = (
+            [{"id": "call-5", "name": "shell", "status": "running", "in_preview": "ls", "in_bytes": 2, "out_preview": "", "out_bytes": 0}]
+            if i == 5
+            else None
+        )
+        v2db.upsert_turn(
+            conn,
+            session_id=sid,
+            role="user" if i % 2 == 0 else "assistant",
+            ts=1000 + i * 100,
+            text=f"turn-{i}-initial",
+            tools=tools,
+            native_turn_id=f"m{i}",
+        )
+    conn.commit()
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
+    try:
+        init = rdr.get_turns(sid)
+        assert init is not None and init["turn_count"] == 21
+        r0 = init["rev"]
+        assert init["turns"][5]["tools"][0]["status"] == "running"
+        assert init["turns"][20]["text"] == "turn-20-initial"
+
+        # 1. Room metadata notify marks cached entry meta_dirty=True, dirty=False.
+        rdr.notify({}, meta_changed_sids={sid})
+        assert rdr._lru[sid]["meta_dirty"] is True and rdr._lru[sid]["dirty"] is False
+
+        # 2. Updater commits in-place updates (streaming prose on seq=20 + patch_tool_result on seq=5) BEFORE notify().
+        seq20, mut20 = v2db.upsert_turn(
+            conn,
+            session_id=sid,
+            role="user",
+            ts=4000,
+            text="streaming-tail-chunk",
+            native_turn_id="m20",
+            merge_existing=True,
+        )
+        assert seq20 == 20 and mut20 is True
+        patched_seq = v2db.patch_tool_result(
+            conn,
+            sid,
+            "call-5",
+            status="ok",
+            out_preview="tool-5-completed",
+            out_bytes=16,
+        )
+        assert patched_seq == 5
+        conn.commit()  # Production order: commit() happens BEFORE notify()
+
+        # 3. Poll 1 lands inside the commit-before-notify window while entry is meta_dirty.
+        p1 = rdr.get_turns(sid, after_seq=20, rev=r0)
+        assert p1 is not None
+        delivered_by_seq = {t["seq"]: t for t in p1["turns"]}
+
+        # 4. Updater now calls notify() for the committed in-place changes.
+        rdr.notify({sid: 5})
+
+        # 5. Poll 2 after notify() with client's advanced rev from Poll 1.
+        p2 = rdr.get_turns(sid, after_seq=20, rev=p1["rev"])
+        assert p2 is not None
+        for t in p2["turns"]:
+            delivered_by_seq[t["seq"]] = t
+
+        # Across Poll 1 + Poll 2 (and already on Poll 1 because meta_only falls through), the client MUST receive
+        # both the patched seq=5 tool result and the updated seq=20 streaming prose (never stranded by changed: False).
+        assert p1["changed"] is True
+        assert 5 in {t["seq"] for t in p1["turns"]} and 20 in {t["seq"] for t in p1["turns"]}
+        assert 5 in delivered_by_seq, f"seq=5 stranded! p1={p1['changed']}/{len(p1['turns'])}, p2={p2['changed']}/{len(p2['turns'])}"
+        assert delivered_by_seq[5]["tools"][0]["status"] == "ok"
+        assert delivered_by_seq[5]["tools"][0]["out_preview"] == "tool-5-completed"
+        assert 20 in delivered_by_seq, f"seq=20 stranded! p1={p1['changed']}/{len(p1['turns'])}, p2={p2['changed']}/{len(p2['turns'])}"
+        assert "streaming-tail-chunk" in delivered_by_seq[20]["text"]
+
+        # 6. Steady-state Poll 3 converges cleanly to changed=False (no infinite resend loop).
+        p3 = rdr.get_turns(sid, after_seq=20, rev=p2["rev"])
+        assert p3 is not None and p3["changed"] is False and p3["turns"] == []
+
+        # 7. Sub-case: get_session() lands in the commit-before-notify window while meta_dirty;
+        #    subsequent client get_turns() with prior rev must still receive the updated turn.
+        r_before = p2["rev"]
+        rdr.notify({}, meta_changed_sids={sid})
+        v2db.upsert_turn(
+            conn,
+            session_id=sid,
+            role="user",
+            ts=4500,
+            text="second-streaming-chunk",
+            native_turn_id="m20",
+            merge_existing=True,
+        )
+        conn.commit()
+        sess_res = rdr.get_session(sid)
+        assert sess_res is not None and sess_res["rev"] > r_before
+        rdr.notify({sid: 20})
+        p4 = rdr.get_turns(sid, after_seq=20, rev=r_before)
+        assert p4 is not None and p4["changed"] is True
+        p4_by_seq = {t["seq"]: t for t in p4["turns"]}
+        assert 20 in p4_by_seq and "second-streaming-chunk" in p4_by_seq[20]["text"]
+    finally:
+        rdr.close()
+        conn.close()
+
+
+def test_c13_c15_partial_dirty_from_commit_before_notify_delivers_earlier_patch_tool_result(tmp_path: Path):
+    """C13/C15 Path 2 (production order commit() before notify()): when a cached entry already has
+    dirty_from=18 and a concurrent patch_tool_result on seq=5 commits before notify({sid: 5}), Poll 1
+    in the commit-before-notify window advances cached rev while loading only seq>=18; after notify({sid: 5}),
+    Poll 2 must deliver seq=5 (not fast-path changed: False), while subsequent appends still resend only the append."""
+    db_path = tmp_path / "v2.sqlite3"
+    sid = "cc-c1315b02-1111-2222-3333-444444444402"
+    conn = v2db.open_rw(db_path)
+    v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=sid[3:], title="PartialDirtyRace", state="open")
+    for i in range(21):
+        tools = (
+            [{"id": "call-5", "name": "shell", "status": "running", "in_preview": "rg", "in_bytes": 2, "out_preview": "", "out_bytes": 0}]
+            if i == 5
+            else None
+        )
+        v2db.upsert_turn(
+            conn,
+            session_id=sid,
+            role="user" if i % 2 == 0 else "assistant",
+            ts=2000 + i * 100,
+            text=f"msg-{i}",
+            tools=tools,
+            native_turn_id=f"m{i}",
+        )
+    conn.commit()
+
+    rdr = v2reader.V2Reader(db_path, engine_db_path=None)
+    try:
+        init = rdr.get_turns(sid)
+        assert init is not None and init["turn_count"] == 21
+        r0 = init["rev"]
+
+        # 1. Earlier update on seq=18 commits and notifies, leaving cached entry dirty=True, dirty_from_seq=18.
+        seq18, mut18 = v2db.upsert_turn(
+            conn,
+            session_id=sid,
+            role="user",
+            ts=5000,
+            text="tail-update-18",
+            native_turn_id="m18",
+            merge_existing=True,
+        )
+        assert seq18 == 18 and mut18 is True
+        conn.commit()
+        rdr.notify({sid: 18})
+        assert rdr._lru[sid]["dirty"] is True and rdr._lru[sid]["dirty_from_seq"] == 18
+
+        # 2. Concurrent in-place patch_tool_result on seq=5 commits BEFORE notify({sid: 5}).
+        patched_seq = v2db.patch_tool_result(
+            conn,
+            sid,
+            "call-5",
+            status="ok",
+            out_preview="early-seq5-result",
+            out_bytes=17,
+        )
+        assert patched_seq == 5
+        conn.commit()  # Production order: commit() happens BEFORE notify()
+
+        # 3. Poll 1 (Client A & Client B) lands in the commit-before-notify window:
+        #    loads only seq>=18 and advances cached rev to include the committed rev bump.
+        p1 = rdr.get_turns(sid, after_seq=20, rev=r0)
+        assert p1 is not None and p1["changed"] is True
+        p1_seqs = [t["seq"] for t in p1["turns"]]
+        assert p1_seqs == [18, 19, 20], p1_seqs  # seq=5 was skipped by partial dirty_from=18
+        client_rev = p1["rev"]
+
+        # 4. Updater now finishes its tick and calls notify({sid: 5}).
+        rdr.notify({sid: 5})
+
+        # 5. Poll 2 (Client A at after_seq=20, rev=client_rev) MUST NOT fast-path changed=False;
+        #    it must deliver the patched seq=5 (without resending seq 0..4).
+        p2 = rdr.get_turns(sid, after_seq=20, rev=client_rev)
+        assert p2 is not None and p2["changed"] is True, f"seq=5 stranded by changed=False: {p2}"
+        assert p2["rev"] > client_rev
+        p2_by_seq = {t["seq"]: t for t in p2["turns"]}
+        assert min(p2_by_seq) == 5, sorted(p2_by_seq)
+        assert p2_by_seq[5]["tools"][0]["status"] == "ok"
+        assert p2_by_seq[5]["tools"][0]["out_preview"] == "early-seq5-result"
+
+        # 5b. A second tab (Client B) that also held client_rev still gets seq=5 even after Client A cleared dirty.
+        p2_tab_b = rdr.get_turns(sid, after_seq=20, rev=client_rev)
+        assert p2_tab_b is not None and p2_tab_b["changed"] is True
+        assert 5 in {t["seq"] for t in p2_tab_b["turns"]}
+
+        # 6. Steady-state Poll 3 converges cleanly to changed=False (no infinite resend loop).
+        p3 = rdr.get_turns(sid, after_seq=20, rev=p2["rev"])
+        assert p3 is not None and p3["changed"] is False and p3["turns"] == []
+
+        # 7. Subsequent normal append (seq=21) still uses exact-rev delta resend (ONLY seq=21, no full resend).
+        seq21, mut21 = v2db.upsert_turn(
+            conn,
+            session_id=sid,
+            role="assistant",
+            ts=6000,
+            text="fresh-append-21",
+            native_turn_id="m21",
+        )
+        assert seq21 == 21 and mut21 is True
+        conn.commit()
+        rdr.notify({sid: 21})
+        p4 = rdr.get_turns(sid, after_seq=20, rev=p2["rev"])
+        assert p4 is not None and p4["changed"] is True
+        assert [t["seq"] for t in p4["turns"]] == [21], [t["seq"] for t in p4["turns"]]
+        assert p4["turns"][0]["text"] == "fresh-append-21"
+    finally:
+        rdr.close()
+        conn.close()
+
+
+def test_c11_room_sessions_drain_truncation_logs_loud_error_and_health_counter(tmp_path: Path):
+    """C11 guard: _load_room_full counts pages per state drain, stops at the 20-page cap, logs one loud error
+    when has_more remains True, and exposes updater.room_sessions_truncated (keyed by state) in metrics/health."""
+    db_path = tmp_path / "v2.sqlite3"
+    log_path = tmp_path / "c11.log"
+    httpd = v2server.build_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        start_updater=False,
+        quiet_logs=True,
+        log_file=log_path,
+        updater_kwargs={"engine_db_path": None},
+    )
+    logged_errors: list[str] = []
+    upd = v2updater.V2Updater(
+        db_path,
+        reader=httpd.v2_reader,
+        claude_roots=(),
+        opencode_db_path=tmp_path / "missing.db",
+        agy_brain_root=tmp_path / "no-brain",
+        agy_runs_root=tmp_path / "no-runs",
+        engine_db_path=None,
+        log_error=lambda msg, **_kw: logged_errors.append(msg),
+    )
+    httpd.v2_updater = upd
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+
+    closed_pages_called = {"n": 0}
+
+    class FakeRoom:
+        def programs(self, **_kw):
+            return {"items": [], "has_more": False}
+
+        def sessions(self, **kw):
+            if kw.get("backend") == "claude" and kw.get("state") == "closed":
+                closed_pages_called["n"] += 1
+                page = closed_pages_called["n"]
+                return {
+                    "items": [{"id": f"cc-closed-p{page}", "backend": "claude", "state": "closed", "title": f"Closed {page}"}],
+                    "has_more": True,
+                    "next_cursor": f"cursor-{page + 1}",
+                }
+            return {"items": [], "has_more": False}
+
+        def sessions_by_id(self, sids):
+            return {}
+
+        def tenures(self, *_a, **_kw):
+            return {"items": [], "has_more": False}
+
+        def marks(self, **_kw):
+            return {"items": [], "has_more": False, "data": {}}
+
+        def mark_revisions(self, **_kw):
+            return {"ok": True, "data": {"round_reads_since": None, "revisions": {}}}
+
+    try:
+        # Clean baseline before truncation.
+        base_m = upd.metrics()
+        assert base_m["room_sessions_truncated"] == {}
+        assert base_m["room_sessions_truncated_total"] == 0
+        assert base_m["room_sessions_page_cap"] == v2updater.ROOM_SESSIONS_MAX_PAGES == 20
+
+        upd._load_room_full(FakeRoom())
+        assert closed_pages_called["n"] == 20
+        assert len(logged_errors) == 1
+        assert "claude:closed" in logged_errors[0]
+        assert "20-page cap" in logged_errors[0]
+
+        m = upd.metrics()
+        assert m["room_sessions_truncated"] == {"claude:closed": 1}
+        assert m["room_sessions_truncated_total"] == 1
+
+        st, _h, body = _v2_fetch(port, "/api/v2/health")
+        assert st == 200
+        health = json.loads(body)
+        assert health["updater"]["room_sessions_truncated"] == {"claude:closed": 1}
+        assert health["updater"]["room_sessions_truncated_total"] == 1
+        assert health["updater"]["room_sessions_page_cap"] == 20
+    finally:
+        upd.stop()
+        httpd.shutdown()
+        httpd.server_close()
+        httpd.v2_reader.close()
+        thread.join(timeout=2)
+
+
+def test_server_aborted_client_pipes_count_as_client_disconnects_not_http_errors(tmp_path: Path, monkeypatch):
+    """Aborted client sockets (BrokenPipeError / ConnectionResetError) escaping finish_request or handle_error
+    classify as client_disconnects rather than inflating http_errors."""
+    db_path = tmp_path / "v2.sqlite3"
+    log_path = tmp_path / "pipes.log"
+    httpd = v2server.build_server(
+        host="127.0.0.1",
+        port=0,
+        db_path=db_path,
+        start_updater=False,
+        quiet_logs=True,
+        log_file=log_path,
+    )
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        orig_finish = httpd.finish_request
+        faults = [BrokenPipeError("broken pipe on flush"), ConnectionResetError(104, "peer reset on keep-alive")]
+
+        def pipe_finish(req, addr):
+            if faults:
+                raise faults.pop(0)
+            return orig_finish(req, addr)
+
+        monkeypatch.setattr(httpd, "finish_request", pipe_finish)
+        for _ in range(2):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                c.request("GET", "/api/v2/health")
+                with pytest.raises(http.client.HTTPException):
+                    c.getresponse()
+            finally:
+                c.close()
+        monkeypatch.setattr(httpd, "finish_request", orig_finish)
+
+        st, _h, body = _v2_fetch(port, "/api/v2/health")
+        assert st == 200
+        h = json.loads(body)
+        assert h["client_disconnects"] >= 2
+        assert h["http_errors"] == 0
+        assert h["last_http_error"] is None
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        httpd.v2_reader.close()
+        thread.join(timeout=2)
+
+
+def test_v2_rounds_pane_clears_removed_last_tag_synchronously_without_touching_other_sessions():
+    """Removing the last tag on an unstarred/unnoted turn omits it from session_marks.turns; v2-rounds-pane
+    must clear it.tags synchronously in the subscriber before poll(true) resolves, while preserving other sessions' tags."""
+    body = r"""
+    const SID_A = 'cc-7a7a7a7a-1111-2222-3333-444444444401';
+    const SID_B = 'cc-7b7b7b7b-1111-2222-3333-444444444402';
+    const SUBJ_A = 'turn:' + SID_A + '@m1';
+    const SUBJ_B = 'turn:' + SID_B + '@m1';
+    const tagDefs = [
+      { tag_id: 't1aaaaaa', name: 'One', color: 'gray', created_at: 1 },
+    ];
+    let holdNextPoll = false;
+    let releasePoll = null;
+    const client = M.createMarksClient({
+      doc,
+      fetchImpl: routeFetch((u, opts) => {
+        if (u.includes('/api/v2/managers')) return jsonResp(200, { ok: true, available: true, managers: [] });
+        if (u.includes('/api/v2/marks') && opts && opts.method === 'POST') {
+          // Removing the last tag omits SUBJ_A from session_marks.turns.
+          return jsonResp(200, {
+            ok: true,
+            scope: 'session',
+            session: SID_A,
+            subject: SUBJ_A,
+            session_marks: {
+              ok: true,
+              available: true,
+              session_id: SID_A,
+              tag_defs: tagDefs,
+              round_reads_since: null,
+              session: { starred: false, pinned: false, name: null, manager_session: null, tags: [] },
+              turns: {},
+            },
+          });
+        }
+        if (u.includes('/api/v2/rounds')) {
+          if (holdNextPoll) {
+            return new Promise(resolve => {
+              releasePoll = () => resolve(jsonResp(200, {
+                ok: true,
+                available: true,
+                scope: 'all',
+                rev: 2,
+                round_reads_since: null,
+                tag_defs: tagDefs,
+                unread_count: 0,
+                items: [
+                  mkRoundsItem(SUBJ_A, SID_A, 1, { tags: [] }),
+                  mkRoundsItem(SUBJ_B, SID_B, 1, { tags: ['t1aaaaaa'] }),
+                ],
+              }));
+            });
+          }
+          return jsonResp(200, {
+            ok: true,
+            available: true,
+            scope: 'all',
+            rev: 1,
+            round_reads_since: null,
+            tag_defs: tagDefs,
+            unread_count: 0,
+            items: [
+              mkRoundsItem(SUBJ_A, SID_A, 1, { tags: ['t1aaaaaa'] }),
+              mkRoundsItem(SUBJ_B, SID_B, 1, { tags: ['t1aaaaaa'] }),
+            ],
+          });
+        }
+        return jsonResp(200, { ok: true });
+      }),
+    });
+
+    const rounds = R.mountV2Rounds(newHost(), { marksClient: client, defaultScope: 'all', pollIntervalMs: 999999, callbacks: {} });
+    await flush(24);
+
+    let capturedA = null;
+    let capturedB = null;
+    const origOpen = client.openTagPopover;
+    client.openTagPopover = (anchorEl, subject, label, opts) => {
+      if (subject === SUBJ_A) capturedA = opts;
+      if (subject === SUBJ_B) capturedB = opts;
+      return origOpen(anchorEl, subject, label, opts);
+    };
+
+    const tagBtns = [];
+    const walkBtns = el => {
+      if (!el) return;
+      if (el.tagName === 'BUTTON' && String(el.textContent || '').includes('🏷')) tagBtns.push(el);
+      for (const ch of (el.children || [])) walkBtns(ch);
+    };
+    walkBtns(rounds.listEl);
+    eq(tagBtns.length, 2, 'two turn tag buttons in All scope');
+    tagBtns[0].onclick({ stopPropagation() {} });
+    tagBtns[1].onclick({ stopPropagation() {} });
+    ok(capturedA && capturedB, 'captured tag getters for both sessions');
+    eq(JSON.stringify(capturedA.getTags()), JSON.stringify(['t1aaaaaa']), 'initial tag on SID_A');
+    eq(JSON.stringify(capturedB.getTags()), JSON.stringify(['t1aaaaaa']), 'initial tag on SID_B');
+
+    // Hold the follow-up poll(true) so we prove the synchronous update happens BEFORE poll resolves.
+    holdNextPoll = true;
+    await client.postMark({ action: 'untag', subject: SUBJ_A, tag_id: 't1aaaaaa' });
+    eq(JSON.stringify(capturedA.getTags()), JSON.stringify([]), 'SID_A removed tag clears synchronously before poll resolves');
+    eq(JSON.stringify(capturedB.getTags()), JSON.stringify(['t1aaaaaa']), 'SID_B tag untouched by SID_A session_marks snapshot');
+
+    if (releasePoll) releasePoll();
+    await flush(12);
+    rounds.destroy();
+    """
+    _run_node_js(body)
