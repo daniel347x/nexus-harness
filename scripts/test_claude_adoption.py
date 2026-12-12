@@ -1287,6 +1287,10 @@ def test_adopted_idle_session_keeps_settled_since_and_collects_after_remaining_t
         async def scenario():
             async with serving(scratch, monotonic=lambda: clock[0]) as host:
                 session = host.sessions[sid]
+                # This case models an already activated automatic-close epoch on the same boot.
+                # The read-only legacy Collector no longer creates one on host startup.
+                from claude_headless.collector import BOOT_ID, EPOCH_META_KEY
+                host.store.meta_set(EPOCH_META_KEY, {'boot_id': BOOT_ID, 'mono': saved})
                 assert session.settled_since == saved
                 assert session.record['settled_since'] == saved
                 assert 'settled_age_seconds' not in host.store.get('sessions', sid)

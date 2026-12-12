@@ -147,25 +147,28 @@ def test_startup_walks_every_unsettled_record_and_skips_only_finished_ones(tmp_p
         close(host)
 
 
-def test_an_older_writer_walks_every_record_and_a_strange_record_still_starts(tmp_path):
+def test_an_older_writer_walks_every_record_and_a_strange_record_still_starts(tmp_path, monkeypatch):
     host = host_at(tmp_path)
     try:
         sids = finished_shapes(host)
         strange = ended(host)['native_uuid']
         record = host.store.get('sessions', strange)
         record['generation'] = [1]  # unhashable: the rule cannot judge it, reconstruction marks it
-        host.store.put('sessions', strange, record)
-        # A writer that maintained no stream-end cache (an older host): the next start distrusts it and walks every
-        # record; the strange record is judged there and marked, and the host still starts.
-        host.store.db.execute("DELETE FROM meta WHERE key='stream_ends_through'")
+        # Corrupt external-writer bytes must bypass the current typed writer and its retirement hooks.
+        host.store.db.execute('INSERT OR REPLACE INTO sessions(sid,record) VALUES (?,?)',
+                              (strange, json.dumps(record)))
         host.store.db.commit()
         close(host)
+        # The event watermark was deleted with events. Exercise the retained whole-walk switch instead.
+        from claude_headless import host as host_module
+        monkeypatch.setattr(host_module, 'START_BY_INDEX', False)
         host = host_at(tmp_path)
-        assert host.unsettled_at_start() is None
-        assert host.startup['finished_skipped'] == 0
-        assert host.startup['reconstructed'] == len(sids) + 1
+        assert host.startup['walk'] == 'whole'
+        assert host.startup['finished_skipped'] == len(sids)
+        assert host.startup['reconstructed'] == 1
         assert host.store.get('sessions', strange)['reconstruction_error'] == 'TypeError'
         close(host)
+        monkeypatch.setattr(host_module, 'START_BY_INDEX', True)
         host = host_at(tmp_path)
         assert host.startup['finished_skipped'] == 0  # by index: the settled cards are not even read
         assert host.startup['reconstructed'] == 1  # the strange record, walked (and marked) again

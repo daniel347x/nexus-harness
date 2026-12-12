@@ -2830,13 +2830,14 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Open the control-only Store and immutable published identity, preserve isolated-test and annual-auth rules and attach Reader, sync, Catalog and separate Neon ownership without a Claude Projector or rows file.,
+    #   comment=Open the control-only Store and immutable published identity, preserve isolated-test and annual-auth rules and attach Reader, sync, Catalog and separate Neon ownership without a Claude Projector or rows file. Retain each undecodable session unchanged and publish its own session-scoped reconstruction escalation.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
                  grace_override=None, host_lock_fd=None,
                  operation_id=None, start_token=None, ready_probe=None, fork_probe=None, stdio_proof=None, stdio_probe=None,
                  login_observer=None, agy_launch_builder=None, test_config_dir=None):
+        """Reconstruct independent session owners, retaining malformed rows and distinct per-session alerts."""
         from .accounts import observe_login
         from .host_start import _identity_from_file
         self.source = _identity_from_file(__file__)
@@ -3021,7 +3022,7 @@ class Host:
         for sid, error in self.store.unreadable_sessions.items():  # the undecodable records this walk read
             self.warm['uncertain'].append('cc-' + sid)
             self.supervisor.incident(None, 'reconstruction_failed', 'escalate', attention=True, sid=sid,
-                key='undecodable-session-record', detail={'reason': 'session record cannot be decoded: ' + error,
+                key=f'undecodable-session-record:{sid}', detail={'reason': 'session record cannot be decoded: ' + error,
                     'execution_action': 'none; bytes untouched; repair the row so a compatible host can adopt it'})
         self.antigravity.reconstruct_startup()
         self.startup['reconstruct_ms'] = round((time.monotonic() - reconstruct_at) * 1000, 3)

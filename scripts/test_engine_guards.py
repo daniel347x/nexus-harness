@@ -110,6 +110,9 @@ C23 (W5-B.2, [ap:TE5SN4]) adds the one Boom SQL owner and the fail-closed answer
 `boom_migrate.py` keeps its exemption only while it still writes the three tables), and `scripts/oc_view_run.py`
 defines and calls no `_store_rows`, swallows no `StoreError` with `pass`, and `_account_entry` never turns a failed
 verified body read into an empty body.
+
+W6-Host-Store adds planted retirement guards for the removed body tables, Projector and row files,
+settled capability trims, scripts importing the pane, and automated Manager input attribution.
 """
 from __future__ import annotations
 
@@ -7020,3 +7023,103 @@ def test_primary_subsession_tenures_and_cursor(tmp_path):
     references.unlink()
     hits = primary_subsession_contract_violations(sample)
     assert "meta/references.py: active-reference file missing" in hits, hits
+
+
+# W6-Host-Store C23: removed body stores never become a parallel runtime authority again.
+W6_HOST_DEAD_TABLES = frozenset((
+    "events", "agy_records", "permissions", "incidents", "task_inputs", "working_store",
+    "watch_coverage", "watch_notices", "row_sets", "rows", "row_parts", "row_keys",
+    "row_diagnostics", "row_incidents", "inventory_duplicates_seen",
+))
+W6_HOST_RETIRED_FILES = (
+    "scripts/claude_headless/projector.py", "scripts/claude_headless/rows.py",
+    "scripts/claude_rows_compare.py", "docs/architecture/opc-rows.md",
+)
+W6_HOST_RETIRED_SYMBOLS = frozenset((
+    "PaneReplaySource", "claude_phase_steps", "export_original", "reinstate_neon",
+    "tool_step_read", "events_page",
+))
+
+
+def w6_host_retired_paths(root: Path) -> list[str]:
+    """Find deleted owners or live references, ignoring tests, comments and archive-format strings."""
+    found = [relative for relative in W6_HOST_RETIRED_FILES if (root / relative).exists()]
+    for path in _w4e_production_files(root, roots=("scripts", "transcription-pane", "manager-v2")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            name = (node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    else node.id if isinstance(node, ast.Name)
+                    else node.attr if isinstance(node, ast.Attribute) else None)
+            if name in W6_HOST_RETIRED_SYMBOLS:
+                found.append(f"{path.relative_to(root)}:{node.lineno}: {name}")
+    return found
+
+
+def w6_scripts_claude_live_imports(root: Path) -> list[str]:
+    found = []
+    for path in _w4e_production_files(root, roots=("scripts",)):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = ([node.module] if isinstance(node, ast.ImportFrom)
+                     else [alias.name for alias in node.names] if isinstance(node, ast.Import) else [])
+            if any(name and name.split(".")[-1] == "claude_live" for name in names):
+                found.append(f"{path.relative_to(root)}:{node.lineno}")
+    return found
+
+
+def test_host_dead_tables_absent(tmp_path):
+    from claude_headless.store import Store as HostStore
+
+    store = HostStore(tmp_path / "host")
+    try:
+        def retained_dead_tables():
+            tables = {row[0] for row in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            return W6_HOST_DEAD_TABLES & tables
+        assert not retained_dead_tables()
+        for name in sorted(W6_HOST_DEAD_TABLES):
+            store.db.execute(f'CREATE TABLE "{name}"(body TEXT)')
+            assert retained_dead_tables() == {name}
+            store.db.execute(f'DROP TABLE "{name}"')
+    finally:
+        store.db.close()
+
+
+def test_rows_projector_deleted(tmp_path):
+    assert not any((REPO / name).exists() for name in W6_HOST_RETIRED_FILES)
+    for name in W6_HOST_RETIRED_FILES:
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+        assert name in w6_host_retired_paths(tmp_path)
+        target.unlink()
+
+
+def test_settled_trims_and_dead_host_paths_gone(tmp_path):
+    assert w6_host_retired_paths(REPO) == []
+    path = tmp_path / "scripts" / "returned_owner.py"
+    path.parent.mkdir(parents=True)
+    for name in sorted(W6_HOST_RETIRED_SYMBOLS):
+        for code in (f"def {name}(): pass\n", f"owner.{name}()\n"):
+            path.write_text(code, encoding="utf-8")
+            assert any(name in hit for hit in w6_host_retired_paths(tmp_path))
+
+
+def test_scripts_no_claude_live_import(tmp_path):
+    assert w6_scripts_claude_live_imports(REPO) == []
+    path = tmp_path / "scripts" / "returned_import.py"
+    path.parent.mkdir(parents=True)
+    for source in ("import claude_live\n", "from claude_live import host_row_fields\n"):
+        path.write_text(source, encoding="utf-8")
+        assert w6_scripts_claude_live_imports(tmp_path)
+
+
+def test_w6_host_non_dan_manager_inputs_remain_synthetic():
+    """The shared native parser must not turn automated Manager inputs into Dan's words."""
+    from adapters import agy_transcript
+
+    assert "dan" not in agy_transcript.AUTOMATED_SENDERS
+    for sender in agy_transcript.AUTOMATED_SENDERS:
+        assert sender != "dan"
+        row = {"native_type": "USER_INPUT", "native_session_id": "native", "step_index": 7, "text": sender}
+        attribution = {"steps": {("native", 7)}, "step_index": set(), "hashes": set()}
+        assert agy_transcript.synthetic(row, attribution)
+        assert not agy_transcript.synthetic(row, {"steps": set(), "step_index": set(), "hashes": set()})

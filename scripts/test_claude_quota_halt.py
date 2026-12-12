@@ -373,11 +373,17 @@ def test_seat_wait_on_a_halted_worker_needs_attention(tmp_path, record):
     host = FakeHost(tmp_path, record)
     eid = eid_of()
     done_receipt(host, eid)
+    if record["quota_halt"]["status"] == "interrupting":
+        # A pending input is not settled merely because a quota interrupt was requested.
+        # Observe it once, then supply the native completion that the old fake omitted.
+        host.sequence[eid] = [{}, {"native_session_state": "idle", "pending_message_uuids": [],
+                                  "native_retry_active": False,
+                                  "quota_halt": {**record["quota_halt"], "status": "halted"}}]
     host.incs["q" * 64] = {"category": "quota_halt", "handler": "alert_no_retry", "detail": {"reason": "lockout"},
                            "escalation": {"target": "Dan"}}
     lines = []
     assert oc_claude.wait(eid, host=host, out=lines.append, sleep=nosleep, clock=Clock()) == 4
-    assert lines[0].startswith(f"⚠️  {eid} NEEDS ATTENTION")
+    assert any(line.startswith(f"⚠️  {eid} NEEDS ATTENTION") for line in lines), lines
     assert any("escalations_pending" in line for line in lines), lines
 
 
