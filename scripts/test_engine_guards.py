@@ -2694,6 +2694,7 @@ W4C_UNRELATED_RUN_JSON = frozenset({
     "scripts/oc_optimizer.py",          # the optimizer once-over store: FO-*/run.json
     "scripts/engine/desk/migrate.py",   # the Desk run importer: desk/runs/DK-*/run.json
     "scripts/memory/claims.py",         # the memory claims store: claims/runs/CW-*/run.json
+    "scripts/memory/claims_store.py",   # the same claims store after W6-Memory-Claims: claims/runs/CW-*/run.json
 })
 
 

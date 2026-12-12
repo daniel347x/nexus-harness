@@ -151,6 +151,9 @@ def parse_topic_file(text: str, *, strict: bool = False, source: str = "") -> di
             continue
         cid = loaded.get("id")
         if not isinstance(cid, str) or not ids.is_valid(cid, expected_kind="CLM"):
+            if strict:
+                raise FormatError(
+                    f"{source or '<topic>'}:{fence_line + 1}: invalid claim id: {cid!r}")
             continue
         if strict:
             try:

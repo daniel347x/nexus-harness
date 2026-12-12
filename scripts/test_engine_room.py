@@ -1460,7 +1460,7 @@ def test_room_bookkeeping_baton_projects_history_dock_and_handoff_stuck():
     assert answer["ok"] and baton["handoff_successor_n"] == 4
     assert baton["handoff_stuck"] is True    # the open tenure is -003, not the named successor -004
     assert set(baton["items"]) == {"in_flight", "wait", "scope_entry", "unreviewed_arrival"}
-    _bind_successor(store, 4, "cc-successor-4")
+    _bind_successor(store, 4, "cc-00000000-0000-4000-8000-000000000004")
     assert room.program(P, baton=True, index_only=True)["data"]["baton"]["handoff_stuck"] is False
 
 

@@ -78,6 +78,7 @@ import anchor_ids  # noqa: E402  — the one AP codec
 from manager_session_ids import (  # noqa: E402  — the one Manager-Session codec
     ManagerSessionId,
     extract_from_dock_name,
+    find_manager_sessions,
     format_short_stamp,
     parse_manager_session,
 )
@@ -292,12 +293,12 @@ def primary_manager_session(*, room=None) -> str | None:
     data = answer.get("data") if isinstance(answer, dict) else None
     if not (isinstance(answer, dict) and answer.get("ok") and isinstance(data, dict) and data.get("session")):
         return None
-    match = re.search(r"Manager-Session-([0-9]+)(?:-([a-z]))?", str(data.get("title") or ""), re.I)
+    stamps = find_manager_sessions(data.get("title"))
     sub_col = str(data.get("sub_ordinal") or "").strip().lower()
-    if match:
-        ordinal = int(match.group(1))
-        sub = (match.group(2) or "").lower() or sub_col
-        return f"{ordinal}-{sub}" if sub else str(ordinal)
+    if stamps:
+        msid = parse_manager_session(stamps[0])
+        sub = (msid.sub_ordinal or "").lower() or sub_col
+        return f"{msid.ordinal}-{sub}" if sub else str(msid.ordinal)
     number = data.get("number")
     if number is not None:
         try:

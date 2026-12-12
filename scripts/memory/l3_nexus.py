@@ -204,7 +204,7 @@ def split_records(text, path="PROGRAM.md", *, manifest_meta: dict | None = None)
             if f"[/desk:{stamp}]" in bare or not bare.strip():
                 stamp = None
         else:
-            opening = edges.STAMP.search(bare)
+            opening = edges._STAMP_OPEN.search(bare)
             if opening and f"[/desk:{opening[1]}]" not in bare[opening.end():]:
                 stamp = opening[1]
         offset += len(line)

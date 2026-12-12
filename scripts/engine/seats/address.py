@@ -675,12 +675,16 @@ def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool
     from ..meta.rules import ConductorStatus, acting_conductor, backend_of
     from ..meta.views import UNKNOWN, format_coverage, is_silent, source_silent
     # W4-A P3/F4: an ended program Conductor is an address for its successor, never an actor to restart.
-    try:
-        named = _tenure_of_session(meta.store, sid)
-    except Exception as err:  # noqa: BLE001 — an unreadable tenure authority never falls back to YAML
-        return Resolved(text, "session", target=sid, status=ResolveStatus.UNKNOWN, session=None,
-                        canonical=f"{SESSION_PREFIX}{sid}", program=fallback_program,
-                        reason=f"session {sid}: the tenure record is unreadable ({type(err).__name__})")
+    named = None
+    tenure_store = getattr(meta, "store", None)
+    if tenure_store is not None:
+        try:
+            named = _tenure_of_session(tenure_store, sid)
+        except Exception as err:  # noqa: BLE001 — an unreadable tenure authority never falls back to YAML
+            return Resolved(text, "session", target=sid, status=ResolveStatus.UNKNOWN, session=None,
+                            canonical=f"{SESSION_PREFIX}{sid}", program=fallback_program,
+                            reason=f"session {sid}: the tenure record is unreadable ({type(err).__name__})",
+                            reason_code="registry_unreadable")
     if (named is not None and str(named.scope or "").startswith(PROGRAM_PREFIX)
             and named.role == "conductor" and not named.open):
         program = named.scope[len(PROGRAM_PREFIX):]
@@ -689,11 +693,13 @@ def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool
         except NoSuchProgram as err:
             return Resolved(text, "program", target=program, status=ResolveStatus.NO_ROW, session=None,
                             canonical=f"{PROGRAM_PREFIX}{program}", program=program,
-                            reason=str(err) or f"no source has the program {program}")
+                            reason=str(err) or f"no source has the program {program}",
+                            reason_code="program_not_found")
         except Exception as err:  # noqa: BLE001 — an unreadable program stays UNKNOWN
             return Resolved(text, "program", target=program, status=ResolveStatus.UNKNOWN, session=None,
                             canonical=f"{PROGRAM_PREFIX}{program}", program=program,
-                            reason=f"program {program} read failed ({type(err).__name__}: {err})")
+                            reason=f"program {program} read failed ({type(err).__name__}: {err})",
+                            reason_code="program_read_failed")
         reading = acting_conductor(pview)
         if reading.status == ConductorStatus.LIVE and reading.tenure and reading.tenure.get("session"):
             cur_sid = str(reading.tenure["session"])
@@ -711,6 +717,7 @@ def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool
                         key=lambda t: (int(t.get("number") or 0), str(t.get("sub_ordinal") or "")), default={})
         return Resolved(text, "program", target=program, status=status, session=None,
                         canonical=f"{PROGRAM_PREFIX}{program}", program=program, reason=reading.why,
+                        reason_code=_PROGRAM_REASON_CODES.get(status, "holder_unknown"),
                         **_holder_fields(ended if status == ResolveStatus.NOT_LIVE else {}))
     try:
         view = meta.session(sid, fresh=fresh, index_only=index_only)

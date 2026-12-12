@@ -1,7 +1,7 @@
 """Sole durable SQLite authority for level-four claims and claim-writer runs (§3.3).
 
 ``claims.sqlite3`` replaces editable ``nexus-data/memory/claims/*.md`` and
-``claims/runs/CW-*/run.json`` as the authority. The topic Markdown is a strictly
+each legacy per-run JSON file under ``claims/runs/CW-*`` as the authority. The topic Markdown is a strictly
 one-way S10 render of these rows; this module never reads it back except in the
 one-time, strict, all-or-nothing legacy importer.
 
@@ -249,7 +249,7 @@ class ClaimsStore:
 
     def import_from_git(self, repo: Repo, state_dir: Path | str, *,
                         dry_run: bool = False) -> dict:
-        """Import committed topic Markdown and legacy run.json once, atomically and strictly."""
+        """Import committed topic Markdown and the legacy per-run JSON once, atomically and strictly."""
         head_sha = repo.head()
         if not dry_run and head_sha and self.meta()["imported_from_git_sha"] == head_sha:
             return {"already_imported": True, "dry_run": False, "git_sha": head_sha,

@@ -32,7 +32,6 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-import anchor_ids  # the one AP codec
 
 STAMP_VERSION = 1
 LAUNCH_KEYS = ("stamp_v", "row", "row_by", "leg", "socket", "launcher", "program")
@@ -690,6 +689,8 @@ def ap_handle(value) -> str | None:
     """`[ap:k7m2qf]`, `ap:K7M2QF`, `123456` or a bare six-character core with no lowercase letter → `[ap:K7M2QF]`;
     anything else (a UUID, a title, a bare word) → None. The one AP codec decides the spelling; the bare-core rule is
     this caller's own legacy gate."""
+    import anchor_ids  # the one AP codec: loaded on first use, never at module import
+
     if not isinstance(value, str):
         return None
     text = value.strip()

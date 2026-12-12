@@ -83,6 +83,9 @@ POLICY_ERROR_CODES: tuple[str, ...] = (
     "not_indexed", "workflowy_unreadable", "stage_config_missing", "stage_config_unparseable",
     "root_policy_unparseable", "stale_workflowy_unreadable",
 )
+# W4-B (prog_records) and W4-C (Boom) fail closed before their own cutovers; these two answers are internal to the
+# engine's migration gates, so _answer admits them beside the closed public vocabulary above.
+_INTERNAL_ERROR_CODES = frozenset({"prog_migration_pending", "boom_migration_pending"})
 
 
 def _query(method):
@@ -473,7 +476,7 @@ def _read_permanent_questions(program_uuid: str) -> list[dict]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,opc-data-questions,opc-mail,
 #   kind=ast,
-#   comment=Canonical read-only Room questions over Meta facts, the seats_tenures tenure authority, SQLite allocator policy and the prog_boom_* Boom facade (resolve_boom_program, boom, boom_run, boom_runs; strictly Store.read_snapshot, retry eligibility and owner/waiter witnesses projected, boom_migration_pending before migrated_v2_at) and declaration-driven authority plus explicit writable close and hold commands. H19 P5: every failure carries one closed code from ROOM_ERROR_CODES (an unregistered error code is refused), Room.holds answers a closed refusal_code from HOLD_REFUSAL_CODES, and Room.policy exposes policy_error_code from POLICY_ERROR_CODES. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; Room.changes is the one change feed App followers page; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting, inherited_reviews, open_decisions and resume_owed. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists. The docket questions (decisions, decision, cards) read the decision facts and Desk cards fail-closed with zero writes: a store without the docket's or Desk's tables answers unknown coverage and never admits a schema.,
+#   comment=Canonical read-only Room questions over Meta facts, the seats_tenures tenure authority, SQLite allocator policy and the prog_boom_* Boom facade (resolve_boom_program, boom, boom_run, boom_runs; strictly Store.read_snapshot, retry eligibility and owner/waiter witnesses projected, boom_migration_pending before migrated_v2_at) and declaration-driven authority plus explicit writable close and hold commands. H19 P5: every failure carries one closed code from ROOM_ERROR_CODES (an unregistered error code is refused; the two migration gates prog_migration_pending and boom_migration_pending are internal additions), Room.holds answers a closed refusal_code from HOLD_REFUSAL_CODES, and Room.policy exposes policy_error_code from POLICY_ERROR_CODES. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; Room.changes is the one change feed App followers page; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting, inherited_reviews, open_decisions and resume_owed. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists. The docket questions (decisions, decision, cards) read the decision facts and Desk cards fail-closed with zero writes: a store without the docket's or Desk's tables answers unknown coverage and never admits a schema.,
 
 # ]
 class Room:
@@ -606,7 +609,7 @@ class Room:
                     isinstance(entry, dict) and entry.get("incomplete")):
                 reasons.append(f"{source}: {format_coverage(entry)}")
         code, message = error if error else (None, None)
-        if code is not None and code not in ROOM_ERROR_CODES:
+        if code is not None and code not in ROOM_ERROR_CODES and code not in _INTERNAL_ERROR_CODES:
             raise ValueError(f"unregistered Room error code: {code!r}")
         return {"ok": code in (None, "unknown_coverage"), "as_of": float(self.clock()), "coverage": cov,
                 "stale": list(dict.fromkeys(reasons)), "data": data, "items": items, "has_more": bool(more),
@@ -1721,7 +1724,8 @@ class Room:
                                 refusal=f"Program {p} is sealed; end your turn.")
                 elif holder and holder.get("session") == sid:
                     data["ok"] = True
-                elif holder and self.meta._read_seats_tenures(scope=f"program:{p}", role="conductor", session=sid):
+                elif holder and any(t.get("session") == sid and int(t.get("number") or 0) < int(number or 0)
+                                    for t in view.tenures):
                     data.update(ok=False, ended_reason="handed_over", refusal_code="retired",
                                 refusal=f"You are retired: Conductor -{number:03d} holds {p}; end your turn.")
                 elif reading.status == rules.ConductorStatus.NOT_LIVE:
