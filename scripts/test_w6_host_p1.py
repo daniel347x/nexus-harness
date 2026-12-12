@@ -208,6 +208,12 @@ def test_live_singular_incident_resolve_and_health(tmp_path):
             assert wire['original'].encode() == wire['submitted'].encode() == original.encode()
             assert wire['body_sha256'] == hashlib.sha256(original.encode()).hexdigest()
             assert all(wire[flag] == flag for flag in FLAGS)
+            # The indexed session include must use the same exact read boundary as receipt IPC.
+            from claude_headless.catalog import questions
+            rec['last_input_uuid'] = mid
+            host.store.put('sessions', sid, rec)
+            included = questions.session(host.store.db, id='cc-' + sid, include=['last_receipt'])['last_receipt']
+            assert included == wire
         finally:
             host.store.db.close()
             os.close(host.host_lock)
