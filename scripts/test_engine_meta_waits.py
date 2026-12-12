@@ -583,8 +583,9 @@ def test_status_stays_running_with_an_open_wait_and_a_running_leg():
         (T0 + 10, 1, None)
 
 
-# The preserved table (§9, §10.2): rules.program_status and rules.program_activity over every combination below, their
-# answers computed once at the U04 branch's merge-base (main 9b1c9659, U03's paused included) and committed here.
+# The §4.7 eleven-row table (W5-B.5 restored): rules.program_status and rules.program_activity over every combination
+# below, program_status read with turn_live and open_legs both set from the open-work axis (Row 7's running Result
+# included). rules.program_activity's answers still come from the U04 merge-base table.
 TABLE_LIFECYCLES = (None, {"sealed": None}, {"sealed": "completed"}, {"sealed": "stopped"})
 TABLE_CARDS = (None, {"state": "done", "at": T0}, {"state": "halted", "at": T0}, {"state": "running", "at": T0},
                {"state": "done", "at": T0, "resumed_at": T0 + 1}, {"state": "halted", "at": T0, "resumed_at": T0 + 1})
@@ -597,10 +598,12 @@ STATUS_CODE = {"S": "sealed", "P": "paused", "R": "running", "H": "halted", "D":
 # one line per (lifecycle, open work, card) in product order; each line's 28 codes run over (quick_state, pause)
 STATUS_TABLE = (
     "UUPURUPRRUPRHUPHDUPDUUPUUUPU" "DUPDDUPDDUPDDUPDDUPDDUPDDUPD" "HUPHHUPHHUPHHUPHHUPHHUPHHUPH"
-    "UUPURUPRRUPRHUPHDUPDUUPUUUPU" "UUPURUPRRUPRHUPHDUPDUUPUUUPU" "UUPURUPRRUPRHUPHDUPDUUPUUUPU"
+    + "RUPRRUPRRUPRRUPRRUPRRUPRRUPR"
+    + "UUPURUPRRUPRHUPHDUPDUUPUUUPU" "UUPURUPRRUPRHUPHDUPDUUPUUUPU"
     + "RUPRRUPRRUPRRUPRRUPRRUPRRUPR" * 6
     + "UUPURUPRRUPRHUPHDUPDUUPUUUPU" "DUPDDUPDDUPDDUPDDUPDDUPDDUPD" "HUPHHUPHHUPHHUPHHUPHHUPHHUPH"
-    "UUPURUPRRUPRHUPHDUPDUUPUUUPU" "UUPURUPRRUPRHUPHDUPDUUPUUUPU" "UUPURUPRRUPRHUPHDUPDUUPUUUPU"
+    + "RUPRRUPRRUPRRUPRRUPRRUPRRUPR"
+    + "UUPURUPRRUPRHUPHDUPDUUPUUUPU" "UUPURUPRRUPRHUPHDUPDUUPUUUPU"
     + "RUPRRUPRRUPRRUPRRUPRRUPRRUPR" * 6
     + "SSSSSSSSSSSSSSSSSSSSSSSSSSSS" * 24
 )
@@ -614,14 +617,14 @@ ACTIVITY_TABLE = "ssssssssssssssssssssssssssssss" + "nwuwnwwwwwwwawawawrwrwrwuwu
 
 
 def test_program_status_is_untouched_by_u04():
-    """Preserved (§9, §10.2, invariant 3): program_status over every combination of lifecycle, open work, card
-    verdict, quick_state and pause (None, unknown, in force, ended: U03's axis), and program_activity over status,
-    Conductor, conductor_status and busy, answer exactly the table committed from the merge-base; result_now and
-    card_verdict likewise over the table's cards."""
+    """§4.7's eleven-row table (W5-B.5 restored): program_status over every combination of lifecycle, open work
+    (turn_live and open_legs from the same axis), card verdict, quick_state and pause (None, unknown, in force,
+    ended: U03's axis), and program_activity over status, Conductor, conductor_status and busy, answer exactly this
+    table; result_now and card_verdict likewise over the table's cards."""
     status_cases = itertools.product(TABLE_LIFECYCLES, (False, True), TABLE_CARDS, TABLE_QUICK, TABLE_PAUSES)
     assert len(STATUS_TABLE) == 4 * 2 * 6 * 7 * 4
     for (life, work, card_, q, pause), code in zip(status_cases, STATUS_TABLE, strict=True):
-        got = rules.program_status(life, open_work=work, card=card_, quick_state=q, pause=pause)
+        got = rules.program_status(life, turn_live=work, open_legs=work, card=card_, quick_state=q, pause=pause)
         assert got == STATUS_CODE[code], (life, work, card_, q, pause)
     activity_cases = itertools.product(TABLE_STATUSES, TABLE_CONDUCTORS, TABLE_CONDUCTOR_STATUSES, (False, True))
     for (status, conductor, conductor_status, busy), code in zip(activity_cases, ACTIVITY_TABLE, strict=True):

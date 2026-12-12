@@ -6,7 +6,7 @@ from engine.meta import rules
 from fixtures.w1_fixtures import make_card1
 
 
-@pytest.mark.parametrize("lifecycle,pause,open_work,card,quick,want", [
+@pytest.mark.parametrize("lifecycle,pause,turn_live,card,quick,want", [
     ({"sealed": "completed"}, {"unknown": "unread"}, True, None, "running", "sealed"),
     ({}, {"unknown": "unread", "in_force": True}, True, None, "running", "UNKNOWN"),
     ({}, {"in_force": True}, True, None, "running", "paused"),
@@ -16,8 +16,9 @@ from fixtures.w1_fixtures import make_card1
     ({}, None, False, None, "done", "done"),
     ({}, None, False, None, None, "UNKNOWN"),
 ])
-def test_program_status_eight_rows(lifecycle, pause, open_work, card, quick, want):
-    assert rules.program_status(lifecycle, pause=pause, open_work=open_work, card=card, quick_state=quick) == want
+def test_program_status_eight_rows(lifecycle, pause, turn_live, card, quick, want):
+    assert rules.program_status(lifecycle, pause=pause, turn_live=turn_live, open_legs=turn_live,
+                                card=card, quick_state=quick) == want
 
 
 @pytest.mark.parametrize("generation,code,detail,want", [
