@@ -591,14 +591,16 @@ class Room:
                 "stale": list(dict.fromkeys(reasons)), "data": data, "items": items, "has_more": bool(more),
                 "next_cursor": cursor, "error": {"code": code, "message": message} if code else None}
 
-    def _standing(self, *, role=None, session=None):
-        """The explicitly permitted standing-tenure read, including stores with no standing schema."""
+    def _standing(self, *, role=None, session=None, root_only: bool = False):
+        """Read standing rows, optionally excluding primary sub-sessions from root role authority."""
         cols = {r["name"] for r in self.store.read("PRAGMA table_info(seats_tenures)")}
         if not cols:
             return []
         where, args = [], []
         if "scope" in cols:
             where.append("scope=''")
+        if root_only and "sub_ordinal" in cols:
+            where.append("sub_ordinal=''")
 
         if role is not None:
             where.append("role=?")
@@ -627,12 +629,14 @@ class Room:
         return self.store.table_exists(name)
 
     def _standing_holder(self, role):
-        """Read the open standing declaration, honoring elected fallbacks without Seats.ensure."""
+        """Read root standing authority, honoring elected fallbacks without adopting primary sub-sessions."""
         decl = self.seats.roles.roles[role]
-        current = next((r for r in self._standing(role=role) if self._standing_open(r)), None)
+        current = next((r for r in self._standing(role=role, root_only=(role == "primary"))
+                        if self._standing_open(r)), None)
         fallback = ELECT_FALLBACK.get(decl.elect) if decl.how == "elected" else None
         if current is None and fallback:
-            current = next((r for r in self._standing(role=fallback) if self._standing_open(r)), None)
+            current = next((r for r in self._standing(role=fallback, root_only=(fallback == "primary"))
+                            if self._standing_open(r)), None)
 
         return current
 
@@ -654,11 +658,11 @@ class Room:
     #   id=engine-room@Room.me,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read the calling process's canonical session, address, role, program, socket, lifetime class, and lifecycle from the index (or source with fresh=True); returns not_found when no calling session env var is set.,
+    #   comment=Read caller identity and address from Meta, granting primary role authority only to a root tenure; independent primary sub-sessions retain their own socket or session address. Returns not_found when the process names no calling session.,
     # ]
     @_query
     def me(self, *, env=None, fresh: bool = False, index_only: bool | None = None) -> dict:
-        """Read the caller from the index by default, or from its source when fresh is explicitly requested."""
+        """Read the caller without letting an open primary sub-session claim the root role address."""
         index_only = not fresh if index_only is None else index_only
         _modes(fresh, index_only)
         sid = (calling_session() if env is None else
@@ -670,7 +674,8 @@ class Room:
         if answer["data"] is None:
             return answer
         s = answer["data"]
-        held = next((r for r in self._standing(session=sid) if self._standing_open(r)), None)
+        held = next((r for r in self._standing(session=sid) if self._standing_open(r)
+                     and (r.get("role") != "primary" or (r.get("sub_ordinal") or "") == "")), None)
         address = (f"role:{held['role']}" if held else f"socket:{s['socket']}" if s["socket"] else
                    f"program:{s['program']}" if s["role"] == "conductor" and s["program"] else f"session:{sid}")
         answer["data"] = {"session": sid, "backend": s["backend"], "address": address,
@@ -1371,23 +1376,24 @@ class Room:
     #   id=engine-room@Room.tenures,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page seats_tenures for a standing role (scope '') or a program's Conductor tenure in descending (number, sub_ordinal) keyset order, projecting the 27 typed fields with the session lifecycle and phase joined from Meta; strictly read-only and never a SQL JSON predicate.,
+    #   comment=Page tenure history in strict number DESC and sub_ordinal DESC order, explicitly disabling Meta's holder-first sort so older open sub-sessions cannot skip newer ended rows at a composite keyset boundary; joins session lifecycle and phase read-only.,
     # ]
     @_query
     @_listing
     def tenures(self, scope: str, *, limit: int = 20, cursor: str | None = None,
                 index_only: bool = False) -> dict:
+        """Page every root and sub-session row in the same strict composite order as its cursor."""
         _limit(limit)
         text = str(scope or "").strip()
         role = text.removeprefix("role:").lower()
         if role == "manager":
             role = self._role_name(role)
         if role in self.seats.roles.roles:
-            rows = self.meta._read_seats_tenures(scope="", role=role)
+            rows = self.meta._read_seats_tenures(scope="", role=role, order_open_first=False)
             key_kind = f"tenures:role:{role}"
         else:
             p = _handle(text.removeprefix("program:").removeprefix("conductor:"))
-            rows = self.meta._read_seats_tenures(scope=f"program:{p}", role="conductor")
+            rows = self.meta._read_seats_tenures(scope=f"program:{p}", role="conductor", order_open_first=False)
             key_kind = f"tenures:{p}"
         key = _uncursor(key_kind, cursor)
         if key is not None:
@@ -1633,13 +1639,13 @@ class Room:
     #   id=engine-room@Room.holds,
     #   slice_labels=opc-room-api,opc-engine,opc-addressing,
     #   kind=ast,
-    #   comment=Read program or declared standing authority without writes or YAML fallback; definitive false is a successful query and unread coverage returns ok None. Manager resolution follows declaration-driven SQL health rather than Seats.ensure paths. Standing rows are decoded through seats.tenures._tenure into the five-field Hold, and standing openness is the W4-A state column.,
+    #   comment=Read program or standing authority without writes or YAML fallback; primary authority filters to root sub_ordinal='', so concurrent sub-sessions never hold role:primary. Definitive false is a successful query and unread coverage returns ok None; elected fallbacks and typed Hold decoding remain shared.,
 
     # ]
     @_query
     def holds(self, scope: str, *, session: str | None = None, role: str = "conductor",
               fresh: bool = False, index_only: bool = False) -> dict:
-        """Check holder authority; an unread store never authorizes a mutation."""
+        """Check root holder authority, excluding primary sub-sessions and failing closed on unread coverage."""
         _modes(fresh, index_only)
         caller = session if session is not None else calling_session()
         if not caller:
@@ -1657,11 +1663,13 @@ class Room:
                 data.update(scope=f"role:{name}", role=name)
                 if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
                     return self._holds_unknown(data, coverage, "standing tenures table not present")
-                rows = self._standing(role=name)
+                rows = self._standing(role=name, root_only=(name == "primary"))
                 current = self._standing_holder(name)
                 mine = next((r for r in rows if r["session"] == sid), None)
                 if mine is None and current and current["role"] != name:
-                    mine = next((r for r in self._standing(role=current["role"]) if r["session"] == sid), None)
+                    mine = next((r for r in self._standing(role=current["role"],
+                                                          root_only=(current["role"] == "primary"))
+                                 if r["session"] == sid), None)
                 hold = Hold("", name, sid, _tenure(mine) if mine else None, _tenure(current) if current else None)
 
                 data.update(ok=hold.ok, holder_session=current["session"] if current else None,
@@ -2805,3 +2813,69 @@ class Room:
         next_cursor = _cursor("boom_runs", [items[-1]["started_at"], items[-1]["run_id"]]) if more else None
         return self._answer(data={"program_uuid": resolved["program_uuid"], "program": resolved["program"]},
                             items=items, coverage={"prog": "ok"}, more=more, cursor=next_cursor)
+
+    # @beacon[
+    #   id=engine-room@Room.active_session_references,
+    #   slice_labels=opc-room-api,opc-history,
+    #   kind=ast,
+    #   comment=Read active session references from open Conductor items, active Meta legs and open tenures in one Store snapshot, joining canonical AP sockets to indexed sessions in chunks; static pre-P7 SQL only, with missing or unreadable required tables reported as unknown_coverage.,
+    # ]
+    @_query
+    def active_session_references(self) -> dict:
+        """Return the complete indexed active reference union, or unknown coverage rather than a partial answer."""
+        required = ("prog_conductor_items", "meta_legs", "meta_sessions", "seats_tenures")
+        with self.store.read_snapshot() as snap:
+            present = {r["name"] for r in snap.read(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                "('prog_conductor_items','meta_legs','meta_sessions','seats_tenures')")}
+            missing = sorted(set(required) - present)
+            if missing:
+                detail = ", ".join(missing)
+                return self._answer(
+                    data={"sessions": [], "by_source": {
+                        "conductor_items": [], "open_legs": [], "open_tenures": []}},
+                    coverage={"store": "silent"}, stale=[f"missing tables: {detail}"],
+                    error=("unknown_coverage", f"missing required tables: {detail}"))
+            conductor_items, open_legs, open_tenures = set(), set(), set()
+            ci_sockets, leg_sockets = set(), set()
+            for row in snap.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = 'open'"):
+                if row["session_id"]:
+                    conductor_items.add(row["session_id"])
+                socket = _canon_ap(row["socket_ap"])
+                if socket:
+                    ci_sockets.add(socket)
+            # Train 2 W6-Engine-Typed @c89c6357 join statically adds result_execution_id here.
+            for row in snap.read("SELECT socket, execution_id, worker FROM meta_legs "
+                                 "WHERE status IN ('dispatched', 'running', 'partial')"):
+                open_legs.update(row[k] for k in ("execution_id", "worker") if row[k])
+                socket = _canon_ap(row["socket"])
+                if socket:
+                    leg_sockets.add(socket)
+            all_sockets = sorted(ci_sockets | leg_sockets)
+            for start in range(0, len(all_sockets), 500):
+                chunk = all_sockets[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                for row in snap.read("SELECT id, socket FROM meta_sessions WHERE socket IN (" + marks + ")", chunk):
+                    if row["id"] and row["socket"] in ci_sockets:
+                        conductor_items.add(row["id"])
+                    if row["id"] and row["socket"] in leg_sockets:
+                        open_legs.add(row["id"])
+            for row in snap.read("SELECT session FROM seats_tenures WHERE state = 'open' AND session IS NOT NULL"):
+                if row["session"]:
+                    open_tenures.add(row["session"])
+            return self._answer(
+                data={"sessions": sorted(conductor_items | open_legs | open_tenures),
+                      "by_source": {"conductor_items": sorted(conductor_items), "open_legs": sorted(open_legs),
+                                    "open_tenures": sorted(open_tenures)}},
+                coverage={"store": "ok"})
+
+
+def _canon_ap(raw) -> str | None:
+    """Normalize a bare or bracketed AP core to the same handle stored on indexed sessions."""
+    core = str(raw or "").strip()
+    if core[:4].lower() == "[ap:":
+        core = core[4:]
+    if core.endswith("]"):
+        core = core[:-1]
+    core = core.upper()
+    return f"[ap:{core}]" if re.fullmatch(r"[A-Z0-9]{2,}", core) else None

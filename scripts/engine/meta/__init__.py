@@ -1362,8 +1362,8 @@ class Meta:
                 return
 
     def _read_seats_tenures(self, *, scope: str | None = None, session: str | None = None,
-                            role: str | None = None) -> list[dict]:
-        """Read the one tenure authority, strictly read-only; an unreadable table raises (never an empty answer)."""
+                            role: str | None = None, order_open_first: bool = True) -> list[dict]:
+        """Read tenure authority, optionally in strict composite keyset order rather than holder-first order."""
         if not self.store.table_exists("seats_tenures"):
             return []
         where, args = [], []
@@ -1371,9 +1371,11 @@ class Meta:
             if value is not None:
                 where.append(f"{column}=?")
                 args.append(value)
+        order = "(state = 'open') DESC, number DESC, sub_ordinal DESC" if order_open_first else (
+            "number DESC, sub_ordinal DESC")
         rows = self.store.read(
             "SELECT * FROM seats_tenures" + (" WHERE " + " AND ".join(where) if where else "")
-            + " ORDER BY (state = 'open') DESC, number DESC, sub_ordinal DESC", tuple(args))
+            + " ORDER BY " + order, tuple(args))
         out = []
         for row in rows:
             item = dict(row)

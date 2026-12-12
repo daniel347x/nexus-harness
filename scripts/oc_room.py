@@ -373,6 +373,7 @@ def parser():
     cutover_import.add_argument("--guard-receipt-file")
     cutover_import.add_argument("--out")
     verbs.add_parser("mail-cutover-status", parents=[common])
+    verbs.add_parser("active-refs", parents=[common])
     return root
 
 
@@ -784,6 +785,8 @@ def dispatch(room, args):
                          body=a["body"])
     if verb == "boom-run":
         return room.boom_run(a["target"])
+    if verb == "active-refs":
+        return room.active_session_references()
 
     return room.changes(since=int(page["cursor"]) if page["cursor"] is not None else a["since"],
                         limit=page["limit"], kinds=tuple(a["kinds"]) if a["kinds"] is not None else None)
@@ -1917,6 +1920,13 @@ def present(answer, verb):
             identity = row.get("id") or row.get("session") or "unbound"
             label = f" · tenure {row['number']}" if row.get("number") is not None else ""
             lines.append(f"session:{identity}{label} · {_state(row)} · {row.get('phase') or 'unknown'} · as of {at}")
+    if verb == "active-refs" and data:
+        sources = data.get("by_source") or {}
+        lines.append(f"active refs · {len(data.get('sessions') or ())} session(s)"
+                     f" · conductor items {len(sources.get('conductor_items') or ())}"
+                     f" · open legs {len(sources.get('open_legs') or ())}"
+                     f" · open tenures {len(sources.get('open_tenures') or ())} · as of {at}")
+        lines.extend(f"session:{sid}" for sid in data.get("sessions") or ())
     if not lines and answer.get("items") == []:
         lines.append(f"no matching rows · as of {at}")
     if answer.get("error"):

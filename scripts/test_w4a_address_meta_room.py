@@ -154,21 +154,21 @@ def test_address_resolve_redirects_retired_session_and_never_revives(tmp_path, m
 
 
 def test_room_tenures_and_holds_unified_over_seats_tenures(tmp_path, monkeypatch):
-    """P3.4: full typed history and sub-ordinal paging are read-only and shared by all callers."""
+    """P3.4: full typed root Conductor history is read-only and shared by all callers."""
     required(Room, "tenure")
     with world(tmp_path, monkeypatch) as w:
         for sid in (C, O, N):
             w.session(sid)
         w.bind(C, expect=0, report_ap=REPORT, dock_ap="[ap:COND01]", record_dock_uuid="record-one")
-        w.bind(O, expect=1, number=2, sub_ordinal="a")
-        w.bind(N, expect=2, number=2, sub_ordinal="b")
+        w.bind(O, expect=1, number=2)
+        w.bind(N, expect=2, number=3)
         tenures.bind(w.store, w.roles, scope="", role="inbox", to=ADMIN, expect=0)
         statements = []
         with Store.reader(w.path) as reader:
             reader.db.set_trace_callback(statements.append)
             room = Room.over(reader, meta=Meta(reader, feeds={}, clock=lambda: NOW), clock=lambda: NOW)
             history = all_rows(room, P, limit=1)
-            assert [(r["number"], r["sub_ordinal"]) for r in history] == [(2, "b"), (2, "a"), (1, "")]
+            assert [(r["number"], r["sub_ordinal"]) for r in history] == [(3, ""), (2, ""), (1, "")]
             for item in history:
                 assert FIELDS <= item.keys(), FIELDS - item.keys()
                 assert item["scope"] == SCOPE and item["role"] == "conductor"
@@ -178,12 +178,12 @@ def test_room_tenures_and_holds_unified_over_seats_tenures(tmp_path, monkeypatch
             first = room.tenure(P, 1)["data"]
             assert first["report_ap"] == REPORT and first["dock_ap"] == "[ap:COND01]"
             assert first["record_dock_uuid"] == "record-one" and first["version"] == 2
-            assert room.tenure(P, 2, sub_ordinal="a")["data"]["session"] == O
-            assert room.tenure(SCOPE, 2, sub_ordinal="b", role="conductor")["data"]["session"] == N
+            assert room.tenure(P, 2)["data"]["session"] == O
+            assert room.tenure(SCOPE, 3, role="conductor")["data"]["session"] == N
             assert room.holds(P, session=N, index_only=True)["data"]["ok"] is True
             retired = room.holds(SCOPE, session=C, index_only=True)
             assert retired["data"]["ok"] is False
-            assert retired["data"]["refusal"] == f"You are retired: Conductor -002 holds {P}; end your turn."
+            assert retired["data"]["refusal"] == f"You are retired: Conductor -003 holds {P}; end your turn."
             assert room.holds("role:inbox", session=ADMIN)["data"]["ok"] is True
             assert room.holder("inbox")["data"]["session"] == ADMIN
             assert room.holder(SCOPE, index_only=True)["data"]["session"] == N
@@ -204,6 +204,8 @@ def test_room_session_data_and_primary_holder_from_seats_tenures(tmp_path, monke
         w.session(ADMIN, program=None, kind="manager", title="Manager-Session-381-a")
         w.bind(C, expect=0, dock_ap="[ap:COND01]")
         w.bind(O, expect=1)
+        tenures.bind(w.store, w.roles, scope="", role="primary", to=ADMIN, title="Manager-Session-380",
+                     number=380, dock_ap="[ap:MGR380]", expect=0, source="backfill")
         tenures.bind(w.store, w.roles, scope="", role="primary", to=ADMIN, title="Manager-Session-381-a",
                      number=381, sub_ordinal="a", dock_ap="[ap:MGR381]", expect=0, source="backfill")
         inherited_keys = {
@@ -221,8 +223,8 @@ def test_room_session_data_and_primary_holder_from_seats_tenures(tmp_path, monke
             assert data["tenure"] == {
                 "scope": SCOPE, "role": "conductor", "number": number, "sub_ordinal": "", "current": current}
         holder = w.room.holder("primary")["data"]
-        assert holder["session"] == ADMIN and holder["title"] == "Manager-Session-381-a"
-        assert holder["number"] == 381 and holder["sub_ordinal"] == "a" and holder["dock_ap"] == "[ap:MGR381]"
+        assert holder["session"] == ADMIN and holder["title"] == "Manager-Session-380"
+        assert holder["number"] == 380 and holder["sub_ordinal"] == "" and holder["dock_ap"] == "[ap:MGR380]"
         manager = w.room.session(ADMIN, index_only=True)["data"]
         assert manager["manager_session"] is not None
         # A Conductor-shaped display title cannot reclassify an ordinary worker.
