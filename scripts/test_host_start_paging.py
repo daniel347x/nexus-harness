@@ -11,6 +11,8 @@ import threading
 import time
 import uuid
 
+import pytest
+
 from claude_headless import agy_context
 from claude_headless.agy_context import TAIL_WINDOW
 from claude_headless.antigravity import Native, Runtime
@@ -102,6 +104,7 @@ def _measure_start_to_serve(root: Path) -> tuple[float, float | None]:
     return elapsed_ms, reconstruct_ms
 
 
+@pytest.mark.exclusive
 def test_host_start_to_serve_200_vs_2000_ended_executions_within_20_percent(tmp_path):
     """P2 §6 H3.3: start-to-serve with 200 vs 2,000 stored ended executions differs by < 20%."""
     r200 = tmp_path / 'n200'

@@ -191,15 +191,18 @@ def test_c1_only_if_idle_send_busy_reasons_and_duplicate_idempotency(tmp_path):
             assert seat_busy.value.reason == 'own_turn'
             assert rig.host.store.agy_get('receipt', session.sid, mid_refused) is None
 
-            # Default only_if_idle=False while pending_inputs is set still raises plain RuntimeError (unchanged)
-            with pytest.raises(HostError) as plain_err:
-                await rig.client.acall('antigravity', operation='send', execution_id=eid, generation=1,
-                                       message_uuid=mid_refused, original='blocked', submitted='blocked')
-            assert not str(plain_err.value).startswith('SendBusy:')
+            # P6 admits a prepared message during a running turn once the earlier input is consumed.
+            # only_if_idle=True above still refuses it without a receipt or stdin write.
+            prepared = await rig.client.acall(
+                'antigravity', operation='send', execution_id=eid, generation=1,
+                message_uuid=mid_refused, original='prepared input', submitted='prepared input')
+            assert prepared['accepted'] and prepared['write_intent']
+            assert prepared['original'] == prepared['submitted'] == 'prepared input'
 
             # Release turn 1 and let it complete cleanly
             rig.turn_gate.touch()
             await until(lambda: rig.host.store.agy_get('receipt', session.sid, mid1).get('completed'))
+            await until(lambda: rig.host.store.agy_get('receipt', session.sid, mid_refused).get('completed'))
             done1 = await rig.client.acall('antigravity', operation='receipt', execution_id=eid, message_uuid=mid1)
             assert done1['completed'] is True and done1['consumed'] is True and done1['status'] == 'completed'
             assert oc_agy.receipt_state(done1) == 'completed'
@@ -718,8 +721,16 @@ def test_c6_adopted_mid_turn_step_gap_and_missing_post_hook_settles_exit_0(tmp_p
 
         class LiveHost:
             def call(self, method, **params):
-                assert method == 'antigravity' and params.pop('operation') == 'state'
-                return settled_state(runtime, params['execution_id'])  # a stored read: it never observes
+                assert method == 'antigravity'
+                operation = params.pop('operation')
+                if operation == 'changes':
+                    # The current waiter holds card versions, not the removed sleep/poll loop.
+                    # Advance the fixture at that public feed boundary without touching a live host.
+                    now[0] += 1
+                    advance(1)
+                publish_cards(runtime)
+                answer = agy_reads.answer(store.db, operation, **params)
+                return {**answer, 'writer': {'tick_age_ms': 0}} if isinstance(answer, dict) else answer
 
         def advance(_):
             laps.append(1)
@@ -753,13 +764,9 @@ def test_c6_adopted_mid_turn_step_gap_and_missing_post_hook_settles_exit_0(tmp_p
         now = [0.0]
         def fake_clock():
             return now[0]
-        def fake_sleep(dt):
-            now[0] += dt
-            advance(dt)
-
         out = []
-        exit_code = oc_agy.wait(record['execution_id'], max_s=30, poll=1, host=LiveHost(),
-                                out=out.append, sleep=fake_sleep, clock=fake_clock)
+        exit_code = oc_agy.wait(record['execution_id'], max_s=30, host=LiveHost(),
+                                out=out.append, clock=fake_clock)
         # P2 §3.5 & §3.7 row 7: the injected step gap sets source.prefix_ok=False -> unknown phase (blocking),
         # so wait polls to max_s and exits 5, while earlier proven deliveries inside intact prefix [0..7] stay intact.
         assert exit_code == 5, '\n'.join(out)

@@ -52,6 +52,8 @@ def test_u7_claude_tombstone_and_journals_neon_entire_store_retained(tmp_path):
                 for table in sorted(expected_forget):
                     columns = [row["name"] for row in store.db.execute(f"PRAGMA table_info({table})")]
                     values = {"sid": claude_uuid, "body": "{}", "detail": "{}", "generation": 1,
+                              "status": "open", "detail_json": "{}", "outcomes_json": "{}", "created_at": 1,
+                              "queued": 0, "accepted_seq": 1,
                               "n": 1, "seq": 1, "part": 1, "ordinal": 1, "time": 1,
                               "changed": 1, "body_changed": 1, "background": 0, "end": 1,
                               "offset": 0, "length": 0}

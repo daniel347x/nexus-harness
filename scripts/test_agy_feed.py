@@ -486,7 +486,7 @@ def test_natural_hooks_and_acp_response_store_done_without_a_state_read(tmp_path
     asyncio.run(scenario())
 
 
-def test_native_exit_records_positive_absence_and_generation_scoped_interruption(feed, tmp_path, monkeypatch):
+def test_native_exit_records_positive_absence_and_releases_the_generation(feed, tmp_path, monkeypatch):
     from claude_headless import host
     run = tmp_path / 'native exit'
     run.mkdir()
@@ -504,11 +504,17 @@ def test_native_exit_records_positive_absence_and_generation_scoped_interruption
     asyncio.run(native.exited())
     assert native.lock_fd is None
     assert record['owner'] == 'gone' and record['own_turn'] == 'idle'
-    assert record['own_turn_end_source'] == 'process_absent'
-    assert record['turn_interrupted_by_exit'] is True
-    assert record['turn_interrupted_by_exit_generation'] == record['generation']
+    assert record['close']['state'] == 'closed'
+    assert record['release']['generation'] == record['generation']
+    assert record['release']['released_at'] is not None
+    assert record['owner_evidence']['process_absent'] is True
+    assert record['owner_evidence']['lock_held'] is False
     card, = stored(feed, 'select', by='execution_id', value=record['execution_id'])['rows']
-    assert card['phase'] == 'attention' and not card['occupied']
+    # P1's terminal owner clears the live turn. The pure gone/running oracle is tested separately;
+    # this boundary test checks stored positive absence and completed resource release.
+    assert not card['occupied'] and not card['busy']
+    assert card['card1']['process']['state'] == 'absent'
+    assert card['card1']['turn']['state'] == 'idle'
 
 
 @pytest.mark.parametrize('change, expected', [

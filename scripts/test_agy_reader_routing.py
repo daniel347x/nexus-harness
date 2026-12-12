@@ -211,6 +211,7 @@ def _handed(sock):
     return health(sock)['reader']['handed_off']
 
 
+@pytest.mark.exclusive
 def test_each_stored_operation_reaches_the_reader_and_each_mutation_the_core(tmp_path):
     """Through the core's own front door (a Reader without its door) and through the door process: every stored
     operation is handed off; no mutation or native boundary is; the Reader counts its answers under §5.2's keys."""
