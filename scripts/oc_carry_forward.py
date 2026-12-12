@@ -661,7 +661,7 @@ async def outside_checkpoint(wf, from_id):
 async def live_blockers(wf, core, note):
     """The seal's own quiescence check: [] when every session of the program is quiet; a reason otherwise."""
     try:
-        rows = await seal.registry_history(wf, note)
+        rows = await seal.registry_history(wf, f"[ap:{core}]")
         clear, _, blockers = await asyncio.to_thread(seal.quiescence, rows, f"[ap:{core}]")
     except Exception as error:  # noqa: BLE001 — can't tell is never quiet
         return [f"can't tell ({sealed.error_line(error)[:160]})"]

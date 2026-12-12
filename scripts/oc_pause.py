@@ -277,7 +277,7 @@ async def working_now(wf, reply: PauseReply, program: str, note: str) -> None:
     oc_seal.quiescence): a busy member refuses `running`; a member or source Program Core cannot read now refuses
     `transient` (can't tell)."""
     try:
-        rows = await oc_seal.registry_history(wf, note)
+        rows = await oc_seal.registry_history(wf, program)
     except Refusal as refusal:
         why = refusal.message.replace(" Nothing written.", "").rstrip(".")
         raise Refusal("transient", f"Can't tell whether it is working: {why}. Nothing written; press again "
