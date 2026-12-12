@@ -937,9 +937,9 @@ def _norm_d_markers(text: str) -> str:
             continue
         lines.append(line)
     out = "".join(lines)
-    oc_self = str(published_source.stable_entry("scripts/oc_self_resume.sh"))
-    oc_seat = str(published_source.stable_entry("scripts/oc_seat.sh"))
-    oc_sh = str(published_source.stable_entry("scripts/oc.sh"))
+    oc_self = str(published_source.stable_entry("scripts/oc_self_resume.sh", origin=SCRIPTS / "prompt_composer.py"))
+    oc_seat = str(published_source.stable_entry("scripts/oc_seat.sh", origin=SCRIPTS / "prompt_composer.py"))
+    oc_sh = str(published_source.stable_entry("scripts/oc.sh", origin=SCRIPTS / "prompt_composer.py"))
     out = out.replace(oc_self, "{{OC_SELF_RESUME}}")
     out = out.replace(oc_seat, "{{OC_SEAT}}")
     out = out.replace(oc_sh, "{{OC_SH}}")

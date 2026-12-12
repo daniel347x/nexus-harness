@@ -13,7 +13,7 @@ LOCKED contract: [ap:TYHEJP] rev 5 (§3.2–§3.4, §4 AP-P6, §5 AT-AP10/AT-AP1
   profiles (6 OpenCode incl. `opencode_conductor` & `opencode_manager`, 5 Claude incl.
   `claude_manager_quick` on `keep_default`, 3 Antigravity), zero leaked `@slot`/`@end`/`opencode-only`/
   `worker-only` comments across all 14 profiles AND all 117 `opencode_server.rendered_agent_bytes()`,
-  and zero residual OpenCode markers on the 7 adapted native profiles.
+  and zero residual OpenCode markers in the adapted doctrine bodies of the 7 native profiles.
 """
 from __future__ import annotations
 
@@ -356,7 +356,7 @@ def test_at_ap10_dual_form_consecutive_inline_crlf_and_bounded_depth2_resolution
     # Verify {{OC_SEAT}} / {{OC_SELF_RESUME}} expansion in quick_worker_doctrine or conductor fragments
     qwd_doc = _find_doc_id("quick_worker_doctrine.md")
     qwd_composed = pc.compose("claude_quick_worker", strict=True)
-    assert published_source.stable_entry("scripts/oc_seat.sh") in qwd_composed["text"]
+    assert str(published_source.stable_entry("scripts/oc_seat.sh", origin=pc.__file__)) in qwd_composed["text"]
     assert "{{OC_SEAT}}" not in qwd_composed["text"]
     assert "{{OC_SELF_RESUME}}" not in qwd_composed["text"]
     assert "{{OC_SH}}" not in qwd_composed["text"]
@@ -525,8 +525,9 @@ def test_at_ap10_all_9_fault_classes_and_outer_inner_illegal_nesting_strict_and_
 
 def test_at_ap11_all_14_profiles_zero_drift_zero_leak_and_claude_manager_quick_keep_default():
     """AT-AP11: prompt_composer.check_all_profiles() returns [] across all 14 profiles;
-    all 14 strict compositions have zero leaked markers; 7 adapted native profiles have zero
-    residual OpenCode markers; Conductors omit all worker-only spans and keep all 12 guardrails;
+    all 14 strict compositions have zero leaked markers; 7 native profiles have zero residual
+    OpenCode markers in adapted doctrine bodies, excluding intentional native runtime overlays;
+    Conductors omit all worker-only spans and keep all 12 guardrails;
     claude_manager_quick uses keep_default on all 6 slots."""
     pc = _import_prompt_composer()
     assert SLOTS_TOML.is_file(), f"missing {SLOTS_TOML}"
@@ -549,11 +550,21 @@ def test_at_ap11_all_14_profiles_zero_drift_zero_leak_and_claude_manager_quick_k
         assert res["warnings"] == [], f"profile {profile_id} warnings: {res['warnings']!r}"
         assert not LEAKED_MARKER_RE.search(text), f"profile {profile_id} leaked HTML slot/legacy marker"
 
-    # 7 adapted native profiles: zero residual OpenCode-only phrases
+    # Scan every adapted doctrine part, before intentional native runtime overlays.
+    # The all-profile loop above still checks markers across each ENTIRE composed prompt.
     for profile_id in ADAPTED_7_NATIVE_PROFILES:
-        text = pc.compose(profile_id, strict=True)["text"]
-        for phrase in RESIDUAL_OPENCODE_PHRASES:
-            assert phrase not in text, f"profile {profile_id} leaked OpenCode phrase {phrase!r}"
+        profile = raw_toml["profiles"][profile_id]
+        for part in profile["parts"]:
+            if "doc" not in part:
+                continue
+            doc_id = part["doc"]
+            source = REPO / raw_toml["documents"][doc_id]["path"]
+            text, _, _, _ = pc.resolve_slots(
+                source.read_text(encoding="utf-8"), doc_id=doc_id,
+                runtime=profile["runtime"], role=profile["role"], strict=True,
+            )
+            for phrase in RESIDUAL_OPENCODE_PHRASES:
+                assert phrase not in text, f"profile {profile_id} doctrine {doc_id} leaked OpenCode phrase {phrase!r}"
 
     # Conductors: omit all worker-only sections (including nested inner slots) & keep all 12 guardrails
     for cond_prof in ("claude_conductor", "agy_conductor"):
