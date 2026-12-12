@@ -90,6 +90,13 @@ and the English ``"different programs"`` socket-conflict match.
 
 Sibling C23 `W6-Memory-Claims` ([ap:KLD8GG] rev 2 §6, `AT-A12..AT-A14`) adds three: no live v2
 `meta`/`docs.state`/`canonical_ref` surface, no live Markdown claims reader, and no hardcoded SQLite census group set.
+
+C23 (W6-Archive-Export, [ap:J9RX59] §6 AT-B10..AT-B12) adds three: no `is_quick_folder` or live `parts[3] == "quick"`
+in `scripts/oc_export*.py`, no `git grep "node: "` in `oc_export.py` / `git ls-files ... CARD.md` in `oc_desk.py` /
+`parse_header` outside `oc_export_manifest.py:backfill_from_git` & `oc_export_layout.py`, and no `--AP--` path regex
+in `memory/l3_nexus.py` or uppercase `'Manager'` archive `sessions.role` writes/queries in `oc_history.py` &
+`memory/l1_history.py` (never banning live host-catalog `sources.antigravity_list(role="Manager")` at
+`memory/manager_turns.py:120`).
 """
 from __future__ import annotations
 
@@ -4994,3 +5001,386 @@ def test_w6_memory_claims_at_a14_zero_hardcoded_census_sqlite_groups(tmp_path) -
 
     # The repository as it is: the census discovers groups from the catalog.
     assert _w6_mem_census_sqlite_groups_findings(SCRIPTS) == []
+
+# ------------------------------------------------------------------ C23 W6-Archive-Export ([ap:J9RX59] §6, AT-B10..AT-B12)
+
+# The retired W6-Archive-Export path-as-schema decoders, one scanner each: a live hit is a real failure, and every
+# scanner is exercised against a planted violation before the repository as it is.
+_B12_PATH_REGEX = re.compile(r"\\d\{2\}--[^\"']*--")
+_B12_SQL_MANAGER_ROLE = re.compile(r"\brole\b[^;\n]*'Manager'|'Manager'[^;\n]*\brole\b")
+_B12_SQL_LOWER_ROLE = re.compile(r"lower\s*\(\s*(?:\w+\.)?role\s*\)\s*=\s*'manager'", re.I)
+
+
+def _w6_archive_call_strings(call: ast.Call) -> list[str]:
+    """Every literal string inside one call's arguments and keywords, an f-string's fragments included."""
+    found: list[str] = []
+    for argument in list(call.args) + [keyword.value for keyword in call.keywords]:
+        for node in ast.walk(argument):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                found.append(node.value)
+    return found
+
+
+def _w6_archive_internal_callers(tree: ast.AST) -> dict[str, set[str]]:
+    """Each called name (``Name.id`` or ``Attribute.attr``) → the functions in this module that call it."""
+    owners = _w2c_owners(tree)
+    callers: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        if name:
+            callers.setdefault(name, set()).add(owners.get(id(node), "<module>"))
+    return callers
+
+
+def _w6_archive_reaches_outside_backfill(tree: ast.AST, seed_owners: set[str]) -> set[str]:
+    """Functions that carry a seed helper's call outside ``backfill_from_git``: empty means backfill-only.
+
+    Walks this module's internal callers transitively upward from the seeds. A chain that reaches module level, a
+    non-private function other than ``backfill_from_git``, or a private helper nothing calls is a leak.
+    """
+    callers = _w6_archive_internal_callers(tree)
+    leaks: set[str] = set()
+    seen: set[str] = set()
+    stack = sorted(seed_owners)
+    while stack:
+        owner = stack.pop()
+        if owner == "backfill_from_git":
+            continue
+        if owner in seen:
+            continue
+        seen.add(owner)
+        callers_of_owner = callers.get(owner, set())
+        if not callers_of_owner:
+            leaks.add(owner)
+            continue
+        for caller in sorted(callers_of_owner):
+            if caller == "<module>" or (not caller.startswith("_") and caller != "backfill_from_git"):
+                leaks.add(caller)
+            else:
+                stack.append(caller)
+    return leaks
+
+
+def _w6_archive_is_parts3_eq_quick(node: ast.AST) -> bool:
+    """``parts[3] == "quick"`` in either operand order; the one move's ``!=`` is no equals comparison."""
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or not isinstance(node.ops[0], ast.Eq):
+        return False
+
+    def is_parts3(value: ast.AST) -> bool:
+        return (isinstance(value, ast.Subscript) and isinstance(value.slice, ast.Constant)
+                and value.slice.value == 3)
+
+    def is_quick(value: ast.AST) -> bool:
+        return isinstance(value, ast.Constant) and value.value == "quick"
+
+    return ((is_parts3(node.left) and is_quick(node.comparators[0]))
+            or (is_quick(node.left) and is_parts3(node.comparators[0])))
+
+
+def _w6_archive_b10_quick_path_findings(root: Path) -> list[str]:
+    """AT-B10: ``is_quick_folder`` or a live ``parts[3] == "quick"`` decode in ``oc_export*.py``.
+
+    ``oc_export_manifest.py`` may decode the old folder only inside its one-time backfill: every enclosing owner
+    must reach nothing outside ``backfill_from_git``.
+    """
+    found: list[str] = []
+    for path in sorted(Path(root).glob("oc_export*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owners = _w2c_owners(tree)
+        for node in ast.walk(tree):
+            label = f"{path.name}:{getattr(node, 'lineno', 0)}"
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "is_quick_folder":
+                found.append(f"{label} defines is_quick_folder")
+            elif isinstance(node, ast.Name) and node.id == "is_quick_folder":
+                found.append(f"{label} uses is_quick_folder")
+            elif isinstance(node, ast.Attribute) and node.attr == "is_quick_folder":
+                found.append(f"{label} uses is_quick_folder")
+            elif isinstance(node, ast.ImportFrom) and any(alias.name == "is_quick_folder" for alias in node.names):
+                found.append(f"{label} imports is_quick_folder")
+            elif _w6_archive_is_parts3_eq_quick(node):
+                if path.name == "oc_export_manifest.py":
+                    owner = owners.get(id(node), "<module>")
+                    if not _w6_archive_reaches_outside_backfill(tree, {owner}):
+                        continue
+                found.append(f'{label} decodes parts[3] == "quick"')
+    return found
+
+
+def _w6_archive_b11_git_grep_findings(root: Path) -> list[str]:
+    """AT-B11: ``git grep`` for a ``node: `` header in ``oc_export.py``, the retired live node lookup."""
+    path = Path(root) / "oc_export.py"
+    if not path.is_file():
+        return []
+    found: list[str] = []
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        strings = _w6_archive_call_strings(node)
+        if "grep" in strings and any("node:" in value for value in strings):
+            found.append(f'oc_export.py:{node.lineno} git grep "node: "')
+    return found
+
+
+def _w6_archive_b11_desk_ls_files_findings(root: Path) -> list[str]:
+    """AT-B11: ``git ls-files`` for a program ``CARD.md`` in ``oc_desk.py``, the retired path scan."""
+    path = Path(root) / "oc_desk.py"
+    if not path.is_file():
+        return []
+    found: list[str] = []
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        strings = _w6_archive_call_strings(node)
+        if "ls-files" in strings and any("CARD.md" in value for value in strings):
+            found.append(f"oc_desk.py:{node.lineno} git ls-files CARD.md")
+    return found
+
+
+def _w6_archive_b11_parse_header_findings(root: Path) -> list[str]:
+    """AT-B11: ``parse_header`` outside its one home; a live call belongs to the one-time backfill alone."""
+    found: list[str] = []
+    for path in _w2c_production_python(Path(root)):
+        if path.name == "oc_export_layout.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owners = _w2c_owners(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and any(alias.name == "parse_header" for alias in node.names):
+                if path.name != "oc_export_manifest.py":
+                    found.append(f"{path.name}:{node.lineno} imports parse_header")
+            elif isinstance(node, ast.Call) and (
+                    isinstance(node.func, ast.Name) and node.func.id == "parse_header"
+                    or isinstance(node.func, ast.Attribute) and node.func.attr == "parse_header"):
+                if path.name != "oc_export_manifest.py":
+                    found.append(f"{path.name}:{node.lineno} calls parse_header")
+                elif _w6_archive_reaches_outside_backfill(tree, {owners.get(id(node), "<module>")}):
+                    found.append(f"{path.name}:{node.lineno} calls parse_header outside backfill_from_git")
+    return found
+
+
+def _w6_archive_b12_l3_path_regex_findings(root: Path) -> list[str]:
+    """AT-B12: ``program_of`` or an ``--AP--`` folder regex in ``memory/l3_nexus.py``, the retired path decode."""
+    path = Path(root) / "memory" / "l3_nexus.py"
+    if not path.is_file():
+        return []
+    found: list[str] = []
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    docstrings = _w2c_docstrings(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "program_of":
+            found.append(f"memory/l3_nexus.py:{node.lineno} defines program_of")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings \
+                and _B12_PATH_REGEX.search(node.value):
+            found.append(f"memory/l3_nexus.py:{node.lineno} carries an --AP-- folder regex")
+    return found
+
+
+def _w6_archive_b12_uppercase_manager_role_findings(root: Path) -> list[str]:
+    """AT-B12: an uppercase ``'Manager'`` archive role in ``oc_history.py`` / ``memory/l1_history.py``.
+
+    Archive roles are the closed lowercase vocabulary after v3. ``memory/manager_turns.py`` is deliberately never
+    scanned: its live host catalog select keeps the cards' own ``'Manager'`` spelling.
+    """
+    found: list[str] = []
+    for path in (Path(root) / "oc_history.py", Path(root) / "memory" / "l1_history.py"):
+        if not path.is_file():
+            continue
+        label = path.relative_to(Path(root)).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        docstrings = _w2c_docstrings(tree)
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings):
+                continue
+            value = node.value
+            if value == "Manager" or _B12_SQL_MANAGER_ROLE.search(value) or _B12_SQL_LOWER_ROLE.search(value):
+                found.append(f"{label}:{node.lineno} writes or queries an uppercase archive role")
+    return found
+
+
+def _w6_archive_live_manager_role_select(scripts: Path) -> list[int]:
+    """The live host catalog's own select must keep ``role="Manager"``, never banned or lowercased."""
+    path = Path(scripts) / "memory" / "manager_turns.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        if name != "antigravity_list":
+            continue
+        if any(keyword.arg == "role" and isinstance(keyword.value, ast.Constant)
+               and keyword.value.value == "Manager" for keyword in node.keywords):
+            found.append(node.lineno)
+    return found
+
+
+def test_w6_archive_at_b10_no_quick_folder_or_parts3_path_decoding(tmp_path):
+    """AT-B10: no ``is_quick_folder`` or live ``parts[3] == "quick"``; a backfill-only decode stays and planted
+    uses bite."""
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    (clean / "oc_export_manifest.py").write_text(
+        "def _unit_folder_of(path):\n"
+        "    parts = path.split('/')\n"
+        "    if len(parts) >= 6 and parts[3] == 'quick':\n"
+        "        return '/'.join(parts[:5])\n"
+        "    return None\n"
+        "\n"
+        "\n"
+        "def backfill_from_git(repo):\n"
+        "    return _unit_folder_of('programs/2026/12/quick/08--AB12--x/a.md')\n",
+        encoding="utf-8")
+    assert _w6_archive_b10_quick_path_findings(clean) == []
+
+    planted_a = tmp_path / "planted-a"
+    planted_a.mkdir()
+    (planted_a / "oc_export.py").write_text(
+        "def prepare(self, folder):\n"
+        "    return L.is_quick_folder(folder) or folder.split('/')[3] == 'quick'\n",
+        encoding="utf-8")
+    findings = _w6_archive_b10_quick_path_findings(planted_a)
+    assert len(findings) == 2
+    assert any("is_quick_folder" in finding for finding in findings)
+    assert any('parts[3] == "quick"' in finding for finding in findings)
+
+    planted_b = tmp_path / "planted-b"
+    planted_b.mkdir()
+    (planted_b / "oc_export_layout.py").write_text(
+        "def is_quick_folder(folder):\n"
+        "    return 'quick' in folder\n",
+        encoding="utf-8")
+    assert _w6_archive_b10_quick_path_findings(planted_b) == [
+        "oc_export_layout.py:1 defines is_quick_folder"]
+
+    planted_c = tmp_path / "planted-c"
+    planted_c.mkdir()
+    (planted_c / "oc_export_manifest.py").write_text(
+        "def _helper(path):\n"
+        "    parts = path.split('/')\n"
+        "    return parts[3] == 'quick'\n"
+        "\n"
+        "\n"
+        "def load_index_manifest(repo):\n"
+        "    return _helper('programs/2026/12/quick/01--AB12--x/a.md')\n",
+        encoding="utf-8")
+    findings = _w6_archive_b10_quick_path_findings(planted_c)
+    assert len(findings) == 1 and findings[0].startswith("oc_export_manifest.py:3 ")
+
+    # The repository: no retired quick-folder decode in any oc_export*.py.
+    assert _w6_archive_b10_quick_path_findings(SCRIPTS) == []
+
+
+def test_w6_archive_at_b11_no_git_grep_ls_files_card_or_live_parse_header(tmp_path):
+    """AT-B11: no live ``git grep "node: "``, ``git ls-files ... CARD.md`` or live ``parse_header``; planted uses
+    bite and a backfill-only header read stays."""
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    (clean / "oc_export_manifest.py").write_text(
+        "def _header(text):\n"
+        "    return L.parse_header(text or '')\n"
+        "\n"
+        "\n"
+        "def _backfill_unit(repo):\n"
+        "    return _header(repo.show('CARD.md'))\n"
+        "\n"
+        "\n"
+        "def backfill_from_git(repo):\n"
+        "    return _backfill_unit(repo)\n",
+        encoding="utf-8")
+    assert _w6_archive_b11_parse_header_findings(clean) == []
+    assert _w6_archive_b11_git_grep_findings(clean) == []
+    assert _w6_archive_b11_desk_ls_files_findings(clean) == []
+
+    planted_grep = tmp_path / "planted-grep"
+    planted_grep.mkdir()
+    (planted_grep / "oc_export.py").write_text(
+        "def journaled_removals(self, nid):\n"
+        "    return self.repo.git('grep', '-l', '-F', '-e', f'node: {nid}', '--', 'file.md')\n",
+        encoding="utf-8")
+    assert _w6_archive_b11_git_grep_findings(planted_grep) == ['oc_export.py:2 git grep "node: "']
+
+    planted_desk = tmp_path / "planted-desk"
+    planted_desk.mkdir()
+    (planted_desk / "oc_desk.py").write_text(
+        "def proxy_context(cfg, core):\n"
+        "    return git(cfg['nexus_data'], 'ls-files', '--', f'programs/**/*--{core}--*/CARD.md')\n",
+        encoding="utf-8")
+    assert _w6_archive_b11_desk_ls_files_findings(planted_desk) == ["oc_desk.py:2 git ls-files CARD.md"]
+
+    planted_header = tmp_path / "planted-header"
+    planted_header.mkdir()
+    (planted_header / "oc_other.py").write_text(
+        "from oc_export_layout import parse_header\n"
+        "VALUE = parse_header('node: x')\n",
+        encoding="utf-8")
+    (planted_header / "oc_export_manifest.py").write_text(
+        "def _header(text):\n"
+        "    return L.parse_header(text or '')\n"
+        "\n"
+        "\n"
+        "def load_unit_manifest(repo, folder):\n"
+        "    return _header(folder)\n",
+        encoding="utf-8")
+    findings = _w6_archive_b11_parse_header_findings(planted_header)
+    assert "oc_other.py:1 imports parse_header" in findings
+    assert "oc_other.py:2 calls parse_header" in findings
+    assert any(finding.startswith("oc_export_manifest.py:2 calls parse_header outside") for finding in findings)
+
+    # The repository: no live git grep header lookup, no ls-files card scan, no live parse_header call.
+    assert _w6_archive_b11_git_grep_findings(SCRIPTS) == []
+    assert _w6_archive_b11_desk_ls_files_findings(SCRIPTS) == []
+    assert _w6_archive_b11_parse_header_findings(SCRIPTS) == []
+
+
+def test_w6_archive_at_b12_no_l3_path_regex_or_uppercase_archive_manager_role(tmp_path):
+    """AT-B12: no ``--AP--`` path regex in L3 and no uppercase archive role in History; planted uses bite, and the
+    live host catalog's ``antigravity_list(role="Manager")`` stays exactly as it is."""
+    planted_l3 = tmp_path / "planted-l3"
+    (planted_l3 / "memory").mkdir(parents=True)
+    (planted_l3 / "memory" / "l3_nexus.py").write_text(
+        "import re\n"
+        "\n"
+        "\n"
+        "def program_of(path):\n"
+        "    return re.search(r\"/\\d{2}--([A-Z0-9]{4,8})--\", path)\n",
+        encoding="utf-8")
+    findings = _w6_archive_b12_l3_path_regex_findings(planted_l3)
+    assert len(findings) == 2
+    assert any("program_of" in finding for finding in findings)
+    assert any("--AP--" in finding for finding in findings)
+
+    planted_history = tmp_path / "planted-history"
+    (planted_history / "memory").mkdir(parents=True)
+    (planted_history / "oc_history.py").write_text(
+        "def save():\n"
+        "    return {'role': 'Manager'}, \"UPDATE sessions SET role='Manager'\"\n",
+        encoding="utf-8")
+    assert len(_w6_archive_b12_uppercase_manager_role_findings(planted_history)) == 2
+
+    planted_lower = tmp_path / "planted-lower"
+    (planted_lower / "memory").mkdir(parents=True)
+    (planted_lower / "memory" / "l1_history.py").write_text(
+        "SQL = \"SELECT * FROM sessions s WHERE lower(s.role)='manager'\"\n",
+        encoding="utf-8")
+    assert _w6_archive_b12_uppercase_manager_role_findings(planted_lower) == [
+        "memory/l1_history.py:1 writes or queries an uppercase archive role"]
+
+    planted_turns = tmp_path / "planted-manager-turns"
+    (planted_turns / "memory").mkdir(parents=True)
+    (planted_turns / "memory" / "manager_turns.py").write_text(
+        "def rows(sources):\n"
+        "    return sources.antigravity_list(role=\"Manager\")\n",
+        encoding="utf-8")
+    assert all("manager_turns.py" not in finding
+               for finding in _w6_archive_b12_uppercase_manager_role_findings(planted_turns))
+
+    # The repository: the retired L3 regex and uppercase archive roles are gone; the live host select is kept.
+    assert _w6_archive_b12_l3_path_regex_findings(SCRIPTS) == []
+    assert _w6_archive_b12_uppercase_manager_role_findings(SCRIPTS) == []
+    assert _w6_archive_live_manager_role_select(SCRIPTS) != []

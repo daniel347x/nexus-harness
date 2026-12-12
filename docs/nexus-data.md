@@ -26,10 +26,12 @@ their grill notes in `memory/rulings/`, plus `memory/horizon.md` and `memory/des
 - **Settings:** `~/.config/opencode-companion/export.json` (`repository`, `view_repository`, `view_paused`,
   `cap_bytes` 262144, `quiet_seconds` 120, `max_wait_seconds` 900), written when the first `oc.sh export run` creates
   the repository and updated atomically by `oc.sh export relocate --apply`. Without it the export is **not set up**.
-- **Code:** `scripts/oc_export.py` (verbs, engine, the daemon seam), `scripts/oc_export_relocate.py` (crash-safe
-  relocation and read-only E: publication), `scripts/oc_export_layout.py` (names, the file rule, the header, `CARD.md`,
-  the index), `scripts/oc_export_git.py` (the committer), `scripts/phone_links_server.py` (a report's address); units
-  `scripts/systemd/oc-export.{service,timer}`; tests `scripts/test_oc_export.py`, `scripts/test_s10_export_locks.py`,
+- **Code:** `scripts/oc_export.py` (verbs, engine, the daemon seam), `scripts/oc_export_manifest.py` (the
+  `nexus-export-unit/1` and `nexus-export-index/1` manifests, O(1) lookups, `backfill_from_git`),
+  `scripts/oc_export_relocate.py` (crash-safe relocation and read-only E: publication), `scripts/oc_export_layout.py`
+  (names, the file rule, the header, `CARD.md`, the index), `scripts/oc_export_git.py` (the committer),
+  `scripts/phone_links_server.py` (a report's address); units `scripts/systemd/oc-export.{service,timer}`; tests
+  `scripts/test_oc_export.py`, `scripts/test_w6_archive_export.py`, `scripts/test_s10_export_locks.py`,
   `scripts/test_s10_relocate.py`, `scripts/test_phone_links_server.py`. Slice Catalog tags `opc-export`,
   `opc-html-report`.
 - **Local bookkeeping & locks:** `.git/nexus-export/` in `~/nexus-data` (the cursor between commits, the known programs
@@ -49,7 +51,9 @@ their grill notes in `memory/rulings/`, plus `memory/horizon.md` and `memory/des
 ```
 nexus-data/
   README.md   STARRED.md   .nexusignore   .gitattributes
+  manifest.json                              nexus-export-index/1: every unit and artifact, validated
   programs/‹yyyy›/‹mm›/[quick/]‹dd›--‹AP›--‹first title›/
+    manifest.json                            nexus-export-unit/1: the unit's identity, records, docks, artifacts
     CARD.md                                  the 📇 card as of the commit: program, title, kind, created, node + its four parts
     PROGRAM.md                               a book: the whole program while it renders under 256 KiB
     README.md                                chapters: the root note, then an index of the records
@@ -57,15 +61,22 @@ nexus-data/
     ‹Dock name›--‹AP›/README.md …            a Dock inside is a folder, by the same rule
     artifacts/‹AP›/‹file›                    diagrams and reports, under the page they belong to
   docks/‹AP›--‹name›/                        a Dock tagged #git--nexus
+  docks/‹AP›--‹name›/manifest.json           nexus-export-unit/1 for that Dock unit
   reports/‹yyyy›/‹mm›/‹AP›/                  a report on a page in no program and no tagged Dock
 ```
 
+- **The manifests are the machine's copy:** live export, `oc_desk.proxy_context` and `memory.l3_nexus` read the root
+  and unit `manifest.json` in O(1) (a pre-manifest history is filled once by `oc.sh export manifest-backfill`), while
+  every human-browsable path above stays unchanged. A `manifest.json` is excluded from `churn_7d`, from `only_card`
+  commit subjects and from L3 text indexing.
 - **The date** is the root's creation day in Eastern time (the Programs list's first date), read once. Afterwards a
   folder and a file are found by the AP-ID (or the UUID's first 8 hex) in their names: **names are fixed at birth**,
   a retitle changes only the heading inside. A title is cut at 32 characters, a Dock's name at 20, and a file's title
   further whenever the whole Windows path would pass 250.
 - **The one move:** a quick program promoted to the full procedure (its root note's `policy.profile` is no longer
-  `quick`) moves out of `quick/` in a commit that only renames, then the changes follow in a second commit.
+  `quick`) moves out of `quick/` in a commit that only renames, then the changes follow in a second commit. The rename
+  commit atomically updates the root `manifest.json` and the unit's `manifest.json` at its new folder
+  (`program_profile: "full"` and the remapped paths).
 - **An HTML report's folder** is named by the report's own Anchor Point (`artifacts/‹AP›/index.html`) and found again
   by that name wherever its program's folder has moved (`oc_export.artifact_dir`). The phone-links server
   (`scripts/phone_links_server.py`, user unit `oc-phone-links`) answers it at `https://…:8505/r/‹AP›/`, finding the
@@ -76,8 +87,8 @@ nexus-data/
 - **Each file's header:** `node`, `ap`, `program`, `created` (UTC), `state` (`live` or `frozen`) between `---` lines.
   Nothing that changes when the content does not.
 - **Removed only on evidence:** a record's file is removed only when the journal shows an agent deleted the page and the
-  file's last header did not say `frozen`. A page moved out (a cut), archived, or deleted by hand keeps its file; the
-  folder's README lists it under *No longer in Workflowy here*.
+  record's `export_state` in the unit's `manifest.json` is not `frozen` (zero `git grep`). A page moved out (a cut),
+  archived, or deleted by hand keeps its file; the folder's README lists it under *No longer in Workflowy here*.
 
 ## Commands
 
@@ -91,8 +102,12 @@ oc.sh export status [--json]             set up?, the last commit, how far the j
 oc.sh export relocate [--to ~/nexus-data] [--apply] [--allow-dirty-view] [--pause-view | --unpause-view]
                                          crash-safe move of the writable copy to Linux ext4 (dry run by default); pauses/resumes E: view publication
 oc.sh export timer --install | --on | --off | --status
+oc.sh export manifest-backfill [--dry-run]  one-time idempotent backfill of the root and per-unit manifest.json from committed HEAD; touches no human-readable file
 ```
 
+- **`manifest-backfill`** builds the root `manifest.json` and every unit's once for a history exported before the
+  manifests existed, from committed HEAD only, idempotently (a second run writes nothing and makes no commit). It is
+  the sole permitted live `oc_export_layout.parse_header` caller.
 - **`run`** reads the daemon's write journal (`ManagerLibrary/workflowy/state/activity-YYYY-MM.jsonl`) from the cursor,
   marks each known program a line touches (a write whose target carries `#prog-root` adds a new program at once), and
   exports each one quiet for two minutes, or waiting fifteen. Only the records the journal names are rendered again; the

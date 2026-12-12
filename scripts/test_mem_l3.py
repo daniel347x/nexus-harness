@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from memory import l3_nexus as l3, labels, store
+import oc_export_manifest as manifest
 from oc_export_git import Repo
 from test_mem_l2 import FakeWF, node, seed_l1
 
@@ -195,6 +196,193 @@ def test_export_card_frontmatter_keeps_colons_and_literal_title_text(tmp_path):
     doc = db.execute("SELECT title,kind,event_ts FROM docs").fetchone()
     assert (doc["title"], doc["kind"]) == (title, "card")
     assert datetime.fromtimestamp(doc["event_ts"] / 1000, labels.NY).strftime("%Y-%m-%d") == "2026-12-01"
+    db.close()
+
+
+# ----------------------------------------------------------------------------- manifests (W6 Archive-Export)
+
+HEADER = '---\nnode: fixture\nap: ROOTAP\nprogram: ROOTAP\ncreated: 2026-12-01T12:00:00Z\nstate: live\n---\n\n'
+
+
+def record(path, *, node, ap, kind="spec", state="live", created="2026-12-01T12:00:01Z"):
+    return {"path": path, "node_uuid": node, "ap_id": ap, "record_kind": kind,
+            "export_state": state, "created_at": created, "archived_to": None}
+
+
+def unit_manifest(folder, records, *, core="ROOTAP", profile="full"):
+    return manifest.validate_unit_manifest({
+        "schema": "nexus-export-unit/1", "unit_id": f"[ap:{core}]", "unit_core": core,
+        "node_uuid": "00000001-0000-4000-8000-000000000000", "unit_kind": "program",
+        "program_profile": profile, "layout_mode": "chapters", "folder": folder,
+        "title": "Fixture unit", "created_at": "2026-12-01T12:00:00Z", "created_day_ny": "2026-12-01",
+        "updated_at": "2026-12-01T12:01:00Z", "card_path": None, "book_path": None,
+        "index_path": f"{folder}/README.md", "records": records, "docks": [], "artifacts": [],
+    })
+
+
+def root_manifest(*units):
+    index = manifest.empty_index_manifest("2026-12-01T12:01:00Z")
+    for unit in units:
+        manifest.upsert_index_entry(index, unit)
+    return manifest.validate_index_manifest(index)
+
+
+def commit_manifests(repo, unit, files, message="Manifest fixture"):
+    return commit(repo, {"manifest.json": json.dumps(root_manifest(unit), indent=2, sort_keys=True),
+                         f"{unit['folder']}/manifest.json": json.dumps(unit, indent=2, sort_keys=True),
+                         **files}, message)
+
+
+def test_ingest_raises_when_an_advertised_unit_manifest_is_missing(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    repo = fixture_repo(tmp_path)
+    folder = "programs/2026/12/01--ROOTAP--fixture"
+    chapter = f"{folder}/20261201-0100--CHAP01--note.md"
+    unit = unit_manifest(folder, [record(chapter, node="00000003-0000-4000-8000-000000000000", ap="[ap:CHAP01]")])
+    # The root index advertises the unit, but its own manifest.json was never committed.
+    commit(repo, {"manifest.json": json.dumps(root_manifest(unit), indent=2, sort_keys=True),
+                  chapter: HEADER + "# [ap:CHAP01] A chapter\n\nA dated chapter.\n"})
+    with pytest.raises(manifest.ManifestMissingError, match="manifest-backfill"):
+        l3.ingest(args(db), config(repo), wf=FakeWF([]))
+    assert db.execute("SELECT count(*) FROM docs").fetchone()[0] == 0
+    db.close()
+
+
+def test_manifested_record_kind_is_projected_into_the_locked_l3_vocabulary(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    repo = fixture_repo(tmp_path)
+    folder = "programs/2026/12/01--ROOTAP--fixture"
+    entries = [("socket", "[ap:SOCK11]", "A worker prompt"), ("human", "[ap:HUMA11]", "For the human · result"),
+               ("verdict", "[ap:VERD11]", "An auditor's verdict"), ("spec", "[ap:SPEC11]", "A contract"),
+               ("page", "[ap:PAGE11]", "A plain chapter")]
+    records, files = [], {}
+    for number, (kind, ap, title) in enumerate(entries, 1):
+        path = f"{folder}/20261201-010{number}--{ap[4:-1]}--{kind}.md"
+        records.append(record(path, node=f"0000000{number}-0000-4000-8000-000000000000", ap=ap, kind=kind))
+        files[path] = HEADER + f"# {title}\n\nManifest-backed prose for {kind}.\n"
+    unit = unit_manifest(folder, records)
+    commit_manifests(repo, unit, {f"{folder}/README.md": HEADER + "# [ap:ROOTAP] PROGRAM · Fixture\n\nIndex.\n",
+                                  **files})
+    result = l3.ingest(args(db), config(repo), wf=FakeWF([]), repo=l3.GitRead(repo.path))
+    assert result["documents"] == 6  # the five records plus the unit's README index page
+    rows = {row["path"]: dict(row) for row in db.execute("SELECT path,kind,state,meta_json FROM docs WHERE level=3")}
+    kinds = {path.rsplit("--", 1)[-1].removesuffix(".md"): row["kind"] for path, row in rows.items()
+             if path != f"{folder}/README.md"}
+    assert kinds == {"socket": "result", "human": "for-human", "verdict": "result", "spec": "spec", "page": "other"}
+    assert all(row["kind"] in labels.KINDS[3] for row in rows.values())
+    raw = {path.rsplit("--", 1)[-1].removesuffix(".md"): json.loads(row["meta_json"])["record_kind"]
+           for path, row in rows.items() if path != f"{folder}/README.md"}
+    assert raw == {name: name for name, _, _ in entries}
+    assert all(not path.endswith("manifest.json") for path in rows)
+    db.close()
+
+
+def test_a_manifest_only_commit_refreshes_its_unit_incrementally(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    repo = fixture_repo(tmp_path)
+    folder = "programs/2026/12/01--ROOTAP--fixture"
+    chapter = f"{folder}/20261201-0100--CHAP01--note.md"
+    unit = unit_manifest(folder, [record(chapter, node="00000003-0000-4000-8000-000000000000", ap="[ap:CHAP01]")])
+    commit_manifests(repo, unit, {
+        f"{folder}/README.md": HEADER + "# [ap:ROOTAP] PROGRAM · Fixture\n\nIndex.\n",
+        chapter: HEADER + "# [ap:CHAP01] A chapter\n\nA dated chapter.\n"})
+    cfg = config(repo, retention_days={"1": None, "2": 730, "3": 180, "4": None, "5": 730, "6": None})
+    first = l3.ingest(args(db, full=True), cfg, wf=FakeWF([]), repo=l3.GitRead(repo.path))
+    assert first["documents"] == 2  # the chapter and the unit's README index page
+    key = "nx:" + chapter
+    before = dict(db.execute("SELECT kind,state,modified_ts FROM docs WHERE key=?", (key,)).fetchone())
+    assert before["state"] == "live" and before["modified_ts"] > 0
+    # A manifest-only commit: the Markdown file does not change, only the record's export state does.
+    frozen = record(chapter, node="00000003-0000-4000-8000-000000000000", ap="[ap:CHAP01]", state="frozen")
+    commit_manifests(repo, unit_manifest(folder, [frozen]), {}, message="Manifest-only export_state flip")
+    second = l3.ingest(args(db), cfg, wf=FakeWF([]), repo=l3.GitRead(repo.path))
+    assert second["documents"] == 2 and second["files"] == 2   # both expanded paths, never the manifest
+    after = dict(db.execute("SELECT kind,state,modified_ts FROM docs WHERE key=?", (key,)).fetchone())
+    assert after["state"] == "frozen" and after["kind"] == before["kind"]
+    assert json.loads(db.execute("SELECT meta_json FROM docs WHERE key=?", (key,)).fetchone()[0])[
+        "export_state"] == "frozen"
+    assert db.execute("SELECT count(*) FROM docs WHERE path LIKE '%manifest.json'").fetchone()[0] == 0
+    db.close()
+
+
+def test_an_expanded_record_with_an_old_creation_date_keeps_a_nonzero_modified_ts(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    repo = fixture_repo(tmp_path)
+    folder = "programs/2026/12/01--ROOTAP--fixture"
+    old = f"{folder}/20261201-0200--OLDX11--old-note.md"
+    # The record's own creation predates L3's window; only the manifest commit can date it afresh.
+    aged = record(old, node="00000004-0000-4000-8000-000000000000", ap="[ap:OLDX11]", kind="spec",
+                  created="2025-01-01T00:00:00Z")
+    unit = unit_manifest(folder, [aged])
+    commit_manifests(repo, unit, {
+        f"{folder}/README.md": HEADER + "# [ap:ROOTAP] PROGRAM · Fixture\n\nIndex.\n",
+        old: HEADER.replace("2026-12-01T12:00:00Z", "2025-01-01T00:00:00Z") + "# [ap:OLDX11] Old note\n\nOld prose.\n"})
+    cfg = config(repo, retention_days={"1": None, "2": 730, "3": 180, "4": None, "5": 730, "6": None})
+    assert l3.ingest(args(db, full=True), cfg, wf=FakeWF([]), repo=l3.GitRead(repo.path))["documents"] == 2
+    key = "nx:" + old
+    store.delete_doc(db, key)   # L3 holds no copy of it: this refresh has no stored modification date to reuse
+    db.commit()
+    assert db.execute("SELECT count(*) FROM docs WHERE path=?", (old,)).fetchone()[0] == 0
+    # A later manifest-only touch of the same unit expands the unchanged Markdown path again.
+    touched = {**aged, "export_state": "frozen"}
+    commit_manifests(repo, unit_manifest(folder, [touched]), {}, message="Manifest-only metadata update")
+    second = l3.ingest(args(db), cfg, wf=FakeWF([]), repo=l3.GitRead(repo.path))
+    assert second["documents"] == 2 and second.get("expired_skipped", 0) == 0
+    row = dict(db.execute("SELECT path,state,modified_ts,event_ts FROM docs WHERE path=?", (old,)).fetchone())
+    assert row["state"] == "frozen" and row["modified_ts"] > 0
+    assert row["event_ts"] < row["modified_ts"]
+    db.close()
+
+
+def test_a_standalone_manifested_html_report_indexes_with_zero_unit_records(tmp_path):
+    """WO-1(a): a report outside every unit needs no unit record, and the HTML branch builds its own item."""
+    db = store.open_index(tmp_path / "index.sqlite3")
+    repo = fixture_repo(tmp_path)
+    path = "reports/2026/12/RPT001/index.html"
+    index = manifest.empty_index_manifest("2026-12-01T12:01:00Z")
+    commit(repo, {"manifest.json": json.dumps(index, indent=2, sort_keys=True),
+                  path: "<html><script>Do not index this script</script><style>Hidden CSS</style>"
+                        "<svg><text>Hidden vector text</text></svg><h1>A standalone report</h1>"
+                        "<p>Visible standalone report prose.</p></html>"})
+    reader = l3.GitRead(repo.path)
+    result = l3.ingest(args(db), config(repo), wf=FakeWF([]), repo=reader)
+    assert result["files"] == 1 and result["documents"] == 1
+    assert tuple(db.execute("SELECT level,kind FROM docs WHERE path=?", (path,)).fetchone()) \
+        == (3, "html-report")
+    text = db.doc_text("nx:" + path)
+    assert "Visible standalone report prose." in text
+    assert "Do not index this script" not in text
+    assert "Hidden CSS" not in text and "Hidden vector text" not in text
+    assert store.get_meta(db, "l3_commit") == reader.sha
+    db.close()
+
+
+def test_a_unit_manifested_html_report_beside_a_unit_record_indexes(tmp_path):
+    """WO-1(b): a manifested unit's HTML report indexes beside its Markdown record, prose kept and markup dropped."""
+    db = store.open_index(tmp_path / "index.sqlite3")
+    repo = fixture_repo(tmp_path)
+    folder = "programs/2026/12/01--ROOTAP--fixture"
+    markdown = f"{folder}/20261201-0100--CHAP01--note.md"
+    html = f"{folder}/artifacts/RPT002/index.html"
+    unit = unit_manifest(folder, [record(markdown, node="00000003-0000-4000-8000-000000000000",
+                                         ap="[ap:CHAP01]")])
+    commit_manifests(repo, unit, {
+        f"{folder}/README.md": HEADER + "# [ap:ROOTAP] PROGRAM · Fixture\n\nIndex.\n",
+        markdown: HEADER + "# [ap:CHAP01] A chapter\n\nA dated chapter.\n",
+        html: "<html><script>Do not index this script</script><style>Hidden CSS</style>"
+              "<svg><text>Hidden vector text</text></svg><h1>A unit report</h1>"
+              "<div>Visible unit report words.</div></html>"})
+    reader = l3.GitRead(repo.path)
+    result = l3.ingest(args(db), config(repo), wf=FakeWF([]), repo=reader)
+    assert result["documents"] == 3      # the Markdown record, the unit's README index page and the HTML report
+    rows = {row["path"]: (row["level"], row["kind"])
+            for row in db.execute("SELECT path,level,kind FROM docs WHERE level=3")}
+    assert rows[html] == (3, "html-report") and rows[markdown] == (3, "spec")
+    text = db.doc_text("nx:" + html)
+    assert "Visible unit report words." in text
+    assert "Do not index this script" not in text
+    assert "Hidden CSS" not in text and "Hidden vector text" not in text
+    assert store.get_meta(db, "l3_commit") == reader.sha
     db.close()
 
 

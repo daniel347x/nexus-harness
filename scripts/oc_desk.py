@@ -1381,7 +1381,7 @@ def validate_round(round_):
 #   id=opc-memory@desk_proxy_context,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Builds Grill Me proxy opening context from horizon.md, last-24h L1 turns (index + live), and the program CARD.md located by scanning the full nexus-data index with git ls-files across programs and quick folders.,
+#   comment=Builds Grill Me proxy opening context from horizon.md, last-24h L1 turns (index + live), and the program CARD.md selected by the root manifest's unit entry (card_path), with no git ls-files or path scan.,
 # ]
 def proxy_context(cfg, db, round_, *, live_turns=None, now_ms=None):
     """Horizon, recent chat words and a committed card, with explicit omissions."""
@@ -1421,9 +1421,12 @@ def proxy_context(cfg, db, round_, *, live_turns=None, now_ms=None):
         lines.append("Live read: " + str(getattr(db, "live_info", {}).get("reason") or "off"))
     program = round_.get("program")
     core = str(program or "").removeprefix("[ap:").removesuffix("]")
-    cards = git(cfg["nexus_data"], "ls-files", "--", f"programs/**/*--{core}--*/CARD.md",
-                f"quick/**/*--{core}--*/CARD.md").splitlines() if core else []
-    lines += ["# Program card", git(cfg["nexus_data"], "show", "HEAD:" + cards[0]) if cards
+    import oc_export_manifest as export_manifest
+    card_path = None
+    if core:
+        index = export_manifest.load_index_manifest(cfg["nexus_data"])
+        card_path = (index.get("units") or {}).get(core, {}).get("card_path")
+    lines += ["# Program card", git(cfg["nexus_data"], "show", "HEAD:" + card_path) if card_path
               else "Program CARD.md is not present at HEAD; omitted."]
     lines += ["# Round 1", "Use this round's explicit bar in searches (--bar " +
               ",".join(map(str, round_["bar"])) + ").", formats._dump(round_)]
