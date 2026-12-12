@@ -805,9 +805,12 @@ RUN_PROGRAM = "01234567-89ab-cdef-0123-456789abcdef"      # run_record's default
 
 
 @pytest.fixture(autouse=True)
-def _typed_program_truth(_private_engine_store):
+def _typed_program_truth(_private_engine_store, tmp_path_factory, monkeypatch):
     """W6-Engine-Typed: ``company_facing`` reads the durable ``meta_program_truth`` through Room, so this file's own
-    engine store carries the run's program, its target and Sample Swarm, and the cutover gate is stamped."""
+    engine store carries the run's program, its target and Sample Swarm, and the cutover gate is stamped. Kept in a
+    dedicated directory outside ``tmp_path`` so empty-dir assertions stay clean."""
+    engine_dir = tmp_path_factory.mktemp("w6_view_research_engine")
+    monkeypatch.setenv("OC_ENGINE_DIR", str(engine_dir))
     from engine.meta import records
     from engine.prog.store import ProgRecords
     from engine.store import Store

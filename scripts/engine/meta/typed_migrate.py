@@ -30,6 +30,7 @@ from . import index, records, rules
 from .policy import _extract_block_status, resolve_policy_docs
 import oc_common
 import oc_seal
+import published_source
 
 
 SAMPLE_SWARM_HANDLE = "[ap:SWSMP1]"          # the mandatory company_restricted seed: never skipped, never defaulted
@@ -84,33 +85,76 @@ def _snapshot_commit(repo: Path) -> str | None:
     return found.group(1) if found else None
 
 
+def _manifest(root: Path) -> dict[str, Any] | None:
+    """A runtime snapshot's published-source manifest, read from the root or its parent; None when neither parses."""
+    for candidate in (root / ".published-source.json", root.parent / ".published-source.json"):
+        try:
+            parsed = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _git_repo(root: Path) -> Path | None:
+    """The canonical git checkout behind a checkout or a materialized ``.git``-less runtime snapshot, else None."""
+    if (root / ".git").exists():
+        return root
+    identity = published_source.identity_from_file(root)
+    if isinstance(identity, dict):
+        checkout = identity.get("checkout")
+        if isinstance(checkout, str) and checkout and (Path(checkout) / ".git").exists():
+            return Path(checkout)
+    manifest = _manifest(root)
+    for key in ("source_repo", "checkout"):
+        value = (manifest or {}).get(key)
+        if isinstance(value, str) and value and (Path(value) / ".git").exists():
+            return Path(value)
+    env_repo = os.environ.get("OC_COMPANION_REPO", "").strip()
+    if env_repo and (Path(env_repo) / ".git").exists():
+        return Path(env_repo)
+    for parent in root.parents:
+        if (parent / ".git").exists():
+            return parent
+    if _snapshot_commit(root) is not None or manifest is not None:
+        canonical = published_source.DEFAULT_REPOSITORIES.get("opencode-companion")
+        if canonical is not None and (canonical / ".git").exists():
+            return canonical
+    return None
+
+
 # @beacon[
 #   id=engine-meta@published_head,
 #   slice_labels=opc-program-core,opc-engine,
 #   kind=ast,
-#   comment=The published head this deployment launches from: refs/remotes/origin/main of the checkout, else the runtime snapshot's .published-source.json commit; None when neither can be read (a development copy).,
+#   comment=The published head this deployment launches from: refs/remotes/origin/main of the canonical checkout behind a worktree or a materialized .git-less runtime snapshot, else the runtime marker's commit; None when neither can be read (a development copy).,
 # ]
 def published_head(repo: Path | None = None) -> str | None:
-    """``refs/remotes/origin/main^{commit}``, else the runtime marker's commit; None when neither is readable."""
+    """``refs/remotes/origin/main^{commit}`` of the canonical checkout, else the runtime marker's commit; else None."""
     root = _repo(repo)
-    found = _git(root, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main^{commit}")
-    if found:
-        return found
-    for candidate in (root / ".published-source.json", root.parent / ".published-source.json"):
-        try:
-            return str(json.loads(candidate.read_text(encoding="utf-8"))["commit"])
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    return None
+    git_root = _git_repo(root)
+    if git_root is not None:
+        found = _git(git_root, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main^{commit}")
+        if found:
+            return found
+    manifest = _manifest(root)
+    commit = (manifest or {}).get("commit")
+    return str(commit) if isinstance(commit, str) and commit else None
 
 
 def _is_ancestor(repo: Path, ancestor: str, commit: str | None) -> bool:
     """Whether ``ancestor`` is an ancestor of (or equal to) ``commit``; an unknown commit is never a descendant."""
     if not commit:
         return False
-    key = (str(repo), ancestor, commit)
+    if commit == ancestor:
+        return True
+    git_root = _git_repo(repo)
+    if git_root is None:
+        return False
+    key = (str(git_root), ancestor, commit)
     if key not in _ANCESTRY:
-        _ANCESTRY[key] = commit == ancestor or _git(repo, "merge-base", "--is-ancestor", ancestor, commit) is not None
+        _ANCESTRY[key] = _git(git_root, "merge-base", "--is-ancestor", ancestor, commit) is not None
     return _ANCESTRY[key]
 
 
@@ -118,15 +162,30 @@ def _is_ancestor(repo: Path, ancestor: str, commit: str | None) -> bool:
 #   id=engine-meta@assert_published_head_descends_from_current_code,
 #   slice_labels=opc-program-core,opc-engine,
 #   kind=ast,
-#   comment=Step A: the deployment monotonicity fact — the published head must descend from the code that is running, so no future source_entry.sh call can resolve a pre-cutover commit. The horizon is the caller's required_ancestor, else the commit a published runtime snapshot's own path/marker names; a development copy names none and asserts nothing. Refusal raises TypedMigrationOldWriterActive with zero writes.,
+#   comment=Step A: the deployment monotonicity fact — the published head must descend from the code that is running (the explicit required_ancestor, the runtime snapshot's path/manifest commit, else the checkout's HEAD), so no future source_entry.sh call can resolve a pre-cutover commit. A runtime snapshot that cannot read its commit or published head fails closed; a development copy with no published head and no required ancestor asserts nothing. Refusal raises TypedMigrationOldWriterActive with zero writes.,
 # ]
 def assert_published_head_descends_from_current_code(required_ancestor: str | None = None,
                                                      repo: Path | None = None) -> bool:
     """Prove the published head is at or past this code; → True, or raise ``TypedMigrationOldWriterActive``."""
     root = _repo(repo)
-    ancestor = required_ancestor or _snapshot_commit(root)
+    git_root = _git_repo(root)
+    manifest = _manifest(root)
+    in_snapshot = _snapshot_commit(root) is not None or manifest is not None
+    ancestor = required_ancestor or _snapshot_commit(root) or (
+        str(manifest.get("commit")).strip() if manifest and manifest.get("commit") else None)
+    if ancestor is None and git_root is not None:
+        ancestor = _git(git_root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
     head = published_head(root)
-    if ancestor is None or head is None:
+    if in_snapshot:
+        if not ancestor or not head:
+            raise TypedMigrationOldWriterActive(
+                f"{root} is a published runtime snapshot whose commit or published head cannot be read: the cutover "
+                "horizon cannot be proved closed. Nothing was written.")
+    elif ancestor is None or head is None:
+        if required_ancestor is not None:
+            raise TypedMigrationOldWriterActive(
+                f"the published head of {root} cannot be read, so the required ancestor "
+                f"{str(required_ancestor)[:12]} cannot be proved an ancestor. Nothing was written.")
         return True
     if _is_ancestor(root, str(ancestor), head):
         return True
@@ -192,21 +251,25 @@ def _runtime_descends(tokens: list[str], repo: Path, ancestor: str) -> bool:
 #   id=engine-meta@active_old_writers,
 #   slice_labels=opc-program-core,opc-engine,
 #   kind=ast,
-#   comment=The closed five-stage admitted-launch cohort of pre-cutover pause/policy writers, read from real /proc entries (same real UID as this process, never os.getpid(), failing closed on EACCES): unbound oc.sh with a writer verb, any source_entry.sh whose target entry is a writer (its cmdline hides the commit), a bound pre-cutover oc.sh, a direct or old-snapshot Python writer, and an unrestarted pre-cutover Manager App. The horizon is required_ancestor, else the published head source_entry.sh itself resolves.,
+#   comment=The closed five-stage admitted-launch cohort of pre-cutover pause/policy writers, read from real /proc entries (same real UID as this process, never os.getpid(), failing closed on EACCES or an unreadable /proc root): unbound oc.sh with a writer verb, any source_entry.sh whose target entry is a writer (its cmdline hides the commit), a bound pre-cutover oc.sh, a direct or old-snapshot Python writer, and an unrestarted pre-cutover Manager App. The horizon is required_ancestor, else the published head source_entry.sh itself resolves (HEAD of the canonical checkout behind a runtime snapshot).,
 # ]
 def active_old_writers(proc_root: str | Path = "/proc", required_ancestor: str | None = None,
                        repo: Path | None = None) -> list[dict[str, Any]]:
     """Every live process that could still run a pre-cutover pause/policy writer; → the matches (empty is clean)."""
     root = _repo(repo)
-    ancestor = required_ancestor or published_head(root) or _git(root, "rev-parse", "HEAD")
+    git_root = _git_repo(root)
+    ancestor = required_ancestor or published_head(root) or (
+        _git(git_root, "rev-parse", "HEAD") if git_root is not None else None)
     if not ancestor:
         raise TypedMigrationOldWriterActive("no published head to compare against: refusing to guess the cutover "
                                            "horizon. Nothing was written.")
     base = Path(proc_root)
     try:
         entries = sorted((entry for entry in base.iterdir() if entry.name.isdigit()), key=lambda e: int(e.name))
-    except OSError:
-        return []
+    except OSError as error:
+        raise TypedMigrationOldWriterActive(
+            f"{base} is unreadable ({error.strerror or error}): the admitted-launch cohort cannot be proved empty, so "
+            "the cutover refuses. Nothing was written.") from None
     uid = os.getuid() if hasattr(os, "getuid") else None
     found: list[dict[str, Any]] = []
     for entry in entries:
@@ -409,10 +472,14 @@ def _external_sha256(facts: Mapping[str, Any]) -> str:
 
 # ------------------------------------------------------------------ reading the store's own state
 
-def _baseline(store) -> dict[str, list[Any]]:
-    """Every indexed program's SQLite freshness tuple: the baseline Phase 2 re-checks before it commits."""
+def _baseline(source) -> dict[str, list[Any]]:
+    """Every indexed program's SQLite freshness tuple: the baseline Phase 2 re-checks inside BEGIN IMMEDIATE."""
+    if hasattr(source, "execute"):
+        rows = [dict(row) for row in source.execute("SELECT * FROM meta_programs ORDER BY handle").fetchall()]
+    else:
+        rows = index.programs(source)
     out = {}
-    for row in index.programs(store):
+    for row in rows:
         out[row["handle"]] = [row.get("version"), row.get("updated_at"), row.get("policy_revision"),
                               row.get("policy_as_of")]
     return out
@@ -612,10 +679,6 @@ def apply_typed_migration(store, *, plan=None, meta=None, records_feed=None, wf=
                 + "; ".join(f"pid {item['pid']} {item['stage']}" for item in writers)
                 + "): retry once it has exited. Nothing was written.")
         _reread(store, feed, plan)
-        if _baseline(store) != plan["baseline"]:
-            raise TypedMigrationStaleSnapshot(
-                "meta_programs moved after preflight (a late old oc_policy reached the index): retry. Nothing was "
-                "written.")
         ProgRecords.ensure(store)
         records.ensure(store)
         index.ensure(store)
@@ -623,6 +686,10 @@ def apply_typed_migration(store, *, plan=None, meta=None, records_feed=None, wf=
             committed = tx.execute("SELECT value FROM prog_meta WHERE key=?", (ENGINE_TYPED_MIGRATED_KEY,)).fetchone()
             if committed is not None:
                 return {"already_migrated": True, "migrated_at": float(committed[0])}
+            if _baseline(tx) != plan["baseline"]:
+                raise TypedMigrationStaleSnapshot(
+                    "meta_programs moved after preflight (a late old oc_policy reached the index): retry. Nothing was "
+                    "written.")
             prog = ProgRecords(store, clock=lambda: stamp)
             existing = {row["handle"]: row for row in index.programs(store)}
             digests: dict[str, dict[str, Any]] = {}
@@ -711,7 +778,8 @@ def verify_typed_migration(store, *, meta=None, records_feed=None, wf=None, proc
             if facts.get("absent"):
                 late.append({"program": handle, "kind": "external", "why": "the live root cannot be read"})
                 continue
-            for kind, column, mirror in (("pause", "pause_sha256", "pause"), ("policy", "policy_sha256", "policy")):
+            for kind, column, mirror in (("pause", "pause_sha256", "pause"),
+                                         ("policy", "policy_sha256", "program_config")):
                 expected = ProgRecords.mirror_digest(store, handle, mirror) or (cutover.get(handle) or {}).get(column)
                 if expected and facts.get(column) != expected:
                     late.append({"program": handle, "kind": kind, "expected_sha256": expected,
@@ -774,7 +842,7 @@ def adopt_late_external_writes(store, *, meta=None, records_feed=None, wf=None, 
                     adopted.append({"program": handle, "kind": "pause"})
                 config = ProgRecords.program_config(store, handle)
                 policy_version = digests.get("policy_cutover_version")
-                policy_mirror = ProgRecords.mirror_digest(store, handle, "policy")
+                policy_mirror = ProgRecords.mirror_digest(store, handle, "program_config")
                 if facts.get("policy_sha256") != (policy_mirror or digests.get("policy_sha256")):
                     if config is None or policy_version is None or int(config.version) != int(policy_version):
                         raise TypedMigrationConflict(
