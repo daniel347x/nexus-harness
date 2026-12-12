@@ -1,0 +1,21 @@
+schema_version = 1
+
+[modes]
+values = ["quick", "conductor", "dispatch", "fork", "forklift", "base", "standing"]
+default_native_mode = "quick"
+conductor_ladder_roles = ["conductor"]
+
+[fork_doorbells]
+values = ["auto", "launch", "program"]
+default = "auto"
+
+[fork_kinds]
+values = ["quick_fork", "forklift"]
+receipt_tags = { quick_fork = "prog-fork-result", forklift = "prog-forklift" }
+shared_result_tag = "sift-programs--expand"
+
+[route_kinds]
+values = ["steered", "waiting", "ask_dan", "launched", "boom", "done"]
+
+[program_dispositions]
+values = ["engaged", "resumed", "created", "declined", "none"]
