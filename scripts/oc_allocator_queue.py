@@ -38,6 +38,57 @@ def _clip(text, limit: int) -> str:
     return clean if len(clean) <= limit else clean[: max(limit - 1, 1)].rstrip() + "…"
 
 
+def _alloc_table(store, table) -> bool:
+    """Whether one store holds a table."""
+    return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)))
+
+
+def _calling_conductor_session(room):
+    """The calling Conductor's session when this process is one, else None (Dan, Manager, worker, helper)."""
+    try:
+        from engine.meta import calling_session
+        sid = calling_session()
+    except Exception:  # noqa: BLE001 — an unreadable environment names no session
+        sid = None
+    if not sid:
+        return None
+    try:
+        answer = room.me(index_only=True)
+        data = (answer or {}).get("data") if isinstance(answer, dict) else None
+        if isinstance(data, dict):
+            if data.get("role") in ("primary", "inbox", "manager", "allocator"):
+                return None   # a standing Manager/Allocator role is never fenced as a Conductor
+            if {data.get("role"), data.get("lifetime_class"), data.get("kind")} & {"conductor", "conductor_fork"}:
+                return str(data.get("session") or sid)
+    except Exception:  # noqa: BLE001 — an unindexed session falls through to the tables
+        pass
+    return _conductor_session_from_tables(room.store, sid)
+
+
+def _conductor_session_from_tables(store, sid):
+    """The tables' own answer for a session the index does not carry; a standing role is never fenced."""
+    try:
+        if _alloc_table(store, "seats_tenures"):
+            columns = {row["name"] for row in store.read("PRAGMA table_info(seats_tenures)")}
+            if store.read("SELECT 1 FROM seats_tenures WHERE session=? AND ended_at IS NULL "
+                          "AND role IN ('primary','inbox','allocator') LIMIT 1", (sid,)):
+                return None
+            if "scope" in columns:
+                if store.read("SELECT 1 FROM seats_tenures WHERE role='conductor' AND session=? LIMIT 1", (sid,)):
+                    return sid
+            elif store.read("SELECT 1 FROM seats_tenures WHERE role LIKE '[ap:%' AND session=? LIMIT 1", (sid,)):
+                return sid
+        if _alloc_table(store, "meta_programs") and store.read(
+                "SELECT 1 FROM meta_programs WHERE conductor=? LIMIT 1", (sid,)):
+            return sid
+        if _alloc_table(store, "meta_tenures") and store.read(
+                "SELECT 1 FROM meta_tenures WHERE session=? LIMIT 1", (sid,)):
+            return sid
+    except Exception:  # noqa: BLE001 — an unreadable table names no Conductor
+        return None
+    return None
+
+
 # ----------------------------------------------------------------------------- the typed store
 
 
@@ -175,7 +226,8 @@ def _desired_order(rows: list[dict], key_id: str, before, after) -> dict[str, in
     return {queue_key: position for position, queue_key in enumerate(order)}
 
 
-def _apply_release(writer, active, changes: dict, *, key_id, prog, now: float, stamp_hold: bool) -> bool:
+def _apply_release(writer, active, changes: dict, *, key_id, prog, now: float, stamp_hold: bool,
+                   caller_conductor_session=None) -> bool:
     """Create, re-date, replace or lift the one active hold named by `changes`; → whether anything changed."""
     hold_change = changes.get("hold", _MISSING)
     touched = "release" in changes or "held_at" in changes
@@ -185,7 +237,8 @@ def _apply_release(writer, active, changes: dict, *, key_id, prog, now: float, s
         if active is None:
             return False
         writer.lift_hold(hold_id=active["hold_id"], reason=str(changes.get("why") or ""),
-                         expected_version=active["version"], updated_by="allocator_queue")
+                         expected_version=active["version"], updated_by="allocator_queue",
+                         caller_conductor_session=caller_conductor_session)
         return True
     if hold_change is None:
         return False
@@ -205,28 +258,32 @@ def _apply_release(writer, active, changes: dict, *, key_id, prog, now: float, s
             updates["held_at"] = held_at
         if same_shape:
             writer.set_hold(hold_id=active["hold_id"], row=updates, expected_version=active["version"],
-                            updated_by="allocator_queue")
+                            updated_by="allocator_queue", caller_conductor_session=caller_conductor_session)
             return True
         writer.lift_hold(hold_id=active["hold_id"], reason=reason or "replaced",
-                         expected_version=active["version"], updated_by="allocator_queue")
+                         expected_version=active["version"], updated_by="allocator_queue",
+                         caller_conductor_session=caller_conductor_session)
     writer.create_hold(hold_id=f"hold-{key_id}-{int(now)}", queue_key=key_id, program=prog, state="active",
                        owner_kind="dan", held_at=held_at if held_at is not None else now, release_kind=kind,
                        release_at=release_at, reason_text=reason, blockers=blockers,
-                       updated_by="allocator_queue")
+                       updated_by="allocator_queue", caller_conductor_session=caller_conductor_session)
     return True
 
 
 def _edit_queue(writer, room, program, changes: dict, *, remove, before, after, stamp_hold,
-                resume_only, now: float) -> bool:
+                resume_only, now: float, caller_conductor_session=None) -> bool:
     """One queue row's typed write: create, update, reorder, hold or remove; never a note edit."""
     prog, key_id = _program_key(program)
+    if prog is not None:
+        require_holds([prog])   # a direct Python caller of edit() is fenced exactly like the CLI
     entry, active = _entry_and_hold(room, program)
     if resume_only and (active is None or (active.get("release_kind") or "resume") != "resume"):
         return False
     if remove:
         if entry is None:
             return False
-        writer.remove_queue_entry(queue_key=entry["queue_key"], expected_version=entry["version"])
+        writer.remove_queue_entry(queue_key=entry["queue_key"], expected_version=entry["version"],
+                                  caller_conductor_session=caller_conductor_session)
         return True
     updates = _queue_updates(changes)
     wanted_order = _desired_order(_items(room.allocator_queue(include_removed=False)), key_id, before, after) \
@@ -237,22 +294,26 @@ def _edit_queue(writer, room, program, changes: dict, *, remove, before, after, 
         row = {"queue_key": key_id, "words": key_id, "source": "dan", **updates}
         if prog is not None:
             row["program"] = prog
-        writer.create_queue_entry(row=row, updated_by="allocator_queue")
+        writer.create_queue_entry(row=row, updated_by="allocator_queue",
+                                  caller_conductor_session=caller_conductor_session)
     elif updates:
         writer.set_queue_entry(queue_key=entry["queue_key"], row=updates, expected_version=entry["version"],
-                               updated_by="allocator_queue")
-    held = _apply_release(writer, active, changes, key_id=key_id, prog=prog, now=now, stamp_hold=stamp_hold)
+                               updated_by="allocator_queue", caller_conductor_session=caller_conductor_session)
+    held = _apply_release(writer, active, changes, key_id=key_id, prog=prog, now=now, stamp_hold=stamp_hold,
+                          caller_conductor_session=caller_conductor_session)
     if wanted_order is not None:
         rows = {row["queue_key"]: row for row in _items(room.allocator_queue(include_removed=False))}
         for queue_key, position in wanted_order.items():
             row = rows.get(queue_key)
             if row is not None and int(row.get("sort_order") or 0) != position:
                 writer.set_queue_entry(queue_key=queue_key, row={"sort_order": position},
-                                       expected_version=row["version"], updated_by="allocator_queue")
+                                       expected_version=row["version"], updated_by="allocator_queue",
+                                       caller_conductor_session=caller_conductor_session)
     return bool(updates or held or entry is None)
 
 
-def _edit_spikes(writer, room, program, changes: dict, *, remove, now: float) -> bool:
+def _edit_spikes(writer, room, program, changes: dict, *, remove, now: float,
+                 caller_conductor_session=None) -> bool:
     """Add one spike with its typed programs/families, or expire one by its one-based show number."""
     spikes = _items(room.allocator_spikes(active_only=False))
     if remove:
@@ -260,8 +321,10 @@ def _edit_spikes(writer, room, program, changes: dict, *, remove, now: float) ->
         if not 0 < index <= len(spikes):
             return False
         row = spikes[index - 1]
+        require_holds(list(row.get("programs") or ()))
         writer.set_spike(spike_id=row["spike_id"], state="expired", cancelled_at=now,
-                         cancelled_by="allocator_queue", expected_version=row["version"])
+                         cancelled_by="allocator_queue", expected_version=row["version"],
+                         caller_conductor_session=caller_conductor_session)
         return True
     start = parse_moment(changes.get("from"))
     release = parse_moment(changes.get("release_by"))
@@ -278,10 +341,12 @@ def _edit_spikes(writer, room, program, changes: dict, *, remove, now: float) ->
     except (TypeError, ValueError):
         warn("a spike needs a numeric --pace between 0 and 1")
         return False
+    require_holds(programs)
     writer.create_spike(row={"spike_id": f"spike-{int(now)}-{len(spikes) + 1}", "label": _clip(why, 80) or "spike",
                              "starts_at": start, "release_by": release, "pace": pace, "state": "pending",
                              "note": None if why is None else str(why)},
-                        programs=programs, families=families, updated_by="allocator_queue")
+                        programs=programs, families=families, updated_by="allocator_queue",
+                        caller_conductor_session=caller_conductor_session)
     return True
 
 
@@ -289,7 +354,7 @@ def _edit_spikes(writer, room, program, changes: dict, *, remove, now: float) ->
 #   id=oc-allocator-queue@edit,
 #   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
-#   comment=The single queue writer, shared by the CLI and the lifecycle owners: it commits the typed row in engine.sqlite3 behind Allocator first (create, update with its version witness, sort_order reorder, one active hold created/redated/replaced/lifted, or a spike add/expire) and only then publishes the one-way queue mirror from a fresh read-only store, so a mirror failure is said and never rolls the commit back. It never reads a Workflowy note and never parses prose.,
+#   comment=The single queue writer, shared by the CLI and the lifecycle owners: it commits the typed row in engine.sqlite3 behind Allocator first (create, update with its version witness, sort_order reorder, one active hold created/redated/replaced/lifted, or a spike add/expire) and only then publishes the one-way queue mirror from a fresh read-only store, so a mirror failure is said and never rolls the commit back. It never reads a Workflowy note and never parses prose. A canonical program it touches is pre-flighted through conductor_fence.require_conductor_hold before any write (direct Python callers included), the calling Conductor's session is forwarded into every mutator for the inside-transaction tenure re-check, and a ConductorRetiredError is re-raised out of edit() so the CLI answers exit 5 with zero writes instead of a warned non-write.,
 # ]
 async def edit(wf, program, changes=None, *, page=QUEUE_PAGE, key="allocator_queue", remove=False,
                before=None, after=None, raw_entry=None, out=print, stamp_hold=True, resume_only=False):
@@ -300,12 +365,19 @@ async def edit(wf, program, changes=None, *, page=QUEUE_PAGE, key="allocator_que
     try:
         store, writer, room = _open_alloc()
         now = time.time()
+        conductor_sid = _calling_conductor_session(room)
         if key == "spikes":
-            changed = _edit_spikes(writer, room, program, changes, remove=remove, now=now)
+            changed = _edit_spikes(writer, room, program, changes, remove=remove, now=now,
+                                   caller_conductor_session=conductor_sid)
         else:
             changed = _edit_queue(writer, room, program, changes, remove=remove, before=before, after=after,
-                                  stamp_hold=stamp_hold, resume_only=resume_only, now=now)
+                                  stamp_hold=stamp_hold, resume_only=resume_only, now=now,
+                                  caller_conductor_session=conductor_sid)
+    except SystemExit:
+        raise   # a refused Conductor fence keeps its own exit code and is never read as a warned write
     except Exception as error:  # noqa: BLE001 - a refused write warns; a lifecycle caller is never blocked
+        if type(error).__name__ == "ConductorRetiredError":
+            raise   # an inside-transaction handoff refusal must reach main() as exit 5, never a warning
         warn(f"{program}: {error}; continuing")
         return False
     finally:
@@ -707,7 +779,7 @@ async def run(args):
 #   id=oc-allocator-queue@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Run the allocator overlay verbs through oc.sh: read-only show (one line per program by default, the committed row YAML for one named program, the page YAML for --verbose) and check never open a writer, and every mutation commits engine.sqlite3 first and then publishes the one-way queue mirror. A Conductor that no longer holds a program the verb names is refused with exit 5 before any store or client opens and writes nothing; reads never ask. Prose flags (words, care, note, why) also take a --X-file PATH, or - for stdin, read literally. Failures warn and never block a lifecycle caller.,
+#   comment=Run the allocator overlay verbs through oc.sh: read-only show (one line per program by default, the committed row YAML for one named program, the page YAML for --verbose) and check never open a writer, and every mutation commits engine.sqlite3 first and then publishes the one-way queue mirror. A Conductor that no longer holds a program the verb names is refused with exit 5 before any store or client opens and writes nothing; reads never ask. An inside-transaction handoff refusal is re-raised rather than warned, so it reaches here as exit 5 too. Prose flags (words, care, note, why) also take a --X-file PATH, or - for stdin, read literally. Every other failure warns and never blocks a lifecycle caller.,
 # ]
 def main(argv=None):
     args = parser().parse_args(argv)

@@ -150,6 +150,9 @@ def parser():
             p.add_argument("--slot", type=int)
             p.add_argument("--kind")
             p.add_argument("--message-file", dest="message_file")
+            p.add_argument("--wait-until", dest="wait_until")
+            p.add_argument("--wait-reason", dest="wait_reason")
+            p.add_argument("--wait-account", dest="wait_account")
             p.add_argument("--outcome", choices=("confirmed", "never-started", "not-switched"))
             p.add_argument("--root")
             p.add_argument("--override-uncertainty", dest="override_uncertainty", action="store_true",
@@ -684,6 +687,127 @@ def _alloc_table(store, table) -> bool:
     return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)))
 
 
+def _conductor_session(room):
+    """The calling Conductor's session when this process is one, else None (Dan, Manager, worker, helper)."""
+    try:
+        sid = calling_session()
+    except Exception:  # noqa: BLE001 — an unreadable environment names no session
+        sid = None
+    if not sid:
+        return None
+    try:
+        answer = room.me(index_only=True)
+        data = (answer or {}).get("data") if isinstance(answer, dict) else None
+        if isinstance(data, dict):
+            if data.get("role") in ("primary", "inbox", "manager", "allocator"):
+                return None   # a standing Manager/Allocator role is never fenced as a Conductor
+            if {data.get("role"), data.get("lifetime_class"), data.get("kind")} & {"conductor", "conductor_fork"}:
+                return str(data.get("session") or sid)
+    except Exception:  # noqa: BLE001 — an unindexed session falls through to the tables
+        pass
+    return _conductor_session_from_tables(room.store, sid)
+
+
+def _conductor_session_from_tables(store, sid):
+    """The tables' own answer for a session the index does not carry; a standing role is never fenced."""
+    try:
+        if _alloc_table(store, "seats_tenures"):
+            columns = {row["name"] for row in store.read("PRAGMA table_info(seats_tenures)")}
+            if store.read("SELECT 1 FROM seats_tenures WHERE session=? AND ended_at IS NULL "
+                          "AND role IN ('primary','inbox','allocator') LIMIT 1", (sid,)):
+                return None
+            if "scope" in columns:
+                if store.read("SELECT 1 FROM seats_tenures WHERE role='conductor' AND session=? LIMIT 1", (sid,)):
+                    return sid
+            elif store.read("SELECT 1 FROM seats_tenures WHERE role LIKE '[ap:%' AND session=? LIMIT 1", (sid,)):
+                return sid
+        if _alloc_table(store, "meta_programs") and store.read(
+                "SELECT 1 FROM meta_programs WHERE conductor=? LIMIT 1", (sid,)):
+            return sid
+        if _alloc_table(store, "meta_tenures") and store.read(
+                "SELECT 1 FROM meta_tenures WHERE session=? LIMIT 1", (sid,)):
+            return sid
+    except Exception:  # noqa: BLE001 — an unreadable table names no Conductor
+        return None
+    return None
+
+
+def _preflight_conductor(programs):
+    """Refuse a retired Conductor before any store opens: one hold check per canonical program a write targets."""
+    from conductor_fence import require_conductor_hold
+    from engine.alloc import canonical_program
+    seen = []
+    for value in programs or ():
+        if value is None:
+            continue
+        try:
+            handle = canonical_program(value)
+        except (TypeError, ValueError):
+            continue   # an unrooted queue:<digest> key names no program authority
+        if handle not in seen:
+            seen.append(handle)
+    for handle in seen:
+        require_conductor_hold(handle)
+
+
+def _hold_target(store, entity):
+    """(hold_id, program) for one active hold named by its own id, a program handle or an unrooted queue key."""
+    text = str(entity or "").strip()
+    if text.startswith("hold:"):
+        return text, None
+    try:
+        from engine.alloc import canonical_program
+        key = canonical_program(text)
+    except (TypeError, ValueError):
+        key = None
+    if _alloc_table(store, "alloc_holds"):
+        found = store.read("SELECT hold_id, program FROM alloc_holds WHERE state='active' AND "
+                           "(hold_id=? OR program=? OR queue_key=?)", (text, key, key or text))
+        if found:
+            return found[0]["hold_id"], found[0]["program"]
+    return text, key
+
+
+def _spike_programs(store, spike_id):
+    """The programs one spike explicitly covers; a missing table or row covers none."""
+    if not spike_id or not _alloc_table(store, "alloc_spike_programs"):
+        return []
+    return [row["program"] for row in store.read(
+        "SELECT program FROM alloc_spike_programs WHERE spike_id=?", (spike_id,))]
+
+
+def _push_mirrors(store, kinds):
+    """Publish one or both one-way mirrors from a fresh reader; a failure is said, never a rollback."""
+    import asyncio
+    from engine.alloc import render as alloc_render
+    from engine.store import Store
+    from oc_common import WorkflowyHTTP
+
+    async def push(mirror_store):
+        pushed = {}
+        try:
+            async with WorkflowyHTTP() as wf:
+                for kind in kinds:
+                    sync = (alloc_render.sync_queue_mirror if kind == "queue"
+                            else alloc_render.sync_ladders_mirror)
+                    try:
+                        pushed[kind] = await sync(mirror_store, wf)
+                    except Exception as error:  # noqa: BLE001 — a mirror failure never rolls the commit back
+                        pushed[kind] = {"mirror_synced": False,
+                                        "handle": alloc_render.MIRROR_HANDLES[kind],
+                                        "error": f"{type(error).__name__}: {error}"}
+        except Exception as error:  # noqa: BLE001 — the client itself could not open
+            for kind in kinds:
+                pushed.setdefault(kind, {"mirror_synced": False,
+                                         "handle": alloc_render.MIRROR_HANDLES[kind],
+                                         "error": f"{type(error).__name__}: {error}"})
+        return pushed
+
+    with (Store.reader(store.path) if getattr(store, "path", None) is not None
+          else nullcontext(store)) as mirror_store:
+        return asyncio.run(push(mirror_store))
+
+
 def _when(value):
     """One UTC instant from a CLI flag: epoch seconds or an ISO-8601 string."""
     if value is None:
@@ -739,7 +863,7 @@ def _queue_fields(args):
     if args.get("audit_final"):
         fields["audit_final"] = 1
     if args.get("start_cmd"):
-        fields["start_cmd_json"] = json.dumps(list(args["start_cmd"]), ensure_ascii=False)
+        fields["start_cmd_json"] = list(args["start_cmd"])
     return fields
 
 
@@ -781,10 +905,13 @@ def _allocator_sub(room, args, target):
             if action == "get" and not answer.get("items"):
                 raise ValueError(f"no queue entry for {entity}")
             return answer
-        from engine.alloc import Allocator, canonical_program
+        from engine.alloc import Allocator, UNSET, canonical_program
         if not entity:
             raise ValueError(f"allocator queue {action} needs a program")
         key = canonical_program(entity)
+        expect_ver = UNSET if args.get("expect_version") is None else args["expect_version"]
+        _preflight_conductor([key])
+        conductor_sid = _conductor_session(room)
         with _alloc_store(room) as store:
             if action == "set":
                 fields = _queue_fields(args)
@@ -792,12 +919,15 @@ def _allocator_sub(room, args, target):
                                     (key, key)) if _alloc_table(store, "alloc_queue") else [])
                 if found:
                     Allocator(store).set_queue_entry(queue_key=found[0]["queue_key"],
-                                                     expected_version=args.get("expect_version"), **fields)
+                                                     expected_version=expect_ver,
+                                                     caller_conductor_session=conductor_sid, **fields)
                 else:
-                    Allocator(store).create_queue_entry(queue_key=key, program=key, **fields)
+                    Allocator(store).create_queue_entry(queue_key=key, program=key,
+                                                        caller_conductor_session=conductor_sid, **fields)
                 return room.allocator_queue(program=key)
             if action == "remove":
-                Allocator(store).remove_queue_entry(queue_key=key, expected_version=args.get("expect_version"))
+                Allocator(store).remove_queue_entry(queue_key=key, expected_version=expect_ver,
+                                                    caller_conductor_session=conductor_sid)
                 return room.allocator_queue(program=key)
         raise ValueError("expected allocator queue list|get|set|remove")
     if target == "holds":
@@ -809,70 +939,76 @@ def _allocator_sub(room, args, target):
                                           "hold": (answer.get("items") or [None])[0]},
                                     coverage={"allocator": "ok"})
             return answer
-        from engine.alloc import Allocator, canonical_program
+        from engine.alloc import Allocator, UNSET, canonical_program
         if action == "set":
             if not entity:
                 raise ValueError("allocator holds set needs a program")
             key = canonical_program(entity)
             kind, owner, release_at, blockers = _release_fields(args)
             queue_key = key
+            _preflight_conductor([key])
+            conductor_sid = _conductor_session(room)
             with _alloc_store(room) as store:
                 found = (store.read("SELECT queue_key FROM alloc_queue WHERE queue_key=? OR program=?",
                                     (key, key)) if _alloc_table(store, "alloc_queue") else [])
                 if found:
                     queue_key = found[0]["queue_key"]
                 Allocator(store).create_hold(
-                    hold_id=f"hold:{key}", queue_key=queue_key, program=key, owner_kind=owner,
-                    held_at=_when(args.get("held_at")) or time.time(), release_kind=kind, release_at=release_at,
-                    reason_text=str(args.get("hold") or args.get("reason") or ""), blockers=blockers,
-                    updated_by=calling_session() or "operator")
+                    hold_id=f"hold:{key}:{uuid.uuid4().hex[:12]}", queue_key=queue_key, program=key,
+                    owner_kind=owner, held_at=_when(args.get("held_at")) or time.time(), release_kind=kind,
+                    release_at=release_at, reason_text=str(args.get("hold") or args.get("reason") or ""),
+                    blockers=blockers, updated_by=calling_session() or "operator",
+                    caller_conductor_session=conductor_sid)
             return room.allocator_holds(program=key)
         if action == "lift":
             if not entity:
                 raise ValueError("allocator holds lift needs a hold id or a program")
+            hold_id, target_program = _hold_target(room.store, entity)
+            _preflight_conductor([target_program])
+            conductor_sid = _conductor_session(room)
+            expect_ver = UNSET if args.get("expect_version") is None else args["expect_version"]
             with _alloc_store(room) as store:
-                hold_id = entity
-                if not entity.startswith("hold:"):
-                    try:
-                        key = canonical_program(entity)
-                    except ValueError:
-                        key = None
-                    found = (store.read("SELECT hold_id FROM alloc_holds WHERE state='active' AND "
-                                        "(hold_id=? OR program=? OR queue_key=?)", (entity, key, key))
-                             if key and _alloc_table(store, "alloc_holds") else [])
-                    if found:
-                        hold_id = found[0]["hold_id"]
                 return room._answer(data=Allocator(store).lift_hold(
-                    hold_id=hold_id, reason=str(args.get("reason") or ""),
-                    expected_version=args.get("expect_version")), coverage={"allocator": "ok"})
+                    hold_id=hold_id, reason=str(args.get("reason") or ""), expected_version=expect_ver,
+                    caller_conductor_session=conductor_sid), coverage={"allocator": "ok"})
         raise ValueError("expected allocator holds list|set|lift|check")
     if target == "spikes":
         if action in (None, "list", "get"):
             return room.allocator_spikes(active_only=not bool(args.get("all")),
                                          family=(entity or None))
-        from engine.alloc import Allocator, canonical_program
-        with _alloc_store(room) as store:
-            if action == "set":
-                starts = _when(args.get("starts_at"))
-                release_by = _when(args.get("release_by"))
-                if starts is None or release_by is None:
-                    raise ValueError("spike set needs --from and --release-by")
+        from engine.alloc import Allocator, UNSET
+        expect_ver = UNSET if args.get("expect_version") is None else args["expect_version"]
+        if action == "set":
+            starts = _when(args.get("starts_at"))
+            release_by = _when(args.get("release_by"))
+            if starts is None or release_by is None:
+                raise ValueError("spike set needs --from and --release-by")
+            programs = list(args.get("for_programs") or ())
+            _preflight_conductor(programs)
+            conductor_sid = _conductor_session(room)
+            with _alloc_store(room) as store:
                 label = str(args.get("label") or args.get("why") or entity or f"spike-{int(starts)}")
                 Allocator(store).create_spike(
                     spike_id=entity or f"spike:{label}:{int(starts)}", label=label, starts_at=starts,
                     release_by=release_by, pace=float(args.get("pace") or 1.0),
-                    note=str(args.get("why") or ""), programs=args.get("for_programs") or (),
-                    families=args.get("families") or (), updated_by=calling_session() or "operator")
-                return room.allocator_spikes()
-            if not entity:
-                raise ValueError(f"allocator spikes {action} needs a spike id")
-            if action == "mark-started":
-                return room._answer(data=Allocator(store).mark_spike_started(spike_id=entity),
-                                    coverage={"allocator": "ok"})
-            if action == "expire":
+                    note=str(args.get("why") or ""), programs=programs,
+                    families=args.get("families") or (), updated_by=calling_session() or "operator",
+                    caller_conductor_session=conductor_sid)
+            return room.allocator_spikes()
+        if not entity:
+            raise ValueError(f"allocator spikes {action} needs a spike id")
+        if action == "mark-started":
+            with _alloc_store(room) as store:
+                return room._answer(data=Allocator(store).mark_spike_started(
+                    spike_id=entity, expected_version=expect_ver), coverage={"allocator": "ok"})
+        if action == "expire":
+            _preflight_conductor(_spike_programs(room.store, entity))
+            conductor_sid = _conductor_session(room)
+            with _alloc_store(room) as store:
                 return room._answer(data=Allocator(store).set_spike(
                     spike_id=entity, state="expired", cancelled_at=time.time(),
-                    cancelled_by=calling_session() or "operator"), coverage={"allocator": "ok"})
+                    cancelled_by=calling_session() or "operator", expected_version=expect_ver,
+                    caller_conductor_session=conductor_sid), coverage={"allocator": "ok"})
         raise ValueError("expected allocator spikes list|set|mark-started|expire")
     if target == "ladders":
         if action in (None, "list", "get"):
@@ -882,30 +1018,48 @@ def _allocator_sub(room, args, target):
             overlay = scope.split(":", 1)[1] if scope.startswith("crunch_overlay:") else None
             program = entity or (scope.split(":", 1)[1] if scope.startswith("program:") else None)
             return room.allocator_ladders(program=program, overlay_scope=overlay, resolved=True)
-        from engine.alloc import Allocator, canonical_program
+        from engine.alloc import Allocator, UNSET, canonical_program
         scope_kind, scope_key = _ladder_scope(args.get("scope"))
         name = args.get("ladder") or entity
+        expect_ver = UNSET if args.get("expect_version") is None else args["expect_version"]
+        has_rungs = any(args.get(k) for k in ("preferred", "acceptable", "last_resort", "company_facing"))
+        if scope_kind == "program":
+            _preflight_conductor([scope_key])
+        conductor_sid = _conductor_session(room) if scope_kind == "program" else None
         with _alloc_store(room) as store:
             if action == "set":
                 if not name:
                     raise ValueError("allocator ladders set needs a ladder name")
                 ladder_id = f"{scope_kind}:{scope_key}:{name}"
-                roles = [role for role in args.get("roles") or []]
                 found = (store.read("SELECT ladder_id FROM alloc_ladders WHERE ladder_id=?", (ladder_id,))
                          if _alloc_table(store, "alloc_ladders") else [])
                 allocator = Allocator(store)
                 if found:
-                    allocator.set_ladder(ladder_id=ladder_id, roles_json=roles,
-                                         enabled=0 if args.get("disable") else 1,
-                                         no_chinese=1 if args.get("no_chinese") else 0,
-                                         expected_version=args.get("expect_version"))
+                    header_fields = {}
+                    if args.get("roles"):
+                        header_fields["roles_json"] = list(args["roles"])
+                    if "disable" in args:
+                        header_fields["enabled"] = 0
+                    if "no_chinese" in args:
+                        header_fields["no_chinese"] = 1
+                    if header_fields or not has_rungs:
+                        allocator.set_ladder(ladder_id=ladder_id, expected_version=expect_ver,
+                                             updated_by=calling_session() or "operator",
+                                             caller_conductor_session=conductor_sid, **header_fields)
+                    if has_rungs:
+                        allocator.set_ladder_rungs(
+                            ladder_id=ladder_id, rungs=_ladder_rungs(ladder_id, args),
+                            expected_version=UNSET if header_fields else expect_ver,
+                            updated_by=calling_session() or "operator",
+                            caller_conductor_session=conductor_sid)
                 else:
                     allocator.create_ladder(ladder_id=ladder_id, scope_kind=scope_kind, scope_key=scope_key,
-                                            ladder_name=name, roles_json=roles,
+                                            ladder_name=name, roles_json=list(args.get("roles") or []),
                                             enabled=0 if args.get("disable") else 1,
                                             no_chinese=1 if args.get("no_chinese") else 0,
-                                            updated_by=calling_session() or "operator")
-                allocator.set_ladder_rungs(ladder_id=ladder_id, rungs=_ladder_rungs(ladder_id, args))
+                                            rungs=_ladder_rungs(ladder_id, args) if has_rungs else (),
+                                            updated_by=calling_session() or "operator",
+                                            caller_conductor_session=conductor_sid)
                 return room.allocator_ladders(program=canonical_program(scope_key)
                                               if scope_kind == "program" else None)
             if action == "remove":
@@ -914,11 +1068,14 @@ def _allocator_sub(room, args, target):
                     found = store.read("SELECT ladder_id FROM alloc_ladders WHERE scope_kind=? AND scope_key=?",
                                        (scope_kind, scope_key)) if _alloc_table(store, "alloc_ladders") else []
                     for row in found:
-                        allocator.remove_ladder(ladder_id=row["ladder_id"])
+                        allocator.remove_ladder(ladder_id=row["ladder_id"], expected_version=UNSET,
+                                                caller_conductor_session=conductor_sid)
                     return room._answer(data={"removed": len(found)}, coverage={"allocator": "ok"})
                 if not name:
                     raise ValueError("allocator ladders remove needs a ladder name or --all")
-                removed = allocator.remove_ladder(ladder_id=f"{scope_kind}:{scope_key}:{name}")
+                removed = allocator.remove_ladder(ladder_id=f"{scope_kind}:{scope_key}:{name}",
+                                                  expected_version=expect_ver,
+                                                  caller_conductor_session=conductor_sid)
                 return room._answer(data={"removed": removed}, coverage={"allocator": "ok"})
         raise ValueError("expected allocator ladders list|get|set|remove|resolve")
     if target == "directive":
@@ -930,10 +1087,11 @@ def _allocator_sub(room, args, target):
             answer = room.allocator_directives(look_id=args.get("look_id"), limit=100)
             found = [row for row in answer.get("items") or () if row.get("directive_id") == entity]
             return room._answer(items=found, data={"count": len(found)}, coverage={"allocator": "ok"})
-        from engine.alloc import Allocator, DirectiveRecord, canonical_program
+        from engine.alloc import Allocator, DirectiveRecord, DirectiveSeat, canonical_program
         from engine.alloc import render as alloc_render
         if not entity:
             raise ValueError(f"allocator directive {action} needs a program or a directive id")
+        conductor_sid = _conductor_session(room)
         with _alloc_store(room) as store:
             if action == "commit":
                 key = canonical_program(entity)
@@ -941,17 +1099,44 @@ def _allocator_sub(room, args, target):
                 if verb not in ("run", "pause", "halt", "stop"):
                     raise ValueError("directive commit needs --verb run|pause|halt|stop")
                 lines = args.get("lines")
-                record = DirectiveRecord(program=key, verb=verb, why=str(args.get("why") or ""),
-                                         has_lines=1 if lines is not None else 0,
-                                         lines=lines if lines is not None else None,
-                                         created_by=calling_session() or "operator", created_at=time.time())
+                closed = tuple(str(family).strip() for family in (args.get("close") or [])
+                               if str(family).strip())
+                audit_level = args.get("audit_level")
+                if audit_level is not None and audit_level not in ("thorough", "standard", "light"):
+                    raise ValueError(f"invalid --audit-level: {audit_level!r}")
+                wait_until = _when(args.get("wait_until")) if args.get("wait_until") is not None else None
+                wait_reason = str(args.get("wait_reason") or "")
+                wait_account = str(args.get("wait_account") or "")
+                has_wait = 1 if (wait_until is not None or wait_reason or wait_account) else 0
+                seat_rows, role_seats_map = [], {}
+                for value in args.get("seat") or []:
+                    role, sep, agent = str(value).partition("=")
+                    role, agent = role.strip(), agent.strip()
+                    if not sep or not role or not agent:
+                        raise ValueError("--seat expects ROLE=AGENT")
+                    rank = sum(1 for row in seat_rows if row.role_or_ladder == role)
+                    seat_rows.append(DirectiveSeat(role_or_ladder=role, rank_order=rank, agent=agent,
+                                                   account="", slot_count=1))
+                    role_seats_map.setdefault(role, agent)
+                record = DirectiveRecord(
+                    program=key, verb=verb, why=str(args.get("why") or ""),
+                    has_lines=1 if lines is not None else 0,
+                    lines=lines if lines is not None else None,
+                    has_seats=1 if seat_rows else 0,
+                    has_closed_families=1 if closed else 0, closed_families=closed,
+                    has_audit_level=1 if audit_level is not None else 0, audit_level=audit_level,
+                    has_wait=has_wait, wait_until=wait_until, wait_reason=wait_reason,
+                    wait_account=wait_account,
+                    created_by=calling_session() or "operator", created_at=time.time())
                 body = (_read_text_arg(args["message_file"]) if args.get("message_file")
-                        else alloc_render.compose_steer(record))
+                        else alloc_render.compose_steer(record, seats=seat_rows))
                 policy, directive, actuation, message = Allocator(store).commit_directive_and_notify(
-                    program=key, directive=record, look_id=args.get("look_id"),
+                    program=key, directive=record, seats=tuple(seat_rows), look_id=args.get("look_id"),
                     slot=int(args.get("slot") or 0), message_body=body,
                     message_key=f"allocator-cli:{key}:{uuid.uuid4()}",
-                    updated_by=calling_session() or "operator")
+                    set_seats=role_seats_map or None,
+                    updated_by=calling_session() or "operator",
+                    caller_conductor_session=conductor_sid)
                 return room._answer(data={"policy": policy, "directive": directive,
                                           "actuation": actuation,
                                           "message": _mail_summary(message, now=float(room.clock()))
@@ -977,7 +1162,7 @@ def _allocator_sub(room, args, target):
             if not args.get("reason"):
                 raise ValueError("actuation resolve needs --reason")
             caller_sid, caller_role = _caller_identity(room)
-            if caller_sid and caller_role not in (None, "manager", "dan"):
+            if caller_sid and caller_role not in ("manager", "dan"):
                 raise UnauthorizedAction("actuation resolve is gated to dan or the manager on duty")
             with _alloc_store(room) as store:
                 return room._answer(data=Allocator(store).resolve_external_actuation(
@@ -1004,49 +1189,47 @@ def _allocator_sub(room, args, target):
                                   "artifacts": artifacts.get("items") or []},
                             coverage={"allocator": "ok"})
     if target == "import-w6":
-        from engine.alloc.migrate import check_cutover_drain, import_w6
+        from engine.alloc.migrate import check_cutover_drain, import_w6, resolve_live_inputs
         if args.get("crunch_file") is not None and args.get("crunch_git_rev") is not None:
             raise ValueError("pass at most one of --crunch-file or --crunch-git-rev")
         if not args.get("allow_offline_test"):
             blocking = check_cutover_drain()
             if blocking:
                 raise CoverageError("; ".join(blocking))
+        resolved = resolve_live_inputs(
+            queue_file=args.get("queue_file"), ladders_file=args.get("ladders_file"),
+            state_dir=args.get("state_dir"), allow_offline_test=bool(args.get("allow_offline_test")))
         with _alloc_store(room) as store:
-            report = import_w6(store, queue_note=args.get("queue_file"), ladders_note=args.get("ladders_file"),
+            report = import_w6(store, queue_note=resolved["queue_note"],
+                               ladders_note=resolved["ladders_note"],
                                crunch_path=args.get("crunch_file"), crunch_git_rev=args.get("crunch_git_rev"),
                                no_crunch_overlay=bool(args.get("no_crunch_overlay")),
-                               state_dir=args.get("state_dir"), dry_run=not bool(args.get("apply")))
+                               state_dir=resolved["state_dir"], dry_run=not bool(args.get("apply")))
         if report["errors"]:
             return room._answer(data=report, coverage={"allocator": "unknown"},
                                 error=("unknown_coverage", "; ".join(report["errors"])))
-        return room._answer(data=report)
+        if bool(args.get("apply")) and resolved["used_live_workflowy"]:
+            report["mirrors"] = _push_mirrors(room.store, ("queue", "ladders"))
+        return room._answer(data=report, coverage={"allocator": "ok"})
     if target == "export-mirrors":
         from engine.alloc import render as alloc_render
         pages = args.get("page") or "both"
-        with room.store.read_snapshot():
-            texts = {}
-            if pages in ("queue", "both"):
-                texts["queue"] = alloc_render.render_queue_mirror(alloc_render._queue_snapshot(room.store))
-            if pages in ("ladders", "both"):
-                texts["ladders"] = alloc_render.render_ladders_mirror(alloc_render._ladders_snapshot(room.store))
+        wanted = ["queue", "ladders"] if pages == "both" else [pages]
         if args.get("dry_run"):
-            return room._answer(data={"pages": list(texts), "texts": texts}, coverage={"allocator": "ok"})
-        import asyncio
-        from oc_common import WorkflowyHTTP
-
-        async def push():
-            pushed = {}
-            async with WorkflowyHTTP() as wf:
-                for kind, text in texts.items():
-                    try:
-                        await alloc_render._push_note(wf, alloc_render.MIRROR_HANDLES[kind], text)
-                        pushed[kind] = True
-                    except Exception as error:  # noqa: BLE001 — a mirror failure is said, never rolled back
-                        pushed[kind] = f"{type(error).__name__}: {error}"
-            return pushed
-
-        return room._answer(data={"pages": list(texts), "pushed": asyncio.run(push())},
-                            coverage={"allocator": "ok"})
+            with room.store.read_snapshot():
+                room._allocator_extended()
+                texts = {}
+                if "queue" in wanted:
+                    texts["queue"] = alloc_render.render_queue_mirror(
+                        alloc_render._queue_snapshot(room.store))
+                if "ladders" in wanted:
+                    texts["ladders"] = alloc_render.render_ladders_mirror(
+                        alloc_render._ladders_snapshot(room.store))
+            return room._answer(data={"pages": wanted, "texts": texts}, coverage={"allocator": "ok"})
+        with room.store.read_snapshot():
+            room._allocator_extended()
+        pushed = _push_mirrors(room.store, wanted)
+        return room._answer(data={"pages": wanted, "pushed": pushed}, coverage={"allocator": "ok"})
     if target == "reclaim-artifacts":
         from engine.alloc import Allocator
         with _alloc_store(room) as store:
@@ -1593,7 +1776,7 @@ def _allocator_write(args) -> bool:
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions (mark, note and view reads included), mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve) and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), plus explicit allocator set/import, the full allocator subcommand surface (queue, holds, spikes, ladders, directive, actuation, report, price-run, replay, import-w6, export-mirrors, reclaim-artifacts) and close/hold/release-hold commands and explicit mark/note/view writes, with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. The narrow W2-C cutover commands (mail-census, mail-import-cutover dry-run by default with --apply the only writable path, mail-cutover-status) reach engine.msg.cutover through its module attributes, print a compact 3-8 line summary (full payload with --out/--json) and exit 4 on cutover_blocked, with --apply refused without a named --target-commit. Allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
+#   comment=Route read-only Room questions (mark, note and view reads included), mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve) and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), plus explicit allocator set/import, the full allocator subcommand surface (queue, holds, spikes, ladders, directive, actuation, report, price-run, replay, import-w6, export-mirrors, reclaim-artifacts) and close/hold/release-hold commands and explicit mark/note/view writes, with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Every program-targeting allocator mutator pre-flights conductor_fence.require_conductor_hold for its canonical programs before any store opens and forwards the calling Conductor session for the inside-transaction re-check; a refused fence returns exit 5 with zero writes. import-w6 resolves omitted flags from live Workflowy pages and the default state directory (explicit files stay hermetic), fails closed on an unreadable live page, and on --apply with live pages publishes the two post-cutover one-way mirrors after commit, reporting each outcome without ever rolling SQLite back; export-mirrors admits an imported store, renders both pages for --dry-run, and otherwise pushes them through sync_queue_mirror/sync_ladders_mirror under their per-page flock outside every transaction. The narrow W2-C cutover commands (mail-census, mail-import-cutover dry-run by default with --apply the only writable path, mail-cutover-status) reach engine.msg.cutover through its module attributes, print a compact 3-8 line summary (full payload with --out/--json) and exit 4 on cutover_blocked, with --apply refused without a named --target-commit. Allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, a pending mark migration exits 75, and a fence SystemExit keeps its own exit code.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""
@@ -1607,6 +1790,8 @@ def main(argv=None):
             verb == "allocator" and _allocator_write(args))
         room = Room.open_commands() if writable else Room.open()
         answer = dispatch(room, args)
+    except SystemExit as exc:   # conductor_fence's require_conductor_hold refuses with SystemExit(5)
+        return int(exc.code) if isinstance(exc.code, int) else 1
     except MarkMigrationPendingError as error:
         answer = _failure("mark_migration_pending", str(error))
     except MarkConflictError as error:
