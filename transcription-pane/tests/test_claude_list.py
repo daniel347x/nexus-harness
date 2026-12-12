@@ -19,7 +19,7 @@ from claude_headless import card_writer
 from claude_headless.catalog.rules import in_window, program_of
 from oc_history_settings import load
 from universe import UniverseEvidence
-from test_claude_live import _NoMarks
+from types import SimpleNamespace
 
 
 NOW = 1_800_000_000.0
@@ -109,7 +109,8 @@ def setup(tmp_path):
         host = Host(rows or [row(1, manager=True), row(2)])
         clock = [NOW]
         settings = replace(load(), library_dir=str(tmp_path / 'library'), lock_dir=str(tmp_path / 'locks'))
-        universe = UniverseEvidence(settings=settings, pins=_NoMarks(), showcase=_NoMarks(), ledger=lambda: {})
+        universe = UniverseEvidence(settings=settings, pins=SimpleNamespace(all=lambda: {}),
+                                    showcase=SimpleNamespace(all=lambda: {}), ledger=lambda: {})
         facade = ClaudeFacade(ClaudeReader([]), host, universe_state=universe, clock=lambda: clock[0])
         store = facade.claude_list
         store.autostart = False

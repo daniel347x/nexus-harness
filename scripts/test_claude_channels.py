@@ -504,7 +504,7 @@ def test_pidfd_reaps_a_fast_own_child_and_terminate_needs_a_real_witness(tmp_pat
     asyncio.run(scenario())
 
 
-def test_shutdown_bounds_and_names_a_stuck_writer_without_native_action(tmp_path, monkeypatch):
+def test_shutdown_bounds_a_stuck_writer_without_native_action(tmp_path, monkeypatch):
     import claude_headless.host as module
     class Exited(BaseException):
         pass
@@ -513,15 +513,15 @@ def test_shutdown_bounds_and_names_a_stuck_writer_without_native_action(tmp_path
         raise Exited()
     async def scenario():
         host = Host(tmp_path / 'state', tmp_path / 'host.sock', builder, auth)
-        notes = []
         host.sessions['stuck'] = SimpleNamespace(writer_busy=True, writes=asyncio.Queue(),
-            process=SimpleNamespace(returncode=None, stdin=None), event=lambda *args: notes.append(args))
+            process=SimpleNamespace(returncode=None, stdin=None))
         monkeypatch.setattr(module, 'HOST_DRAIN_SECONDS', .01)
         monkeypatch.setattr(module.os, '_exit', exit_)
         try:
             with pytest.raises(Exited):
                 await host.drain_and_exit()
-            assert notes[0][0] == 'host_write_drain_cut' and notes[0][1]['writer_busy']
+            assert host.sessions['stuck'].writer_busy
+            assert host.sessions['stuck'].process.returncode is None
             host.stopping = True
             with pytest.raises(RuntimeError, match='stopping'):
                 await host.dispatch({'method': 'launch', 'params': {}})

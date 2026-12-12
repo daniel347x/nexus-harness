@@ -418,6 +418,14 @@ def test_the_morning_after_follow_up_cancel_and_resolve_all_work(tmp_path, monke
     lh = LoginHost(tmp_path)
     try:
         host = oc_backend.connect(lh.host.socket_path)
+        from claude_headless.reader import decorate_writer
+        native_call = host.client.call
+
+        def fixture_reader(method, **params):
+            """An in-process fixture has no Reader front; use that front's actual CorePage decoration."""
+            result = native_call(method, **params)
+            return decorate_writer(lh.host.core_page, {'method': method, 'params': params}, result)
+        monkeypatch.setattr(host.client, 'call', fixture_reader)
         from engine.meta import Meta
         from engine.meta.feeds import HostClaude, MemoryHistory, MemoryRecords
         from engine.room import Room

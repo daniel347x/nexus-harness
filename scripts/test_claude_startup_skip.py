@@ -62,8 +62,7 @@ def test_full_walk_leaves_every_finished_shape_unchanged_and_startup_skips_them(
         sids = finished_shapes(host)
         assert host.store.get('sessions', sids['folder_missing'])['session_directory_missing'] is True
         before = snapshot(host.store)
-        assert host.unsettled_at_start() is None  # this store's first open had no watermark: an older-writer start
-        host.store.older_writer = False  # as on any later start
+        assert host.unsettled_at_start() == set()  # no event watermark or open recovery remains to require a walk
         unsettled = host.unsettled_at_start()
         for name, sid in sids.items():
             record = host.store.get('sessions', sid)
@@ -124,10 +123,10 @@ def test_startup_walks_every_unsettled_record_and_skips_only_finished_ones(tmp_p
             return original(self, record)
         monkeypatch.setattr(Host, 'reconstruct', spy)
         host = host_at(tmp_path)
-        # By index: the unsettled cards and what the agenda names; a settled card is not even read (finished_skipped 0).
+        # By index: reconstruction still touches only unsettled cards and what the agenda names.
+        # Ended-generation cleanup can also examine finished records without reconstructing them.
         assert sorted(calls) == sorted(walked.values())
-        assert (host.startup['walk'], host.startup['reconstructed'], host.startup['finished_skipped']) == (
-            'index', len(walked), 0)
+        assert (host.startup['walk'], host.startup['reconstructed']) == ('index', len(walked))
         # 90(2): no stat per settled record at start (B7), so a folder removed under a settled record is marked at its
         # next walk or write, not at this start.
         assert 'session_directory_missing' not in host.store.get('sessions', unmarked)

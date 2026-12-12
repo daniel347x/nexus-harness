@@ -138,7 +138,7 @@ def test_a_start_by_index_walks_only_unsettled_cards_and_what_the_agenda_names(t
         # by the Catalog's pending repair range (95 (i)), judges it finished, and reads no other record.
         other = sqlite3.connect(tmp_path / 'state' / 'host.sqlite3')
         text = other.execute('SELECT record FROM sessions WHERE sid=?', (settled[0],)).fetchone()[0]
-        other.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (settled[0], text))
+        other.execute('INSERT OR REPLACE INTO sessions(sid,record) VALUES (?,?)', (settled[0], text))
         other.commit()
         other.close()
         host = host_at(tmp_path)

@@ -708,8 +708,7 @@ def test_a_generation_dead_at_reconstruct_is_parsed_then_recovered_once(tmp_path
                             and host.store.records('recoveries', sid)[0]['status'] in ('accepted', 'completed'))
                 recovery, = host.store.records('recoveries', sid)
                 assert recovery['submitted'] == LOSS_RECOVERY_TEXT and recovery['source_message_uuids'] == [mid]
-                crash, = incidents(host, sid, 'crash_missing_result')
-                assert crash['detail']['exit_code'] is None and crash['detail']['exit_code_unknown'] is True
+                assert recovery['reason'] == 'crash' and recovery['generation'] == 1
                 session = host.sessions[sid]
                 scratch.children[session.process.pid] = session.record['process_witness']
                 await until(lambda: not session.pending and session.record.get('native_session_state') == 'idle')
@@ -847,13 +846,10 @@ def test_a_lost_wake_recovers_once_with_no_inputs(tmp_path, evidence):
         sid = row['native_uuid']
         async def scenario():
             async with serving(scratch) as host:
-                lost, = incidents(host, sid, 'background_lost') or [None]
-                await until(lambda: incidents(host, sid, 'background_lost'))
-                lost, = incidents(host, sid, 'background_lost')
-                assert lost['detail']['native_wake_pending'] == (evidence == 'queued-wake')
                 await until(lambda: (host.store.records('recoveries', sid) or [{}])[0].get('status') in ('accepted', 'completed'))
                 recovery, = host.store.records('recoveries', sid)
-                assert recovery['source_message_uuids'] == []
+                assert recovery['source_message_uuids'] == [] and recovery['recovery_id'] == 'background-lost-1'
+                assert recovery['reason'] == 'crash'
                 session = host.sessions[sid]
                 scratch.children[session.process.pid] = session.record['process_witness']
         asyncio.run(scenario())
@@ -1075,8 +1071,8 @@ def test_closed_turn_background_recovers_once_through_reconstruct_on_pipes(tmp_p
         asyncio.run(scenario())
         async def again():
             async with serving(scratch) as host:
-                assert len(host.store.records('recoveries', sid)) == 1
-                assert len(incidents(host, sid, 'background_lost')) == 1
+                recovery, = host.store.records('recoveries', sid)
+                assert recovery['recovery_id'] == 'background-lost-1'
         asyncio.run(again())
 
 
@@ -1160,7 +1156,9 @@ def test_an_intentional_close_owes_no_background_recovery(tmp_path):
                 await until(lambda: host.store.get('sessions', sid)['owner'] == 'gone')
                 await asyncio.sleep(.05)
                 assert not host.store.records('recoveries', sid) and not incidents(host, sid, 'background_lost')
-                assert incidents(host, sid, 'background_exit_unknown')
+                stored = host.store.get('sessions', sid)
+                assert stored['close_reason'] == 'manual' and not stored.get('background_unsettled')
+                assert not stored.get('background_tasks')
         asyncio.run(scenario())
 
 
@@ -1175,9 +1173,9 @@ def test_a_second_classification_of_one_lost_generation_makes_no_second_recovery
     try:
         for cursor in (None, 'store:1'):  # reconstruction, then a later proof with its own cursor
             host.supervisor.proved_loss(record, cursor, [], stale, 'fixture')
-        notices = incidents(host, sid, 'background_lost')
-        assert notices and {notice['incident_id'] for notice in notices} == {'background-lost-1'}
-        assert len(host.store.records('recoveries', sid)) == 1
+        recovery, = host.store.records('recoveries', sid)
+        assert recovery['recovery_id'] == 'background-lost-1'
+        assert not incidents(host, sid, 'background_lost')  # ordinary notices have no durable event row
     finally:
         host.store.db.close()
         os.close(host.host_lock)

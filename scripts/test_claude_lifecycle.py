@@ -552,6 +552,14 @@ def test_any_claude_code_version_is_collected_when_its_own_readback_proves_the_c
 @pytest.mark.parametrize('version', ['', 'unknown', '2.1'])
 def test_a_readback_without_a_well_formed_version_refuses_that_process_and_says_why(
         tmp_path, monkeypatch, version):
+    from claude_headless import collection
+    observed, original = [], collection.observe_readback
+
+    async def observe(*args, **kwargs):
+        answer = await original(*args, **kwargs)
+        observed.append(answer)
+        return answer
+    monkeypatch.setattr(collection, 'observe_readback', observe)
     monkeypatch.setenv('FIXTURE_CLAUDE_CODE_VERSION', version)
     async def run():
         host, serving, session, clock = await setup(tmp_path)
@@ -560,7 +568,8 @@ def test_a_readback_without_a_well_formed_version_refuses_that_process_and_says_
             for _ in range(2):
                 assert not await collect_session(host, session)
             assert session.process.returncode is None and session.record['state'] == 'ready'
-            assert 'initialize readback missing or malformed' in (session.record.get('collection_refusal') or '')
+            assert observed and all(kind == 'malformed' and 'initialize readback missing or malformed' in reason
+                                    for kind, reason in observed)
         finally:
             await teardown(host, serving)
     asyncio.run(run())

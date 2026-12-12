@@ -342,7 +342,8 @@ def test_repeated_failed_interrupts_stop_after_the_attempt_budget(tmp_path):
                 controls.dispatch_control = original
             assert session.record["quota_halt"]["attempts"] == QUOTA_HALT_INTERRUPT_ATTEMPTS
             failed = incidents(host, "quota_halt_interrupt_failed")
-            assert len(failed) == QUOTA_HALT_INTERRUPT_ATTEMPTS and any(x["escalation"] for x in failed)
+            assert len(failed) == 1 and failed[0]["escalation"]
+            assert failed[0]["detail"]["attempts"] == QUOTA_HALT_INTERRUPT_ATTEMPTS
             assert len(incidents(host, "quota_halt")) == 1
             # Any operator action still works: Dan's own interrupt ends the turn, and the session is halted.
             await host.dispatch({"method": "interrupt", "params": {"execution_id": "cc-" + session.sid,

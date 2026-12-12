@@ -171,7 +171,7 @@ def test_a_reader_frozen_in_its_snapshot_ends_with_the_core(tmp_path, stop):
         (root / 'freeze_armed').write_text('The next read stops inside its read transaction.\n')
         caller = socket.socket(socket.AF_UNIX)  # one Reader verb, left waiting on the query that freezes
         caller.connect(str(sock))
-        caller.sendall(framed({'method': 'replay', 'params': {'limit': 1}}))
+        caller.sendall(framed({'method': 'list', 'params': {'limit': 1, 'paged': True}}))
         frozen = until(lambda: json.loads((root / 'frozen.json').read_text()), timeout=20)
         pid = frozen['pid']
         until(lambda: _state(pid) == 'T', timeout=10)

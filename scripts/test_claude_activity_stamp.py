@@ -141,15 +141,15 @@ def test_a_warm_restart_over_idle_sessions_raises_no_long_silence_and_a_live_tur
                 for session in (quiet, open_turn):
                     await caught_up(host, session)
                 await host.supervisor.tick()
-                assert not incidents(host, quiet.sid, 'long_silence')
-                assert not incidents(host, open_turn.sid, 'long_silence')
+                    assert quiet.record.get('silence_onset') is None
+                    assert open_turn.record.get('silence_onset') is None
                 await asyncio.sleep(2.3)
                 await host.supervisor.tick()
-                assert not incidents(host, quiet.sid, 'long_silence')
-                assert len(incidents(host, open_turn.sid, 'long_silence')) == 1  # its silence is still seen
+                    assert quiet.record.get('silence_onset') is None
+                    assert open_turn.record.get('silence_onset') is not None  # the surviving onset still names it
                 emit(live, line(result_frame(mid)) + line(IDLE))
-                await until(lambda: incidents(host, open_turn.sid, 'silence_recovered'))
-                assert not incidents(host, quiet.sid, 'silence_recovered')
+                    await until(lambda: open_turn.record.get('silence_onset') is None)
+                    assert quiet.record.get('silence_onset') is None
         asyncio.run(scenario())
 
 

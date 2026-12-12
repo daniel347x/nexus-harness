@@ -90,6 +90,12 @@ def test_the_fixture_is_the_one_the_writer_commit_wrote():
 
 def test_a_later_host_takes_over_the_first_hosts_live_generation(tmp_path, monkeypatch):
     root, sid, run, record, child = stage(tmp_path)
+    observed, original_frame = [], host_module.NativeSession.frame
+
+    def frame(session, data, offset, length, **options):
+        observed.append((offset, data))
+        return original_frame(session, data, offset, length, **options)
+    monkeypatch.setattr(host_module.NativeSession, 'frame', frame)
     monkeypatch.setattr(host_module, 'probe_workflowy_invocation',
                         lambda url, bearer: {'protocol': 1, 'instance_id': 'next-daemon'})
     db = sqlite3.connect(root / 'host.sqlite3')
@@ -119,11 +125,12 @@ def test_a_later_host_takes_over_the_first_hosts_live_generation(tmp_path, monke
 
             # A real CLI finishes a frame before it writes another: the readback's answer waits for that.
             (run / 'release').write_bytes(b'')
-            await until(lambda: kinds('adoption_caught_up') and not session.writer_busy
-                        and not session.record.get('pending_native_requests'))
-            whole = [row for row in kinds('native_frame') if row['offset'] == partial]
-            assert len(whole) == 1 and json.loads(whole[0]['detail'])['uuid'] == 'fixture-partial'
-            assert not kinds('malformed_frame') and not session.record.get('protocol_attention')
+            from test_claude_adoption import caught_up
+            await caught_up(host, session)
+            assert not session.record.get('pending_native_requests')
+            whole = [data for offset, data in observed if offset == partial]
+            assert len(whole) == 1 and json.loads(whole[0])['uuid'] == 'fixture-partial'
+            assert not session.record.get('protocol_attention')
 
             # Exactly the cached bytes, the suffix's own decision and one hook-free readback: nothing else, no user input.
             sent = written(run)
@@ -155,7 +162,7 @@ def test_a_later_host_takes_over_the_first_hosts_live_generation(tmp_path, monke
             nexus = answer['response']['response']['updatedInput']['params']['_nexus']
             assert nexus == {'protocol': 1, 'invocation_id': UNRESOLVED_KEY, 'intent': 'recover'}
             assert witness(child.pid) == session.record['process_witness']  # never signalled
-            await until(lambda: host.rows_health()['remaining_sessions'] == 0)  # new journal kinds project cleanly
+            assert channels.stream_end(host.store, sid, GENERATION, 'stdout') == session.process.stdout.checkpoint
         finally:
             host.supervisor_task.cancel()
             session = host.sessions.get(sid)
