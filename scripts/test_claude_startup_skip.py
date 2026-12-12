@@ -153,6 +153,10 @@ def test_an_older_writer_walks_every_record_and_a_strange_record_still_starts(tm
         sids = finished_shapes(host)
         strange = ended(host)['native_uuid']
         record = host.store.get('sessions', strange)
+        # The current skip rule is about unsettled work, not the type of an otherwise finished generation.
+        # A retained open recovery makes this malformed external row owe reconstruction.
+        host.store.put('recoveries', strange, {'recovery_id': 'external-recovery', 'status': 'scheduled'},
+                       'external-recovery')
         record['generation'] = [1]  # unhashable: the rule cannot judge it, reconstruction marks it
         # Corrupt external-writer bytes must bypass the current typed writer and its retirement hooks.
         host.store.db.execute('INSERT OR REPLACE INTO sessions(sid,record) VALUES (?,?)',

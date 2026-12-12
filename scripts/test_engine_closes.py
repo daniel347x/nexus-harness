@@ -211,7 +211,7 @@ def test_schema_identity_cas_and_automatic_cancelled_readmission():
     assert admit(close, "cc-11111111-1111-4111-8111-111111111111", mode="handover")["version"] == retried["version"]
     assert admit(close, "cc-11111111-1111-4111-8111-111111111111", generation=2)["close_id"] == "close:cc-11111111-1111-4111-8111-111111111111:2"
     assert len(for_session(store, "cc-11111111-1111-4111-8111-111111111111")) == 2
-    assert store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0] == 10
+    assert store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0] == 11
 
 
 @pytest.mark.parametrize("runtime", ["cc", "agy"])
