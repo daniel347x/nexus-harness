@@ -378,6 +378,10 @@ def test_migration_result_seal_owed_and_report_card_links_are_atomic_and_idempot
     repo = tmp_path / "nexus-data"
     artifact = _artifact(repo)
     with Store.memory() as fresh:
+        # Schema admission has its own transactions; all imported data and the cutover share one transaction.
+        cards.ensure(fresh)
+        reports.ensure(fresh)
+        rows.ensure(fresh)
         opened = _no_prog_transaction(monkeypatch, fresh)
         summary = cards_migrate.migrate(
             fresh, cards_dir=folder, reports_source={"nodes": [_node()], "repo_dir": str(repo)},
@@ -614,7 +618,7 @@ def test_all_part_c_room_and_pk_readers_are_read_only_and_constant_sql_n5_vs_n50
     assert counts[0] == counts[1]
 
 
-def test_report_readers_and_room_fail_closed_before_cutover(tmp_path):
+def test_report_readers_and_room_fail_closed_before_cutover(tmp_path, monkeypatch, capsys):
     path = tmp_path / "engine.sqlite3"
     with Store.open(path) as fresh:
         index.ensure(fresh)
@@ -629,11 +633,19 @@ def test_report_readers_and_room_fail_closed_before_cutover(tmp_path):
             lambda: reports.ReportsStore.list_reports(reader),
             lambda: rows.RowsStore.get_row(reader, P, R),
             lambda: rows.RowsStore.get_ledger_item(reader, P, "LG-101"),
-            lambda: room.report(R),
-            lambda: room.reports(include_also=True, include_briefs=True),
         ):
             with pytest.raises(cards.CardsNotMigrated):
                 call()
+        for call in (lambda: room.report(R), lambda: room.reports(include_also=True, include_briefs=True)):
+            answer, statements = _trace(reader, call)
+            _assert_reader(statements)
+            assert answer["ok"] is False and answer["error"]["code"] == "cards_migration_pending"
+    import oc_room
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
+    for argv in (["reports", "get", R, "--json"], ["reports", "list", "--json"]):
+        assert oc_room.main(argv) == 75
+        answer = json.loads(capsys.readouterr().out)
+        assert answer["error"]["code"] == "cards_migration_pending"
 
 
 def test_cli_reports_get_list_flags_and_report_migration_json(tmp_path, monkeypatch, capsys):
