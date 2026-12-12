@@ -1991,7 +1991,7 @@ def resolve_worker_ladder(socket_role: str | None, row: str | None, policy: dict
 #   id=oc-seat@worker_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Choose a quick worker against its program allocator overlay. Ordinary RESEARCH.explain and automatic MGR_TOOL.desk_report writers keep prose_writers fallback and subscription-only Claude room; automatic Desk writers always exclude Neon. Preserve helper-pool selection closed-family role step-down company rules and cash admission; ordinary program report writers remain unchanged.,
+#   comment=Choose a quick worker's seat against its program's allocator line: an open family starts as asked; a closed DeepSeek pool moves by room on the helpers ladder; a closed explicit seat steps down its role's ladder (socket role first, else --row, through the allocator's roles map) under company-facing no_chinese and named cash only. RESEARCH.explain and the automatic MGR_TOOL.desk_report writer use the prose_writers ladder with the recorded prose-worker default and subscription-only Claude room, and the Desk writer never takes Neon. An unreadable closure refuses the start; no open rung refuses in the caller's shape.,
 # ]
 def worker_seat(agent: str, *, model: str | None = None, variant: str | None = None, program: str | None = None,
                 closure=None, row: str | None = None, socket_role=None,

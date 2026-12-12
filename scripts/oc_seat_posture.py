@@ -4,8 +4,8 @@
 `oc.sh quick` (its Conductor and its fresh worker) and `oc.sh seat quick` (a fresh quick worker that is not a helper)
 read the allocator's posture (`oc_posture.py --json --no-view --no-queue`, about two seconds) before they start a
 seat. Every check prints one stamp line, so the launch receipt shows the reading was seen. A seat whose subscription
-family reads hot or wall gets one loud line naming the next seat on its role's ladder whose family is open (the
-seat ladders page [ap:UM3CSW], read live; the allocator's cached statements when the read fails).
+family reads hot or wall gets one loud line naming the next seat on its role's ladder whose family is open
+(engine.sqlite3 behind Room.allocator_ladders, read live; an unreadable store is one warning and no ladder).
 
 It warns and never refuses (Dan's headless rule): an unreadable posture or ladder is one line, and the launch goes on.
 Pool bands come from the posture's stored meter readings, including ledger estimates; OpenRouter cash has no band and
@@ -27,7 +27,7 @@ relay step-down implementers), and an explicit non-DeepSeek worker on a closed f
 the allocator's `roles:` map.
 
 Program closures and role defaults come only from Room.allocator. Unread authority refuses admission;
-posture bands remain advisory, and the ladders page may use its existing compiled cache.
+posture bands and the ordinary ladders stay advisory, and the ladders come only from engine.sqlite3.
 """
 from __future__ import annotations
 
@@ -36,20 +36,18 @@ import os
 import re
 import subprocess
 import sys
-import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 AGENTS = HERE.parent / "agents" / "agent"
 POSTURE = HERE / "oc_posture.py"
 LADDERS_PAGE = "[ap:UM3CSW]"
+LADDERS_SOURCE = "engine.sqlite3"   # the typed ladders' one source name
 SHORT = ("hot", "wall")
 OPEN = ("cold", "on line")
 TIERS = ("preferred", "acceptable", "last_resort")
 POSTURE_TIMEOUT_S = 25
-LADDERS_READ_S = 8
 ROLE_WORDS = {"conductor": "Conductor", "implementers": "worker"}
 HELPERS = "helpers"        # the seat ladders page's ladder for quick helpers and helper bases
 DEEPSEEK_POOLS = frozenset(("go", "ollama", "cmdcode", "opendesign"))
@@ -62,12 +60,6 @@ sys.path.insert(0, str(HERE))
 def disabled() -> bool:
     """OC_SEAT_POSTURE=off skips the live check (the test suite sets it: no test reads the live usage database)."""
     return os.environ.get("OC_SEAT_POSTURE", "").strip().lower() in ("off", "0", "no", "false")
-
-
-def statements_path() -> Path:
-    """The allocator's cached compile of the ladders and queue pages (oc_allocator_compile.state_dir)."""
-    root = os.environ.get("OC_ALLOCATOR_STATE", "~/.local/state/opencode-companion/allocator")
-    return Path(root).expanduser() / "statements.json"
 
 
 def call_families() -> dict[str, str]:
@@ -91,6 +83,12 @@ def family_of(model: str | None, families: dict[str, str]) -> str | None:
     return families.get(model.split("/", 1)[0])
 
 
+# @beacon[
+#   id=oc-seat-posture@read_bands,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Runs one posture reading as a subprocess (`--json --no-view --no-queue`) and returns {family: band} with the reading's UTC time; a failed, timed-out or unparseable run returns None with its reason, which a start treats as unknown rather than a wall.,
+# ]
 def read_bands(timeout: float = POSTURE_TIMEOUT_S) -> tuple[dict[str, str | None] | None, str | None, str | None]:
     """(family → band, the reading's UTC time, None) from one posture run, or (None, None, why it failed)."""
     try:
@@ -109,50 +107,82 @@ def read_bands(timeout: float = POSTURE_TIMEOUT_S) -> tuple[dict[str, str | None
     return bands, (at[11:16] + " UTC" if len(at) >= 16 else at or None), None
 
 
-def _read_ladders_block() -> tuple[dict | None, str]:
-    """Read the ladder page, else its existing compiled copy; never use a cached program closure."""
+def _read_ladders_answer() -> dict | None:
+    """One read-only Room.allocator_ladders(overlay_scope=None, resolved=True) answer, or None."""
+    from engine.room import Room
+    room = None
     try:
-        from oc_common import WorkflowyHTTP, extract_yaml_block, run_bounded
-
-        async def read() -> str:
-            async with WorkflowyHTTP() as wf:
-                return (await wf.read_note(LADDERS_PAGE))[1]
-        block = extract_yaml_block(run_bounded(read, LADDERS_READ_S) or "", "seat_ladders")
-        if isinstance(block, dict) and isinstance(block.get("seat_ladders"), dict):
-            return block, LADDERS_PAGE
-    except Exception:  # noqa: BLE001 — the cached compile below is the fallback
-        pass
-    try:
-        data = json.loads(statements_path().read_text(encoding="utf-8"))
-        block = (data.get("ladders") or {}).get("block")
-        if isinstance(block, dict) and isinstance(block.get("seat_ladders"), dict):
-            return block, f"{LADDERS_PAGE} (the allocator's cached copy)"
-    except (OSError, ValueError, AttributeError):
-        pass
-    return None, LADDERS_PAGE
+        room = Room.open()
+        return room.allocator_ladders(overlay_scope=None, resolved=True)
+    except Exception:  # noqa: BLE001 - an absent or unadmitted store is an unreadable ladder, never a refusal
+        return None
+    finally:
+        if room is not None:
+            try:
+                room.store.close()
+            except Exception:  # noqa: BLE001 - an already-closed reader closes nothing
+                pass
 
 
+# @beacon[
+#   id=oc-seat-posture@read_ladders,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=One read-only Room.allocator_ladders(overlay_scope=None, resolved=True) call: the caller-scoped ordinary ladders, never the boom overlay and never a Workflowy page or a cached statements file, returned with the literal source engine.sqlite3; an unreadable or unadmitted store returns None so a start warns and goes on.,
+# ]
 def read_ladders() -> tuple[dict | None, str]:
-    """(the seat_ladders mapping, where it came from): the page live, else the allocator's cached statements."""
-    block, source = _read_ladders_block()
-    ladders = (block or {}).get("seat_ladders")
-    return (ladders if isinstance(ladders, dict) else None), source
+    """(the ordinary resolved ladders, "engine.sqlite3"): engine.sqlite3 behind Room is the one authority."""
+    answer = _read_ladders_answer()
+    data = answer.get("data") if isinstance(answer, dict) else None
+    ladders = data.get("ladders") if isinstance(data, dict) else None
+    return (ladders if isinstance(ladders, dict) else None), LADDERS_SOURCE
 
 
 _DEFAULT_READ_LADDERS = read_ladders
 
 
+def _normalize_roles(roles) -> dict[str, str]:
+    """The compiler's normalized role-to-ladder map from the typed rows, in the compiler's own role spelling."""
+    from oc_allocator_compile import _role
+    out: dict[str, str] = {}
+    for name, ladder in (roles.items() if isinstance(roles, dict) else ()):
+        if not isinstance(ladder, str) or not ladder.strip():
+            continue
+        target = ladder.strip()
+        key = _role(name)
+        if not key:
+            continue
+        out[key] = target
+        folded = " ".join(key.replace("-", " ").split())
+        if folded and folded != key:
+            out.setdefault(folded, target)
+    return out
+
+
+# @beacon[
+#   id=oc-seat-posture@read_ladder_policy,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reads the ordinary caller-scoped ladders once from engine.sqlite3 behind Room (overlay_scope=None, resolved=True) and compresses them into the ladders, the normalized roles map, RULES' no_chinese exclusion and the effective openrouter cash routes a start uses; an unreadable store returns None with its source, a test mock of read_ladders() stays delegated to the compiler, and no program's cached closure or statements.json copy is consulted.,
+# ]
 def read_ladder_policy(agents: Path = AGENTS) -> tuple[dict | None, str]:
-    """(allocator ladder_policy dict, source): one read of [ap:UM3CSW] (or cached statements), respecting test mocks
-    of read_ladders() so offline callers never hit Workflowy."""
-    from oc_allocator_compile import ladder_policy
-    if read_ladders is _DEFAULT_READ_LADDERS:
-        block, source = _read_ladders_block()
-    else:
+    """(allocator ladder_policy dict, source): one typed read of engine.sqlite3, respecting test mocks of
+    read_ladders() so offline callers never need a store."""
+    from oc_allocator_compile import RULES, ladder_policy
+    if read_ladders is not _DEFAULT_READ_LADDERS:
         block, source = read_ladders()
-    if not isinstance(block, dict):
-        return None, source
-    return ladder_policy(block, agents_dir=agents), source
+        if not isinstance(block, dict):
+            return None, source
+        return ladder_policy(block, agents_dir=agents), source
+    answer = _read_ladders_answer()
+    data = answer.get("data") if isinstance(answer, dict) else None
+    if (not isinstance(answer, dict) or answer.get("error") or answer.get("ok") is False
+            or not isinstance(data, dict)):
+        return None, LADDERS_SOURCE
+    ladders = data.get("ladders") if isinstance(data.get("ladders"), dict) else {}
+    return ({"ladders": ladders, "roles": _normalize_roles(data.get("roles")),
+             "no_chinese": RULES["no_chinese"],
+             "cash_routes": _normalize_cash(data.get("cash_routes") or ())}, LADDERS_SOURCE)
 
 
 def _normalize_cash(routes) -> frozenset[str]:
@@ -223,7 +253,7 @@ class StandingSeat:
 
 # @beacon[
 #   id=oc-seat-posture@pick_standing,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
 #   comment=Pick a standing role's launchable quick file by tier and room while always excluding Neon aliases and models even in edited or cached ladders. Name skipped rungs; unknown families are not guessed and Kimi and all other non-Neon routes remain allowed.,
 # ]
@@ -496,12 +526,17 @@ class Rung:
 
 def helper_rungs(ladders: dict, *, company_facing: bool = False, ladder_name: str = HELPERS) -> list[str]:
     """The named ladder's seats in order (preferred, acceptable, last_resort); a company-facing program's from the
-    ladder's company_facing order, as the allocator's compile reads it. A tier may be a single seat."""
+    ladder's company_facing order, as the allocator's compile reads it. A tier may be a single seat, and a typed
+    resolved ladder carries that order as a flat list rather than a nested mapping."""
     ladder = (ladders or {}).get(ladder_name)
     if not isinstance(ladder, dict):
         return []
-    if company_facing and isinstance(ladder.get("company_facing"), dict):
-        ladder = ladder["company_facing"]
+    if company_facing:
+        ordered = ladder.get("company_facing")
+        if isinstance(ordered, dict):
+            ladder = ordered
+        elif isinstance(ordered, (list, tuple)) and ordered:
+            return [seat.strip() for seat in ordered if isinstance(seat, str) and seat.strip()]
     seats: list[str] = []
     for tier in TIERS:
         listed = ladder.get(tier) or []

@@ -227,16 +227,51 @@ def test_read_bands_takes_each_familys_band_from_the_posture_json(tmp_path, monk
     assert sp.read_bands() == (None, None, "database is locked")
 
 
-def test_cached_ladders_are_the_fallback_when_the_page_read_fails(tmp_path, monkeypatch):
+def seed_ladders(ladders, *, roles=(), no_chinese=0, scope_kind="global", scope_key="*"):
+    """Write one typed ladder generation into this test's own engine store (conftest's OC_ENGINE_DIR).
+
+    `roles` is one list for every ladder, or a mapping from a ladder's name to its own roles."""
+    from engine.alloc import Allocator
+    from engine.store import Store
+
+    store = Store.open()
+    try:
+        writer = Allocator(store)
+        for name, tiers in ladders.items():
+            ladder_id = f"{scope_kind}:{scope_key}:{name}"
+            own_roles = list(roles.get(name) or ()) if isinstance(roles, dict) else list(roles)
+            rows = []
+            for tier, seats in tiers.items():
+                if tier == "company_facing":
+                    continue
+                listed = [seats] if isinstance(seats, str) else list(seats)
+                rows += [{"ladder_id": ladder_id, "tier": tier, "ordinal": ordinal, "agent": seat}
+                         for ordinal, seat in enumerate(listed)]
+            for ordinal, seat in enumerate(tiers.get("company_facing") or ()):
+                rows.append({"ladder_id": ladder_id, "tier": "company_facing", "ordinal": ordinal, "agent": seat})
+            writer.create_ladder(row={"ladder_id": ladder_id, "scope_kind": scope_kind, "scope_key": scope_key,
+                                      "ladder_name": name, "roles_json": own_roles, "enabled": 1,
+                                      "no_chinese": no_chinese, "source": "dan", "updated_by": "fixture"},
+                                 rungs=rows)
+    finally:
+        store.close()
+
+
+def test_the_typed_ladders_are_the_only_source_and_a_cached_copy_is_never_read(tmp_path, monkeypatch):
     state = tmp_path / "allocator"
     state.mkdir()
     (state / "statements.json").write_text(json.dumps({"ladders": {"handle": "[ap:UM3CSW]",
                                                                    "block": {"seat_ladders": LADDERS}}}), encoding="utf-8")
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(state))
-    import oc_common
-    monkeypatch.setattr(oc_common, "run_bounded", lambda *_a, **_k: (_ for _ in ()).throw(TimeoutError()))
+    assert sp.read_ladders() == (None, "engine.sqlite3")     # an absent engine store, and no cached copy
+    assert sp.read_ladder_policy() == (None, "engine.sqlite3")
+    seed_ladders(LADDERS)
     ladders, source = sp.read_ladders()
-    assert ladders == LADDERS and "cached copy" in source
+    assert source == "engine.sqlite3" and ladders == {
+        name: {"ladder_name": name, "roles": [], "no_chinese": 0,
+               "preferred": tiers.get("preferred") or [], "acceptable": tiers.get("acceptable") or [],
+               "last_resort": tiers.get("last_resort") or [], "company_facing": []}
+        for name, tiers in LADDERS.items()}
 
 
 def test_closure_reads_real_room_policy_and_ignores_malformed_legacy(tmp_path, monkeypatch):
@@ -356,35 +391,24 @@ def test_standing_read_failure_warns_and_keeps_the_old_default(monkeypatch, read
     assert len(pick.detail.splitlines()) == 1 and "⚠️" in pick.detail
 
 
-def test_read_ladders_accepts_new_role_keys_and_old_ladders(monkeypatch):
-    import oc_common
-
-    class Workflowy:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            pass
-
-        async def read_note(self, handle):
-            assert handle == sp.LADDERS_PAGE
-            return "seat ladders", """```yaml
-seat_ladders:
-  implementers: {preferred: [sol62-high]}
-  inbox_agent: {preferred: [grok47sub-high], acceptable: [glm53sub-max, ds41go-flash], last_resort: [sol62-high]}
-  allocator_agent: {preferred: [opus55-max, fable52-max], acceptable: [kimi31-max], last_resort: [sol62-high]}
-roles:
-  implementer: implementers
-  inbox agent: inbox_agent
-  allocator agent: allocator_agent
-```"""
-
-    monkeypatch.setattr(oc_common, "WorkflowyHTTP", Workflowy)
-    ladders, source = sp.read_ladders()
-    assert source == sp.LADDERS_PAGE
-    assert ladders["implementers"]["preferred"] == ["sol62-high"]
-    assert ladders["allocator_agent"]["preferred"] == ["opus55-max", "fable52-max"]
-    assert ladders["inbox_agent"]["acceptable"] == ["glm53sub-max", "ds41go-flash"]
+def test_read_ladder_policy_reads_the_typed_rows_with_their_roles_and_company_order():
+    seed_ladders({"implementers": {"preferred": ["sol62-high"]},
+                  "inbox_agent": {"preferred": ["grok47sub-high"],
+                                  "acceptable": ["glm53sub-max", "ds41go-flash"],
+                                  "last_resort": ["sol62-high"]},
+                  "allocator_agent": {"preferred": ["opus55-max", "fable52-max"],
+                                      "acceptable": ["kimi31-max"], "last_resort": ["sol62-high"]}},
+                 roles={"implementers": ["implementer"],
+                        "inbox_agent": ["inbox agent"],
+                        "allocator_agent": ["allocator agent"]})
+    policy, source = sp.read_ladder_policy()
+    assert source == "engine.sqlite3"
+    assert policy["ladders"]["implementers"]["preferred"] == ["sol62-high"]
+    assert policy["ladders"]["allocator_agent"]["preferred"] == ["opus55-max", "fable52-max"]
+    assert policy["ladders"]["inbox_agent"]["acceptable"] == ["glm53sub-max", "ds41go-flash"]
+    assert policy["roles"]["implementer"] == "implementers"
+    assert policy["roles"]["inbox agent"] == "inbox_agent"
+    assert policy["no_chinese"] and not policy["cash_routes"]
 
 
 # ---------------------------------------------------------------------------------------------- OpenRouter cash skip

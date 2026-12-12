@@ -170,11 +170,20 @@ def _mode(allocation, state, index):
     return "dry run"
 
 
+def _lookback_seconds(key):
+    """One projected lookback key ('h6', 'd1' or '6h') as seconds; no pattern match on the text."""
+    text = str(key).strip().casefold()
+    if len(text) > 1 and text[0] in "smhd" and text[1:].isdigit():
+        text = text[1:] + text[0]
+    from engine.alloc.models import parse_lookback
+    return parse_lookback(text).duration_seconds
+
+
 # @beacon[
 #   id=oc-allocator-cockpit@landing_basis,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Names the recent burn lookbacks at the unchanged landing endpoints including ties and cash-day burn; missing provenance stays explicit.,
+#   comment=Names the recent burn lookbacks at the unchanged landing endpoints including ties and cash-day burn, reading each h/d key through the one typed Lookback model rather than a text pattern; missing provenance stays explicit.,
 # ]
 def _landing_basis(window, now=None):
     """Label line A's existing range, never substitute another projection."""
@@ -194,12 +203,18 @@ def _landing_basis(window, now=None):
                 projections[key] = point[0]
     known = []
     for key, value in projections.items():
-        match = re.fullmatch(r"([hd])(\d+)", key)
-        if (match and isinstance(value, (float, int)) and not isinstance(value, bool)
-                and math.isfinite(value)):
-            unit, count = match[1], int(match[2])
-            label = f"{count} h" if unit == "h" else f"{count} {'day' if count == 1 else 'days'}"
-            known.append((count * (24 if unit == "d" else 1), label, value))
+        if not (isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)):
+            continue
+        try:
+            seconds = _lookback_seconds(key)
+        except (ValueError, TypeError):
+            continue
+        if seconds % 86400 == 0 and seconds >= 86400:
+            count = seconds // 86400
+            label = f"{count} {'day' if count == 1 else 'days'}"
+        else:
+            label = f"{seconds // 3600} h"
+        known.append((seconds / 3600, label, value))
     if not lands or len(lands) != 2:
         return "burn lookbacks not recorded"
     ends = [" / ".join(label for _, label, value in sorted(known) if value == end) for end in lands]
@@ -307,34 +322,40 @@ def _fleet_pool_lines(allocation):
     return lines
 
 
-def _attention(allocation, pools=None):
-    """Move the loop's unused-room notices out of attention, in this view only."""
-    now = pools["as_of"] if pools is not None else allocation.get("look")
-    needs, room, seen = [], [], set()
-    for item in allocation.get("needs_you") or []:
-        match = re.fullmatch(r"(\S+): (.+ of room would expire; nothing queued can use it)", _text(item))
-        if not match:
-            needs.append(item)
+# @beacon[
+#   id=oc-allocator-cockpit@project_attention,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Splits one look's typed attention from the room that would help: cockpit_attention notices supply attention in their own words, never a regex over prose, and unused room continues to come from the existing pool projection.,
+# ]
+def _project_attention(allocation, pools=None):
+    """Attention from the look's own record or its typed notices; room help from the shared projection."""
+    view = dict(allocation or {})
+    typed = [notice for notice in view.get("notices") or () if isinstance(notice, dict)]
+    room, seen = [], set()
+    for notice in typed:
+        if notice.get("state") not in (None, "active", "pending"):
             continue
-        account = match[1]
-        if account in seen:
+        if notice.get("scope") != "room_help":
             continue
-        seen.add(account)
-        # The loop's amount comes from the account's first dated window.
-        window = next((p for p in allocation.get("pools") or [] if p.get("account") == account), {})
-        reset = window.get("next_reset")
-        if now is not None and reset is not None and 0 < reset - now <= 86400:
-            room.append(f"{match[0]} (reset {_when(reset)})")
+        line = notice.get("headline") or notice.get("code") or ""
+        if line and line not in seen:
+            seen.add(line)
+            room.append(line)
+    if isinstance(view.get("needs_you"), list):
+        return view, room
+    needs = [notice.get("headline") or notice.get("code") or "" for notice in typed
+             if notice.get("state") in (None, "active", "pending")
+             and notice.get("scope") == "cockpit_attention"]
+    if typed:
+        view["needs_you"] = needs
+        view["headline"] = f"{len(needs)} needs you" if needs else "nothing needs you"
     if pools is not None:
         # Reuse the existing pool-render seam, forecast and one-day selection.
         for line in _pool_lines(pools):
             if line.endswith(": at current burn; permissions not read") and line.split(" · ", 1)[0] not in seen:
+                seen.add(line.split(" · ", 1)[0])
                 room.append(line)
-    view = {**allocation, "needs_you": needs}
-    if seen:
-        summary = f"{len(needs)} needs you" if needs else "nothing needs you"
-        view["headline"] = re.sub(r"(?:\d+ needs you|one thing needs you|nothing needs you)$",
-                                  summary, allocation.get("headline") or "")
     return view, room
 
 
@@ -345,17 +366,29 @@ def _text(item):
 
 
 # @beacon[
-#   id=oc-allocator-cockpit@note_lines,
+#   id=oc-allocator-cockpit@project_notes,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Groups pricing provenance including explicit cache-rate substitutions and counts unpriced selected seats once across the fleet; the single in-flight fleet note loses its storage program prefix and other facts remain verbatim.,
+#   comment=Projects typed notices and one look's own notes for display: typed notices supply scope, severity and headline directly, pricing provenance is grouped once, a single in-flight fleet note loses its storage program prefix, unpriced selected seats are counted once across the fleet and nothing here gates a decision.,
 # ]
-def _note_lines(notes, allocation=None, programs=None):
-    """Project notes with one actual selected-seat price-gap count, never a gate."""
+def _project_notes(notices, allocation=None, programs=None):
+    """Typed notices first, then the look's own notes with one actual selected-seat price gap."""
     groups, order, seen = {}, [], set()
     unpriced = set()
-    for note in notes:
-        text = _text(note)
+    for notice in notices or ():
+        if isinstance(notice, dict):
+            if notice.get("state") not in (None, "active", "pending"):
+                continue
+            text = _text(notice.get("headline") or notice.get("code") or "")
+            detail = notice.get("detail") or notice.get("detail_json") or {}
+            if isinstance(detail, dict) and detail.get("note"):
+                text = _text(detail["note"])
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            order.append(text)
+            continue
+        text = _text(notice)
         gap = re.search(r"Unpriced seat: (\S+) \| (.+) \| (\S+)$", text)
         if gap:
             unpriced.add(gap.groups())
@@ -568,7 +601,7 @@ def _demand_line(block):
 # ]
 def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
     """Render captured facts, recorded demand and full reasons without changing choices."""
-    allocation, room_help = _attention(allocation, pools)
+    allocation, room_help = _project_attention(allocation, pools)
     index = _program_index(programs)
     index.update({_key(r): {**index.get(_key(r), {}), **r} for r in allocation.get("programs") or []})
     look = allocation.get("look")
@@ -666,7 +699,7 @@ def render(allocation: dict, state: dict, programs: dict, *, pools=None) -> str:
                          f" · {_text(item)} · undo: oc.sh allocator undo {_key(item)}")
     notes = [*(allocation.get("notes") or []), *((pools or {}).get("notes") or []),
              *(programs.get("unresolved", []) if isinstance(programs, dict) else [])]
-    for note in _note_lines(notes, allocation, _program_index(programs)):
+    for note in _project_notes(notes, allocation, _program_index(programs)):
         if note.lower().startswith("dry run"):
             continue
         lines.append(f"Note: {_local_times(note)}")
@@ -686,16 +719,58 @@ def _read_json(path, notes):
         return {}
 
 
+# @beacon[
+#   id=oc-allocator-cockpit@latest,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Reads the newest committed look through Room alone: one allocator_report/1 envelope for the loop state and typed notices, then the look_snapshot artifact its generation names, opened and verified by Room.allocator_artifacts; a missing store or artifact is said, never filled from a sidecar; a tampered or deleted registered artifact raises CoverageError (exit 5).,
+# ]
 def _latest(directory):
+    """The newest committed look from engine.sqlite3 and its registered artifact; no legacy file is read."""
     notes = []
-    state = _read_json(directory / "state.json", notes)
-    record = {}
-    path = None
-    if state.get("last_allocation"):
-        path = directory / state["last_allocation"]
-        record = _read_json(path, notes)
-    allocation = record.get("allocation", record)
-    return state, record, allocation, path, notes
+    report, look = {}, {}
+    rows = []
+    from engine.alloc import CoverageError
+    from engine.room import Room
+    room = None
+    try:
+        room = Room.open()
+    except Exception as error:  # no store, no schema: the same honest answer the sidecar used to give
+        notes.append(f"engine.sqlite3 unavailable: {error}")
+    if room is not None:
+        rows = []
+        try:
+            report = room.allocator_report().get("data") or {}
+            rows = ((room.allocator_artifacts(look_id=report.get("look_id"), artifact_kind="look_snapshot",
+                                             limit=1).get("data") or {}).get("items") or [])
+            if not rows:
+                rows = ((room.allocator_artifacts(artifact_kind="look_snapshot", limit=1).get("data") or {})
+                        .get("items") or [])
+        except CoverageError:  # a tampered or deleted registered artifact fails closed, never a sidecar
+            raise
+        except Exception as error:  # noqa: BLE001 — an unreadable report is reported, never guessed at
+            notes.append(f"the allocator report is unreadable: {error}")
+            rows = []
+        finally:
+            room.store.close()
+        if rows:
+            path = Path(rows[0]["path"])
+            look = _read_json(path, notes)
+        elif not report:
+            notes.append("no look is registered in engine.sqlite3")
+    path = Path(rows[0]["path"]) if rows else None
+    allocation = dict(look.get("allocation") or look or {})
+    if isinstance(report.get("notices"), list):
+        allocation["notices"] = list(report["notices"])
+    try:
+        from oc_allocator_loop import _load_loop_state
+        state = _load_loop_state()
+    except CoverageError:  # an unimported or corrupt store stays a typed failure in the cockpit
+        raise
+    except Exception as error:  # noqa: BLE001 — the cockpit still renders the recorded look
+        notes.append(f"the loop state is unreadable: {error}")
+        state = {}
+    return state, look, allocation, path, notes
 
 
 def _compiled(record, directory, notes):
@@ -705,19 +780,14 @@ def _compiled(record, directory, notes):
     if record.get("problem", {}).get("programs"):
         # Older G1 records already keep the compiled fields inside their problem.
         return {"schema": "allocator-programs/1", "programs": record["problem"]["programs"]}
-    statements = _read_json(directory / "statements.json", notes)
-    if not statements:
-        notes.append("Program cast and ladder markings unavailable: no saved compiled programs or statements.")
-        return {}
     try:
-        from oc_allocator_compile import compile_programs
+        from oc_allocator_compile import compile_from_room
     except ImportError:
         notes.append("Program cast and ladder markings not built yet (G2).")
         return {}
-    from oc_allocator import AGENTS_DIR
     try:
-        return compile_programs(statements, {}, str(AGENTS_DIR))
-    except (ValueError, KeyError, TypeError, OSError) as error:
+        return compile_from_room()
+    except Exception as error:  # noqa: BLE001 — the recorded choices still render without the cast
         notes.append(f"Program cast and ladder markings unavailable: {error}; the recorded choices still render.")
         return {}
 
@@ -789,6 +859,7 @@ def _record_view(record, allocation):
 # ]
 def status(args):
     """Show the latest decision and its resolved demand, writing only the local cockpit."""
+    from engine.alloc import CoverageError
     from allocator_status import _read_status_inputs, build_status
     from oc_allocator import _ledger_settings
     inputs, notes = _read_status_inputs(args)
@@ -802,6 +873,8 @@ def status(args):
             programs = copy.deepcopy(programs)
             try:
                 problem = _problem(record, path)
+            except CoverageError:
+                raise
             except (OSError, ValueError):
                 # An unavailable sidecar must not hide the saved compiled block.
                 problem = record.get("problem") or {}
@@ -813,12 +886,12 @@ def status(args):
         view["notes"] = list(view.get("notes") or []) + gaps
         text = render(view, state, programs, pools=pools)
     else:
-        _, room_help = _attention({}, pools)
+        _, room_help = _project_attention({}, pools)
         text = (f"ALLOCATOR · {_when(pools['as_of'])} · no recorded look\n" +
                 "\n".join(line for line in _pool_lines(pools)
                           if not line.endswith(": at current burn; permissions not read")) + "\n" +
                 ("Would help: " + "; ".join(room_help) + "\n" if room_help else "") +
-                 "\n".join(f"Note: {note}" for note in _note_lines([*pools.get("notes", []), *gaps])) +
+                 "\n".join(f"Note: {note}" for note in _project_notes([*pools.get("notes", []), *gaps])) +
                 "\nno look has run yet: oc.sh allocator run\n")
     output = Path(args.out).expanduser() if args.out else directory
     _atomic_text(output / "cockpit.txt", text)
@@ -920,7 +993,7 @@ def why(args):
     if not any("oc.sh allocator price" in _text(note) and "--vary audit_level=" in _text(note)
                for note in allocation.get("notes") or []):
         print(_audit_comparison(_key(row)))
-    for note in _note_lines([*(allocation.get("notes") or []), *gaps]):
+    for note in _project_notes([*(allocation.get("notes") or []), *gaps]):
         print("Note: " + _local_times(note))
     return 0
 
@@ -936,10 +1009,30 @@ def _gate(module, verb, gate):
 
 
 def _problem(record, path):
-    sibling = path.with_suffix(".problem.json") if path else None
-    if sibling and sibling.is_file():
-        with sibling.open(encoding="utf-8") as stream:
-            return json.load(stream)
+    """The look's own problem input: its registered artifact when present, else the recorded copy."""
+    from engine.alloc import CoverageError
+    look_id = record.get("look_id") or (record.get("allocation") or {}).get("look_id")
+    if look_id:
+        try:
+            from engine.room import Room
+            room = Room.open()
+        except Exception:  # noqa: BLE001 — the recorded copy below is the answer
+            room = None
+        if room is not None:
+            try:
+                rows = ((room.allocator_artifacts(look_id=look_id, artifact_kind="problem_input",
+                                                 limit=1).get("data") or {}).get("items") or [])
+            except CoverageError:  # a tampered or deleted registered artifact fails closed, never the copy
+                raise
+            except Exception:  # noqa: BLE001 — an unverified artifact is not used
+                rows = []
+            finally:
+                room.store.close()
+            if rows:
+                try:
+                    return json.loads(Path(rows[0]["path"]).read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
     return copy.deepcopy(record.get("problem") or {})
 
 
@@ -1215,7 +1308,7 @@ def correction(args):
 #   id=oc-allocator-cockpit@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Parses cockpit verbs with useful help and why --all for every saved reading and selected seat; lazy gates still open no Workflowy client.,
+#   comment=Parses cockpit verbs with useful help and why --all for every saved reading and selected seat; a CoverageError from a tampered or missing registered artifact or an unimported store exits 5 with its diagnostic on stderr, and lazy gates still open no Workflowy client.,
 # ]
 def main(argv=None):
     """Give each cockpit verb its own help description without importing its handler's dependencies."""
@@ -1256,7 +1349,12 @@ def main(argv=None):
     for command in (pin, never, hold, setting):
         command.set_defaults(handler=correction)
     args = parser.parse_args(argv)
-    return args.handler(args)
+    from engine.alloc import CoverageError
+    try:
+        return args.handler(args)
+    except CoverageError as error:
+        print(f"oc.sh allocator {args.verb}: {error}", file=sys.stderr)
+        return 5
 
 
 if __name__ == "__main__":

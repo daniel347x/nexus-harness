@@ -111,21 +111,33 @@ def test_neon_is_non_chinese_but_still_forbidden_for_background_finders(monkeypa
     assert started == []
 
 
-# ----------------------------------------------------------------------- the crunch file (config/claude-crunch.json)
+# ------------------------------------------------------- the crunch overlay (config/claude-crunch.json + engine.sqlite3)
 
 CRUNCH = {
-    "seat_ladders": {
-        "boom_answerers": {"preferred": ["sol61-xhigh"]},
-        "boom_gatherers": {"preferred": ["glm54sub-max"],
-                           "acceptable": ["ds41opendesign-flash", "ds41ollama-flash", "ds41cmdcode-flash", "ds41go-flash"]},
-    },
+    "boom_answerers": {"preferred": ["sol61-xhigh"]},
+    "boom_gatherers": {"preferred": ["glm54sub-max"],
+                       "acceptable": ["ds41opendesign-flash", "ds41ollama-flash", "ds41cmdcode-flash", "ds41go-flash"]},
 }
 
 
 @pytest.fixture
-def crunch(monkeypatch):
-    import claude_crunch
-    monkeypatch.setattr(claude_crunch, "_read", lambda: CRUNCH)
+def crunch():
+    """Dan's Claude-less days as the typed engine holds them: one enabled crunch_overlay:boom ladder per role."""
+    from engine.alloc import Allocator
+    from engine.store import Store
+
+    store = Store.open()
+    try:
+        writer = Allocator(store)
+        for name, tiers in CRUNCH.items():
+            ladder_id = f"crunch_overlay:boom:{name}"
+            rungs = [{"ladder_id": ladder_id, "tier": tier, "ordinal": ordinal, "agent": seat}
+                     for tier, seats in tiers.items() for ordinal, seat in enumerate(seats)]
+            writer.create_ladder(row={"ladder_id": ladder_id, "scope_kind": "crunch_overlay", "scope_key": "boom",
+                                      "ladder_name": name, "roles_json": [], "enabled": 1, "no_chinese": 0,
+                                      "source": "dan", "updated_by": "fixture"}, rungs=rungs)
+    finally:
+        store.close()
     return CRUNCH
 
 
@@ -170,9 +182,7 @@ def test_the_no_chinese_rule_keeps_the_pages_company_order_under_the_crunch(read
     assert research.crunch_first("finder") is None
 
 
-def test_without_a_crunch_file_the_page_ladder_decides_as_before(reading, monkeypatch):
-    import claude_crunch
-    monkeypatch.setattr(claude_crunch, "_read", lambda: {})
+def test_without_a_crunch_overlay_the_page_ladder_decides_as_before(reading):
     assert research.seat_choices("answerer") == ["quick-opus55-xhigh"]       # grok walled in the reading
     assert research.seat_choices("gatherer") == ["quick-glm54sub-max"]
     assert research.crunch_first("answerer") is None
@@ -184,16 +194,38 @@ def test_an_unreadable_page_still_gets_the_crunch_ladder_and_the_run_records_bot
     run, seen = {}, {}
     asyncio.run(research.prepare_seats(run, ["answerer"], progress=lambda **changes: seen.update(changes)))
     assert run["seatChoices"]["answerer"] == ["quick-sol61-xhigh"]         # not the role's built-in default
-    assert seen["seatPosture"]["ladders"] == f"{posture.LADDERS_PAGE} · config/claude-crunch.json"
+    assert seen["seatPosture"]["ladders"] == f"{posture.LADDERS_PAGE} · crunch_overlay:boom"
 
 
 # ------------------------------------------------------------ Neon back on boom ladders + H2 quiesce/gate skip
 
-def test_committed_crunch_picks_neon_when_sol_is_walled_for_question_and_standing_account(monkeypatch):
-    import json
-    import claude_crunch
-    committed = json.loads((Path(__file__).resolve().parents[1] / claude_crunch.FILE).read_text(encoding="utf-8"))
-    monkeypatch.setattr(claude_crunch, "_read", lambda: committed)
+def test_committed_crunch_picks_neon_when_sol_is_walled_for_question_and_standing_account():
+    """Dan's committed crunch as engine.sqlite3 holds it: `crunch_overlay:boom` ladders put ordinary Sol first on
+    boom_answerers with Neon behind him, and GLM 5.4 then the DeepSeek pools on boom_gatherers with Neon as last
+    resort (the file's retired `seat_ladders` block is never read)."""
+    from engine.alloc import Allocator
+    from engine.store import Store
+
+    committed = {
+        "boom_answerers": {"preferred": ["sol61-xhigh"], "acceptable": ["neon-xhigh"], "last_resort": []},
+        "boom_gatherers": {
+            "preferred": ["glm54sub-max"],
+            "acceptable": ["ds41opendesign-flash", "ds41ollama-flash", "ds41cmdcode-flash", "ds41go-flash"],
+            "last_resort": ["neon-xhigh"],
+        },
+    }
+    store = Store.open()
+    try:
+        writer = Allocator(store)
+        for name, tiers in committed.items():
+            ladder_id = f"crunch_overlay:boom:{name}"
+            rungs = [{"ladder_id": ladder_id, "tier": tier, "ordinal": ordinal, "agent": seat}
+                     for tier, seats in tiers.items() for ordinal, seat in enumerate(seats)]
+            writer.create_ladder(row={"ladder_id": ladder_id, "scope_kind": "crunch_overlay", "scope_key": "boom",
+                                      "ladder_name": name, "roles_json": [], "enabled": 1, "no_chinese": 0,
+                                      "source": "dan", "updated_by": "fixture"}, rungs=rungs)
+    finally:
+        store.close()
     page = {
         "boom_answerers": {"preferred": ["opus55-xhigh"], "acceptable": ["neon-xhigh"], "last_resort": ["sol61-xhigh"]},
         "boom_gatherers": {

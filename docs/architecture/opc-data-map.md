@@ -85,7 +85,7 @@ flowchart LR
         PROGDB[("engine.sqlite3 prog_records + prog_meta (truth):<br/>15 closed kinds · program_config = sole policy authority · pause until→due_at ·<br/>CAS version · zero json_extract · records_migrated_at gate ·<br/>engine_typed_migrated_at/verified_at + cutover_digests · seal_queue_meta")]
         BKDB[("engine.sqlite3 SCHEMA prog.bookkeeping (W4-D truth):<br/>prog_bookkeeping_meta (migrated_at gate, exit 75) ·<br/>prog_conductor_state · prog_conductor_items ·<br/>prog_operation_journals · prog_bookkeeping_reclaim")]
         ND[("nexus-data Git programs/ & docks/ (readable copy)<br/>+ root & unit manifest.json (nexus-export-index/1, nexus-export-unit/1)")]
-        ALLOC[("engine.sqlite3 alloc_program_policy + alloc_look_state<br/>truth for live policy and look closures; Allocator sole writer")]
+        ALLOC[("engine.sqlite3 alloc_* (17 tables: policy, look_state, queue, holds, blockers,<br/>spikes, spike_programs, spike_families, ladders, ladder_rungs, directives,<br/>directive_seats, actuations, price_runs, price_cells, artifacts, notices)<br/>truth for the queue, holds, ladders, policy and every look; Allocator sole writer")]
         ROOM["Room.program: meta_programs + prog_records(pause) through rules.pause_now + work_facts + clock_passes + allocator<br/>Room.allocator: SQLite union and exact provenance"]
         OPT[("optimizer/programs/CORE.json: wallclock-state/2<br/>cadence only; per-program flock and pass-session CAS")]
     end
@@ -148,7 +148,7 @@ flowchart LR
     UDB --> USE
     UDB --> LED
     KEEP --> META
-    CLI -->|"Allocator.set_policy / record_look"| ALLOC
+    CLI -->|"Allocator: commit_directive_and_notify / commit_look_checkpoint"| ALLOC
     ALLOC -.-> ROOM
     META -.->|"accepted work; Tower-filtered clock passes"| ROOM
     ROOM -.-> OPT
@@ -423,7 +423,7 @@ flowchart LR
         SB["Switchboard._wake / Watches.step<br/>("sb","msg") outbox"]
         SEATS["Seats batch/clock/health/handover/recover<br/>("seats","msg") outbox"]
         STRAND["oc_strands.sweep<br/>("strand","msg") outbox"]
-        ALLOC["Allocator actuation / loop<br/>("alloc","msg") outbox"]
+        ALLOC["Allocator: commit_directive_and_notify · commit_look_checkpoint<br/>begin/attach/finish/resolve_external_actuation<br/>("alloc","msg") outbox"]
         CNOT["Claude/Neon Host ConductorNotices<br/>(warm-restarted on Mail)"]
     end
 
@@ -521,7 +521,7 @@ flowchart LR
 | Programs | `engine/engine.sqlite3` `meta_programs` (+8 typed columns; legacy policy columns frozen after cutover), `meta_legs` (rebuilt: reuses `status`), `meta_sessions` (+7 typed columns, `has_card1`), `meta_cursors` (typed bookmark columns), `meta_index_meta` (singleton; `meta_tenures` dropped at W4-A) | one program / socket leg / session / typed cursor / index singleton | rebuildable projection (read via read-only `Room` / `Store.reader` in `oc_meta.py` and `pane_room.py`, zero direct `meta_*` SQL in App readers) | `Meta.step` |
 | Listing summaries | `engine.sqlite3` `meta_program_summaries` (`meta.index`) | one program's listing summary, its semantic `coverage_fingerprint` and its dual-boundary `next_transition_at` | rebuildable (rebuilt by `Meta.step`; never migrated) | `Meta.step` / `engine/meta/index.py`; read by `Room.programs` only |
 | Events | `engine.sqlite3` `engine_events` (+ `engine_events_kind_id`) | one change-feed row (`program.changed`, `tenure.changed`, `prog.*`, `seat.*`) | durable change feed (RECORD_ONLY) | `Store.Tx.event`; read by `Room.changes` |
-| Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` | one program policy / global or program look | truth after explicit legacy cutover | `Allocator` only; Room reads without migration |
+| Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` and the 15 extended `alloc_*` tables (`alloc_queue`, `alloc_holds`, `alloc_hold_blockers`, `alloc_spikes`, `alloc_spike_programs`, `alloc_spike_families`, `alloc_ladders`, `alloc_ladder_rungs`, `alloc_directives`, `alloc_directive_seats`, `alloc_actuations`, `alloc_price_runs`, `alloc_price_cells`, `alloc_artifacts`, `alloc_notices`) | one program policy / global or program look / one queue entry, hold, spike, ladder, directive, actuation, price run and cell, artifact or notice | truth after explicit legacy cutover; `actions.sqlite3`, `state.json`, `statements.json` and `settings.json` carry no allocator authority | `Allocator` only (`commit_directive_and_notify`, `commit_look_checkpoint`, `begin/attach/finish/resolve_external_actuation`, `reconcile_step`, `prune_step`, `reclaim_artifacts`); `Room.allocator*` reads one WAL snapshot without migrating, and `[ap:153CP4]`/`[ap:UM3CSW]` are strictly one-way post-commit mirrors |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
 | Programs | `engine/engine.sqlite3` `prog_records`, `prog_meta` | one program record (wait, milestone, stop, resume, pause, program_config, the seven extended kinds), one program's seal-ledger row, or one SealQueue entry / the cutover gate and queue counters | truth (15 closed kinds; `program_config` is the sole policy authority and `pause` carries `until` as `due_at`; CAS `version`, zero `json_extract`; `program-seals.jsonl` and `seal-queue.json` retired) | `ProgRecords` (sole `prog_*` writer); read by `ProgramCards`, `oc_seal_ledger`, `SealQueue`, `Room.prog_records`, `Room.policy`, `Room.program` and the pane witnesses |
 | Programs | `engine/engine.sqlite3` `meta_program_truth`, `meta_leg_landings` (`meta/records.py`, **outside** `meta.index.TABLES`) | one program's durable truth row / one socket's durable landing row | truth (survives `oc.sh meta rebuild`: sensitivity class, job/card/SkyView/Brief/ProjectMap pointers, source commit; leg status, outcome, landing source/sequence, episode ids, note revision) | `Meta.step`, `Meta.land_leg` / `Meta.reopen_leg`; read by `Room.program`, `Room.program_sensitivity` and `Room.leg` |
@@ -587,7 +587,8 @@ row routes through it.
   `oc_room.main`, and the W2-B entry points: `engine.desk.mirror_mail`, `batch._settle`/`batch.on_mail_returned`,
   `queue.RETAIN_UNTIL_CLEARED`, `oc_inbox_agent.{seats,dismiss,requeue}`, `oc_steer.{run,run_manager}`,
   `oc_ask.ask`, `Switchboard._wake`, `Watches.step`, `ProgramCards.scheduled_wait`, `oc_strands.sweep`,
-  `Allocator.set_policy_and_notify`, `oc_optimizer.ring_conductor`, `oc_archive_schedule.deliver_notice` and
+  `Allocator.commit_directive_and_notify`, `Allocator.commit_look_checkpoint`, `Allocator.set_policy_and_notify`,
+  `oc_optimizer.ring_conductor`, `oc_archive_schedule.deliver_notice` and
   `ConductorNotices`.
 - **H19 single-source codecs and structured codes:** `anchor_ids.parse_handle` and `ap_core`,
   `session_ids.parse_session_id` and `prefix_claude_host_uuid`, `manager_session_ids.parse_manager_session`,

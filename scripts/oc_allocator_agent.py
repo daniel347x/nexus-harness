@@ -51,13 +51,12 @@ def duration(text: str) -> float:
 
 
 def load(state_dir: Path | None = None) -> dict:
-    """The pre-engine registry file (``current``, ``sessions``), read by ``oc.sh standing migrate``; never written."""
-    state_dir = STATE_DIR if state_dir is None else state_dir
-    try:
-        data = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    """No pre-engine registry remains: Seats is the allocator role's one authority (W6-Alloc).
+
+    ``STATE_DIR`` stays exported because ``oc.sh standing migrate`` resolves the old
+    path for its own one-time census; nothing here reads or writes it.
+    """
+    return {}
 
 
 def seats():

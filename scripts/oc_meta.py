@@ -694,7 +694,7 @@ _OLD_BLOCKS = {
 #   id=oc-meta@_blocks_compare,
 #   slice_labels=opc-engine,opc-allocator,
 #   kind=ast,
-#   comment=oc.sh meta compare blocks ‹window›: the allocator's seven blocks before M1a Leg 7 (_OLD_BLOCKS over the ledger's seat_role alone) beside what allocator_telemetry reads now (the session's row through rules.ROLE_BLOCKS, else Meta's derived reading), read-only over a ledger window (14d: the allocator's own): calls and sessions moved by old → new block with the rows behind them, the bootstrap's block token profiles old and new, and every SEAT LADDERS role's priced profile (what _list_rate prices a missing cell with), old and new.,
+#   comment=oc.sh meta compare blocks ‹window›: the allocator's seven blocks under the old seat_role-only reading, beside what allocator_telemetry reads now (the session's row through rules.ROLE_BLOCKS, else Meta's derived reading), read-only over a ledger window (14d: the allocator's own): calls and sessions moved by old → new block with the rows behind them, the bootstrap's block token profiles old and new, and every SEAT LADDERS role's priced profile (what _list_rate prices a missing cell with), old and new.,
 # ]
 def _blocks_compare(handle) -> dict:
     """The allocator's blocks, old and new, over one ledger window (``handle``: "14d", the allocator's long window)."""
@@ -728,14 +728,24 @@ def _blocks_compare(handle) -> dict:
         old = t.pricing_bootstrap(db, [{**run, "block": old_block(run["role"])} for run in runs], {}, until)[
             "tokens_per_hour"]
     try:
-        from engine.meta.feeds import WorkflowyRecords
-        from oc_common import extract_yaml_block
-        note = (WorkflowyRecords().root("[ap:UM3CSW]") or {}).get("note") or ""
-        ladder_roles = sorted((extract_yaml_block(note, "seat_ladders") or {}).get("roles") or {})
+        from engine.room import Room
+        room = None
+        try:
+            room = Room.open()
+            answer = room.allocator_ladders(overlay_scope=None, resolved=True)
+        finally:
+            if room is not None:
+                try:
+                    room.store.close()
+                except Exception:  # noqa: BLE001 - an already-closed reader closes nothing
+                    pass
+        if not isinstance(answer, dict) or answer.get("error") or answer.get("ok") is False:
+            raise RuntimeError("the typed ladders are unreadable")
+        ladder_roles = sorted(((answer.get("data") or {}).get("roles") or {}))
     except Exception as error:  # noqa: BLE001 — the ladders unread: said, and the rest still compared
         ladder_roles, unread = [], f"{type(error).__name__}: {error}"
     else:
-        unread = None if ladder_roles else "no roles read from SEAT LADDERS [ap:UM3CSW]"
+        unread = None if ladder_roles else "no roles read from engine.sqlite3"
 
     def priced(role, profiles, block_of):   # oc_allocator_price._list_rate's profile for a missing cell
         key = role if profiles.get(role) else _role(role)

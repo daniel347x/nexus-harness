@@ -580,9 +580,23 @@ def test_same_inputs_same_bytes_and_no_input_mutation(statements, agents):
 
 def test_main_and_fast_imports(statements, agents, tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    (tmp_path / "statements.json").write_text(json.dumps(statements), encoding="utf-8")
-    assert compile.main(["--agents-dir", str(agents)]) == 0
+    path = tmp_path / "statements.json"
+    path.write_text(json.dumps(statements), encoding="utf-8")
+    assert compile.main(["--statements", str(path), "--agents-dir", str(agents)]) == 0
     assert json.loads(capsys.readouterr().out)["schema"] == "allocator-programs/1"
+    # With no --statements the default input is the typed engine itself, compiled without a Workflowy client.
+    from engine.alloc import Allocator
+    from engine.store import Store
+    store = Store.open()
+    try:
+        Allocator(store).create_queue_entry(row={"queue_key": "[ap:PROG01]", "program": "[ap:PROG01]",
+                                                 "words": "fixture", "class": "important", "care": "flexible",
+                                                 "source": "dan"}, updated_by="fixture")
+    finally:
+        store.close()
+    assert compile.main(["--agents-dir", str(agents)]) == 0
+    typed = json.loads(capsys.readouterr().out)
+    assert typed["schema"] == "allocator-programs/1" and typed["programs"][0]["program"] == "[ap:PROG01]"
     probe = subprocess.run(
         [sys.executable, "-c", "import oc_allocator_compile, sys; "
          "assert not any(n in sys.modules for n in ['oc_common', 'oc_view', 'fastmcp']); "

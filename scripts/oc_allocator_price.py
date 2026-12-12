@@ -16,12 +16,14 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 import statistics
 import sys
 
 from oc_allocator import MIN_SEAT_HOURS, RULES, model_family, AGENTS_DIR, _is_num
-from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, state_dir, compile_programs
+from oc_allocator_compile import LANGUAGE, SeatCatalog, care_value, state_dir, compile_programs, compile_from_room
 from allocator_windows import has_paced_line
+from engine.alloc.models import Cap, Lookback, PriceCell, cap_limit_amount, parse_cap
 
 
 PRIORS = {
@@ -73,7 +75,31 @@ def _figure(value, label):
 
 
 def _canonical(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    """Canonical text for hashes and ordering; typed codecs and tuple keys render deterministically."""
+    return json.dumps(_jsonable(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+_TUPLE_KEY = "\u0000tuple\u0000"
+
+
+def _json_key(key):
+    if isinstance(key, str):
+        return key
+    if isinstance(key, tuple):
+        return _TUPLE_KEY + json.dumps(list(key), ensure_ascii=False, separators=(",", ":"))
+    return str(key)
+
+
+def _jsonable(value):
+    if isinstance(value, dict):
+        return {_json_key(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, Cap):
+        return {"kind": value.kind, "value": value.value, "unit": value.unit}
+    if isinstance(value, Lookback):
+        return {"duration_seconds": value.duration_seconds}
+    return value
 
 
 def _role(value):
@@ -237,8 +263,12 @@ def _profile_basis(window, now=None):
 
 
 def _multiplier(program, window, context):
-    key = f"{program.get('key', program.get('program'))}|{window['account']}"
-    value = (context.get("multipliers") or {}).get(key)
+    # Typed ``(program, account)`` joins first; a pre-P5 caller may still carry the text form.
+    key = (program.get('key', program.get('program')), window['account'])
+    multipliers = context.get("multipliers") or {}
+    value = multipliers.get(key)
+    if value is None:
+        value = multipliers.get(f"{key[0]}|{key[1]}")
     if value is None:
         value = (program.get("multiplier") or {}).get(window["account"])
     if value is None:
@@ -552,7 +582,7 @@ def _uses_window(selected, seat, window, plan, context):
 #   id=oc-allocator-price@fits_now,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Checks native limits and role choices with shared reset-local ChatGPT fleet funding; one-account and other-provider windows keep their original kernel and exact rolling breakpoints.,
+#   comment=Checks native limits and role choices with shared reset-local ChatGPT fleet funding; one-account and other-provider windows keep their original kernel and exact rolling breakpoints, and a program cap is measured through the typed Cap codec.,
 # ]
 def fits_now(plan, context, profiles=None):
     """Apply the contract's native-window kernel to a proposed spend profile.
@@ -669,7 +699,7 @@ def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
                 return _refusal(window, "bucket", excess, until)
             cap = (program.get("cap") or {}).get(window["pool"])
             if cap is not None:
-                amount = float(cap[:-1]) / 100 * limit if isinstance(cap, str) and cap.endswith("%") else float(cap)
+                amount = cap_limit_amount(parse_cap(cap), limit)
                 if mean > amount + 1e-9:
                     return _refusal(window, "bucket", mean - amount, until)
             if not funding["fits"]:
@@ -685,7 +715,7 @@ def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
                     allowed += (program.get("extras") or {}).get(window["id"], 0)
                 cap = (program.get("cap") or {}).get(window["pool"])
                 if cap is not None:
-                    amount = float(cap[:-1]) / 100 * limit if isinstance(cap, str) and cap.endswith("%") else float(cap)
+                    amount = cap_limit_amount(parse_cap(cap), limit)
                     allowed = min(allowed, amount)
                 check["allowed"] = allowed
             if mean - check["allowed"] > 1e-9:
@@ -697,7 +727,7 @@ def _window_refusal(window, proposed, program, now, period_cuts, _cache=None):
 #   id=oc-allocator-price@_window_checks,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prepares the shared kernel's exact breakpoint bounds once per profile geometry; preserves resets reserve first-use openings and the twelve-hour risk switch.,
+#   comment=Prepares the shared kernel's exact breakpoint bounds once per profile geometry; preserves resets reserve first-use openings the twelve-hour risk switch and typed Cap allowances.,
 # ]
 def _window_checks(window, profile, now, end, period_cuts):
     """Separate invariant native bounds from the candidate's changing spend."""
@@ -963,7 +993,7 @@ def _capacity(plan, program, context, rate_by_window, throughput, target, work_l
             room = math.inf
             cap = (program.get("cap") or {}).get(window["pool"])
             if cap is not None:
-                amount = float(cap[:-1]) / 100 * window["limit"] if isinstance(cap, str) and cap.endswith("%") else float(cap)
+                amount = cap_limit_amount(parse_cap(cap), window["limit"])
                 room = min(room, amount - spent.get(key, 0))
             capped = min(capacity, max(0, room) / per_work)
             if capped < capacity:
@@ -1202,15 +1232,87 @@ def _price(plan, context, shared):
     return _rounded(result)
 
 
+_CANONICAL_PROGRAM = re.compile(r"\[ap:[A-Za-z0-9]{6}\]")
+
+
 # @beacon[
 #   id=oc-allocator-price@price,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Prices one unchanged plan with labelled activity priors and native rates; names actual envelope limits separately from fits_now without changing a figure or inventing a finish date.,
+#   comment=Prices one unchanged plan with labelled activity priors and native rates; names actual envelope limits separately from fits_now without changing a figure or inventing a finish date, and an optional Allocator channel records the same run plus opaque-id typed cells without ever importing Room.,
 # ]
-def price(plan: dict, context: dict) -> dict:
-    """§6.1: one deterministic tag with work limits, not a solve or an action."""
-    return _price(plan, context, {"draws": _Draws(context.get("seed", 1)), "simulations": {}})
+def price(plan: dict, context: dict, *, allocator=None, run_id: str | None = None,
+          look_id: str | None = None) -> dict:
+    """§6.1: one deterministic tag with work limits, not a solve or an action.
+
+    ``allocator`` is the optional W6 persistence channel: when supplied, the same figures
+    are recorded as one ``alloc_price_runs`` header plus one ``alloc_price_cells`` row per
+    priced ladder/seat/window through ``Allocator.record_price_run`` only. The default
+    ``None`` keeps this call pure, deterministic and byte-identical.
+    """
+    result = _price(plan, context, {"draws": _Draws(context.get("seed", 1)), "simulations": {}})
+    if allocator is not None:
+        _record_price_run(allocator, plan, context, result, run_id=run_id, look_id=look_id)
+    return result
+
+
+def _speed_cell(context, seat):
+    """One seat's measured speed factor, or the honest prior when nothing was measured."""
+    measured = (context.get("speed") or {}).get(seat)
+    if isinstance(measured, dict):
+        value, label = measured.get("value"), measured.get("label", "prior")
+    elif isinstance(measured, (int, float)) and not isinstance(measured, bool):
+        value, label = measured, "measured"
+    else:
+        value, label = 1.0, "prior"
+    return (float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 1.0,
+            label if label in ("measured", "prior", "unmeasured") else "prior")
+
+
+def _record_price_run(allocator, plan, context, result, *, run_id=None, look_id=None):
+    """Build opaque-id typed cells from the same priced ladders and record one run."""
+    program = _program(plan, context)
+    raw_program = str(plan.get("program") or (context.get("program") or {}).get("program") or "")
+    record_program = raw_program if _CANONICAL_PROGRAM.fullmatch(raw_program) else None
+    fingerprint = str(result.get("inputs_sha256") or "")
+    resolved_run_id = run_id or f"price-{fingerprint[:16]}"
+    basis = fingerprint or hashlib.sha256(_canonical([plan, context]).encode()).hexdigest()
+    cells, seen = [], set()
+    for ladder_name, ladder in sorted((program.get("ladders") or {}).items()):
+        roles = ladder.get("roles") or []
+        role = roles[0] if roles else ladder_name
+        for seat in ladder.get("seats") or ():
+            agent = str(seat.get("agent") or seat.get("seat") or "")
+            for window in context.get("windows") or []:
+                identity = ladder_name, role, agent, window["id"]
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                rate = _rate(seat.get("seat"), role, ladder_name, window, program, context)
+                routes = seat.get("routes") or ()
+                route = next((r for r in routes if window.get("pool") in (r.get("pool"), r.get("account")) or
+                              window.get("account") in (r.get("pool"), r.get("account"))),
+                             routes[0] if routes else {})
+                account = str(route.get("account") or window.get("account") or "")
+                speed_value, speed_label = _speed_cell(context, seat.get("seat"))
+                label = rate.get("label") or "unmeasured"
+                cell_id = hashlib.sha256("\0".join((
+                    resolved_run_id, raw_program, ladder_name, role, agent, account,
+                    window["id"])).encode()).hexdigest()[:32]
+                cells.append(PriceCell(
+                    cell_id=cell_id, run_id=resolved_run_id, program=raw_program, ladder=ladder_name,
+                    role=role, agent=agent, model=str(seat.get("model") or ""),
+                    effort=str(seat.get("effort") or ""), account=account,
+                    pool=str(route.get("pool") or window.get("pool") or ""),
+                    window_id=window["id"], mean_rate=rate.get("mean"), p90_rate=rate.get("p90"),
+                    evidence_label=label if label in ("measured", "prior", "unmeasured") else "unmeasured",
+                    speed_value=speed_value, speed_label=speed_label,
+                    fallback_code=str(rate.get("fallback") or "")))
+    allocator.record_price_run(
+        run_id=resolved_run_id, look_id=look_id, program=record_program,
+        seed=int(context.get("seed", 1)), basis_fingerprint=basis,
+        created_at=context.get("now"), cells=cells)
+    return resolved_run_id
 
 
 # @beacon[
@@ -1292,7 +1394,7 @@ def option_ratios(program: dict, context: dict) -> dict:
                 cell[window["id"]] = {k: rate[k] for k in ("mean", "p90", "label")}
                 if rate["fallback"]:
                     fallbacks.add(rate["fallback"])
-            prices[f"{seat['seat']}|{name}"] = cell
+            prices[(seat["seat"], name)] = cell
             measured = (context.get("speed") or {}).get(seat["seat"])
             speed[seat["seat"]] = measured if measured is not None else {"value": 1.0, "label": "prior"}
     return _rounded({"options": options, "prices": prices, "speed": speed, "fallbacks": sorted(fallbacks)})
@@ -1364,11 +1466,50 @@ def _text(tag, *, all_windows=False):
     return "\n".join(lines)
 
 
+def _saved_look():
+    """The newest committed look's evaluator context and record, strictly from Room and its artifact rows."""
+    from engine.room import Room
+    missing = "No saved evaluator look exists yet; use allocator run or an explicit --context FILE."
+    try:
+        room = Room.open()
+    except Exception as error:  # no store, no schema, no admission: the same honest refusal
+        raise ValueError(missing) from error
+    try:
+        answer = room.allocator_report()
+        report = answer.get("data") or {}
+        rows = ((room.allocator_artifacts(look_id=report.get("look_id"), artifact_kind="look_snapshot",
+                                         limit=1).get("data") or {}).get("items") or [])
+        if not rows:
+            rows = ((room.allocator_artifacts(artifact_kind="look_snapshot", limit=1).get("data") or {})
+                    .get("items") or [])
+    finally:
+        room.store.close()
+    if not rows:
+        raise ValueError(missing)
+    path = Path(rows[0]["path"])
+    try:
+        look = json.loads(path.read_text(encoding="utf-8"))
+        context = look["evaluator_context"]
+    except (OSError, ValueError, KeyError) as error:
+        raise ValueError(missing) from error
+    return context, look, path
+
+
+def _statements_document():
+    """The live allocator statements through their one launcher owner; no stored statements file is read."""
+    from allocator_actuation import _invoke
+    result = _invoke(["allocator_statements", "read"])
+    if result.get("exit_code") not in (0, None):
+        raise ValueError((result.get("stderr") or result.get("stdout") or result.get("error")
+                          or "the allocator statements are unreadable").strip())
+    return json.loads(result.get("stdout") or "{}")
+
+
 # @beacon[
 #   id=oc-allocator-price@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Resolves saved look and sidecar paths before pricing recorded seats through the shared cockpit projection; labels first-seat fallbacks and preserves explicit plans and complete local text or JSON.,
+#   comment=Prices recorded seats from the newest committed look read through Room and its look_snapshot artifact, never a state or statements sidecar; a program absent from the context compiles from Room, class and care sweeps take the recorded statements or read the live ones through their launcher owner, and explicit plans plus the complete local text or JSON stay unchanged.,
 # ]
 def main(argv=None):
     """Price recorded choices and their resolved sidecars, preserving explicit plans and the evaluator."""
@@ -1389,19 +1530,11 @@ def main(argv=None):
         if args.context:
             context = json.loads(Path(args.context).read_text(encoding="utf-8"))
         else:
-            try:
-                state = json.loads((state_dir() / "state.json").read_text(encoding="utf-8"))
-                path = Path(state["last_allocation"])
-                path = path if path.is_absolute() else state_dir() / path
-                look = json.loads(path.read_text(encoding="utf-8"))
-                context = look["evaluator_context"]
-            except (OSError, KeyError) as error:
-                raise ValueError("No saved evaluator look exists yet; use allocator run or an explicit --context FILE.") from error
+            context, look, path = _saved_look()
         context.update(runs=args.runs, seed=args.seed)
         program = _program({"program": args.program}, context)
         if not program:
-            saved = json.loads((state_dir() / "statements.json").read_text(encoding="utf-8"))
-            compiled = compile_programs(saved, {}, str(AGENTS_DIR))
+            compiled = compile_from_room()
             program = next(p for p in compiled["programs"] if p["key"] == args.program)
             context["program"] = program
         plan, plan_label = None, None
@@ -1458,8 +1591,8 @@ def main(argv=None):
                 plans.append(variant)
             if "care" in axes or "class" in axes:
                 source = context.get("statements")
-                if source is None and (state_dir() / "statements.json").exists():
-                    source = json.loads((state_dir() / "statements.json").read_text(encoding="utf-8"))
+                if source is None:
+                    source = _statements_document()
                 if source is not None:
                     variants = {}
                     for variant in plans:

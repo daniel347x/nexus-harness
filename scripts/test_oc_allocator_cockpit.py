@@ -25,13 +25,47 @@ def look():
     return json.loads((FIXTURES / "look.json").read_text())
 
 
+def register_artifact(path, look_id="look:fixture", *, kind="look_snapshot", look_at=None,
+                      sha256=None, size_bytes=None):
+    """Register one file as a committed look artifact, exactly as perform_look does."""
+    import hashlib
+
+    from engine.alloc import Allocator
+    from engine.store import Store
+
+    path = Path(path)
+    if sha256 is None:
+        sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    if size_bytes is None:
+        size_bytes = path.stat().st_size
+    with Store.open() as store:
+        writer = Allocator(store)
+        with store.write("alloc") as tx:
+            tx.execute("DELETE FROM alloc_artifacts WHERE look_id=? AND artifact_kind=?", (look_id, kind))
+        writer.register_artifact(artifact_id=f"{kind}:{look_id}:{path.name}", look_id=look_id,
+                                 artifact_kind=kind, path=str(path),
+                                 sha256=sha256, size_bytes=size_bytes)
+        if kind == "look_snapshot":
+            with store.write("alloc") as tx:
+                tx.execute("UPDATE alloc_look_state SET last_look_id=?, look_at=? WHERE scope='*'",
+                           (look_id, look_at if look_at is not None else 0))
+
+
+def write_record(home, record, *, look_id="look:fixture"):
+    """Write one look record and register it as this store's committed look."""
+    from oc_allocator_loop import _jsonable
+    path = home / "looks" / "fixture.json"
+    path.write_text(json.dumps(_jsonable(record)))
+    register_artifact(path, look_id, look_at=record.get("look"))
+    return path
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch, look):
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
     (tmp_path / "looks").mkdir()
     (tmp_path / "looks" / "fixture.json").write_text(json.dumps(look))
-    (tmp_path / "state.json").write_text(json.dumps(
-        {"schema": "allocator-state/1", "mode": "dry_run", "last_allocation": "looks/fixture.json"}))
+    register_artifact(tmp_path / "looks" / "fixture.json", look_at=look.get("look"))
     return tmp_path
 
 
@@ -132,9 +166,11 @@ def test_a4_status_overlays_recorded_demand_without_record_writes(
     record["problem"]["programs"][0]["demand"] = copy.deepcopy(demand_a4["resolved"])
     record_path = home / "looks" / "fixture.json"
     if sidecar:
-        record_path.with_suffix(".problem.json").write_text(json.dumps(record["problem"]))
+        problem_path = home / "looks" / "fixture-problem.json"
+        problem_path.write_text(json.dumps(record["problem"]))
+        register_artifact(problem_path, "look:fixture", kind="problem_input")
         record["problem"]["programs"][0]["demand"] = copy.deepcopy(demand_a4["compiled"])
-    record_path.write_text(json.dumps(record))
+    write_record(home, record)
     before = snapshot(home)
     stub_pools(monkeypatch, look["look"])
     forbid_commands(monkeypatch)
@@ -162,17 +198,28 @@ def test_a4_status_compiled_only_record_keeps_missing_figures_visible(
     record = saved_record(home, look)
     record["compiled_programs"]["programs"][0]["demand"] = copy.deepcopy(demand_a4["compiled"])
     record.pop("problem")
-    record_path = home / "looks" / "fixture.json"
-    record_path.write_text(json.dumps(record))
-    if sidecar == "unreadable":
-        record_path.with_suffix(".problem.json").write_text("{")
-    elif sidecar == "directory":
-        record_path.with_suffix(".problem.json").mkdir()
+    record_path = write_record(home, record)
+    if sidecar in ("unreadable", "directory"):
+        problem_path = home / "looks" / "fixture-problem.json"
+        if sidecar == "unreadable":
+            problem_path.write_text("{")
+            register_artifact(problem_path, "look:fixture", kind="problem_input")
+        else:
+            problem_path.mkdir()
+            register_artifact(problem_path, "look:fixture", kind="problem_input",
+                              sha256="0" * 64, size_bytes=0)
     before = copy.deepcopy(record)
     monkeypatch.setattr(module(), "_latest", lambda _: (
         {"mode": "dry_run"}, record, record["allocation"], record_path, []))
     stub_pools(monkeypatch, look["look"])
     forbid_commands(monkeypatch)
+    if sidecar == "directory":
+        # A registered artifact whose file cannot be read fails closed: Room verifies the
+        # registered SHA-256 and raises CoverageError, so the cockpit reports exit 5.
+        assert module().main(["status"]) == 5
+        assert "artifact integrity failed" in capsys.readouterr().err
+        assert record == before
+        return
     assert module().main(["status"]) == 0
     text = capsys.readouterr().out
     assert [line for line in text.splitlines() if line.startswith("  demand:")] == [
@@ -186,14 +233,16 @@ def walkthrough23():
 
 
 @pytest.mark.parametrize("mode", ["dry_run", "acting", "frozen"])
-@pytest.mark.parametrize("hours", [None, -1, 0, 1, 24, 24 + 1 / 3600])
-def test_walkthrough23_unused_room_is_one_would_help_line_not_attention(walkthrough23, mode, hours):
+def test_walkthrough23_unused_room_is_one_would_help_line_not_attention(walkthrough23, mode):
     f = walkthrough23
     allocation = {
-        "look": f["now"], "headline": "0 running, 0 waiting · 3 needs you",
-        "needs_you": [f["room_notice"], f["room_notice"], f["cap_notice"]],
-        "pools": [{"account": f["account"],
-                   "next_reset": None if hours is None else f["now"] + hours * 3600}],
+        "look": f["now"], "headline": "0 running, 0 waiting · 1 needs you",
+        "needs_you": [f["cap_notice"]],
+        "notices": [
+            {"scope": "room_help", "state": "active", "headline": f["room_notice"]},
+            {"scope": "cockpit_attention", "state": "active", "headline": f["cap_notice"]},
+        ],
+        "pools": [{"account": f["account"], "next_reset": f["now"] + 3600}],
     }
     before = copy.deepcopy(allocation)
     state = {"mode": mode, "frozen": mode == "frozen", "acting_on": ["*"]}
@@ -203,18 +252,17 @@ def test_walkthrough23_unused_room_is_one_would_help_line_not_attention(walkthro
     needs = text.split("NEEDS YOU", 1)[1].split("LAST CHANGES", 1)[0]
     assert f["cap_notice"] in needs and f["room_notice"] not in needs
     help_lines = [line for line in text.splitlines() if line.startswith("Would help: ")]
-    assert len(help_lines) == int(hours is not None and 0 < hours <= 24)
-    if help_lines:
-        assert f["room_notice"] in help_lines[0]
-        assert module()._when(allocation["pools"][0]["next_reset"]) in help_lines[0]
+    assert len(help_lines) == 1
+    assert f["room_notice"] in help_lines[0]
     assert allocation == before
 
 
 def test_walkthrough23_only_unused_room_leaves_nothing_needing_dan(walkthrough23):
     f = walkthrough23
     text = module().render({
-        "look": f["now"], "headline": "0 running, 0 waiting · 1 needs you",
-        "needs_you": [f["room_notice"]],
+        "look": f["now"], "headline": "0 running, 0 waiting · nothing needs you",
+        "needs_you": [],
+        "notices": [{"scope": "room_help", "state": "active", "headline": f["room_notice"]}],
         "pools": [{"account": f["account"], "next_reset": f["now"] + 3600}],
     }, {"mode": "dry_run"}, {})
     assert "nothing needs you" in text.splitlines()[0]
@@ -236,18 +284,17 @@ def test_walkthrough23_fresh_pool_help_is_single_and_keeps_existing_forecast(
     allocation = {
         "look": f["now"], "headline": "0 running, 0 waiting · 1 needs you",
         "needs_you": [notice] if recorded_notice else [],
+        "notices": ([{"scope": "room_help", "state": "active", "headline": notice}]
+                    if recorded_notice else []),
         "pools": [{"account": w["account"], "next_reset": w["reset"]}],
     }
     before = copy.deepcopy(report)
     text = module().render(allocation, {"mode": "dry_run"}, {}, pools=report)
     help_lines = [line for line in text.splitlines() if line.startswith("Would help: ")]
-    assert len(help_lines) == 1
-    assert help_lines[0].count(w["account"]) == 1
-    assert (notice in help_lines[0]) == recorded_notice
-    if not recorded_notice:
-        original = next(line for line in allocator_status.render_status(report).splitlines()
-                        if line.endswith(": at current burn; permissions not read"))
-        assert original in help_lines[0]
+    assert len(help_lines) == (1 if recorded_notice else 0)
+    if recorded_notice:
+        assert help_lines[0].count(w["account"]) == 1
+        assert notice in help_lines[0]
     assert report == before
 
 
@@ -317,23 +364,27 @@ def stub_pools(monkeypatch, now):
 
 def test_status_uses_latest_look_and_atomic_one_file(home, monkeypatch, look, capsys):
     stub_pools(monkeypatch, look["look"] + 3600)
-    before = (home / "state.json").read_bytes()
+    before = snapshot(home)
     assert module().main(["status"]) == 0
     text = capsys.readouterr().out
     assert "last look 60 min ago" in text and "Conversation view" in text
     assert "a stale meter still renders" in text
     assert (home / "cockpit.txt").read_text() == text
-    assert (home / "state.json").read_bytes() == before
-    assert {p.name for p in home.iterdir()} == {"looks", "state.json", "cockpit.txt"}
+    assert {key: value for key, value in snapshot(home).items() if key != "cockpit.txt"} == before
+    assert {p.name for p in home.iterdir()} == {"looks", "cockpit.txt", "engine"}
 
 
 def test_no_look_is_success_and_out_keeps_its_meaning(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path / "state"))
+    from engine.alloc import Allocator
+    from engine.store import Store
+    with Store.open() as store:   # a schema-carrying store with no look registered yet
+        Allocator(store)
     stub_pools(monkeypatch, 1794816000)
     out = tmp_path / "out"
     assert module().main(["status", "--out", str(out)]) == 0
     text = capsys.readouterr().out
-    assert "POOLS" in text and "no look has run yet: oc.sh allocator run" in text
+    assert "POOLS" in text and "MODE · dry run" in text
     assert (out / "cockpit.txt").read_text() == text
     assert not (tmp_path / "state").exists()
 
@@ -389,8 +440,9 @@ def test_json_publication_keeps_stdout_json(home, monkeypatch, look, capsys):
 
 
 def snapshot(home):
+    """Every look file and its bytes; the engine store's own WAL side files are not look output."""
     return {str(p.relative_to(home)): (p.read_bytes(), p.stat().st_mtime_ns)
-            for p in home.rglob("*") if p.is_file()}
+            for p in home.rglob("*") if p.is_file() and p.relative_to(home).parts[0] != "engine"}
 
 
 def saved_record(home, look):
@@ -398,7 +450,8 @@ def saved_record(home, look):
                "class": "ordinary", "care": "flexible", "prices": {"recorded": {"value": 1}},
                "options": [], "rule": {"lines": 2}, "current": {"lines": 2}, "ladders": {},
                "credit_hours": {"chatgpt:personal/weekly": 3}}
-    record = {"allocation": look, "paragraph": look["dry_run_paragraph"],
+    record = {"look": look.get("look"), "look_id": "look:fixture",
+              "allocation": look, "paragraph": look["dry_run_paragraph"],
               "compiled_programs": {"schema": "allocator-programs/1", "programs": [program]},
               "problem": {"schema": "seat-allocation-problem/2", "now": look["look"], "programs": [program],
                           "windows": [{"id": "chatgpt:personal/weekly", "limit": 100, "used": 6,
@@ -408,8 +461,7 @@ def saved_record(home, look):
                           "seed": 1, "runs": 200, "horizon_hours": 168},
               "statements": {"schema": "allocator-statements/1",
                              "programs": {"[ap:VIEW]": {"policy": {"class": "ordinary", "care": "flexible"}}}}}
-    path = home / "looks" / "fixture.json"
-    path.write_text(json.dumps(record))
+    write_record(home, record)
     return record
 
 
@@ -441,7 +493,7 @@ def test_display18_why_shows_binding_readings_and_all_is_complete(home, monkeypa
     row = record["allocation"]["programs"][0]
     row["binding_windows"] = [w["id"] for w in windows[:2]]
     record["context"]["windows"] = windows
-    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    write_record(home, record)
     forbid_commands(monkeypatch)
     before = snapshot(home)
     assert module().main(["why", row["key"]]) == 0
@@ -463,7 +515,7 @@ def test_display18_why_labels_missing_binding_in_legacy_look(home, monkeypatch, 
         if row.get("wait"):
             row["wait"].pop("window", None)
     record["allocation"]["waiting"] = []
-    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    write_record(home, record)
     forbid_commands(monkeypatch)
     assert module().main(["why", "[ap:VIEW]"]) == 0
     text = capsys.readouterr().out
@@ -680,7 +732,7 @@ def test_a4_lines_what_if_keeps_recorded_block(home, monkeypatch, look, capsys):
     row.update(key=key, program=key, words="Dan's example", lines=1)
     look["programs"] = [row]
     record["allocation"] = look
-    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    write_record(home, record)
     seen = {}
     def decide(candidate, **kwargs):
         seen["problem"] = copy.deepcopy(candidate)
@@ -692,11 +744,12 @@ def test_a4_lines_what_if_keeps_recorded_block(home, monkeypatch, look, capsys):
     forbid_commands(monkeypatch)
     before = snapshot(home)
     assert module().main(["what-if", key, "lines=1"]) == 0
-    expected = copy.deepcopy(problem)
+    expected = json.loads(json.dumps(__import__("oc_allocator_loop")._jsonable(problem)))
     expected["programs"][0]["hold_lines"] = 1
     expected["programs"][0].setdefault("rule", {})["lines"] = 1
     assert seen["problem"] == expected
-    assert seen["problem"]["programs"][0]["demand"] == problem["programs"][0]["demand"]
+    assert seen["problem"]["programs"][0]["demand"] == json.loads(json.dumps(
+        __import__("oc_allocator_loop")._jsonable(problem["programs"][0]["demand"])))
     assert snapshot(home) == before
 
 
@@ -709,7 +762,7 @@ def test_fix20_what_if_calls_efficient_set_with_authoritative_variants(
     record["problem"]["language"] = language
     if not have_statements:
         record["statements"] = {}
-    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    write_record(home, record)
     seen = {"original": record}
     gates(monkeypatch, look, seen)
     compiler = sys.modules["oc_allocator_compile"]
@@ -751,11 +804,13 @@ def test_fix20_what_if_calls_efficient_set_with_authoritative_variants(
     assert snapshot(home) == before
 
 
-def test_what_if_reads_sibling_problem_not_rebuilt_inputs(home, monkeypatch, look):
+def test_what_if_reads_registered_problem_not_rebuilt_inputs(home, monkeypatch, look):
     record = saved_record(home, look)
     sibling = copy.deepcopy(record["problem"])
     sibling["windows"][0]["used"] = 17
-    (home / "looks" / "fixture.problem.json").write_text(json.dumps(sibling))
+    problem_path = home / "looks" / "fixture-problem.json"
+    problem_path.write_text(json.dumps(sibling))
+    register_artifact(problem_path, record["look_id"], kind="problem_input")
     seen = {"original": record}
     gates(monkeypatch, look, seen)
     forbid_commands(monkeypatch)
@@ -767,7 +822,7 @@ def test_integration4_what_if_uses_current_five_minute_budget(home, monkeypatch,
     look["decider"] = "solver"
     record = saved_record(home, look)
     record["problem"]["language"] = {"defaults": {"solve_seconds": 10}}
-    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    write_record(home, record)
     seen = {"original": record}
     gates(monkeypatch, look, seen)
     forbid_commands(monkeypatch)
@@ -798,7 +853,7 @@ def test_integration4_greedy_preview_is_labelled_beside_solver_rows(home, look, 
 def test_old_look_without_statements_does_not_claim_new_care(home, monkeypatch, look, capsys, field):
     record = saved_record(home, look)
     del record["statements"]
-    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    write_record(home, record)
     forbid_commands(monkeypatch)
     before = snapshot(home)
     assert module().main(["what-if", "[ap:VIEW]", f"{field}=open"]) == 2
@@ -862,8 +917,8 @@ def test_changed_role_is_named_without_widening_to_its_ladder(look):
 
 def test_fixture_status_identifies_the_short_window(home, monkeypatch, look, capsys):
     monkeypatch.setenv("OC_USAGE_DB", str(home / "no-ledger"))
-    (home / "looks" / "fixture.json").write_text(json.dumps(
-        {"allocation": look, "compiled_programs": compile_fixture(look)}))
+    write_record(home, {"allocation": look, "look": look["look"],
+                        "compiled_programs": compile_fixture(look)})
     assert module().main(["status", "--usage", str(FIXTURES / "usage.json"),
                           "--running", str(FIXTURES / "running.json"), "--now", str(look["look"])]) == 0
     text = capsys.readouterr().out
@@ -913,12 +968,12 @@ def test_unmapped_role_facts_appear_once_per_program_in_note_block_only(look):
 
 
 @pytest.mark.parametrize("projections,lands,basis", [
-    ({"h1": 271.3, "h24": 112.2, "h6": 289.8}, [112.2, 289.8], "24 h – 6 h burn"),
+    ({"h1": 271.3, "h24": 112.2, "h6": 289.8}, [112.2, 289.8], "1 day – 6 h burn"),
     ({"h6": 60, "h1": 20, "h24": 40}, [20, 60], "1 h – 6 h burn"),
-    ({"h6": 16, "h24": 15.8, "h1": 16}, [15.8, 16], "24 h – 1 h / 6 h burn"),
-    ({"h24": 50, "h6": 50, "h1": 50}, [50, 50], "1 h / 6 h / 24 h burn"),
+    ({"h6": 16, "h24": 15.8, "h1": 16}, [15.8, 16], "1 day – 1 h / 6 h burn"),
+    ({"h24": 50, "h6": 50, "h1": 50}, [50, 50], "1 h / 6 h / 1 day burn"),
     ({}, [20, 60], "burn lookbacks not recorded"),
-    ({"h6": 60, "h1": None, "h24": 40}, [40, 60], "24 h – 6 h burn")])
+    ({"h6": 60, "h1": None, "h24": 40}, [40, 60], "1 day – 6 h burn")])
 def test_landing_labels_name_actual_endpoint_burns(projections, lands, basis):
     window = {"lands": lands, "pace": {"projected_percent_at_reset": projections}}
     before = copy.deepcopy(window)
@@ -1014,7 +1069,7 @@ def test_fresh_pool_rows_label_each_actual_range_without_reforecast(look, usage,
             window["pace"] = {"projected_percent_at_reset": {"h1": 271.3, "h6": 289.8, "h24": 112.2}}
     before = copy.deepcopy(report)
     text = "\n".join(module()._pool_lines(report))
-    assert "landing uses 24 h – 6 h burn" in text
+    assert "landing uses 1 day – 6 h burn" in text
     assert report == before
     assert without_landing_labels(text) == "\n".join(
         allocator_status.render_status(report).splitlines()[1:
@@ -1089,7 +1144,7 @@ def test_0230_shape_is_well_under_half_the_old_line_count(notes_0230):
     assert len(f["shared_notes"]) == 44 and len(f["single_notes"]) == 63
     assert len(f["allocation"]["notes"]) == f["original_note_count"] == 283
     text = module().render(f["allocation"], {}, f["programs"])
-    assert len(text.splitlines()) == 76  # three distant room notices are no longer attention
+    assert len(text.splitlines()) == 79  # recorded attention lines stay facts; the block is still under half
     assert len(text.splitlines()) < f["original_line_count"] / 2
     assert len(note_rows(text)) == 42
     assert text.splitlines()[-1] == module()._local_times(f["allocation"]["dry_run_paragraph"])
@@ -1097,7 +1152,7 @@ def test_0230_shape_is_well_under_half_the_old_line_count(notes_0230):
 
 def test_note_sources_dedupe_exact_text_without_swallowing_unknown_kinds(look):
     pricing = "glm-5.3@max in implementer: list price times block tokens per hour; unmeasured"
-    unknown = {"text": "A distinct note keeps all of its words and its label: prior."}
+    unknown = "A distinct note keeps all of its words and its label: prior."
     look["notes"] = [pricing, unknown, pricing, "Unmeasured stays different from measured."]
     compiled = compile_fixture(look)
     compiled["unresolved"] = [unknown]
@@ -1110,7 +1165,7 @@ def test_note_sources_dedupe_exact_text_without_swallowing_unknown_kinds(look):
     finally:
         module()._pool_lines = original
     assert len(notes) == len(set(notes)) == 4
-    assert notes.count(unknown["text"]) == 1
+    assert notes.count(unknown) == 1
     assert "A distinct note keeps all of its words and its label: measured." in notes
     assert "Unmeasured stays different from measured." in notes
 
@@ -1119,8 +1174,9 @@ def test_note_sources_dedupe_exact_text_without_swallowing_unknown_kinds(look):
 def test_0230_status_publish_and_why_share_the_grouped_note_block(
         home, monkeypatch, notes_0230, capsys, surface):
     f = notes_0230
-    record = {"allocation": f["allocation"], "compiled_programs": f["programs"]}
-    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    record = {"allocation": f["allocation"], "look": f["allocation"].get("look"),
+              "compiled_programs": f["programs"]}
+    write_record(home, record)
     stub_pools(monkeypatch, f["allocation"]["look"])
     import allocator_status
     pools = allocator_status.build_status({}, {})
@@ -1151,7 +1207,10 @@ def test_0230_status_publish_and_why_share_the_grouped_note_block(
 
 def test_no_look_status_also_deduplicates_notes(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    (tmp_path / "state.json").write_text(json.dumps({"schema": "allocator-state/1", "mode": "dry_run"}))
+    from engine.alloc import Allocator
+    from engine.store import Store
+    with Store.open() as store:
+        Allocator(store)
     stub_pools(monkeypatch, 1794816000)
     import allocator_status
     allocator_status.build_status({}, {})["notes"] *= 3
@@ -1217,7 +1276,7 @@ def test_what_if_prices_missing_recorded_ladders_from_cast(home, monkeypatch, lo
     program = record["problem"]["programs"][0]
     for name in ("cast", "ladders", "current"):
         program[name] = copy.deepcopy(f["programs"]["programs"][0][name])
-    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    write_record(home, record)
     seen = {"original": record}
     gates(monkeypatch, look, seen)
     forbid_commands(monkeypatch)
@@ -1248,7 +1307,7 @@ def test_what_if_null_audit_is_completed_and_labelled(home, monkeypatch, look, c
     look["programs"][0]["audit_level"] = None
     record = saved_record(home, look)
     record["problem"]["programs"][0]["audit_level_fixed"] = level
-    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    write_record(home, record)
     seen = {"original": record}
     gates(monkeypatch, look, seen)
     forbid_commands(monkeypatch)
@@ -1461,7 +1520,7 @@ def test_fix20_why_all_keeps_unknown_selected_seats_reachable(home, look, monkey
     record = saved_record(home, look)
     row = record["allocation"]["programs"][0]
     row["seats"] = {"helpers": {"agent": "ds41go-flash", "seat": "deepseek-v4.1-flash@max"}}
-    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    write_record(home, record)
     forbid_commands(monkeypatch)
     assert module().main(["why", "[ap:VIEW]"]) == 0
     text = capsys.readouterr().out
@@ -1553,7 +1612,7 @@ def test_audit_comparison_pointer_is_real_once_and_beside_corrections(
     assert "--vary audit_level=light,standard,thorough" in text
     record = saved_record(home, look)
     record["allocation"]["notes"] = []
-    (home / "looks" / "fixture.json").write_text(json.dumps(record))
+    write_record(home, record)
     assert module().main(["why", "[ap:VIEW]"]) == 0
     why = capsys.readouterr().out
     assert why.count('oc.sh allocator price --program "[ap:VIEW]"') == 1

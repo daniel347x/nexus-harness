@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 
 from oc_allocator import Agents, AGENTS_DIR, RULES, model_family, provider_families, _group_of, _ledger_settings
 
@@ -66,7 +67,7 @@ LANGUAGE = {
 #   id=oc-allocator-compile@DEMAND_LANGUAGE,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The separate opt-in demand table owns fixed cadence meanings shape priors and constants; derived values are copied from A1's committed fourteen-day derivation and never recomputed at a look.,
+#   comment=The separate opt-in demand table owns fixed cadence meanings, shape priors and constants; its derived values are committed with the table and never recomputed at a look.,
 # ]
 DEMAND_LANGUAGE = {
     "words": {
@@ -600,11 +601,20 @@ def _admit(base, exception, importance, strict_rows, roles, catalog, unresolved,
             **({"named_only": True} if "only" in exception else {})}
 
 
+def _cap_row(raw):
+    """One typed cap as the compiler's JSON-safe mapping, from a Cap, a mapping, legacy percentage text or a number."""
+    if raw is None:
+        return None
+    from engine.alloc.models import parse_cap
+    cap = parse_cap(raw)
+    return {"kind": cap.kind, "value": cap.value, "unit": cap.unit}
+
+
 # @beacon[
 #   id=oc-allocator-compile@compile_programs,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Compiles unchanged cast and label rules plus an optional resolved demand block and role-aware native launch modes from SeatCatalog; unreadable first-home sections add one note and error marker while absent sections and LANGUAGE keep today's bytes.,
+#   comment=Compiles unchanged cast and label rules plus an optional resolved demand block and role-aware native launch modes from SeatCatalog, and normalizes any non-None policy cap through engine.alloc.models.parse_cap into its JSON mapping (a typed Cap, a mapping, legacy percentage text or a number alike); unreadable first-home sections add one note and error marker while absent sections and LANGUAGE keep today's bytes.,
 # ]
 def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     """Compile §6.5.2. No clock read: compiled_at is the statements' read_at.
@@ -678,7 +688,7 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
             "queue_place": place, "queue_weight": LANGUAGE["defaults"]["queue_decay"] ** (place - 1),
             "class": class_name, "share": class_row["share"], "patience_hours": class_row["patience_hours"],
             "care": care, "importance": importance, "company_facing": company,
-            "hard": bool(policy.get("hard", False)), "cap": (policy.get("bucket") or {}).get("cap"),
+            "hard": bool(policy.get("hard", False)), "cap": _cap_row((policy.get("bucket") or {}).get("cap")),
             "hold": bool(entry.get("hold", False)), "hold_lines": policy.get("hold_lines"),
             "max_lines": policy.get("max_lines", LANGUAGE["defaults"]["max_lines"]),
             "sensitive": policy.get("sensitive") or [], "start": entry.get("start"),
@@ -758,30 +768,103 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
     }
 
 
+def _alloc_items(answer) -> list[dict]:
+    """One Room answer's rows, or nothing when the read itself is in doubt."""
+    if not isinstance(answer, dict) or answer.get("error") or answer.get("ok") is False:
+        return []
+    data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+    items = data.get("items") or answer.get("items") or []
+    return [row for row in items if isinstance(row, dict)]
+
+
+def _ladder_block(raw: dict, resolved: dict) -> dict:
+    """One seat-ladders/1 block from the typed rows: every enabled global ladder with its ordered tiers, the
+    caller-scoped roles map, and the open cash routes as the compiler's own rules read them."""
+    seat_ladders: dict[str, dict] = {}
+    for row in _alloc_items(raw):
+        if row.get("scope_kind") != "global" or not row.get("enabled"):
+            continue
+        name = row.get("ladder_name") or row.get("ladder_id")
+        tiers = {tier: [] for tier in LANGUAGE["tiers"]}
+        for rung in row.get("rungs") or ():
+            tier = rung.get("tier")
+            if tier in tiers and isinstance(rung.get("agent"), str) and rung["agent"].strip():
+                tiers[tier].append(rung["agent"].strip())
+        seat_ladders[str(name)] = tiers
+    data = resolved.get("data") if isinstance(resolved, dict) and isinstance(resolved.get("data"), dict) else {}
+    roles = data.get("roles") if isinstance(data.get("roles"), dict) else {}
+    return {"seat_ladders": seat_ladders, "roles": dict(roles),
+            "rules": {"cash_routes": list(data.get("cash_routes") or ())}}
+
+
+def _queue_entry(row: dict, hold: dict) -> dict:
+    """One typed queue row in the shape the compiler reads, with its typed cap and its one active hold."""
+    entry = {"program": row.get("program"), "key": row.get("queue_key"), "words": row.get("words"),
+             "class": row.get("class"), "care": row.get("care"), "hold": bool(hold),
+             "unlined": bool(row.get("unlined")), "start": row.get("start_cmd")}
+    kind, value = row.get("cap_kind"), row.get("cap_value")
+    if kind is not None and value is not None:
+        entry["bucket"] = {"cap": {"kind": kind, "value": float(value),
+                                   "unit": row.get("cap_unit") or "fraction"}}
+    return entry
+
+
+# @beacon[
+#   id=oc-allocator-compile@compile_from_room,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Compile allocator-programs/1 straight from engine.sqlite3 behind Room: the committed queue and its active holds, every enabled global ladder with its ordered tiers, the caller-scoped roles map, the open cash routes and the loop state, normalized into the statements shape and handed to compile_programs. The engine import is lazy so the fast path still imports no Workflowy client.,
+# ]
+def compile_from_room(room=None, cast=None, agents_dir=AGENTS_DIR) -> dict:
+    """The fast path's default input: one Room read of engine.sqlite3, then the unchanged compiler."""
+    from engine.room import Room
+    own = room is None
+    if own:
+        room = Room.open()
+    try:
+        queue = room.allocator_queue()
+        holds = room.allocator_holds(active_only=True)
+        raw = room.allocator_ladders(overlay_scope=None, resolved=False)
+        resolved = room.allocator_ladders(overlay_scope=None, resolved=True)
+    finally:
+        if own:
+            room.store.close()
+    active = {row.get("program") or row.get("queue_key"): row for row in _alloc_items(holds)}
+    entries = [_queue_entry(row, active.get(row.get("program")) or active.get(row.get("queue_key")) or {})
+               for row in _alloc_items(queue)]
+    statements = {"schema": "allocator-statements/1", "read_at": time.time(),
+                  "ladders": {"handle": "engine.sqlite3", "block": _ladder_block(raw, resolved)},
+                  "queue": {"handle": "engine.sqlite3", "entries": entries},
+                  "programs": {}, "errors": []}
+    return compile_programs(statements, cast or {}, str(agents_dir))
+
+
 # @beacon[
 #   id=oc-allocator-compile@main,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The programs verb reads saved statements and compiles allocator-programs/1 on the fast path without Workflowy.,
+#   comment=The programs verb compiles allocator-programs/1 on the fast path without Workflowy: an explicit --statements file when given, else one Room read of engine.sqlite3 through compile_from_room.,
 # ]
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh allocator programs", description=__doc__)
-    parser.add_argument("--statements", "--file", default=str(state_dir() / "statements.json"))
+    parser.add_argument("--statements", "--file", default=None,
+                        help="saved statements JSON; omitted, the typed engine is compiled directly")
     parser.add_argument("--cast", help="optional JSON mapping from program to cast rows")
     parser.add_argument("--agents-dir", default=str(AGENTS_DIR))
     parser.add_argument("--out")
     parser.add_argument("--json", action="store_true", help="emit allocator-programs/1 (also the default)")
     args = parser.parse_args(argv)
     try:
-        statements = json.loads(Path(args.statements).read_text(encoding="utf-8"))
         cast = json.loads(Path(args.cast).read_text(encoding="utf-8")) if args.cast else {}
-        result = compile_programs(statements, cast, args.agents_dir)
+        result = (compile_programs(json.loads(Path(args.statements).read_text(encoding="utf-8")), cast,
+                                   args.agents_dir)
+                  if args.statements else compile_from_room(cast=cast, agents_dir=args.agents_dir))
         text = json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
         if args.out:
             Path(args.out).write_text(text, encoding="utf-8")
         else:
             print(text, end="")
         return 0
-    except (OSError, ValueError, TypeError) as error:
+    except (OSError, ValueError, TypeError, RuntimeError) as error:
         print(f"programs: {error}", file=sys.stderr)
         return 2
