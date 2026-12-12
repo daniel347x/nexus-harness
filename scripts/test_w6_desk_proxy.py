@@ -261,8 +261,11 @@ def runtime_setup(url, folder, patch=None):
 
 def cfg_for(folder, store):
     folder = Path(folder)
-    (folder / "nexus").mkdir(exist_ok=True)
-    return {"state_dir": str(folder / "state"), "nexus_data": str(folder / "nexus"),
+    nexus = folder / "nexus"
+    nexus.mkdir(exist_ok=True)
+    if not (nexus / ".git").exists():
+        subprocess.run(["git", "init", "--quiet", str(nexus)], check=True, capture_output=True, timeout=30)
+    return {"state_dir": str(folder / "state"), "nexus_data": str(nexus),
             "engine_store_path": str(store.path), "index_path": str(folder / "memory.sqlite3"),
             "fresh_days": 30, "seats": {"proxy": {"agent": "quick-grok47sub-xhigh", "context_target": 0.6}}}
 
@@ -308,7 +311,7 @@ def runtime_child(mode, cfg_path, url):
             os.kill(os.getpid(), signal.SIGKILL)
 
         oc_seat.oc_create_session = created
-    with Store.open(cfg["engine_store_path"]) as store:
+    with H.Store.open(cfg["engine_store_path"]) as store:
         d = Desk(store)
         if mode == "kill after claim":
             claim(d)
@@ -524,7 +527,7 @@ def test_desk_proxy_kill_between_session_create_and_send_recovers_first_input(db
 
 
 def followup_child(path, phase):
-    with Store.open(path) as store:
+    with H.Store.open(path) as store:
         d = desk_for(store)
         if phase == "before commit":
             store.db.set_trace_callback(lambda sql: os._exit(74) if sql.strip().upper() == "COMMIT" else None)
