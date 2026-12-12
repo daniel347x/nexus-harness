@@ -20,7 +20,7 @@ from memory_cap_host import host_argv
 # §10.3 gives a status/observer; every other verb is an explicit control and waits before its single send.
 STATUS_METHODS = frozenset({
     'health', 'state', 'list', 'receipt', 'control_receipt', 'recoveries',
-    'incident', 'get_settings', 'get_context_usage', 'context_status', 'tool_snapshot', 'program_activity',
+    'incident', 'get_settings', 'get_context_usage', 'context_status', 'inputs', 'background_task_input', 'program_activity',
     'replay', 'raw', 'raw_frames', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
     'observations', 'observer_inventory', 'observer_switch_inventory', 'observer_recoveries',
     'observer_retirement', 'mcp_status', 'quota_checks', 'account_status', 'load',

@@ -37,7 +37,7 @@ from .errors import (ADMISSION_MISSING, DURABILITY_UNAVAILABLE, EXECUTION_EXISTS
                      error_object, failure_envelope)
 from . import agy_reads
 from .store import (AGY_KINDS, FORGET_TABLES, INVENTORY_DUPLICATES_FLOOR, JUNK_TABLES, LEGACY_CHILD_TABLES,
-                    NEON_FORGET_TABLES, Store,
+                    NEON_FORGET_TABLES, Store, background_task_summaries,
                     _CANDIDATE_END_OF_SID, _CANDIDATE_SET_BATCH, _compact_stream_retired,
                     _floor_compactable, _is_end_of_sid_key, _origin_seq, _parse_candidate_after,
                     _parse_parts_cursor, _retired_lookup, _row_pins_floor, _seed_min_pending,
@@ -722,7 +722,7 @@ def _undelivered_input_ids(store, record, sid):
 #   id=opc@ClaudeNativeSession,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Own one journaled CLI writer with native-state projection, active-generation request dedupe and persisted Workflowy associations; no inline row-set owner, while channel checkpoints, end_session closes and separate child records remain.,
+#   comment=Own one CLI writer with direct turn and delivery facts, persisted generation billing witnesses, open request coordinates and active task inputs; preserve native state, Workflowy associations and channel ownership without event-based control reads.,
 # ]
 class NativeSession:
     def __init__(self, host, record, process, lock_fd):
@@ -755,7 +755,9 @@ class NativeSession:
         self.workflowy_bearer = None  # Private child environment value, never a record/log field.
         self.tasks = []
         self.pending = set(record.get('pending_message_uuids', []))
-        self.background_inputs = {}  # bounded tool-use correlation only; background_tasks owns task membership
+        self.generation_initialize = None
+        self.generation_init = None
+        self.frame_ref = None  # current raw coordinates for tiny open request metadata, never an event lookup
         # Root-search guard: main-thread Bash calls between their tool_use and tool_result (any of them may
         # still move the shell's folder), the tool uses the PreToolUse hook already answered (deny | no_opinion,
         # bounded), and for the witness the main-thread Bash/Grep/Glob calls awaiting their tool_result.
@@ -1163,7 +1165,7 @@ class NativeSession:
     #   id=opc@NativeSession.writer,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=One FIFO stdin writer retaining storage and permission fences. Pre-effect non-force closes retire their unwritten end-session control through the shared rollback before returning typed preemption; forced or irreversible failures escalate without fabricating EOF or bypassing durability. Legacy recovery stays unchanged.,
+    #   comment=One FIFO stdin writer with existing storage and permission fences; commit the direct closed-input generation beside stdin_closed and clear answered pending metadata. Pre-effect rollback and irreversible close handling remain unchanged.,
     # ]
     async def writer(self):
         """The session's one stdin writer, one queued input at a time, in order: under group sync its bytes are written
@@ -1238,7 +1240,10 @@ class NativeSession:
                 self.record['incident_unpersisted'] = True
 
         def closed():  # the close's evidence once its input has ended (H1: on channels after its end_session's write)
-            self.event('stdin_closed')
+            with self.store.batch(defer_sync=True):
+                self.event('stdin_closed')
+                self.store.db.execute('UPDATE sessions SET stdin_closed_generation=? WHERE sid=?',
+                                      (self.generation, self.sid))
             from . import close_task
             if not hasattr(self, 'input_ended'):
                 self.input_ended = asyncio.Event()
@@ -1533,7 +1538,7 @@ class NativeSession:
     #   id=opc@NativeSession.frame,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Ingest a stdout frame into v1 event metadata, source_index and exact raw coordinates, stamp only self-originated activity and project native state/call clocks; last_native_cursor is no longer written and file rows remain a separate consumer.,
+    #   comment=Ingest conversation metadata and direct stream checkpoints, retaining current frame coordinates for open control requests while projecting primary control facts and call clocks independently of event reads.,
     # ]
     def frame(self, data, offset, length, unsupported=False, unterminated=False, arrival_time=None):
         raw_ref = {'stream': 'stdout', 'offset': offset, 'length': length,
@@ -1563,6 +1568,7 @@ class NativeSession:
         if kind == 'native_frame':
             detail['source_index'] = stream_header(text, event)
         cursor = self.event(kind, detail, _frame=data, _task_frame=event, **raw_ref)
+        self.frame_ref = {'cursor': cursor, 'offset': offset, 'length': length}
         if kind == 'unknown_frame':
             # Inside the frame's own transaction: the event above and this record commit together or not at all.
             self.host.native_register.observe('claude', 'frame_type', typ, effect='holds_settlement',
@@ -1603,7 +1609,7 @@ class NativeSession:
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,opc-rows,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Project native operating state with existing Agent isolation, call clocks, pending-request paths and annual-auth rules; persist active-generation Workflowy outcomes beside their associations rather than reading a permissions table, without inventing usage from synthetic diagnostics.,
+    #   comment=Project primary operating state and typed turn, result and receipt evidence; persist verified generation initialization and exact active background inputs outside the lean session record, preserving Agent isolation, Workflowy outcomes and annual-auth rules.,
     # ]
     def project(self, event, text, cursor):
         from .accounts import ANNUAL_OAUTH
@@ -1647,6 +1653,9 @@ class NativeSession:
                 self.permission(event, text, cursor)
             self.update(last_subagent_cursor=cursor)
             return
+        if typ in ('user', 'assistant', 'command_lifecycle', 'stream_event', 'result') or (
+                typ == 'system' and event.get('subtype') == 'init'):
+            self.store.mark_first_turn(self.sid)
         if typ in ('user', 'assistant', 'command_lifecycle', 'stream_event'):
             self.reset_settlement()
         # The Manager's OWN turn: every primary turn opens with a primary system/init frame
@@ -1761,6 +1770,9 @@ class NativeSession:
                                         array_items_raw(member_raw(text, *path))):
                                     self.permission(pending_request, pending_raw, cursor, source_path=(*path, idx))
                 elif control['subtype'] == 'initialize':
+                    if rid == self.record.get('initialize_request_id'):
+                        self.generation_initialize = event
+                        self.persist_generation_auth()
                     body = response.get('response', {})
                     native_state = body.get('session_state')
                     if native_state in ('idle', 'running', 'requires_action'):
@@ -1812,7 +1824,9 @@ class NativeSession:
                     receipt.update(acknowledged=True, acknowledgement_cursor=cursor)
                     if receipt.get('kind') == 'steer':
                         # A queued message is echoed only when the model receives it: delivery.
-                        receipt.update(delivered=True, delivered_cursor=cursor, delivered_at=time.time())
+                        receipt.update(delivered=True, delivered_cursor=cursor, delivered_at=time.time(),
+                                       delivered_kind='user', is_primary=True,
+                                       delivered_seq=self.store.control_seq(cursor))
                     if receipt['status'] not in ('completed', 'started'):
                         receipt['status'] = 'delivered' if receipt.get('kind') == 'steer' else 'acknowledged'
                 else:
@@ -1827,13 +1841,14 @@ class NativeSession:
             receipt = self.store.get('receipts', self.sid, mid)
             if receipt:
                 state = event.get('state')
-                receipt.setdefault('lifecycle', []).append({'state': state, 'cursor': cursor})
+                receipt.setdefault('lifecycle', []).append({'state': state, 'cursor': cursor, 'is_primary': True})
                 if state == 'queued' and not receipt.get('queued'):
                     receipt.update(queued=True, queued_cursor=cursor, queued_at=time.time())
                     if receipt.get('kind') == 'steer' and receipt['status'] == 'accepted':
                         receipt['status'] = 'queued'
                 if state == 'started':
-                    receipt.update(started=True, status='started')
+                    receipt.update(started=True, status='started', delivered_kind='command_lifecycle',
+                                   is_primary=True, delivered_seq=self.store.control_seq(cursor))
                 if (state == 'cancelled' and receipt.get('kind') == 'steer' and not receipt.get('started')
                         and not receipt.get('delivered') and not receipt.get('completed')):
                     # Dropped from the native queue before the model saw it (an interrupt's
@@ -1869,10 +1884,12 @@ class NativeSession:
                 'result', 'errors', 'permission_denials', 'origin', 'result_index',
                 'user_message_uuid', 'user_message_uuids', 'queued_turn_count')}
             summary['cursor'] = cursor
-            self.store.put_result(self.sid, identity_key, cursor, background)
+            self.store.put_result(self.sid, identity_key, cursor, background,
+                                  parent_tool_use_id=event.get('parent_tool_use_id'), generation=self.generation)
             self.host.supervisor.result(self, event, cursor, [mid for mid in mids if mid], summary, turn_start=turn_start)
             if background:
-                self.store.put_result(self.sid, identity_key, cursor, True, summary)  # classified by result()
+                self.store.put_result(self.sid, identity_key, cursor, True, summary,
+                    parent_tool_use_id=event.get('parent_tool_use_id'), generation=self.generation)  # classified by result()
             for mid in mids:
                 receipt = self.store.get('receipts', self.sid, mid)
                 if receipt:
@@ -1892,6 +1909,12 @@ class NativeSession:
                     if receipt:
                         self.host.supervisor.recovery_result(self, receipt, summary)
         elif typ == 'system' and event.get('subtype') == 'init':
+            if self.generation_init is None:
+                from .auth_witness import generation_init_proof
+                self.generation_init = self.record.get('generation_init_auth') or generation_init_proof(event, self.sid)
+                if self.generation_init:
+                    self.update(generation_init_auth=self.generation_init)
+                    self.persist_generation_auth()
             if event.get('apiKeySource') not in (None, 'none'):
                 self.update(state='launch_blocked', financial_route_attention=True)
                 if annual:
@@ -1932,28 +1955,14 @@ class NativeSession:
             if annual:
                 self.host.supervisor.observe_annual_auth(self, event, cursor, turn_start)
             message = event.get('message') or {}
-            # Remember only explicit background tool inputs; attach in either native frame order.
+            if self.process.returncode is None:
+                self.store.capture_background_inputs(
+                    self.sid, self.generation, event, text, self.record.get('background_tasks') or {})
+            # Full lexical input is kept once in the active-generation table, never on the hot record.
             for block in message.get('content') or []:
                 if not isinstance(block, dict) or block.get('type') != 'tool_use':
                     continue
                 self.track_tool_use(block)
-                tool_input = block.get('input')
-                if not isinstance(tool_input, dict) or tool_input.get('run_in_background') is not True:
-                    continue
-                tool_id = block.get('id')
-                if not isinstance(tool_id, str):
-                    continue
-                tool_input = {'name': block.get('name') if isinstance(block.get('name'), str) else '',
-                    'command': tool_input['command'][:1024] if isinstance(tool_input.get('command'), str) else '',
-                    'description': tool_input['description'][:256] if isinstance(tool_input.get('description'), str) else ''}
-                self.background_inputs[tool_id] = tool_input
-                if len(self.background_inputs) > 64:
-                    self.background_inputs.pop(next(iter(self.background_inputs)))
-                tasks = self.record.get('background_tasks') or {}
-                if any(t.get('tool_use_id') == tool_id and 'tool_input' not in t for t in tasks.values()):
-                    self.update(background_tasks={task_id: {**task, 'tool_input': tool_input}
-                        if task.get('tool_use_id') == tool_id and 'tool_input' not in task else task
-                        for task_id, task in tasks.items()})
             if (message.get('model') != '<synthetic>' and message.get('stop_reason')
                     and not event.get('parent_tool_use_id') and not event.get('isSidechain')
                     and input_tokens(message.get('usage')) is not None):
@@ -2025,8 +2034,6 @@ class NativeSession:
                 else:
                     tasks[task_id] = {**event, 'cursor': cursor}
                     tasks[task_id]['started_at'] = time.time()
-                    if event.get('tool_use_id') in self.background_inputs:
-                        tasks[task_id]['tool_input'] = self.background_inputs[event['tool_use_id']]
             elif sub in ('task_progress', 'task_updated') and task_id:
                 previous = tasks.get(task_id)
                 patch = event.get('patch') or {}
@@ -2056,6 +2063,9 @@ class NativeSession:
                         tasks[task_id] = {**event, 'cursor': cursor}
             if tasks:
                 self.reset_settlement()
+            self.store.correlate_background_inputs(self.sid, self.generation, tasks)
+            # Lifecycle payloads can contain large result or command bodies. Keep routing and compact display only.
+            tasks = background_task_summaries(tasks)
             self.update(background_tasks=tasks, background_unsettled=bool(tasks))
             # A background task that ends while the session's own turn is closed WAKES the session: Claude Code
             # queues its notification and starts a turn for it (observed order: task_updated completed ->
@@ -2121,6 +2131,28 @@ class NativeSession:
                                                                         'cursor': cursor})
                             self.store.put('receipts', self.sid, receipt, mid)
 
+    # @beacon[
+    #   id=opc@NativeSession.persist_generation_auth,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Upsert the current generation billing witness when both initialization facts exist; a warm adoption can recover the SDK reply from its control receipt and a tiny pending init proof, without reading events or stdout at runtime.,
+    # ]
+    def persist_generation_auth(self):
+        from .auth_witness import generation_auth_witness
+        response = self.generation_initialize
+        if response is None:
+            control = self.store.get('controls', self.sid, self.record.get('initialize_request_id')) or {}
+            if control.get('generation') == self.generation and control.get('subtype') == 'initialize':
+                response = {'type': 'control_response', 'response': control.get('response')}
+        witness = generation_auth_witness(
+            self.record.get('launch'), self.sid, self.generation, self.record.get('initialize_request_id'),
+            response, self.generation_init or self.record.get('generation_init_auth'))
+        if witness:
+            self.store.upsert_generation_auth(self.sid, self.generation,
+                self.record.get('context_generation_started_at'), None,
+                self.record.get('initialize_request_id'), witness)
+            self.record.pop('generation_init_auth', None)
+
     def verify_model_witness(self, model, cursor, *, api_error=False):
         from .controls import compare_model
         if api_error or model == '<synthetic>':
@@ -2139,7 +2171,7 @@ class NativeSession:
     #   id=opc@NativeSession.permission,
     #   slice_labels=opc-claude-seats,opc-rows,
     #   kind=ast,
-    #   comment=Answer lexical native permissions with active-generation in-memory request dedupe and existing root-search/delete-guard policy; only Workflowy associations and exact responses persist in workflowy_invocations, with no permissions table or cross-generation/event-history lookup.,
+    #   comment=Answer lexical native permissions with active-generation dedupe, persisted open-request coordinates and existing tool policy; Workflowy associations and exact responses remain in their own table without an event-history lookup.,
     # ]
     def permission(self, event, text, cursor, *, workflowy_capability=None, source_path=()):
         """Replay exact decisions only after associating their original invocation with this observer."""
@@ -2150,6 +2182,9 @@ class NativeSession:
         self.reset_settlement()
         pending = dict(self.record.get('pending_native_requests') or {})
         pending[rid or 'unknown'] = {'subtype': request.get('subtype'), 'cursor': cursor,
+            **({key: self.frame_ref[key] for key in ('offset', 'length')}
+               if self.frame_ref and self.frame_ref['cursor'] == cursor else {}),
+            'source_path': list(source_path),
             # A subagent's own tool permission (native agent_id) is not the Manager's turn.
             **({'agent_id': request['agent_id']} if isinstance(request.get('agent_id'), str) else {})}
         self.update(pending_native_requests=pending)
@@ -2310,7 +2345,7 @@ class NativeSession:
     #   id=opc@NativeSession.hook_callback,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Answer native hook callbacks under existing root-search, delete and retired-conductor policy, preserving outer-frame source paths and same-generation exact response dedupe in memory; no dead permissions table is written.,
+    #   comment=Answer native hook callbacks under existing policies, persisting only open-request coordinates and source paths for adoption while retaining exact response dedupe in memory.,
     # ]
     def hook_callback(self, event, text, cursor, *, source_path=()):
         request = event.get('request', {})
@@ -2319,6 +2354,9 @@ class NativeSession:
         self.reset_settlement()
         pending = dict(self.record.get('pending_native_requests') or {})
         pending[rid or 'unknown'] = {'subtype': 'hook_callback', 'cursor': cursor,
+            **({key: self.frame_ref[key] for key in ('offset', 'length')}
+               if self.frame_ref and self.frame_ref['cursor'] == cursor else {}),
+            'source_path': list(source_path),
             **({'agent_id': hook_input['agent_id']} if isinstance(hook_input.get('agent_id'), str) else {})}
         self.update(pending_native_requests=pending)
         if not isinstance(rid, str):
@@ -4531,33 +4569,27 @@ class Host:
     #   id=opc@Host.index_raw_gaps,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Reconcile pipe extents or channel stdin intent only; channel stdout/stderr suffixes belong to normal parsing and can never receive a gap row. Missing cached ends seed from this sid's events once.,
+    #   comment=Reconcile pipe extents or channel stdin intent from direct checkpoints, retaining a tiny raw-gap fact for empty-history proof without a new protocol hold; channel stdout and stderr suffixes remain normal parser work.,
     # ]
     def index_raw_gaps(self, record, reason='retained bytes the index never recorded'):
         """Index retained bytes the event log never recorded (a stop or a storage failure between the raw fsync
         and the index commit) as raw_reconciliation_gap events: kept and visible, never parsed or replayed.
-        Cached stream ends are exact for this writer; migrate_rows invalidates them after an older writer.
-        A missing stream is aggregated once, then even a zero end is persisted in this batch.
+        Stream ends are direct control facts. Missing streams start at zero without an event lookup.
         """
         gaps = []
         sid, generation = record['native_uuid'], record['generation']
         with self.store.batch():
             for stream in (('stdin',) if record.get('channels') is not None else ('stdout', 'stderr', 'stdin')):
                 path = self.store.path(sid, generation, stream)
-                cached = self.store.db.execute('SELECT end FROM stream_ends WHERE sid=? AND generation=? AND stream=?',
-                                               (sid, generation, stream)).fetchone()
-                if cached is None:
-                    end = self.store.db.execute('SELECT COALESCE(MAX(offset+length),0) FROM events '
-                        'WHERE sid=? AND generation=? AND stream=?', (sid, generation, stream)).fetchone()[0]
-                    self.store.db.execute('INSERT INTO stream_ends(sid,generation,stream,end) VALUES (?,?,?,?)',
-                                          (sid, generation, stream, end))
-                else:
-                    end = cached[0]
+                end = channels.stream_end(self.store, sid, generation, stream)
                 size = path.stat().st_size if path.exists() else 0
                 if size > end:
+                    record['raw_reconciliation_gap'] = True
                     self.store.event(sid, generation, 'raw_reconciliation_gap',
                         {'reason': reason, 'semantic_replay': False}, stream=stream, offset=end, length=size - end)
                     gaps.append({'stream': stream, 'offset': end, 'length': size - end})
+            if gaps:
+                self.store.put('sessions', sid, record)
         return gaps
 
     # @beacon[
@@ -4866,7 +4898,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Consume the existing UUID ticket once. Under the launch lock catalog.check_launch judges optional preconditions first (contract rev 1 §5; K0 judges none). Preflight and both native spawn lanes use the ticket's captured annual value or exact stored route; on an isolated non-production test host with test_config_dir, passes an isolated config_dir with private projects/ to build_launch without relaxing launch.sanitize_environment or accounts.account_environment and points native_transcript_path_expected there (B3). Snapshot, single-owner, return-fork proof, and R2 deferred-scope barrier semantics are unchanged.,
+    #   comment=Consume the existing UUID ticket once through the same launch admission and spawn lanes; seal the old generation billing interval before replacing account-bearing session state. Preserve snapshots, owner and return-fork proof, isolated test config and deferred durability barriers.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -5141,6 +5173,7 @@ class Host:
                     'fork_base_call': fork_call(base) if base is not None else (old or {}).get('fork_base_call'),
                     'fork_first_call': None if base is not None else (old or {}).get('fork_first_call'),
                     'first_launched_at': (old or {}).get('first_launched_at') or time.time(),
+                    **({'raw_reconciliation_gap': True} if (old or {}).get('raw_reconciliation_gap') else {}),
                     'last_input_uuid': (old or {}).get('last_input_uuid'),
                     'last_input_at': (old or {}).get('last_input_at'),
                     'context_target': context_target,
@@ -5192,9 +5225,12 @@ class Host:
                 # Line R2 (ruling [ap:IYPVIN] 4, R2.5 rule 3): the launch's journal is one deferred scope with no await,
                 # and no process (either lane) is started before the barrier says it is on disk.
                 with self.store.deferred():
-                    self.store.put('sessions', sid, record)
                     with self.store.batch():
-                        self.store.mark_task_inputs_complete(sid, generation)
+                        if old is not None:
+                            # Seal the old account's interval before any new-generation record replaces it.
+                            self.store.stamp_generation_end(sid, old['generation'],
+                                                            record['context_generation_started_at'])
+                        self.store.put('sessions', sid, record)
                         self.store.event(sid, generation, 'launch_intent', {'execution_id': 'cc-' + sid})
                 laps.lap('post_builder')
                 if self.syncer is not None:
@@ -5364,7 +5400,7 @@ class Host:
     #   id=opc@Host.empty_conversation_proved,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Allows same-UUID genesis only when the complete host journal proves no accepted message or native turn ever existed; never infer emptiness from missing native history.,
+    #   comment=Allow same-UUID genesis only when typed first-turn, receipt and result control facts prove no turn existed; protocol attention still prevents treating lost native history as emptiness, with no event read.,
     # ]
     def empty_conversation_proved(self, sid, record):
         """Only the completely witnessed absence of any turn allows same-UUID genesis.
@@ -5372,17 +5408,14 @@ class Host:
         Never use missing native files as proof: a deleted/lost worked transcript must fail.
         """
         if (self.store.receipts(sid) or record.get('protocol_attention') or
+                record.get('raw_reconciliation_gap') or
                 record.get('infrastructure_error') or record.get('last_assistant_cursor') or
                 record.get('last_result_cursor') or record.get('pending_escalations')):
             return False
-        for row in self.store.db.execute('SELECT kind, detail FROM events WHERE sid=?', (sid,)):
-            if row['kind'] in ('raw_reconciliation_gap', 'malformed_frame', 'unknown_frame', 'unsupported_frame'):
-                return False
-            detail = json.loads(row['detail'] or '{}')
-            if row['kind'] == 'native_frame' and detail.get('type') in (
-                    'user', 'assistant', 'result', 'stream_event', 'command_lifecycle'):
-                return False
-        return True
+        row = self.store.db.execute("SELECT first_turn_at,json_extract(record,'$.raw_reconciliation_gap') "
+                                    'FROM sessions WHERE sid=?', (sid,)).fetchone()
+        return (row is not None and row[0] is None and not row[1] and not self.store.db.execute(
+            'SELECT 1 FROM results WHERE sid=? LIMIT 1', (sid,)).fetchone())
 
     # @beacon[
     #   id=opc@Host.reconnect,
@@ -6000,7 +6033,7 @@ class Host:
     #   id=opc@Host.reconcile_pending_inputs,
     #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Settle named primary receipts of any origin and write the current input's typed last_outcome in the same batch; retain stale-input evidence and recovery-origin rules without replay, and publish stuck-input facts on nonresident records too.,
+    #   comment=Settle primary inputs from typed receipt delivery and result facts without event reads; preserve named completion, stale delivery ordering and recovery-origin rules, writing the current input outcome and pending set atomically.,
     # ]
     def reconcile_pending_inputs(self, record, *, message_uuids=()):
         """Reconcile only evidence-backed input holds, live or reconstructed, without reclassifying results.
@@ -6011,7 +6044,7 @@ class Host:
         elapsed time proves neither: a just-sent input may not have started its native turn yet.
         Recovery-action receipts retain their existing user-origin-only result rule, including on
         reconstruct; neither a background result nor the stale rule changes recovery disposition.
-        Receipt/result/event/pending changes share the stdout batch, or one local batch at startup.
+        Receipt, result and pending control facts share the stdout batch, or one local batch at startup.
         A completed current input also writes last_outcome in that batch, from the already classified primary
         result. Its timestamp is a displayed fact, never an age or a retry decision.
         """
@@ -6022,16 +6055,23 @@ class Host:
         if not candidates:
             return
 
-        def native_seq(cursor, generation, typ):
-            # Validate the evidence's store, session, generation and primary native-frame kind.
+        def native_seq(cursor, generation, typ, receipt=None):
+            # Typed control facts validate store, owner, generation and primary delivery without journal reads.
             try:
-                seq = self.store.parse_cursor(cursor)
+                seq = self.store.control_seq(cursor)
             except (ValueError, TypeError, AttributeError):
                 return None
-            row = self.store.db.execute('SELECT detail FROM events WHERE seq=? AND sid=? AND generation=? '
-                                        "AND kind='native_frame'", (seq, sid, generation)).fetchone()
-            detail = json.loads(row[0]) if row else {}
-            return seq if detail.get('type') == typ and detail.get('parent_tool_use_id') is None else None
+            if typ == 'result':
+                row = self.store.db.execute('SELECT 1 FROM results WHERE sid=? AND generation=? AND seq=? '
+                                            'AND parent_tool_use_id IS NULL', (sid, generation, seq)).fetchone()
+                return seq if row is not None else None
+            if typ == 'command_lifecycle' and receipt and receipt.get('generation') == generation:
+                if any(step.get('state') == 'started' and step.get('cursor') == cursor
+                       and step.get('is_primary') is True for step in receipt.get('lifecycle') or []):
+                    return seq
+            return seq if (receipt and receipt.get('generation') == generation
+                           and receipt.get('is_primary') is True and receipt.get('delivered_kind') == typ
+                           and receipt.get('delivered_seq') == seq) else None
 
         with self.store.batch():
             for mid in sorted(candidates):
@@ -6062,7 +6102,7 @@ class Host:
                     delivered += [(step.get('cursor'), 'command_lifecycle')
                                   for step in receipt.get('lifecycle', []) if step.get('state') == 'started']
                     for cursor, typ in delivered:
-                        start = native_seq(cursor, generation, typ)
+                        start = native_seq(cursor, generation, typ, receipt)
                         if start is not None and end is not None and start < end:
                             evidence = {'reason': 'idle_closed_turn_after_delivery', 'delivery_cursor': cursor,
                                         'result_cursor': result_cursor,
@@ -6204,67 +6244,26 @@ class Host:
                     return task.result()  # parameter/busy refusal before any write
                 await asyncio.sleep(0)
 
+    def inputs(self, execution_id, seen=None, newest=None, after_seq=None, limit=200):
+        return self.store.inputs(native_id(execution_id), seen, newest, after_seq, limit)
+
     # @beacon[
-    #   id=opc@Host.tool_snapshot,
-    #   slice_labels=opc-rows,
+    #   id=opc@Host.background_task_input,
+    #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=Read final tool inputs and model-facing results from generation-scoped event pointers and exact raw frames. Deduplicate native identities and require a frame cursor for ambiguous calls; an absent input or output remains explicitly unavailable.,
+    #   comment=Expose one exact active-generation background input as a read-only control-table question; oversize and missing inputs are explicit without tool snapshots or raw event scans.,
     # ]
-    def tool_snapshot(self, execution_id, tool_use_id, generation, frame_cursor=None):
-        # Indexed native frames, exact raw JSON input; no provider-ID-only identity.
-        sid = native_id(execution_id)
-        frames = self.store.db.execute("SELECT * FROM events WHERE sid=? AND generation=? "
-            "AND kind='native_frame' AND stream='stdout' ORDER BY seq", (sid, generation))
-        inputs, outputs = [], []
-        seen = set()
-        for row in frames:
-            if row['length'] > PARSE_LIMIT:
-                continue
-            with self.store.path(sid, generation, 'stdout').open('rb') as f:
-                f.seek(row['offset'])
-                text = f.read(row['length']).decode('utf-8')
-            event = json.loads(text)
-            if event.get('parent_tool_use_id') is not None or event.get('isSidechain') is True:
-                continue
-            blocks = event.get('message', {}).get('content', [])
-            if not isinstance(blocks, list) or not blocks:
-                continue
-            raw_blocks = member_raw(text, 'message', 'content')
-            decoder = json.JSONDecoder()
-            position = 1
-            for index, block in enumerate(blocks):
-                while raw_blocks[position].isspace() or raw_blocks[position] == ',':
-                    position += 1
-                start = position
-                _, position = decoder.raw_decode(raw_blocks, position)
-                block_text = raw_blocks[start:position]
-                cursor = self.store.cursor(row['seq'])
-                dedup = (event.get('uuid') or cursor, index, block.get('type'),
-                         block.get('id') or block.get('tool_use_id'))
-                if dedup in seen:
-                    continue
-                seen.add(dedup)
-                identity = {'execution_id': 'cc-' + sid, 'generation': generation,
-                    'event_uuid': event.get('uuid'), 'message_id': event.get('message', {}).get('id'),
-                    'block_index': index, 'tool_use_id': tool_use_id, 'cursor': cursor}
-                if block.get('type') == 'tool_use' and block.get('id') == tool_use_id:
-                    if frame_cursor is None or cursor == frame_cursor:
-                        inputs.append({**identity, 'name': block.get('name'),
-                                       'input_raw': member_raw(block_text, 'input')})
-                if block.get('type') == 'tool_result' and block.get('tool_use_id') == tool_use_id:
-                    outputs.append({**identity, 'block_raw': block_text,
-                                    'is_error': block.get('is_error', False),
-                                    'provenance': 'native model-facing tool_result'})
-        if len(inputs) > 1 and frame_cursor is None:
-            raise ValueError('ambiguous tool ID; supply input frame_cursor')
-        return {'input': inputs[0] if inputs else None, 'outputs': outputs,
-                'available': bool(inputs or outputs), 'diagnostic_payload_is_model_facing': False}
+    def background_task_input(self, execution_id, generation, tool_use_id=None, *, task_id=None, run_id=None):
+        item = self.store.get_background_task_input(
+            native_id(execution_id), generation, tool_use_id, task_id=task_id, run_id=run_id)
+        return {'available': item is not None and not item['oversize'] and item['input_raw'] is not None,
+                'input': item, 'oversize': bool(item and item['oversize'])}
 
     # @beacon[
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch existing native actuators, exact receipt reads and singular incident resolution; health exposes open escalation count and sessions, retired plural incidents/permission_receipt/subscribe have no route, and inline row mode is retired without changing Send or resolution admission policy.,
+    #   comment=Dispatch native actuators and surviving control reads including plural inputs and background input IPC; expose those read-only questions during stop and in health without retired tool snapshots or event-based control readers.,
     # ]
     async def dispatch(self, packet, reply=None):
         """Dispatch each runtime to its owner; native stored reads including events and tool_step remain available during a stop."""
@@ -6295,7 +6294,7 @@ class Host:
                 'health', 'account_status', 'quota_checks', 'observer_recoveries', 'observer_retirement',
                 'state', 'list', 'program_activity', 'receipt', 'control_receipt',
                 'replay', 'raw', 'raw_frames', 'rows', 'rows_changed', 'row_witnesses',
-                'row_diagnostics', 'tool_snapshot', 'incident', 'recoveries',
+                'row_diagnostics', 'inputs', 'background_task_input', 'incident', 'recoveries',
                 'working_store_status', *catalog.QUESTIONS}:
             raise RuntimeError('host stopping; mutating work not admitted')
         if method == 'health':
@@ -6305,7 +6304,7 @@ class Host:
                     'state_root': str(self.root), 'socket_path': str(self.socket_path), 'source': self.source,
                      'implemented': ['antigravity', 'launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
                           'replay',
-                          'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'close_input',
+                           'raw', 'raw_frames', 'inputs', 'background_task_input', 'control_receipt', 'close_input',
                          'close_session', 'seed_readback', 'hold', 'release', 'settle_for_restart',
                          'observer_inventory', 'observations', 'stop_task', 'retire_observer_owner', 'observer_retirement',
                          'observer_switch_inventory', 'prepare_observer_switch', 'finish_observer_switch', 'observer_recoveries',
@@ -6612,8 +6611,10 @@ class Host:
             return self.store.raw_frames(**params)
         if method in ('rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'):
             return getattr(self, method)(**params)  # no intervening await: one committed state
-        if method == 'tool_snapshot':
-            return self.tool_snapshot(**params)
+        if method == 'inputs':
+            return self.inputs(**params)
+        if method == 'background_task_input':
+            return self.background_task_input(**params)
         if method == 'close_session':
             return await self.close_session(**params)
         if method == 'seed_readback':

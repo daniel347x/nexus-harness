@@ -677,7 +677,8 @@ def table_totals(con, sids, *, payload):
             totals[table] = None
             missing.append(table)
             continue
-        col = 'detail' if table == 'events' else 'body' if table not in ('stream_ends', 'task_inputs') else None
+        col = ('input_raw' if table == 'background_task_inputs' else
+               'detail' if table == 'events' else 'body' if table != 'stream_ends' else None)
         require_columns(con, table, ('sid', col) if payload and col else ('sid',))
         count, size = 0, 0
         schema = con.execute('SELECT sql FROM sqlite_master WHERE type=\'table\' AND name=?', (table,)).fetchone()

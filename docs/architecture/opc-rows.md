@@ -183,7 +183,7 @@ legacy row tables, and `working_store` row while leaving the archived tombstone
 
 `scripts/claude_headless/host.py`: `NativeSession.frame`, `NativeSession.project`,
 `NativeSession.permission`, `NativeSession.hook_callback`, `Host.append_rows`,
-`Host.maintain_working_store`, `Host.forget`, `Host.run_forgets`, `Host.tool_snapshot`.
+`Host.maintain_working_store`, `Host.forget`, `Host.run_forgets`.
 `scripts/claude_headless/supervision.py`: `Supervisor.incident`,
 `Supervisor.resolve_incident`.
 `store.py`: `Store.event`, `Store.event_head`, `Store.replay`, `Store.raw`,
@@ -199,6 +199,6 @@ legacy row tables, and `working_store` row while leaving the archived tombstone
 `transcription-pane/claude_live.py`: `PaneReplaySource`, `ClaudeFacade._row_set`,
 `ClaudeFacade._rows_activity_tail`, `ClaudeFacade._observe_activity`, `events`,
 `_prose`, `_thinking`, `witness`, `snapshot`.
-`scripts/oc_telemetry.py`: `claude_phase_steps`, `ClaudePhaseParser.feed`.
 `scripts/oc_history.py`: `reduce_claude`, `verified`, `write_originals`, `prune`.
-`scripts/engine/meta/feeds.py`: `HostClaude.inputs`.
+Operational input readers no longer consume these conversation artifacts. Claude
+phase telemetry reports `phases unavailable`; JSONL-based `usage_db_phases` remains independent.

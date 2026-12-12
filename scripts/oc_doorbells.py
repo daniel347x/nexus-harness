@@ -418,25 +418,31 @@ def command_calls(command):
     return found
 
 
+# @beacon[
+#   id=oc-doorbells@task_input,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Ask the host for this task's exact retained input and parse only that; a lean projection, an oversize payload or an absent row is explicitly unavailable and never proves coverage.,
+# ]
 def task_input(host, record, task):
-    """Use the cheap host projection; recover missing/cropped input through its existing read-only snapshot."""
-    source = task.get("tool_input") or {}
-    command = source.get("command")
-    note = ""
-    if (not command or len(command) >= 1024) and task.get("tool_use_id"):
-        try:
-            snapshot = host.call("tool_snapshot", execution_id=record["execution_id"],
-                                 generation=record.get("generation"), tool_use_id=task["tool_use_id"], wait=False)
-            item = snapshot.get("input") or {}
-            payload = json.loads(item.get("input_raw") or "{}")
-            if item:
-                source = {"name": item.get("name"), **payload}
-                command = source.get("command")
-            else:
-                note = "full input not exposed by the host"
-        except (oc_backend.SeatError, ValueError, TypeError) as e:
-            note = "full input unavailable: " + plain(e)
-    return source, command, note
+    """The host's own retained tool input for this exact task (never a snapshot, a summary or a cropped command)."""
+    try:
+        answer = host.call("background_task_input", execution_id=record["execution_id"],
+                           generation=record.get("generation"), tool_use_id=task.get("tool_use_id"),
+                           task_id=task.get("task_id"), run_id=task.get("run_id"), wait=False)
+    except (oc_backend.SeatError, ValueError, TypeError) as e:
+        return None, None, "full input unavailable: " + plain(e)
+    item = answer.get("input") if isinstance(answer, dict) else None
+    if not isinstance(item, dict) or answer.get("available") is not True:
+        return None, None, ("full input oversize; unavailable" if isinstance(answer, dict) and answer.get("oversize")
+                            else "full input not exposed by the host")
+    try:
+        payload = json.loads(item["input_raw"])
+    except (KeyError, TypeError, ValueError):
+        return None, None, "full input unreadable"
+    if not isinstance(payload, dict):
+        return None, None, "full input unreadable"
+    return {"name": item.get("tool_name"), **payload}, payload.get("command"), ""
 
 
 def live_tasks(host, managers, scopes, records):
@@ -453,9 +459,9 @@ def live_tasks(host, managers, scopes, records):
         for tid, task in tasks.items():
             if task.get("status") in TERMINAL:
                 continue
-            source, command, note = task_input(host, r, task)
-            # A cropped command may omit --doorbell none or the real target; display it but do not claim coverage.
-            calls = [] if note and command and len(command) >= 1024 else command_calls(command)
+            source, command, note = task_input(host, r, {**task, "task_id": tid})
+            # Only the exact retained input is classified; an unavailable one shows no target and claims no coverage.
+            calls = [] if note else command_calls(command)
             # The immutable fork_call join identifies the fork even before its launch call prints an id.
             linked = [f for f in records if (f.get("forked_from") or (f.get("labels") or {}).get("forked_from")) == eid
                       and (f.get("labels") or {}).get("fork_call") == task.get("tool_use_id")
@@ -478,8 +484,8 @@ def live_tasks(host, managers, scopes, records):
                 descriptions = ["target unavailable"]
             bells.append({"manager": eid, "id": tid, "task": task, "kind": ", ".join(dict.fromkeys(kinds)),
                           "description": "; ".join(descriptions), "targets": targets, "command": command,
-                          "label": task.get("description") or source.get("description") or "",
-                          "note": note, "source": source.get("name") or task.get("task_type")})
+                          "label": task.get("description") or (source or {}).get("description") or "",
+                          "note": note, "source": (source or {}).get("name") or task.get("task_type")})
     return bells, notes
 
 

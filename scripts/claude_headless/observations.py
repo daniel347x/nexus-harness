@@ -204,67 +204,46 @@ def recognize(command):
 #   id=opc@full_task_input,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve exact task/run and tool-use frame indexes with lazy old-generation coverage, then apply the original full scoped raw-input dedup and Bash-only proof; an unavailable index uses the original scan and reasons.,
+#   comment=Read the exact lexical Bash input the host retained for this tool use, or for its unique task/run binding, and apply the Bash-only proof: the dedicated active-generation table is the one source, an oversize or absent row is an explicit refusal, and no event, raw-file or cropped-summary scan exists.,
 # ]
 def full_task_input(host, session, task):
-    """Read only the exact indexed frames after one old-generation back-fill, with the original scan fallback.
+    """Read the one exact tool input the host kept for this task run, never its description or a summary.
 
-    The index selects candidates, never proof: raw task/run equality, scoped input deduplication,
-    first-frame cursor and Bash-only rules below stay identical to the generation-wide scan.
+    ``task``: its native level; ``tool_use_id`` names the input exactly, else its ``task_id``/``run_id`` binding
+    does. The payload is retained lexically, so it is parsed only after the row says it was kept whole.
     """
     tool_id = task.get('tool_use_id')
-    if not isinstance(tool_id, str) or not tool_id:
-        # A native level can precede task_started or carry a null tool_use_id. Join
-        # that same task/run's retained lifecycle, never its description or summary.
-        candidates = set()
-        lifecycle = host.store.task_input_rows(session.sid, session.generation, 'task',
-                                              (task.get('task_id'), task.get('run_id')))
-        if lifecycle is None:
-            lifecycle = host.store.db.execute("SELECT * FROM events WHERE sid=? AND generation=? AND kind='native_frame' "
-                "AND stream='stdout' AND (json_extract(detail,'$.type') IS NULL OR "
-                "(json_extract(detail,'$.type')='system' AND json_extract(detail,'$.subtype') IN "
-                "('task_started','task_updated','task_progress','task_notification'))) ORDER BY seq",
-                (session.sid, session.generation))
-        for row in lifecycle:
-            with host.store.path(session.sid, session.generation, 'stdout').open('rb') as stream:
-                stream.seek(row['offset'])
-                event = json.loads(stream.read(row['length']))
-            if (event.get('type') == 'system' and event.get('task_id') == task.get('task_id') and
-                    event.get('run_id') == task.get('run_id') and isinstance(event.get('tool_use_id'), str)
-                    and event['tool_use_id']):
-                candidates.add(event['tool_use_id'])
-        if len(candidates) != 1:
-            return None, 'task has no unique exact task/run to tool-use identity'
-        tool_id = next(iter(candidates))
-    rows = host.store.task_input_rows(session.sid, session.generation, 'tool', tool_id)
-    if rows is None:
-        rows = host.store.db.execute("SELECT * FROM events WHERE sid=? AND generation=? AND kind='native_frame' "
-            "AND stream='stdout' AND (json_extract(detail,'$.type') IS NULL OR "
-            "json_extract(detail,'$.type')='assistant') ORDER BY seq", (session.sid, session.generation))
-    found = {}
-    for row in rows:
-        with host.store.path(session.sid, session.generation, 'stdout').open('rb') as stream:
-            stream.seek(row['offset'])
-            event = json.loads(stream.read(row['length']))
-        if event.get('type') != 'assistant':
-            continue
-        blocks = (event.get('message') or {}).get('content') or []
-        if not isinstance(blocks, list):
-            continue
-        for block in blocks:
-            if not isinstance(block, dict) or block.get('type') != 'tool_use' or block.get('id') != tool_id:
-                continue
-            source = {'tool_use_id': tool_id, 'name': block.get('name'), 'input': block.get('input'),
-                      'scope': event.get('parent_tool_use_id'), 'sidechain': event.get('isSidechain') is True,
-                      'cursor': host.store.cursor(row['seq'])}
-            key = json.dumps({k: v for k, v in source.items() if k != 'cursor'}, sort_keys=True)
-            found.setdefault(key, source)
-    if len(found) != 1:
+    tool_id = tool_id if isinstance(tool_id, str) and tool_id else None
+    task_id, run_id = task.get('task_id'), task.get('run_id')
+    if tool_id is not None:
+        item = host.store.get_background_task_input(session.sid, session.generation, tool_id)
+    elif isinstance(task_id, str) and task_id:
+        # The level may precede task_started's tool-use correlation; its own task/run binding still names the input
+        # (the host's lifecycle writer correlates it), never a description or a summary.
+        item = host.store.get_background_task_input(session.sid, session.generation,
+                                                    task_id=task_id, run_id=run_id)
+    else:
+        return None, 'task has no unique exact task/run to tool-use identity'
+    if item is None:
         return None, 'missing or ambiguous full scoped tool input'
-    source = next(iter(found.values()))
-    if source['name'] != 'Bash' or not isinstance(source['input'], dict):
+    if item.get('oversize') or not isinstance(item.get('input_raw'), str):
+        # An oversize payload is never retained trimmed: it is unavailable, and the cropped summary proves nothing.
+        return None, 'full scoped tool input is oversize and unavailable'
+    try:
+        payload = json.loads(item['input_raw'])
+    except ValueError:
+        return None, 'missing or ambiguous full scoped tool input'
+    if item.get('tool_name') != 'Bash' or not isinstance(payload, dict):
         return None, 'task input is not native Bash (Agent work is not an observer)'
-    return source, None
+    return {'tool_use_id': item['tool_use_id'], 'name': item['tool_name'], 'input': payload,
+            'scope': None, 'sidechain': False, 'cursor': None}, None
+
+
+def _same_task_input(left, right):
+    """Compare semantic input identity, not the retired event cursor on pre-cutover observation rows."""
+    return (isinstance(left, dict) and isinstance(right, dict)
+            and {key: value for key, value in left.items() if key != 'cursor'}
+            == {key: value for key, value in right.items() if key != 'cursor'})
 
 
 def process_tree(pid):
@@ -417,7 +396,7 @@ def watched_snapshot(host, target):
 #   id=opc@ObservationLedger,
 #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Durable backend-neutral observation inventory and intent/outcome ledger; exact indexed raw-input/task and process witnesses retain the unchanged cancellation proof; ownership chains, the switch inventory's stored owners and a wake's observer are read by key (cards, exact gets, live sessions), and in-flight retirements come from the agenda, never every record or observation; an inventory rewrites a row and emits observation_inventoried only when the rebuilt row differs from the stored one (apart from save's own stamps); task_event runs it only for a task with no row or at a terminal frame whose row lacks its source or tool_use_id, never on a progress frame for a known row; terminal/readback receipts survive lost replies and restart.,
+#   comment=Durable observation inventory and intent/outcome ledger with exact retained input, task/run and process witnesses; compare semantic input identity without a retired event cursor so pre-cutover observations remain actionable. Existing keyed ownership, agenda, write-on-change inventory and terminal/readback reconciliation remain unchanged.,
 # ]
 class ObservationLedger:
     def __init__(self, host):
@@ -602,6 +581,7 @@ class ObservationLedger:
         Returns immediately after durable issuance. Disconnect/retry never cancels the native
         control or sends it again; `observations` readback reconciles terminal/level/process proof.
         This is not an arbitrary task-kill API and does not cancel watched sessions.
+        A pre-cutover source cursor is inert provenance; every semantic input and scope field still matches.
         """
         from .host import native_id, witness
         if not isinstance(authority, str) or not authority.strip():
@@ -631,7 +611,7 @@ class ObservationLedger:
             if not row['owner_process'] or witness(session.process.pid) != row['owner_process']:
                 raise RuntimeError('observer native PID/start witness changed')
             source, reason = full_task_input(self.host, session, {**task, 'task_id': owner['task_id']})
-            if reason or source != row['source']:
+            if reason or not _same_task_input(source, row['source']):
                 raise RuntimeError('full executed input changed or became ambiguous')
             processes, process_reason = task_processes(session, source['input']['command'])
             if process_reason or active_observer_effect(processes):
@@ -661,7 +641,7 @@ class ObservationLedger:
         return [self.reconcile(row) for row in self.store.records('observations')]
 
     def retirement_refusal(self, session, rows):
-        """An entire native owner is disposable ONLY when every executing task is an observer."""
+        """Require every executing task's semantic input and process proof, not a retired source cursor."""
         from .host import witness
         record = session.record
         if (record.get('owner') != 'host' or record.get('state') != 'ready'
@@ -696,7 +676,7 @@ class ObservationLedger:
             if not task or task.get('run_id') != owner['run_id']:
                 return f"task {owner['task_id']} incarnation changed"
             source, reason = full_task_input(self.host, session, {**task, 'task_id': owner['task_id']})
-            if reason or source != row['source']:
+            if reason or not _same_task_input(source, row['source']):
                 return f"task {owner['task_id']} full scoped input/tool-use evidence changed"
             if owner['generation'] != session.generation or row['owner_process'] != record['process_witness']:
                 return 'observation owner generation/process witness changed'

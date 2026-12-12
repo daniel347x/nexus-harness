@@ -4,7 +4,7 @@ Beacon topic: `opc-host-store`. Related topics: `opc-rows` for the detailed
 [raw-backed row projection](opc-rows.md), `opc-history` for permanent
 conversation copies and trimming, and `opc-seat-lifecycle` for runtime state.
 
-This describes the Phase 1 control-store cutover. Closing a process, retaining a
+This describes the Phase 2 control-store cutover. Closing a process, retaining a
 conversation, retiring closed-stream event deltas, deleting a conversation's
 working journal and shrinking a database file are different operations. The
 host's `events` table is a working journal inside `host.sqlite3`, not a separate
@@ -22,11 +22,11 @@ flowchart TB
     Raw["Host generation files<br/>stdin.bin, stdout.bin, stderr.bin<br/>prompt and launch settings"]
     Store["Store.batch / Store.commit<br/>one host SQLite connection"]
     subgraph HostDB["host.sqlite3"]
-        Sessions["sessions<br/>Claude registry and archived tombstones"]
+        Sessions["sessions<br/>Claude registry, first turn, input close,<br/>open request coordinates and generation auth witnesses"]
         Journal["events<br/>global seq, time, kind, detail,<br/>raw stream byte coordinates"]
         Effects["receipts, controls, escalations,<br/>workflowy_invocations, recoveries, results<br/>exact delivery and active control evidence"]
         Service["quota_checks, observations,<br/>observer_recoveries<br/>service operations, often sid = empty"]
-        Derived["stream_ends, task_inputs<br/>byte ends and task frame pointers"]
+        Derived["stream_ends, background_task_inputs<br/>direct byte ends and exact active-generation task inputs"]
         Catalog["cards, catalog_meta<br/>indexed Claude inventory and versions"]
         Agenda["agenda<br/>only journal work still owed"]
         Legacy["Legacy row payload tables retained untouched<br/>host row_sets and inline projection retired"]
@@ -97,13 +97,16 @@ flowchart TB
 and sets `PRAGMA auto_vacuum = INCREMENTAL` on fresh `host.sqlite3` files.
 Catalog and Agenda attach their derived tables separately. On open, one explicit
 `Store.batch` transfers only the incident bodies named by session
-`pending_escalations` into `escalations`, then directly drops `permissions`,
+`pending_escalations` into `escalations` and strictly active-generation Workflowy
+associations and exact decisions/outcomes into `workflowy_invocations`, then directly drops `permissions`,
 `incidents`, `watch_coverage`, `watch_notices` and `row_sets`, and deletes
 `meta.stream_ends_through`. No v2 migration rewrites event, Neon or row bodies.
 The row payload tables and the Projector source remain unchanged for Phase 3.
 Inline projection is retired and file rows are the default. This branch-only
 intermediate state is not a standalone Projector activation: its legacy-schema
 dependencies are removed at the later unit join.
+The active control projection preserves a live invocation's original recovery
+key; no permission row or historical generation is migrated or retained.
 
 `events.detail` for a native frame is small metadata (including
 `detail.source_index` via `stream_header` on new ingress), not its full JSON
@@ -122,6 +125,38 @@ starts at the maximum event or backfilled acceptance sequence. Every new admissi
 increments it inside the same transaction before enqueueing stdin. Only the Store
 read boundary restores `submitted = original`, exposing every existing status flag
 unchanged to Door, Desk, recovery and IPC readers.
+
+Phase 2 adds typed first-turn, primary-result and receipt-delivery facts.
+Existing raw-gap evidence survives as a session fact for empty-history proof,
+not a new protocol hold for an otherwise valid stdin intent.
+`inputs(execution_id, seen, newest, after_seq, limit)` pages the indexed
+`queued = 1` acceptance interval `(seen, newest]`; a missing or forgotten endpoint
+or session returns `complete: false`. Meta reads this verb rather than replaying
+conversation events. Adoption reads `stdin_closed_generation` and tiny
+`pending_native_requests_json` coordinates, plus active `workflowy_invocations`,
+without querying the event journal.
+
+`sessions.prior_generations_json` keeps one compact verified `auth_witness`
+for every initialized generation, including generation one and the current
+generation. Live initialize and primary init upsert the same pure witness shape
+as startup backfill; rollover stamps the old interval before replacing its
+account-bearing record. A host change between those two initialization facts
+retains the SDK response in its control receipt and a tiny primary init proof
+only until the complete witness is persisted. One startup transfer reads retained history while it
+still exists. `ensure_generation_auth_witness` is the reusable raw-only
+pre-truncation seam; no truncation runs in Phase 2. `oc_claude_usage.read_host`
+reads only session records and those persisted witnesses.
+
+`background_task_inputs` stores exact lexical primary Bash and explicit
+background tool inputs outside `sessions.record`. Payloads up to 65,536 UTF-8
+bytes are retained; larger ones store `oversize = 1, input_raw = NULL`.
+Task/run correlation works in either native frame order. Generation exit and
+forget remove the rows. Observations and doorbell previews read this table
+through the getter or read-only `background_task_input` IPC, with no event or
+raw-file fallback. The old `task_inputs` index, coverage trigger and
+`tool_snapshot` IPC are removed; active task summaries stay lean.
+Pre-cutover observation rows remain actionable: revalidation compares the same
+semantic input, scope and tool identity, ignoring only their retired event cursor.
 
 Bounded maintenance expires receipts 30 days after session closure, resolved
 escalations after 30 days, quota checks after 90 days, finished observer reports

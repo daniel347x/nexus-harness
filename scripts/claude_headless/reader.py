@@ -85,11 +85,11 @@ from .errors import OPERATION_FAILED, failure_envelope
 from .wire import write_packet
 
 # The verb table, fixed by §6. Everything else (every verb that changes anything, health, context_status and
-# get_context_usage, control_receipt, tool_snapshot, the observation family, account_status) stays on
+# get_context_usage, control_receipt, the observation family, account_status) stays on
 # the core.
 QUESTIONS = frozenset(('session', 'live', 'inventory', 'changes', 'quota', 'seat_facts'))
 READER_VERBS = QUESTIONS | frozenset((
-    'list', 'state', 'program_activity', 'receipt', 'replay', 'raw', 'raw_frames',
+    'list', 'state', 'program_activity', 'receipt', 'inputs', 'background_task_input', 'replay', 'raw', 'raw_frames',
     'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics', 'incident', 'recoveries', 'quota_checks',
     'working_store_status'))
 # Answered from the Catalog's cards (§2: the live fields ride on them): handed off only once a Catalog is attached.
@@ -1760,6 +1760,8 @@ def read_host(store, config):
     class ReadHost:
         stopping = False
         dispatch = Host.dispatch
+        inputs = Host.inputs
+        background_task_input = Host.background_task_input
         row_state = Host.row_state
         rows = Host.rows
         rows_changed = Host.rows_changed

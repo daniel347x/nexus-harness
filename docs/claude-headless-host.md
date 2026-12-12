@@ -356,9 +356,10 @@ count as `antigravity.(other)`. Slow-step records also carry `operation`, `calle
 | `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. Optional `only_if_idle: true` (a question, `oc_ask`; never with `steer`): under the session's command lock and before any write, the typed refusal `SendBusy` (`busy: ‹reason›: …`: `own_turn`, `pending_input`, `wake_due`, `retry`, or `closing` — "the native frontend is closing; the next input resumes a new generation"; registered background tasks alone never refuse it); accepted, the line carries `priority: "later"` (Claude Code holds it until a running turn ends, then starts it as a turn of its own) and the receipt `only_if_idle`, `priority` and `opened_turn` (null until the input's `started`/`init`/echo frame order shows whether it opened its own turn). Scripts pass it only to a host whose health has `send_only_if_idle`. |
 | `steer` | Same params and idempotency as `send`, accepted **while the session's own turn runs**: the ordinary user line (no `priority`, the native default `"next"`), which Claude Code queues and hands to the model at its next tool step in the same turn (if the turn ends first, it starts the next turn). A steer reaches a busy Claude session at its next tool step; one long-running command delays it until that command ends. Only the open-turn refusal is waived, and with it a native API retry inside that turn (Claude Code holds the queued line through the retry; the turn's `last_retry`/`last_rate_limit_info` evidence is kept): generation, ready, stdout EOF, settings and recovery gates all hold (an open escalation is recorded on the receipt, never a refusal), and an ordinary `send` still waits out a retry; a pending permission request is not a blocker. Receipt `kind:"steer"`, `turn_open_at_send`, and two moments: `queued` (native `command_lifecycle queued`) and `delivered` (its exact replay echo, which arrives only when the model receives it; `acknowledged` too). One result may name it beside the input whose turn it joined (`completed`). An interrupt's `cancel_queued` before delivery makes it `cancelled` and releases it; a process that ends first makes it `uncertain`. Never resent: a lost reply is answered from this receipt. `priority:"now"` is deliberately not used (it ends the turn and cancels a pending permission request). |
 | `receipt` | `execution_id`, `message_uuid` → exact durable receipt or null. `written`, `acknowledged`, `started`, `completed`, status and result records are separate. Native replay must have both matching UUID and **exact submitted content** to acknowledge. |
+| `inputs` | Read-only `execution_id`, optional `seen`, `newest`, `after_seq`, `limit: 200` → `{complete, inputs, has_more, next_after_seq}`. Queued receipts are ordered by durable `accepted_seq` over `(seen, newest]`. Each input includes its ID, generation, status, stamp and `read: true`. A missing or forgotten session or named endpoint returns `complete: false`, without replay or raw-file fallback. |
 | `quota_checks` | `{}` → durable restart/account-switch notice episodes and their exact notification UUID, recipient, deadline and delivery status; read-only inspection, no Send/replay. |
 | `quota_check_control` | `episode` (exact retained ID), `action:"defer"|"cancel"`, nonempty `authority` → durable operator status, null due time, original deadline, history and actual admitted receipt. `oc.sh claude_notices list`, `defer EPISODE`, `cancel EPISODE` are the supported operator CLI. Other episodes are unchanged. |
-| `observer_inventory`, `observations` | Inventory full executed native Bash inputs into typed timer/session/socket/read-only-poll obligations, with exact owner/backend/generation/task/run/tool-use/raw/process witnesses and immediate ancestry. Task/run and tool-use cursor indexes select the exact raw frames without repeated generation-wide scans; ownership uses cached session records. `observations` reads/reconciles the durable records (optional exact `observation_id`). Display summaries/descriptions never authorize stopping. |
+| `observer_inventory`, `observations` | Inventory full executed native Bash inputs into typed timer/session/socket/read-only-poll obligations, with exact owner/backend/generation/task/run/tool-use/process witnesses and immediate ancestry. The active-generation input table supplies exact lexical input without scanning raw frames; ownership uses cached session records. `observations` reads/reconciles the durable records (optional exact `observation_id`). Display summaries/descriptions never authorize stopping. |
 | `stop_task` | Exact `execution_id`, integer `generation`, inventoried `observation_id`, nonempty `authority`. Revalidates the full task incarnation/input/process witness, commits intent, issues at most one native `stop_task` for that run and returns pending. Native empty success is not cancellation; reconcile terminal, later task-level and original-process receipts. Never stops the watched job. |
 | `observer_switch_inventory`, `prepare_observer_switch` | Whole-host exact blocker disclosure; prepare takes retained `operation_id`, `requested_account`, `authority`, stages the recovery index and fences new Send admissions only when every owner is settled or observer-only. Genuine work, ambiguous inputs/retries/ownership remain holds. |
 | `retire_observer_owner`, `observer_retirement` | Exact switch `operation_id`, `execution_id`, `generation` (retire also requires `authority`). Only an entirely proven observer-only native owner qualifies. Durable intent → freeze its exact native callbacks → drain/revalidate task/process population → exact native shutdown → original observer process exit and durable owner/drain/lock proof. Query retirement after a lost reply; no new stop is issued. |
@@ -379,7 +380,7 @@ count as `antigravity.(other)`. Slow-step records also carry `operation`, `calle
 | `rows_changed` | `execution_id`, optional `scope:"main"`, `since_changed:0`, `after_seq:-1`, `limit:100` (1–500) → rows strictly after `(since_changed,after_seq)`, ordered by `(changed,seq)`, `has_more`, and when more, `next:[changed,seq]` from the last returned row. Pass both coordinates back; a tie group may span pages. |
 | `row_witnesses` | `execution_id` → `witnesses`, the whole exact-mirror list of `[kind,scope,uuid,fingerprint]` keys, not bodies or an event replay. |
 | `row_diagnostics` | `execution_id`, optional `scope`, `offset:0`, `limit:100` (1–500) → `diagnostics` in projection order, `has_more`, `next_offset` (null at end). An absent scope includes every scope. |
-| `tool_snapshot` | `execution_id`, `generation`, `tool_use_id`, optional input `frame_cursor` for ambiguity. Returns scoped final input (`input_raw`, lexical JSON) and model-facing tool-result `block_raw` records paired by tool_use_id. Identity includes execution/generation/event UUID/provider message ID/block index/tool ID/cursor; repeated native event identities are deduplicated in the snapshot, not erased from raw logs. Missing/offload data is not fabricated. Partial stream projection belongs to U05. |
+| `background_task_input` | Read-only `execution_id`, `generation`, optional `tool_use_id` or exact `task_id`/`run_id` fallback → `{available, input, oversize}`. The input row carries `tool_name` and exact lexical `input_raw`, limited to 65,536 UTF-8 bytes by the table. Larger inputs report unavailable with `oversize: true`; no cropped command is classification evidence. Rows exist only for the active generation and are removed on exit or forget. |
 | `close_input` | `execution_id`, `generation`, optional `decider`, `force: false`, `binding` (rejects `authority`, `item` and other unknown keys). Operator action under `command_lock` using `session_card.may_close`: `force: false` keeps operator `close_blockers` (advisory holds waived); `force: true` requires a decider kind other than `unknown`, `collector` or `keeper` (else `ValueError`), skips blockers while still checking ownership, and on an unattached `owner: "unknown"` record with an alive witnessed frontend terminates by witness (an absent frontend is refused `gone`). A verified live `binding` (`CC_CONTEXT_BINDING` / `AGY_CONTEXT_BINDING`) attests the decider to `manager` or `session`. Records `decider` on `record.close.decider` and `input_close_authorized`, queues one `end_session` on channels or EOF on pipes behind the single writer, and hands off to the host-owned `close_task.run` (30 s exit wait, SIGTERM, 10 s, SIGKILL, 10 s, `close_stuck`, census + release checklist). Returns `{status: "input_close_queued", settlement: "not_claimed", decider}` or `SendBusy` with `may_close`'s code (`own_turn`, `pending_input`, `wake_due`, `retry`, `work_unknown`, `schedule`, `schedule_unknown`, `not_ready`, `owner_uncertain`, `closing`, `gone`). Never use this as a silence policy. |
 | `hold` | `execution_id`, `class` (`tenure` \| `base` \| `stays`), `ref` (short scalar; `stays` names `item:<n>`), optional `expiry` (future wall time or null), optional `decider` → `{hold, card}` under `command_lock`. Binds the collector only (never refuses an operator or forced close), clears `settled_since`, survives resume across generations, is admitted on `closing` or closed resumable sessions, and refuses `forgotten` tombstones. Unknown class or past expiry raises `ValueError`. |
 | `release` | `execution_id`, `ref`, `decider` → `{released, hold?, card}` under `command_lock` (or `{released: false, reason: "no such hold"}`). Stamps `released: {at, decider}` and restarts the settled clock. |
@@ -412,7 +413,7 @@ and gives pending socket I/O eight zero-delay loop turns before the next batch.
 The sid-equality subquery selects a bounded rowid set; the outer delete uses only
 primary-key lookups, never a scan of that sid's entire range. It deletes from
 `events`, `receipts`, `controls`, `escalations`, `workflowy_invocations`, `recoveries`,
-`results`, `task_inputs`, `rows`, `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents`,
+`results`, `background_task_inputs`, `rows`, `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents`,
 `stream_ends`, then removes `<state>/<uuid>/`, the recorded transcript and its
 sibling `<uuid>/` subagent folder in an executor. Missing paths are already gone.
 Only afterwards does one committed record write clear `forget_pending`.
@@ -1341,24 +1342,19 @@ part of the session record. An ended session leaves memory once its exit is jour
 durability failure): `state`, `list`, `replay`, `raw`, `receipt`, `control_receipt`, `release_input`,
 `resolve_*`, `resume`/`reconnect` and follow-ups read its stored record, as after a host restart. That
 release still runs if final Supervisor bookkeeping raises, so a later forget is visible immediately.
-The `events_by_session` index lets per-session replay/incidents and a missing stream-end seed read
-only that session's events. `stream_ends(sid,generation,stream,end)` is a rowid table, forgotten with
-the other per-session tables. Each offset-bearing event advances its nondecreasing end in that event's
-transaction. The old `meta.stream_ends_through` watermark is deleted; opens no longer
-invalidate all ends through a whole-history watermark.
-Startup checks each stream by primary key; only a missing row runs the old per-session stream aggregate,
-then persists even a zero end. First activation (or the first start after an older writer) fills that
-small table once; subsequent starts do not revisit already indexed stream history.
+The `events_by_session` index serves conversation replay. `stream_ends(sid,generation,stream,end)`
+is a direct checkpoint table, forgotten with the other per-session tables. Raw appends and committed
+channel frame or byte advancement maintain it in their own transaction. A missing checkpoint is zero,
+never an event aggregate. The one-time Phase 2 startup transfer seeds existing checkpoints; ordinary
+starts do not revisit stream history. The old `meta.stream_ends_through` watermark remains deleted.
 An older store without the session index builds it once and moves old records' result
 copies into rows (fresh-copy timings below), journaled in `meta` and `service.log`.
 
-`task_inputs` retains every matching assistant tool-use and task/run lifecycle frame's sequence,
-including sidechains and Agent scopes, in that frame's native-read batch. A per-generation coverage
-sentinel makes a missing key authoritative only after complete coverage: new generations start covered;
-an old or partially indexed generation back-fills lazily in one batch on its first lookup, never at
-startup. An unindexed append (including an older host's) invalidates coverage; an unavailable index
-uses the original scan. Raw-input deduplication, first-frame cursors and all task-proof reasons stay
-unchanged. `forget` removes both the frame pointers and coverage with the session's other rows.
+`background_task_inputs` retains exact lexical primary Bash and explicit background tool inputs,
+up to 65,536 UTF-8 bytes, outside the session's lean task summaries. Task/run correlation works
+in either frame order. Oversize inputs retain only an explicit unavailable marker. Observations and
+doorbells use this control table, never `events` or a raw-file fallback. Generation exit and forget
+wipe its rows; the old task pointer index and coverage trigger are removed.
 
 ### Call timings for the usage ledger
 
@@ -1511,7 +1507,7 @@ elapsed time. Reconstruction applies these same pending-receipt/evidence
 rules to already-stuck entries, without replay or resend; no manual receipt repair is needed.
 Exit0 without a matching result or stale proof becomes
 `uncertain`; unknown ownership never authorizes a second writer. **A receipt is not task acceptance.**
-The pane consumes `replay/subscribe/raw/tool_snapshot` and deliberately reconciles partial/final/history
+The pane consumes retained conversation rows and raw reads and deliberately reconciles partial/final/history
 identities; host diagnostics are not evidence of model-facing output. Its independent server enforces
 exact registered Manager role/UUID/current-generation before any browser mutation. Receipt reads can
 recover old scoped generation/UUID after pane restart without adopting a writer or requiring an old

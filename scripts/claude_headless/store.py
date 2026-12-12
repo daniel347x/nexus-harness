@@ -22,7 +22,7 @@ from .wire import member_raw
 
 FORGET_TABLES = ('events', 'receipts', 'controls', 'escalations', 'workflowy_invocations', 'recoveries', 'results',
                  'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents',
-                 'stream_ends', 'task_inputs', 'working_store')
+                 'stream_ends', 'background_task_inputs', 'working_store')
 JUNK_TABLES = ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
 LEGACY_CHILD_TABLES = ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
 # An agy- forget's rows (P4 rev 2.7 §6.1 N1.2), by host_uuid: every agy_records row but the execution row (the
@@ -349,26 +349,46 @@ def _floor_compactable(ws, min_pending):
     return None
 
 
-def _task_run_key(task, run):
-    """An index key, not the proof: preserve Python equality of JSON numbers (True == 1 == 1.0)."""
-    def normalize(value):
-        if isinstance(value, bool) or isinstance(value, float) and value.is_integer():
-            return int(value)
-        if isinstance(value, list):
-            return [normalize(v) for v in value]
-        if isinstance(value, dict):
-            return {k: normalize(v) for k, v in value.items()}
+def _task_tool_key(value):
+    """Bind JSON-escaped lone-surrogate identities without refusing otherwise valid native JSON."""
+    if not isinstance(value, str):
         return value
-    return json.dumps(normalize([task, run]), sort_keys=True)
-
-
-def _task_tool_key(tool):
-    """Keep ordinary text keys; JSON-escaped lone surrogates need SQLite's binary binding instead."""
     try:
-        tool.encode('utf-8')
+        value.encode('utf-8')
     except UnicodeEncodeError:
-        return tool.encode('utf-8', 'surrogatepass')
-    return tool
+        return value.encode('utf-8', 'surrogatepass')
+    return value
+
+
+def _legacy_workflowy_control(raw, rid, generation):
+    """Project only the surviving invocation and exact decision, never a legacy permission row."""
+    stored = json.loads(raw)
+    if not isinstance(stored, dict):
+        return None
+    if stored.get('storage_version') == 2:
+        receipt, association = stored.get('receipt'), stored.get('association')
+        if not isinstance(receipt, dict) or not isinstance(association, dict):
+            return None
+        invocation = dict(association.get('facts') or {})
+        invocation['input_raw'] = association.get('input_raw')
+        invocation['signature'] = [*(association.get('signature_prefix') or []), invocation['input_raw']]
+        request_hash = (stored.get('request_ref') or {}).get('sha256')
+    else:
+        receipt = stored
+        invocation = receipt.get('workflowy_invocation')
+        request_hash = receipt.get('request_hash')
+        if request_hash is None and isinstance(receipt.get('request_raw'), str):
+            request_hash = hashlib.sha256(receipt['request_raw'].encode('utf-8')).hexdigest()
+    if (not isinstance(invocation, dict) or not invocation.get('invocation_id')
+            or not isinstance(invocation.get('signature'), (list, tuple))
+            or len(invocation['signature']) != 3):
+        return None
+    decision = {key: copy.deepcopy(receipt[key]) for key in
+                ('request_cursor', 'decision_generation', 'response_raw') if key in receipt}
+    decision.update(request_id=receipt.get('request_id') or rid,
+                    decision_generation=receipt.get('decision_generation', generation),
+                    request_hash=request_hash, workflowy_invocation=copy.deepcopy(invocation))
+    return invocation, decision
 
 
 def sync_directory(path):
@@ -423,6 +443,17 @@ def agy_record_facts(kind, key, body):
 ORDER_STEP_S = 0.012  # a build batch stops writing past this, so its transaction stays well under 20 ms (§6 R3)
 
 
+def background_task_summaries(tasks):
+    """Keep task routing facts and small display summaries, never command or tool-input bodies."""
+    fields = ('task_id', 'run_id', 'tool_use_id', 'status', 'type', 'subtype', 'is_backgrounded',
+              'started_at', 'cursor', 'parent_tool_use_id', 'isSidechain', 'task_type',
+              'last_tool_name', 'usage', 'subagent_type', 'spawn_depth')
+    return {tid: {key: value for key, value in item.items() if key in fields}
+            | {key: item[key].encode('utf-8', 'replace')[:160].decode('utf-8', 'ignore')
+               for key in ('description', 'summary') if isinstance(item.get(key), str)}
+            for tid, item in tasks.items()}
+
+
 class OrderBuild:
     """One execution's kept order under construction ([ap:NQ6Z23] §6 R3), held in memory by its Store: the snapshot's
     high-water mark, the planned rows not yet written, and what the catch-up compares against. A crash loses it; the
@@ -450,7 +481,7 @@ def private_file(path, data):
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Own the shared WAL store with direct dead-table drops, atomic open-escalation transfer and compact exact receipts; retain v1 event and Neon bodies, bounded maintenance, group-sync directory obligations and write-on-change per-frame Neon versions without a dead-table v2 migration.,
+#   comment=Own the shared WAL store with typed Claude control facts, compact generation billing witnesses and active task inputs; startup transfers legacy facts once while retaining conversation and Neon artifacts for their later phases, with existing group-sync and publication semantics.,
 # ]
 class Store:
     # Line R2's five seams as class defaults ([ap:BQKQDF] 111): a Store built without __init__ (R1's projector
@@ -493,7 +524,11 @@ class Store:
         started = time.monotonic()
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
-        CREATE TABLE IF NOT EXISTS sessions(sid TEXT PRIMARY KEY, record TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS sessions(sid TEXT PRIMARY KEY, record TEXT NOT NULL,
+          first_turn_at REAL,
+          prior_generations_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(prior_generations_json)),
+          stdin_closed_generation INTEGER,
+          pending_native_requests_json TEXT CHECK(pending_native_requests_json IS NULL OR json_valid(pending_native_requests_json)));
         CREATE TABLE IF NOT EXISTS receipts(sid TEXT, mid TEXT, body TEXT NOT NULL,
           PRIMARY KEY(sid,mid));
         CREATE TABLE IF NOT EXISTS controls(sid TEXT, rid TEXT, body TEXT NOT NULL,
@@ -520,20 +555,18 @@ class Store:
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
           sid TEXT, generation INTEGER, time REAL, kind TEXT, detail TEXT,
           stream TEXT, offset INTEGER, length INTEGER);
-        -- Every matching frame survives; coverage is one sentinel row, not a negative cache with an expiry.
-        CREATE TABLE IF NOT EXISTS task_inputs(sid TEXT NOT NULL, generation INTEGER NOT NULL,
-          kind TEXT NOT NULL, lookup_key TEXT NOT NULL, seq INTEGER NOT NULL,
-          PRIMARY KEY(sid,generation,kind,lookup_key,seq));
-        -- An older writer (or any append without parsed input indexing) cannot leave false complete coverage.
-        -- The current writer restores the sentinel only after indexing the frame, in that same batch.
-        CREATE TRIGGER IF NOT EXISTS task_inputs_uncovered AFTER INSERT ON events
-          WHEN NEW.kind='native_frame' AND NEW.stream='stdout'
-          BEGIN
-            DELETE FROM task_inputs WHERE sid=NEW.sid AND generation=NEW.generation AND kind='coverage';
-          END;
+        CREATE TABLE IF NOT EXISTS background_task_inputs (
+          sid TEXT NOT NULL, generation INTEGER NOT NULL, tool_use_id TEXT NOT NULL,
+          task_id TEXT, run_id TEXT, tool_name TEXT NOT NULL,
+          input_raw TEXT NULL CHECK(input_raw IS NULL OR length(CAST(input_raw AS BLOB)) <= 65536),
+          oversize INTEGER NOT NULL DEFAULT 0 CHECK(oversize IN (0, 1)),
+          created_at REAL NOT NULL, PRIMARY KEY (sid, generation, tool_use_id));
+        CREATE INDEX IF NOT EXISTS background_task_inputs_by_task
+          ON background_task_inputs(sid, generation, task_id, run_id) WHERE task_id IS NOT NULL;
         -- One row per native result, written once: its identity (duplicate detection) and, for a background
         -- result (no input, so no receipt holds it), its summary. Never part of the session record.
         CREATE TABLE IF NOT EXISTS results(sid TEXT, identity TEXT, seq INTEGER, background INTEGER, body TEXT,
+          parent_tool_use_id TEXT, generation INTEGER,
           PRIMARY KEY(sid,identity));
         CREATE INDEX IF NOT EXISTS results_by_seq ON results(sid, background, seq);
         -- One session's events without walking every session's (startup gap checks, replay/incidents by session).
@@ -672,10 +705,12 @@ class Store:
         self.inventory = None
         self.unreadable_sessions = {}  # in-memory inventory only; exact lookups never substitute a record
         self.phase1_control_schema()
+        self.phase2_columns()
         self.older_writer = False  # set by migrate_rows when it distrusts the stream-end cache: startup walks every record
         self.rows_open_mode = self.open_rows_mode()  # this start's rows mode, as far as an open can know it (line E)
         migrate_at = time.monotonic()
         self.migrate(indexing)
+        self.phase2_control_schema()
         migrate_ms = (time.monotonic() - migrate_at) * 1000
         # File mode (line R1, R1.10's first request): the legacy row tables are frozen and the Projector reports the
         # rows, so the store keeps no row counters and tracks no row touches.
@@ -686,10 +721,10 @@ class Store:
     #   id=opc@Store.phase1_control_schema,
     #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=One explicit Store.batch transaction transfers only pending escalation bodies before dropping dead tables and recreates legacy receipts with exact text compaction, event-backed queued sequences and a non-retreating receipt counter; never promotes or rewrites event, Neon or conversation rows.,
+    #   comment=One transaction transfers pending escalations and strictly active-generation Workflowy associations and exact decisions/outcomes before dropping their legacy tables; recreate compact receipts without historical permission migration, row preservation or a runtime event fallback.,
     # ]
     def phase1_control_schema(self):
-        """Keep live control facts atomically; dead tables are dropped rather than migrated."""
+        """Keep surviving active control facts atomically, then drop dead tables in that same transaction."""
         tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         receipt_columns = {r[1] for r in self.db.execute('PRAGMA table_info(receipts)')}
         with self.batch():
@@ -709,7 +744,38 @@ class Store:
                                 'INSERT INTO escalations VALUES (?,?,?,?,?,?,?)',
                                 (rid, sid, body['category'], 'open', json.dumps(body, ensure_ascii=False),
                                  float(body['time']), None))
-            for table in ('incidents', 'permissions', 'watch_coverage', 'watch_notices', 'row_sets'):
+            # [ap:OTSWQ1]: preserve only active invocation identity, not permissions or historical generations.
+            if 'permissions' in tables:
+                columns = {row[1] for row in self.db.execute('PRAGMA table_info(permissions)')}
+                if {'sid', 'generation', 'rid', 'body'} <= columns:
+                    for sid, record, _ in self.session_records():
+                        generation = record.get('generation') or 0
+                        if (type(generation) is not int or generation < 1
+                                or record.get('owner') == 'gone' or record.get('archived')
+                                or record.get('state') in ('exited', 'ended', 'closed')):
+                            continue
+                        projected = {}
+                        for rid, raw in self.db.execute(
+                                'SELECT rid,body FROM permissions WHERE sid=? AND generation=? ORDER BY rowid',
+                                (sid, generation)):
+                            try:
+                                control = _legacy_workflowy_control(raw, rid, generation)
+                            except (ValueError, TypeError, AttributeError):
+                                continue
+                            if control is not None:
+                                invocation, decision = control
+                                self.workflowy_invocation_put(sid, generation, invocation, decision=decision)
+                                projected[invocation['invocation_id']] = invocation
+                        if projected and 'events' in tables:
+                            for (raw,) in self.db.execute(
+                                    "SELECT detail FROM events WHERE sid=? AND generation=? "
+                                    "AND kind='workflowy_invocation_outcome' ORDER BY seq", (sid, generation)):
+                                outcome = json.loads(raw)
+                                invocation = projected.get(outcome.get('invocation_id')) if isinstance(outcome, dict) else None
+                                if invocation is not None:
+                                    self.workflowy_invocation_put(sid, generation, invocation, outcome=outcome)
+            self.db.execute('DROP TABLE IF EXISTS permissions')
+            for table in ('incidents', 'watch_coverage', 'watch_notices', 'row_sets'):
                 self.db.execute(f'DROP TABLE IF EXISTS {table}')
             self.db.execute("DELETE FROM meta WHERE key='stream_ends_through'")
             self.db.execute("INSERT OR REPLACE INTO meta VALUES ('rows_projection','file')")
@@ -773,13 +839,14 @@ class Store:
         return self._receipt_read(row) if row is not None else None
 
     def admit_receipt(self, sid, mid, body):
-        """Allocate the durable acceptance sequence inside the caller's admission transaction."""
+        """Allocate acceptance order and stamp the first input inside the caller's admission transaction."""
         if not self.depth:
             raise RuntimeError('receipt admission requires Store.batch')
         seq = int(self.db.execute("SELECT value FROM meta WHERE key='receipt_seq'").fetchone()[0]) + 1
         self.db.execute("UPDATE meta SET value=? WHERE key='receipt_seq'", (str(seq),))
         self.put('receipts', sid, body, mid)
         self.db.execute('UPDATE receipts SET queued=1, accepted_seq=? WHERE sid=? AND mid=?', (seq, sid, mid))
+        self.mark_first_turn(sid, body.get('accepted_at') or body.get('time'))
         return seq
 
     # @beacon[
@@ -822,14 +889,279 @@ class Store:
             outcomes.extend(facts['outcomes'])
         return decisions, outcomes
 
+    def phase2_columns(self):
+        """Idempotent additive columns precede every session or result migration write."""
+        additions = {
+            'sessions': {'first_turn_at': 'REAL', 'prior_generations_json':
+                         "TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(prior_generations_json))",
+                         'stdin_closed_generation': 'INTEGER', 'pending_native_requests_json':
+                         'TEXT CHECK(pending_native_requests_json IS NULL OR json_valid(pending_native_requests_json))'},
+            'results': {'parent_tool_use_id': 'TEXT', 'generation': 'INTEGER'},
+            'receipts': {'generation': 'INTEGER', 'delivered_kind': 'TEXT', 'is_primary': 'INTEGER',
+                         'delivered_seq': 'INTEGER'},
+        }
+        for table, columns in additions.items():
+            existing = {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}
+            for name, definition in columns.items():
+                if name not in existing:
+                    self.db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {definition}')
+        self.db.execute('DROP TRIGGER IF EXISTS task_inputs_uncovered')
+        self.db.execute('DROP TABLE IF EXISTS task_inputs')
+        self.db.commit()
+
+    # @beacon[
+    #   id=opc@Store.phase2_control_schema,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=One startup transfer severs non-conversation event dependencies: persist stream checkpoints, primary turn and delivery facts, pending request coordinates, active task inputs and verified billing witnesses for every generation including current generation one.,
+    # ]
+    def phase2_control_schema(self):
+        """Transfer old facts once while events and raw initialization are still retained."""
+        from .auth_witness import (ensure_generation_auth_witness, generation_init_proof,
+                                   retained_generation_initialization)
+        if self.meta_get('phase2_control_backfill'):
+            return
+        with self.batch():
+            self.db.execute('BEGIN')
+            self.db.execute('DROP TRIGGER IF EXISTS task_inputs_uncovered')
+            self.db.execute('DROP TABLE IF EXISTS task_inputs')
+            self.db.execute('INSERT INTO stream_ends(sid,generation,stream,end) '
+                'SELECT sid,generation,stream,MAX(offset+length) FROM events '
+                'WHERE stream IS NOT NULL AND offset IS NOT NULL AND length IS NOT NULL '
+                'GROUP BY sid,generation,stream HAVING 1 '
+                'ON CONFLICT(sid,generation,stream) DO UPDATE SET end=MAX(stream_ends.end,excluded.end)')
+            for sid, record, _ in self.session_records():
+                generation = record.get('generation') or 0
+                if self.db.execute("SELECT 1 FROM events WHERE sid=? AND kind='raw_reconciliation_gap' LIMIT 1",
+                                   (sid,)).fetchone():
+                    record['raw_reconciliation_gap'] = True
+                first = record.get('first_turn_at') or record.get('last_input_at')
+                if first is None and any(record.get(k) for k in
+                                         ('last_assistant_cursor', 'last_result_cursor', 'primary_turn_cursor')):
+                    first = record.get('context_generation_started_at') or record.get('first_launched_at') or 0.0
+                observed = self.db.execute(
+                    "SELECT MIN(time) FROM events WHERE sid=? AND kind='native_frame' "
+                    "AND json_extract(detail,'$.parent_tool_use_id') IS NULL "
+                    "AND (json_extract(detail,'$.type') IN ('user','assistant','result','stream_event','command_lifecycle') "
+                    "OR (json_extract(detail,'$.type')='system' AND json_extract(detail,'$.subtype')='init'))",
+                    (sid,)).fetchone()[0]
+                if observed is not None:
+                    first = min(first, observed) if first is not None else observed
+                if first is None and self.db.execute('SELECT 1 FROM results WHERE sid=? LIMIT 1', (sid,)).fetchone():
+                    first = record.get('first_launched_at') or 0.0
+                self.db.execute('UPDATE sessions SET first_turn_at=COALESCE(first_turn_at,?) WHERE sid=?', (first, sid))
+                closed = self.db.execute("SELECT MAX(generation) FROM events WHERE sid=? AND kind='stdin_closed'",
+                                         (sid,)).fetchone()[0]
+                exited = record.get('owner') == 'gone' or record.get('state') in ('exited', 'ended', 'closed')
+                pending = {} if exited else copy.deepcopy(record.get('pending_native_requests') or {})
+                for entry in pending.values():
+                    try:
+                        seq = self.control_seq(entry.get('cursor'))
+                    except (TypeError, ValueError, AttributeError):
+                        continue
+                    row = self.db.execute("SELECT offset,length FROM events WHERE sid=? AND generation=? AND seq=? "
+                                          "AND stream='stdout'", (sid, generation, seq)).fetchone()
+                    if row is not None:
+                        entry.update(offset=row['offset'], length=row['length'])
+                self.db.execute('UPDATE sessions SET stdin_closed_generation=?,pending_native_requests_json=? WHERE sid=?',
+                                (closed, None if exited else json.dumps(pending, ensure_ascii=False), sid))
+                self.db.execute(
+                    "UPDATE results SET parent_tool_use_id=(SELECT json_extract(detail,'$.parent_tool_use_id') "
+                    "FROM events WHERE events.sid=results.sid AND events.seq=results.seq), "
+                    "generation=(SELECT generation FROM events WHERE events.sid=results.sid AND events.seq=results.seq) "
+                    "WHERE sid=?", (sid,))
+                for row in self.db.execute('SELECT mid,body FROM receipts WHERE sid=?', (sid,)).fetchall():
+                    receipt = json.loads(row['body'])
+                    for step in receipt.get('lifecycle') or []:
+                        if step.get('state') != 'started':
+                            continue
+                        try:
+                            seq = self.control_seq(step.get('cursor'))
+                        except (TypeError, ValueError, AttributeError):
+                            continue
+                        proof = self.db.execute(
+                            "SELECT detail FROM events WHERE sid=? AND generation=? AND seq=? AND kind='native_frame'",
+                            (sid, receipt.get('generation'), seq)).fetchone()
+                        detail = json.loads(proof[0]) if proof else {}
+                        if detail.get('type') == 'command_lifecycle' and detail.get('parent_tool_use_id') is None:
+                            step['is_primary'] = True
+                    delivery = (receipt.get('delivered_cursor') if receipt.get('kind') == 'steer'
+                                and receipt.get('delivered') else None)
+                    delivery_kind = 'user' if delivery else None
+                    started = next((step.get('cursor') for step in reversed(receipt.get('lifecycle') or [])
+                                    if step.get('state') == 'started'), None)
+                    if started:
+                        delivery, delivery_kind = started, 'command_lifecycle'
+                    if delivery:
+                        try:
+                            seq = self.control_seq(delivery)
+                        except (TypeError, ValueError, AttributeError):
+                            seq = None
+                        evidence = self.db.execute(
+                            "SELECT detail FROM events WHERE sid=? AND generation=? AND seq=? AND kind='native_frame'",
+                            (sid, receipt.get('generation'), seq)).fetchone()
+                        detail = json.loads(evidence[0]) if evidence else {}
+                        if detail.get('type') == delivery_kind and detail.get('parent_tool_use_id') is None:
+                            receipt.update(delivered_kind=delivery_kind, is_primary=True, delivered_seq=seq)
+                    self.put('receipts', sid, receipt, row['mid'])
+                starts = dict(self.db.execute("SELECT generation,MIN(time) FROM events WHERE sid=? "
+                                              "AND kind='launch_intent' GROUP BY generation", (sid,)))
+                if generation >= 1:
+                    starts[generation] = record.get('context_generation_started_at') or starts.get(generation)
+                    for gen in range(1, generation + 1):
+                        intent = self.db.execute(
+                            "SELECT json_extract(detail,'$.request_id') FROM events WHERE sid=? AND generation=? "
+                            "AND kind IN ('stdin_intent','stdin_written') "
+                            "AND json_extract(detail,'$.intent_kind')='control' ORDER BY seq LIMIT 1",
+                            (sid, gen)).fetchone()
+                        ensure_generation_auth_witness(
+                            self, self.path(sid, gen, 'stdout').parent, sid, gen,
+                            initialize_request_id=intent[0] if intent else None,
+                            started_at=starts.get(gen), ended_at=starts.get(gen + 1) if gen < generation else None)
+                    current = next((entry for entry in self.generation_auth_entries(sid)
+                                    if entry['generation'] == generation), None)
+                    if not exited and not (current or {}).get('auth_witness'):
+                        _, _, _, init = retained_generation_initialization(
+                            self.path(sid, generation, 'stdout').parent, sid,
+                            intent[0] if intent else record.get('initialize_request_id'))
+                        proof = generation_init_proof(init, sid)
+                        if proof:
+                            record['generation_init_auth'] = proof
+                # A live protocol-1 generation must retain task inputs before the old index is retired.
+                if not exited and generation >= 1:
+                    task_bindings = dict(record.get('background_tasks') or {})
+                    for row in self.db.execute(
+                            "SELECT offset,length FROM events WHERE sid=? AND generation=? AND kind='native_frame' "
+                            "AND stream='stdout' AND (json_extract(detail,'$.type')='assistant' OR "
+                            "(json_extract(detail,'$.type')='system' AND json_extract(detail,'$.subtype') IN "
+                            "('task_started','task_updated','task_progress','task_notification','background_tasks_changed'))) "
+                            "ORDER BY seq",
+                            (sid, generation)):
+                        try:
+                            with self.path(sid, generation, 'stdout').open('rb') as stream:
+                                stream.seek(row['offset'])
+                                text = stream.read(row['length']).decode('utf-8')
+                            frame = json.loads(text)
+                            self.capture_background_inputs(sid, generation, frame, text, task_bindings)
+                            candidates = (frame.get('tasks') or []) if frame.get('subtype') == 'background_tasks_changed' else [frame]
+                            for task in candidates:
+                                if isinstance(task, dict) and task.get('task_id') and task.get('tool_use_id'):
+                                    task_bindings[task['task_id']] = task
+                            self.correlate_background_inputs(sid, generation, task_bindings)
+                        except (OSError, ValueError, UnicodeError, TypeError, AttributeError):
+                            continue
+                if (record.get('background_tasks') or record.get('pending_native_requests')
+                        or record.get('generation_init_auth') or record.get('raw_reconciliation_gap')):
+                    record['background_tasks'] = background_task_summaries(record.get('background_tasks') or {})
+                    record['pending_native_requests'] = pending
+                    self.put('sessions', sid, record)
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('phase2_control_backfill','true')")
+
+    def _write_session(self, sid, record, text):
+        """The shared record write preserves typed control facts and compact historical billing evidence."""
+        pending = json.dumps(record.get('pending_native_requests') or {}, ensure_ascii=False, separators=(',', ':'))
+        first = record.get('first_turn_at') or record.get('last_input_at')
+        self.db.execute(
+            'INSERT INTO sessions(sid,record,first_turn_at,pending_native_requests_json) VALUES (?,?,?,?) '
+            'ON CONFLICT(sid) DO UPDATE SET record=excluded.record, '
+            'first_turn_at=COALESCE(sessions.first_turn_at,excluded.first_turn_at), '
+            'pending_native_requests_json=excluded.pending_native_requests_json', (sid, text, first, pending))
+
+    def mark_first_turn(self, sid, at=None):
+        self.db.execute('UPDATE sessions SET first_turn_at=COALESCE(first_turn_at,?) WHERE sid=?',
+                        (time.time() if at is None else at, sid))
+
+    def control_seq(self, cursor):
+        """Validate a control cursor without asking the conversation journal for its head."""
+        identity, tail = cursor.rsplit(':', 1)
+        if identity != self.identity or not tail.isdigit():
+            raise ValueError('foreign or invalid durable cursor')
+        return int(tail)
+
+    def generation_auth_entries(self, sid):
+        row = self.db.execute('SELECT prior_generations_json FROM sessions WHERE sid=?', (sid,)).fetchone()
+        return json.loads(row[0]) if row else []
+
+    def upsert_generation_auth(self, sid, generation, started_at, ended_at, request_id, witness):
+        """One compact, ordered generation entry; never overwrite an already verified witness."""
+        entries = self.generation_auth_entries(sid)
+        entry = next((item for item in entries if item['generation'] == generation), None)
+        if entry is None:
+            entry = {'generation': generation, 'started_at': started_at, 'ended_at': ended_at,
+                     'initialize_request_id': request_id, 'auth_witness': witness}
+            entries.append(entry)
+        else:
+            if not entry.get('auth_witness'):
+                entry.update(auth_witness=witness, initialize_request_id=request_id)
+            if entry.get('started_at') is None:
+                entry['started_at'] = started_at
+            if ended_at is not None:
+                entry['ended_at'] = ended_at
+        self.db.execute('UPDATE sessions SET prior_generations_json=? WHERE sid=?',
+                        (json.dumps(sorted(entries, key=lambda item: item['generation']),
+                                    ensure_ascii=False, separators=(',', ':')), sid))
+        self.commit()
+        return entry
+
+    def stamp_generation_end(self, sid, generation, ended_at):
+        entries = self.generation_auth_entries(sid)
+        for entry in entries:
+            if entry['generation'] == generation:
+                entry['ended_at'] = ended_at
+        self.db.execute('UPDATE sessions SET prior_generations_json=? WHERE sid=?',
+                        (json.dumps(entries, ensure_ascii=False, separators=(',', ':')), sid))
+        self.commit()
+
+    # @beacon[
+    #   id=opc@Store.inputs,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Page accepted queued Claude inputs through the receipt acceptance index between exact message IDs; missing or forgotten endpoints and sessions report incomplete with no journal fallback.,
+    # ]
+    def inputs(self, sid, seen=None, newest=None, after_seq=None, limit=200):
+        """Read-only acceptance interval, with a stable newest endpoint on every page."""
+        unavailable = {'complete': False, 'inputs': [], 'has_more': False, 'next_after_seq': None}
+        record = self.get('sessions', sid)
+        if record is None or record.get('forgotten') or record.get('archived'):
+            return unavailable
+        bounds = []
+        for mid in (seen, newest):
+            row = self.db.execute('SELECT accepted_seq FROM receipts WHERE sid=? AND mid=? AND queued=1 '
+                                  'AND accepted_seq IS NOT NULL', (sid, mid)).fetchone() if mid is not None else None
+            if mid is not None and row is None:
+                return unavailable
+            bounds.append(row[0] if row else None)
+        lower, upper = bounds
+        if lower is not None and upper is not None and lower > upper:
+            return unavailable
+        conditions, args = ['sid=?', 'queued=1', 'accepted_seq IS NOT NULL', 'accepted_seq>?'], [
+            sid, max(lower or 0, after_seq or 0)]
+        if upper is not None:
+            conditions.append('accepted_seq<=?')
+            args.append(upper)
+        rows = self.db.execute('SELECT mid,accepted_seq,generation,body FROM receipts WHERE '
+            + ' AND '.join(conditions) + ' ORDER BY accepted_seq ASC LIMIT ?', (*args, max(1, int(limit)) + 1)).fetchall()
+        selected = rows[:max(1, int(limit))]
+        inputs = []
+        for row in selected:
+            body = json.loads(row['body'])
+            inputs.append({'id': row['mid'], 'accepted_seq': row['accepted_seq'], 'generation': row['generation'],
+                           'status': body.get('status'), 'stamp': body.get('stamp'), 'read': True})
+        more = len(rows) > len(selected)
+        return {'complete': True, 'inputs': inputs, 'has_more': more,
+                'next_after_seq': selected[-1]['accepted_seq'] if more else None}
+
     def retire_generation(self, sid, generation):
-        """Generation exit retains no invocation or terminal/responded control payloads."""
+        """Generation exit wipes active invocation, task-input and pending-request facts and terminal controls."""
         with self.batch(defer_sync=True):
             self._retire_generation_rows(sid, generation)
 
     def _retire_generation_rows(self, sid, generation):
-        """Share explicit exit and committed closed-record cleanup inside their own transaction."""
+        """Wipe active invocation, background input and pending request state on generation exit."""
         self.db.execute('DELETE FROM workflowy_invocations WHERE sid=? AND generation=?', (sid, generation))
+        self.db.execute('DELETE FROM background_task_inputs WHERE sid=? AND generation=?', (sid, generation))
+        self.db.execute("UPDATE sessions SET pending_native_requests_json=NULL WHERE sid=? "
+                        "AND json_extract(record,'$.generation')=?", (sid, generation))
         self.db.execute(
             "DELETE FROM controls WHERE sid=? AND json_extract(body,'$.generation')=? AND ("
             "json_extract(body,'$.response') IS NOT NULL OR json_extract(body,'$.responded')=1 OR "
@@ -896,12 +1228,12 @@ class Store:
                 if not isinstance(record, dict) or not {'result_identities', 'synthetic_results'} & set(record):
                     continue
                 for identity in record.pop('result_identities', None) or []:
-                    self.db.execute('INSERT OR IGNORE INTO results VALUES (?,?,?,?,?)',
+                    self.db.execute('INSERT OR IGNORE INTO results(sid,identity,seq,background,body) VALUES (?,?,?,?,?)',
                                     (sid, str(identity), None, 0, None))
                 for summary in record.pop('synthetic_results', None) or []:
                     cursor = str(summary.get('cursor') or '')
                     tail = cursor.rsplit(':', 1)[-1]
-                    self.db.execute('INSERT OR IGNORE INTO results VALUES (?,?,?,?,?)',
+                    self.db.execute('INSERT OR IGNORE INTO results(sid,identity,seq,background,body) VALUES (?,?,?,?,?)',
                                     (sid, 'legacy-background:' + cursor, int(tail) if tail.isdigit() else None, 1,
                                      json.dumps(summary, ensure_ascii=False)))
             except (ValueError, TypeError, AttributeError):
@@ -1116,7 +1448,7 @@ class Store:
     #   id=opc@Store.batch,
     #   slice_labels=opc-basic,opc-host-store,
     #   kind=ast,
-    #   comment=Commit one outer transaction for events, effects and each dirty record; nested batches do not commit. Publish caches and counters after commit, call sync_hook with the outer deferred flag, then wake each changed Neon host once; rollback and sync-hook failure never publish a card wake.,
+    #   comment=Commit one outer transaction for conversation and typed control facts; dirty session upserts preserve generation witnesses and direct columns, then publish caches and hooks after commit. Nested batches and rollback retain existing group-sync semantics.,
     # ]
     @contextmanager
     def batch(self, defer_sync=False):
@@ -1155,7 +1487,7 @@ class Store:
                 if self.record_filter is not None and not self.record_filter(sid, record):
                     continue  # line R2 (R2.13): held, the table keeps its last write
                 text = json.dumps(record, ensure_ascii=False)
-                self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (sid, text))
+                self._write_session(sid, record, text)
                 if record.get('owner') == 'gone' or record.get('state') in ('exited', 'ended', 'closed'):
                     self._retire_generation_rows(sid, record.get('generation'))
                 if self.record_hook is not None:
@@ -1876,7 +2208,7 @@ class Store:
     #   id=opc@Store.put,
     #   slice_labels=opc-host-store,opc-data-map,
     #   kind=ast,
-    #   comment=Write keyed surviving control state: compact exact receipts at one storage boundary, scope escalation updates by session and ID, coalesce batched sessions with closed-generation retirement, and preserve Catalog/agenda publication at the committed outcome; no dropped-table codec or dual write remains.,
+    #   comment=Write keyed control state and typed receipt delivery facts; session upserts preserve generation billing witnesses and control columns while coalescing records and preserving Catalog and agenda publication at commit.,
     # ]
     def put(self, table, sid, body, key=None):
         if table == 'sessions' and self.depth:
@@ -1886,9 +2218,12 @@ class Store:
         if table == 'receipts':
             data, sha = self._receipt_storage(body)
             self.db.execute(
-                'INSERT INTO receipts(sid,mid,body,body_sha256,created_at) VALUES (?,?,?,?,?) '
-                'ON CONFLICT(sid,mid) DO UPDATE SET body=excluded.body, body_sha256=excluded.body_sha256',
-                (sid, key, data, sha, float(body.get('accepted_at') or body.get('time') or time.time())))
+                'INSERT INTO receipts(sid,mid,body,body_sha256,created_at,generation,delivered_kind,is_primary,delivered_seq) '
+                'VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(sid,mid) DO UPDATE SET body=excluded.body, '
+                'body_sha256=excluded.body_sha256, generation=excluded.generation, '
+                'delivered_kind=excluded.delivered_kind, is_primary=excluded.is_primary, delivered_seq=excluded.delivered_seq',
+                (sid, key, data, sha, float(body.get('accepted_at') or body.get('time') or time.time()),
+                 body.get('generation'), body.get('delivered_kind'), body.get('is_primary'), body.get('delivered_seq')))
             self.commit()
             return
         if table == 'escalations':
@@ -1916,7 +2251,7 @@ class Store:
                 self.journal_commit_hook(True)
             return
         try:
-            self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (sid, data))
+            self._write_session(sid, body, data)
             if body.get('owner') == 'gone' or body.get('state') in ('exited', 'ended', 'closed'):
                 self._retire_generation_rows(sid, body.get('generation'))
             if self.record_hook is not None:
@@ -2049,8 +2384,8 @@ class Store:
         return json.loads(text if text is not None else json.dumps(record, ensure_ascii=False))
 
     def cache_sessions(self, written):
-        """Committed record writes enter the old path's inventory, while one is held, in commit order (INSERT OR
-        REPLACE moves a row to the table's end, and so does this); under group sync (a ``record_filter``), a live
+        """Committed record writes enter the old path's inventory, while one is held, in commit order;
+        under group sync (a ``record_filter``), a live
         session's write (``keep_record``) becomes its kept last write, line R2's comparison base. Inline, with no
         inventory held, a write decodes nothing here. Anything unexpected drops both rather than leave either unlike
         the table."""
@@ -2076,13 +2411,21 @@ class Store:
     def result_seen(self, sid, identity):
         return self.db.execute('SELECT 1 FROM results WHERE sid=? AND identity=?', (sid, identity)).fetchone() is not None
 
-    def put_result(self, sid, identity, cursor, background, summary=None):
-        """Record one native result once: its identity first, then (a second call) the summary of a background
-        result, which no receipt holds; a user-origin result's summary lives on its input's receipt."""
+    def put_result(self, sid, identity, cursor, background, summary=None, *, parent_tool_use_id=None, generation=None):
+        """Keep result identity, primary scope and generation independent of the event journal.
+
+        A background summary is filled by its second call; user summaries live on their receipts.
+        """
         body = json.dumps(summary, ensure_ascii=False) if background and summary is not None else None
-        self.db.execute('INSERT INTO results VALUES (?,?,?,?,?) ON CONFLICT(sid, identity) DO UPDATE SET '
+        if generation is None:
+            generation = (self.get('sessions', sid) or {}).get('generation')
+        self.db.execute('INSERT INTO results(sid,identity,seq,background,body,parent_tool_use_id,generation) '
+                        'VALUES (?,?,?,?,?,?,?) ON CONFLICT(sid, identity) DO UPDATE SET '
                         'body=excluded.body WHERE excluded.body IS NOT NULL',
-                        (sid, identity, int(cursor.rsplit(':', 1)[1]), 1 if background else 0, body))
+                        (sid, identity, self.control_seq(cursor), 1 if background else 0, body,
+                         parent_tool_use_id, generation))
+        if parent_tool_use_id is None:
+            self.mark_first_turn(sid)
         self.commit()
 
     def last_background_result(self, sid):
@@ -2180,103 +2523,78 @@ class Store:
             raise ValueError('invalid raw stream')
         return self.root / sid / f'g{generation:06d}' / (stream + '.bin')
 
-    def task_inputs_complete(self, sid, generation):
-        return self.db.execute("SELECT 1 FROM task_inputs WHERE sid=? AND generation=? "
-            "AND kind='coverage' AND lookup_key='' AND seq=0", (sid, generation)).fetchone() is not None
+    # @beacon[
+    #   id=opc@Store.capture_background_inputs,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=Keep exact lexical Bash and explicit background tool inputs once in the active generation table, with UTF-8 byte enforcement and task/run correlation; never put full inputs on session records.,
+    # ]
+    def capture_background_inputs(self, sid, generation, event, text, tasks):
+        """Primary assistant tool uses only; task levels can arrive before or after the input."""
+        if (event.get('type') != 'assistant' or event.get('parent_tool_use_id') is not None
+                or event.get('isSidechain') is True):
+            return
+        from .wire import array_items_raw
+        blocks = (event.get('message') or {}).get('content')
+        if not isinstance(blocks, list):
+            return
+        raw = member_raw(text, 'message', 'content')
+        for block, block_text in array_items_raw(raw):
+            if (not isinstance(block, dict) or block.get('type') != 'tool_use'
+                    or not isinstance(block.get('id'), str) or not isinstance(block.get('input'), dict)
+                    or not isinstance(block.get('name'), str)):
+                continue
+            if block['name'] != 'Bash' and block['input'].get('run_in_background') is not True:
+                continue
+            payload = member_raw(block_text, 'input')
+            oversize = int(len(payload.encode('utf-8')) > 65536)
+            task_id, task = next(((tid, item) for tid, item in tasks.items()
+                                 if item.get('tool_use_id') == block['id']), (None, {}))
+            self.db.execute(
+                'INSERT INTO background_task_inputs VALUES (?,?,?,?,?,?,?,?,?) '
+                'ON CONFLICT(sid,generation,tool_use_id) DO UPDATE SET '
+                'task_id=COALESCE(excluded.task_id,background_task_inputs.task_id), '
+                'run_id=COALESCE(excluded.run_id,background_task_inputs.run_id)',
+                (sid, generation, _task_tool_key(block['id']), _task_tool_key(task_id),
+                 _task_tool_key(task.get('run_id')), _task_tool_key(block['name']),
+                 None if oversize else payload, oversize, time.time()))
 
-    def mark_task_inputs_complete(self, sid, generation):
-        """Inside the caller's batch: a fresh generation, or a successfully indexed whole generation."""
-        self.db.execute("INSERT OR IGNORE INTO task_inputs VALUES (?,?,'coverage','',0)", (sid, generation))
+    def correlate_background_inputs(self, sid, generation, tasks):
+        for task_id, task in tasks.items():
+            if task.get('tool_use_id'):
+                self.db.execute('UPDATE background_task_inputs SET task_id=?,run_id=? '
+                                'WHERE sid=? AND generation=? AND tool_use_id=?',
+                                (_task_tool_key(task_id), _task_tool_key(task.get('run_id')),
+                                 sid, generation, _task_tool_key(task['tool_use_id'])))
 
     # @beacon[
-    #   id=opc@Store.index_task_frame,
-    #   slice_labels=opc-basic,
+    #   id=opc@Store.get_background_task_input,
+    #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=Index every scoped assistant tool-use and exact task/run lifecycle frame by seq in the frame's batch using SQLite-bindable identity keys; retain repeated ids and leave raw input and uniqueness proof to full_task_input.,
+    #   comment=Read an exact active-generation tool input or unique task/run binding from its dedicated table; oversize payloads remain explicit and no event or raw-file fallback exists.,
     # ]
-    def index_task_frame(self, sid, generation, seq, event, detail):
-        """Only candidate pointers: no scope filtering, input cropping, or one-frame-per-id replacement.
+    def get_background_task_input(self, sid, generation, tool_use_id=None, *, task_id=None, run_id=None):
+        if tool_use_id is not None:
+            rows = self.db.execute('SELECT * FROM background_task_inputs WHERE sid=? AND generation=? '
+                                   'AND tool_use_id=?', (sid, generation, _task_tool_key(tool_use_id))).fetchall()
+        elif task_id is not None:
+            rows = self.db.execute('SELECT * FROM background_task_inputs WHERE sid=? AND generation=? '
+                                   'AND task_id=? AND run_id IS ?',
+                                   (sid, generation, _task_tool_key(task_id), _task_tool_key(run_id))).fetchall()
+        else:
+            return None
+        if len(rows) != 1:
+            return None
+        item = dict(rows[0])
+        for key in ('tool_use_id', 'task_id', 'run_id', 'tool_name'):
+            if isinstance(item[key], bytes):
+                item[key] = item[key].decode('utf-8', 'surrogatepass')
+        return item
 
-        Legacy events may have no type metadata. Match the old scan's metadata predicates as well as the
-        raw event type, including its lifecycle treatment of every system frame with null type metadata.
-        Key encoding never makes an otherwise JSON-valid tool id inadmissible.
-        """
-        detail = detail if isinstance(detail, dict) else {}
-        typ, keys = detail.get('type'), []
-        if event.get('type') == 'assistant' and typ in (None, 'assistant'):
-            message = event.get('message')
-            blocks = message.get('content') if isinstance(message, dict) else None
-            if isinstance(blocks, list):
-                keys.extend(('tool', _task_tool_key(block['id'])) for block in blocks if isinstance(block, dict)
-                    and block.get('type') == 'tool_use' and isinstance(block.get('id'), str) and block['id'])
-        if (event.get('type') == 'system' and (typ is None or typ == 'system' and detail.get('subtype') in
-                ('task_started', 'task_updated', 'task_progress', 'task_notification')) and
-                isinstance(event.get('tool_use_id'), str) and event['tool_use_id']):
-            keys.append(('task', _task_run_key(event.get('task_id'), event.get('run_id'))))
-        self.db.executemany('INSERT OR IGNORE INTO task_inputs VALUES (?,?,?,?,?)',
-                           [(sid, generation, kind, key, seq) for kind, key in keys])
-
-    # @beacon[
-    #   id=opc@Store.backfill_task_inputs,
-    #   slice_labels=opc-basic,
-    #   kind=ast,
-    #   comment=Lazy one-generation task-input back-fill: SQLite's original assistant/lifecycle metadata predicates select every frame pointer and coverage in one batch with no yield; a nested savepoint isolates failure without committing a caller's otherwise-empty batch.,
-    # ]
-    def backfill_task_inputs(self, sid, generation):
-        """No startup sweep. A partial generation is replaced and marked only after the scan succeeds.
-
-        The savepoint matters when task_event asks from inside a native read's batch: an index failure
-        must leave that read intact so full_task_input can still answer through its original scan.
-        Start the outer SQLite transaction if the caller has only deferred records so far; releasing
-        an outermost SAVEPOINT would otherwise commit before Store.batch's owner decides to commit.
-        """
-        with self.batch():
-            if not self.db.in_transaction:
-                self.db.execute('BEGIN')
-            self.db.execute('SAVEPOINT task_inputs_backfill')
-            try:
-                self.db.execute('DELETE FROM task_inputs WHERE sid=? AND generation=?', (sid, generation))
-                rows = self.db.execute("SELECT *, json_extract(detail,'$.type') AS input_type, "
-                    "json_extract(detail,'$.subtype') AS input_subtype FROM events "
-                    "WHERE sid=? AND generation=? AND kind='native_frame' "
-                    "AND stream='stdout' AND (json_extract(detail,'$.type') IS NULL OR "
-                    "json_extract(detail,'$.type')='assistant' OR (json_extract(detail,'$.type')='system' AND "
-                    "json_extract(detail,'$.subtype') IN "
-                    "('task_started','task_updated','task_progress','task_notification'))) ORDER BY seq",
-                    (sid, generation))
-                with ExitStack() as opened:
-                    stream = None
-                    for row in rows:
-                        if stream is None:
-                            stream = opened.enter_context(self.path(sid, generation, 'stdout').open('rb'))
-                        stream.seek(row['offset'])
-                        event = json.loads(stream.read(row['length']))
-                        self.index_task_frame(sid, generation, row['seq'], event,
-                                              {'type': row['input_type'], 'subtype': row['input_subtype']})
-                self.mark_task_inputs_complete(sid, generation)
-            except BaseException:
-                self.db.execute('ROLLBACK TO task_inputs_backfill')
-                self.db.execute('RELEASE task_inputs_backfill')
-                raise
-            self.db.execute('RELEASE task_inputs_backfill')
-
-    # @beacon[
-    #   id=opc@Store.task_input_rows,
-    #   slice_labels=opc-basic,
-    #   kind=ast,
-    #   comment=Exact tool-id or task/run frame lookup after lazy per-generation coverage; return every matching seq in order for the unchanged raw-input proof, or None to use today's scan if the index cannot be read or back-filled.,
-    # ]
-    def task_input_rows(self, sid, generation, kind, lookup):
-        """An empty answer is authoritative only with coverage; None requests the original scan."""
-        try:
-            key = _task_run_key(*lookup) if kind == 'task' else _task_tool_key(lookup)
-            if not self.task_inputs_complete(sid, generation):
-                self.backfill_task_inputs(sid, generation)
-            return self.db.execute('SELECT e.* FROM task_inputs AS i JOIN events AS e ON e.seq=i.seq '
-                'WHERE i.sid=? AND i.generation=? AND i.kind=? AND i.lookup_key=? ORDER BY i.seq',
-                (sid, generation, kind, key)).fetchall()
-        except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError, RecursionError):
-            return None  # index availability never changes a task answer into a new refusal or unknown
+    def advance_stream(self, sid, generation, stream, end):
+        self.db.execute('INSERT INTO stream_ends(sid,generation,stream,end) VALUES (?,?,?,?) '
+                        'ON CONFLICT(sid,generation,stream) DO UPDATE SET end=MAX(stream_ends.end,excluded.end)',
+                        (sid, generation, stream, end))
 
     # @beacon[
     #   id=opc@Store.append_bytes,
@@ -2291,7 +2609,7 @@ class Store:
     #   id=opc@Store.append_raw,
     #   slice_labels=opc-host-store,opc-neon-host,
     #   kind=ast,
-    #   comment=The one raw-append path for host-retained bytes, Claude's generation streams and Neon's retained files alike (hooks.bin, stdin.bin, pipe stdout.bin/stderr.bin; the transcript capture through agy_raw_append and a channel file another writer appends through sync_raw): append, answer the offset; the file's fsync is the group raw hook's (the next log round, before the log sync that covers the commit naming the bytes) or, inline, made here before any index names them; its directory synced once. Under group sync no retained-file fsync runs on the loop (part 1 R5).,
+    #   comment=Append retained bytes through the shared sync hook and update Claude generation stream extents directly in the caller transaction; Neon paths remain unchanged and no event aggregation supplies a checkpoint.,
     # ]
     def append_raw(self, path, stream, data):
         path = Path(path)
@@ -2306,6 +2624,9 @@ class Store:
             # makes each append durable.
             sync_directory(path.parent)
             self.synced.add(path)
+        if (path.name == stream + '.bin' and path.parent.name.startswith('g')
+                and path.parent.name[1:].isdigit() and path.parent.parent.parent == self.root):
+            self.advance_stream(path.parent.parent.name, int(path.parent.name[1:]), stream, offset + len(data))
         return offset
 
     def sync_raw(self, path, stream, fd):
@@ -2320,14 +2641,12 @@ class Store:
     #   id=opc@Store.event,
     #   slice_labels=opc-basic,opc-rows,opc-host-store,
     #   kind=ast,
-    #   comment=Retain v1 event metadata and raw coordinates with stream-end and task pointers in the caller's batch; no stream_ends_through watermark is written and the native host installs no inline row hook. Rolled-back or retired cursor allocations remain non-reusable.,
+    #   comment=Retain conversation event metadata and raw coordinates with direct stream checkpoint advancement; task inputs and control facts have separate owners and rolled-back cursor allocations remain non-reusable.,
     # ]
     def event(self, sid, generation, kind, detail=None, stream=None, offset=None, length=None, arrival_time=None,
               _frame=None, _task_frame=None):
         # CF-04: outside a read, the append and its rows share one batch too. Nested batches remain no-ops.
         with self.batch():
-            task_frame = kind == 'native_frame' and stream == 'stdout' and _task_frame is not None
-            covered = task_frame and self.task_inputs_complete(sid, generation)
             values = (sid, generation, time.time() if arrival_time is None else arrival_time,
                       kind, json.dumps(detail or {}, ensure_ascii=False), stream, offset, length)
             seq = None
@@ -2343,14 +2662,8 @@ class Store:
             if sid and not self.rows_in_file():  # file mode: no row counter reads a touch (R1.10, line E)
                 self.rows_changed.add(sid)
             if stream is not None and offset is not None and length is not None:
-                self.db.execute('INSERT INTO stream_ends(sid,generation,stream,end) VALUES (?,?,?,?) '
-                                'ON CONFLICT(sid,generation,stream) DO UPDATE SET end=MAX(stream_ends.end,excluded.end)',
-                                (sid, generation, stream, offset + length))
+                self.advance_stream(sid, generation, stream, offset + length)
             result = self.cursor(cursor.lastrowid)
-            if task_frame:
-                self.index_task_frame(sid, generation, cursor.lastrowid, _task_frame, detail)
-                if covered:
-                    self.mark_task_inputs_complete(sid, generation)
             if self.rows_writer is not None:
                 self.rows_writer(sid, {result: _frame} if _frame is not None else None)
             return result

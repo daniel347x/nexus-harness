@@ -137,42 +137,23 @@ def workflowy_bearer(record):
 #   id=opc@adoption.resolve_unwritten,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Item 108: a generation's user inputs no writer journaled as written are resolved at adoption and never sent, each by its own record, never by their order (fix zeta leg 5): one queued (its stdin_intent journaled, whether or not its receipt kept the cursor: leg 6) may have reached the CLI and becomes uncertain unless its arrival already shows (an echo or lifecycle frame: never demoted); only one never queued (no intent ever journaled) becomes withheld, as the storage guard's own set is at its release. On a dead generation only the inputs its exit will not reach (in no pending set). One SQL read of this generation's unwritten receipts; pending, echoes and results work as before.,
+    #   comment=Resolve unwritten receipts at adoption from their typed generation and durable queued acceptance facts, never their ordering or event history; queued inputs become uncertain and never-queued inputs withheld unless delivery or exit already resolves them.,
 # ]
 def resolve_unwritten(store, sid, generation, *, exiting=()):
-    """The inputs the previous host had queued, or begun to admit, and never journaled as written: a queued write is not
-    restored, and no acknowledged Send is left ``accepted`` (item 108, clarification 108 in [ap:BQKQDF]).
+    """A queued acceptance may have reached stdin; an unqueued admission provably did not.
 
-    Each is resolved by what its own record proves, never by its place among the others (fix zeta leg 5). One whose
-    ``stdin_intent`` is journaled was queued for the writer (``NativeSession.enqueue`` journals the intent and queues the
-    input in one step), so it may have reached the CLI: a host kill, or a storage failure in its own evidence, can fall
-    between its write and its ``stdin_written``, and the writer's order proves nothing about the others once a storage
-    release or a late echo has re-labelled an earlier input (Audit 3 checks 9 and 10). It becomes ``uncertain``. The
-    receipt's ``intent_cursor`` is only its copy of that evidence: an inline admission's last receipt put can fail after
-    the intent was journaled and the input queued, so a receipt without the cursor is looked up in this generation's
-    journal (fix zeta leg 6, Audit 3 check 11). One whose intent was never journaled was never queued (an inline
-    admission killed or failed before its intent), so it provably never reached the CLI and becomes ``withheld``, as
-    ``NativeSession.clear_infrastructure_error`` marks the inputs its writer held back. Those are the only two ways
-    ``withheld`` is ever said.
-
-    One whose arrival already shows (an echo, or a lifecycle frame such as ``queued`` or ``started``) keeps its state:
-    it is never demoted. One completed, released, or already ``uncertain``, ``withheld`` or ``cancelled`` is left as
-    it is. ``exiting`` (a dead generation's pending set) names the inputs its exit path makes ``uncertain``, as it
-    always has; they are left to it, so on a dead generation only an input in no pending set is resolved here.
-
-    Nothing is sent or queued, and pending is unchanged (``release_input``). An echo, lifecycle frame or result still
-    advances any of them as usual."""
+    Delivery evidence and a dead generation's exiting pending set retain their existing treatment.
+    Nothing is sent, requeued or inferred from the order of other receipts.
+    """
     from .host import released_receipt
-    for (body,) in store.db.execute("SELECT body FROM receipts WHERE sid=? AND json_extract(body, '$.generation')=? "
-                                    "AND json_extract(body, '$.written') IS NOT 1", (sid, generation)):
+    for body, queued, accepted_seq in store.db.execute(
+            'SELECT body,queued,accepted_seq FROM receipts WHERE sid=? AND generation=?', (sid, generation)):
         receipt = json.loads(body)
-        if (receipt.get('status') != 'accepted' or released_receipt(receipt) or receipt.get('message_uuid') in exiting
+        if (receipt.get('written') or receipt.get('status') != 'accepted'
+                or released_receipt(receipt) or receipt.get('message_uuid') in exiting
                 or any(receipt.get(key) for key in ('acknowledged', 'delivered', 'queued', 'started', 'completed'))):
             continue  # its arrival, the writer, the storage guard or the exit path already says what is known
-        queued = receipt.get('intent_cursor') is not None or store.db.execute(  # the journal, not the receipt's copy
-            "SELECT 1 FROM events WHERE sid=? AND generation=? AND kind='stdin_intent' "
-            "AND json_extract(detail, '$.message_uuid')=? LIMIT 1", (sid, generation, receipt['message_uuid'])).fetchone()
-        if queued:
+        if queued and accepted_seq is not None:
             receipt['status'] = 'uncertain'  # queued, so it may have reached the CLI: nothing proves it unwritten
         else:
             receipt.update(status='withheld', withheld=True)  # never queued: no intent of it was ever journaled
@@ -183,7 +164,7 @@ def resolve_unwritten(store, sid, generation, *, exiting=()):
 #   id=opc@build,
 #   slice_labels=opc-claude-host-sessions,opc-claude-restart,
 #   kind=ast,
-#   comment=Rebuild the exact channel generation and valid same-boot settled span without replay or inline row requeue; restore active Workflowy associations from their control table, use singular escalations and retain exact journaled-input-close and engine-close continuation rules.,
+    #   comment=Rebuild the exact channel generation and same-boot settled span from direct stream, closed-input, pending-request and Workflowy control facts; retain engine-close continuation without an event-history lookup or input replay.,
 # ]
 def build(host, record, alive):
     """Rebuild the one NativeSession on channels.attach: what the record holds stays, every other in-memory field
@@ -202,7 +183,10 @@ def build(host, record, alive):
         proof=record['process_witness'], stdout_offset=channels.stream_end(store, sid, generation, 'stdout'),
         stderr_offset=channels.stream_end(store, sid, generation, 'stderr'))
     alive = process.returncode is None
-    pending = dict(record.get('pending_native_requests') or {})
+    control_facts = store.db.execute(
+        'SELECT stdin_closed_generation,pending_native_requests_json FROM sessions WHERE sid=?', (sid,)).fetchone()
+    pending = json.loads(control_facts['pending_native_requests_json'] or '{}') if control_facts else {}
+    record['pending_native_requests'] = pending
     controls = list(record.get('pending_control_requests') or [])
     try:
         with store.batch():
@@ -218,8 +202,7 @@ def build(host, record, alive):
             if record.get('infrastructure_error'):
                 session.infrastructure_error = record['infrastructure_error']
                 process.pause()  # its reader waits for the release; nothing unread is dropped as lost
-            closing = alive and store.db.execute("SELECT 1 FROM events WHERE sid=? AND generation=? "
-                "AND kind='stdin_closed' LIMIT 1", (sid, generation)).fetchone() is not None
+            closing = alive and control_facts is not None and control_facts['stdin_closed_generation'] == generation
             engine_close = ((record.get('close') or {}).get('close_id')
                             and (record.get('close') or {}).get('state') == 'closing')
             values = {'owner': 'host', 'state': restored_state(record, closing or engine_close)}
@@ -289,15 +272,17 @@ def start(host):
 
 
 def committed_frame(session, cursor):
-    """The exact control_request frame journaled at this cursor, as (event, text), or None: a request delivered
-    inside a readback answer has no frame of its own, and its readback redelivers it."""
-    row = session.store.db.execute("SELECT offset, length FROM events WHERE seq=? AND sid=? AND generation=? "
-        "AND stream='stdout'", (session.store.parse_cursor(cursor), session.sid, session.generation)).fetchone()
-    if row is None or row['length'] > PARSE_LIMIT:
+    """Read an open request's persisted raw coordinates; readback envelopes redeliver nested requests."""
+    row = session.store.db.execute('SELECT pending_native_requests_json FROM sessions WHERE sid=?',
+                                   (session.sid,)).fetchone()
+    pending = json.loads(row[0] or '{}') if row else {}
+    entry = next((item for item in pending.values() if item.get('cursor') == cursor), None)
+    if (entry is None or entry.get('source_path') or type(entry.get('offset')) is not int
+            or type(entry.get('length')) is not int or entry['length'] > PARSE_LIMIT):
         return None
     with session.store.path(session.sid, session.generation, 'stdout').open('rb') as stream:
-        stream.seek(row['offset'])
-        text = stream.read(row['length']).decode('utf-8')
+        stream.seek(entry['offset'])
+        text = stream.read(entry['length']).decode('utf-8')
     event = json.loads(text)
     return (event, text) if isinstance(event, dict) and event.get('type') == 'control_request' else None
 
