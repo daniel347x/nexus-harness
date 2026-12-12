@@ -255,6 +255,13 @@ def _scripts_modules():
     return allocator_providers, usage_db_store
 
 
+def _family_names():
+    allocator_providers, _store = _scripts_modules()
+    names = {k: v['display_name'] for k, v in allocator_providers.subscription_family_display().items()}
+    names['other'] = 'Unknown provider'
+    return names
+
+
 def open_ledger(path):
     """One read-only connection (mode=ro), in one transaction: a consistent snapshot that can write nothing."""
     conn = sqlite3.connect(Path(path).expanduser().resolve().as_uri() + '?mode=ro', uri=True, timeout=20)
@@ -753,7 +760,7 @@ class Labels:
         return _short(self.dir.root_names.get(root) or root, 90)
 
     def of(self, dim, key, tag):
-        families = self.lib.usage.FAMILY_NAMES
+        families = _family_names()
         info = self.fold.infos[dim].get(key)
         out = {'key': key, 'tag': tag, 'label': key, 'detail': None}
         if dim == 'program':
@@ -1403,7 +1410,7 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
     if kept is not None:
         cache.burns.move_to_end(key)
         return kept
-    posture, families = lib.posture, lib.usage.FAMILY_NAMES
+    posture, families = lib.posture, _family_names()
     allocator_providers, _store = _scripts_modules()
     fam_display = allocator_providers.subscription_family_display()
     family_order = tuple(fam_display)

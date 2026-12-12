@@ -176,7 +176,7 @@ registry rather than a code edit.
 | `oc_posture` | usage ledger, logins, spend, the status-page overlay | stdout only (its Neon reader may update a scalar-only file cache) |
 | `oc_allocator_queue` | Dan's status page [ap:153CP4] (`allocator_queue/2`, `spikes`) | that page's entries, one at a time; lifecycle add/remove; stdout for `show`/`check` |
 | `oc_allocator_statements` | the ladders page [ap:UM3CSW], the queue page, the cockpit node, `Room.policy` | those pages by exact-key YAML edits; `settings.json`, `statements.json` (last good) |
-| `oc_allocator_compile` | `statements.json` or the pages, agent files, `config/native-quick-workers.json` | compiled programs and `ladder_policy` (stdout / caller) |
+| `oc_allocator_compile` | `statements.json` or the pages, agent files, `config/native-quick-workers.json`, `config/allocator-providers.json` (`allocator-providers/2`: `subscription_families`, `providers`, `account_display_order`) | compiled programs and `ladder_policy` (stdout / caller) |
 | `oc_allocator_demand` | a compiled problem and its demand report | the caller's per-look copy only |
 | `oc_allocator_price` / `oc_allocator_plan` | a priced problem | priced plans, solutions (stdout / JSON) |
 | `oc_allocator_loop` | statements (the overlay through them), ledger, prices, Room execution | `alloc_*` through `Allocator`, Mail steers, `state.json`, `actions.sqlite3`, `looks/*.json`, `cockpit.txt` |
@@ -185,7 +185,7 @@ registry rather than a code edit.
 | `allocator_status` | usage ledger (ro), running sessions | stdout / JSON, the local cockpit file; nothing else |
 | `allocator_telemetry` | the usage ledger | reports; an explicit forecast table only when asked |
 | `allocator_windows` | one usage reading | the caller's window list |
-| `allocator_providers` | `config/allocator-providers.json` | nothing (per-process cache) |
+| `allocator_providers` | `config/allocator-providers.json` (`allocator-providers/2`; `rules.cash_routes` stays on the ladder problem, never this file) | nothing (per-process `@lru_cache`) |
 | `oc_seat_posture` | posture `--json`, the ladder page or compiled `statements.json`, `Room.allocator` | the chosen agent; no closure cache |
 | `oc_seat` / `oc_optimizer` / `oc_launch` | `Room.allocator`, bands, ladder policy | the started seat; `seed_allocator_policy` writes one policy row |
 | `background_seat_policy` | the launch stamp | nothing; refuses Neon |

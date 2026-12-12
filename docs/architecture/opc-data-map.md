@@ -59,7 +59,7 @@ flowchart LR
         HOSTDB[("host.sqlite3: sessions, cards, receipts, events ·<br/>agy_records, agy_cards, agy_versions, agy_event_order<br/>(truth for Claude/Neon host state)")]
         ROWS[("rows.sqlite3 (Claude display rows; derived)")]
         HISTDB[("history/archive.sqlite3: sessions, bodies, facts, units<br/>(truth after a trim)")]
-        USE[("usage.sqlite: sessions, calls, turns, tool_calls<br/>(turns/tool_calls: Claude + OpenCode only)")]
+        USE[("usage.sqlite v6: sessions, calls, turns, tool_calls<br/>(turns/tool_calls: Claude + OpenCode only; additive typed columns,<br/>tap_observations.match_kind, tap_state; config/{tool_taxonomy,repo_path_kinds}.toml)")]
         META[("engine.sqlite3 meta_sessions<br/>assignment_at + accepted qualifying_assignments<br/>(rebuildable index, all three runtimes)")]
         CLOSE[("engine.sqlite3 meta_session_closes<br/>(truth for per-generation close and release)")]
         ACT["Door lifecycle transport<br/>close/seed futures · OpenCode shell DELETE"]
@@ -114,7 +114,7 @@ flowchart LR
     end
 
     subgraph USG["Usage and backups"]
-        LED[("usage.sqlite calls, quota_readings, refusals<br/>(truth once native sessions are trimmed)")]
+        LED[("usage.sqlite calls, quota_readings, refusals<br/>(truth once native sessions are trimmed; v6 additive typed columns,<br/>tap_observations.match_kind, tap_state; read via connect(..., readonly=True))")]
         BDEC[("backup/decisions/ + shrink-credits.json ·<br/>E:\\WSL-Backup\\receipts\\{health,alarms}.json")]
     end
 
@@ -379,7 +379,7 @@ atomically.
 | Sessions | `host.sqlite3` `agy_records`, `agy_cards`, `agy_versions`, `agy_event_order`, `agy_events` | one Neon execution record (by kind) / card / ordered step | truth for Neon host state | Claude host `Store.agy_put` |
 | Session closes | `engine.sqlite3` `meta_session_closes` (`meta.closes`) | one generation's admission, teardown, absence and release receipt; old generations remain visible | truth | `Close.admit` / `Close.step`; host `close_task` and natural exit write the `card/1` release evidence; read by `Room` through Meta only. By-hand `oc.sh seat close` / `oc_agy.close` ask the host directly and write no row |
 | Turns | `claude-headless/rows.sqlite3` `rows`, `row_keys`, … | one Claude display row | derived (rebuilt) | host projector |
-| Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
+| Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` (v6 additive typed columns: `calls.billing_provider`/`billing_account_label`/`billing_account_kind`, `sessions.is_subagent`/`seat_role_id`/`work_kind`/`attribution_kind`/`attribution_source`/`launched_by`; `config/{tool_taxonomy,repo_path_kinds}.toml`; readers on `connect(..., readonly=True)`) | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
 | Turns | `history/archive.sqlite3` `sessions`, `bodies`, `facts`, `units` | one archived conversation | truth after a trim | `oc_history.write_session` |
 | Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record | truth | `oc_launch`, `oc_registry`, Conductors, `oc_seal` |
 | Programs | `engine/engine.sqlite3` `meta_programs`, `meta_tenures`, `meta_legs`, `meta_sessions`, `meta_cursors` | one program / registry row / socket leg / session | rebuildable projection (`meta_tenures` 6-column registry projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; `meta_programs` carries Migration #8's eight policy-cache columns and its `session.context` fingerprint; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step`, `Meta.seed_program_policy`, `Meta.upsert_program_policy` |
@@ -407,8 +407,9 @@ atomically.
 | Marks | `engine.sqlite3` `mark_*` (`mark_marks`, `mark_tag_defs`, `mark_notes`, `mark_note_parts`, `mark_views`, `mark_history`, `mark_meta`) | one star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session name, note or saved/recent view | truth (no age deletion: an explicit clear/delete only; every version stays in `mark_history`) | `engine.mark.MarkStore` (writes) and `Room` (reads); the retired `ManagerLibrary/app-marks/*.json`, `round-reads/` and `item-favorites/` are one-time import inputs of `oc.sh room mark import-legacy` |
 | Memory | `~/.cache/opencode-companion/memory/index.sqlite3`; `nexus-data/memory/claims/` | one indexed document, chunk, vector, edge / one claim | derived / truth | `oc.sh mem ingest`, claim writer |
 | Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` (with `seats_batch_replies` and `sb_unsettled_episodes` beside them) | one standing-role tenure / duty / coverage / waited-on mark / Manager-answer reply / idle-unsettled episode | truth (every Seats message producer commits through the injected `seats.mail`, never a native Door send; `Seats.deliver` is deleted at W2-C) | `engine/seats/*`, `oc_managers.adopt_primary` |
-| Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
+| Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` (v6 additive typed columns, incl. `quota_readings.(meter_kind, window_kind, parent_window, rollup_kind, window_scope_model, budget_period_kind)`; `tap_observations.match_kind`; `tap_state`; readers on `connect(..., readonly=True)`) | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
 | Program designs | `docket_*` tables | none: the Docket is designed only | — | — |
+| Plugin & provider configs | `config/allocator-providers.json` (`allocator-providers/2`), `config/transport_routes.json` (`transport-routes/1`), `config/proxy_wire_contract.json` (`proxy-wire-contract/1`), and the plugin JSON configs (`session_metadata.schema.json`, `context_profiles.json`, `lifecycle_commands.json`, `command_memory_cap.json`, `prompt_rules.json`, `config/stamp_rows.json`) | one single-source typed config, read through zero-dependency `plugins/companion-schema.ts` and the Python `@lru_cache` loaders | truth (one copy; zero TOML twin, zero npm dependency) | `allocator_providers` / `transport_routes` (Python) and the 8 OpenCode TS plugins via `plugins/companion-schema.ts` |
 
 ## 5. What the slices select
 

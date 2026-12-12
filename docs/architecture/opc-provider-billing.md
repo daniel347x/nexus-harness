@@ -5,74 +5,76 @@
 `opc-neon-usage` ([diagram](opc-neon-usage.md)), `opc-stores` ([diagram](opc-stores.md)),
 `opc-runtime-code` ([diagram](opc-runtime-code.md)).
 
-**Scope:** current ground truth at `origin/main @6a25bb7b` for provider policy data
-(`config/allocator-providers.json`, `allocator-providers/1`), the subscription account registry and
-external usage adapters (`oc_subscriptions.py`, `oc_usage_api.py`, `oc_usage_*.py`), running-session
-pool attribution (`oc_running_accounts.py`), provider setup verification (`oc_provider_check.py`),
-and the scattered hardcoded provider/family/pool tables read by posture, seat selection, usage
-reports, and the Manager App's Tokens layer.
+**Scope:** single-source provider policy in `config/allocator-providers.json` (`allocator-providers/2`: every
+v1 `_REQUIRED` key intact, plus `subscription_families`, the 12-row `providers` table and
+`account_display_order`), the transport contract in `config/transport_routes.json`
+(`transport-routes/1`), the subscription account registry and external usage adapters
+(`oc_subscriptions.py`, `oc_usage_api.py`, `oc_usage_*.py`), running-session pool attribution
+(`oc_running_accounts.py`), provider setup verification (`oc_provider_check.py`), and every posture,
+seat-selection, report and Manager App consumer that now reads the registries through
+`allocator_providers.py` and `transport_routes.py` instead of a hardcoded provider/family/pool table.
 
-## 1. Provider policy, subscription adapters, and scattered consumer tables today
+## 1. Provider policy, subscription adapters, and unified consumers
 
 ```mermaid
 flowchart LR
-    subgraph Policy["Provider Policy Data (C0 @lru_cache)"]
-        APJ["config/allocator-providers.json<br/>(allocator-providers/1 · 13 _REQUIRED keys:<br/>schema, seat_caps, rules.no_chinese,<br/>12-row model-maker families list, family_display,<br/>model_variants, model_twins, claude_subscription,<br/>peak_clocks, go_peak_models, defaults,<br/>conversions, refusals + refusals.route_providers)"]
-        APY["scripts/allocator_providers.py<br/>load_provider_data (@lru_cache) · route_providers<br/>extract_provider_code · proxy_refusal_kind<br/>classify_refusal · is_refusal_error · error_code_of<br/>model_family · normalize_window_identity<br/>is_model_scoped_window · claude_subscription_tier"]
+    subgraph Policy["Single-Source Provider & Transport Policy (C0 @lru_cache)"]
+        APJ["config/allocator-providers.json<br/>(allocator-providers/2 · all 13 _REQUIRED v1 keys intact:<br/>12-row model-maker families list, family_display, rules.no_chinese;<br/>+ additive subscription_families, 12-row providers, account_display_order;<br/>refusals.route_providers retired onto transport_routes.json)"]
+        TRJ["config/transport_routes.json<br/>(transport-routes/1 · 12 live routes incl. moonshotai,<br/>unprefixed Anthropic fallback, xai direct_on_purpose, live RETRY_DEFAULTS)"]
+        APY["scripts/allocator_providers.py (@lru_cache)<br/>load_provider_data · subscription_providers · provider_spec<br/>billed_providers · single_account_map · meter_families · call_families<br/>primary_windows · peak_families · deepseek_pools · family_aliases<br/>normalize_billing_account · parse_account_filter · descriptor_dict (H20)<br/>route_providers (delegates to transport_routes)"]
+        TRY["scripts/transport_routes.py (@lru_cache)<br/>load_routes · route_for_path · route_providers · check_opencode_config_parity"]
     end
 
-    subgraph Registry["Private Account Registry & Subscription Adapters"]
-        SUBJSON["~/.config/opencode-companion/subscriptions.json<br/>(editor schema: config/subscriptions.schema.json;<br/>never read at runtime)"]
-        SUBPY["scripts/oc_subscriptions.py<br/>hardcoded PROVIDERS (12), SOURCE,<br/>ALLOWED_PROVIDER_DATA, _static_capabilities,<br/>ADAPTERS · load · accounts · status<br/>billing_account · conform · read_usage<br/>read_all · snapshot · switch_account · main"]
-        API["scripts/oc_usage_api.py<br/>active_api_key · read_provider<br/>(OpenCode credential lookup + identity cache/backoff)"]
+    subgraph Registry["Private Account Registry & Thin Subscription Adapters"]
+        SUBJSON["~/.config/opencode-companion/subscriptions.json<br/>(IDE schema: config/subscriptions.schema.json; parity-tested)"]
+        SUBPY["scripts/oc_subscriptions.py<br/>ADAPTERS (executable hooks only; set == subscription_providers)<br/>load · accounts · status · billing_account · conform<br/>read_usage · read_all · snapshot · switch_account · main"]
+        API["scripts/oc_usage_api.py<br/>active_api_key · read_provider"]
         ADAP["External HTTP & Ledger Adapters<br/>oc_usage_{kimi,zai,grok,openrouter,ollama,<br/>opendesign,go,cmdcode,ledger}.py"]
-        NAT["Native Account Readers (sibling slices)<br/>oc_claude_usage · chatgpt_accounts · oc_usage_neon"]
+        NAT["Native Account Readers (untouched siblings)<br/>oc_claude_usage · chatgpt_accounts · oc_usage_neon"]
     end
 
-    subgraph Billing["Running Pools, Credential Tap & Hardcoded Consumers Today"]
-        RUNACC["scripts/oc_running_accounts.py<br/>hardcoded PROVIDER_POOLS (5 providers only;<br/>misses ollama-cloud, commandcode, opendesign)<br/>session_pool · usage_facts · build_running_json"]
-        BILLPLUG["plugins/billing-identity.ts<br/>hardcoded PROVIDERS (openai, xai, opencode-go, openrouter)<br/>-> billing-identity/YYYY-MM-DD.jsonl"]
-        POS["scripts/oc_posture.py<br/>hardcoded METER_FAMILIES, CALL_FAMILIES,<br/>PRIMARY_WINDOW, PEAK_FAMILIES<br/>(imported by room.py:697, pane_tokens, oc_view_usage)"]
-        SEATP["scripts/oc_seat_posture.py<br/>hardcoded DEEPSEEK_POOLS (:55), FAMILY_WORDS (:56)<br/>(imported by oc_seat, oc_relay, oc_view_research:197,<br/>switchboard/admission.py:68)"]
-        VIEWU["scripts/oc_view_usage.py<br/>hardcoded FAMILY_NAMES · run_usage"]
-        USGREP["scripts/usage_db_report.py & allocator_status.py<br/>hardcoded ACCOUNT_PROVIDERS (6 meters only),<br/>RATE_METERS, inline provider dicts (:141,:396,:740)"]
-        USGDB["usage_db_sources (BILLED_PROVIDERS)<br/>usage_db_refusals (SINGLE_ACCOUNT: 3 plans)<br/>oc_usage_db:112 (inline SQL IN zai/kimi)"]
-        PANE["transcription-pane/pane_tokens.py<br/>hardcoded FAMILY_ORDER, ACCOUNT_ORDER, BURN_NAMES"]
-        PCHK["scripts/oc_provider_check.py<br/>DIRECT_ON_PURPOSE + AST-scrapes proxy ROUTES<br/>+ regex-scrapes context-status.ts profiles"]
+    subgraph Billing["Unified Consumers (Zero Hardcoded Provider/Family Tables)"]
+        RUNACC["scripts/oc_running_accounts.py<br/>(PROVIDER_POOLS deleted; covers all 11 non-ledger plans)<br/>session_pool · usage_facts · build_running_json"]
+        BILLPLUG["plugins/billing-identity.ts via companion-schema.ts<br/>(billedProviders() from allocator-providers/2)<br/>-> billing-identity/YYYY-MM-DD.jsonl"]
+        POS["scripts/oc_posture.py & oc_seat_posture.py<br/>(METER_FAMILIES, CALL_FAMILIES, PRIMARY_WINDOW, PEAK_FAMILIES,<br/>DEEPSEEK_POOLS, FAMILY_WORDS deleted)"]
+        VIEWU["scripts/oc_view_usage.py & allocator_status.py<br/>(FAMILY_NAMES deleted; parse_account_filter)"]
+        USGREP["scripts/usage_db_report.py & usage_db_{sources,refusals}<br/>(ACCOUNT_PROVIDERS, RATE_METERS, BILLED_PROVIDERS,<br/>SINGLE_ACCOUNT, oc_usage_db:112 SQL deleted)"]
+        PANE["transcription-pane/pane_tokens.py<br/>(FAMILY_ORDER, ACCOUNT_ORDER, BURN_NAMES deleted;<br/>descriptor_dict ready for H20 GET /api/app/metadata)"]
+        PCHK["scripts/oc_provider_check.py<br/>(AST/regex scrapers & DIRECT_ON_PURPOSE deleted;<br/>uses transport_routes + context_profiles.json)"]
     end
 
-    APJ --> APY
+    APJ --> APY & BILLPLUG
+    TRJ --> TRY --> APY
     SUBJSON --> SUBPY
-    APY --> SUBPY & USGREP & USGDB
+    APY --> SUBPY & RUNACC & POS & VIEWU & USGREP & PANE
+    TRY --> PCHK & USGREP
     SUBPY --> API --> ADAP
     SUBPY --> NAT
     SUBPY --> RUNACC & POS & PCHK
     BILLPLUG -.->|"joined by billing_account"| SUBPY
-    BILLPLUG -.->|"day files"| USGDB
-    POS --> SEATP & VIEWU & PANE
-    USGREP -->|"ACCOUNT_PROVIDERS"| POS
+    BILLPLUG -.->|"day files"| USGREP
 ```
 
-## 2. Subscription providers and account semantics today
+## 2. Subscription providers and account semantics
 
-| `meter_id` (`oc_subscriptions.PROVIDERS`) | OpenCode `call_provider` | Family (`oc_posture`) | Credential / billing seam today | Notes & gaps today |
+| `meter_id` (`allocator-providers/2` `providers.<meter_id>`) | OpenCode `call_provider` | Family (`subscription_families`) | Credential / billing seam | Notes |
 |---|---|---|---|---|
-| `claude` | `anthropic` | `claude` | Enrolled Claude Code login (`oc_claude_usage`) | Multi-login (`keep_login`); switch modes `new_work`, `migrate` |
-| `chatgpt` | `openai` | `chatgpt` | Enrolled Codex login (`chatgpt_accounts`) + `billing-identity.ts` | Multi-login (`follow_active`); switch mode `activate` |
-| `grok` | `xai` | `grok` | OpenCode OAuth/key (`oc_usage_grok`) + `billing-identity.ts` | Direct-on-purpose (`xai` has no proxy `baseURL` in `opencode.json`) |
-| `kimi` | `kimi-code-plan-global` | `kimi` | OpenCode key (`oc_usage_kimi`) | Single account (`main`); `oc_usage_db:112` hardcodes SQL backfill |
-| `zai` | `zai-coding-plan` | `glm` | OpenCode key (`oc_usage_zai`) | Single account (`main`); peak clock in `allocator-providers.json` |
-| `opencode-go` | `opencode-go` | `go` | OpenCode key (`oc_usage_go`) + `billing-identity.ts` | Missing from `ACCOUNT_PROVIDERS` (`--account opencode-go:go` fails prefix split); `billing_account` holds `'go'` or `'cred_...'` |
-| `ollama` | `ollama-cloud` | `ollama` | OpenCode key (`oc_usage_ollama`) | Missing from `PROVIDER_POOLS`, `ACCOUNT_PROVIDERS`, `SINGLE_ACCOUNT`, `oc_usage_db:112` |
-| `commandcode` | `commandcode` | `cmdcode` | OpenCode key (`oc_usage_cmdcode`) | Missing from `PROVIDER_POOLS`, `ACCOUNT_PROVIDERS`, `SINGLE_ACCOUNT`, `oc_usage_db:112` |
-| `opendesign` | `opendesign` | `opendesign` | Vela control login (`oc_usage_opendesign`) | Missing from `PROVIDER_POOLS`, `ACCOUNT_PROVIDERS`, `SINGLE_ACCOUNT`, `oc_usage_db:112` |
-| `openrouter` | `openrouter` | `openrouter` | OpenCode Bearer key (`oc_usage_openrouter`) + `billing-identity.ts` | Balance-only (`balance:*`); cash route |
-| `neon` | `antigravity` | `neon` | Local native `agy` quota + pooled host estimate (`oc_usage_neon`) | Covered in [opc-neon-usage.md](opc-neon-usage.md); manual sign-in |
-| `ledger` | *(derived)* | *(derived)* | Read-only estimate from `usage.sqlite` (`oc_usage_ledger`) | Covers `settings.providers` when no native endpoint answers |
+| `claude` | `anthropic` | `claude` | Enrolled Claude Code login (`oc_claude_usage`) | Multi-login (`keep_login`); switch modes `new_work`, `migrate`; no billing identity |
+| `chatgpt` | `openai` | `chatgpt` | Enrolled Codex login (`chatgpt_accounts`) + `billing-identity.ts` | Multi-login (`follow_active`); switch mode `activate`; billed through `billed_providers()` |
+| `grok` | `xai` | `grok` | OpenCode OAuth/key (`oc_usage_grok`) + `billing-identity.ts` | Direct-on-purpose (`xai` has no proxy `baseURL` in `config/opencode.json`; `direct_on_purpose: true` in `transport_routes.json`) |
+| `kimi` | `kimi-code-plan-global` | `kimi` | OpenCode key (`oc_usage_kimi`) | Single account (`main`) via `single_account_map()`; `parse_account_filter` resolves both `kimi` and `kimi-code-plan-global` |
+| `zai` | `zai-coding-plan` | `glm` | OpenCode key (`oc_usage_zai`) | Single account (`main`) via `single_account_map()`; peak clock in `allocator-providers.json` |
+| `opencode-go` | `opencode-go` | `go` | OpenCode key (`oc_usage_go`) + `billing-identity.ts` | Billing identity: `billing_account` holds `'go'` or `'cred_...'`, never overwritten; `refusal_default_account: "main"` feeds `single_account_map(include_refusal_defaults=True)`; `parse_account_filter` resolves `opencode-go:go` and `opencode-go:main` |
+| `ollama` | `ollama-cloud` | `ollama` | OpenCode key (`oc_usage_ollama`) | Single account (`main`); covered by `single_account_map()` and by `oc_running_accounts` (all 11 non-ledger plans) |
+| `commandcode` | `commandcode` | `cmdcode` | OpenCode key (`oc_usage_cmdcode`) | Single account (`main`); covered by `single_account_map()` and by `oc_running_accounts` (all 11 non-ledger plans) |
+| `opendesign` | `opendesign` | `opendesign` | Vela control login (`oc_usage_opendesign`) | Single account (`main`); covered by `single_account_map()` and by `oc_running_accounts` (all 11 non-ledger plans) |
+| `openrouter` | `openrouter` | `openrouter` | OpenCode Bearer key (`oc_usage_openrouter`) + `billing-identity.ts` | Credential key; balance-only (`rate_meter` null); cash route |
+| `neon` | `antigravity` | `neon` | Local native `agy` quota + pooled host estimate (`oc_usage_neon`) | Covered in [opc-neon-usage.md](opc-neon-usage.md); multi-login; manual sign-in; no transport route |
+| `ledger` | *(derived)* | *(derived)* | Read-only estimate from `usage.sqlite` (`oc_usage_ledger`) | `ledger_estimate`: covers `settings.providers` when no native endpoint answers |
 
 ## 3. Deliberate policies and their live owners (preserved unchanged)
 
-| Policy | Live owner on `@6a25bb7b` | What it does |
+| Policy | Live owner | What it does |
 |---|---|---|
 | Neon standing/background exclusion | `scripts/background_seat_policy.py` | Refuses Neon on standing/background ladders and helpers of background parents independently of posture |
 | Company-facing Chinese-model exclusion | `config/allocator-providers.json` (`rules.no_chinese`) + `scripts/oc_view_research.py:company_facing` | Filters Chinese maker families for company-facing programs (`sensitivity_class` belongs to `W6-Engine-Typed`) |
