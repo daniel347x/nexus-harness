@@ -145,9 +145,9 @@ def test_manager_pointer_absorbed_preserving_oc_backend(tmp_path, monkeypatch):
     import oc_common
     primary_manager_session = required(oc_common, "primary_manager_session")
     with world(tmp_path, monkeypatch) as w:
-        w.session(ADMIN, program=None, kind="manager", title="Manager-Session-381-a")
+        w.session(ADMIN, program=None, kind="manager", title="Manager-Session-381")
         tenures.bind(w.store, w.roles, scope="", role="primary", to=ADMIN,
-                     number=381, sub_ordinal="a", title="Manager-Session-381-a",
+                     number=381, title="Manager-Session-381",
                      dock_ap="[ap:MGR381]", expect=0, source="backfill")
         config = tmp_path / "retained-settings.json"
         payload = {"manager_session": "999", "claude_backend": "claude-code", "claude_max_seats": 7}
@@ -155,8 +155,8 @@ def test_manager_pointer_absorbed_preserving_oc_backend(tmp_path, monkeypatch):
         monkeypatch.setattr(oc_common, "CONFIG_PATH", config)
         w.install_room(monkeypatch)
         install_workflowy(w, monkeypatch)
-        assert primary_manager_session(room=w.room) == "381-a"
-        assert primary_manager_session() == "381-a"
+        assert primary_manager_session(room=w.room) == "381"
+        assert primary_manager_session() == "381"
         before = config.read_bytes()
         run(oc_common.verify_manager_session("001", oc_common.CONFIG_SOURCE, wf=w.wf))
         assert config.read_bytes() == before, "Stamp verification must not write the retired actor pointer"

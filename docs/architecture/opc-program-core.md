@@ -151,6 +151,31 @@ and report retention resets. Explicit larger limits have no ceiling; message bod
 require `body=True` or `--body`. Every answer carries `as_of`, coverage and stale reasons.
 K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses without resume, and Meta reads `ended` / `force_closed` with the latch decider until explicit operator reopen clears it.
 
+### Primary root authority and concurrent sub-sessions
+
+`seats_tenures` Migration #3 preserves all 26 columns and historical rows while
+`seats_tenures_open_single` keeps one open Conductor, standing holder or root primary
+(`sub_ordinal=''`). Primary sub-sessions coexist, including older parents and open
+Workflowy pages without conversations; only these `workflowy_adopted` rows admit
+NULL `session` and `backend`. `Seats.bind_sub_session` and `end_sub_session` reconcile
+them directly, never through root handover. Holder, holds, caller identity, address
+redirection and retirement notices remain root-only.
+
+`align_primary_ordinals` aligns historical root numbers to Dock titles once, with
+the `seats_meta.primary_ordinals_aligned_v1` latch (no `engine_schema` writes).
+Duplicate titles prefer the open row, then the highest old number; losing history
+retains its legacy title and a free number. Two-phase remapping also rewires primary
+`successor_of` links. `Room.tenures` disables Meta's holder-first sort and uses strict
+`(number DESC, sub_ordinal DESC)` ordering for its composite cursor.
+
+`Room.active_session_references()` (`oc.sh room active-refs [--json]`) reads the
+session union and per-source lists from open Conductor items, active Meta legs and
+open tenures in one `Store.read_snapshot()`. Bare and bracketed AP sockets normalize
+to `[ap:CORE]` before joining `meta_sessions`. Static pre-P7 SQL reads
+`meta_legs(socket, execution_id, worker)` without runtime schema probing; a missing
+or unreadable required table returns `unknown_coverage`, never a partial prune list.
+W6-Host-Store owns adoption by History pruning; this query alone does not prune.
+
 ## What each signal proves
 
 | Signal | Written by / stored at | Read by | Typed or text | What it proves |

@@ -3919,3 +3919,109 @@ def test_w4d_handoff_facts_pointer_only_and_no_duplicate_baton_columns(tmp_path)
         encoding="utf-8")
     found = w4d_handoff_facts_pointer_only(sample)
     assert any("duplicate baton column last_operation_key" in item for item in found), found
+
+
+def primary_subsession_contract_violations(repo: Path) -> list[str]:
+    """C23: enforce the final schema, root query isolation, composite cursor and static active-reference SQL."""
+    import sqlite3
+
+    found = []
+    base = repo / "scripts" / "engine"
+    source = (base / "seats" / "tenures.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    schema = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "SCHEMA" for t in node.targets))
+    try:
+        with sqlite3.connect(":memory:") as db:
+            for step in ast.literal_eval(schema):
+                for sql in step:
+                    db.execute(sql)
+            indexes = dict(db.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='seats_tenures'"))
+            if "seats_tenures_open" in indexes:
+                found.append("schema: legacy open index survives")
+            single = indexes.get("seats_tenures_open_single") or ""
+            if not all(part in single for part in ("UNIQUE INDEX", "scope != ''", "role != 'primary'",
+                                                   "sub_ordinal = ''", "state = 'open'")):
+                found.append("schema: primary sub-session open-single predicate missing")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_meta'").fetchone():
+                found.append("schema: seats_meta missing")
+    except (sqlite3.Error, ValueError) as error:
+        found.append(f"schema: migration failed: {error}")
+    room_source = (base / "room.py").read_text(encoding="utf-8")
+    room_tree = ast.parse(room_source)
+    room = next(n for n in room_tree.body if isinstance(n, ast.ClassDef) and n.name == "Room")
+    methods = {n.name: n for n in room.body if isinstance(n, ast.FunctionDef)}
+    for path in (base / "seats" / "handover.py", base / "seats" / "address.py", base / "room.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.search(
+                    r"ORDER\s+BY\s+sub_ordinal\s+DESC\s+LIMIT\s+1", node.value, re.I):
+                found.append(f"{path.name}: root-selecting sub-ordinal order")
+    for method in ("_standing_holder", "holds"):
+        calls = [n for n in ast.walk(methods[method]) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Attribute) and n.func.attr == "_standing"]
+        if not calls or any(not any(k.arg == "root_only" for k in c.keywords) for c in calls):
+            found.append(f"Room.{method}: root-only filter missing")
+    me = ast.get_source_segment(room_source, methods["me"])
+    if 'r.get("sub_ordinal")' not in me or '== ""' not in me:
+        found.append("Room.me: root-only filter missing")
+    tenure = methods["tenures"]
+    reads = [n for n in ast.walk(tenure) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+             and n.func.attr == "_read_seats_tenures"]
+    if len(reads) != 2 or any(not any(k.arg == "order_open_first" and isinstance(k.value, ast.Constant)
+                                     and k.value.value is False for k in call.keywords) for call in reads):
+        found.append("Room.tenures: holder-first order breaks the cursor")
+    text = ast.get_source_segment(room_source, tenure)
+    if ('(int(r.get("number") or 0), str(r.get("sub_ordinal") or "")) < floor' not in text
+            or '[items[-1]["number"], items[-1]["sub_ordinal"]]' not in text):
+        found.append("Room.tenures: composite cursor missing")
+    active = methods.get("active_session_references")
+    if active is None:
+        found.append("Room.active_session_references: query missing")
+    else:
+        for node in ast.walk(active):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.search(
+                    r"PRAGMA\s+(?:table_info|table_xinfo)", node.value, re.I):
+                found.append("Room.active_session_references: runtime schema probing")
+    return found
+
+
+def test_primary_subsession_tenures_and_cursor(tmp_path):
+    """C23: the real tree passes and each independently planted contract violation fails loudly."""
+    import shutil
+
+    assert primary_subsession_contract_violations(REPO) == []
+    sample = tmp_path / "sample"
+    files = ("scripts/engine/seats/tenures.py", "scripts/engine/seats/handover.py",
+             "scripts/engine/seats/address.py", "scripts/engine/room.py")
+    for relative in files:
+        target = sample / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / relative, target)
+    mutations = (
+        (files[0], "CREATE UNIQUE INDEX seats_tenures_open_single", "CREATE UNIQUE INDEX seats_tenures_open",
+         "legacy open index"),
+        (files[0], "CREATE TABLE IF NOT EXISTS seats_meta", "CREATE TABLE IF NOT EXISTS seats_wrong_meta",
+         "seats_meta missing"),
+        (files[0], "OR sub_ordinal = '')", "OR sub_ordinal != '')", "open-single predicate"),
+        (files[1], '"AND sub_ordinal=\'\'", (role, tenure.successor_of)',
+         '"ORDER BY sub_ordinal DESC LIMIT 1", (role, tenure.successor_of)', "root-selecting"),
+        (files[3], "order_open_first=False", "order_open_first=True", "holder-first"),
+        (files[3], '(int(r.get("number") or 0), str(r.get("sub_ordinal") or "")) < floor',
+         '(int(r.get("number") or 0), "") < floor', "composite cursor"),
+        (files[3], "root_only=(role == \"primary\")", "ignored=(role == \"primary\")", "root-only"),
+        (files[3], 'and (r.get("role") != "primary" or (r.get("sub_ordinal") or "") == "")',
+         'and r.get("role") != "primary"', "Room.me"),
+        (files[3], 'for row in snap.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = \'open\'")',
+         'for row in snap.read("PRAGMA table_info(meta_legs)")', "runtime schema probing"),
+        (files[3], 'for row in snap.read("SELECT session_id, socket_ap FROM prog_conductor_items WHERE status = \'open\'")',
+         'for row in snap.read("PRAGMA table_xinfo(meta_legs)")', "runtime schema probing"),
+    )
+    for relative, old, new, expected in mutations:
+        path = sample / relative
+        original = path.read_text(encoding="utf-8")
+        assert old in original, f"Planting anchor moved: {old}"
+        path.write_text(original.replace(old, new, 1), encoding="utf-8")
+        hits = primary_subsession_contract_violations(sample)
+        assert any(expected in hit for hit in hits), (expected, hits)
+        path.write_text(original, encoding="utf-8")

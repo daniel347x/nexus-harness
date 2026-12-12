@@ -362,6 +362,12 @@ def _ap(handle) -> str | None:
     return f"[ap:{m.group(1)}]" if m else None
 
 
+def _leading_ap(name: str | None) -> str | None:
+    """Extract a leading AP handle from a full Dock title, independently of its decoration and tags."""
+    match = re.match(r"^\s*\[ap:([A-Z0-9]{2,})\]", str(name or ""), re.I)
+    return f"[ap:{match.group(1).upper()}]" if match else None
+
+
 def kind_of(who: dict | None) -> str:
     """caller_identity's kind; a bare caller_of answer reads as manager (known) or unknown (anything else)."""
     who = who or {}
@@ -616,11 +622,12 @@ def assemble(newest, pages: list[dict], convs: dict[str, dict], ok: dict[str, bo
 #   id=oc-managers@manager_state,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The shared Manager directory and its primary/inbox routing. Normally read pages and conversations and reconcile primary and watch tenures; local_only notices instead reuse the adopted primary and current runtime conversations without any Workflowy call or election. Unreadable facts stay unknown.,
+#   comment=Read the shared Manager directory once and pass newest Dock, all sub-session pages and conversations together to primary adoption; root and concurrent sub-session tenures reconcile independently. Local-only notices reuse adopted authority without Workflowy reads or tenure changes.,
 # ]
 async def manager_state(*, session: str | None = None, env=None, runtime: str | None = "auto", who: dict | None = None,
                         read=None, local_only=False) -> dict:
-    """Read everything once and assemble it. `session` names the caller explicitly; else its own conversation
+    """Read once, assemble the directory and reconcile the canonical three-part primary and sub-session reading.
+    `session` names the caller explicitly; else its own conversation
     (caller_identity: `who`, an identity already read, is reused when it is a known non-Manager; `read` as there).
     local_only reuses the primary's adopted tenure, never reads Workflowy or changes role tenures."""
     import oc_doorbell
@@ -629,7 +636,7 @@ async def manager_state(*, session: str | None = None, env=None, runtime: str | 
 
     async def pages():
         if local_only:
-            holder = await asyncio.to_thread(adopt_primary, reading=(None, {}))
+            holder = await asyncio.to_thread(adopt_primary, reading=(None, [], {}))
             number = norm(holder.title) if holder else None
             if number and number.isdigit():
                 return (int(number), {}), []
@@ -655,7 +662,7 @@ async def manager_state(*, session: str | None = None, env=None, runtime: str | 
     if local_only:
         return state
     try:   # the reading is reconciled into the primary's tenure (§11.3): batches reach it when Workflowy cannot be read
-        await asyncio.to_thread(adopt_primary, reading=(newest, convs))
+        await asyncio.to_thread(adopt_primary, reading=(newest, found, convs))
     except Exception as e:  # noqa: BLE001 — never fails the directory
         notes.append(f"the primary's tenure was not reconciled ({str(e)[:120]})")
     try:   # a #mgr-watch page elected from this reading holds the watch's tenure; else the inbox holds it (§11.3)
@@ -678,32 +685,55 @@ def standing_roles() -> dict[str, str]:
 #   id=oc-managers@adopt_primary,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=The primary role adopted, not appointed (spec D0GOY0 §11.3): the newest Manager-Session-NNN Dock and the conversation that carries its number, read as today, reconciled into a tenure (a hand_over("primary") titled Manager-Session-NNN, written only when the reading changes) so a send needs no Workflowy read; unreadable: the last adopted tenure answers. → the primary's tenure, or None.,
+#   comment=Reconcile the newest primary Dock with explicit ordinal and Dock metadata, then always reconcile every open or closed sub-session page independently through Seats bind_sub_session or end_sub_session, including older parents and pages with no conversation; unchanged or conversation-less roots never skip sub-sessions, and unreadable readings retain the adopted root.,
 # ]
 def adopt_primary(seats=None, *, reading=None):
-    """Reconcile the primary's tenure with a reading → its tenure (the last adopted one when nothing could be read).
-    ``reading``: (newest, conversations) already read by the caller (manager_state); else both are read now."""
+    """Reconcile root and sub-session tenures from ``(newest, pages, conversations)``; return the root holder."""
     from engine.seats import Seats
+    from engine.seats import tenures
     seats = seats or Seats.open()
     try:
         if reading is None:
-            newest, _ = asyncio.run(asyncio.wait_for(read_pages(), READ_TIMEOUT_S))
+            newest, pages = asyncio.run(asyncio.wait_for(read_pages(), READ_TIMEOUT_S))
             convs = read_conversations()[0]
         else:
-            newest, convs = reading
+            newest, pages, convs = reading
     except Exception:  # noqa: BLE001 — Workflowy unreadable: the adopted tenure stands (B0125's case)
         return seats.holder("primary")
-    if not newest:
-        return seats.holder("primary")
-    number = f"{newest[0]:03d}"
-    found = conversations_for(convs or {}, number)
     holder = seats.holder("primary")
-    if not found:
-        return holder
-    title, session = f"Manager-Session-{number}", found[0]["id"]
-    if holder is not None and (holder.session, holder.title) == (session, title):
-        return holder
-    return seats.hand_over("primary", to=session, title=title, ending="adopted", tell=False).tenure
+    if newest:
+        root_num = int(newest[0])
+        root_title = f"Manager-Session-{root_num:03d}"
+        found = conversations_for(convs or {}, f"{root_num:03d}")
+        if found:
+            root_session = found[0]["id"]
+            meta_dict = newest[1] if isinstance(newest[1], dict) else {}
+            root_dock_ap = _leading_ap(meta_dict.get("name"))
+            root_uuid = meta_dict.get("uuid")
+            root_page = root_uuid
+            if holder is None or (
+                    holder.session, holder.number, holder.title, holder.page, holder.dock_ap, holder.record_dock_uuid
+            ) != (root_session, root_num, root_title, root_page, root_dock_ap, root_uuid):
+                holder = seats.hand_over(
+                    "primary", to=root_session, number=root_num, title=root_title, page=root_page,
+                    dock_ap=root_dock_ap, record_dock_uuid=root_uuid, ending="adopted",
+                    source="workflowy_adopted", tell=False).tenure
+    for page in pages or ():
+        sub_num = int(page["parent"])
+        sub_letter = str(page["id"]).split("-", 1)[1].lower()
+        sub_dock_ap = _ap(page.get("page"))
+        sub_uuid = page.get("uuid")
+        found_sub = conversations_for(convs or {}, page["id"])
+        sid_or_none = found_sub[0]["id"] if found_sub else None
+        if page.get("state") == "open":
+            seats.bind_sub_session(
+                sub_num, sub_letter, to=sid_or_none, title=f"Manager-Session-{sub_num:03d}-{sub_letter}",
+                page=sub_uuid, dock_ap=sub_dock_ap, record_dock_uuid=sub_uuid, source="workflowy_adopted")
+        elif page.get("state") == "closed":
+            existing = tenures.get(seats.store, "", "primary", sub_num, sub_ordinal=sub_letter)
+            if existing is not None and existing.open:
+                seats.end_sub_session(sub_num, sub_letter, ending="ended")
+    return holder
 
 
 def read_allocator():

@@ -368,9 +368,9 @@ def test_schema_migration_and_report_ap_check(tmp_path, monkeypatch):
         assert "substr" in ddl and "not glob" in ddl and "json_valid" in ddl and "json_type" in ddl
         indexes = {r["name"]: r["sql"] for r in w.store.read(
             "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='seats_tenures'")}
-        assert {"seats_tenures_open", "seats_tenures_scope_role",
+        assert {"seats_tenures_open_single", "seats_tenures_scope_role",
                 "seats_tenures_session", "seats_tenures_page"} <= indexes.keys()
-        assert re.search(r"where\s+state\s*=\s*'open'", indexes["seats_tenures_open"], re.I)
+        assert re.search(r"where\s+state\s*=\s*'open'", indexes["seats_tenures_open_single"], re.I)
         for good in (None, REPORT):
             with w.store.write("seats") as tx:
                 tx.execute("UPDATE seats_tenures SET report_ap=? WHERE role='inbox' AND number=1", (good,))
@@ -404,12 +404,12 @@ def test_schema_migration_and_report_ap_check(tmp_path, monkeypatch):
                     tx.execute(f"INSERT INTO seats_tenures({','.join(row)}) VALUES ({','.join('?' for _ in row)})",
                                tuple(row.values()))
         # A distinct program is not the standing inbox's unique-index namespace.
-        first = w.bind(N, number=2, sub_ordinal="a", expect=0)
-        assert first.open and first.version == 1 and first.sub_ordinal == "a"
+        first = w.bind(N, number=2, expect=0)
+        assert first.open and first.version == 1 and first.sub_ordinal == ""
         for bad in ("a", ":", "*", "[ap:]", "[ap:BAD ID]", "TE5SN4", "[ap:TE5SN4]x"):
             before = w.rows()
             with pytest.raises(ValueError):
-                tenures.set_report(w.store, SCOPE, "conductor", 2, bad, sub_ordinal="a")
+                tenures.set_report(w.store, SCOPE, "conductor", 2, bad)
             assert w.rows() == before
 
 
@@ -611,14 +611,14 @@ def test_typed_tenure_metadata_round_trip_and_normalization(tmp_path, monkeypatc
     """P1's stable dataclass and SQL representation preserve the complete registry payload."""
     required(tenures, "bind")
     with world(tmp_path, monkeypatch) as w:
-        value = w.bind(C, expect=0, number=7, sub_ordinal="c", title="Conductor -007-c",
+        value = w.bind(C, expect=0, number=7, title="Conductor -007",
                        page="[ap:PAGE07]", dock_ap="dock07", record_dock_uuid="record-seven",
                        agent="quick-sol61-max", report_ap="[ap:te5sn4]", briefs=tuple(BRIEFS),
                        human_present=True, authority="Dan authorized this handover", source="launch")
         assert (value.report_ap, value.dock_ap, value.briefs, value.human_present) == (
             REPORT, "[ap:DOCK07]", tuple(BRIEFS), True)
         assert (value.scope, value.role, value.number, value.sub_ordinal, value.version) == (
-            SCOPE, "conductor", 7, "c", 1)
+            SCOPE, "conductor", 7, "", 1)
         row = w.rows()[0]
         assert row["human_present"] == 1 and json.loads(row["briefs_json"]) == BRIEFS
         projected = value.to_dict()
@@ -626,7 +626,7 @@ def test_typed_tenure_metadata_round_trip_and_normalization(tmp_path, monkeypatc
                       "page", "dock_ap", "record_dock_uuid", "state", "version", "report_ap",
                       "authority", "entry_action", "model", "variant"):
             assert projected[field] == getattr(value, field)
-        assert tenures.get(w.store, SCOPE, "conductor", 7, sub_ordinal="c") == value
+        assert tenures.get(w.store, SCOPE, "conductor", 7) == value
         assert list(tenures.history(w.store, SCOPE, role="conductor")) == [value]
         from dataclasses import FrozenInstanceError
         with pytest.raises(FrozenInstanceError):

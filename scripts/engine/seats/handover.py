@@ -88,8 +88,9 @@ def next_number(store, role: str) -> int:
 def hand_over(seats, role: str, *, to: str | None = None, page: str | None = None, agent: str | None = None,
               carry: str | None = None, title: str | None = None, expect: int | None = None,
               ending: str = "handover", starter: Starter | None = None, tell: bool = True,
-              now: float | None = None) -> Handover:
-    """Prepare, commit and tell a non-Neon standing successor; direct adoption is guarded too."""
+              now: float | None = None, number: int | None = None, dock_ap: str | None = None,
+              record_dock_uuid: str | None = None, source: str = "handover") -> Handover:
+    """Prepare, commit and tell a root standing successor; forward adopted Dock metadata, never sub-sessions."""
     decl = seats.roles.role(role)
     from background_seat_policy import check_launch
     if decl.how != "adopted":   # the adopted primary Manager is not a held/background standing worker
@@ -118,13 +119,14 @@ def hand_over(seats, role: str, *, to: str | None = None, page: str | None = Non
         to = starter.start(decl, page, name, agent, explicit=pick == "named")
     try:
         tenure = tenures.hand_over(seats.store, seats.roles, role, to=to, page=page, title=title, agent=agent,
-                                   expect=found if prepared or expect is not None else None, ending=ending, now=now)
+                                   expect=found if prepared or expect is not None else None, ending=ending, now=now,
+                                   number=number, dock_ap=dock_ap, record_dock_uuid=record_dock_uuid, source=source)
     except HandoverConflict as conflict:
         raise HandoverConflict(f"{conflict} (the session started for it, {to}, holds nothing: end it)") from None
     told = None
     if tenure.successor_of is not None and (current is None or current.number != tenure.successor_of):
         row = seats.store.read("SELECT * FROM seats_tenures WHERE scope='' AND role=? AND number=? "
-                               "ORDER BY sub_ordinal DESC LIMIT 1", (role, tenure.successor_of))
+                               "AND sub_ordinal=''", (role, tenure.successor_of))
         current = tenures._tenure(row[0]) if row else None   # the tenure this commit actually ended
     elif tenure.successor_of is None:
         current = None
