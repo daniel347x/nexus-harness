@@ -19,65 +19,69 @@
 set -euo pipefail
 _OC_HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-if [ ! -f "$_OC_HERE/../.published-source.json" ]; then
-  _oc_cmd="${1:-}"; _oc_cmd="${_oc_cmd%.py}"; _oc_cmd="${_oc_cmd#oc_}"
-  _oc_refresh=0
-  case "$_oc_cmd" in
-    claude_restart)
-      _oc_refresh=1
-      for _oc_a in "${@:2}"; do
+# This invocation's publication decision (the one shared prelude owns the route): a bound published snapshot
+# runs in place; a checkout, a checkout_local manifest or a requested refresh re-enters through source_entry.sh.
+_oc_cmd="${1:-}"; _oc_cmd="${_oc_cmd%.py}"; _oc_cmd="${_oc_cmd#oc_}"
+OPC_PRELUDE_REFRESH=0
+case "$_oc_cmd" in
+  claude_restart)
+    OPC_PRELUDE_REFRESH=1
+    for _oc_a in "${@:2}"; do
+      case "$_oc_a" in
+        -h|--help|--status|--status=*|--operations|--recover|--recover=*) OPC_PRELUDE_REFRESH=0; break ;;
+      esac
+    done
+    ;;
+  restart)
+    OPC_PRELUDE_REFRESH=1
+    for _oc_a in "${@:2}"; do
+      case "$_oc_a" in
+        -h|--help) OPC_PRELUDE_REFRESH=0; break ;;
+      esac
+    done
+    ;;
+  engine)
+    if [ "${2:-}" = "restart" ]; then
+      OPC_PRELUDE_REFRESH=1
+      for _oc_a in "${@:3}"; do
         case "$_oc_a" in
-          -h|--help|--status|--status=*|--operations|--recover|--recover=*) _oc_refresh=0; break ;;
+          -h|--help) OPC_PRELUDE_REFRESH=0; break ;;
         esac
       done
-      ;;
-    restart)
-      _oc_refresh=1
-      for _oc_a in "${@:2}"; do
-        case "$_oc_a" in
-          -h|--help) _oc_refresh=0; break ;;
-        esac
-      done
-      ;;
-    engine)
-      if [ "${2:-}" = "restart" ]; then
-        _oc_refresh=1
-        for _oc_a in "${@:3}"; do
-          case "$_oc_a" in
-            -h|--help) _oc_refresh=0; break ;;
-          esac
-        done
-      fi
-      ;;
-    tripwire)
-      _oc_skip=0
-      _oc_help=0
-      for _oc_a in "${@:2}"; do
-        if [ "$_oc_skip" -eq 1 ]; then _oc_skip=0; continue; fi
-        case "$_oc_a" in
-          -h|--help) _oc_help=1; break ;;
-          --config|--dest) _oc_skip=1 ;;
-          --config=*|--dest=*|-*) ;;
-          install) _oc_refresh=1 ;;
-        esac
-      done
-      [ "$_oc_help" -eq 0 ] || _oc_refresh=0
-      ;;
-    memory_cap)
-      _oc_help=0
-      for _oc_a in "${@:2}"; do
-        case "$_oc_a" in
-          -h|--help) _oc_help=1; break ;;
-          --install) _oc_refresh=1 ;;
-        esac
-      done
-      [ "$_oc_help" -eq 0 ] || _oc_refresh=0
-      ;;
-  esac
-  if [ "$_oc_refresh" -eq 1 ]; then
-    exec /bin/bash "$_OC_HERE/source_entry.sh" --refresh scripts/oc.sh -- "$@"
-  fi
-  exec /bin/bash "$_OC_HERE/source_entry.sh" scripts/oc.sh -- "$@"
+    fi
+    ;;
+  tripwire)
+    _oc_skip=0
+    _oc_help=0
+    for _oc_a in "${@:2}"; do
+      if [ "$_oc_skip" -eq 1 ]; then _oc_skip=0; continue; fi
+      case "$_oc_a" in
+        -h|--help) _oc_help=1; break ;;
+        --config|--dest) _oc_skip=1 ;;
+        --config=*|--dest=*|-*) ;;
+        install) OPC_PRELUDE_REFRESH=1 ;;
+      esac
+    done
+    [ "$_oc_help" -eq 0 ] || OPC_PRELUDE_REFRESH=0
+    ;;
+  memory_cap)
+    _oc_help=0
+    for _oc_a in "${@:2}"; do
+      case "$_oc_a" in
+        -h|--help) _oc_help=1; break ;;
+        --install) OPC_PRELUDE_REFRESH=1 ;;
+      esac
+    done
+    [ "$_oc_help" -eq 0 ] || OPC_PRELUDE_REFRESH=0
+    ;;
+esac
+OPC_PRELUDE_SCRIPT=scripts/oc.sh
+OPC_PRELUDE_SKIP=0
+if [ -f "$_OC_HERE/_published_source_prelude.sh" ] && [ -f "$_OC_HERE/source_entry.sh" ]; then
+  source "$_OC_HERE/_published_source_prelude.sh"
+elif _opc_mode="$(/bin/bash "$_OC_HERE/source_entry.sh" --read-mode 2>/dev/null)"; then
+  # A tree copied without scripts/ (a staged lone launcher, a fixture) still rebinds when not published.
+  [ "$_opc_mode" = "published" ] || exec /bin/bash "$_OC_HERE/source_entry.sh" "$OPC_PRELUDE_SCRIPT" -- "$@"
 fi
 
 if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
@@ -94,6 +98,26 @@ _OC_NAME="${1%.py}"; _OC_NAME="${_OC_NAME#oc_}"; shift
 case "$_OC_NAME" in
   freeze|unfreeze|frozen|pin|unpin|release) set -- "$_OC_NAME" "$@"; _OC_NAME=freeze ;;
 esac
+# Contract C v2: --receipt-file PATH is a launcher-level transport flag, never a producer argument.
+# Extract it here (after the shared prelude, so a source_entry.sh re-exec still sees it), export
+# OC_RECEIPT_FILE for ordinary emit_receipt callers, and forward the rest of the line unchanged.
+_oc_receipt_file=""
+_oc_kept=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --) _oc_kept+=("$@"); break ;;
+    --receipt-file)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then echo "oc.sh: --receipt-file needs a path" >&2; exit 2; fi
+      _oc_receipt_file="$2"; shift 2 ;;
+    --receipt-file=*)
+      _oc_receipt_file="${1#--receipt-file=}"
+      if [ -z "$_oc_receipt_file" ]; then echo "oc.sh: --receipt-file needs a path" >&2; exit 2; fi
+      shift ;;
+    *) _oc_kept+=("$1"); shift ;;
+  esac
+done
+set -- ${_oc_kept[@]+"${_oc_kept[@]}"}
+if [ -n "$_oc_receipt_file" ]; then export OC_RECEIPT_FILE="$_oc_receipt_file"; fi
 _OC_SCRIPT="$_OC_HERE/oc_${_OC_NAME}.py"
 if [ "$_OC_NAME" = "source" ]; then
   _OC_SCRIPT="$_OC_HERE/published_source.py"

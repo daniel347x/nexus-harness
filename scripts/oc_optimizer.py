@@ -51,6 +51,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections import defaultdict
@@ -1192,13 +1193,22 @@ def seat_command(agent: str, socket: str, program: str | None, *, row: str = ROW
 
 def start_seat(agent: str, socket: str, program: str | None, *, row: str = ROW,
                role: str | None = None) -> tuple[str | None, str, int]:
-    """oc_seat.sh quick … --row ‹row› --no-wait --json → (its session id, its output, its exit code)."""
-    from oc_receipt import split_receipt
-    done = subprocess.run(seat_command(agent, socket, program, row=row, role=role, script=HERE / "oc_seat.sh"),
-                          capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=SEAT_START_S)
-    display, receipt = split_receipt(done.stdout or "")
-    out = display + (done.stderr or "")
+    """oc_seat.sh quick … --row ‹row› --no-wait --json → (its session id, its output, its exit code).
+
+    The seat's Contract C receipt arrives through the caller-owned --receipt-file, authoritative even when stdout
+    carries contradictory JSON or trailing human progress; a corrupt or absent file is None, never a prose guess."""
+    from oc_receipt import read_receipt_file
+    with tempfile.TemporaryDirectory() as temporary:
+        receipt_path = Path(temporary) / "receipt.json"
+        done = subprocess.run([*seat_command(agent, socket, program, row=row, role=role, script=HERE / "oc_seat.sh"),
+                               "--receipt-file", str(receipt_path)],
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=SEAT_START_S)
+        out = (done.stdout or "") + (done.stderr or "")
+        try:
+            receipt = read_receipt_file(receipt_path)
+        except ValueError:
+            receipt = None
     session = receipt.get("session") if isinstance(receipt, dict) else None
     return (session if isinstance(session, str) and session else None), out, done.returncode
 

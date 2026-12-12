@@ -17,20 +17,41 @@
 #   --help   the full usage. At most one mode; --compact-store and --json are options beside it.
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-if [ ! -f "$HERE/../.published-source.json" ]; then
-  _roc_skip=0
-  _roc_refresh=1
-  for _roc_a in "$@"; do
-    case "$_roc_a" in
-      --check|-h|--help) _roc_skip=1; break ;;
-      --check-managers) _roc_refresh=0 ;;
-    esac
-  done
-  if [ "$_roc_skip" -eq 0 ]; then
-    if [ "$_roc_refresh" -eq 1 ]; then
-      exec /bin/bash "$HERE/source_entry.sh" --refresh scripts/restart_oc_server.sh -- "$@"
-    fi
-    exec /bin/bash "$HERE/source_entry.sh" scripts/restart_oc_server.sh -- "$@"
-  fi
+_roc_skip=0
+_roc_refresh=1
+for _roc_a in "$@"; do
+  case "$_roc_a" in
+    --check|-h|--help) _roc_skip=1; break ;;
+    --check-managers) _roc_refresh=0 ;;
+  esac
+done
+OPC_PRELUDE_SCRIPT=scripts/restart_oc_server.sh
+OPC_PRELUDE_REFRESH=$_roc_refresh
+OPC_PRELUDE_SKIP=$_roc_skip
+if [ -f "$HERE/_published_source_prelude.sh" ]; then
+  source "$HERE/_published_source_prelude.sh"
+elif _opc_mode="$(/bin/bash "$HERE/source_entry.sh" --read-mode 2>/dev/null)"; then
+  # A tree copied without scripts/ (a staged lone launcher, a fixture) still rebinds when not published.
+  [ "$_opc_mode" = "published" ] || exec /bin/bash "$HERE/source_entry.sh" "$OPC_PRELUDE_SCRIPT" -- "$@"
 fi
+# Contract C v2: --receipt-file PATH is a launcher-level transport flag, never a producer argument.
+# Extract it here (after the shared prelude, so a source_entry.sh re-exec still sees it), export
+# OC_RECEIPT_FILE for ordinary emit_receipt callers, and forward the rest of the line unchanged.
+_roc_receipt_file=""
+_roc_kept=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --) _roc_kept+=("$@"); break ;;
+    --receipt-file)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then echo "restart_oc_server.sh: --receipt-file needs a path" >&2; exit 2; fi
+      _roc_receipt_file="$2"; shift 2 ;;
+    --receipt-file=*)
+      _roc_receipt_file="${1#--receipt-file=}"
+      if [ -z "$_roc_receipt_file" ]; then echo "restart_oc_server.sh: --receipt-file needs a path" >&2; exit 2; fi
+      shift ;;
+    *) _roc_kept+=("$1"); shift ;;
+  esac
+done
+set -- ${_roc_kept[@]+"${_roc_kept[@]}"}
+if [ -n "$_roc_receipt_file" ]; then export OC_RECEIPT_FILE="$_roc_receipt_file"; fi
 exec python3 "$HERE/opencode_server.py" "$@"

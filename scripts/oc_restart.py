@@ -21,7 +21,7 @@ Run it as the LAST action of the turn. A detached job survives the restart (veri
 """
 from __future__ import annotations
 
-import argparse, os, subprocess, sys, time
+import argparse, os, subprocess, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -44,10 +44,10 @@ def popup(title: str, text: str) -> None:
 #   id=oc-restart@worker,
 #   slice_labels=opc-basic,opc-runtime-code,
 #   kind=ast,
-#   comment=Detached OpenCode restart caller runs the bound snapshot's restart_oc_server.sh once after waiting for fleet idle (or OpenCode Manager turns on warm) and projects typed receipts including verified active plugin commit.,
+#   comment=Detached OpenCode restart caller runs the bound snapshot's restart_oc_server.sh once after waiting for fleet idle (or OpenCode Manager turns on warm) and projects the caller-owned --receipt-file outcome, never a stdout last-line guess, including verified active plugin commit.,
 # ]
 def worker(timeout: int, warm: bool = False) -> None:
-    from oc_receipt import split_receipt
+    from oc_receipt import read_receipt_file
     t0 = time.time()
     time.sleep(3)
     if warm:
@@ -78,11 +78,17 @@ def worker(timeout: int, warm: bool = False) -> None:
         time.sleep(2)
     if not warm:
         time.sleep(2)
-    r = subprocess.run(["bash", str(HERE / "restart_oc_server.sh"), *(['--warm'] if warm else []), "--json"],
-                       capture_output=True, text=True)
-    stdout_text, receipt = split_receipt(r.stdout)
-    out = (stdout_text + r.stderr).strip()
-    print(out, flush=True)
+    with tempfile.TemporaryDirectory() as temporary:
+        receipt_path = Path(temporary) / "receipt.json"
+        r = subprocess.run(["bash", str(HERE / "restart_oc_server.sh"), *(['--warm'] if warm else []),
+                            "--json", "--receipt-file", str(receipt_path)],
+                           capture_output=True, text=True)
+        out = ((r.stdout or "") + (r.stderr or "")).strip()
+        print(out, flush=True)
+        try:
+            receipt = read_receipt_file(receipt_path)
+        except ValueError:
+            receipt = None
     # Whether running shells were handed over: the path line sits above the READY tail, so it is shown first.
     path = [line for line in out.splitlines() if line.startswith(("Restart path:", "Warm path:"))]
     tail = "\n".join(path[-1:] + out.splitlines()[-8:])

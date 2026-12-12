@@ -14,8 +14,14 @@
 #   e.g. … --model claude-opus-5-5     · … --resume ‹uuid›     · … --continue
 set -euo pipefail
 _HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-if [ ! -f "$_HERE/../.published-source.json" ]; then
-  exec /bin/bash "$_HERE/source_entry.sh" scripts/claude_manager_interim.sh -- "$@"
+OPC_PRELUDE_SCRIPT=scripts/claude_manager_interim.sh
+OPC_PRELUDE_REFRESH=0
+OPC_PRELUDE_SKIP=0
+if [ -f "$_HERE/_published_source_prelude.sh" ]; then
+  source "$_HERE/_published_source_prelude.sh"
+elif _opc_mode="$(/bin/bash "$_HERE/source_entry.sh" --read-mode 2>/dev/null)"; then
+  # A tree copied without scripts/ (a staged lone launcher, a fixture) still rebinds when not published.
+  [ "$_opc_mode" = "published" ] || exec /bin/bash "$_HERE/source_entry.sh" "$OPC_PRELUDE_SCRIPT" -- "$@"
 fi
 
 CLAUDE=/home/daniel347x/.local/bin/claude          # the Linux install, never a Windows shim on PATH

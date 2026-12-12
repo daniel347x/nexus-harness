@@ -53,17 +53,19 @@
 
 set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [ ! -f "$REPO/.published-source.json" ]; then
-  _ocu_refresh=1
-  for _ocu_a in "$@"; do
-    case "$_ocu_a" in
-      --check|-h|--help) _ocu_refresh=0; break ;;
-    esac
-  done
-  if [ "$_ocu_refresh" -eq 1 ]; then
-    exec /bin/bash "$REPO/scripts/source_entry.sh" --refresh scripts/oc_upgrade.sh -- "$@"
-  fi
-  exec /bin/bash "$REPO/scripts/source_entry.sh" scripts/oc_upgrade.sh -- "$@"
+OPC_PRELUDE_REFRESH=1
+OPC_PRELUDE_SKIP=0
+for _ocu_a in "$@"; do
+  case "$_ocu_a" in
+    --check|-h|--help) OPC_PRELUDE_SKIP=1; break ;;
+  esac
+done
+OPC_PRELUDE_SCRIPT=scripts/oc_upgrade.sh
+if [ -f "$REPO/scripts/_published_source_prelude.sh" ]; then
+  source "$REPO/scripts/_published_source_prelude.sh"
+elif _opc_mode="$(/bin/bash "$REPO/scripts/source_entry.sh" --read-mode 2>/dev/null)"; then
+  # A tree copied without scripts/ (a staged lone launcher, a fixture) still rebinds when not published.
+  [ "$_opc_mode" = "published" ] || exec /bin/bash "$REPO/scripts/source_entry.sh" "$OPC_PRELUDE_SCRIPT" -- "$@"
 fi
 BIN="$HOME/.opencode/bin/opencode"
 SRC_ROOT="$HOME/diagnostics/opencode-src"
@@ -77,8 +79,10 @@ SPARSE="packages/ai/src packages/schema/src packages/core/src packages/plugin/sr
 REQUIRED_SOURCES="packages/ai/src packages/schema/src packages/core/src packages/protocol/openapi.json packages/server/src/process.ts"
 
 CHECK_ONLY=0; ROLLBACK=0; FORCE=0; JSON_RECEIPT=0; TARGET=""; LOCAL_BIN=""; WANT_BIN=0
+RECEIPT_FILE="${OC_RECEIPT_FILE:-}"; WANT_RECEIPT=0
 for a in "$@"; do
   if [ "$WANT_BIN" = 1 ]; then LOCAL_BIN="$a"; WANT_BIN=0; continue; fi
+  if [ "$WANT_RECEIPT" = 1 ]; then RECEIPT_FILE="$a"; WANT_RECEIPT=0; continue; fi
   case "$a" in
     --check) CHECK_ONLY=1 ;;
     --rollback) ROLLBACK=1 ;;
@@ -86,9 +90,17 @@ for a in "$@"; do
     --json) JSON_RECEIPT=1 ;;
     --binary) WANT_BIN=1 ;;
     --binary=*) LOCAL_BIN="${a#--binary=}" ;;
+    --receipt-file) WANT_RECEIPT=1 ;;
+    --receipt-file=*) RECEIPT_FILE="${a#--receipt-file=}" ;;
     -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
     v*|[0-9]*) TARGET="${a#v}" ;;
-    *) echo "unknown argument: $a" >&2; [ "$JSON_RECEIPT" = 1 ] && python3 "$REPO/scripts/oc_receipt.py" emit --outcome failed --error-message "unknown argument: $a"; exit 2 ;;
+    *) echo "unknown argument: $a" >&2
+       if [ "$JSON_RECEIPT" = 1 ]; then
+         _ocu_error_args=(--outcome failed --error-message "unknown argument: $a")
+         [ -n "$RECEIPT_FILE" ] && _ocu_error_args+=(--receipt-file "$RECEIPT_FILE")
+         python3 "$REPO/scripts/oc_receipt.py" emit "${_ocu_error_args[@]}"
+       fi
+       exit 2 ;;
   esac
 done
 
@@ -98,10 +110,12 @@ emit_receipt() {
   local args=(--outcome "$outcome")
   [ -n "$fails" ] && args+=(--checks-failed "$fails")
   [ -n "$errmsg" ] && args+=(--error-message "$errmsg")
+  [ -n "$RECEIPT_FILE" ] && args+=(--receipt-file "$RECEIPT_FILE")
   python3 "$REPO/scripts/oc_receipt.py" emit "${args[@]}"
 }
 
 [ "$WANT_BIN" = 1 ] && { echo "--binary needs a path" >&2; emit_receipt failed "" "--binary needs a path"; exit 2; }
+[ "$WANT_RECEIPT" = 1 ] && { echo "--receipt-file needs a path" >&2; emit_receipt failed "" "--receipt-file needs a path"; exit 2; }
 
 say() { printf '%s\n' "$*"; }
 ok() { printf '  ✅ %s\n' "$*"; }
