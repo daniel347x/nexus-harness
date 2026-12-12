@@ -139,6 +139,17 @@ def run(coro):
     return asyncio.run(coro)
 
 
+@pytest.fixture(autouse=True)
+def migrated_prog_records(_private_engine_store):
+    """The HTML door's real card reader needs the existing cutover gate in this test's private engine store."""
+    from engine.prog import ProgRecords, ensure
+    from engine.store import Store
+    with Store.open() as store:
+        ensure(store)
+        ProgRecords(store).mark_migrated(at=T0 - 1000)
+    yield
+
+
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     repo = Repo(tmp_path / 'nexus-data')
