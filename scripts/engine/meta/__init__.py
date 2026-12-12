@@ -258,7 +258,8 @@ def program_data(view: "ProgramView") -> dict[str, Any]:
     current = reading.tenure or latest
     ph = current.get("phase") or "unknown"
     holder = {"session": reading.tenure.get("session") if reading.tenure else None,
-              "number": current.get("number"), "backend": rules.backend_of(current.get("session") or ""),
+              "number": current.get("number"),
+              "backend": rules.backend_of(current["session"]) if current.get("session") else None,
               "state": current.get("lifecycle_state") or "unknown", "phase": ph,
               "state_at": current.get("state_at"), "state_source": current.get("state_source"),
               "status": reading.status.value, "why": reading.why, "end_reason": current.get("end_reason"),

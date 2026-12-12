@@ -179,16 +179,10 @@ def _handle(value):
 
 
 def _sid(value):
-    """One prefixed runtime session id (H19 P5): the shared codec canonicalizes a real id; a synthetic prefixed
-    fixture id it refuses is kept, while a bare UUID or an unknown prefix is refused."""
+    """One prefixed runtime session id (H19): the shared codec is the sole parser, so a malformed ``cc-``/``agy-``
+    string and a bare UUID are refused with ``ValueError`` exactly as the codec refuses them (no prefix fallback)."""
     text = str(value or "").removeprefix("session:")
-    try:
-        return session_ids.parse_session_id(text, min_opencode_len=1).canonical_id
-    except ValueError:
-        if not any(text.startswith(prefix) and len(text) > len(prefix)
-                   for prefix in session_ids.PREFIX_TO_BACKEND):
-            raise ValueError("expected a prefixed session ID") from None
-        return text
+    return session_ids.parse_session_id(text, min_opencode_len=1).canonical_id
 
 
 def _cursor(kind, value):

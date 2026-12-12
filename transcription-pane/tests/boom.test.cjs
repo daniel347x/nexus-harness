@@ -242,3 +242,35 @@ test('the cooldown copy separates automatic Fetch the latest from immediately el
   assert.match(fetch.title, /cooldown/, 'Fetch the latest honours the cooldown');
   assert.match(rebuild.title, /immediately/, 'Run a new standing account bypasses it');
 });
+
+test('structured owed.items filter strictly to state === open of any owner and format labels via opcAppMetadata', async () => {
+  const customMeta = {
+    note_parts: {labels: {dan: 'Dan (custom)'}},
+    standing_agents: [{id: 'allocator', name: 'Allocator (custom)'}],
+    stamp_rows: {roles: [{seat_role_id: 'manager', display_label: 'Manager (custom)'}, {seat_role_id: 'conductor', display_label: 'Conductor (custom)'}]},
+  };
+  const win = {console, setTimeout, clearTimeout, Promise, JSON, Number, Math, Date, Object, String, Array, RegExp, Error, Map, Set,
+    opcAppMetadata: {get: () => customMeta, ...customMeta}};
+  win.globalThis = win;
+  vm.createContext(win); vm.runInContext(source, win);
+  const boom = win.opcBoom;
+  const payload = env('programReady');
+  payload.entries[0].owed = [
+    {owed_id: 'o1', state: 'open', owners: ['manager'], text: 'Follow up with Desk', action_kind: 'action'},
+    {owed_id: 'o2', state: 'done', owners: ['dan'], text: 'Already closed item', action_kind: 'action'},
+  ];
+  payload.entries[0].card.owed.items = [
+    {owed_id: 'o1', state: 'open', owners: ['manager'], text: 'Follow up with Desk', action_kind: 'action'},
+    {owed_id: 'o2', state: 'done', owners: ['dan'], text: 'Already closed item', action_kind: 'action'},
+    {owed_id: 'o3', state: 'withdrawn', owners: ['conductor'], text: 'Withdrawn item', action_kind: 'action'},
+    {owed_id: 'o4', state: 'open', owners: ['dan', 'allocator'], text: 'Approve quota split', action_kind: 'decision'},
+  ];
+  const {host} = domHost();
+  const ui = boom.mount(host, {transport: async () => ({status: 200, data: payload}), clock: () => 1800000000000});
+  await ui.select('[ap:ABC123]'); await flush();
+  const listItems = ui.element.querySelectorAll('.boom-owed-list')[0].children.map(c => c.textContent);
+  assert.deepEqual(listItems, [
+    'Manager (custom): Follow up with Desk',
+    'Dan (custom) + Allocator (custom): Approve quota split',
+  ]);
+});

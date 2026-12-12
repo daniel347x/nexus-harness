@@ -4026,6 +4026,15 @@ class Handler(BaseHTTPRequestHandler):
                                 reaping = _reaping_status(self.server, reader)
                                 if reaping is not None:
                                     result["reaping"] = reaping
+                        for row in result["sessions"]:
+                            if isinstance(row, dict):
+                                live_state = row.get("liveState")
+                                if isinstance(live_state, dict):
+                                    if "wait" in live_state and "wait" not in row:
+                                        row["wait"] = live_state["wait"]
+                                    if "wake" in live_state and "wake" not in row:
+                                        row["wake"] = live_state["wake"]
+                                claude_reader.attach_display_projection(row)
                 if path == "/api/claude/events" and not lean:
                     self._claude_summary_updates(reader, args, result)
                 if path == "/api/claude/events" and result.get("targetRef") and not lean:
@@ -5817,7 +5826,8 @@ class Handler(BaseHTTPRequestHandler):
                         row.get("kind") == "manager" or row.get("manager") is True or row.get("role") == "Manager")]}
                 if isinstance(result.get("sessions"), list):
                     # The programs pane's role line: each row's launch row (LaunchRows), additive and read-only.
-                    result = {**result, "sessions": getattr(self.server, "launch_rows", _launch_rows).attach(result["sessions"], "id")}
+                    attached = getattr(self.server, "launch_rows", _launch_rows).attach(result["sessions"], "id")
+                    result = {**result, "sessions": [claude_reader.attach_display_projection(dict(r)) if isinstance(r, dict) else r for r in attached]}
                 return self._json(200, result)
             if path == "/api/opencode/activity":
                 if query:

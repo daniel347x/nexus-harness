@@ -63,7 +63,8 @@ from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
                            HANDLE_LIMIT, INDEX_FILES,
                            INDEX_SUMMARY_BYTES, ReaderError, envelope, digest, check_from_seq,
                            projection, result_projection, scalar, utf8_tail, open_contained,
-                           thinking_projection, HistoryBlocks, check_history_mode)
+                           thinking_projection, HistoryBlocks, check_history_mode,
+                           attach_display_projection, project_host_waits, project_row_wake)
 
 EVENT_NOT_RETAINED = getattr(host_errors, 'EVENT_NOT_RETAINED', 'event_not_retained')
 RAW_UNAVAILABLE = getattr(host_errors, 'RAW_UNAVAILABLE', 'raw_unavailable')
@@ -1908,6 +1909,8 @@ class ClaudeList:
                 built = f.list_launch_rows.attach(built, 'executionId')
         except Exception as error:
             print(f'Claude list display labels unavailable: {error}', file=sys.stderr, flush=True)
+        for row in built:
+            attach_display_projection(row)
         return built, failed
 
     @staticmethod
@@ -3737,7 +3740,7 @@ class ClaudeFacade:
                 'setting_control_request_id', 'close_reason', 'settled_age_seconds',
                 'collected_settled_age_seconds', 'native_session_state', 'native_state_required',
                 'native_queued_turns', 'pending_native_requests', 'collection_threshold_seconds',
-                'quota_halt', 'last_quota_halt')
+                'quota_halt', 'last_quota_halt', 'wait', 'wake')
         result, used = {}, 0
         for key in keys:
             if key not in record:
@@ -3776,6 +3779,17 @@ class ClaudeFacade:
         execution = record.get('execution_id')
         idx = self._row_reads.get(execution) or self._cached_index(execution)
         result['activity'] = self._activity(record, idx)
+        wake = project_row_wake(result) or project_row_wake(record)
+        if wake is not None:
+            result['wake'] = wake
+        elif 'wake' in result:
+            result.pop('wake', None)
+        if not isinstance(result.get('wait'), (dict, list)):
+            waits = project_host_waits(result, wake=wake)
+            if waits:
+                result['wait'] = waits
+            elif 'wait' in result:
+                result.pop('wait', None)
         return result
 
     @staticmethod
@@ -4336,6 +4350,7 @@ class ClaudeFacade:
             raise ValueError('host summary has no execution or generation')
         is_agy = is_agy_execution(execution)
         idx = None if is_agy else self._cached_index(execution)
+        live_state = self._live_state(summary)
         row = {'storeRef': self.store_ref,
             'sessionRef': self._ref('session', (execution, generation)),
             'targetRef': self._ref('archive' if self._terminal(summary) else 'target', (execution, generation)),
@@ -4346,19 +4361,24 @@ class ClaudeFacade:
             'source': 'host', 'role': summary['role'],
             'executionId': execution, 'generation': generation,
             'createdAt': summary.get('createdAt') or None,
-            'state': summary.get('state', 'unknown'), 'liveState': self._live_state(summary),
+            'state': summary.get('state', 'unknown'), 'liveState': live_state,
             'capabilities': self._capabilities(summary),
             'lifecycle': summary['lifecycle'] if isinstance(summary.get('lifecycle'), str) else self._lifecycle_word(summary),
             'historySeam': {'policy': 'independent-provenance',
                 'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}}
         if is_agy:
             row['backend'] = 'antigravity'
+        if 'wait' in live_state:
+            row['wait'] = live_state['wait']
+        if 'wake' in live_state:
+            row['wake'] = live_state['wake']
         for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket', 'account', 'trimmed', 'successor', 'forkAt'):
             if key in summary:
                 row[key] = summary[key]
         for key in ('reconnectBlocked', 'lastContext'):
             if summary.get(key):
                 row[key] = summary[key]
+        attach_display_projection(row)
         self.claude_list.pin(row)
         return row
 

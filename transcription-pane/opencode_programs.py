@@ -24,6 +24,7 @@ import urllib.parse
 import urllib.request
 
 import pane_room
+from claude_reader import attach_display_projection, project_opencode_waits, project_row_wake
 from universe import UniverseEvidence, session_key
 
 import session_card  # noqa: E402  (universe put scripts/ on sys.path; card/1's phase vocabulary)
@@ -273,7 +274,8 @@ def opencode_row(info, by_id, placed=None) -> dict | None:
                createdAt=_ms(times.get("created")), updatedAt=_ms(times.get("updated")), idleAt=_ms(times.get("idle")),
                outcome=_text(info.get("outcome"), 40) if isinstance(info.get("outcome"), str) else None,
                directory=_directory(info))
-    return {key: value for key, value in row.items() if value is not None}
+    cleaned = {key: value for key, value in row.items() if value is not None}
+    return attach_display_projection(cleaned)
 
 
 # @beacon[
@@ -1219,6 +1221,19 @@ class OpenCodePrograms:
             activity = self.activity_cached[1] if self.activity_cached and not self.activity_last_error else {}
         owners = frozenset(row['id'] for row in activity.get('sessions', []) if row.get('runningShells') and
                            now - row.get('shellObservedAt', 0) <= 15)
+        waits_by_id = {}
+        for act_row in activity.get('sessions', []):
+            if not isinstance(act_row, dict) or not isinstance(act_row.get('id'), str):
+                continue
+            shells = act_row.get('runningShells') if now - act_row.get('shellObservedAt', 0) <= 15 else ()
+            calls = act_row.get('runningCalls') or ()
+            waits = act_row.get('wait') if isinstance(act_row.get('wait'), list) else project_opencode_waits(shells, calls)
+            if waits:
+                waits_by_id[act_row['id']] = waits
+        waits_key = tuple(sorted(
+            (sid, tuple((w.get('kind'), w.get('target_session_id'), w.get('folder'), w.get('blocking')) for w in ws))
+            for sid, ws in waits_by_id.items()
+        ))
         can_cache = (
             opencode_evidence is _ORIG_OPENCODE_EVIDENCE
             and type(self.universe) is UniverseEvidence
@@ -1246,7 +1261,7 @@ class OpenCodePrograms:
                     with self.universe.lock:
                         u_ids = (id(self.universe._rows['claude']), id(self.universe._rows['opencode']),
                                  id(self.universe._idle['claude']), id(self.universe._idle['opencode']))
-                    cache_key = (snap_gen, owners, running_cores, int(now // 60), u_ids, m_key, window)
+                    cache_key = (snap_gen, owners, waits_key, running_cores, int(now // 60), u_ids, m_key, window)
                     if cached_entry is not None and cached_entry[0] == cache_key and now - self._ledger_at < 5.0:
                         return {**cached_entry[1], 'refreshing': refreshing}
         with self.lock:
@@ -1261,8 +1276,11 @@ class OpenCodePrograms:
             snap_gen = self._snap_gen
             if result.get('status') == 'complete':
                 result['sessions'] = [
-                    {**row, 'nativeWaiting': row['id'] in owners,
-                     'waiting': row.get('phase') == 'waiting' if row.get('turn_live') is not None else None}
+                    attach_display_projection({
+                        **row, 'nativeWaiting': row['id'] in owners,
+                        'waiting': row.get('phase') == 'waiting' if row.get('turn_live') is not None else None,
+                        **({'wait': waits_by_id[row['id']]} if row['id'] in waits_by_id else {}),
+                    })
                     for row in result['sessions']
                 ]
                 evidence = opencode_evidence(result['sessions'], unknown_ids=unknown_ids)
@@ -1287,7 +1305,7 @@ class OpenCodePrograms:
                     with self.universe.lock:
                         u_ids = (id(self.universe._rows['claude']), id(self.universe._rows['opencode']),
                                  id(self.universe._idle['claude']), id(self.universe._idle['opencode']))
-                    cache_key = (snap_gen, owners, running_cores, int(now // 60), u_ids, m_key, window)
+                    cache_key = (snap_gen, owners, waits_key, running_cores, int(now // 60), u_ids, m_key, window)
                     with self.lock:
                         if self._snap_gen == snap_gen:
                             self._programs_cache[view] = (cache_key, dict(result))
@@ -1634,10 +1652,30 @@ class OpenCodePrograms:
                             views.pop(sid, None)
             wanted = sorted(set(wanted) | {sid for sid in (views or {}) if sid.startswith('ses_')})
             projections = project_turn_truth([{'id': sid} for sid in wanted], views or {})
+            activity_by_id = {
+                row['id']: row for row in activity.get('sessions', [])
+                if isinstance(row, dict) and isinstance(row.get('id'), str)
+            }
+            waits_by_id: dict[str, list[dict]] = {}
+            for sid, act_row in activity_by_id.items():
+                wake = project_row_wake((views or {}).get(sid))
+                waits = project_opencode_waits(act_row.get('runningShells') or (), act_row.get('runningCalls') or (), wake=wake)
+                if waits:
+                    act_row['wait'] = waits
+                    waits_by_id[sid] = waits
+            projected_map = {}
+            for r in projections:
+                sid = r['id']
+                entry = {key: r[key] for key in ('projected', 'phase', 'turn_live', 'settled', 'process_kept')}
+                if sid in waits_by_id:
+                    entry['wait'] = waits_by_id[sid]
+                wake = project_row_wake((views or {}).get(sid))
+                if wake is not None:
+                    entry['wake'] = wake
+                projected_map[sid] = entry
             return {"schemaVersion": 1, "backend": "opencode", "status": "complete",
                     "observedAt": self.clock(), "active": ids,
-                    **activity, "projections": {r['id']: {key: r[key] for key in
-                        ('projected', 'phase', 'turn_live', 'settled', 'process_kept')} for r in projections}}
+                    **activity, "projections": projected_map}
         except Unavailable as error:
             return self._activity_failure(str(error))
 
