@@ -422,8 +422,13 @@ def test_the_morning_after_follow_up_cancel_and_resolve_all_work(tmp_path, monke
         from claude_headless.reader import decorate_writer
         native_call = host.client.call
 
+        async def publish_cards():
+            lh.host.catalog.run_pending(budget=.1)
+
         def fixture_reader(method, **params):
-            """An in-process fixture has no Reader front; use that front's actual CorePage decoration."""
+            """Drive the fixture Catalog's pending writer and use the absent Reader front's actual decoration."""
+            if method in ('session', 'changes'):
+                asyncio.run_coroutine_threadsafe(publish_cards(), lh.loop).result(30)
             result = native_call(method, **params)
             return decorate_writer(lh.host.core_page, {'method': method, 'params': params}, result)
         monkeypatch.setattr(host.client, 'call', fixture_reader)
