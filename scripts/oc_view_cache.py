@@ -425,7 +425,7 @@ def since_epoch(text, now=None) -> float:
 #   id=oc-view-cache@Cache,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=One local per-program store for the Boom's immutable content: gathering.md/gathering.json, thread decisions, permanent questions/‹record›.json and run-keyed blobs/‹run›.md + .cut.json written atomically with fsync and SHA-256; the operational account/run state lives in prog_boom_* and is reached through Boom/Room, and touch delegates only a debounced non-standing last use. Read errors miss; write failures propagate.,
+#   comment=One per-program store for immutable Boom content, never operational account/run authority. Permanent questions use Boom's shared shape and answer-checksum verifier: absent files miss, corrupt JSON or mismatched checksums raise typed errors. Gathering/thread memos retain their miss behavior; body/cut publication is atomic and fsynced, and touch delegates a debounced non-standing last use.,
 # ]
 class Cache:
     """Persistent accounts and common-run files shared across checkouts.
@@ -434,7 +434,8 @@ class Cache:
     locks are separate so saving under Cache.lock() never recursively flocks
     the same file. Hold lock('run-' + run_id) for an owner's lifetime; receipts
     use ownerPid/ownerStart and waiters [{pid, start}] for surviving readers.
-    Read errors are misses; publication errors propagate to the run owner.
+    Missing question files are misses; corrupt questions fail closed through the shared verifier.
+    Disposable memo read errors remain misses; publication errors propagate to the run owner.
     """
 
     def __init__(self, program_uuid, root=None, scratch=None):
@@ -569,14 +570,28 @@ class Cache:
             raise ValueError(f"not a boom run id: {record!r}")
         return self.directory / QUESTIONS / f"{record}.json"
 
+    # @beacon[
+    #   id=oc-view-cache@Cache.load_question,
+    #   slice_labels=opc-boom,
+    #   kind=ast,
+    #   comment=Load one permanent question using Boom's shared shape and sha256/answerSha256/answer_sha256 verifier. A missing file or invalid selector returns None; unreadable/corrupt JSON and checksum mismatches raise typed errors, while legacy records without checksums remain readable.,
+    # ]
     def load_question(self, record):
-        """One slim record by its run id, or None (unknown, unreadable, or not a run id)."""
+        """One verified slim record, or None for an absent file or invalid selector; corruption never misses."""
+        from engine.prog.boom import BoomAnswerError, read_question_record
         try:
             path = self.question_path(record)
-            with self._storage():
-                return _record(_json(path))
-        except (OSError, ValueError):
+        except ValueError:
             return None
+        try:
+            verified = read_question_record(path)
+            if not isinstance(verified.get("nodes"), list):
+                verified = {**verified, "nodes": []}
+            return verified
+        except BoomAnswerError as error:
+            if error.code == "blob_missing":
+                return None
+            raise
 
     def save_question(self, record):
         """Publish one slim record atomically and durably (its own file: a later answer under the same key never
@@ -591,20 +606,16 @@ class Cache:
     #   id=oc-view-cache@Cache.questions,
     #   slice_labels=opc-boom,
     #   kind=ast,
-    #   comment=The boom's history read ([ap:NO3P6I] §1.4): every permanent slim record of the program (questions/‹run›.json, written fsynced at publication and never swept), newest answered first, since an epoch time and up to a limit; the one-time backfill belongs to the W4-C migration now, so a read never touches account state. Used by --asked, the gatherer's older-question lines and oc.sh engage.,
+    #   comment=The Boom history read: every permanent question is loaded through the shared shape and checksum verifier, newest answered first with optional time and count selection. Missing files miss, corruption fails closed, legacy checksum-free records remain valid, and no account state is read or written; the W4-C migration owns backfill.,
     # ]
     def questions(self, since=None, limit=None):
         """The program's slim records, newest answered first: only those answered at or after `since` (epoch
-        seconds), at most `limit` (None or 0: all). Free: no model, no build, no Workflowy; unreadable records are
-        skipped. The permanent files are the only authority; no account/run read or migration runs here."""
+        seconds), at most `limit` (None or 0: all). No model, build or Workflowy access; corrupt records fail closed.
+        The permanent files are history content; no account/run read or migration runs here."""
         if not self.directory.is_dir():
             return []
-        try:
-            with self._storage():
-                rows = [record for path in (self.directory / QUESTIONS).glob("*.json")
-                        if (record := _record(_json(path))) is not None]
-        except OSError:
-            return []
+        rows = [record for path in (self.directory / QUESTIONS).glob("*.json")
+                if (record := self.load_question(path.stem)) is not None]
         if since is not None:
             rows = [row for row in rows if (_number(row.get("answeredAt")) or 0) >= since]
         rows.sort(key=lambda row: (_number(row.get("answeredAt")) or 0, row["runId"]), reverse=True)

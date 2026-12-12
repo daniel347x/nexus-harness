@@ -100,17 +100,6 @@ def _boom(clock=None):
         yield Boom(store, clock=clock or time.time)
 
 
-def _store_rows(sql, args=()):
-    """Read-only SELECT rows from the engine store; a missing store is an empty answer, never a write."""
-    import sqlite3
-    from engine.store import Store, StoreError
-    try:
-        with Store.reader() as store:
-            return [dict(row) for row in store.read(sql, args)]
-    except (StoreError, sqlite3.OperationalError):
-        return []
-
-
 RUN_COLUMNS = {
     "state": "state", "route": "route", "kind": "kind",
     "gatherer_state": "gatherer_state", "gathererState": "gatherer_state",
@@ -240,8 +229,10 @@ def _run_view(row):
 
 
 def _run_row(run_id):
-    rows = _store_rows("SELECT * FROM prog_boom_runs WHERE run_id=?", (run_id,))
-    return rows[0] if rows else None
+    from engine.prog.boom import Boom
+    from engine.store import Store
+    with Store.reader() as store:
+        return Boom.read_run(store, run_id)
 
 
 def _run_get(cache, run_id):
@@ -251,12 +242,10 @@ def _run_get(cache, run_id):
 
 def _latest_run(cache, key=None):
     """The newest real run for the account; seeded fixture receipts (detail fixture) are never a live update."""
-    if key is None:
-        rows = _store_rows("SELECT * FROM prog_boom_runs WHERE program_uuid=? "
-                           "ORDER BY started_at DESC, run_id DESC LIMIT 20", (cache.program_uuid,))
-    else:
-        rows = _store_rows("SELECT * FROM prog_boom_runs WHERE program_uuid=? AND account_key=? "
-                           "ORDER BY started_at DESC, run_id DESC LIMIT 20", (cache.program_uuid, key))
+    from engine.prog.boom import Boom
+    from engine.store import Store
+    with Store.reader() as store:
+        rows = Boom.list_recent_runs(store, cache.program_uuid, key)
     for row in rows:
         view = _run_view(row)
         if not view.get("fixture"):
@@ -264,9 +253,14 @@ def _latest_run(cache, key=None):
     return None
 
 
-def _account_entry(cache, row):
-    """One prog_boom_accounts row as the internal account entry the cadence and thread code reads."""
-    from oc_view_cache import is_partial
+def _account_entry(cache, key, *, store=None):
+    """One internal cadence entry from Boom's fail-closed, off-lock body/cut read."""
+    from engine.prog.boom import Boom
+    from engine.store import Store
+    with contextlib.nullcontext(store) if store is not None else Store.reader() as reader:
+        row = Boom.read_account_entry(reader, cache.program_uuid, key, verify_blobs=True, root=cache.root)
+    if row is None:
+        return None
     try:
         detail = json.loads(row.get("detail_json") or "{}")
     except (TypeError, ValueError):
@@ -306,36 +300,31 @@ def _account_entry(cache, row):
             entry[name] = detail[name]
     if detail.get("checked_at") is not None:
         entry["checked"] = {"at": detail.get("checked_at"), "runId": detail.get("checked_run_id")}
-    if row.get("body_path") and row.get("body_sha256"):
-        try:
-            text = cache.read_body_blob(row["body_path"], row["body_sha256"])
-        except (OSError, ValueError):
-            text = ""
+    if "text" in row:
         meta = detail.get("account_meta") if isinstance(detail.get("account_meta"), dict) else {}
         account = {key: value for key, value in meta.items() if key not in ("text", "status")}
-        account.update({"status": "ready", "text": text, "at": meta.get("at", row.get("published_at"))})
+        account.update({"status": "ready", "text": row["text"], "at": meta.get("at", row.get("published_at"))})
         account.update({name: value for name, value in (
             ("model", row.get("published_model")), ("effort", row.get("published_effort")),
             ("seconds", row.get("published_seconds"))) if value is not None})
         entry["account"] = account
-        if row.get("cut_path") and row.get("cut_sha256"):
-            try:
-                entry["cut"] = cache.read_cut_blob(row["cut_path"], row["cut_sha256"])
-            except (OSError, ValueError):
-                pass
+        if "cut" in row:
+            entry["cut"] = row["cut"]
     return entry
 
 
 def _entries(cache):
     """Every account of the program as internal entries, from read-only SQLite + immutable blobs."""
-    rows = _store_rows("SELECT * FROM prog_boom_accounts WHERE program_uuid=?", (cache.program_uuid,))
-    return {row["account_key"]: _account_entry(cache, row) for row in rows}
+    from engine.prog.boom import Boom
+    from engine.store import Store
+    with Store.reader() as store:
+        rows = Boom.read_program_accounts(store, cache.program_uuid)
+        return {row["account_key"]: entry for row in rows
+                if (entry := _account_entry(cache, row["account_key"], store=store)) is not None}
 
 
 def _entry(cache, key):
-    row = _store_rows("SELECT * FROM prog_boom_accounts WHERE program_uuid=? AND account_key=?",
-                      (cache.program_uuid, key))
-    return _account_entry(cache, row[0]) if row else None
+    return _account_entry(cache, key)
 
 
 def _display(cache, key, entries=None):
@@ -684,15 +673,16 @@ def _record_cached_operation(cache, *, operation_id, latest, base, key, program,
     """Durably bind operation_id to an existing cached run in prog_boom_operations before returning."""
     if not operation_id:
         return
+    from engine.prog.boom import Boom
+    from engine.store import Store
     candidates = []
     if latest and latest.get("runId") and latest.get("state") == "ready":
         candidates.append(latest["runId"])
     for k in dict.fromkeys(x for x in (key, (base or {}).get("key") if isinstance(base, dict) else None) if x):
-        rows = _store_rows(
-            "SELECT published_run_id FROM prog_boom_accounts WHERE program_uuid=? AND account_key=?",
-            (cache.program_uuid, k))
-        if rows and rows[0].get("published_run_id"):
-            candidates.append(rows[0]["published_run_id"])
+        with Store.reader() as store:
+            published = Boom.account_published_run(store, cache.program_uuid, k)
+        if published:
+            candidates.append(published)
     if isinstance(base, dict) and base.get("recordId"):
         candidates.append(base["recordId"])
     if latest and latest.get("runId"):
@@ -711,19 +701,13 @@ def _record_cached_operation(cache, *, operation_id, latest, base, key, program,
 
 def _has_recoverable_publish(cache, key, configuration, *, no_chinese=False, refresh=False):
     """Return the kind of an unpublished completed generation eligible for recover_publish, or None."""
-    sql = (
-        "SELECT kind FROM prog_boom_runs WHERE program_uuid=? AND account_key=? "
-        "AND writer_state='completed' AND publication_state='pending' "
-        "AND generation_sha256 IS NOT NULL AND state IN ('failed','generated','publishing') "
-    )
-    args = [cache.program_uuid, key]
-    if not refresh:
-        sql += "AND config_model=? AND config_effort=? AND config_policy=? AND (no_chinese = 1 OR ? = 0) "
-        args.extend([configuration["model"], configuration["effort"], configuration["policy"],
-                     1 if no_chinese else 0])
-    sql += "ORDER BY started_at DESC, run_id DESC LIMIT 1"
-    rows = _store_rows(sql, tuple(args))
-    return rows[0]["kind"] if rows else None
+    from engine.prog.boom import Boom
+    from engine.store import Store
+    with Store.reader() as store:
+        return Boom.has_recoverable_publish(
+            store, cache.program_uuid, key, config_model=configuration["model"],
+            config_effort=configuration["effort"], config_policy=configuration["policy"],
+            no_chinese=no_chinese, refresh=refresh)
 
 
 # @beacon[
@@ -3031,44 +3015,58 @@ def show_asked(handle, *, since=None, limit=None, json_mode=False, root=None) ->
 #   id=oc-view-run@show_answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=oc.sh view --answer RUN [--keep-under S …] [--json]: one stored question and its answer exactly as its slim record holds them (find_question, any program): a header line, a Question block and an Answer block, an answer over 400 lines shown as its head and tail with where the whole text is; never builds, never summarizes; with --keep-under writes or verifies its answer node under each S (keep_lines); the migrated Boom gate is verified at entry (Boom.require_migrated through Store.reader, ignored only when no store exists) and an unmigrated store raises BoomNotMigrated; an unknown run is exit 1 and one line.,
+#   comment=oc.sh view --answer RUN resolves only through indexed Room.boom_answer with optional program scope and off-snapshot SHA-256 verification. No disk search, canonical-program fallback or StoreError swallow remains; typed migration/store/content failures propagate, a missing answer exits 1 and may name its in-flight Room run, and verified questions keep the existing exact text, display guard and keep-under presentation.,
 # ]
 def show_answer(run_id, *, program=None, keep_under=None, json_mode=False, root=None, keeper=None) -> int:
-    """`--answer RUN` → exit code: 0, or 1 when no slim record has that run id (one line, naming a build of that id
-    that is still running)."""
+    """One indexed, verified answer; exit 1 on a miss, typed failure on unreadable or unverified state."""
     import sys
-    from oc_view_cache import Cache, ROOT, answer_header, answer_size, find_question
-    from engine.prog.boom import Boom, BoomNotMigrated
-    from engine.store import Store, StoreError
+    from oc_view_cache import Cache, ROOT, answer_header, answer_size
+    from engine.prog.boom import BoomAnswerError, BoomNotMigrated
+    from engine.store import StoreError
+    root = Path(root or ROOT)
     try:
-        with Store.reader() as store:
-            Boom.require_migrated(store)
+        with _room() as room:
+            result = room.boom_answer(program, run_id, root=root)
+            receipt = (room.boom_run(run_id) if (result.get("error") or {}).get("code") == "boom_answer_not_found"
+                       else None)
     except BoomNotMigrated:
         raise
-    except StoreError:
-        pass
-    root = Path(root or ROOT)
-    if program:
-        try:
-            program = canonical_program(program, root=root)
-        except BoomNotMigrated:
-            raise
-        except Exception:  # noqa: BLE001 - search every program instead
-            program = None
-    folder, record = find_question(run_id, root=root, program=program)
-    if record is None:
-        receipt = find_run(run_id, root=root)
-        why = (f"its build is {receipt.get('state')}: oc.sh view --wait-on {run_id} --wait 540"
-               if receipt and receipt.get("state") not in TERMINAL else "no question history holds that run id")
+    except StoreError as error:
+        raise BoomAnswerError("store_unavailable", str(error)) from error
+    if not result.get("ok"):
+        error = result.get("error") or {}
+        code, message = error.get("code"), error.get("message") or "The Boom answer could not be read."
+        if code in ("boom_not_migrated", "boom_migration_pending"):
+            raise BoomNotMigrated(message)
+        if code != "boom_answer_not_found":
+            raise BoomAnswerError(code or "store_unavailable", message)
+        receipt_error = (receipt or {}).get("error") or {}
+        if receipt_error and receipt_error.get("code") != "not_found":
+            raise BoomAnswerError("store_unavailable", receipt_error.get("message") or "The Boom run could not be read.")
+        run = (receipt or {}).get("data") or {}
+        why = (f"its build is {run.get('state')}: oc.sh view --wait-on {run_id} --wait 540"
+               if run and run.get("state") not in TERMINAL else "no question history holds that run id")
         print(f"No stored answer for run {run_id}: {why}.", file=sys.stderr if json_mode else sys.stdout)
         return 1
-    cache = Cache(folder, root=root)
-    kept = (keeper or keep_lines)(cache, record["runId"], list(keep_under)) if keep_under else []
-    record = cache.load_question(record["runId"]) or record
+    verified = result["data"]
+    record = verified.get("record")
+    if record is None:
+        if json_mode:
+            print(json.dumps(verified, ensure_ascii=False))
+        else:
+            print(verified["text"])
+        return 0
+    cache = Cache(verified["program_uuid"], root=root)
+    effective_id = verified["effective_record_id"]
+    kept = (keeper or keep_lines)(cache, effective_id, list(keep_under)) if keep_under else []
+    if keep_under:
+        record = cache.load_question(effective_id)
+        if record is None:
+            raise BoomAnswerError("blob_missing", f"The stored question disappeared while keeping {effective_id}.")
     if json_mode:
         print(json.dumps({**record, **({"kept": kept} if keep_under else {})}, ensure_ascii=False))
         return 0
-    handle = (_program_meta(cache) or {}).get("handle") or record.get("program")
+    handle = verified["program"] or record.get("program")
     nodes = [row["ap"] for row in record.get("nodes") or [] if isinstance(row, dict) and row.get("ap")]
     print(answer_header(record, handle) + f" · {answer_size(record.get('size') or len(record['answer']))} characters"
           + (" · partial" if record.get("partial") else "") + (" · node " + ", ".join(nodes) if nodes else ""))

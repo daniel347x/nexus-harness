@@ -58,6 +58,17 @@ def slim(cache, run_id, question, answer=ANSWER, *, at=9000, key=None, kind="man
                                question=question, answer=answer, asked_at=at - 600, answered_at=at,
                                asker={"kind": kind, "session": "cc-ffcb1f15-c03c-4377", "runtime": "claude"})
     cache.save_question({**record, **extra})
+    # Answer opens now resolve SQLite metadata rather than scanning permanent history files.
+    from engine.prog.boom import Boom
+    from engine.store import Store
+    with Store.open() as store:
+        if Boom.read_run(store, run_id) is None:
+            boom = Boom(store)
+            boom.claim_run(program_uuid=PROGRAM, program=HANDLE, account_key="history-" + run_id,
+                           is_standing=False, run_id=run_id, record_id=run_id, mode="tools", kind="full",
+                           hint=question, config_model="tools", config_effort="tools", config_policy=C.POLICY,
+                           now=at - 1)
+            boom.finish_no_generation(run_id, now=at)
     return cache.load_question(run_id)
 
 

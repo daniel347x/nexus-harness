@@ -97,6 +97,12 @@ in `scripts/oc_export*.py`, no `git grep "node: "` in `oc_export.py` / `git ls-f
 in `memory/l3_nexus.py` or uppercase `'Manager'` archive `sessions.role` writes/queries in `oc_history.py` &
 `memory/l1_history.py` (never banning live host-catalog `sources.antigravity_list(role="Manager")` at
 `memory/manager_turns.py:120`).
+
+C23 (W5-B.2, [ap:TE5SN4]) adds the one Boom SQL owner and the fail-closed answer seam: production Python outside
+`scripts/engine/prog/boom.py` and `scripts/engine/room.py` spells no raw `prog_boom_*` SQL (the one-time
+`boom_migrate.py` keeps its exemption only while it still writes the three tables), and `scripts/oc_view_run.py`
+defines and calls no `_store_rows`, swallows no `StoreError` with `pass`, and `_account_entry` never turns a failed
+verified body read into an empty body.
 """
 from __future__ import annotations
 
@@ -5385,3 +5391,377 @@ def test_w6_archive_at_b12_no_l3_path_regex_or_uppercase_archive_manager_role(tm
     assert _w6_archive_b12_l3_path_regex_findings(SCRIPTS) == []
     assert _w6_archive_b12_uppercase_manager_role_findings(SCRIPTS) == []
     assert _w6_archive_live_manager_role_select(SCRIPTS) != []
+
+
+# --- W5-B.2 C23 guards ---
+
+# Boom and Room are the only production modules that spell a ``prog_boom_*`` SQL statement. The one-time cutover
+# importer keeps its raw write SQL only while it still writes the three tables, and the view run never degrades a
+# failed verified read into an empty answer. Every scanner is exercised against a planted violation first.
+W5B2_BOOM_SQL_OWNERS = frozenset({"scripts/engine/prog/boom.py", "scripts/engine/room.py"})
+W5B2_BOOM_SQL_MIGRATOR = "scripts/engine/prog/boom_migrate.py"
+W5B2_VIEW_RUN = "scripts/oc_view_run.py"
+W5B2_BOOM_TABLES = ("prog_boom_programs", "prog_boom_runs", "prog_boom_accounts")
+_W5B2_TABLE = re.compile(r"\bprog_boom_[A-Za-z0-9_]+\b")
+_W5B2_SQL_START = re.compile(
+    r"\A(?:\(\s*)*(?:SELECT|INSERT|REPLACE|UPDATE|DELETE|CREATE|DROP|ALTER|PRAGMA|WITH|FROM|WHERE|JOIN|VALUES)\b",
+    re.IGNORECASE)
+_W5B2_SQL_STRUCTURE = re.compile(
+    r"\b(?:FROM|WHERE|SET|INTO|VALUES|TABLE|INDEX|VIEW|TRIGGER|JOIN|PRAGMA|GROUP\s+BY|ORDER\s+BY)\b|\?",
+    re.IGNORECASE)
+
+
+def _w5b2_sql_text(text: str) -> str:
+    """One literal without leading SQL comments, so a statement's own verb decides whether it is SQL."""
+    cleaned = text.lstrip()
+    while cleaned.startswith("--") or cleaned.startswith("/*"):
+        if cleaned.startswith("--"):
+            _, _, cleaned = cleaned.partition("\n")
+        else:
+            end = cleaned.find("*/")
+            if end < 0:
+                return ""
+            cleaned = cleaned[end + 2:]
+        cleaned = cleaned.lstrip()
+    return cleaned
+
+
+def _w5b2_is_sql(text: str) -> bool:
+    """A SQL statement, not harmless prose: it names a ``prog_boom_*`` table, opens with a SQL verb and carries SQL
+    structure (a clause keyword or a bound placeholder). "Update prog_boom_* through Boom" is prose, not SQL."""
+    if not _W5B2_TABLE.search(text):
+        return False
+    statement = _w5b2_sql_text(text)
+    return bool(_W5B2_SQL_START.match(statement) and _W5B2_SQL_STRUCTURE.search(statement))
+
+
+def _w5b2_string_text(node) -> str | None:
+    """A literal or a ``+`` concatenation of literals as one string; anything dynamic is ``None``."""
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _w5b2_string_text(node.left), _w5b2_string_text(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _w5b2_sql_candidates(tree) -> list[tuple[int, str]]:
+    """Every non-docstring string in one module that is a ``prog_boom_*`` SQL statement, adjacent literals and ``+``
+    concatenations read as the one statement Python builds from them."""
+    docstrings = _w2c_docstrings(tree)
+    parents = _w4e_parents(tree)
+    found: dict[tuple[int, str], None] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in docstrings:
+                continue
+            parent = parents.get(id(node))
+            if isinstance(parent, (ast.BinOp, ast.JoinedStr)):
+                combined = _w5b2_string_text(parent) if isinstance(parent, ast.BinOp) else " ".join(
+                    value.value for value in parent.values
+                    if isinstance(value, ast.Constant) and isinstance(value.value, str))
+                if combined is not None:
+                    continue
+            text = node.value
+        elif isinstance(node, ast.JoinedStr):
+            text = " ".join(value.value for value in node.values
+                            if isinstance(value, ast.Constant) and isinstance(value.value, str))
+            if not text:
+                continue
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            combined = _w5b2_string_text(node)
+            if combined is None:
+                continue
+            parent = parents.get(id(node))
+            if isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.Add) \
+                    and _w5b2_string_text(parent) is not None:
+                continue
+            text = combined
+        else:
+            continue
+        if _w5b2_is_sql(text):
+            found[(getattr(node, "lineno", 0), text)] = None
+    return sorted(found)
+
+
+def w5b2_boom_migrator_writes_tables(repo: Path) -> list[str]:
+    """The migrator's raw-SQL exemption is earned only by writing the three tables in its one cutover transaction.
+
+    ``boom_migrate.py`` is the one-time W4-C importer: it fsyncs the immutable blobs and then INSERTs runs/accounts
+    (through ``_insert``) and UPDATEs the program row inside one ``Store.write("prog")``. If it stops writing a table,
+    its exemption is stale and its raw SQL must move behind Boom like every other reader's."""
+    path = repo / W5B2_BOOM_SQL_MIGRATOR
+    rel = W5B2_BOOM_SQL_MIGRATOR
+    if not path.is_file():
+        return [f"{rel} missing: no file may carry the Boom raw-SQL exemption"]
+    tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    written: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            statement = _w5b2_sql_text(node.value)
+            match = re.match(
+                r"(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE)\s+(prog_boom_[A-Za-z0-9_]+)",
+                statement, re.IGNORECASE)
+            if match:
+                written.add(match.group(1))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_insert"
+              and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+              and isinstance(node.args[1].value, str)):
+            written.add(node.args[1].value)
+    return [f"{rel} no longer writes {table}: its raw-SQL exemption is stale"
+            for table in W5B2_BOOM_TABLES if table not in written]
+
+
+def w5b2_raw_boom_sql(repo: Path) -> list[str]:
+    """W5-B.2: only Boom and Room spell a raw ``prog_boom_*`` SQL statement. The migrator keeps its exemption while
+    ``w5b2_boom_migrator_writes_tables`` is empty; a stale exemption reports here as a finding."""
+    found: dict[str, None] = {}
+    stale = w5b2_boom_migrator_writes_tables(repo)
+    for path in _w4e_production_files(repo):
+        rel = path.relative_to(repo).as_posix()
+        if rel in W5B2_BOOM_SQL_OWNERS:
+            continue
+        if rel == W5B2_BOOM_SQL_MIGRATOR:
+            for finding in stale:
+                found[finding] = None
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        for line, text in _w5b2_sql_candidates(tree):
+            found[f"{rel}:{line} raw prog_boom_ SQL {text.strip()!r}"] = None
+    return sorted(found)
+
+
+def w5b2_view_run_store_rows(repo: Path) -> list[str]:
+    """W5-B.2: ``oc_view_run`` neither defines nor calls ``_store_rows``; every Boom read is Room's."""
+    path = repo / W5B2_VIEW_RUN
+    rel = W5B2_VIEW_RUN
+    if not path.is_file():
+        return []
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8", errors="replace"))):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_store_rows":
+            found.add(f"{rel}:{node.lineno} defines _store_rows")
+        elif isinstance(node, ast.Name) and node.id == "_store_rows":
+            found.add(f"{rel}:{node.lineno} calls _store_rows")
+        elif isinstance(node, ast.Attribute) and node.attr == "_store_rows":
+            found.add(f"{rel}:{node.lineno} calls _store_rows")
+        elif isinstance(node, ast.ImportFrom) and any(alias.name == "_store_rows" for alias in node.names):
+            found.add(f"{rel}:{node.lineno} imports _store_rows")
+    return sorted(found)
+
+
+def _w5b2_pass_only(body) -> bool:
+    return len(body) == 1 and isinstance(body[0], ast.Pass)
+
+
+def w5b2_view_run_storeerror_pass(repo: Path) -> list[str]:
+    """W5-B.2: the migrated-store gate read never degrades into ``except StoreError: pass``."""
+    path = repo / W5B2_VIEW_RUN
+    rel = W5B2_VIEW_RUN
+    if not path.is_file():
+        return []
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8", errors="replace"))):
+        if (isinstance(node, ast.ExceptHandler) and isinstance(node.type, ast.Name)
+                and node.type.id == "StoreError" and _w5b2_pass_only(node.body)):
+            found.add(f"{rel}:{node.lineno} swallows StoreError with pass")
+    return sorted(found)
+
+
+def _w5b2_oserror_valueerror(node) -> bool:
+    """``(OSError, ValueError)`` in either order."""
+    if not isinstance(node, ast.Tuple):
+        return False
+    names = {element.id for element in node.elts if isinstance(element, ast.Name)}
+    return {"OSError", "ValueError"} <= names
+
+
+def w5b2_account_entry_empty_body_swallow(repo: Path) -> list[str]:
+    """W5-B.2: ``_account_entry`` never turns a failed body read into an empty body; the answer fails closed."""
+    path = repo / W5B2_VIEW_RUN
+    rel = W5B2_VIEW_RUN
+    if not path.is_file():
+        return []
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8", errors="replace"))):
+        if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_account_entry"):
+            continue
+        for inner in ast.walk(node):
+            if not isinstance(inner, ast.ExceptHandler) or not _w5b2_oserror_valueerror(inner.type):
+                continue
+            for statement in inner.body:
+                if isinstance(statement, (ast.Assign, ast.AnnAssign)) \
+                        and isinstance(statement.value, ast.Constant) and statement.value.value == "":
+                    found.add(f"{rel}:{inner.lineno} swallows (OSError, ValueError) into an empty body")
+                elif isinstance(statement, ast.Return) and isinstance(statement.value, ast.Constant) \
+                        and statement.value.value == "":
+                    found.add(f"{rel}:{inner.lineno} swallows (OSError, ValueError) into an empty body")
+    return sorted(found)
+
+
+def test_w5b2_boom_sql_only_in_owners_and_earning_migrator(tmp_path):
+    """W5-B.2: raw ``prog_boom_*`` SQL lives in Boom and Room; the migrator's exemption is proven by its own writes,
+    and planted reads in ``oc_view_run.py`` and ``boom_bridge.py`` bite while prose and docstrings do not."""
+    clean = tmp_path / "clean"
+    (clean / "scripts" / "engine" / "prog").mkdir(parents=True)
+    (clean / "scripts" / "engine" / "prog" / "boom.py").write_text(
+        'QUERY = "SELECT * FROM prog_boom_accounts WHERE program_uuid = ?"\n', encoding="utf-8")
+    (clean / "scripts" / "engine" / "room.py").write_text(
+        'QUERY = "SELECT run_id FROM prog_boom_runs WHERE program_uuid = ?"\n', encoding="utf-8")
+    (clean / "scripts" / "oc_view.py").write_text(
+        '"""SELECT * FROM prog_boom_accounts is never executed here; that is Boom\'s read."""\n'
+        'HELP = "Update prog_boom_* through Boom and Room only"\n', encoding="utf-8")
+    (clean / "scripts" / "engine" / "prog" / "boom_migrate.py").write_text(
+        'def migrate(tx):\n'
+        '    _insert(tx, "prog_boom_runs", {"run_id": "r"})\n'
+        '    _insert(tx, "prog_boom_accounts", {"account_key": "a"})\n'
+        '    tx.execute("UPDATE prog_boom_programs SET last_used_at=? WHERE program_uuid=?", (1.0, "p"))\n',
+        encoding="utf-8")
+    assert w5b2_boom_migrator_writes_tables(clean) == []
+    assert w5b2_raw_boom_sql(clean) == []
+
+    planted = tmp_path / "planted"
+    (planted / "scripts").mkdir(parents=True)
+    (planted / "transcription-pane").mkdir()
+    (planted / "scripts" / "oc_view_run.py").write_text(
+        'def _runs(run_id):\n'
+        '    return store.read("SELECT * FROM prog_boom_runs WHERE run_id=?", (run_id,))\n',
+        encoding="utf-8")
+    (planted / "transcription-pane" / "boom_bridge.py").write_text(
+        'QUERY = ("SELECT account_key, is_standing FROM prog_boom_accounts "\n'
+        '         "WHERE program_uuid = ? AND record_id = ?")\n',
+        encoding="utf-8")
+    (planted / "scripts" / "oc_boom_read.py").write_text(
+        'UPDATE_SQL = "UPDATE prog_boom_accounts SET last_used_at=? WHERE program_uuid=?"\n'
+        'DELETE_SQL = "DELETE FROM prog_boom_reclaim WHERE path=?"\n'
+        'INSERT_SQL = "INSERT INTO prog_boom_operations(operation_id) VALUES (?)"\n'
+        'CREATE_SQL = "CREATE INDEX IF NOT EXISTS by_run ON prog_boom_runs(program_uuid)"\n',
+        encoding="utf-8")
+    assert w5b2_raw_boom_sql(planted) == [
+        'scripts/oc_boom_read.py:1 raw prog_boom_ SQL '
+        "'UPDATE prog_boom_accounts SET last_used_at=? WHERE program_uuid=?'",
+        'scripts/oc_boom_read.py:2 raw prog_boom_ SQL '
+        "'DELETE FROM prog_boom_reclaim WHERE path=?'",
+        'scripts/oc_boom_read.py:3 raw prog_boom_ SQL '
+        "'INSERT INTO prog_boom_operations(operation_id) VALUES (?)'",
+        'scripts/oc_boom_read.py:4 raw prog_boom_ SQL '
+        "'CREATE INDEX IF NOT EXISTS by_run ON prog_boom_runs(program_uuid)'",
+        "scripts/oc_view_run.py:2 raw prog_boom_ SQL 'SELECT * FROM prog_boom_runs WHERE run_id=?'",
+        "transcription-pane/boom_bridge.py:1 raw prog_boom_ SQL "
+        "'SELECT account_key, is_standing FROM prog_boom_accounts WHERE program_uuid = ? AND record_id = ?'",
+    ]
+
+    stale = tmp_path / "stale"
+    (stale / "scripts" / "engine" / "prog").mkdir(parents=True)
+    (stale / "scripts" / "engine" / "prog" / "boom_migrate.py").write_text(
+        'def verify(store):\n'
+        '    return store.read("SELECT * FROM prog_boom_accounts")\n',
+        encoding="utf-8")
+    stale_findings = w5b2_boom_migrator_writes_tables(stale)
+    assert len(stale_findings) == 3
+    assert any("no longer writes prog_boom_runs" in finding for finding in stale_findings)
+    assert sorted(stale_findings) == w5b2_raw_boom_sql(stale)
+
+    # The repository: Boom and Room own the SQL, the migrator still earns its exemption, and no reader holds one.
+    assert w5b2_boom_migrator_writes_tables(REPO) == []
+    assert w5b2_raw_boom_sql(REPO) == []
+
+
+def test_w5b2_view_run_no_store_rows_or_storeerror_pass(tmp_path):
+    """W5-B.2: ``oc_view_run`` defines and calls no ``_store_rows`` and never swallows ``StoreError`` with ``pass``;
+    a raising handler stays clean and the planted definition/call/except each bite."""
+    planted = tmp_path / "planted"
+    (planted / "scripts").mkdir(parents=True)
+    (planted / "scripts" / "oc_view_run.py").write_text(
+        "def _store_rows(sql, args=()):\n"
+        "    return []\n"
+        "\n"
+        "\n"
+        "def _entry(key):\n"
+        "    return _store_rows('SELECT 1', (key,))\n"
+        "\n"
+        "\n"
+        "def show_answer(run_id):\n"
+        "    try:\n"
+        "        return run_id\n"
+        "    except StoreError:\n"
+        "        pass\n",
+        encoding="utf-8")
+    assert w5b2_view_run_store_rows(planted) == [
+        "scripts/oc_view_run.py:1 defines _store_rows",
+        "scripts/oc_view_run.py:6 calls _store_rows",
+    ]
+    assert w5b2_view_run_storeerror_pass(planted) == [
+        "scripts/oc_view_run.py:12 swallows StoreError with pass"]
+
+    clean = tmp_path / "clean"
+    (clean / "scripts").mkdir(parents=True)
+    (clean / "scripts" / "oc_view_run.py").write_text(
+        "def show_answer(run_id):\n"
+        "    try:\n"
+        "        return run_id\n"
+        "    except StoreError:\n"
+        "        raise\n",
+        encoding="utf-8")
+    assert w5b2_view_run_store_rows(clean) == []
+    assert w5b2_view_run_storeerror_pass(clean) == []
+
+    # The repository: every Boom read is Room's and the gate read fails closed.
+    assert w5b2_view_run_store_rows(REPO) == []
+    assert w5b2_view_run_storeerror_pass(REPO) == []
+
+
+def test_w5b2_account_entry_never_fabricates_empty_body(tmp_path):
+    """W5-B.2: ``_account_entry`` never swallows ``(OSError, ValueError)`` into an empty body; the same tuple elsewhere
+    and a raising handler stay clean, while the live assignment and a reversed-order tuple both bite."""
+    planted = tmp_path / "planted"
+    (planted / "scripts").mkdir(parents=True)
+    (planted / "scripts" / "oc_view_run.py").write_text(
+        "def _account_entry(cache, row):\n"
+        "    try:\n"
+        "        text = cache.read_body_blob(row['body_path'], row['body_sha256'])\n"
+        "    except (OSError, ValueError):\n"
+        "        text = ''\n"
+        "    return {'text': text}\n"
+        "\n"
+        "\n"
+        "def load_json(path, default=None):\n"
+        "    try:\n"
+        "        return path\n"
+        "    except (OSError, ValueError):\n"
+        "        return default\n",
+        encoding="utf-8")
+    assert w5b2_account_entry_empty_body_swallow(planted) == [
+        "scripts/oc_view_run.py:4 swallows (OSError, ValueError) into an empty body"]
+
+    reversed_order = tmp_path / "reversed"
+    (reversed_order / "scripts").mkdir(parents=True)
+    (reversed_order / "scripts" / "oc_view_run.py").write_text(
+        "def _account_entry(cache, row):\n"
+        "    try:\n"
+        "        text = cache.read_body_blob(row['body_path'], row['body_sha256'])\n"
+        "    except (ValueError, OSError):\n"
+        "        text = ''\n"
+        "    return {'text': text}\n",
+        encoding="utf-8")
+    assert w5b2_account_entry_empty_body_swallow(reversed_order) == [
+        "scripts/oc_view_run.py:4 swallows (OSError, ValueError) into an empty body"]
+
+    clean = tmp_path / "clean"
+    (clean / "scripts").mkdir(parents=True)
+    (clean / "scripts" / "oc_view_run.py").write_text(
+        "def _account_entry(cache, row):\n"
+        "    try:\n"
+        "        text = cache.read_body_blob(row['body_path'], row['body_sha256'])\n"
+        "    except (OSError, ValueError) as error:\n"
+        "        raise BoomError('unverified body') from error\n"
+        "    return {'text': text}\n",
+        encoding="utf-8")
+    assert w5b2_account_entry_empty_body_swallow(clean) == []
+
+    # The repository: a verified body read fails closed, never as an empty account body.
+    assert w5b2_account_entry_empty_body_swallow(REPO) == []

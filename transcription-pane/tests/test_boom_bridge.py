@@ -471,6 +471,316 @@ def test_the_completed_sequence_rechecks_once_when_the_child_lands_mid_lookup(en
     assert code == 200 and payload['runId'] == 'd' * 32 and len(lookups) == 2
 
 
+# ---------------------------------------------------------------------------------------------- the AppRoomHub protocol
+
+class FakeHub:
+    """The exact five-read AppRoomHub surface (W5-B.1), with a real read-only Room behind it and call witnesses."""
+
+    def __init__(self, engine):
+        from engine.room import Room
+        self.room = Room.open(engine.store.path)
+        self.calls, self.lock_held = [], False
+
+    def boom_migrated(self):
+        self.calls.append('boom_migrated')
+        return boom_bridge.Boom.is_migrated(self.room.store)
+
+    def boom_program(self, handle):
+        self.calls.append(('boom_program', handle))
+        return self.room.boom(handle, include_runs=True, body=True), self.room.program(handle, index_only=True)
+
+    def boom_questions(self, handle):
+        self.calls.append(('boom_questions', handle))
+        return self.room.boom(handle, include_questions=True)
+
+    def boom_run(self, run_or_op_id):
+        self.calls.append(('boom_run', run_or_op_id))
+        return self.room.boom_run(run_or_op_id)
+
+    def boom_answer_meta(self, handle, key):
+        """SQLite-only metadata under a fake I/O lock, released before this method returns."""
+        self.calls.append(('boom_answer_meta', handle, key))
+        self.lock_held = True
+        try:
+            with self.room.store.read_snapshot() as snapshot:
+                return boom_bridge.Boom.read_account_meta(snapshot, handle, key)
+        finally:
+            self.lock_held = False
+
+    def close(self):
+        self.room.store.close()
+
+
+@pytest.fixture
+def hub(engine):
+    fake = FakeHub(engine)
+    yield fake
+    fake.close()
+
+
+def stored_question(engine, *, run='2' * 32, question='Which evidence remains available?'):
+    account_key = key(question, tools=True)
+    claim(engine, run, account_key=account_key, is_standing=False, mode='tools', hint=question, record_id=run)
+    publish(engine, run, 'The complete stored question answer.', record_id=run)
+    with engine.store.write('prog') as tx:
+        tx.execute('UPDATE prog_boom_accounts SET last_used_at=? WHERE account_key=?',
+                   (1800000000.0, account_key))
+    return store_question(engine, run=run, question=question)
+
+
+def test_an_injected_hub_serves_every_read_with_zero_direct_room_opens(engine, hub, monkeypatch):
+    claim(engine, '1' * 32, operation_id='operation-hub-1')
+    publish(engine, '1' * 32)
+    record = stored_question(engine)
+    monkeypatch.setattr(boom_bridge.pane_room, 'open_room', lambda *a, **k: pytest.fail(
+        'The hub-injected bridge opened a Room directly.'))
+    work = []
+    b = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A read spawned a child.'),
+                               clock=engine.clock, hub=hub, start=work.append)
+    assert b.answer(body('program'))[0] == 200
+    assert b.answer(body('questions'))[0] == 200
+    assert b.answer(body('operation', operationId='operation-hub-1'))[0] == 200
+    code, payload = b.answer(body('answer', run=record['runId']))
+    assert code == 200 and payload['record']['answer'] == record['answer']
+    assert work == []
+    assert 'boom_migrated' in hub.calls
+    assert ('boom_program', P) in hub.calls and ('boom_questions', P) in hub.calls
+    assert ('boom_run', 'operation-hub-1') in hub.calls
+    assert ('boom_answer_meta', P, record['runId']) in hub.calls
+
+
+def test_answer_meta_comes_back_before_the_off_lock_sha_verification(engine, hub, monkeypatch):
+    record = stored_question(engine)
+    seen = {}
+    real = boom_bridge.Boom.verify_and_load_answer
+
+    def verify(meta, **kwargs):
+        seen['meta'], seen['lock_held'] = meta, hub.lock_held
+        return real(meta, **kwargs)
+    monkeypatch.setattr(boom_bridge.Boom, 'verify_and_load_answer', staticmethod(verify))
+    b = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A read spawned a child.'),
+                               clock=engine.clock, hub=hub, start=lambda work: None)
+    code, payload = b.answer(body('answer', run=record['runId']))
+    assert code == 200 and payload['record']['answer'] == record['answer']
+    assert seen['lock_held'] is False  # the hub's store and I/O lock were released before the disk read
+    meta = seen['meta']
+    for field in ('program_uuid', 'program', 'account_key', 'is_standing', 'key', 'record_id',
+                  'published_run_id', 'effective_record_id', 'last_used_at', 'account_row', 'run_row'):
+        assert field in meta
+
+
+def test_a_verified_standing_answer_returns_its_body_and_cut_off_lock(engine, hub):
+    claim(engine, '1' * 32)
+    publish(engine, '1' * 32, 'The standing account from SQLite.')
+    b = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A read spawned a child.'),
+                               clock=engine.clock, hub=hub, start=lambda work: pytest.fail(
+                                   'A standing answer dispatched a touch.'))
+    code, payload = b.answer(body('answer', run='1' * 32))
+    assert code == 200 and payload['text'] == 'The standing account from SQLite.' and payload['body'] == payload['text']
+    assert payload['is_standing'] == 1 and payload['program_uuid'] == U and 'record' not in payload
+
+
+@pytest.mark.parametrize('raised,status,detail', [
+    (lambda: boom_bridge.BoomNotMigrated('Boom cutover pending.'), 503, 'boom_not_migrated'),
+    (lambda: boom_bridge.BoomAnswerError('boom_answer_not_found', 'No stored answer.'), 404, 'boom_answer_not_found'),
+    (lambda: boom_bridge.BoomAnswerError('ambiguous_boom_answer_key', 'Two accounts match.'), 409,
+     'ambiguous_boom_answer_key'),
+    (lambda: boom_bridge.BoomAnswerError('blob_missing', 'The blob is gone.'), 502, 'blob_missing'),
+    (lambda: boom_bridge.BoomAnswerError('blob_corrupt', 'The blob changed.'), 502, 'blob_corrupt'),
+    (lambda: boom_bridge.BoomAnswerError('question_sha_mismatch', 'The answer changed.'), 502,
+     'question_sha_mismatch'),
+    (lambda: boom_bridge.BoomAnswerError('store_unavailable', 'The store closed.'), 503, 'store_unavailable'),
+])
+def test_typed_answer_failures_keep_their_http_status_and_detail_code(engine, monkeypatch, raised, status, detail):
+    monkeypatch.setattr(boom_bridge.pane_room, 'open_room', lambda *a, **k: pytest.fail(
+        'A broken hub read fell back to Room.'))
+
+    class BrokenHub:
+        def boom_migrated(self):
+            return True
+
+        def boom_answer_meta(self, handle, key):
+            raise raised()
+    b = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A read spawned a child.'),
+                               clock=engine.clock, hub=BrokenHub())
+    with pytest.raises(boom_bridge.BoomError) as caught:
+        b.answer(body('answer', run='2' * 32))
+    assert caught.value.code == status and caught.value.detail_code == detail
+
+
+def test_pending_recognizes_both_migration_codes():
+    for code in ('boom_migration_pending', 'boom_not_migrated'):
+        with pytest.raises(boom_bridge.BoomMigrationPending) as caught:
+            boom_bridge.BoomBridge._pending({'ok': False, 'error': {'code': code, 'message': 'not yet'}})
+        assert caught.value.code == 503 and caught.value.detail_code == code
+
+
+def test_a_missing_hub_read_is_a_typed_503_and_never_a_room_fallback(engine, monkeypatch):
+    monkeypatch.setattr(boom_bridge.pane_room, 'open_room', lambda *a, **k: pytest.fail(
+        'A missing hub method fell back to Room.'))
+
+    class Missing:
+        def boom_migrated(self):
+            return True
+    b = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A read spawned a child.'),
+                               clock=engine.clock, hub=Missing())
+    with pytest.raises(boom_bridge.BoomMigrationPending) as caught:
+        b.answer(body('program'))
+    assert caught.value.code == 503
+
+
+def test_an_unavailable_hub_is_a_typed_503_and_never_a_room_fallback(engine, monkeypatch):
+    class HubUnavailableError(RuntimeError):
+        pass
+    monkeypatch.setattr(boom_bridge, '_hub_unavailable_error', lambda: HubUnavailableError)
+    monkeypatch.setattr(boom_bridge.pane_room, 'open_room', lambda *a, **k: pytest.fail(
+        'An unavailable hub fell back to Room.'))
+
+    class Unavailable:
+        def boom_migrated(self):
+            return True
+
+        def boom_questions(self, handle):
+            raise HubUnavailableError('the hub is closing')
+    b = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A read spawned a child.'),
+                               clock=engine.clock, hub=Unavailable())
+    with pytest.raises(boom_bridge.BoomMigrationPending) as caught:
+        b.answer(body('questions'))
+    assert caught.value.code == 503
+
+
+def test_a_broken_hub_error_propagates_instead_of_falling_back_to_room(engine, monkeypatch):
+    monkeypatch.setattr(boom_bridge.pane_room, 'open_room', lambda *a, **k: pytest.fail(
+        'An unexpected hub error fell back to Room.'))
+
+    class Broken:
+        def boom_migrated(self):
+            return True
+
+        def boom_program(self, handle):
+            raise RuntimeError('hub bug')
+    b = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A read spawned a child.'),
+                               clock=engine.clock, hub=Broken())
+    with pytest.raises(RuntimeError):
+        b.answer(body('program'))
+
+
+def test_the_route_answers_the_typed_answer_failures(pane, engine):
+    class Ambiguous:
+        def boom_migrated(self):
+            return True
+
+        def boom_answer_meta(self, handle, key):
+            raise boom_bridge.BoomAnswerError('ambiguous_boom_answer_key', 'Two accounts match.')
+    pane.boom = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A read spawned a child.'),
+                                       clock=engine.clock, hub=Ambiguous())
+    code, _, payload = request(pane, body('answer', run='2' * 32))
+    assert code == 409 and payload['status'] == 'error' and 'Two accounts match.' in payload['error']
+
+    class Unmigrated:
+        def boom_migrated(self):
+            return True
+
+        def boom_answer_meta(self, handle, key):
+            raise boom_bridge.BoomNotMigrated('The cutover stamp is gone.')
+    pane.boom = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A read spawned a child.'),
+                                       clock=engine.clock, hub=Unmigrated())
+    code, headers, payload = request(pane, body('answer', run='2' * 32))
+    assert code == 503 and headers['Retry-After'] == '5' and payload['code'] == 'boom_not_migrated'
+
+
+def store_silent(message='database is locked'):
+    """Room's non-raising store-failure envelope: ok=True (unknown_coverage), coverage store silent."""
+    return {'ok': True, 'as_of': 1800000000.0, 'coverage': {'store': 'silent'}, 'stale': ['store: ' + message],
+            'data': {'state': 'unknown'}, 'items': None, 'has_more': False, 'next_cursor': None,
+            'error': {'code': 'unknown_coverage', 'message': message}}
+
+
+def test_pending_maps_answer_and_store_coverage_envelopes():
+    with pytest.raises(boom_bridge.BoomError) as typed:
+        boom_bridge.BoomBridge._pending({'ok': False, 'error': {'code': 'question_sha_mismatch', 'message': 'x'}})
+    assert (typed.value.code, typed.value.detail_code) == (502, 'question_sha_mismatch')
+    with pytest.raises(boom_bridge.BoomError) as silent:
+        boom_bridge.BoomBridge._pending(store_silent())
+    assert (silent.value.code, silent.value.detail_code) == (503, 'store_unavailable')
+    assert boom_bridge.BoomBridge._pending(
+        {'ok': True, 'coverage': {'store': 'restore_pending'},
+         'error': {'code': 'unknown_coverage', 'message': 'restoring'}}) is None
+
+
+def test_program_and_questions_fail_closed_on_a_silent_store_envelope(engine):
+    class Silent:
+        def boom_migrated(self):
+            return True
+
+        def boom_program(self, handle):
+            return store_silent(), {'ok': True, 'data': {'name': P}}
+
+        def boom_questions(self, handle):
+            return store_silent()
+    b = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A read spawned a child.'),
+                               clock=engine.clock, hub=Silent(), start=lambda work: None)
+    for item in (body('program'), body('questions')):
+        with pytest.raises(boom_bridge.BoomError) as caught:
+            b.answer(item)
+        assert (caught.value.code, caught.value.detail_code) == (503, 'store_unavailable')
+
+
+def test_program_keeps_a_typed_blob_envelope_instead_of_a_generic_502(engine):
+    class Corrupt:
+        def boom_migrated(self):
+            return True
+
+        def boom_program(self, handle):
+            return ({'ok': False, 'coverage': {'prog': 'ok'},
+                     'error': {'code': 'blob_corrupt', 'message': 'The stored body changed.'}}, {'ok': False})
+    b = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A read spawned a child.'),
+                               clock=engine.clock, hub=Corrupt())
+    with pytest.raises(boom_bridge.BoomError) as caught:
+        b.answer(body('program'))
+    assert (caught.value.code, caught.value.detail_code) == (502, 'blob_corrupt')
+
+
+@pytest.mark.parametrize('envelope', [
+    lambda: store_silent(),
+    lambda: {'ok': False, 'coverage': {'store': 'silent'},
+             'error': {'code': 'store_unavailable', 'message': 'The store closed.'}},
+])
+def test_operation_and_dispatch_fail_closed_on_a_store_error_envelope(engine, envelope):
+    class Unreadable:
+        def boom_migrated(self):
+            return True
+
+        def boom_run(self, run_or_op_id):
+            return envelope()
+    work = []
+    b = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A store error started a child.'),
+                               clock=engine.clock, hub=Unreadable(), start=work.append)
+    for item in (body('operation', operationId='operation-unreadable'),
+                 body('rebuild', operationId='operation-unreadable')):
+        with pytest.raises(boom_bridge.BoomError) as caught:
+            b.answer(item)
+        assert (caught.value.code, caught.value.detail_code) == (503, 'store_unavailable')
+    assert work == []
+
+
+def test_only_a_real_not_found_continues_operation_and_dispatch(engine):
+    class Missing:
+        def boom_migrated(self):
+            return True
+
+        def boom_run(self, run_or_op_id):
+            return {'ok': False, 'coverage': {'prog': 'ok'},
+                    'error': {'code': 'not_found', 'message': 'no boom run'}}
+    work = []
+    b = boom_bridge.BoomBridge(runner=lambda *a, **k: pytest.fail('A dispatch runs its child through start().'),
+                               clock=engine.clock, hub=Missing(), start=work.append)
+    with pytest.raises(boom_bridge.BoomError) as missing:
+        b.answer(body('operation', operationId='operation-genuine-miss'))
+    assert missing.value.code == 404
+    assert b.answer(body('rebuild', operationId='operation-genuine-miss'))[0] == 202 and len(work) == 1
+
+
 # ---------------------------------------------------------------------------------------------- deliberate builds
 
 def test_rebuild_runs_one_child_and_a_restarted_bridge_reads_the_operation(engine):
