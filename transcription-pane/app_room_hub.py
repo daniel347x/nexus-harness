@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import InitVar, asdict, dataclass, field, fields
 import hashlib
 import json
 import logging
@@ -28,12 +28,26 @@ HUB_EVENT_KINDS = SESSION_EVENT_KINDS + PROGRAM_CARD_EVENT_KINDS + MARK_EVENT_KI
 _LOG = logging.getLogger(__name__)
 
 
-def freeze(value):
-    """Copy every mutable container before publishing it."""
+# @beacon[
+#   id=opc-pane@freeze,
+#   slice_labels=opc-pane,opc-programs,opc-room-api,
+#   kind=ast,
+#   comment=Detach new snapshot containers while reusing identity-matched immutable subtrees from the previous owned publication; never trust an arbitrary mapping proxy as an owned frozen value.,
+# ]
+def freeze(value, previous=None):
+    """Copy new containers; ``previous`` is a subtree of an already frozen publication.
+
+    Only object identity permits reuse. A caller's mapping proxy can still wrap a
+    mutable dictionary, so its type alone is never proof that it can be shared.
+    """
+    if value is previous:
+        return value
     if isinstance(value, Mapping):
-        return MappingProxyType({k: freeze(v) for k, v in value.items()})
+        prior = previous if isinstance(previous, Mapping) else {}
+        return MappingProxyType({k: freeze(v, prior.get(k)) for k, v in value.items()})
     if isinstance(value, (tuple, list)):
-        return tuple(freeze(v) for v in value)
+        prior = previous if isinstance(previous, tuple) else ()
+        return tuple(freeze(v, prior[i] if i < len(prior) else None) for i, v in enumerate(value))
     if isinstance(value, (set, frozenset)):
         return frozenset(freeze(v) for v in value)
     return value
@@ -81,10 +95,12 @@ class HubSnapshot:
     seal_queue: Mapping = field(default_factory=dict)
     placements: Mapping = field(default_factory=dict)
     program_names: Mapping = field(default_factory=dict)
+    previous: InitVar[HubSnapshot | None] = None
 
-    def __post_init__(self):
+    def __post_init__(self, previous):
         for f in fields(self):
-            object.__setattr__(self, f.name, freeze(getattr(self, f.name)))
+            prior = getattr(previous, f.name) if previous is not None else None
+            object.__setattr__(self, f.name, freeze(getattr(self, f.name), prior))
 
 
 class HubUnavailableError(RuntimeError):
@@ -120,7 +136,7 @@ def _core(handle):
 #   id=opc-pane@AppRoomHub,
 #   slice_labels=opc-pane,opc-programs,opc-room-api,opc-marks,
 #   kind=ast,
-#   comment=The sole Manager App engine reader: one daemon and non-reentrant I/O lock; one short shared Store per lap, fail-closed paged cold reads, per-entity event patches, immutable RAM snapshots, demand-driven health and closed named reads with read-your-own-write receipts and zero idle engine FDs. Boom metadata uses one shared snapshot and the indexed reader; body/cut/question verification runs after the reader and I/O lock close.,
+#   comment=The sole Manager App engine reader: one daemon and non-reentrant I/O lock; one short shared Store per lap, fail-closed paged cold reads, per-entity event patches and immutable RAM publications that reuse unchanged owned subtrees instead of recursively copying the inventory each lap. Demand-driven health, closed named reads, read-your-own-write receipts and zero idle engine FDs remain; Boom blob verification runs after the reader and I/O lock close.,
 # ]
 class AppRoomHub:
     """Own the App's SQLite read boundary, never its mutators or host IPC."""
@@ -349,8 +365,9 @@ class AppRoomHub:
         return shot, raw
 
     def _incremental(self, store, room, marks, old, events, cursor):
-        sessions, programs = dict(old.sessions_by_id), dict(old.programs_by_handle)
-        engine_rows = dict(old.engine_rows_by_id)
+        """Patch changed rows and share unchanged frozen bodies with the prior publication."""
+        sessions, programs = old.sessions_by_id, old.programs_by_handle
+        engine_rows = old.engine_rows_by_id
         raw = tuple(dict(part) for part in self._raw_marks)
         dirty, changed, forgotten = set(), set(), set()
         # Existing standing-role binds do not all emit tenure.changed. Keep the
@@ -385,6 +402,7 @@ class AppRoomHub:
             extra = _answer(room.session_evidence(coverage_ids))["data"]
             evidence = {**evidence, "rows": {**evidence["rows"], **extra["rows"]}}
         if changed:
+            sessions, engine_rows = dict(sessions), dict(engine_rows)
             rows = room.sessions_by_id(sorted(changed))
             if not isinstance(rows, dict) or rows.get("ok") is False:
                 raise HubUnavailableError("Room sessions_by_id could not answer")
@@ -399,6 +417,7 @@ class AppRoomHub:
             else:
                 engine_rows.pop(sid, None)
         if dirty:
+            programs = dict(programs)
             rows = self._drain(room, "programs", handles=sorted(dirty), include_sealed=True)
             found = {r["program"]: r for r in rows}
             for handle in dirty:
@@ -417,8 +436,12 @@ class AppRoomHub:
         prog_migrated = old.prog_migrated or ProgRecords.is_migrated(store)
         if prog_migrated and not old.prog_migrated:
             return self._cold(store, room, marks, old.witness, cursor)
-        pauses, names, places = self._derived(programs, sessions)
+        if dirty or changed:
+            pauses, names, places = self._derived(programs, sessions)
+        else:
+            pauses, names, places = old.pauses_by_program, old.program_names, old.placements
         shot = HubSnapshot(
+            previous=old,
             status="ready", reasons=(), cursor=cursor, witness=old.witness, as_of=self.clock(),
             sessions_by_id=sessions, programs_by_handle=programs,
             engine_rows_by_id=engine_rows, engine_writer=evidence["writer"],

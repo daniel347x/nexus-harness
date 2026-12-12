@@ -29,10 +29,13 @@ def freeze_work(monkeypatch, *, ceiling=None):
     """Count actual owner recursion, not elapsed time on a shared test machine."""
     original = module.freeze
     calls = []
+    tripped = False
 
     def counted(value, *args, **kwargs):
+        nonlocal tripped
         calls.append(type(value).__name__)
-        if ceiling is not None and len(calls) > ceiling:
+        if ceiling is not None and len(calls) > ceiling and not tripped:
+            tripped = True
             raise AssertionError("An unchanged snapshot exceeded its recursive work budget.")
         return original(value, *args, **kwargs)
 
@@ -69,6 +72,7 @@ def test_idle_publication_reuses_owned_graphs_without_recursive_row_work(real_hu
         assert getattr(second, name) is getattr(first, name), name
     assert second.cursor == first.cursor
     assert not real_hub._in_hub_io.active
+    assert "previous" not in vars(second)
 
 
 def test_changed_row_copies_new_inputs_and_keeps_the_unchanged_frozen_body(fake, monkeypatch):
