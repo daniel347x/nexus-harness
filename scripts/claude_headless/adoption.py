@@ -114,38 +114,11 @@ def restored_state(record, closing):
 #   id=opc@invocation_facts,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=Reads this generation's Workflowy decisions and only older exact decisions explicitly redelivered here via decode_permission(view='decision') without raw hydration; keeps scoped committed outcomes so warm adoption preserves cached associations across v1 and compact v2 rows without restoring unrelated old calls.,
+#   comment=Read only active-generation Workflowy associations and committed outcomes from workflowy_invocations for warm adoption; no permissions table, cross-generation import or event-history scan.,
 # ]
 def invocation_facts(store, sid, generation):
-    """Warm adoption includes exact cached decisions named by this generation's duplicate events, not old calls."""
-    from .store import decode_permission
-    rows = [decode_permission(json.loads(row[0]), view='decision') for row in store.db.execute(
-        'SELECT body FROM permissions WHERE sid=? AND generation=?', (sid, generation))]
-    decisions = {(row.get('decision_generation', generation), row['request_id']) for row in rows}
-    for event in store.db.execute("SELECT detail FROM events WHERE sid=? AND generation=? "
-                                 "AND kind='permission_duplicate' ORDER BY seq", (sid, generation)):
-        rid = json.loads(event[0]).get('request_id')
-        body = store.permission(sid, generation, rid, view='decision')
-        if body and body.get('workflowy_invocation'):
-            identity = (body.get('decision_generation', generation), rid)
-            if identity not in decisions:
-                rows.append(body)
-                decisions.add(identity)
-    rows = sorted((row for row in rows if row.get('workflowy_invocation')),
-                  key=lambda row: store.parse_cursor(row['request_cursor']))
-    if not rows:
-        return [], []
-    outcomes = {row[0]: json.loads(row[1]) for row in store.db.execute(
-        "SELECT seq,detail FROM events WHERE sid=? AND generation=? AND kind='workflowy_invocation_outcome' ORDER BY seq",
-        (sid, generation))}
-    imported = {(row.get('decision_generation', generation), row['workflowy_invocation']['invocation_id'])
-                for row in rows if row.get('decision_generation', generation) != generation}
-    for original_generation, key in imported:
-        for row in store.db.execute("SELECT seq,detail FROM events WHERE sid=? AND generation=? "
-                "AND kind='workflowy_invocation_outcome' AND json_extract(detail, '$.invocation_id')=? ORDER BY seq",
-                (sid, original_generation, key)):
-            outcomes[row[0]] = json.loads(row[1])
-    return rows, [outcomes[seq] for seq in sorted(outcomes)]
+    """The generation's control facts, never unrelated historical calls."""
+    return store.workflowy_invocation_facts(sid, generation)
 
 
 def workflowy_bearer(record):
@@ -210,7 +183,7 @@ def resolve_unwritten(store, sid, generation, *, exiting=()):
 #   id=opc@build,
 #   slice_labels=opc-claude-host-sessions,opc-claude-restart,
 #   kind=ast,
-#   comment=Rebuild the exact channels generation without replay and retain a valid same-boot settled span. Only journaled stdin_closed sets input_ended; admitted engine closes survive before EOF for post-serve continuation, while unwritten legacy authorizations restore readiness.,
+#   comment=Rebuild the exact channel generation and valid same-boot settled span without replay or inline row requeue; restore active Workflowy associations from their control table, use singular escalations and retain exact journaled-input-close and engine-close continuation rules.,
 # ]
 def build(host, record, alive):
     """Rebuild the one NativeSession on channels.attach: what the record holds stays, every other in-memory field
@@ -224,7 +197,6 @@ def build(host, record, alive):
     Only journaled ``stdin_closed`` proves input ended. An admitted engine close survives before that journal and
     resumes once the host serves; an unwritten legacy authorization restores readiness and is never reissued."""
     from .host import NativeSession
-    from .rows import SqliteRows
     store, sid, generation = host.store, record['native_uuid'], record['generation']
     process = channels.attach(record['pid'] if alive else None, run_dir=store.path(sid, generation, 'stdout').parent,
         proof=record['process_witness'], stdout_offset=channels.stream_end(store, sid, generation, 'stdout'),
@@ -282,12 +254,11 @@ def build(host, record, alive):
                 if action['status'] == 'claimed':
                     host.settle_recovery(record, action)
             for iid in list(record.get('pending_escalations') or []):
-                if (store.get('incidents', sid, iid) or {}).get('category') in UNADOPTED_INCIDENTS:
+                if (store.incident(sid, iid) or {}).get('category') in UNADOPTED_INCIDENTS:
                     host.supervisor.resolve_incident(sid, iid, 'a later host took this generation over')
             session.event('generation_adopted', {'pid': record.get('pid'), 'alive': alive,
                 'stdout_offset': process.stdout.offset, 'stderr_offset': process.stderr.offset,
                 'pending_native_requests': sorted(pending), 'pending_control_requests': controls})
-            SqliteRows.requeue(store, sid)
     except BaseException:
         host.sessions.pop(sid, None)
         process.close_readers()

@@ -3103,7 +3103,7 @@ async function adoptLaunchedManager() {
         newManagerStatus(launch.name+' did not appear in the session list; check: bash scripts/claude_host.sh call list', true); }
       return;
     }
-    if (row.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited','setup failed'].includes(row.state)) {
+    if (row.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited','setup_failed','setup failed'].includes(row.state)) {
       if (launch.opening) openingNotSent(launch.opening, launch.name+' did not start ('+String(row.state)+')');
       state.claudeLaunch = null; saveLaunch(null);
       return newManagerStatus(launch.name+' did not start ('+String(row.state)+'). The host’s incidents for it say why; your draft and target are unchanged.', true);

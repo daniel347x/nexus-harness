@@ -13,17 +13,17 @@ import sys
 import time
 import uuid
 
-from . import agy_reads
+from . import agy_reads, host_enums
 from .agy_reads import ORDER_BATCH
 from .errors import EVENT_NOT_RETAINED, RAW_UNAVAILABLE, coded, error_code
 from .lexical import parse_record
 from .wire import member_raw
 
 
-FORGET_TABLES = ('events', 'receipts', 'permissions', 'controls', 'incidents', 'recoveries', 'results',
-                 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets',
+FORGET_TABLES = ('events', 'receipts', 'controls', 'escalations', 'workflowy_invocations', 'recoveries', 'results',
+                 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents',
                  'stream_ends', 'task_inputs', 'working_store')
-JUNK_TABLES = ('row_sets', 'rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
+JUNK_TABLES = ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
 LEGACY_CHILD_TABLES = ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents')
 # An agy- forget's rows (P4 rev 2.7 §6.1 N1.2), by host_uuid: every agy_records row but the execution row (the
 # tombstone stays), and every agy_events row. The Claude forget's FORGET_TABLES never name them.
@@ -42,7 +42,7 @@ OBSERVATION_OWNER = "(CASE WHEN json_valid(body) THEN json_extract(body,'$.owner
 INVENTORY_DUPLICATES_FLOOR = {'41da7651e0a0464890ff145693434c94': 107408740}
 INVENTORY_DUPLICATES_RANGE = 250  # events rows one downward range reads (one range per maintenance tick)
 INVENTORY_DUPLICATES_SEEN = 'inventory_duplicates_seen'  # the walk's side table; dropped when the walk ends
-RECOVERY_KEEP_SECONDS = 30 * 86400  # N2 piece 3: a finished observer_recoveries row goes 30 days after it finished
+RECOVERY_KEEP_SECONDS = 7 * 86400  # finished observer reports expire seven days after their last write
 HOST_WAL_LIMIT = 64 * 1024 * 1024  # host.sqlite3's PRAGMA journal_size_limit (Desk-344)
 
 
@@ -79,70 +79,6 @@ def _walk_lexical_path(text, root, path):
         else:
             raise ValueError('invalid request_ref path component')
     return text[node.start:node.end]
-
-
-def encode_permission(body, *, request_ref):
-    """Pure v2 permission encoder: validates request_ref SHA-256, strips duplicated lexical copies, keeps all other fields."""
-    if not isinstance(body, dict):
-        raise ValueError('permission body must be a dict')
-    ref = _validate_request_ref(request_ref)
-    raw = body.get('request_raw')
-    if not isinstance(raw, str):
-        raise ValueError('encode_permission requires exact request_raw string to validate request_ref')
-    actual_sha = hashlib.sha256(raw.encode('utf-8')).hexdigest()
-    if actual_sha != ref['sha256']:
-        raise ValueError('request_ref.sha256 does not match supplied request_raw')
-    receipt = {k: copy.deepcopy(v) for k, v in body.items()
-               if k not in ('request_raw', 'input_raw', 'updated_input_raw', 'workflowy_invocation')}
-    wf = body.get('workflowy_invocation')
-    association = None
-    if isinstance(wf, dict):
-        sig = list(wf.get('signature') or ())
-        if len(sig) < 2:
-            raise ValueError('workflowy_invocation.signature must carry [agent_id, tool_name, input_raw]')
-        assoc_input = wf['input_raw'] if 'input_raw' in wf else (sig[2] if len(sig) >= 3 else None)
-        facts = {k: copy.deepcopy(v) for k, v in wf.items() if k not in ('signature', 'input_raw')}
-        association = {'facts': facts, 'signature_prefix': copy.deepcopy(sig[:2]), 'input_raw': assoc_input}
-    return {'storage_version': 2, 'receipt': receipt, 'request_ref': ref, 'association': association}
-
-
-def decode_permission(stored, *, view='decision', request_raw=None):
-    """Pure v1/v2 permission decoder. view='decision' never reads raw files; view='receipt' hydrates lexical fields."""
-    if not isinstance(stored, dict):
-        raise ValueError('stored permission must be a dict')
-    if view not in ('decision', 'receipt'):
-        raise ValueError('permission view must be decision or receipt')
-    if stored.get('storage_version') != 2:
-        out = copy.deepcopy(stored)
-        if view == 'decision' and 'request_hash' not in out and isinstance(out.get('request_raw'), str):
-            out['request_hash'] = hashlib.sha256(out['request_raw'].encode('utf-8')).hexdigest()
-        return out
-    ref = stored['request_ref']
-    out = copy.deepcopy(stored['receipt'])
-    out['request_hash'] = ref['sha256']
-    out['request_ref'] = copy.deepcopy(ref)
-    assoc = stored.get('association')
-    wf = None
-    if isinstance(assoc, dict):
-        wf = copy.deepcopy(assoc['facts'])
-        wf['input_raw'] = assoc['input_raw']
-        wf['signature'] = [*copy.deepcopy(assoc['signature_prefix']), assoc['input_raw']]
-        out['workflowy_invocation'] = wf
-    if view == 'decision':
-        return out
-    if not isinstance(request_raw, str):
-        raise ValueError('view=receipt on v2 permission requires verified request_raw')
-    if hashlib.sha256(request_raw.encode('utf-8')).hexdigest() != ref['sha256']:
-        raise ValueError('supplied request_raw does not match stored request_ref.sha256')
-    out['request_raw'] = request_raw
-    if 'input_present' in out:
-        out['input_raw'] = member_raw(request_raw, 'input') if out.get('input_present') else None
-    if wf is not None:
-        if out.get('behavior') == 'allow':
-            out['updated_input_raw'] = member_raw(out['response_raw'], 'response', 'response', 'updatedInput')
-        else:
-            out['updated_input_raw'] = None
-    return out
 
 
 def _strip_incident_request_raw(detail):
@@ -511,104 +447,10 @@ def private_file(path, data):
 
 
 # @beacon[
-#   id=opc@RowSetCounters,
-#   slice_labels=opc-rows,
-#   kind=ast,
-#   comment=Committed in-memory row-set metadata and exact event debt: one initial pending-range recount, then only changed sets and newly appended or projected index ranges; Store.batch publishes after commit and discards rollback touches, including bounded forget deletions.,
-# ]
-class RowSetCounters:
-    """Small committed projections, never row-set bodies or history work on a health read.
-
-    Each entry is (status, built_through, pending event count, event head). Global seqs
-    bound index ranges; their difference is never used as an event count. Only the
-    initial load (or a newly created set) counts its whole unprojected suffix.
-    """
-    def __init__(self, store):
-        self.store = store
-        self.states, self.built_through, self.unreadable = {}, {}, {}
-        self.remaining_sessions = self.behind_sets = self.behind_events = 0
-        for sid, body in store.db.execute("SELECT sid, body FROM row_sets WHERE sid!=''").fetchall():
-            try:
-                state = json.loads(body)
-                status, built = state['status'], state['built_through']
-                if type(built) is not int:
-                    raise TypeError('row-set watermark is not an integer')
-            except (ValueError, TypeError, KeyError, RecursionError):
-                state = self.isolate(sid)
-                if state is None:
-                    continue
-                status, built = state['status'], state['built_through']
-            head = self.head(sid)
-            self.replace(sid, (status, built, self.count(sid, built), head))
-
-    def isolate(self, sid):
-        """A set whose metadata this load cannot read, damaged since the requeue last ran (the open-time requeue runs
-        only when sets can be behind, [ap:BQKQDF] 87(6)): ``SqliteRows.requeue`` for that set alone makes it the
-        persisted unreadable fact the requeue makes of unusable metadata, never a failed open (line E, slice 8)."""
-        from .rows import SqliteRows
-        with self.store.batch():
-            SqliteRows.requeue(self.store, sid)
-        row = self.store.db.execute('SELECT body FROM row_sets WHERE sid=?', (sid,)).fetchone()
-        return json.loads(row[0]) if row else None
-
-    def head(self, sid):
-        return self.store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid,)).fetchone()[0]
-
-    def count(self, sid, after, through=None):
-        sql, args = 'SELECT COUNT(*) FROM events WHERE sid=? AND seq>?', (sid, after)
-        if through is not None:
-            sql, args = sql + ' AND seq<=?', (*args, through)
-        return self.store.db.execute(sql, args).fetchone()[0]
-
-    def replace(self, sid, entry):
-        previous = self.states.pop(sid, None)
-        for value, sign in ((previous, -1), (entry, 1)):
-            if value is not None:
-                status, _, pending, _ = value
-                behind = status in ('queued', 'running')
-                self.remaining_sessions += sign * (status != 'complete')
-                self.behind_sets += sign * behind
-                self.behind_events += sign * pending * behind
-        execution = 'cc-' + sid
-        self.built_through.pop(execution, None)
-        self.unreadable.pop(execution, None)
-        if entry is not None:
-            self.states[sid] = entry
-            self.built_through[execution] = entry[1]
-            if entry[0] == 'unreadable':
-                self.unreadable[execution] = None
-
-    def update(self, sids, deleted):
-        """Read each touched set's final SQL state, so projection SAVEPOINT rollbacks count too."""
-        for sid in sids:
-            row = self.store.db.execute('SELECT body FROM row_sets WHERE sid=?', (sid,)).fetchone()
-            if row is None:
-                self.replace(sid, None)
-                continue
-            state = json.loads(row[0])
-            built, previous = state['built_through'], self.states.get(sid)
-            head = self.head(sid)
-            if previous is None:
-                pending = self.count(sid, built)
-            else:
-                _, old_built, pending, old_head = previous
-                # A native read adds only its new range. A backfill page consumes only
-                # its bounded prefix, never COUNTs the still-large suffix every page.
-                if head > max(old_head, old_built):
-                    pending += self.count(sid, max(old_head, old_built), head)
-                pending -= deleted.get(sid, 0)
-                if built > old_built:
-                    pending -= self.count(sid, old_built, built)
-                elif built < old_built:
-                    pending += self.count(sid, built, old_built)
-            self.replace(sid, (state['status'], built, pending, head))
-
-
-# @beacon[
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Own host.sqlite3 in WAL mode (incremental auto_vacuum on fresh DBs; journal_size_limit 64 MiB, so a restarted log truncates a grown WAL file) with inline FULL durability or installed group-sync hooks: Claude operating journals, canonical v2 permissions/incidents (v1 readable until forget), non-retreating event_head, per-session working_store retirement/revisions and raw-backed row structure, plus separate Neon agy_* records and versions on the same commit funnel without logical retirement. Catalog and agenda attach derived hooks; raw generation files stay separate from database rows.,
+#   comment=Own the shared WAL store with direct dead-table drops, atomic open-escalation transfer and compact exact receipts; retain v1 event and Neon bodies, bounded maintenance, group-sync directory obligations and write-on-change per-frame Neon versions without a dead-table v2 migration.,
 # ]
 class Store:
     # Line R2's five seams as class defaults ([ap:BQKQDF] 111): a Store built without __init__ (R1's projector
@@ -616,6 +458,7 @@ class Store:
     commit_seq = 0
     sync_hook = None
     raw_hook = None
+    created_hook = None
     group_files = None
     defer = 0
     record_filter = None
@@ -623,7 +466,7 @@ class Store:
     # rows mode an open could know (slice 8): a Store built without __init__ keeps today's inline row work.
     inventory = None
     keep_record = None
-    rows_open_mode = 'inline'
+    rows_open_mode = 'file'
     journal_hook = None
     journal_commit_hook = None
     observations_indexed = False  # N2: set by observations_owner_index at open; a stand-in store offers no owner deletes
@@ -643,18 +486,29 @@ class Store:
         self.db.execute(f'PRAGMA journal_size_limit={HOST_WAL_LIMIT}')
         self.db.execute('PRAGMA synchronous=FULL')
         indexed =self.db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='events_by_session'").fetchone()
+        startup_index = self.db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='agy_records_by_startup'").fetchone()
+        if startup_index is not None and 'setup_failed' not in startup_index[0]:
+            self.db.execute('DROP INDEX agy_records_by_startup')
         started = time.monotonic()
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS sessions(sid TEXT PRIMARY KEY, record TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS receipts(sid TEXT, mid TEXT, body TEXT NOT NULL,
           PRIMARY KEY(sid,mid));
-        CREATE TABLE IF NOT EXISTS permissions(sid TEXT, generation INTEGER, rid TEXT,
-          body TEXT NOT NULL, PRIMARY KEY(sid,generation,rid));
         CREATE TABLE IF NOT EXISTS controls(sid TEXT, rid TEXT, body TEXT NOT NULL,
           PRIMARY KEY(sid,rid));
-        CREATE TABLE IF NOT EXISTS incidents(sid TEXT, rid TEXT, body TEXT NOT NULL,
-          PRIMARY KEY(sid,rid));
+        CREATE TABLE IF NOT EXISTS escalations(
+          id TEXT PRIMARY KEY, sid TEXT NOT NULL, kind TEXT NOT NULL,
+          status TEXT NOT NULL CHECK(status IN ('open','resolved')),
+          detail_json TEXT NOT NULL CHECK(json_valid(detail_json)),
+          created_at REAL NOT NULL, resolved_at REAL);
+        CREATE INDEX IF NOT EXISTS escalations_by_session ON escalations(sid,status);
+        CREATE TABLE IF NOT EXISTS workflowy_invocations(
+          sid TEXT NOT NULL, generation INTEGER NOT NULL, invocation_id TEXT NOT NULL,
+          request_id TEXT, signature TEXT, input_raw TEXT,
+          outcomes_json TEXT NOT NULL CHECK(json_valid(outcomes_json)),
+          PRIMARY KEY(sid,generation,invocation_id));
         CREATE TABLE IF NOT EXISTS recoveries(sid TEXT, rid TEXT, body TEXT NOT NULL,
           PRIMARY KEY(sid,rid));
         CREATE TABLE IF NOT EXISTS quota_checks(sid TEXT, rid TEXT, body TEXT NOT NULL,
@@ -699,7 +553,6 @@ class Store:
         CREATE TABLE IF NOT EXISTS row_diagnostics(sid TEXT, scope TEXT, n INTEGER, body TEXT NOT NULL,
           PRIMARY KEY(sid, scope, n));
         CREATE TABLE IF NOT EXISTS row_incidents(sid TEXT, n INTEGER, body TEXT NOT NULL, PRIMARY KEY(sid, n));
-        CREATE TABLE IF NOT EXISTS row_sets(sid TEXT PRIMARY KEY, body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS working_store(sid TEXT PRIMARY KEY, body TEXT NOT NULL);
         -- Antigravity uses this same connection and commit funnel, never Claude's
         -- sessions, Catalog hooks, rows, account walks or effects receipts.
@@ -716,7 +569,7 @@ class Store:
           AND json_extract(body,'$.forgotten') IS NULL
           AND (
             COALESCE(json_extract(body,'$.owner'),'') != 'gone'
-            OR COALESCE(json_extract(body,'$.state'),'') IN ('closing','setup failed')
+            OR COALESCE(json_extract(body,'$.state'),'') IN ('closing','setup_failed','setup failed')
             OR COALESCE(json_extract(body,'$.close.state'),'') = 'closing'
             OR COALESCE(json_extract(body,'$.close_pending'),'') != ''
             OR (json_type(body,'$.start_failure') = 'object'
@@ -776,10 +629,12 @@ class Store:
         self.record_hook = None
         self.commit_hook = None
         self.agy_card_hook = None  # Part 1 §5.7: agy_card_hook(host_uuid) after a changed agy_put; wakes the card publisher
+        self.agy_wakes = set()  # published only after the outer transaction, including observer apply_frame
         # Part 1 §6 R3, the kept order's rebuilds: the builds under way (in memory: a crash loses them, and the sweep
         # deletes their epochs), the epochs owed a batched delete, and the newest steps' accounts (kind, rows, ms, epoch).
         self.order_builds, self.order_strays, self.order_scanned = {}, deque(), False
         self.order_steps = deque(maxlen=64)
+        self.control_ttl_after = {}
         # Line E's seam (slice 9, contract rev 1 §9; None until the agenda attaches): journal_hook(table, sid, key, body,
         # rowid) runs inside a non-session row's own transaction, right after its write in put, the one write point of
         # the journal tables the agenda derives from. It never raises. journal_commit_hook(committed), the agenda's own
@@ -794,6 +649,7 @@ class Store:
         self.commit_seq = 0
         self.sync_hook = None
         self.raw_hook = None
+        self.created_hook = None
         # Part 1 R5: the Syncer while it runs group sync (its private_dir and private_file, the group variants), so the
         # files Neon retains are made with no sync on the core's thread and synced by the next log round; None inline.
         self.group_files = None
@@ -815,24 +671,171 @@ class Store:
         # (the host's, once the Catalog serves), and then nothing in production fills it again.
         self.inventory = None
         self.unreadable_sessions = {}  # in-memory inventory only; exact lookups never substitute a record
+        self.phase1_control_schema()
         self.older_writer = False  # set by migrate_rows when it distrusts the stream-end cache: startup walks every record
         self.rows_open_mode = self.open_rows_mode()  # this start's rows mode, as far as an open can know it (line E)
         migrate_at = time.monotonic()
         self.migrate(indexing)
         migrate_ms = (time.monotonic() - migrate_at) * 1000
-        if self.rows_open_mode != 'file':
-            self.row_counters()  # inline: one committed metadata/pending-range recount after startup requeue
         # File mode (line R1, R1.10's first request): the legacy row tables are frozen and the Projector reports the
         # rows, so the store keeps no row counters and tracks no row touches.
         self.startup_timings = {'store_open_ms': round((time.monotonic() - opened_at) * 1000 - migrate_ms, 3),
                                 'migrate_ms': round(migrate_ms, 3)}
 
-    def row_counters(self):
-        """The committed row-health projection, filled at an inline open or after a failed cache update (file mode
-        fills none: ``Host.rows_health`` reads the Projector's report)."""
-        if self._rows_counters is None:
-            self._rows_counters = RowSetCounters(self)
-        return self._rows_counters
+    # @beacon[
+    #   id=opc@Store.phase1_control_schema,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=One explicit Store.batch transaction transfers only pending escalation bodies before dropping dead tables and recreates legacy receipts with exact text compaction, event-backed queued sequences and a non-retreating receipt counter; never promotes or rewrites event, Neon or conversation rows.,
+    # ]
+    def phase1_control_schema(self):
+        """Keep live control facts atomically; dead tables are dropped rather than migrated."""
+        tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        receipt_columns = {r[1] for r in self.db.execute('PRAGMA table_info(receipts)')}
+        with self.batch():
+            # DDL is transactional only after an explicit BEGIN (batch otherwise begins on first DML).
+            self.db.execute('BEGIN')
+            if 'incidents' in tables:
+                for sid, raw in self.db.execute(
+                        "SELECT sid, record FROM sessions WHERE json_valid(record) "
+                        "AND json_array_length(record,'$.pending_escalations')>0"):
+                    record = json.loads(raw)
+                    for rid in record.get('pending_escalations') or ():
+                        row = self.db.execute('SELECT body FROM incidents WHERE sid=? AND rid=?',
+                                              (sid, rid)).fetchone()
+                        if row is not None:
+                            body = decode_incident(json.loads(row[0]), view='current')
+                            self.db.execute(
+                                'INSERT INTO escalations VALUES (?,?,?,?,?,?,?)',
+                                (rid, sid, body['category'], 'open', json.dumps(body, ensure_ascii=False),
+                                 float(body['time']), None))
+            for table in ('incidents', 'permissions', 'watch_coverage', 'watch_notices', 'row_sets'):
+                self.db.execute(f'DROP TABLE IF EXISTS {table}')
+            self.db.execute("DELETE FROM meta WHERE key='stream_ends_through'")
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('rows_projection','file')")
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('rows_projection_running','file')")
+            if not {'body_sha256', 'queued', 'accepted_seq', 'created_at'} <= receipt_columns:
+                self.db.execute('''CREATE TABLE receipts_new(
+                    sid TEXT NOT NULL, mid TEXT NOT NULL, body TEXT NOT NULL, body_sha256 TEXT NOT NULL,
+                    queued INTEGER NOT NULL DEFAULT 0 CHECK(queued IN (0,1)), accepted_seq INTEGER,
+                    created_at REAL NOT NULL, PRIMARY KEY(sid,mid))''')
+                now, highest = time.time(), 0
+                for sid, mid, raw in self.db.execute('SELECT sid, mid, body FROM receipts'):
+                    body = json.loads(raw)
+                    seq = None
+                    cursor = body.get('intent_cursor')
+                    if isinstance(cursor, str) and cursor.rsplit(':', 1)[-1].isdigit():
+                        seq = int(cursor.rsplit(':', 1)[-1])
+                    if seq is None and 'events' in tables:
+                        row = self.db.execute(
+                            "SELECT seq FROM events WHERE sid=? AND kind='stdin_intent' "
+                            "AND json_extract(detail,'$.intent_kind')='user' "
+                            "AND json_extract(detail,'$.message_uuid')=? ORDER BY seq LIMIT 1", (sid, mid)).fetchone()
+                        seq = row[0] if row is not None else None
+                    queued = int(seq is not None)
+                    highest = max(highest, seq or 0)
+                    packed, sha = self._receipt_storage(body)
+                    self.db.execute('INSERT INTO receipts_new VALUES (?,?,?,?,?,?,?)',
+                                    (sid, mid, packed, sha, queued, seq,
+                                     float(body.get('accepted_at') or body.get('time') or now)))
+                max_events = self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0]
+                previous = self.db.execute("SELECT value FROM meta WHERE key='receipt_seq'").fetchone()
+                highest = max(highest, int(max_events or 0), int(previous[0]) if previous else 0)
+                self.db.execute('DROP TABLE receipts')
+                self.db.execute('ALTER TABLE receipts_new RENAME TO receipts')
+                self.db.execute("INSERT OR REPLACE INTO meta VALUES ('receipt_seq',?)", (str(highest),))
+            self.db.execute('CREATE INDEX IF NOT EXISTS receipts_by_accepted ON receipts(sid,queued,accepted_seq) '
+                            'WHERE queued=1')
+
+    @staticmethod
+    def _receipt_storage(body):
+        """Store one exact original, retaining a distinct submission and every status field."""
+        stored = dict(body)
+        original = stored.get('original') or ''
+        sha = hashlib.sha256(original.encode('utf-8')).hexdigest()
+        stored['body_sha256'] = sha
+        if stored.get('submitted') == original:
+            stored['submitted'] = None
+        return json.dumps(stored, ensure_ascii=False), sha
+
+    @staticmethod
+    def _receipt_read(row):
+        """The sole rehydration boundary, shared by exact, list and IPC receipt readers."""
+        body = json.loads(row['body'])
+        body.setdefault('original', None)
+        body['body_sha256'] = row['body_sha256']
+        if body.get('submitted') is None:
+            body['submitted'] = body.get('original')
+        return body
+
+    def get_receipt(self, sid, mid):
+        row = self.db.execute('SELECT body, body_sha256 FROM receipts WHERE sid=? AND mid=?', (sid, mid)).fetchone()
+        return self._receipt_read(row) if row is not None else None
+
+    def admit_receipt(self, sid, mid, body):
+        """Allocate the durable acceptance sequence inside the caller's admission transaction."""
+        if not self.depth:
+            raise RuntimeError('receipt admission requires Store.batch')
+        seq = int(self.db.execute("SELECT value FROM meta WHERE key='receipt_seq'").fetchone()[0]) + 1
+        self.db.execute("UPDATE meta SET value=? WHERE key='receipt_seq'", (str(seq),))
+        self.put('receipts', sid, body, mid)
+        self.db.execute('UPDATE receipts SET queued=1, accepted_seq=? WHERE sid=? AND mid=?', (seq, sid, mid))
+        return seq
+
+    # @beacon[
+    #   id=opc@Store.workflowy_invocation_put,
+    #   slice_labels=opc-host-store,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Keep only active-generation Workflowy associations, exact response decisions and observed outcomes keyed by invocation ID; supports same-generation warm adoption without a permissions table or an event-history lookup, and generation exit wipes all rows.,
+    # ]
+    def workflowy_invocation_put(self, sid, generation, invocation, *, decision=None, outcome=None):
+        """One active logical invocation, including every reissue's binding and committed outcome."""
+        key = invocation['invocation_id']
+        existing = self.db.execute(
+            'SELECT outcomes_json FROM workflowy_invocations WHERE sid=? AND generation=? AND invocation_id=?',
+            (sid, generation, key)).fetchone()
+        facts = json.loads(existing[0]) if existing else {'decisions': {}, 'outcomes': []}
+        if decision is not None:
+            # Keep response bytes and the association, not redundant lexical permission payloads.
+            facts['decisions'][decision['request_id']] = {
+                k: copy.deepcopy(decision[k]) for k in
+                ('request_id', 'request_cursor', 'request_hash', 'decision_generation',
+                 'response_raw', 'workflowy_invocation') if k in decision}
+        if outcome is not None:
+            facts['outcomes'].append(outcome)
+        self.db.execute(
+            'INSERT INTO workflowy_invocations VALUES (?,?,?,?,?,?,?) ON CONFLICT(sid,generation,invocation_id) '
+            'DO UPDATE SET request_id=excluded.request_id, signature=excluded.signature, '
+            'input_raw=excluded.input_raw, outcomes_json=excluded.outcomes_json',
+            (sid, generation, key, invocation.get('permission_request_id'),
+             json.dumps(invocation.get('signature'), ensure_ascii=False), invocation.get('input_raw'),
+             json.dumps(facts, ensure_ascii=False)))
+        self.commit()
+
+    def workflowy_invocation_facts(self, sid, generation):
+        decisions, outcomes = [], []
+        for (raw,) in self.db.execute(
+                'SELECT outcomes_json FROM workflowy_invocations WHERE sid=? AND generation=? ORDER BY rowid',
+                (sid, generation)):
+            facts = json.loads(raw)
+            decisions.extend(facts['decisions'].values())
+            outcomes.extend(facts['outcomes'])
+        return decisions, outcomes
+
+    def retire_generation(self, sid, generation):
+        """Generation exit retains no invocation or terminal/responded control payloads."""
+        with self.batch(defer_sync=True):
+            self._retire_generation_rows(sid, generation)
+
+    def _retire_generation_rows(self, sid, generation):
+        """Share explicit exit and committed closed-record cleanup inside their own transaction."""
+        self.db.execute('DELETE FROM workflowy_invocations WHERE sid=? AND generation=?', (sid, generation))
+        self.db.execute(
+            "DELETE FROM controls WHERE sid=? AND json_extract(body,'$.generation')=? AND ("
+            "json_extract(body,'$.response') IS NOT NULL OR json_extract(body,'$.responded')=1 OR "
+            "json_extract(body,'$.status') IN "
+            "('success','error','replied','applied','no_op_applied','superseded','refused',"
+            "'unsupported','cancelled','withheld','uncertain','mismatch'))", (sid, generation))
 
     def meta_get(self, key, default=None):
         """Read one JSON-encoded host lifecycle key from the existing ``meta(key, value)`` table (§5.3)."""
@@ -871,7 +874,7 @@ class Store:
     #   id=opc@Store.migrate,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One-time store upgrade on open, journaled in existing meta and the service log: index and old result copies move to their rows; invalid UTF-8, JSON or non-object records are read as bytes and left untouched, never a failed start. The result-copy scan reads every record once per store (meta.migration_unit2_scanned marks it done), again only after an older writer: never at an ordinary open.,
+    #   comment=Retain the existing one-time event-index and result-copy upgrade under its meta marker, leaving unreadable session bytes untouched; no inline row-set migration or dead-table v2 promotion runs at open.,
     # ]
     def migrate(self, indexing):
         """One-time store upgrades, journaled in ``meta`` and the service log: the events index (built on first open)
@@ -881,7 +884,6 @@ class Store:
         marked in ``meta`` (``migration_unit2_scanned``, a key of its own: the Catalog watches ``migration_unit2``,
         which names records rewritten in place), and only an older writer (``older_writer``) makes it run again
         (line E, slice 7: no history scan at an ordinary open; no host since the move writes a copy)."""
-        self.migrate_rows()
         scanned = self.db.execute("SELECT 1 FROM meta WHERE key='migration_unit2_scanned'").fetchone()
         if scanned is not None and indexing is None and not self.older_writer:
             return
@@ -1100,59 +1102,9 @@ class Store:
         self._save_global_working_store(g)
         return tomb_ws
 
-    # @beacon[
-    #   id=opc@Store.migrate_rows,
-    #   slice_labels=opc-rows,opc-basic,
-    #   kind=ast,
-    #   comment=Detect older event writers via allocation high-water (event_head) and invalidate only derived stream ends for lazy reseeding. On inline return, finish any half-deleted legacy row sets before requeuing with a fresh epoch; ordinary opens and file-mode starts do not scan event history.,
-    # ]
-    def migrate_rows(self):
-        """Distrust stream ends after an older writer; requeue legacy row sets only when they can be behind."""
-        from .rows import SqliteRows
-        started = time.monotonic()
-        registered = self.db.execute("SELECT value FROM meta WHERE key='row_schema'").fetchone()
-        previous = self.db.execute("SELECT value FROM meta WHERE key='rows_projection_running'").fetchone()
-        with self.batch():
-            newest = self.event_head()
-            through = self.db.execute("SELECT value FROM meta WHERE key='stream_ends_through'").fetchone()
-            if through is None or not str(through[0]).isdigit() or int(through[0]) < newest:
-                self.older_writer = True
-                self.db.execute('DELETE FROM stream_ends')
-                self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('stream_ends_through', str(newest)))
-            if self.rows_open_mode != 'file':
-                # Complete any half-deleted legacy row set so inline return starts a fresh epoch and backfills cleanly.
-                for (half_sid,) in self.db.execute(
-                        "SELECT sid FROM row_sets WHERE sid!='' AND json_valid(body) "
-                        "AND json_extract(body, '$.legacy_deleting') = 1").fetchall():
-                    for tbl in LEGACY_CHILD_TABLES:
-                        self.db.execute(f'DELETE FROM {tbl} WHERE sid=?', (half_sid,))
-                    self.db.execute('DELETE FROM row_sets WHERE sid=?', (half_sid,))
-                    self.rows_changed.add(half_sid)
-            seeding = registered is None and self.rows_open_mode != 'file'
-            if self.rows_open_mode != 'file' and (seeding or self.older_writer
-                                                  or (previous is not None and previous[0] == 'file')):
-                queued = SqliteRows.requeue(self)
-            else:
-                queued = 0
-            if seeding:
-                done = {'at': time.time(), 'queued_sessions': queued,
-                        'seed_seconds': round(time.monotonic() - started, 6)}
-                self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('row_schema', '1'))
-                self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('migration_rows', json.dumps(done)))
-        if seeding:
-            print(f'claude host store: rows migration {json.dumps(done)}', file=sys.stderr, flush=True)
-
     def open_rows_mode(self):
-        """This start's rows mode as an open can know it, before any attach ([ap:BQKQDF] 85(4), 87(9)): line R1's
-        scratch start override where ``projector.current_override()`` reports one, else ``meta.rows_projection``
-        (absent: ``inline``). ``CLAUDE_HOST_ROWS`` is honoured only through that override; R1's rule for the mode stays
-        in R1's file. A process that never imported the projector has set no override."""
-        projector = sys.modules.get(__name__.rpartition('.')[0] + '.projector')
-        override = projector.current_override() if projector is not None else None
-        if override in ('inline', 'file'):
-            return override
-        row = self.db.execute("SELECT value FROM meta WHERE key='rows_projection'").fetchone()
-        return row[0] if row is not None and row[0] in ('inline', 'file') else 'inline'
+        """Inline host row_sets storage is retired; the separate file path remains until Phase 3."""
+        return 'file'
 
     def rows_in_file(self):
         """Whether this run's rows are the Projector's (line R1's file mode): the mode its attach set on this store, or
@@ -1164,7 +1116,7 @@ class Store:
     #   id=opc@Store.batch,
     #   slice_labels=opc-basic,opc-host-store,
     #   kind=ast,
-    #   comment=Commit one outer transaction for events, effects, derived hooks and each dirty Claude record once; nested batches do not commit. Publish caches and counters only after commit, then call sync_hook with the outermost batch's deferred flag. Every Neon batch opens defer_sync=True (part 1 R5), so no Neon write syncs inline under group mode; a sync-hook failure is after commit, not a rollback.,
+    #   comment=Commit one outer transaction for events, effects and each dirty record; nested batches do not commit. Publish caches and counters after commit, call sync_hook with the outer deferred flag, then wake each changed Neon host once; rollback and sync-hook failure never publish a card wake.,
     # ]
     @contextmanager
     def batch(self, defer_sync=False):
@@ -1186,7 +1138,8 @@ class Store:
         ``sync_hook(deferred)`` runs, ``deferred`` being the outermost batch's ``defer_sync`` or an open
         :meth:`deferred` scope. With no hook installed (inline, today's host) the flag changes nothing. Under group
         sync ``record_filter(sid, record)`` answering False skips that record's write, its hook and its cache entry
-        (R2.13: only volatile keys changed since its last write; the filter writes it within 250 ms)."""
+        (R2.13: only volatile keys changed since its last write; the filter writes it within 250 ms).
+        Changed Neon hosts wake once only after this outer commit and its sync hook succeed."""
         if self.depth:
             self.depth += 1
             try:
@@ -1203,6 +1156,8 @@ class Store:
                     continue  # line R2 (R2.13): held, the table keeps its last write
                 text = json.dumps(record, ensure_ascii=False)
                 self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (sid, text))
+                if record.get('owner') == 'gone' or record.get('state') in ('exited', 'ended', 'closed'):
+                    self._retire_generation_rows(sid, record.get('generation'))
                 if self.record_hook is not None:
                     self.record_hook(sid, record, text)  # the Catalog's card, in this same transaction
                 written.append((sid, text))
@@ -1233,11 +1188,16 @@ class Store:
             self.commit_seq += 1
             if self.sync_hook is not None:
                 self.sync_hook(defer_sync or self.defer > 0)  # outside the try: an error here is no rollback
+            if self.agy_card_hook is not None:
+                for host_uuid in sorted(getattr(self, 'agy_wakes', ())):
+                    self.agy_card_hook(host_uuid)
         finally:
             self.depth, self.batch_high = 0, 0
             self.dirty.clear()
             self.rows_changed.clear()
             self.rows_deleted.clear()
+            if hasattr(self, 'agy_wakes'):
+                self.agy_wakes.clear()
 
     def commit(self):
         if not self.depth:
@@ -1260,7 +1220,7 @@ class Store:
     #   id=opc@Store.forget_batch,
     #   slice_labels=opc-basic,opc-rows,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Delete one exact sid in indexed 64-rowid steps (at most 2000 rows and 2 ms per committed batch) using rowid-only outer DELETEs; bounded deleted-event witnesses keep row-health debt exact until row_sets is forgotten. Also deletes a Neon forget's non-execution agy_records and agy_events by host_uuid, and a forgotten session's observations via observations_by_owner.,
+    #   comment=Delete one exact sid in indexed 64-rowid steps within the existing row and time budgets, including surviving escalation and invocation tables but no dropped tables; retain Neon owner deletes and indexed forgotten-session observation cleanup.,
     # ]
     def forget_batch(self, table, sid, limit=2000):
         """One committed deletion slice; the caller yields before asking for another.
@@ -1306,14 +1266,16 @@ class Store:
                         self.rows_deleted[sid] = self.rows_deleted.get(sid, 0) + sum(r[0] > previous[1] for r in removed)
                 changed = self.db.execute(f'DELETE FROM {table} WHERE rowid IN '
                     f'(SELECT rowid FROM {table} WHERE {where} LIMIT ?)', (sid, step)).rowcount
-                if sid and table in ('events', 'row_sets') and changed and not self.rows_in_file():
-                    self.rows_changed.add(sid)
                 deleted += changed
                 if changed < step or time.monotonic() - started >= .002:
                     break
         return deleted, (time.monotonic() - started) * 1000
 
     def get(self, table, sid, key=None):
+        if table == 'receipts':
+            return self.get_receipt(sid, key)
+        if table == 'escalations':
+            return self.incident(sid, key)
         if table == 'sessions':
             if sid in self.dirty:
                 return json.loads(json.dumps(self.dirty[sid], ensure_ascii=False))
@@ -1328,7 +1290,7 @@ class Store:
         if not row:
             return None
         parsed = json.loads(row[0])
-        return decode_incident(parsed, view='current') if table == 'incidents' else parsed
+        return parsed
 
     # @beacon[
     #   id=opc@Store.seed_agy_versions,
@@ -1417,50 +1379,72 @@ class Store:
     #   id=opc@Store.agy_put,
     #   slice_labels=opc-claude-seats,opc-host-store,opc-neon-host,opc-data-map,
     #   kind=ast,
-    #   comment=Write a Neon record only on change: one keyed read of the stored body first, and an equal JSON text returns with no statement, commit, version bump or sync. A changed body is one write that advances the backend-only owner version atomically, marks the execution's card for publication (agy_backfill.card = 0, persistent) and derived_version in the same transaction, then wakes the card publisher; it never publishes. A native row's kept-order row is written in that same transaction (one past the epoch's last; a row out of order marks agy_backfill.ordered = 0). records_version is moved by the triggers on agy_records, not here. agy_put_encoded writes the observer's already-encoded puts, their facts taken by the worker, through the same write. Execution writes also update indexed launch facts and last-write time. Deferred (part 1 R5): its own batch opens defer_sync=True, so under group sync the write is the next log round's and whoever acts on it awaits Syncer.durable first; no Claude session writes or Catalog hooks.,
+    #   comment=One v1 Neon body through the per-frame write-on-change funnel: no commit for equal text, one host version and card mark for changed text, existing launch/order facts and records_version triggers preserved; wake only after the outer deferred transaction commits.,
     # ]
     def agy_put(self, kind, host_uuid, body, key=''):
-        """One transaction for the record, version, selectors, the card mark and a native row's kept order; events
-        are not the change cursor. An unchanged body (the same JSON text as the stored one, compared verbatim) writes
-        nothing ([ap:NQ6Z23] N6). A commit only marks; no commit publishes a card (§5.7)."""
+        """Write one v1 body through the same no-op-aware batch funnel as observer frames."""
         if kind not in AGY_KINDS:
             raise ValueError('unsupported Antigravity record kind')
         key = str(key)
-        self._agy_write(kind, host_uuid, key, json.dumps(body, ensure_ascii=False), agy_record_facts(kind, key, body))
+        return self._agy_write_batch([host_enums.AgyEncodedPut(
+            kind, host_uuid, key, json.dumps(body, ensure_ascii=False), agy_record_facts(kind, key, body))])
 
+    # @beacon[
+    #   id=opc@Store.agy_put_encoded,
+    #   slice_labels=opc-host-store,opc-neon-host,
+    #   kind=ast,
+    #   comment=Accept typed or legacy five-field observer puts, compare text including intra-frame rewrites before opening a batch, and write changed v1 bodies in one deferred transaction with one +K version bump and one metadata/card update per changed host; an equal frame makes no commit or wake.,
+    # ]
     def agy_put_encoded(self, puts):
-        """One observer frame's puts, already encoded by its worker, in one transaction ([ap:NQ6Z23] §5.6 step 3):
-        ``puts`` is ``[(kind, host_uuid, key, text, facts)]``, ``facts`` as ``agy_record_facts`` takes them in the
-        worker (an execution record's launch facts, a native row's order facts) or None. Nothing here decodes or
-        encodes a body; each put is the same write-on-change as ``agy_put``, and marks the card as any write does.
-        Deferred, as every Neon write (R5): the frame's sync is the group round's, never the loop's."""
-        with self.batch(defer_sync=True):
-            for kind, host_uuid, key, text, facts in puts:
-                if kind not in AGY_KINDS:
-                    raise ValueError('unsupported Antigravity record kind')
-                self._agy_write(kind, host_uuid, str(key), text, facts)
+        """One frame of AgyEncodedPut or legacy five-tuples; return its changed-put count."""
+        return self._agy_write_batch(puts)
 
-    def _agy_write(self, kind, host_uuid, key, text, facts):
-        if agy_reads.record_text(self.db, kind, host_uuid, key) == text:
-            return
-        with self.batch(defer_sync=True):  # part 1 R5: deferred, so no inner Neon put inherits an inline sync
-            self.db.execute("UPDATE agy_meta SET value=CAST(value AS INTEGER)+1 WHERE key='version'")
-            version = self.agy_version()
-            self.db.execute('INSERT INTO agy_versions(host_uuid,version) VALUES (?,?) '
-                            'ON CONFLICT(host_uuid) DO UPDATE SET version=excluded.version', (host_uuid, version))
-            if kind == 'execution' and facts is not None:
-                program, socket, parent = facts
-                self.db.execute('UPDATE agy_versions SET updated_at=?, program=?, socket=?, parent=? WHERE host_uuid=?',
-                                (time.time(), program, socket, parent, host_uuid))
-            self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)', (kind, host_uuid, key, text))
-            # A new execution starts with an empty, complete kept order (epoch 1); an existing one keeps its marks.
-            self.db.execute('INSERT INTO agy_backfill(host_uuid, card, ordered, order_epoch) VALUES (?,0,1,1) '
-                            'ON CONFLICT(host_uuid) DO UPDATE SET card=0', (host_uuid,))
-            if kind == 'native':
-                self._agy_order_put(host_uuid, key, facts)
-            self.db.execute("UPDATE agy_meta SET value=? WHERE key='derived_version'", (str(version),))
-        if self.agy_card_hook is not None:
-            self.agy_card_hook(host_uuid)  # wake the publisher; it reads the committed mark
+    def _agy_write_batch(self, items):
+        """Preflight text changes, retaining A→B→A order; no body decoding or v2 columns."""
+        current, effective, hosts = {}, [], {}
+        for item in items:
+            item = item if isinstance(item, host_enums.AgyEncodedPut) else host_enums.AgyEncodedPut(*item)
+            if item.kind not in AGY_KINDS:
+                raise ValueError('unsupported Antigravity record kind')
+            item = host_enums.AgyEncodedPut(item.kind, item.host_uuid, str(item.key), item.text, item.facts)
+            identity = (item.kind, item.host_uuid, item.key)
+            if identity not in current:
+                current[identity] = agy_reads.record_text(self.db, *identity)
+            if current[identity] == item.text:
+                continue
+            current[identity] = item.text
+            effective.append(item)
+            if item.kind == 'execution' and item.key == '' and item.facts is not None:
+                hosts[item.host_uuid] = item.facts
+            else:
+                hosts.setdefault(item.host_uuid, None)
+        if not effective:
+            return 0
+        with self.batch(defer_sync=True):
+            self.db.execute("UPDATE agy_meta SET value=CAST(value AS INTEGER)+? WHERE key='version'", (len(hosts),))
+            end = self.agy_version()
+            for offset, (host_uuid, facts) in enumerate(hosts.items(), 1):
+                version = end - len(hosts) + offset
+                if facts is not None:
+                    program, socket, parent = facts
+                    self.db.execute(
+                        'INSERT INTO agy_versions(host_uuid,version,updated_at,program,socket,parent) VALUES (?,?,?,?,?,?) '
+                        'ON CONFLICT(host_uuid) DO UPDATE SET version=excluded.version, updated_at=excluded.updated_at, '
+                        'program=excluded.program, socket=excluded.socket, parent=excluded.parent',
+                        (host_uuid, version, time.time(), program, socket, parent))
+                else:
+                    self.db.execute('INSERT INTO agy_versions(host_uuid,version) VALUES (?,?) '
+                                    'ON CONFLICT(host_uuid) DO UPDATE SET version=excluded.version', (host_uuid, version))
+                self.db.execute('INSERT INTO agy_backfill(host_uuid,card,ordered,order_epoch) VALUES (?,0,1,1) '
+                                'ON CONFLICT(host_uuid) DO UPDATE SET card=0', (host_uuid,))
+            for item in effective:
+                self.db.execute('INSERT OR REPLACE INTO agy_records VALUES (?,?,?,?)',
+                                (item.kind, item.host_uuid, item.key, item.text))
+                if item.kind == 'native':
+                    self._agy_order_put(item.host_uuid, item.key, item.facts)
+            self.db.execute("UPDATE agy_meta SET value=? WHERE key='derived_version'", (str(end),))
+            self.agy_wakes.update(hosts)
+        return len(effective)
 
     def agy_retire(self, host_uuid, rows):
         """Delete ``rows`` (``(kind, record_key)``) of one execution: P4 rev 2.8 §6.1 N1.1's closure point. Only the
@@ -1831,6 +1815,12 @@ class Store:
         make_file(path, data)
         return True
 
+    # @beacon[
+    #   id=opc@Store.agy_raw_append,
+    #   slice_labels=opc-host-store,opc-neon-host,
+    #   kind=ast,
+    #   comment=Append a v1 Neon capture at its committed offset, syncing raw bytes before its index; hand a newly created parent directory to the running Syncer or fsync it inline when the hook declines.,
+    # ]
     def agy_raw_append(self, path, offset, data):
         """Append a Neon transcript capture's committed bytes at ``offset`` ([ap:NQ6Z23] §5.6, the capture append):
         the file is cut to ``offset`` first, so a tail an uncommitted append left beyond the committed offset is
@@ -1851,7 +1841,8 @@ class Store:
         finally:
             os.close(fd)
         if created:
-            sync_directory(path.parent)
+            if self.created_hook is None or not self.created_hook(path.parent):
+                sync_directory(path.parent)
             self.synced.add(path)
 
     def agy_get(self, kind, host_uuid, key=''):
@@ -1885,37 +1876,32 @@ class Store:
     #   id=opc@Store.put,
     #   slice_labels=opc-host-store,opc-data-map,
     #   kind=ast,
-    #   comment=Write one keyed Claude operating record: batch session writes coalesce, session record hooks derive Catalog cards, and other journal writes derive agenda work in the same transaction; incident updates preserve immutable canonical v2 _event/detail, strip hydrated request_raw back to request_ref, and pass decoded current records to journal_hook. Commit outside a batch uses the same durability hook; cache and journal publication follow the committed outcome.,
+    #   comment=Write keyed surviving control state: compact exact receipts at one storage boundary, scope escalation updates by session and ID, coalesce batched sessions with closed-generation retirement, and preserve Catalog/agenda publication at the committed outcome; no dropped-table codec or dual write remains.,
     # ]
     def put(self, table, sid, body, key=None):
         if table == 'sessions' and self.depth:
             self.dirty[sid] = body  # written once, at the batch's commit
             return
         hook_body = body
-        if table == 'incidents' and isinstance(body, dict):
-            if body.get('storage_version') == 2 and '_event' in body:
-                stored = copy.deepcopy(body)
-                stored['detail'] = _strip_incident_request_raw(stored.get('detail'))
-            else:
-                existing_row = self.db.execute('SELECT body FROM incidents WHERE sid=? AND rid=?', (sid, key)).fetchone()
-                existing = json.loads(existing_row[0]) if existing_row else None
-                if isinstance(existing, dict) and existing.get('storage_version') == 2 and '_event' in existing:
-                    # Preserve immutable _event and detail; only flat current routing/disposition fields update.
-                    stored = copy.deepcopy(existing)
-                    for k, v in body.items():
-                        if k not in ('_event', 'detail', 'storage_version'):
-                            stored[k] = copy.deepcopy(v)
-                    stored['detail'] = _strip_incident_request_raw(existing.get('detail'))
-                    stored['storage_version'] = 2
-                    stored['_event'] = existing['_event']
-                else:
-                    stored = copy.deepcopy(body)
-                    if isinstance(stored.get('detail'), dict) and isinstance(stored['detail'].get('request_ref'), dict):
-                        stored['detail'].pop('request_raw', None)
-            data = json.dumps(stored, ensure_ascii=False)
-            hook_body = decode_incident(stored, view='current')
-        else:
-            data = json.dumps(body, ensure_ascii=False)
+        if table == 'receipts':
+            data, sha = self._receipt_storage(body)
+            self.db.execute(
+                'INSERT INTO receipts(sid,mid,body,body_sha256,created_at) VALUES (?,?,?,?,?) '
+                'ON CONFLICT(sid,mid) DO UPDATE SET body=excluded.body, body_sha256=excluded.body_sha256',
+                (sid, key, data, sha, float(body.get('accepted_at') or body.get('time') or time.time())))
+            self.commit()
+            return
+        if table == 'escalations':
+            values = (body['category'], 'resolved' if body.get('resolved_at') is not None else 'open',
+                      json.dumps(body, ensure_ascii=False), float(body['time']), body.get('resolved_at'))
+            written = self.db.execute(
+                'UPDATE escalations SET kind=?,status=?,detail_json=?,created_at=?,resolved_at=? WHERE id=? AND sid=?',
+                (*values, key, sid))
+            if not written.rowcount:
+                self.db.execute('INSERT INTO escalations VALUES (?,?,?,?,?,?,?)', (key, sid, *values))
+            self.commit()
+            return
+        data = json.dumps(body, ensure_ascii=False)
         if table != 'sessions':
             written = self.db.execute(f'INSERT OR REPLACE INTO {table} VALUES (?,?,?)', (sid, key, data))
             if self.journal_hook is not None:
@@ -1931,6 +1917,8 @@ class Store:
             return
         try:
             self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (sid, data))
+            if body.get('owner') == 'gone' or body.get('state') in ('exited', 'ended', 'closed'):
+                self._retire_generation_rows(sid, body.get('generation'))
             if self.record_hook is not None:
                 self.record_hook(sid, body, data)  # the Catalog's card, in this same transaction
             self.commit()
@@ -2104,13 +2092,14 @@ class Store:
         return json.loads(row[0]) if row else None
 
     def receipts(self, sid):
-        return [json.loads(row[0]) for row in self.db.execute('SELECT body FROM receipts WHERE sid=?', (sid,))]
+        return [self._receipt_read(row) for row in self.db.execute(
+            'SELECT body, body_sha256 FROM receipts WHERE sid=?', (sid,))]
 
     def records(self, table, sid=None, where=None):
         """Every decoded body of one projection table (or of one sid). ``where`` is a fixed SQL condition written by
         the caller, never outside text: a background pass uses it so SQLite skips the rows it could never act on and
         only those it could are decoded on the host's one event loop."""
-        if table not in ('incidents', 'recoveries', 'controls', 'quota_checks', 'observations', 'observer_recoveries'):
+        if table not in ('recoveries', 'controls', 'quota_checks', 'observations', 'observer_recoveries'):
             raise ValueError('unsupported projection table')
         conditions, args = [], ()
         if sid is not None:
@@ -2119,47 +2108,35 @@ class Store:
             conditions.append(f'({where})')
         sql = f'SELECT body FROM {table}' + (' WHERE ' + ' AND '.join(conditions) if conditions else '')
         rows = [json.loads(row[0]) for row in self.db.execute(sql, args)]
-        return [decode_incident(item, view='current') for item in rows] if table == 'incidents' else rows
+        return rows
 
     def _decode_event_incident(self, sid, detail, cursor):
         """Hydrate original incident metadata for a v2 reference event without opening raw files."""
         if isinstance(detail, dict) and detail.get('storage_version') == 2 and isinstance(detail.get('incident_id'), str):
-            row = self.db.execute('SELECT body FROM incidents WHERE sid=? AND rid=?',
+            row = self.db.execute('SELECT detail_json FROM escalations WHERE sid=? AND id=?',
                                   (sid, detail['incident_id'])).fetchone()
             if row is not None:
                 return decode_incident(json.loads(row[0]), view='original', cursor=cursor)
         return {**detail, 'cursor': cursor} if isinstance(detail, dict) else detail
 
     def incident(self, sid, rid, *, include_request_raw=False):
-        """Read one incident; only explicit include_request_raw=True hydrates verified request_raw from raw files."""
-        row = self.db.execute('SELECT body FROM incidents WHERE sid=? AND rid=?', (sid, rid)).fetchone()
+        """Read the live singular incident shape from a retained attention escalation."""
+        row = self.db.execute('SELECT detail_json, resolved_at FROM escalations WHERE sid=? AND id=?',
+                              (sid, rid)).fetchone()
         if row is None:
             return None
         stored = json.loads(row[0])
+        stored.setdefault('incident_id', rid)
+        stored.setdefault('execution_id', 'cc-' + sid)
+        stored.setdefault('native_uuid', sid)
+        stored.setdefault('disposition', None)
+        stored['resolved_at'] = row[1]
         raw = None
         if include_request_raw:
             detail = stored.get('detail') if isinstance(stored, dict) else None
             if isinstance(detail, dict) and isinstance(detail.get('request_ref'), dict):
                 raw = self.request_raw(detail['request_ref'])
         return decode_incident(stored, view='current', request_raw=raw)
-
-    def incidents(self, cursor=None, sid=None, limit=100):
-        # The ONE feed uses ordinary durable cursors and therefore composes with replay/raw; metadata-only, zero raw reads.
-        seq = self.parse_cursor(cursor)
-        limit = min(max(int(limit), 1), 500)
-        sql, args = "SELECT * FROM events WHERE seq>? AND kind='incident'", [seq]
-        if sid is not None:
-            sql, args = sql + ' AND sid=?', args + [sid]
-        rows = self.db.execute(sql + ' ORDER BY seq LIMIT ?', (*args, limit + 1)).fetchall()
-        items = []
-        for row in rows[:limit]:
-            cur = self.cursor(row['seq'])
-            detail = json.loads(row['detail'])
-            items.append(self._decode_event_incident(row['sid'], detail, cur))
-        gap, retention = self._retention_info(seq, sid)
-        incident_gap = bool(gap and not retention['complete'].get('incidents', False))
-        return {'incidents': items, 'cursor': items[-1]['cursor'] if items else self.cursor(seq),
-                'has_more': len(rows) > limit, 'gap': incident_gap, 'retention': retention}
 
     def request_raw(self, ref):
         """Resolve a typed lexical request_ref from raw files and verify SHA-256 without float round-trip."""
@@ -2197,32 +2174,6 @@ class Store:
             raise coded(ValueError('Required raw data is unavailable.'), RAW_UNAVAILABLE,
                         {'cursor': cursor, 'reason': 'hash_mismatch'})
         return fragment
-
-    def permission(self, sid, generation, rid, body=None, *, view='receipt', request_ref=None):
-        """Persist or read permission decisions; v2 writes pass request_ref, internal callers use view='decision'."""
-        if body is not None:
-            stored = encode_permission(body, request_ref=request_ref) if request_ref is not None else body
-            self.db.execute('INSERT INTO permissions VALUES (?,?,?,?)',
-                            (sid, generation, rid, json.dumps(stored, ensure_ascii=False)))
-            self.commit()
-            if request_ref is not None:
-                return decode_permission(stored, view=view,
-                                         request_raw=body['request_raw'] if view == 'receipt' else None)
-            return decode_permission(stored, view=view)
-        row = self.db.execute('SELECT body FROM permissions WHERE sid=? AND generation=? AND rid=?',
-                              (sid, generation, rid)).fetchone()
-        if row is None:
-            # The same native request ID redelivered after resume gets its original
-            # decision, not a second permission mutation in a new generation.
-            row = self.db.execute('SELECT body FROM permissions WHERE sid=? AND rid=? '
-                                  'ORDER BY generation DESC LIMIT 1', (sid, rid)).fetchone()
-        if row is None:
-            return None
-        stored = json.loads(row[0])
-        if view == 'decision' or stored.get('storage_version') != 2:
-            return decode_permission(stored, view=view)
-        raw = self.request_raw(stored['request_ref'])
-        return decode_permission(stored, view='receipt', request_raw=raw)
 
     def path(self, sid, generation, stream):
         if stream not in ('stdout', 'stderr', 'stdin'):
@@ -2369,7 +2320,7 @@ class Store:
     #   id=opc@Store.event,
     #   slice_labels=opc-basic,opc-rows,opc-host-store,
     #   kind=ast,
-    #   comment=Insert event metadata and raw byte coordinates, not frame bodies. Stream ends, task pointers, writer watermark and the optional inline row hook share the caller's batch; file mode projects separately. Commit publishes row debt, and rolled-back or retired cursors are never reused (checked via event_head).,
+    #   comment=Retain v1 event metadata and raw coordinates with stream-end and task pointers in the caller's batch; no stream_ends_through watermark is written and the native host installs no inline row hook. Rolled-back or retired cursor allocations remain non-reusable.,
     # ]
     def event(self, sid, generation, kind, detail=None, stream=None, offset=None, length=None, arrival_time=None,
               _frame=None, _task_frame=None):
@@ -2395,8 +2346,6 @@ class Store:
                 self.db.execute('INSERT INTO stream_ends(sid,generation,stream,end) VALUES (?,?,?,?) '
                                 'ON CONFLICT(sid,generation,stream) DO UPDATE SET end=MAX(stream_ends.end,excluded.end)',
                                 (sid, generation, stream, offset + length))
-            self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',
-                            ('stream_ends_through', str(cursor.lastrowid)))
             result = self.cursor(cursor.lastrowid)
             if task_frame:
                 self.index_task_frame(sid, generation, cursor.lastrowid, _task_frame, detail)
@@ -2551,7 +2500,7 @@ class Store:
     #   id=opc@Store.retire_stream_batch,
     #   slice_labels=opc-rows,opc-host-store,
     #   kind=ast,
-    #   comment=One bounded atomic Store.batch (deferred under group sync) retiring content-block deltas and coalescing same-generation/scope system/thinking_tokens runs inside a proved closed stream: skips already-retired streams without reopening raw, protects another stream's in_progress on the same sid, distinguishes early stop callbacks from exhausted queries, refuses deletions on any unavailable/unclassifiable/out-of-closure slice with zero detail UPDATE on doomed deltas, marks only retained content_block_stop events whose input deltas left, advances local and global revisions together on mutations, and never lowers stream_ends or task coverage.,
+    #   comment=Retain bounded proved closed-stream delta retirement, thinking coalescing, raw classification and local/global revision rules without a dead row_sets presence query; stream ends, task coverage and other in-progress streams remain untouched.,
     # ]
     def retire_stream_batch(self, candidate, *, after=None, limit=250, stop=None, defer_sync=True):
         """Retire finalized content deltas and coalesce thinking_tokens runs in one bounded Store.batch."""
@@ -2587,13 +2536,6 @@ class Store:
                     'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
                     'revision': self.source_revision(sid), 'reason': 'archived',
                     'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
-        if self.rows_in_file():
-            has_legacy = self.db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid,)).fetchone()
-            if has_legacy is not None:
-                return {'status': 'deferred', 'next': after, 'events_removed': 0,
-                        'deltas_removed': 0, 'thinking_coalesced': 0, 'stops_marked': 0,
-                        'revision': self.source_revision(sid), 'reason': 'legacy_present',
-                        'elapsed_ms': round((time.monotonic() - started) * 1000, 3)}
 
         limit = min(max(int(limit), 1), 250)
         ws = self._working_store_row(sid)
@@ -2887,7 +2829,7 @@ class Store:
     #   id=opc@Store.working_store_status,
     #   slice_labels=opc-host-store,opc-rows,
     #   kind=ast,
-    #   comment=Plain read-only working-store summary for one Claude session or globally: returns local or global revision, committed collection counters, active in-progress/legacy backlog, keyed limitations, and storage/compaction facts (auto_vacuum, freelist_count, main/WAL bytes, checkpoint_pending, compaction_generation, event_head); served via Reader without Catalog readiness.,
+    #   comment=Read working-store revisions, committed counters, active progress, limitations and physical compaction facts without Catalog readiness; legacy row-set backlog is now zero because its table is dropped, never queried.,
     # ]
     def working_store_status(self, sid=None):
         """Plain read-only summary dict of local/global revision, committed counters, backlog summary and limitations."""
@@ -2924,7 +2866,7 @@ class Store:
         if sid is not None:
             ws = self._working_store_row(sid)
             tomb = self._tombstone_working_store(sid)
-            legacy_present = self.db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid,)).fetchone() is not None
+            legacy_present = False
             return {
                 'schema': 1,
                 'sid': sid,
@@ -2951,7 +2893,7 @@ class Store:
                     limitations[row_sid] = item['limitations']
         except sqlite3.OperationalError:
             pass
-        legacy_sets = self.db.execute("SELECT COUNT(*) FROM row_sets WHERE sid!=''").fetchone()[0]
+        legacy_sets = 0
         return {
             'schema': 1,
             'revision': int(g.get('revision', 0)),
@@ -3069,7 +3011,7 @@ class Store:
     #   id=opc@Store.expire_finished_recovery,
     #   slice_labels=opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Examine one observer_recoveries row after a rowid cursor: reads updated_at and agenda completion state in SQL, deletes a finished row 30 days past its last write, and returns the next cursor (None at end of table).,
+    #   comment=Examine one observer_recoveries row after a rowid cursor, preserving the agenda completion predicate; delete only finished reports seven days past their last write and return the next cursor.,
     # ]
     def expire_finished_recovery(self, after, now, *, keep=RECOVERY_KEEP_SECONDS):
         """One row of N2 piece 3 (P4 rev 2.7 §12). ``after`` is a rowid cursor; ``now`` wall-clock seconds. A row is
@@ -3114,6 +3056,63 @@ class Store:
         with self.batch(defer_sync=True):
             self.db.execute("DELETE FROM observer_recoveries WHERE rowid=? AND sid='' AND rid=?", (rowid, rid))
         return rowid, True
+
+    # @beacon[
+    #   id=opc@Store.expire_control_step,
+    #   slice_labels=opc-host-store,opc-stores,
+    #   kind=ast,
+    #   comment=One rowid step per surviving control table: expire receipts 30 days after session closure, resolved escalations after 30 days, quota checks after 90 days and Neon events after 30 days; retire terminal controls of closed generations, with one deferred deletion batch and no unbounded scan.,
+    # ]
+    def expire_control_step(self, now):
+        """Bounded rolling maintenance, independent of event-history retention and page reclamation."""
+        doomed = []
+        for table in ('receipts', 'escalations', 'quota_checks', 'agy_events', 'controls'):
+            after = self.control_ttl_after.get(table, 0)
+            if table == 'receipts':
+                columns = 'rowid,sid,created_at'
+            elif table == 'escalations':
+                columns = 'rowid,status,resolved_at'
+            elif table == 'agy_events':
+                columns = 'rowid,time'
+            else:
+                columns = 'rowid,sid,body'
+            row = self.db.execute(f'SELECT {columns} FROM {table} WHERE rowid>? ORDER BY rowid LIMIT 1',
+                                  (after,)).fetchone()
+            if row is None:
+                self.control_ttl_after[table] = 0
+                continue
+            self.control_ttl_after[table] = row[0]
+            expired = False
+            if table == 'receipts':
+                session = self.get('sessions', row[1]) or {}
+                stamps = ((session.get('close') or {}).get('closed_at'), session.get('exited_at'), session.get('ended_at'))
+                closed = max((stamp for stamp in stamps if type(stamp) in (int, float)), default=None)
+                ended = session.get('owner') == 'gone' or session.get('state') in ('closed', 'ended', 'exited')
+                expired = ended and type(closed) in (int, float) and now - closed >= 30 * 86400
+            elif table == 'escalations':
+                expired = row[1] == 'resolved' and row[2] is not None and now - row[2] >= 30 * 86400
+            elif table == 'agy_events':
+                expired = now - row[1] >= 30 * 86400
+            else:
+                body = json.loads(row[2])
+                if table == 'quota_checks':
+                    at = body.get('detected_at') or body.get('created_at') or body.get('time')
+                    expired = type(at) in (int, float) and now - at >= 90 * 86400
+                else:
+                    session = self.get('sessions', row[1]) or {}
+                    closed = session.get('owner') == 'gone' or session.get('state') in ('closed', 'ended', 'exited')
+                    previous = body.get('generation') != session.get('generation')
+                    terminal = body.get('response') is not None or body.get('responded') or body.get('status') in (
+                        'success', 'error', 'replied', 'applied', 'no_op_applied', 'superseded',
+                        'refused', 'unsupported', 'cancelled', 'withheld', 'uncertain', 'mismatch')
+                    expired = (closed or previous) and bool(terminal)
+            if expired:
+                doomed.append((table, row[0]))
+        if doomed:
+            with self.batch(defer_sync=True):
+                for table, rowid in doomed:
+                    self.db.execute(f'DELETE FROM {table} WHERE rowid=?', (rowid,))
+        return {table: 1 for table, _ in doomed}
 
     # @beacon[
     #   id=opc@Store.reclaim_pages,

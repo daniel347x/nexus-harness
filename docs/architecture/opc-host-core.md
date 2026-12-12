@@ -108,7 +108,7 @@ method in `reader.READER_VERBS`, or `antigravity` with an operation in
 | Route with Reader on | Methods |
 |---|---|
 | Reader; Catalog must serve | `state`, `list`, `program_activity`, `session`, `live`, `inventory`, `changes`, `quota`, `seat_facts` |
-| Reader; no Catalog readiness dependency | `receipt`, `permission_receipt`, `replay`, `subscribe`, `raw`, `raw_frames`, `rows`, `rows_changed`, `row_witnesses`, `row_diagnostics`, `incidents`, `incident`, `recoveries`, `quota_checks`, `working_store_status` |
+| Reader; no Catalog readiness dependency | `receipt`, `replay`, `raw`, `raw_frames`, `rows`, `rows_changed`, `row_witnesses`, `row_diagnostics`, `incident`, `recoveries`, `quota_checks`, `working_store_status` |
 | Reader; stored Neon reads (`antigravity`) | `state`, `card`, filtered `list`, `changes`, `select`, `inputs`, `events`, `turn_reply`, `receipt`, `resolve`, `export_original`, and `context` without a `binding`: answered by `agy_reads.answer` on the worker's read-only connection; `changes` from 0 on the bulk worker |
 | Routed but not implemented or advertised | Neon `delivery` is in `NEON_READER_OPERATIONS`, but `agy_reads.answer` currently rejects it as not a stored read; callers check `antigravity_operations` before using it. |
 | Front door switch operation | `reader_switch` |

@@ -29,7 +29,7 @@ import time
 from urllib.parse import quote
 import uuid
 
-from . import agy_context, agy_reads, census, channels
+from . import agy_context, agy_reads, census, channels, host_enums
 from .errors import (
     ACCOUNT_MISMATCH,
     ACCOUNT_NOT_EXPECTED,
@@ -1360,7 +1360,7 @@ class Native:
         from session_card import decider
         self._admitted_account = None
         ref = f'setup_refused:{code}'
-        self.record.update(state='setup failed', terminal_error=terminal_error(reason))
+        self.record.update(state='setup_failed', terminal_error=terminal_error(reason))
         self.record['start_failure'] = {
             'code': ref, 'never_written': True, 'closed': False, 'reason': reason}
         self.record['close'] = {
@@ -1374,7 +1374,7 @@ class Native:
     #   id=opc-neon-host@Native.setup,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Spawn the witnessed frontend only inside Runtime.spawn_lock after re-checking the gate and account and durably stamping record.account, open the requested native conversation through ACP, run the agy upgrade check after initialize, verify applied choices, re-read the login at ready before any input, arm the owner observer once ready so resumed generations reconcile initial work facts, and enter host-owned close on any refusal or failure.,
+    #   comment=Keep witnessed spawn, gate/account and ACP readiness checks, applied-choice verification and owner observation; setup failures now write canonical setup_failed or closing_failed_start before the existing host-owned close path, without changing admission policy.,
     # ]
     async def setup(self):
         """Bind and verify before any prompt; every failed or refused setup ends through the host-owned close."""
@@ -1528,7 +1528,7 @@ class Native:
             if self.record['mcp_preload']['state'] == 'failed':
                 # ready remains unset, so even an already accepted exact input
                 # has not reached the only native prompt writer.
-                self.record.update(state='closing failed start', terminal_error=terminal_error(
+                self.record.update(state='closing_failed_start', terminal_error=terminal_error(
                     'Native MCP preload failed before first input: context deadline exceeded'))
                 self.record['start_failure'] = {
                     'code': 'mcp_preload_failed', 'never_written': True, 'closed': False,
@@ -1571,7 +1571,7 @@ class Native:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            self.record.update(state='setup failed', terminal_error=terminal_error(
+            self.record.update(state='setup_failed', terminal_error=terminal_error(
                 type(error).__name__ + ': ' + str(error)))
             from . import close_task
             from session_card import decider
@@ -1760,7 +1760,7 @@ class Native:
     #   id=opc-neon-host@Native.stdout,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Retain and project ACP stdout on the deferred write seam, stamp byte and frame activity, and bind a newly settled span to that frame's final committed offset in the same transaction.,
+    #   comment=Retain and project ACP stdout using raw-offset cursors without write-only ACP-frame event rows; stamp activity and bind a settled span to its final committed offset in the same deferred transaction.,
     # ]
     async def stdout(self):
         buffer = bytearray()
@@ -1795,7 +1795,7 @@ class Native:
                     length = len(line) + 1
                     with self.store.batch(defer_sync=True):  # the frame and its offset commit: deferred (R5)
                         before_span = self.record.get('settled_since')
-                        cursor = self.event('ACP frame', {'stream': 'stdout', 'offset': offset, 'bytes': length})
+                        cursor = f"acp:{self.record['generation']}:stdout:{offset}:{length}"
                         try:
                             frame = json.loads(line.decode('utf-8'))
                             if not isinstance(frame, dict):
@@ -1835,7 +1835,7 @@ class Native:
     #   id=opc-neon-host@Native.stderr,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Retain native stderr and its committed offset, stamping byte-only activity at most once a minute; a later committed byte does not rewrite the original settled-span restore proof.,
+    #   comment=Retain native stderr and its committed offset without write-only stderr event rows; stamp byte activity at most once a minute and preserve the original settled-span restore proof.,
     # ]
     async def stderr(self):
         retention_failed = False
@@ -1851,7 +1851,6 @@ class Native:
                     else:
                         offset = self.store.append_raw(Path(self.record['run_dir']) / 'stderr.bin', 'stderr', raw)
                     with self.store.batch(defer_sync=True):  # the offset commit: deferred (R5)
-                        self.event('native stderr', {'offset': offset, 'bytes': len(raw)})
                         stamped = self.native_boundary(output_bytes=True)
                         if self.on_channels:
                             self.record['acp_offsets']['stderr'] = offset + len(raw)
@@ -3834,7 +3833,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.apply_frame,
     #   slice_labels=opc-neon-host,opc-host-core,
     #   kind=ast,
-    #   comment=Apply one observer frame in one loop step: the attempt, the generation, records_version, each record key's in-memory digest, and (for a birth-proof frame) no hook reference and the live never-turned birth predicate are checked first, else the rest of the job is void; then file creates (exclusive), the capture append, the already-encoded puts in one transaction, and the record keys assigned in memory. Decodes no body except a source put whose text carries an unrecognized_step marker, which is registered once as observation_blocked so the worker-only path keeps the live transcript's durable evidence; reads no file.,
+    #   comment=Apply one observer frame under its existing generation/version/digest and birth proof, then write exclusive files, capture bytes and typed v1 AgyEncodedPut bodies in one deferred transaction; preserve source-marker registration and in-memory key assignment without v2 column extraction.,
     # ]
     def apply_frame(self, header, payload):
         """One frame, in one synchronous loop step (§5.6 step 3). Answers True when it was written."""
@@ -3865,10 +3864,10 @@ class Runtime:
                 self.store.agy_put_encoded(frame['puts'])
                 register = getattr(self.host, 'native_register', None)
                 if register is not None:
-                    for put_kind, _put_sid, _put_key, put_text, _put_facts in frame['puts']:
-                        if put_kind == 'source' and 'unrecognized_step' in put_text:
+                    for item in frame['puts']:
+                        if item.kind == 'source' and 'unrecognized_step' in item.text:
                             try:
-                                parsed_source = json.loads(put_text)
+                                parsed_source = json.loads(item.text)
                             except ValueError:
                                 continue
                             unrec = parsed_source.get('unrecognized_step') if isinstance(parsed_source, dict) else None
@@ -3890,7 +3889,7 @@ class Runtime:
                     session.record[key] = json.loads(value)  # the only decodes the loop makes for a job
             job.records_version = self.store.agy_records_version(sid)
             counts = observer.counts
-            size = (sum(len(text) for _, _, _, text, _ in frame['puts']) + sum(len(d) for _, d in frame['files'])
+            size = (sum(len(item.text) for item in frame['puts']) + sum(len(d) for _, d in frame['files'])
                     + (len(frame['raw'][2]) if frame['raw'] else 0))
             counts['frame_puts_max'] = max(counts['frame_puts_max'], len(frame['puts']))
             counts['frame_bytes_max'] = max(counts['frame_bytes_max'], size)
@@ -4788,7 +4787,7 @@ class Runtime:
             return False
         if record.get('owner') != 'gone':
             return True
-        if record.get('state') in ('closing', 'setup failed'):
+        if host_enums.normalize_agy_execution_state(record.get('state')) in ('closing', 'setup_failed'):
             return True
         if (record.get('close') or {}).get('state') == 'closing':
             return True
@@ -4808,7 +4807,7 @@ class Runtime:
             "AND json_extract(body,'$.forgotten') IS NULL "
             "AND ("
             "  COALESCE(json_extract(body,'$.owner'),'') != 'gone' "
-            "  OR COALESCE(json_extract(body,'$.state'),'') IN ('closing','setup failed') "
+            "  OR COALESCE(json_extract(body,'$.state'),'') IN ('closing','setup_failed','setup failed') "
             "  OR COALESCE(json_extract(body,'$.close.state'),'') = 'closing' "
             "  OR COALESCE(json_extract(body,'$.close_pending'),'') != '' "
             "  OR (json_type(body,'$.start_failure') = 'object' "
@@ -4887,7 +4886,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconstruct,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Restore exited generation release obligations before the normal bounded ownership reconstruction; preserve engine close identity and unknown witnesses, reattach exact owners without replay, and leave completed gone records untouched.,
+    #   comment=Restore exited-generation release obligations and exact owners without replay; accept canonical and legacy spaced setup states at the same reconstruction boundary, write observer_gap canonically for legacy pipes, and preserve close identity and unknown witnesses.,
     # ]
     def reconstruct(self, record, *, startup=None):
         """Re-evaluate a disproved identity latch, then attach only the exactly witnessed frontend."""
@@ -4902,7 +4901,7 @@ class Runtime:
         if startup and not self._needs_startup_reconstruct(record):
             return  # Already-gone execution stays untouched at start; backfill_tick fills warm ended/pipe.
         self.retract_identity_mismatch(record)
-        failed_setup = record.get('state') == 'setup failed' or (
+        failed_setup = host_enums.normalize_agy_execution_state(record.get('state')) == 'setup_failed' or (
             isinstance(record.get('start_failure'), dict) and not record['start_failure'].get('closed'))
         if failed_setup:
             record['close_pending'] = 'setup_failed'  # B4: mark only; no census or terminal act before serve
@@ -4919,7 +4918,7 @@ class Runtime:
         if record.get('channels') is None:
             record.update(owner='unknown' if alive or held else 'gone',
                           ownership_reason='legacy pipe frontend is not warm adoptable',
-                          state='observer gap')
+                          state='observer_gap')
             category = 'pipe'
         else:
             process = None

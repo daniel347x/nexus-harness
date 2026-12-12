@@ -39,7 +39,7 @@ def forgotten_refusal(verb: str, record: dict) -> RuntimeError:
 #   id=opc@agy_fork_blockers,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The existing native fork admission for live owned non-fork Manager or Conductor self-calls; ordinary seat forks still require completed idle work or a gone owner. A forgotten source (its tombstone, P4 N1.2) is refused first and alone. Native identity, choice, durability and protocol proofs remain shared, with no context cutoff.,
+#   comment=Keep native fork admission and its identity, choice, durability and protocol proofs; normalize both canonical snake_case and legacy spaced execution states before judging startup or closing state, with no new policy or context cutoff.,
 # ]
 def agy_fork_blockers(record: dict, *, self_call: bool = False, has_completed_turn: bool | None = None) -> list[str]:
     """Return shared native fork blockers; Manager self-calls use the existing live Conductor proof. A forgotten source
@@ -73,8 +73,9 @@ def agy_fork_blockers(record: dict, *, self_call: bool = False, has_completed_tu
         err = record['terminal_error']
         msg = err.get('message') if isinstance(err, dict) else str(err)
         blockers.append('source has a terminal error: ' + str(msg))
-    if record.get('state') in ('registered', 'starting', 'initializing', 'closing',
-                               'closing failed start', 'setup failed'):
+    from . import host_enums
+    if host_enums.normalize_agy_execution_state(record.get('state')) in (
+            'registered', 'starting', 'initializing', 'closing', 'closing_failed_start', 'setup_failed'):
         blockers.append(f"source state is {record.get('state')}")
     if not self_call:
         completed = bool(record.get('final_response')) if has_completed_turn is None else bool(has_completed_turn)

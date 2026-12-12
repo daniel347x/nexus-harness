@@ -1198,11 +1198,12 @@ def agy_target(handle: str) -> dict:
 #   id=oc_steer@agy_gate,
 #   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,opc-seat-lifecycle,opc-manager,
 #   kind=ast,
-#   comment=Delegate to idle_blocker/may_send; the current True default admits qualified idle-turn parked background waits while preserving typed turn, input, episode and wake blockers; Manager opt-in and same-execution resume remain local.,
+#   comment=Keep shared idle_blocker/may_send policy, typed work blockers, Manager opt-in and same-execution resume; failed-start reads accept canonical closing_failed_start and the legacy spaced spelling during cutover.,
 # ]
 def agy_gate(record: dict, *, manager: bool = False) -> tuple[str, str]:
     """Can an idle-only steer reach this Antigravity session now? Uses shared idle_blocker(include_tasks=False)
-    -> ('open' | 'resume' | 'wait' | 'refuse', reason). Manager routes opt in; inbound ask never does."""
+    -> ('open' | 'resume' | 'wait' | 'refuse', reason). Both failed-start spellings are read;
+    Manager routes opt in and inbound ask never does."""
     from claude_headless import antigravity
     owner, state = record.get("owner"), record.get("state")
     if record.get("role") == "Manager" and not manager:
@@ -1221,7 +1222,8 @@ def agy_gate(record: dict, *, manager: bool = False) -> tuple[str, str]:
         return "refuse", f"native owner is {owner or 'unavailable'}"
     if record.get("durability") != "verified":
         return "refuse", f"native logging durability is {record.get('durability') or 'unknown'}: no durable input can be admitted"
-    if record.get("start_failure") or state in ("launch_failed", "launch_blocked", "closing failed start"):
+    if record.get("start_failure") or state in (
+            "launch_failed", "launch_blocked", "closing_failed_start", "closing failed start"):
         return "refuse", f"its launch did not complete ({state or 'start_failure'})"
     if state in ("closing", "closed"):
         return "refuse", f"not_ready: native frontend is {state}"

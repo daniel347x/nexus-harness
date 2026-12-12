@@ -347,14 +347,15 @@ print(json.dumps(paths))
         raise RuntimeError('scratch server did not become ready; no live fallback')
 
     def host_observations(self):
-        incidents, cursor = [], None
-        while True:
-            page = self.host.call('incidents', execution_id=self.cc_key.removeprefix('claude:'), cursor=cursor)
-            incidents.extend(page['incidents'])
-            if not page['has_more']:
-                break
-            cursor = page['cursor']
-        recoveries = self.host.call('recoveries', execution_id=self.cc_key.removeprefix('claude:'))
+        """Observe current open escalations through the retained singular IPC, preserving the proof shape."""
+        execution = self.cc_key.removeprefix('claude:')
+        state = self.host.call('state', execution_id=execution)
+        incidents = []
+        for incident_id in state.get('pending_escalations') or []:
+            incident = self.host.call('incident', execution_id=execution, incident_id=incident_id)
+            if incident is not None:
+                incidents.append(incident)
+        recoveries = self.host.call('recoveries', execution_id=execution)
         return {'incidents': incidents, 'recoveries': recoveries}
 
     def start_host(self):

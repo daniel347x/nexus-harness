@@ -4,7 +4,7 @@ Beacon topic: `opc-host-store`. Related topics: `opc-rows` for the detailed
 [raw-backed row projection](opc-rows.md), `opc-history` for permanent
 conversation copies and trimming, and `opc-seat-lifecycle` for runtime state.
 
-This describes the existing implementation on `main`. Closing a process, retaining a
+This describes the Phase 1 control-store cutover. Closing a process, retaining a
 conversation, retiring closed-stream event deltas, deleting a conversation's
 working journal and shrinking a database file are different operations. The
 host's `events` table is a working journal inside `host.sqlite3`, not a separate
@@ -24,12 +24,12 @@ flowchart TB
     subgraph HostDB["host.sqlite3"]
         Sessions["sessions<br/>Claude registry and archived tombstones"]
         Journal["events<br/>global seq, time, kind, detail,<br/>raw stream byte coordinates"]
-        Effects["receipts, permissions, controls,<br/>incidents, recoveries, results<br/>exact delivery and operating evidence"]
+        Effects["receipts, controls, escalations,<br/>workflowy_invocations, recoveries, results<br/>exact delivery and active control evidence"]
         Service["quota_checks, observations,<br/>observer_recoveries<br/>service operations, often sid = empty"]
         Derived["stream_ends, task_inputs<br/>byte ends and task frame pointers"]
         Catalog["cards, catalog_meta<br/>indexed Claude inventory and versions"]
         Agenda["agenda<br/>only journal work still owed"]
-        Legacy["Six legacy row tables<br/>temporary seed/fallback in file mode,<br/>retired once file replacement commits"]
+        Legacy["Legacy row payload tables retained untouched<br/>host row_sets and inline projection retired"]
         Working["working_store<br/>per-sid local revisions, retired_through,<br/>counters, continuations and limitations"]
         Meta["meta, sqlite_sequence<br/>identity, modes, epochs, compaction gen,<br/>global revision and non-retreating event_head"]
         NeonDB["agy_records, agy_events,<br/>agy_versions, agy_meta<br/>independent Neon records and change feed<br/>(no logical retirement or forget)"]
@@ -38,7 +38,7 @@ flowchart TB
     end
     Neon["Neon Runtime / Native / Delivery / Transcript<br/>ACP, hooks and native source observation"]
     NFiles["antigravity execution folders<br/>ACP captures, delivery chunks,<br/>native source and transcript evidence"]
-    Projection["Inline Host.append_rows / backfill_rows<br/>or separate file Projector"]
+    Projection["Separate file Projector<br/>transitional until Phase 3 removal"]
     Rows["rows.sqlite3<br/>rows, row_parts, row_keys,<br/>row_diagnostics, row_incidents, row_sets<br/>plus rows_meta (incremental auto_vacuum)"]
     Maintain["Host.maintain_working_store<br/>20 ms / 250-entry slice per 1 s tick<br/>delta retirement, legacy delete, parts, reclaim"]
     Compact["Guarded claude_restart --compact-store<br/>offline auto_vacuum=INCREMENTAL + VACUUM<br/>(never --warm; Claude native_absence only)"]
@@ -71,13 +71,9 @@ flowchart TB
     Journal --> Projection
     Effects --> Projection
     Raw --> Projection
-    Projection -->|"inline only"| Legacy
     Projection -->|"file mode only"| Rows
-    Legacy -->|"seed copy (incl. complete idle), then retired"| Rows
     Rows -->|"working_store_candidates over _Link"| Maintain
-    Legacy -->|"inline candidates"| Maintain
     Maintain -->|"retire closed-stream deltas, deferred"| Journal
-    Maintain -->|"delete obsolete legacy sets"| Legacy
     Maintain -->|"local/global revisions and counters"| Working
     Maintain -->|"reclaim_pages(64), deferred"| Store
     Compact -->|"offline VACUUM on shared file"| HostDB
@@ -99,34 +95,39 @@ flowchart TB
 
 `Store.__init__` creates the base tables and indexes, including `working_store`,
 and sets `PRAGMA auto_vacuum = INCREMENTAL` on fresh `host.sqlite3` files.
-Catalog and Agenda attach their derived tables separately. The six row tables
-are `rows`, `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents` and
-`row_sets`; their file-mode schema is copied from the host's own
-`sqlite_master`, not maintained twice, and `_Projector._make` enables
-`PRAGMA auto_vacuum = INCREMENTAL` on fresh `rows.sqlite3` files. `rows_meta`
-identifies the store, epoch, reconstruction progress, legacy-debt version,
-`compaction_generation` and persisted `parts_cursor`. An older live store can
-also retain `watch_coverage` and `watch_notices` tables even though the current
-source does not create or reference them. Their presence is not proof of a
-current writer or an automatic cleanup path; published source and the resident
-host's source can differ.
+Catalog and Agenda attach their derived tables separately. On open, one explicit
+`Store.batch` transfers only the incident bodies named by session
+`pending_escalations` into `escalations`, then directly drops `permissions`,
+`incidents`, `watch_coverage`, `watch_notices` and `row_sets`, and deletes
+`meta.stream_ends_through`. No v2 migration rewrites event, Neon or row bodies.
+The row payload tables and the Projector source remain unchanged for Phase 3.
+Inline projection is retired and file rows are the default. This branch-only
+intermediate state is not a standalone Projector activation: its legacy-schema
+dependencies are removed at the later unit join.
 
 `events.detail` for a native frame is small metadata (including
 `detail.source_index` via `stream_header` on new ingress), not its full JSON
-body. New Claude `permissions` writes persist compact canonical v2
-(`response_raw`, original Workflowy `association` once, and typed outer-frame
-`request_ref` + SHA-256 instead of duplicated `request_raw` / `input_raw` /
-`updated_input_raw`), decoded via `view='decision'` without raw reads and
-hydrated via `view='receipt'` + `Store.request_raw` on public reads. New
-`incidents` writes persist canonical v2 atomically in one `Store.batch` (flat
-current SQL routing fields + immutable `_event` + one immutable `detail` with
-`request_ref` on permission requests, and a tiny reference event in
-`events.detail`); default `Store.replay` and `Store.incidents` are
-metadata-only while explicit `Store.incident(..., include_request_raw=True)`
-hydrates raw. Pre-existing v1 permission and incident rows stay readable
-without write-on-read migration until whole-conversation `forget`. See
-[opc-rows.md](opc-rows.md) for the exact v2 payload seams, stream-closure
-rules, local revision coverage and coded unavailable responses.
+body. Native permission dedupe is generation-local memory; only active Workflowy
+associations, exact response decisions and outcomes persist in
+`workflowy_invocations`, wiped at generation exit. Attention alone creates an
+`escalations` row. Singular `incident` and `resolve_incident` keep their live
+Manager shape over that table; ordinary operational notices remain journal events.
+Plural `incidents`, `permission_receipt` and host IPC `subscribe` are retired.
+
+Legacy `receipts` are recreated atomically while `events` still exists. An exact
+original is stored once, an equal submission is null on disk, a distinct submission
+is kept, and `body_sha256` hashes the original UTF-8 bytes. Existing intent cursors
+or matching user-intent events backfill `queued` and `accepted_seq`; `receipt_seq`
+starts at the maximum event or backfilled acceptance sequence. Every new admission
+increments it inside the same transaction before enqueueing stdin. Only the Store
+read boundary restores `submitted = original`, exposing every existing status flag
+unchanged to Door, Desk, recovery and IPC readers.
+
+Bounded maintenance expires receipts 30 days after session closure, resolved
+escalations after 30 days, quota checks after 90 days, finished observer reports
+after seven days and Neon events after 30 days. Responded or terminal Claude
+controls retire with their generation. ACP-frame and stderr copies no longer
+write Neon event rows; native-hook offset pointers remain.
 
 ## Commit is not always durable acceptance
 
@@ -160,13 +161,13 @@ flowchart TD
 Group mode batches pending durability work at least every 25 ms and wakes
 channel readers using inotify with a 50 ms fallback sweep. Ordinary data
 reads coalesce for 100 ms; control frames and results wake promptly.
-`_Records` coalesces only Claude session-record volatile keys, normally
-flushing within about 250 ms. It does not suppress Neon record writes.
+`_Records` retains bounded activity and non-null subagent cursor coalescing.
+Adoption keeps the committed timestamps; no event-history re-derivation runs.
 Projection passes into the separate rows file use WAL with `synchronous=NORMAL`:
 those rows are derived, not the acceptance journal.
 
 Under group sync, Claude working-store maintenance (`Host.maintain_working_store`,
-`Host._delete_legacy_set_slice`, `Store.retire_stream_batch(defer_sync=True)`
+`Store.retire_stream_batch(defer_sync=True)`
 and `Store.reclaim_pages(defer_sync=True)`) runs through **deferred**
 `Store.batch` / tracked commits so it rides on `Syncer`'s background log round
 and existing `PASSIVE` checkpoint / `_finish_log` tail without inline
@@ -184,6 +185,11 @@ ACP frames and mutations, for each record whose JSON text changed (`Store.agy_pu
 statement, commit, version bump or sync when the text is equal, part 1 R1, [ap:HD87GC]). A
 changed `agy_put` also sets `agy_backfill.card = 0` and `agy_meta.derived_version` in
 the same transaction, then wakes the card publisher; it never publishes.
+`agy_put_encoded` accepts `AgyEncodedPut` or legacy five-tuples and compares all
+texts before opening a batch, including intra-frame rewrites. An unchanged frame
+makes no commit, version increment, sync or wake. A changed frame bumps the shared
+version once by its changed-host count and updates each host's metadata once;
+card wakes follow the outer commit.
 
 Every Neon write commits **deferred** (part 1 R5): `Store.agy_put`'s own batch, `agy_put_encoded`,
 `agy_event` and every outer batch the Neon code opens (`defer_sync=True`), so under group sync no
@@ -191,7 +197,9 @@ Neon site reaches `Syncer._inline` and the group round syncs them. The retained 
 `stdin.bin`, a pipe's `stdout.bin`/`stderr.bin`) are appended by `Store.append_raw`, Claude's raw path; a
 channel file read up to an offset commit and the transcript capture are synced by `Store.sync_raw`: the
 Syncer's raw hook takes each into the next round, before the log sync covering the commit that names the
-bytes (inline: fsynced there, as before; a new file's directory once). Delivery's retained originals go
+bytes. A newly created capture's parent directory goes through `Store.created_hook`
+to `Syncer._made` strictly while the Syncer is running; otherwise it is fsynced
+inline. Delivery's retained originals go
 through `Store.agy_file_put` to the Syncer's group file variants (`Store.group_files`). Each effect waits
 at `Syncer.durable` first: `Native.send` after its receipt commits and before the prompt frame, the
 `closing` record before ACP `session/close`, the launch facts before the spawn, the `_hook` response

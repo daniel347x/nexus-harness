@@ -722,7 +722,7 @@ def _undelivered_input_ids(store, record, sid):
 #   id=opc@ClaudeNativeSession,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Owns one journaled CLI writer on the pipe or kernel-channel seam with native projection and lexical Workflowy decisions; channels checkpoint complete frames without appending output and close through end_session, while child records stay separate.,
+#   comment=Own one journaled CLI writer with native-state projection, active-generation request dedupe and persisted Workflowy associations; no inline row-set owner, while channel checkpoints, end_session closes and separate child records remain.,
 # ]
 class NativeSession:
     def __init__(self, host, record, process, lock_fd):
@@ -734,7 +734,7 @@ class NativeSession:
             self.process.on_end_input = lambda: self.control('end_session')
         elif getattr(process, 'stdin', None) is not None:
             self.process.end_input = self.process.stdin.close
-        self.rows = SqliteRows(self.store, self.sid)
+        self.rows = None  # inline host row_sets projection is retired
         self.writes = asyncio.Queue()  # intents are also durable; no subscriber queue
         self.writer_busy = False
         # C1 (clarification 145): the intent cursors of the inputs enqueue queued inside a transaction still open (a
@@ -746,6 +746,11 @@ class NativeSession:
         self.control_start_lock = asyncio.Lock()
         self.workflowy_ready_lock = asyncio.Lock()
         self.workflowy_invocations = WorkflowyInvocations()
+        self.permission_decisions = {}  # (sid, generation, request_id) -> (decision, commit sequence)
+        decisions, outcomes = self.store.workflowy_invocation_facts(self.sid, self.generation)
+        self.workflowy_invocations.restore(decisions, outcomes)
+        for decision in decisions:
+            self.permission_decisions[(self.sid, self.generation, decision['request_id'])] = (decision, -1)
         self.workflowy_permission_tasks = {}
         self.workflowy_bearer = None  # Private child environment value, never a record/log field.
         self.tasks = []
@@ -907,7 +912,7 @@ class NativeSession:
     #   id=opc@NativeSession.restore_committed,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=The rolled-back read's restore, in either sync mode: first the inputs it queued for the writer are retired (C1, clarification 145: never written, never resent, the request left to its existing recovery), then the live record returns to the last committed one and the row cache reloads.,
+    #   comment=Restore a rolled-back read in either sync mode: retire its queued effects, restore the committed session and pending set, discard uncommitted request dedupe and reload active Workflowy associations; no event-history re-derivation or inline row cache is required.,
     # ]
     def restore_committed(self):
         """After a rolled-back read the live record returns to the last committed one, so memory and the store agree
@@ -926,14 +931,18 @@ class NativeSession:
             self.queued_in_transaction, self.queued_at = [], None
         try:
             stored = self.store.get('sessions', self.sid)
-            self.rows.reload()
+            if self.rows is not None:
+                self.rows.reload()
         except Exception:
             return  # the store cannot even be read: the live state stays the only truthful surface
         if stored is not None:
             self.record.clear()
             self.record.update(stored)
             self.pending = set(stored.get('pending_message_uuids') or [])
-            syncer.rederive(self.host, self.record, self)  # line R2 (R2.13): volatile keys a held write left behind
+            self.permission_decisions = {key: value for key, value in self.permission_decisions.items()
+                                         if value[1] != self.store.commit_seq}
+            self.workflowy_invocations = WorkflowyInvocations()
+            self.workflowy_invocations.restore(*self.store.workflowy_invocation_facts(self.sid, self.generation))
 
     @contextmanager
     def admission(self, group):
@@ -960,7 +969,8 @@ class NativeSession:
                 self.record.clear()
                 self.record.update(record)
                 try:
-                    self.rows.reload()
+                    if self.rows is not None:
+                        self.rows.reload()
                 except Exception:
                     pass                        # unreadable now: the row cache's sync() reloads it at its next use
             else:
@@ -1523,7 +1533,7 @@ class NativeSession:
     #   id=opc@NativeSession.frame,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Ingest one stdout frame: parse, journal small native_frame metadata plus detail.source_index (via shared stream_header) and raw byte coordinates into events while raw JSON stays in stdout.bin, update activity timestamps (excluding host-provoked replies), then project native state and call clocks; stream events also feed durable rows.,
+    #   comment=Ingest a stdout frame into v1 event metadata, source_index and exact raw coordinates, stamp only self-originated activity and project native state/call clocks; last_native_cursor is no longer written and file rows remain a separate consumer.,
     # ]
     def frame(self, data, offset, length, unsupported=False, unterminated=False, arrival_time=None):
         raw_ref = {'stream': 'stdout', 'offset': offset, 'length': length,
@@ -1562,7 +1572,7 @@ class NativeSession:
             from .collector import end_items_on_record
             end_items_on_record(self.record, lambda row: row.get('reason', '').startswith('stalled:'),
                                 at=self.host.supervisor.clock())
-        self.update(last_native_cursor=cursor, **self.dated(kind, detail, raw_ref))
+        self.update(**self.dated(kind, detail, raw_ref))
         self.frame_number += 1
         if kind == 'unknown_frame' or unterminated:
             self.update(protocol_attention=True, annual_turn_unreached=False)
@@ -1593,7 +1603,7 @@ class NativeSession:
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,opc-rows,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Project native-frame operating state (distinct from row projection): isolates Agent scopes, consumes stream_event boundaries for usage/completed_call, early tool tracking, settlement resets and context_revision, enumerates all initialize/readback pending arrays with exact outer-frame source_path into permission, tracks same-key Workflowy outcomes and annual-auth turn activity; ignores system/thinking_tokens and never treats synthetic diagnostics as model/usage witnesses.,
+    #   comment=Project native operating state with existing Agent isolation, call clocks, pending-request paths and annual-auth rules; persist active-generation Workflowy outcomes beside their associations rather than reading a permissions table, without inventing usage from synthetic diagnostics.,
     # ]
     def project(self, event, text, cursor):
         from .accounts import ANNUAL_OAUTH
@@ -1611,9 +1621,12 @@ class NativeSession:
                 if isinstance(block, dict) and block.get('type') == 'tool_result':
                     row = self.workflowy_invocations.observe(block, event.get('tool_use_result'))
                     if row:
-                        self.event('workflowy_invocation_outcome', {'tool_use_id': row['tool_use_id'],
+                        outcome = {'tool_use_id': row['tool_use_id'],
                             'invocation_id': row['invocation_id'], 'state': row['state'], 'frame_cursor': cursor,
-                            **({'retry_after': row['retry_after']} if row.get('retry_after') else {})})
+                            **({'retry_after': row['retry_after']} if row.get('retry_after') else {})}
+                        if self.process.returncode is None:
+                            self.store.workflowy_invocation_put(self.sid, self.generation, row, outcome=outcome)
+                        self.event('workflowy_invocation_outcome', outcome)
                         if row['state'] in ('ambiguous', 'not_sent') and self.record.get('workflowy_ready'):
                             self.update(workflowy_ready=False)
                             task = asyncio.create_task(self.wait_workflowy_tools())
@@ -2126,7 +2139,7 @@ class NativeSession:
     #   id=opc@NativeSession.permission,
     #   slice_labels=opc-claude-seats,opc-rows,
     #   kind=ast,
-    #   comment=Answer lexical permissions (routing hook_callback with source_path to the same permissions table), emit a permission_request incident carrying typed request_ref (not duplicated request_raw), and persist compact canonical v2 permissions.body with response_raw, original Workflowy association once and request_ref/SHA-256; checks cross-generation duplicates via view='decision' hash comparison without raw reads and applies root-search/delete-guard fallback when PreToolUse never answered.,
+    #   comment=Answer lexical native permissions with active-generation in-memory request dedupe and existing root-search/delete-guard policy; only Workflowy associations and exact responses persist in workflowy_invocations, with no permissions table or cross-generation/event-history lookup.,
     # ]
     def permission(self, event, text, cursor, *, workflowy_capability=None, source_path=()):
         """Replay exact decisions only after associating their original invocation with this observer."""
@@ -2168,17 +2181,11 @@ class NativeSession:
             self.host.supervisor.incident(self.record, 'unsupported_control_request', 'escalate', cursor,
                 sorted(self.pending), {'request_id': rid, 'subtype': request.get('subtype')}, True)
             return
-        previous = self.store.permission(self.sid, self.generation, rid, view='decision')
+        previous = self._permission_decision(rid)
         if previous:
             invocation = previous.get('workflowy_invocation')
             if invocation:
-                # The deliberate cross-generation rid lookup returns ORIGINAL facts, never incoming input.
-                generations = (previous.get('decision_generation', self.generation), self.generation)
-                outcomes = [json.loads(row[0]) for row in self.store.db.execute(
-                    "SELECT detail FROM events WHERE sid=? AND generation IN (?,?) "
-                    "AND kind='workflowy_invocation_outcome' "
-                    "AND json_extract(detail, '$.invocation_id')=? ORDER BY seq",
-                    (self.sid, *generations, invocation['invocation_id']))]
+                _, outcomes = self.store.workflowy_invocation_facts(self.sid, self.generation)
                 self.workflowy_invocations.merge_cached(previous, outcomes)
             self.event('permission_duplicate', {'request_id': rid, 'frame_cursor': cursor,
                        'original_cursor': previous['request_cursor'],
@@ -2241,7 +2248,7 @@ class NativeSession:
                 **({'workflowy_recovery_error': recovery_error} if recovery_error else {}),
                 **({'root_search': refusal.record()} if refusal else {}),
                 **({'delete_guard': deleting.record} if deleting else {})}
-        self.store.permission(self.sid, self.generation, rid, body, view='decision', request_ref=req_ref)
+        self._permission_decision(rid, {**body, 'request_hash': req_hash})
         if not input_present:
             self.event('permission_input_absent', {'request_id': rid, 'frame_cursor': cursor,
                        'behavior': 'allow', 'updated_input': 'omitted; no original input supplied'})
@@ -2252,6 +2259,18 @@ class NativeSession:
                     **({'root_search': refusal.record()} if refusal else {}),
                     **({'delete_guard': deleting.record} if deleting else {})})
         self.enqueue(response_raw.encode('utf-8') + b'\n', 'permission', {'request_id': rid})
+
+    def _permission_decision(self, rid, body=None):
+        """Only the native generation's requests; Workflowy bindings survive warm host adoption."""
+        identity = (self.sid, self.generation, rid)
+        if body is None:
+            value = self.permission_decisions.get(identity)
+            return value[0] if value else None
+        invocation = body.get('workflowy_invocation')
+        if invocation and self.process.returncode is None:
+            self.store.workflowy_invocation_put(self.sid, self.generation, invocation, decision=body)
+        self.permission_decisions[identity] = (body, self.store.commit_seq if self.store.depth else -1)
+        return body
 
     # @beacon[
     #   id=opc@NativeSession.workflowy_permission,
@@ -2291,7 +2310,7 @@ class NativeSession:
     #   id=opc@NativeSession.hook_callback,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Answers every native hook_callback at once (both PreToolUse hooks registered at initialize): denies root searches and enforces delete guard, hands a retired-conductor-guard callback to NativeSession.retired_conductor_hook, stores compact canonical v2 permission records with typed request_ref (preserving outer-frame source_path) and compares duplicate request IDs via view='decision' SHA-256 without raw reads.,
+    #   comment=Answer native hook callbacks under existing root-search, delete and retired-conductor policy, preserving outer-frame source paths and same-generation exact response dedupe in memory; no dead permissions table is written.,
     # ]
     def hook_callback(self, event, text, cursor, *, source_path=()):
         request = event.get('request', {})
@@ -2312,7 +2331,7 @@ class NativeSession:
         req_raw = member_raw(text, 'request')
         req_hash = hashlib.sha256(req_raw.encode('utf-8')).hexdigest()
         req_ref = {'cursor': cursor, 'path': [*source_path, 'request'], 'sha256': req_hash}
-        previous = self.store.permission(self.sid, self.generation, rid, view='decision')
+        previous = self._permission_decision(rid)
         if previous:
             self.event('permission_duplicate', {'request_id': rid, 'frame_cursor': cursor,
                        'original_cursor': previous['request_cursor'],
@@ -2351,7 +2370,7 @@ class NativeSession:
                 'callback_id': request.get('callback_id'), 'tool_name': hook_input.get('tool_name'),
                 'tool_use_id': tool_use_id, 'hook_cwd': hook_input.get('cwd'), 'cwd_known': cwd is not None,
                 'behavior': behavior, 'response_raw': response_raw, **records}
-        self.store.permission(self.sid, self.generation, rid, body, view='decision', request_ref=req_ref)
+        self._permission_decision(rid, {**body, 'request_hash': req_hash})
         self.event('hook_decision', {'request_id': rid, 'behavior': behavior, 'callback_id': body['callback_id'],
                    'tool_name': body['tool_name'], 'tool_use_id': tool_use_id, 'request_cursor': cursor,
                    'cwd_known': body['cwd_known'], **records})
@@ -2368,7 +2387,7 @@ class NativeSession:
     #   id=opc@NativeSession.retired_conductor_hook,
     #   slice_labels=opc-claude-seats,opc-addressing,
     #   kind=ast,
-    #   comment=Answers one retired-conductor-guard PreToolUse callback: a Conductor or its fork with a bound program is answered by index-only Room.holds through conductor_fence.workflowy_refusal, so a mutating Workflowy call is denied with the canonical refusal before Workflowy runs while read-only verbs, every other role and a guard failure pass untouched.,
+    #   comment=Keep the existing Room.holds retired-Conductor policy and canonical callback response; retain exact same-generation response dedupe in memory instead of writing the dropped permissions table, with all read-only, other-role and guard-failure pass-through unchanged.,
     # ]
     def retired_conductor_hook(self, request, hook_input, rid, cursor, req_raw, req_ref, tool_use_id):
         """Deny a retired Conductor's mutating Workflowy call; every other call is no opinion."""
@@ -2386,7 +2405,7 @@ class NativeSession:
                 'hook_cwd': hook_input.get('cwd'), 'cwd_known': isinstance(hook_input.get('cwd'), str),
                 'behavior': 'deny' if denial else 'no_opinion', 'response_raw': response_raw,
                 **({'retired_conductor_guard': {'reason': denial}} if denial else {})}
-        self.store.permission(self.sid, self.generation, rid, body, view='decision', request_ref=req_ref)
+        self._permission_decision(rid, {**body, 'request_hash': req_ref['sha256']})
         self.event('retired_conductor_guard', {'request_id': rid, 'tool_name': hook_input.get('tool_name'),
                    'tool_use_id': tool_use_id, 'request_cursor': cursor, 'denied': bool(denial),
                    **({'reason': denial} if denial else {})})
@@ -2500,7 +2519,7 @@ class NativeSession:
     #   id=opc@NativeSession.exited,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Await channel pidfd once (pipes keep their PID-exit observer), then journal exit before drain EOF with adopted unknown codes explicitly null; close only local input/owned UUID fd and release the settled owner, never a timeout-driven kill.,
+    #   comment=Await native exit and immediately retire active-generation Workflowy bindings and terminal controls, then settle drains and retire once more before release; unknown codes stay honest and no timeout-driven kill is added.,
     # ]
     async def exited(self):
         self._exit_task = asyncio.current_task()
@@ -2527,6 +2546,7 @@ class NativeSession:
         exit_cursor = None
         try:
             exit_cursor = self.event('process_exit', {**exit_values, 'pending_message_uuids': sorted(self.pending)})
+            self.store.retire_generation(self.sid, self.generation)
             before = self.record['state']
             self.update(state='exited_draining', **exit_values, owner='draining',
                         pending_message_uuids=sorted(self.pending), state_before_exit=before)
@@ -2545,6 +2565,8 @@ class NativeSession:
                 try:
                     self.update(state='exited', owner='gone')
                     self.event('process_drains_settled', exit_values)
+                    self.store.retire_generation(self.sid, self.generation)
+                    self.permission_decisions.clear()
                 except Exception as error:
                     self.failed_storage(error)
             if self.lock_fd is not None:
@@ -2561,7 +2583,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Delegates only_if_idle admission to session_card.may_send over claude_card (N1); steer path unchanged. Journals one user line per caller UUID under command_lock and group sync barrier, keeping strictly pre-input SendBusy and exact duplicate idempotence. An additive validated mail_meta rides its own receipt fields (mail, author_kind) outside validate_stamp's eight-key cap, and never changes admission or refusal.,
+    #   comment=Keep existing Send and steer admission policy, exact duplicate idempotence and mail metadata; allocate a compact exact receipt and monotonic acceptance sequence in one Store.batch before any stdin enqueue, in both sync modes, then honor the group durability barrier.,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None, stamp=None,
                    only_if_idle=False, reply=None, mail_meta=None):
@@ -2643,8 +2665,7 @@ class NativeSession:
             # [ap:NXP6NK] §3): under group sync its live state shares that commit/abort boundary (``admission``): a
             # rollback puts it back exactly, and its input reaches the writer only once the transaction has committed.
             group = getattr(self.host, 'syncer', None) is not None
-            with self.store.deferred(), self.admission(group) as queued, (
-                    self.store.batch() if group else self.store.deferred()):
+            with self.store.deferred(), self.admission(True) as queued, self.store.batch():
                 superseded = None
                 if self.record.get('pending_recovery') and recovery_id != self.record['pending_recovery']:
                     # Dan's own message replaces a still-scheduled automatic `continue` (two inputs
@@ -2663,6 +2684,8 @@ class NativeSession:
                     'message_uuid': mid, 'original': original, 'submitted': submitted,
                     'original_sha256': hashlib.sha256(original.encode()).hexdigest(),
                     'submitted_sha256': hashlib.sha256(submitted.encode()).hexdigest(),
+                    'body_sha256': hashlib.sha256(original.encode('utf-8')).hexdigest(),
+                    'accepted_at': time.time(),
                     'status': 'accepted', 'durable': True, 'written': False, 'acknowledged': False,
                      'started': False, 'completed': False, 'results': []}
                 if steer:
@@ -2698,7 +2721,7 @@ class NativeSession:
                     receipt['superseded_recovery'] = superseded
                 if self.infrastructure_error:
                     raise coded(RuntimeError('durability unavailable: Send refused'), DURABILITY_UNAVAILABLE)
-                self.store.put('receipts', self.sid, receipt, mid)
+                self.store.admit_receipt(self.sid, mid, receipt)
                 # Read back before attempting stdin. This receipt never authorizes blind replay.
                 if self.store.get('receipts', self.sid, mid) != receipt:
                     raise OSError('exact original receipt readback failed')
@@ -2756,14 +2779,14 @@ class NativeSession:
     #   id=opc@NativeSession.clear_quota_halt,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=The operator's next accepted input ends a usage-limit halt: quota_halt moves to last_quota_halt and the quota_halt escalation (carried into a resumed or reconnected generation) is dispositioned by that input. Never a refusal.,
+    #   comment=The next accepted operator input ends its usage-limit halt and dispositions the retained quota_halt escalation through the live escalation store, including carried generations; open alerts never become a Send refusal.,
     # ]
     def clear_quota_halt(self, mid):
         halt = self.record.get('quota_halt')
         if halt:
             self.update(quota_halt=None, last_quota_halt={**halt, 'cleared_by_input': mid, 'cleared_at': time.time()})
         for iid in list(self.record.get('pending_escalations') or []):
-            if (self.store.get('incidents', self.sid, iid) or {}).get('category') == 'quota_halt':
+            if (self.store.incident(self.sid, iid) or {}).get('category') == 'quota_halt':
                 self.host.supervisor.resolve_incident(self.sid, iid, f'usage-limit halt answered by the next input {mid}')
 
     def control(self, subtype, request=None, request_id=None, *, settlement_readback=False):
@@ -2851,7 +2874,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Open the exclusive Store, enforce that optional test_config_dir is allowed only on isolated non-production hosts outside ~/.claude (B3), capture immutable startup published-source identity for health and start receipts, and preserve committed annual revocations under revision-only keys before normal Catalog and native reconstruction. Attach existing Reader, rows, sync and separate Antigravity ownership; retain indexed settled-card skips and route sign-in notices only from the primary host.,
+    #   comment=Open the exclusive control Store and immutable published-source identity, retain existing isolated-test and annual-auth rules, and attach Reader, sync and separate Neon ownership; inline row_sets storage is retired and file rows are selected before native reconstruction.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2963,9 +2986,12 @@ class Host:
         self.frontdoor = frontdoor.attach(self)
         self.reader = reader.attach(self)
         self.agenda = agenda.attach(self)
-        self.projector = projector.attach(self)  # line R1 (R1.2): None inline; file mode: the Projector's link
-        # Inline, Store.event projects each frame inside its own read's transaction; file mode, nothing here does.
-        self.store.rows_writer = self.append_rows if self.projector is None else None
+        previous_rows_mode = projector.start_override('file')
+        try:
+            self.projector = projector.attach(self)
+        finally:
+            projector.start_override(previous_rows_mode)
+        self.store.rows_writer = None
         self.supervisor_task = None
         self.rows_backfill_task = None
         self.forget_task = None
@@ -2992,11 +3018,6 @@ class Host:
         self._n1_cycle_deleted, self._n1_cycle_head = False, None
         self.rows_backfill_status = 'idle'
         self._ws_after = None
-        self._ws_floor_scan = None
-        self._ws_inline_pre_first = None
-        self._ws_parts_cursor = None
-        self._ws_parts_cursor_loaded = False
-        self._ws_parts_persisted = None
         self._ws_running = False
         self._reclaim_pages = RECLAIM_INITIAL_PAGES
         self._reclaim_seen_commit = None
@@ -3136,7 +3157,7 @@ class Host:
     #   id=opc@Host.append_rows,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Atomic bounded append projection: an index range of at most 251 events admits one 250-event page, otherwise queue and wake background catch-up; a SAVEPOINT rolls failed derived work back, reloads its cache and persists unreadable while raw events commit. Inline it runs in each read's batch; file mode (line R1) only in the Projector's pass, unbound on its stand-in store, where the pass's stop cuts a long first page at an event boundary and queues the rest.,
+    #   comment=The retained file Projector's bounded append owner, unbound on its rows-file stand-in: admit one 250-event page or queue it, isolate failed derived work with a SAVEPOINT, and cut long pages at event boundaries; the native host installs no inline rows writer.,
     # ]
     def append_rows(self, sid, frames=None, stop=None):
         """Project at most one page in the append batch; queued history never delays raw evidence. ``stop`` (line R1's
@@ -3599,12 +3620,13 @@ class Host:
     #   id=opc@Host.run_forgets,
     #   slice_labels=opc-basic,opc-rows,opc-claude-host-sessions,opc-host-store,
     #   kind=ast,
-    #   comment=The single background forget worker: confirms file-mode Projector deletion first, then deletes FORGET_TABLES (16 per-session tables including working_store) in measured exact-sid Store.batch slices of at most 2000 rows with a 3 ms adaptive transaction target and eight zero-delay loop turns so socket I/O progresses, removes files in an executor and clears forget_pending; empty_sid removes only the six row tables and finishes its meta marker. Failures keep the durable pending marker for restart.,
+    #   comment=The single bounded background forget worker deletes surviving FORGET_TABLES in adaptive exact-sid batches, yields to socket I/O, removes files in an executor and clears durable pending markers; the retired row-set Projector no longer gates native control deletion, and empty-sid cleanup names only retained row payload tables.,
     # ]
     async def run_forgets(self):
         """No transaction crosses a yield; both session and junk markers survive cancellation.
 
-        Session deletion follows FORGET_TABLES, including task-input pointers and their coverage.
+        Session deletion follows FORGET_TABLES, including task-input pointers and their coverage,
+        without waiting on the retired row-set Projector.
         Several zero-delay turns let a pending socket request traverse accept/read/
         dispatch/write without waiting behind several deletion slices. This is
         cooperative I/O priority, not a timer, rate limit or cooling-off delay.
@@ -3621,8 +3643,6 @@ class Host:
                         await self.run_neon_forget(sid[4:])  # P4 N1.2: a Neon execution's own deleter
                         self.forget_done += 1
                         continue
-                    if sid and self.projector is not None:
-                        await self.projector.forget(sid)  # line R1 (R1.6): the rows file's set first, confirmed
                     limit = 2000
                     # N2 piece 2: the session's observations (sid '', found by owner) go with it.
                     owned = ('observations',) if sid and self.store.observations_indexed else ()
@@ -3665,279 +3685,11 @@ class Host:
             return True
         return self.store._tombstone_working_store(sid) is not None
 
-    def _delete_legacy_set_slice(self, sid, *, limit=500):
-        """Delete obsolete legacy tables for sid in host.sqlite3, marking legacy_deleting first and deleting row_sets last."""
-        if self._forget_active_for(sid):
-            return False, 0
-        row = self.store.db.execute('SELECT body FROM row_sets WHERE sid=?', (sid,)).fetchone()
-        if row is None:
-            return True, 0
-        removed = 0
-        done = False
-        with self.store.batch(defer_sync=True):
-            try:
-                state = json.loads(row[0])
-            except ValueError:
-                state = {}
-            if isinstance(state, dict) and not state.get('legacy_deleting'):
-                state['legacy_deleting'] = True
-                self.store.db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)',
-                                      (sid, json.dumps(state, ensure_ascii=False, separators=(',', ':'))))
-            budget = max(1, int(limit))
-            for tbl in LEGACY_CHILD_TABLES:
-                if budget <= 0:
-                    break
-                n = self.store.db.execute(
-                    f'DELETE FROM {tbl} WHERE rowid IN (SELECT rowid FROM {tbl} WHERE sid=? LIMIT ?)',
-                    (sid, budget)).rowcount
-                removed += n
-                budget -= n
-            left = any(self.store.db.execute(f'SELECT 1 FROM {tbl} WHERE sid=? LIMIT 1', (sid,)).fetchone()
-                       is not None for tbl in LEGACY_CHILD_TABLES)
-            if not left:
-                self.store.db.execute('DELETE FROM row_sets WHERE sid=?', (sid,))
-                removed += 1
-                done = True
-                ws = self.store._working_store_row(sid)
-                c = ws.setdefault('counters', {})
-                c['legacy_deleted'] = int(c.get('legacy_deleted', 0)) + 1
-                ws.setdefault('continuations', {})['legacy'] = None
-                self.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
-                                      (sid, json.dumps(ws, ensure_ascii=False, separators=(',', ':'))))
-                g = self.store._global_working_store()
-                gc_ = g.setdefault('counters', {})
-                gc_['legacy_deleted'] = int(gc_.get('legacy_deleted', 0)) + 1
-                self.store._save_global_working_store(g)
-        return done, removed
-
-    def _inline_working_store_candidates(self, after=None, limit=ROW_PAGE_EVENTS, *, deadline=None):
-        """Scan host.sqlite3's own row_sets/rows in bounded (sid, changed, ordinal, origin) slices for inline maintenance."""
-        limit = min(max(int(limit), 1), ROW_PAGE_EVENTS)
-        inspect_budget = limit
-        after_key = _parse_candidate_after(after)
-        if deadline is None:
-            deadline = self.monotonic() + (ROW_SLICE_MS / 1000.0)
-        prev_floor_scan = self._ws_floor_scan
-        self._ws_floor_scan = None
-        self._ws_inline_pre_first = None
-        identity = self.store.identity
-        store_epoch = self.store._store_epoch()
-        candidates, candidate_keys = [], []
-        last_key = list(after_key) if after_key is not None else None
-        pre_first_key = None
-        has_more = False
-        stopped = False
-        inspected = 0
-        stream_floors = {}
-        diag_cache = {}
-
-        def has_scope_diagnostic(sid, scope, lo_seq, hi_seq):
-            dkey = (sid, scope)
-            seqs = diag_cache.get(dkey)
-            if seqs is None:
-                parsed = []
-                unparseable = False
-                for (dbody,) in self.store.db.execute(
-                        'SELECT body FROM row_diagnostics WHERE sid=? AND scope=?', (sid, scope)):
-                    try:
-                        cur = json.loads(dbody).get('cursor')
-                        if isinstance(cur, str) and ':' in cur:
-                            parsed.append(int(cur.rsplit(':', 1)[1]))
-                    except (ValueError, TypeError):
-                        unparseable = True
-                        break
-                seqs = True if unparseable else tuple(sorted(parsed))
-                diag_cache[dkey] = seqs
-            if seqs is True:
-                return True
-            if not seqs:
-                return False
-            pos = bisect_left(seqs, lo_seq)
-            return pos < len(seqs) and seqs[pos] <= hi_seq
-
-        def fetch_sets(cursor, inclusive, count):
-            op_sql = '>=' if inclusive else '>'
-            fetched = self.store.db.execute(
-                f"SELECT sid, body FROM row_sets WHERE sid!='' AND sid{op_sql}? ORDER BY sid LIMIT ?",
-                (cursor, count + 1)).fetchall()
-            return fetched[:count], len(fetched) > count
-
-        def note_skipped(key_list):
-            nonlocal last_key, pre_first_key
-            last_key = key_list
-            if not candidates:
-                pre_first_key = key_list
-
-        if after_key is None:
-            set_cursor, set_inclusive = '', True
-        elif _is_end_of_sid_key(after_key):
-            set_cursor, set_inclusive = after_key[0], False
-        else:
-            set_cursor, set_inclusive = after_key[0], True
-
-        while not stopped:
-            remaining = inspect_budget - inspected
-            if remaining <= 0 or len(candidates) >= limit:
-                has_more = True
-                stopped = True
-                break
-            batch_want = min(remaining, _CANDIDATE_SET_BATCH)
-            set_rows, more_sets_after_batch = fetch_sets(set_cursor, set_inclusive, batch_want)
-            if not set_rows:
-                break
-            for idx_set, (sid, sbody) in enumerate(set_rows):
-                more_sets_after_this = (idx_set + 1 < len(set_rows)) or more_sets_after_batch
-                if len(candidates) >= limit or inspected >= inspect_budget:
-                    has_more = True
-                    stopped = True
-                    break
-                if inspected > 0 and self.monotonic() >= deadline:
-                    has_more = True
-                    stopped = True
-                    break
-                if self._forget_active_for(sid):
-                    inspected += 1
-                    if more_sets_after_this:
-                        note_skipped([sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, ''])
-                    continue
-                try:
-                    state = json.loads(sbody)
-                except ValueError:
-                    inspected += 1
-                    if more_sets_after_this:
-                        note_skipped([sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, ''])
-                    continue
-                if not isinstance(state, dict) or state.get('legacy_deleting') or state.get('status') == 'unreadable':
-                    inspected += 1
-                    if more_sets_after_this:
-                        note_skipped([sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, ''])
-                    continue
-                state = dict(state)
-                state.setdefault('source_complete', SqliteRows.source_complete_for(self.store.db, sid, state))
-                if state['source_complete'] is not True:
-                    inspected += 1
-                    if more_sets_after_this:
-                        note_skipped([sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, ''])
-                    continue
-                ws = self.store._working_store_row(sid)
-                retired_through, retired_origins = _retired_lookup(ws)
-                open_origins, min_pending = _seed_min_pending(state, ws)
-                row_epoch = str(state.get('epoch') or '')
-                if after_key is None or sid > after_key[0] or (sid == after_key[0] and after_key[1] < 0):
-                    tracking_floor = True
-                elif (prev_floor_scan is not None
-                      and prev_floor_scan[0] == sid
-                      and prev_floor_scan[1] == row_epoch
-                      and prev_floor_scan[2] == after_key):
-                    tracking_floor = True
-                    if prev_floor_scan[3] is not None:
-                        min_pending = prev_floor_scan[3] if min_pending is None else min(min_pending, prev_floor_scan[3])
-                else:
-                    tracking_floor = False
-                row_budget = inspect_budget - inspected
-                if row_budget <= 0:
-                    has_more = True
-                    stopped = True
-                    break
-                if after_key is not None and sid == after_key[0]:
-                    rows_raw = self.store.db.execute(
-                        "SELECT changed, ordinal, origin, body FROM rows "
-                        "WHERE sid=? AND kind='assistant' AND (changed, ordinal, origin) > (?, ?, ?) "
-                        'ORDER BY changed, ordinal, origin LIMIT ?',
-                        (sid, after_key[1], after_key[2], after_key[3], row_budget + 1)).fetchall()
-                else:
-                    rows_raw = self.store.db.execute(
-                        "SELECT changed, ordinal, origin, body FROM rows "
-                        "WHERE sid=? AND kind='assistant' ORDER BY changed, ordinal, origin LIMIT ?",
-                        (sid, row_budget + 1)).fetchall()
-                more_rows_in_sid = len(rows_raw) > row_budget
-                rows_slice = rows_raw[:row_budget]
-                if not rows_slice:
-                    inspected += 1
-                    if tracking_floor and state.get('status') == 'complete':
-                        floor = _floor_compactable(ws, min_pending)
-                        if floor is not None:
-                            stream_floors[sid] = floor
-                    if more_sets_after_this:
-                        note_skipped([sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, ''])
-                    continue
-                for changed, ordinal, origin, rbody in rows_slice:
-                    if len(candidates) >= limit or inspected >= inspect_budget:
-                        has_more = True
-                        stopped = True
-                        break
-                    if inspected > 0 and self.monotonic() >= deadline:
-                        has_more = True
-                        stopped = True
-                        break
-                    item_key = [sid, int(changed), int(ordinal), str(origin)]
-                    inspected += 1
-                    origin_seq = _origin_seq(str(origin))
-                    if (origin_seq is not None and origin_seq > 0
-                            and (origin_seq <= retired_through or origin_seq in retired_origins)):
-                        note_skipped(item_key)
-                        continue
-                    try:
-                        raw_row = json.loads(rbody)
-                    except ValueError:
-                        if tracking_floor:
-                            pin = origin_seq if origin_seq is not None else 0
-                            min_pending = pin if min_pending is None else min(min_pending, pin)
-                        note_skipped(item_key)
-                        continue
-                    if tracking_floor and _row_pins_floor(raw_row, origin, open_origins):
-                        pin = origin_seq if origin_seq is not None else 0
-                        min_pending = pin if min_pending is None else min(min_pending, pin)
-                    plan = retirement_plan(raw_row, state,
-                                           {'store': identity, 'store_epoch': store_epoch, 'sid': sid})
-                    if plan is None:
-                        note_skipped(item_key)
-                        continue
-                    if origin_seq is None:
-                        origin_seq = _origin_seq(str(origin))
-                    if _stream_limited(ws, str(origin), plan['row_epoch'], plan['scan_bound']):
-                        note_skipped(item_key)
-                        continue
-                    if has_scope_diagnostic(sid, plan['scope'], origin_seq, plan['scan_bound']):
-                        note_skipped(item_key)
-                        continue
-                    if not candidates:
-                        self._ws_inline_pre_first = pre_first_key
-                    candidates.append(plan)
-                    candidate_keys.append([int(changed), int(ordinal)])
-                    last_key = item_key
-                if stopped:
-                    if (tracking_floor and last_key is not None
-                            and last_key[0] == sid
-                            and last_key[1] < _CANDIDATE_END_OF_SID):
-                        self._ws_floor_scan = (sid, row_epoch, tuple(last_key), min_pending)
-                    break
-                if more_rows_in_sid:
-                    has_more = True
-                    stopped = True
-                    if (tracking_floor and last_key is not None
-                            and last_key[0] == sid
-                            and last_key[1] < _CANDIDATE_END_OF_SID):
-                        self._ws_floor_scan = (sid, row_epoch, tuple(last_key), min_pending)
-                    break
-                if tracking_floor and state.get('status') == 'complete':
-                    floor = _floor_compactable(ws, min_pending)
-                    if floor is not None:
-                        stream_floors[sid] = floor
-                if more_sets_after_this:
-                    note_skipped([sid, _CANDIDATE_END_OF_SID, _CANDIDATE_END_OF_SID, ''])
-            if not stopped:
-                if not more_sets_after_batch:
-                    break
-                set_cursor = set_rows[-1][0]
-                set_inclusive = False
-        return candidates, candidate_keys, (last_key if has_more else None), has_more, stream_floors
-
     # @beacon[
     #   id=opc@Host.maintain_working_store,
     #   slice_labels=opc-rows,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Bounded core working-store maintenance on the event loop (250-entry / 20 ms cooperative slice budget, deferred durability under group sync, yielding to live I/O): retires closed-stream and legacy Claude row sets, honors forget precedence, runs closure_slice (pruning closed-generation Neon hook, hook_sha, delivered batch, and responded control rows with retired coverage), runs maintain_once_slices (duplicate observation_inventoried cleanup, forgotten sessions' observations, and 30-day finished observer_recoveries), and executes write-quiet idle, adaptive time-budgeted incremental page reclamation (<= 5 ms target, slow-seek cooldown) under Syncer checkpoint ownership.,
+    #   comment=Bounded file-row closed-stream maintenance with forget precedence, followed by existing Neon closure cleanup, seven-day observer-report and surviving control TTL steps, and unchanged idle-gated adaptive page reclamation; inline row_sets cleanup is retired and an unavailable Projector never stalls control maintenance.,
     # ]
     async def maintain_working_store(self, *, limit=ROW_PAGE_EVENTS):
         """One bounded cooperative maintenance pass on the core event loop; never blocks startup or live I/O."""
@@ -3961,27 +3713,8 @@ class Host:
                         self.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
                                               (fsid, json.dumps(ws, ensure_ascii=False, separators=(',', ':'))))
 
-        def run_inline_parts_slice(p_sid, p_origin, after_part):
-            with self.store.batch(defer_sync=True):
-                pres = SqliteRows(self.store, p_sid).collect_parts(p_origin, after=after_part, limit=limit)
-                if pres['deleted'] or pres['rewritten']:
-                    ws = self.store._working_store_row(p_sid)
-                    c = ws.setdefault('counters', {})
-                    c['parts_removed'] = int(c.get('parts_removed', 0)) + pres['deleted']
-                    c['parts_rewritten'] = int(c.get('parts_rewritten', 0)) + pres['rewritten']
-                    self.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
-                                          (p_sid, json.dumps(ws, ensure_ascii=False, separators=(',', ':'))))
-                    g = self.store._global_working_store()
-                    gc_ = g.setdefault('counters', {})
-                    gc_['parts_removed'] = int(gc_.get('parts_removed', 0)) + pres['deleted']
-                    gc_['parts_rewritten'] = int(gc_.get('parts_rewritten', 0)) + pres['rewritten']
-                    self.store._save_global_working_store(g)
-            return pres
-
         try:
-            if self.projector is not None:
-                if self.projector.state != 'serving':
-                    return {**summary, 'status': 'deferred', 'reason': 'projector_not_serving'}
+            if self.projector is not None and self.projector.state == 'serving':
                 page = await self.projector.working_store_candidates(after=self._ws_after, limit=limit)
                 deadline = self.monotonic() + (ROW_SLICE_MS / 1000.0)
                 if page.get('errors'):
@@ -3993,22 +3726,16 @@ class Host:
                             lims[err.get('code', 'link_error')] = err
                         self.store._save_global_working_store(g)
                 apply_stream_floors(page.get('stream_floors'))
-                legacy_items = list(page.get('legacy_ready') or ())
                 cand_items = list(page.get('candidates') or ())
                 cand_keys = page.get('candidate_keys')
                 have_keys = isinstance(cand_keys, list) and len(cand_keys) == len(cand_items)
                 work_items = []
                 if have_keys:
-                    for proof in legacy_items:
-                        psid = str(proof.get('sid') or '')
-                        work_items.append(('legacy', [psid, -1, -1, ''], proof))
                     for cand, ck in zip(cand_items, cand_keys):
                         work_items.append(('candidate', [str(cand.get('sid') or ''), int(ck[0]), int(ck[1]),
                                                          str(cand.get('origin') or '')], cand))
                     work_items.sort(key=lambda item: (item[1][0], item[1][1], item[1][2], item[1][3]))
                 else:
-                    for proof in legacy_items:
-                        work_items.append(('legacy', None, proof))
                     for cand in cand_items:
                         work_items.append(('candidate', None, cand))
                 fenced = False
@@ -4022,23 +3749,6 @@ class Host:
                     if not sid or self._forget_active_for(sid):
                         if not blocked and item_key is not None:
                             advance_to = item_key
-                        continue
-                    if kind == 'legacy':
-                        if not fenced and self.syncer is not None:
-                            await self.syncer.durable()
-                            fenced = True
-                        with self.store.deferred():
-                            done, _ = self._delete_legacy_set_slice(sid, limit=500)
-                        if done:
-                            summary['legacy_deleted'] += 1
-                            if not blocked and item_key is not None:
-                                advance_to = item_key
-                        else:
-                            blocked = True
-                        await asyncio.sleep(0)
-                        continue
-                    if self.store.db.execute('SELECT 1 FROM row_sets WHERE sid=?', (sid,)).fetchone() is not None:
-                        blocked = True  # Wait until sid's obsolete legacy copy is deleted.
                         continue
                     if not fenced and self.syncer is not None:
                         await self.syncer.durable()
@@ -4068,117 +3778,6 @@ class Host:
                     self._ws_after = page.get('next') if page.get('has_more') else None
                 else:
                     self._ws_after = advance_to
-            else:
-                candidates, cand_keys, next_key, has_more, stream_floors = self._inline_working_store_candidates(
-                    after=self._ws_after, limit=limit, deadline=deadline)
-                apply_stream_floors(stream_floors)
-                advance_to = (self._ws_inline_pre_first
-                              if (candidates and self._ws_inline_pre_first is not None)
-                              else self._ws_after)
-                blocked = False
-                for cand, ck in zip(candidates, cand_keys):
-                    item_key = [str(cand['sid']), int(ck[0]), int(ck[1]), str(cand['origin'])]
-                    if self.stopping or self.monotonic() >= deadline:
-                        blocked = True
-                        break
-                    if self._forget_active_for(cand['sid']):
-                        if not blocked:
-                            advance_to = item_key
-                        continue
-                    st_res = 'in_progress'
-                    while not self.stopping and self.monotonic() < deadline:
-                        with self.store.deferred():
-                            res = self.store.retire_stream_batch(
-                                cand, limit=limit, stop=lambda _ev: self.monotonic() >= deadline)
-                        summary['events_removed'] += res.get('events_removed', 0)
-                        if res.get('events_removed', 0) > 0 or res.get('stops_marked', 0) > 0:
-                            self.changed.set()
-                        st_res = res.get('status')
-                        if st_res == 'in_progress':
-                            await asyncio.sleep(0)
-                            continue
-                        break
-                    if st_res in ('complete', 'unavailable', 'skipped'):
-                        if not blocked:
-                            advance_to = item_key
-                    else:
-                        blocked = True
-                        if st_res == 'in_progress':
-                            break
-                    await asyncio.sleep(0)
-                if not blocked:
-                    self._ws_after = next_key if has_more else None
-                else:
-                    self._ws_after = advance_to
-                # Bounded inline row_parts collection with persisted within-origin after cursor.
-                if not self._ws_parts_cursor_loaded:
-                    loaded_pc = _parse_parts_cursor(self.store._global_working_store().get('parts_cursor'))
-                    self._ws_parts_cursor = loaded_pc
-                    self._ws_parts_persisted = loaded_pc
-                    self._ws_parts_cursor_loaded = True
-                prev_mid_sid = (self._ws_parts_cursor[0]
-                                if self._ws_parts_cursor is not None and self._ws_parts_cursor[2] is not None
-                                else None)
-                while not self.stopping and self.monotonic() < deadline:
-                    if self._ws_parts_cursor is not None and self._ws_parts_cursor[2] is not None:
-                        p_sid, p_origin, part_after = self._ws_parts_cursor
-                        if not p_sid or self._forget_active_for(p_sid):
-                            self._ws_parts_cursor = (p_sid, p_origin, None)
-                            continue
-                        pres = run_inline_parts_slice(p_sid, p_origin, part_after)
-                        summary['parts_removed'] += pres['deleted']
-                        summary['parts_rewritten'] += pres['rewritten']
-                        if pres['done']:
-                            self._ws_parts_cursor = (p_sid, p_origin, None)
-                        else:
-                            self._ws_parts_cursor = (p_sid, p_origin, int(pres['next']))
-                        await asyncio.sleep(0)
-                        continue
-                    sid_c, orig_c = ((self._ws_parts_cursor[0], self._ws_parts_cursor[1])
-                                     if self._ws_parts_cursor is not None else ('', ''))
-                    found_parts = self.store.db.execute(
-                        "SELECT DISTINCT sid, origin FROM row_parts WHERE sid!='' AND (sid, origin) > (?, ?) "
-                        'ORDER BY sid, origin LIMIT 16', (sid_c, orig_c)).fetchall()
-                    if not found_parts:
-                        self._ws_parts_cursor = None
-                        break
-                    for p_sid, p_origin in found_parts:
-                        if self.stopping or self.monotonic() >= deadline:
-                            break
-                        if not p_sid or self._forget_active_for(p_sid):
-                            self._ws_parts_cursor = (p_sid, p_origin, None)
-                            continue
-                        pres = run_inline_parts_slice(p_sid, p_origin, -1)
-                        summary['parts_removed'] += pres['deleted']
-                        summary['parts_rewritten'] += pres['rewritten']
-                        if pres['done']:
-                            self._ws_parts_cursor = (p_sid, p_origin, None)
-                            await asyncio.sleep(0)
-                        else:
-                            self._ws_parts_cursor = (p_sid, p_origin, int(pres['next']))
-                            await asyncio.sleep(0)
-                            break
-                if self._ws_parts_cursor != self._ws_parts_persisted:
-                    with self.store.batch(defer_sync=True):
-                        g = self.store._global_working_store()
-                        g['parts_cursor'] = list(self._ws_parts_cursor) if self._ws_parts_cursor is not None else None
-                        self.store._save_global_working_store(g)
-                        cur_mid_sid = (self._ws_parts_cursor[0]
-                                       if self._ws_parts_cursor is not None and self._ws_parts_cursor[2] is not None
-                                       else None)
-                        if prev_mid_sid and prev_mid_sid != cur_mid_sid and not self._forget_active_for(prev_mid_sid):
-                            ws_prev = self.store._working_store_row(prev_mid_sid)
-                            if (ws_prev.get('continuations') or {}).get('parts') is not None:
-                                ws_prev.setdefault('continuations', {})['parts'] = None
-                                self.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
-                                                      (prev_mid_sid, json.dumps(ws_prev, ensure_ascii=False, separators=(',', ':'))))
-                        if cur_mid_sid and not self._forget_active_for(cur_mid_sid):
-                            ws_cur = self.store._working_store_row(cur_mid_sid)
-                            ws_cur.setdefault('continuations', {})['parts'] = {
-                                'origin': self._ws_parts_cursor[1], 'after': self._ws_parts_cursor[2]}
-                            self.store.db.execute('INSERT OR REPLACE INTO working_store VALUES (?,?)',
-                                                  (cur_mid_sid, json.dumps(ws_cur, ensure_ascii=False, separators=(',', ':'))))
-                    self._ws_parts_persisted = self._ws_parts_cursor
             if not self.stopping and self.monotonic() < deadline and not self.store.depth:
                 # N1.1's closure point, inside the same budget: at most half of what is left, so N2 and reclaim keep
                 # theirs while a backlog of closed generations drains.
@@ -4243,7 +3842,7 @@ class Host:
     #   id=opc@Host.maintain_once_slices,
     #   slice_labels=opc-rows,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Three bounded cleanup slices inside maintain_working_store's deadline: one 250-row downward step deduplicating legacy observation_inventoried rows below the store's recorded floor, one step deleting forgotten sessions' observations via observations_by_owner (cursor in meta), and one hourly step expiring finished observer_recoveries rows 30 days after their last write.,
+    #   comment=Keep bounded duplicate and forgotten-observation cleanup, expire finished observer reports after seven days, and advance one row per surviving control TTL table within the working-store deadline; no dead-table migration or unbounded cleanup query.,
     # ]
     async def maintain_once_slices(self, deadline, summary):
         """One bounded step of each N2 piece (P4 rev 2.7 §12), in order, while ``deadline`` allows; the store's own
@@ -4283,6 +3882,8 @@ class Host:
                     self._n2_recovery_after, self._n2_recovery_next = None, now + 3600
                 else:
                     self._n2_recovery_after = after
+        if self.monotonic() < deadline:
+            summary['control_ttl_removed'] = store.expire_control_step(self.supervisor.clock())
 
     def _forgotten_observations_slice(self, deadline, summary):
         """N2 piece 2's one pass for sessions already forgotten: owners in order through ``observations_by_owner``;
@@ -4467,54 +4068,10 @@ class Host:
             self.queue_forget('')
 
     # @beacon[
-    #   id=opc@Host.backfill_rows,
-    #   slice_labels=opc-rows,
-    #   kind=ast,
-    #   comment=Inline mode's long-lived wake-driven round-robin catch-up, live first (file mode starts no such task: the Projector's pass continues queued sets with the same backfill_rows_page): one 250-event slice per set per round with commit headroom under the 20 ms target and socket loop turns outside batches; refresh the queue only on new ownership, recheck tombstones, and skip persisted unreadable sets. The start's heap is frozen by StartHeapFrozen in both rows modes, not here.,
-    # ]
-    async def backfill_rows(self):
-        """Share elapsed-work slices fairly for the process's life; never hold a batch across a yield."""
-        # This task starts after bind. The start's retained heap is already frozen against full-collection walks, in
-        # both rows modes, by the StartHeapFrozen serve part ([ap:BQKQDF] 115): this task no longer freezes it.
-        try:
-            self.rows_backfill_status = 'running'
-            self.rows_backfill_error = None
-            self.rows_backfill_wake.set()
-            pending = {}
-            while True:
-                if self.rows_backfill_wake.is_set():
-                    self.rows_backfill_wake.clear()
-                    # Small metadata inventory on wake only, never an events aggregate or a scan per page/round.
-                    queued = [sid for sid, body in self.store.db.execute("SELECT sid, body FROM row_sets WHERE sid!=''")
-                              if json.loads(body)['status'] in ('queued', 'running')]
-                    pending = {sid: pending.get(sid) for sid in queued}
-                if not pending:
-                    self.rows_backfill_status = 'complete'  # No queued set; unreadable is a separate persisted fact.
-                    await self.rows_backfill_wake.wait()
-                    continue
-                self.rows_backfill_status = 'running'
-                for sid in sorted(pending, key=lambda sid: sid not in self.sessions):
-                    if (self.store.get('sessions', sid) or {}).get('archived'):
-                        del pending[sid]
-                    else:
-                        deadline = self.monotonic() + (ROW_SLICE_MS - ROW_COMMIT_HEADROOM_MS) / 1000
-                        backend = backfill_rows_page(self.store, sid, pending[sid],
-                            stop=lambda event: self.monotonic() >= deadline)
-                        if backend.data['status'] in ('queued', 'running') and backend.cache_tag is not None:
-                            pending[sid] = backend
-                        else:
-                            del pending[sid]
-                    for _ in range(ROW_YIELD_TURNS):
-                        await asyncio.sleep(0)  # Commit first; let the socket pipeline finish before the next slice.
-        except Exception as error:
-            self.rows_backfill_status = 'failed'
-            self.rows_backfill_error = f'{type(error).__name__}: {str(error)[:200]}'
-
-    # @beacon[
     #   id=opc@Host.rows_health,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=The rows-health answer, four keys (status, error, remaining_sessions, unreadable; the per-conversation built_through map is gone, line E): inline from the committed in-memory counters, never decoding row-set bodies per call; in file mode from the Projector's own report (projector.health, R1.10). Unreadable stays in remaining_sessions and its own list, while complete still means no queued worker debt.,
+    #   comment=The retained file Projector's four-key row-health report; no host row_sets inventory or inline counters, and missing projection debt remains unknown rather than a fabricated zero.,
     # ]
     def rows_health(self):
         """Report committed progress without row-set reads; unreadable still counts as not complete."""
@@ -4523,11 +4080,10 @@ class Host:
             return {'status': facts.get('status'), 'error': facts.get('error'),
                     'remaining_sessions': facts.get('remaining_sessions'),
                     'unreadable': list(facts.get('unreadable') or [])}
-        counters = self.store.row_counters()
         return {'status': self.rows_backfill_status,
                 'error': getattr(self, 'rows_backfill_error', None),
-                'remaining_sessions': counters.remaining_sessions,
-                'unreadable': list(counters.unreadable)}
+                'remaining_sessions': None,
+                'unreadable': []}
 
     # @beacon[
     #   id=opc@Host.measure_loop_lag,
@@ -4553,7 +4109,7 @@ class Host:
     #   id=opc@Host.load_health,
     #   slice_labels=opc-basic,opc-rows,opc-host-core,
     #   kind=ast,
-    #   comment=Additive cheap load facts: committed queued/running set and exact event debt (in file mode the Projector's own, projector.health, R1.10), 60-second ticker lag maximum, this start's timings, walk and counts (startup) and existing bound-receipt instant, plus WAL stat, available filesystem bytes and the sessions this core holds and of those whose native process still runs (in memory, no store read; the minute vitals log reads them); unreadable sets are not perpetual catch-up debt.,
+    #   comment=Cheap load facts from the file Projector's debt report, ticker lag, startup timings, WAL and filesystem stats and in-memory native owners; no inline row-set counter path and unknown projection debt stays unknown.,
     # ]
     def load_health(self):
         """Small counters and filesystem facts; unknown stat failures stay unknown, never gate health."""
@@ -4567,8 +4123,7 @@ class Host:
             facts = self.projector.health()
             behind_sets, behind_events = facts.get('behind_sets'), facts.get('behind_events')
         else:
-            counters = self.store.row_counters()
-            behind_sets, behind_events = counters.behind_sets, counters.behind_events
+            behind_sets, behind_events = None, None
         try:
             wal_bytes = (self.root / 'host.sqlite3-wal').stat().st_size
         except FileNotFoundError:
@@ -4821,7 +4376,7 @@ class Host:
     #   id=opc@Host.reconstruct,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Reconstruct ownership without replay, restoring the exact engine close step and identity after adoption. Only adoption's stdin_closed journal witness sets input_ended; pre-EOF engine work continues once after serve, independently of exited-generation release restoration.,
+    #   comment=Reconstruct ownership and exact engine-close identity without replay, inline row requeue or event-history activity reconstruction; journaled stdin_closed alone proves ended input, and retained pre-EOF close work resumes once after serve.,
     # ]
     def reconstruct(self, record):
         """Restore exact engine close intent separately from adoption's journal-proved EOF; ACP routes explicitly."""
@@ -4830,7 +4385,7 @@ class Host:
             return
         if record.get('archived'):
             return
-        syncer.rederive(self, record)  # line R2 (R2.13): after a group run that did not stop cleanly, its volatile keys
+        # Activity is persisted by its live writer, never reconstructed from event history.
         was_live = bool(record.get('process_witness')) and not owner_proved_gone(record)
         engine_close = copy.deepcopy(record.get('close') or {})
         if adoption.takeover(self, record):
@@ -4896,7 +4451,6 @@ class Host:
                         detail={'reason': 'old owner witness or inherited lock still held; no second writer'}, attention=True)
             else:
                 self.classify_ended(record, stale, missing, None, 'restart_proved_exit')
-            SqliteRows.requeue(self.store, sid)
         if was_live:
             adoption.report(self, record, 'pipe' if record.get('channels') is None else 'ended')
 
@@ -5765,7 +5319,7 @@ class Host:
     #   id=opc@Host.warn_stdio,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=One warning-only Dan incident per failed binary identity, deduped through existing incidents across host starts and memory within a host; never stores a launch verdict or refuses the normal pipe fallback if alert publication fails.,
+    #   comment=One nonblocking Dan escalation per failed binary identity, deduped through meta.warn_stdio across starts and memory within a host; an alert failure never refuses the normal pipe fallback or stores a launch verdict.,
     # ]
     def warn_stdio(self, record, proof):
         """One existing nonblocking incident per failed binary identity, addressed to Dan, never a launch gate."""
@@ -5775,11 +5329,13 @@ class Host:
             key = 'stdio-probe-' + hashlib.sha256(json.dumps(proof.get('identity')).encode()).hexdigest()
             if key in self.stdio_warned:
                 return
-            # Existing incident rows dedupe the alert across hosts too; they never authorize a launch verdict.
-            if not self.store.db.execute('SELECT 1 FROM incidents WHERE rid=? LIMIT 1', (key,)).fetchone():
-                self.supervisor.incident(record, 'stdio_probe_failed', 'escalate', attention=True, key=key,
-                    detail={'reason': proof.get('reason'), 'binary_identity': proof.get('identity'),
-                            'transport': 'pipes', 'execution_action': 'none; launch continues on pipes'})
+            warned = self.store.meta_get('warn_stdio', [])
+            if key not in warned:
+                with self.store.batch():
+                    self.supervisor.incident(record, 'stdio_probe_failed', 'escalate', attention=True, key=key,
+                        detail={'reason': proof.get('reason'), 'binary_identity': proof.get('identity'),
+                                'transport': 'pipes', 'execution_action': 'none; launch continues on pipes'})
+                    self.store.meta_set('warn_stdio', [*warned, key])
             self.stdio_warned.add(key)
         except Exception:
             pass  # health and channels_off_reason still disclose it; an optional alert never refuses launch
@@ -5975,7 +5531,7 @@ class Host:
                 # Reconstruction escalated "owner unknown" for these inputs; that is answered now, and left
                 # open it would hold the recovery below forever (recovery_escalations).
                 for iid in list(record.get('pending_escalations') or []):
-                    if (self.store.get('incidents', sid, iid) or {}).get('category') == 'ownership_unknown':
+                    if (self.store.incident(sid, iid) or {}).get('category') == 'ownership_unknown':
                         self.supervisor.resolve_incident(sid, iid, 'the orphan recheck proved its owner gone')
                 record = self.store.get('sessions', sid)
                 self.reconcile_pending_inputs(record)
@@ -6708,7 +6264,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch core and native operations on the existing loop, including exact engine close and zero-slot seed RPCs. Advertise those actuators and durability health while preserving stored-read routing and native admission fences; awaiting native work is not read isolation.,
+    #   comment=Dispatch existing native actuators, exact receipt reads and singular incident resolution; health exposes open escalation count and sessions, retired plural incidents/permission_receipt/subscribe have no route, and inline row mode is retired without changing Send or resolution admission policy.,
     # ]
     async def dispatch(self, packet, reply=None):
         """Dispatch each runtime to its owner; native stored reads including events and tool_step remain available during a stop."""
@@ -6737,9 +6293,9 @@ class Host:
             return answer
         if self.stopping and method not in {
                 'health', 'account_status', 'quota_checks', 'observer_recoveries', 'observer_retirement',
-                'state', 'list', 'program_activity', 'receipt', 'control_receipt', 'permission_receipt',
-                'replay', 'subscribe', 'raw', 'raw_frames', 'rows', 'rows_changed', 'row_witnesses',
-                'row_diagnostics', 'tool_snapshot', 'incidents', 'incident', 'recoveries',
+                'state', 'list', 'program_activity', 'receipt', 'control_receipt',
+                'replay', 'raw', 'raw_frames', 'rows', 'rows_changed', 'row_witnesses',
+                'row_diagnostics', 'tool_snapshot', 'incident', 'recoveries',
                 'working_store_status', *catalog.QUESTIONS}:
             raise RuntimeError('host stopping; mutating work not admitted')
         if method == 'health':
@@ -6748,15 +6304,15 @@ class Host:
             answer = {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
                     'state_root': str(self.root), 'socket_path': str(self.socket_path), 'source': self.source,
                      'implemented': ['antigravity', 'launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
-                         'replay', 'subscribe',
-                         'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input',
+                          'replay',
+                          'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'close_input',
                          'close_session', 'seed_readback', 'hold', 'release', 'settle_for_restart',
                          'observer_inventory', 'observations', 'stop_task', 'retire_observer_owner', 'observer_retirement',
                          'observer_switch_inventory', 'prepare_observer_switch', 'finish_observer_switch', 'observer_recoveries',
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
                           'get_context_usage', 'context_status',
                           'mcp_status', 'mcp_reconnect',
-                        'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
+                         'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
                              'quota_checks', 'quota_check_control', 'forget', 'forget_neon', 'reinstate', 'working_store_status',
                             'use_account', 'account_status', 'admit_account', 'release_account_admission', 'drain',
@@ -6775,6 +6331,10 @@ class Host:
                     # Open escalations go on a Send's receipt for every role, never a refusal (oc_* scripts
                     # read this to tell a host started before that change from one after it).
                     'escalations_at_send': 'recorded',
+                    'open_escalations': self.store.db.execute(
+                        "SELECT COUNT(*) FROM escalations WHERE status='open'").fetchone()[0],
+                    'open_escalation_sessions': ['cc-' + row[0] for row in self.store.db.execute(
+                        "SELECT DISTINCT sid FROM escalations WHERE status='open' ORDER BY sid")],
                     # set_model/apply_effort accept a conductor/worker/helper with a `seat-switch:` authority
                     # (oc_seat resume / oc_steer --model/--variant); scripts refuse the flags on a host without it.
                     'seat_settings_switch': 1,
@@ -6886,8 +6446,8 @@ class Host:
         if method == 'rows_switch':
             # Line R1 (R1.2): store the NEXT start's rows mode; this run's never changes. Nothing switches by itself.
             to = params.get('to', 'status')
-            if set(params) - {'to'} or to not in ('inline', 'file', 'status'):
-                raise ValueError('rows_switch takes to: inline | file | status')
+            if set(params) - {'to'} or to not in ('file', 'status'):
+                raise ValueError('rows_switch takes to: file | status; inline storage is retired')
             if (to == 'file' and os.path.realpath(self.root) == os.path.realpath(STATE_ROOT)
                     and not isinstance(self.reader, reader.ReaderLink)):
                 # The live root's Projector is forked from the core's code by the fork parent, never from disk.
@@ -6899,8 +6459,8 @@ class Host:
                 if self.projector is not None:
                     self.projector.next = to
             stored = self.store.db.execute("SELECT value FROM meta WHERE key='rows_projection'").fetchone()
-            return {'mode': 'inline' if self.projector is None else 'file',
-                    'next': stored[0] if stored and stored[0] in ('inline', 'file') else 'inline',
+            return {'mode': 'file',
+                    'next': 'file',
                     'takes_effect': 'next warm restart'}
         if method == 'quota_checks':
             return self.store.records('quota_checks')
@@ -7036,25 +6596,10 @@ class Host:
             if barrier is not None and syncer.unsynced_acceptance(method, receipt):
                 await barrier.durable()  # line R2 (clarification 143): a pending control, once its commits are on disk
             return receipt
-        if method == 'permission_receipt':
-            receipt = self.store.permission(native_id(params['execution_id']), params['generation'], params['request_id'])
-            barrier = getattr(self, 'syncer', None)
-            if barrier is not None and syncer.unsynced_acceptance(method, receipt):
-                await barrier.durable()  # line R2 (clarification 143): a callback's decision, once it is on disk
-            return receipt
-        if method in ('replay', 'subscribe'):
+        if method == 'replay':
             raw_sid = params.pop('execution_id', None)
             sid = native_id(raw_sid) if raw_sid is not None else None
-            initial_rev = None
-            while True:
-                self.changed.clear()
-                page = self.store.replay(sid=sid, **params)
-                cur_rev = (page.get('retention') or {}).get('revision', 0)
-                if initial_rev is None:
-                    initial_rev = cur_rev
-                if page['events'] or method == 'replay' or page.get('gap') or cur_rev != initial_rev:
-                    return page
-                await self.changed.wait()  # pending forever; disconnect never touches native process
+            return self.store.replay(sid=sid, **params)
         if method == 'working_store_status':
             if set(params) - {'execution_id'}:
                 raise ValueError('unexpected working_store_status parameters')
@@ -7131,9 +6676,6 @@ class Host:
             from .controls import dispatch_control
             session = self.session(params.pop('execution_id'), params.pop('generation'))
             return await dispatch_control(session, method, params)
-        if method == 'incidents':
-            execution_id = params.pop('execution_id', None)
-            return self.store.incidents(sid=native_id(execution_id) if execution_id else None, **params)
         if method == 'incident':
             sid = native_id(params.pop('execution_id'))
             if set(params) - {'incident_id', 'include_request_raw'}:
@@ -7159,7 +6701,7 @@ class Host:
     #   id=opc@Host.connection,
     #   slice_labels=opc-host-core,
     #   kind=ast,
-    #   comment=Authenticates local framed IPC, offers the first packet to Reader routing, answers a packet whose 'method' is not a string with the typed invalid_request (logged with the caller and peer pid, never a TypeError), then times core dispatch through reply drain, counted by verb, operation and caller label with the peer pid (SO_PEERCRED) kept for slow steps (P1 section 5.2); serialization is synchronous and handed-off reads never enter these verb counters.,
+    #   comment=Authenticate framed IPC, preserve Reader handoff, typed invalid-method errors and per-operation/caller timing through reply drain; core packets use the ordinary dispatch path with no retired subscribe task/disconnect race.,
     # ]
     async def connection(self, reader, writer, first=None):
         oversize = {'ok': False, 'error': 'oversize_response',
@@ -7215,20 +6757,7 @@ class Host:
                         except Exception as error:
                             sent['error'] = error  # met below, where this connection's own write would have met it
                 try:
-                    if packet.get('method') == 'subscribe':
-                        work = asyncio.create_task(self.dispatch(packet))
-                        disconnected = asyncio.create_task(reader.read(1))
-                        try:
-                            done, _ = await asyncio.wait((work, disconnected), return_when=asyncio.FIRST_COMPLETED)
-                            if disconnected in done:
-                                return
-                            result = work.result()
-                        finally:
-                            work.cancel()
-                            disconnected.cancel()
-                            await asyncio.gather(work, disconnected, return_exceptions=True)
-                    else:
-                        result = await self.dispatch(packet, reply=reply)
+                    result = await self.dispatch(packet, reply=reply)
                     response = {'ok': True, 'result': result}
                 except Exception as error:
                     # Do NOT serialize errors/argv/env/prompt bodies from arbitrary exceptions.
@@ -7326,7 +6855,7 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Start durability and adopted catch-up before binding, then resume one engine close task per exact generation. Queue input close only for a pre-EOF rpc step without an existing effect future; journaled EOF and retained signal steps never send another EOF. No collector schedules closes.,
+    #   comment=Start durability and adopted catch-up before binding, retain exact engine-close continuation and no duplicate EOF, and install no retired inline row backfill task; the separate file Projector remains a phase-boundary component.,
     # ]
     async def serve(self):
         """Bind after adoption and resume engine close work once, preserving its actual EOF boundary."""
@@ -7370,7 +6899,7 @@ class Host:
         self.ready_task = asyncio.create_task(self.finalize_start_ready())
         self.supervisor_task = asyncio.create_task(self.supervisor.run())
         # Line R1: in file mode the Projector catches up, never a task on this loop.
-        self.rows_backfill_task = asyncio.create_task(self.backfill_rows()) if self.projector is None else None
+        self.rows_backfill_task = None
         self.loop_lag_task = asyncio.create_task(self.measure_loop_lag())
         # Line R2 (R2.4): under group sync the Syncer's raw round is the tail (its fall back starts this task).
         self.channel_tail_task = asyncio.create_task(channels.tail_tick(self)) if self.syncer is None else None

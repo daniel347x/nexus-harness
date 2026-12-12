@@ -142,6 +142,13 @@ def _is_manager(row, archived):
                 or str(archived.get(row['key'], {}).get('role') or '').lower() == 'manager')
 
 
+def _within_grace(adapter, row, now, minutes):
+    """True when activity is missing/recent or first_launched_at is inside the same floor."""
+    last, launched = adapter.activity(row), adapter.launched(row)
+    floor = now - minutes * 60000
+    return last is None or last > floor or (launched is not None and launched > floor)
+
+
 def _sealed_program_busy(rows_by_core, adapters):
     """Cores with any live or non-ended member (matching history_trim.plan's sealed-program guard)."""
     busy = set()
@@ -193,15 +200,21 @@ def _observe_and_mark(con, settings, pairs, adapters, result, pending_reason, *,
 #   id=history-host-prune@prune_host,
 #   slice_labels=opc-history,opc-host-store,opc-stores,
 #   kind=ast,
-#   comment=Prune closed, compact-History-verified host sessions via Host.forget and Host.forget_neon: relaxes R2/R1 age holds for closed Neon workers (after usage-ingest grace), missing-raw Claude orphans, sealed-plain Claude sessions, and freestanding closed Claude workers/helpers while keeping every running/open, structural, starred, Keep, persist, relay, wait, and uncaptured guard intact. Writes and reads back each full original before calling the host deleter.,
+#   comment=Prune closed, compact-History-verified host sessions via Host.forget and Host.forget_neon: refuses when Room.active_session_references or Host.health's open-escalation state is unreadable, holds every referenced session eid and session with an open escalation (rechecked again before each forget), relaxes R2/R1 age holds for closed Neon workers (after usage-ingest and first-launch grace), missing-raw Claude orphans, sealed-plain Claude sessions, and freestanding closed Claude workers/helpers while keeping every running/open, structural, starred, Keep, persist, relay, wait, and uncaptured guard intact. Writes and reads back each full original before calling the host deleter.,
 # ]
 def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, ledger=None,
                keeps=None, relay=None, persisted=None, now=None, dry_run=False, automatic=True,
                wait=False, max_sessions=None, time_budget_seconds=None, lock_held=False,
                lock_wait_seconds=None, neon_grace_minutes=DEFAULT_NEON_GRACE_MINUTES,
                claude_sealed_grace_minutes=DEFAULT_CLAUDE_SEALED_GRACE_MINUTES,
-               claude_free_grace_minutes=DEFAULT_CLAUDE_FREE_GRACE_MINUTES):
-    """Plan and execute safe host-DB pruning through Host.forget / Host.forget_neon."""
+               claude_free_grace_minutes=DEFAULT_CLAUDE_FREE_GRACE_MINUTES, active_refs=None):
+    """Plan and execute safe host-DB pruning through Host.forget / Host.forget_neon.
+
+    Room.active_session_references() and Host.health's open escalation state are
+    required: an unreadable answer refuses the whole pass. active_refs is the test
+    seam (a dict answer or a callable returning one). Referenced and escalated
+    sessions are held at planning and checked again before each forget.
+    """
     from oc_backend import HostConnection, host_socket
     started = time.monotonic()
     now = history.now_ms() if now is None else now
@@ -241,6 +254,12 @@ def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, l
             con = history.open_archive(settings.archive_path, readonly=dry_run)
         sources._history_con, sources._history_writable = con, not dry_run
         health = host.call('health', wait=False)
+        escalations, escalation_error = trim._escalation_state(health)
+        if escalation_error:
+            raise RuntimeError('host escalation state unreadable: ' + escalation_error)
+        references, reference_error = trim._reference_state(active_refs)
+        if reference_error:
+            raise RuntimeError('active session references unreadable: ' + reference_error)
         state_root = health.get('state_root')
         implemented = set(health.get('implemented') or ())
         agy_ops = set(health.get('antigravity_operations') or ())
@@ -312,6 +331,12 @@ def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, l
             if key not in archived:
                 hold(f'{backend}:not-in-history')
                 continue
+            if eid in references:
+                hold(f'{backend}:active-session-reference')
+                continue
+            if eid in escalations:
+                hold(f'{backend}:open-escalation')
+                continue
             if automatic and archived[key].get('restored_at') is not None:
                 hold(f'{backend}:restored-by-hand')
                 continue
@@ -352,8 +377,7 @@ def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, l
                 if labels.get('kind') == 'warm' or labels.get('pre_pass') or eid in fork_bases or eid in neon_parents:
                     hold('antigravity:base-or-parent')
                     continue
-                last = adapter.activity(row)
-                if last is None or (now - last) < neon_grace_minutes * 60000:
+                if _within_grace(adapter, row, now, neon_grace_minutes):
                     hold('antigravity:within-grace')
                     continue
                 ok_cap, _r, reason_cap, _by = adapter.can_trim(row)
@@ -371,6 +395,11 @@ def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, l
                     if _is_manager(row, archived) and eid in keeps_doc['conversations']:
                         hold('claude:current-manager')
                         continue
+                    launched = adapter.launched(row)
+                    grace = claude_sealed_grace_minutes if core else claude_free_grace_minutes
+                    if launched is not None and launched > now - grace * 60000:
+                        hold('claude:orphan-within-launch-grace')
+                        continue
                     bucket = 'claude_orphan_missing_raw'
                 elif core and core in ledger:
                     if _is_manager(row, archived):
@@ -379,8 +408,7 @@ def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, l
                     if labels.get('kind') == 'warm' or labels.get('pre_pass') or eid in fork_bases:
                         hold('claude:base-or-prepass')
                         continue
-                    last = adapter.activity(row)
-                    if last is None or (now - last) < claude_sealed_grace_minutes * 60000:
+                    if _within_grace(adapter, row, now, claude_sealed_grace_minutes):
                         hold('claude:sealed-within-grace')
                         continue
                     bucket = 'claude_sealed_plain'
@@ -391,8 +419,7 @@ def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, l
                     if labels.get('kind') == 'warm' or labels.get('pre_pass') or eid in fork_bases:
                         hold('claude:base-or-prepass')
                         continue
-                    last = adapter.activity(row)
-                    if last is None or (now - last) < claude_free_grace_minutes * 60000:
+                    if _within_grace(adapter, row, now, claude_free_grace_minutes):
                         hold('claude:free-within-grace')
                         continue
                     bucket = 'claude_free_worker'
@@ -465,6 +492,29 @@ def prune_host(con=None, settings=None, *, sources=None, host=None, pins=None, l
                                 or not owner_proved_gone(fresh_state)):
                             result['skipped'].append({'key': key, 'reason': 'no longer closed on host', 'blocked_by': key})
                             continue
+                    # The Room reference and host escalation gates are read again inside the closure lock.
+                    fresh_references, reference_error = trim._reference_state(active_refs)
+                    if reference_error:
+                        result['skipped'].append({'key': key, 'reason': 'active session references unreadable: '
+                                                  + reference_error, 'blocked_by': key})
+                        continue
+                    referenced = next((member for member in removed
+                                       if member.removeprefix(backend + ':') in fresh_references), None)
+                    if referenced:
+                        result['skipped'].append({'key': key, 'reason': 'an active session reference',
+                                                  'blocked_by': referenced})
+                        continue
+                    fresh_escalations, escalation_error = trim._escalation_state(host.call('health', wait=False))
+                    if escalation_error:
+                        result['skipped'].append({'key': key, 'reason': 'host escalation state unreadable: '
+                                                  + escalation_error, 'blocked_by': key})
+                        continue
+                    escalated = next((member for member in removed
+                                      if member.removeprefix(backend + ':') in fresh_escalations), None)
+                    if escalated:
+                        result['skipped'].append({'key': key, 'reason': 'an open escalation',
+                                                  'blocked_by': escalated})
+                        continue
                     # Write & SHA-256 read back full original before calling the host deleter.
                     try:
                         originals = trim._write_originals(con, settings, row, removed, sources=sources,

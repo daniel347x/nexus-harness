@@ -654,10 +654,11 @@ def fork_cache(record: dict) -> dict | None:
 #   id=oc-agy@wait_ready,
 #   slice_labels=opc-host-callers,
 #   kind=ast,
-#   comment=Launch-local readiness observer reads the same Neon state with 0.25 second sleeps until ready or a typed failure; a phase unknown only because the host's card is not yet published (card_pending or card_stale) keeps polling as starting does; not a resident idle-session poller, and an unproved failed-start owner is never replaced.,
+#   comment=Observe the same Neon launch through readiness or typed failure, accepting canonical closing_failed_start and its legacy spaced spelling; preserve card-publication waits and existing owner proof without a deadline, replacement or resident idle-session polling.,
 # ]
 def wait_ready(host, eid: str, *, sleep: Callable = time.sleep, poll: float = 0.25) -> dict:
-    """Observe the same launch; poll an owned closing failed start until closed, never spinning on an interrupted close.
+    """Observe the same launch; poll an owned closing_failed_start (pre-W6: ``closing failed start``) until closed,
+    never spinning on an interrupted close.
     A ``phase: unknown`` whose only reasons are ``card_pending`` / ``card_stale`` is the host saying its stored card
     has not caught up with the latest write ([ap:NQ6Z23] §5.7): it keeps polling as ``starting`` does, under the same
     (absent) deadline. A host before part 1's R2 never sends those reasons."""
@@ -672,7 +673,7 @@ def wait_ready(host, eid: str, *, sleep: Callable = time.sleep, poll: float = 0.
         if failure and not failure.get("closed") and not record.get("ready"):
             # Native.close is still the sole owner. Do not replace an owner
             # until its own close and process-absence witnesses are committed.
-            if (record.get("state") == "closing failed start"
+            if (record.get("state") in ("closing_failed_start", "closing failed start")
                     and record.get("owner") == "owned"
                     and not record.get("protocol_unknown_reason")):
                 sleep(poll)

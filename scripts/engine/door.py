@@ -786,11 +786,11 @@ class AgyAdapter:
     #   id=engine@AgyAdapter.send_prepared,
     #   slice_labels=opc-engine,opc-claude-seats,opc-neon-host,opc-mail,
     #   kind=ast,
-    #   comment=Deliver one prepared body to an exact Neon execution: exact receipt first, closed frontend resume only with reopen=False, idle-only when=idle or active mid-turn when=now through the shared card gate, then deliver with the matching only_if_idle and mail_meta. A lost or unknown reply remains look-only, never a replay; legacy keyed sends stay idle-only.,
+    #   comment=Deliver prepared Neon mail through the existing exact-receipt, resume and shared card gates, accepting canonical and legacy spaced failed-start states; preserve idle/now delivery semantics and look-only recovery after an unknown reply, with no replay or new refusal policy.,
     # ]
     def send_prepared(self, session: str, message: str, *, message_id: str, when: str, stamp: dict | None = None,
                       mail_meta: Mapping[str, Any] | None = None, resume: bool = False) -> Native:
-        """Admit prepared now inputs mid-turn or idle inputs at their gate; resume a closed execution only if granted."""
+        """Keep prepared delivery policy, reading both failed-start spellings during the Phase 1 cutover."""
         import oc_agy
         import oc_backend
         import oc_steer
@@ -826,7 +826,8 @@ class AgyAdapter:
                     return Native("refused", f"native owner is {owner or 'unavailable'}")
                 if record.get("durability") != "verified":
                     return Native("refused", "native logging durability is not verified")
-                if record.get("start_failure") or state in ("launch_failed", "launch_blocked", "closing failed start"):
+                if record.get("start_failure") or state in (
+                        "launch_failed", "launch_blocked", "closing_failed_start", "closing failed start"):
                     return Native("refused", f"its launch did not complete ({state or 'start_failure'})")
                 if state in ("closing", "closed"):
                     return Native("refused", f"not_ready: native frontend is {state}")

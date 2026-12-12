@@ -4433,7 +4433,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
       return;
     }
-    if (row.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited','setup failed'].includes(row.state)) {
+    if (row.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited','setup_failed','setup failed'].includes(row.state)) {
       if (launch.opening) openingNotSent(row.executionId,launch.opening,launch.name+' did not start ('+String(row.state)+')');
       forgetNativeLaunch(launch); state.launch=null; renderNewManager();
       return newStatus(launch.name+' did not start ('+String(row.state)+'). The host’s incidents for it say why; your draft and Manager are unchanged.',true);
@@ -4690,7 +4690,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         try {
           const data=envelope(await request('/api/claude/state?'+query(t),undefined,{backend:backendOf(t)}),t);
           if (state.selected === executionId && !state.sending) {
-            if (data.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited','setup failed'].includes(data.liveState?.state))
+            if (data.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited','setup_failed','setup failed'].includes(data.liveState?.state))
               return openingNotSent(executionId,text,'the new Manager ended before its first message');
             t={...t,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
             if (writable(t)) { state.target=t; renderState(data); return await postOpening(t,text,launch); }
