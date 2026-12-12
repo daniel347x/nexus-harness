@@ -18,7 +18,7 @@ import json
 import re
 import time
 
-from session_card import decider
+from session_card import DIAG_CODES, decider
 
 from . import queue
 from .clock import Refused
@@ -56,6 +56,9 @@ JUDGED = ("class", "program", "program_status", "version", "conductor", "conduct
 TO_WORDS = {"conductor": "its program's Conductor", "manager": "the Manager on duty",
             "desk": "the Desk, acting for Dan (else Dan)"}
 INTAKE_CURSOR = "meta:cards"   # the watch owner commits this cursor with the items each Meta page projected
+# Census lines carry their own opaque reason codes (not session diagnostics): a card/program_core item validates its
+# structured code against session_card.DIAG_CODES, and these are the non-session codes a watch cause may use.
+WATCH_ITEM_KINDS = frozenset({"unaccounted", "abandoned_run"})
 _SESSION = re.compile(r"(?:cc-|agy-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_\w+")
 
 
@@ -80,12 +83,16 @@ def key_text(key: list) -> str:
 
 
 def _reason_parts(item_or_slot) -> tuple[str | None, str | None]:
-    """One reason's closed ``(code, subtype)``: an item's structured ``reason``, a key's slot-2 reason object, or a
-    plain code string (a census line, whose whole value is its code). A colon string is never split here."""
+    """One reason's closed ``(code, subtype)``: an item's structured ``reason_obj`` first (H19's wire reason), then a
+    structured ``reason``, a key's slot-2 reason object, or a plain code string (a census line, whose whole value is
+    its code). A colon string is never split here."""
     if isinstance(item_or_slot, str):
         return (item_or_slot or None), None
     if not isinstance(item_or_slot, dict):
         return None, None
+    reason_obj = item_or_slot.get("reason_obj")
+    if isinstance(reason_obj, dict):
+        return reason_obj.get("code"), reason_obj.get("subtype")
     if "reason" in item_or_slot:
         reason = item_or_slot.get("reason")
         if isinstance(reason, dict):
@@ -122,7 +129,7 @@ def _facts(entry_or_item: dict, judged: dict | None = None) -> dict:
 #   id=engine-watch@default_for,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=P3 rev 2.5 §4.5/§4.6, W1-F3 P4: DEFAULTS from the item, its session class and its program state, never fixed at intake. H19 P5: the item's structured reason decides by code and subtype (stalled/advisory, work_unknown), never a colon string. work_unknown is an observation fault and never a close: a Manager, a non-session subject, or an unknown class with no program goes to Dan, any other to its owner. A stuck job of a done/sealed program or of none closes (forced where the operator gate refuses); any other stuck session, an OpenCode item and an unknown owner go to its owner; class_unknown is a to-do; an absent frontend's owner_uncertain, defunct_child and orphan_descendant have none; close_stuck/release_stuck are Dan's; census lines keep their first move.,
+#   comment=P3 rev 2.5 §4.5/§4.6, W1-F3 P4: DEFAULTS from the item, its session class and its program state, never fixed at intake. H19 P5: the item's structured reason decides by code and subtype (stalled/advisory, work_unknown), never a colon string. A census line classifies on its typed subject_kind == 'workflowy' (never a subject-name prefix), and its after_arrival seam still sends it to Dan. work_unknown is an observation fault and never a close: a Manager, a non-session subject, or an unknown class with no program goes to Dan, any other to its owner. A stuck job of a done/sealed program or of none closes (forced where the operator gate refuses); any other stuck session, an OpenCode item and an unknown owner go to its owner; class_unknown is a to-do; an absent frontend's owner_uncertain, defunct_child and orphan_descendant have none; close_stuck/release_stuck are Dan's; census lines keep their first move.,
 # ]
 def default_for(item: dict, *, source: str, facts: dict | None = None) -> dict:
     """P3 §4.6's default: a function of the item, its session's class and its program's Program Core state (§4.5,
@@ -133,7 +140,8 @@ def default_for(item: dict, *, source: str, facts: dict | None = None) -> dict:
     if source == "census":
         # The census producer sets this explicit seam after the destination declares arrival. There is no arrival
         # registry or state reader here (Conductor ruling [ap:LRNY1P]); non-boolean values do not refuse the item.
-        if str(subject).startswith("workflowy") or detail.get("after_arrival") is True:
+        subject_kind = item.get("subject_kind") or detail.get("subject_kind")
+        if subject_kind == "workflowy" or detail.get("after_arrival") is True:
             return {"how": "dan"}
         return {"how": "steer", "target": detail["owner"]} if detail.get("owner") else {"how": "dan"}
     base, code = _reason_parts(item)
@@ -172,31 +180,61 @@ def finding(store, key: str) -> dict:
     return json.loads(rows[0]["body"]) if rows else {}
 
 
+def _finding_kind_for_prefix(prefix: str) -> tuple[str, bool]:
+    """The typed ``finding_kind`` one producer prefix selects, and whether the stored keys still need a prefix filter
+    (a bare namespace such as ``core:`` is exact; a longer prefix names one subject inside it)."""
+    if prefix in (INTAKE_CURSOR, "meta_cursor"):
+        return ("meta_cursor", False)
+    if prefix in ("core:", "core"):
+        return ("core", False)
+    if prefix.startswith("core:"):
+        return ("core", True)
+    if prefix in ("socket:", "socket"):
+        return ("socket", False)
+    if prefix.startswith("socket:"):
+        return ("socket", True)
+    if ":" in prefix:
+        head, _, tail = prefix.partition(":")
+        return (f"other:{head}", bool(tail))
+    return ("legacy", bool(prefix))
+
+
 def finding_keys(store, prefix: str) -> list[str]:
     """The producer's pending record keys, without decoding bodies the caller may not need."""
+    finding_kind, need_filter = _finding_kind_for_prefix(prefix)
     return [row["key"] for row in
-            store.read("SELECT key FROM seats_findings WHERE role=? AND key LIKE ?", (ROLE, prefix + "%"))]
+            store.read("SELECT key FROM seats_findings WHERE role=? AND finding_kind=?", (ROLE, finding_kind))
+            if not need_filter or row["key"].startswith(prefix)]
 
 
 def findings(store, prefix: str) -> dict[str, dict]:
     """The watch's existing intake records under one producer prefix, in the store's order."""
+    finding_kind, need_filter = _finding_kind_for_prefix(prefix)
     return {row["key"]: json.loads(row["body"]) for row in
-            store.read("SELECT key, body FROM seats_findings WHERE role=? AND key LIKE ?", (ROLE, prefix + "%"))}
+            store.read("SELECT key, body FROM seats_findings WHERE role=? AND finding_kind=?", (ROLE, finding_kind))
+            if not need_filter or row["key"].startswith(prefix)}
 
 
 # @beacon[
 #   id=engine-watch@record_finding,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=The watch owner records or removes its intake memory in a seats transaction. Meta supplies observations but never writes the role's table; the existing timestamps, keys and housekeeping behavior stay unchanged.,
+#   comment=The watch owner records or removes its intake memory in a seats transaction, filling the typed seats_findings mirror (finding_kind, subject_kind, subject_ref, detail_key, updated_at) through the shared 5-branch injective key split on every write. Meta supplies observations but never writes the role's table; the existing timestamps, keys and housekeeping behavior stay unchanged.,
 # ]
 def record_finding(store, key: str, body: dict | None, *, at: float) -> None:
     """Keep the producer's existing intake record under the watch owner, with its original timestamp semantics."""
+    queue.ensure(store)
     with store.write("seats") as tx:
         if body:
             body = {**body, "at": at}
-            tx.execute("INSERT INTO seats_findings(role, key, body) VALUES (?,?,?) ON CONFLICT(role, key) "
-                       "DO UPDATE SET body=excluded.body", (ROLE, key, json.dumps(body, sort_keys=True)))
+            finding_kind, subject_kind, subject_ref, detail_key = queue._split_finding_key(key)
+            tx.execute("INSERT INTO seats_findings(role, key, finding_kind, subject_kind, subject_ref, detail_key, "
+                       "body, updated_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(role, key) DO UPDATE SET "
+                       "finding_kind=excluded.finding_kind, subject_kind=excluded.subject_kind, "
+                       "subject_ref=excluded.subject_ref, detail_key=excluded.detail_key, body=excluded.body, "
+                       "updated_at=excluded.updated_at",
+                       (ROLE, key, finding_kind, subject_kind, subject_ref, detail_key,
+                        json.dumps(body, sort_keys=True), float(at)))
         else:
             tx.execute("DELETE FROM seats_findings WHERE role=? AND key=?", (ROLE, key))
 
@@ -210,10 +248,11 @@ def intake_cursor(store) -> dict:
 #   id=engine-watch@intake_page,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=The watch owner applies one committed Meta page and its intake cursor in one seats transaction. The producer projects each row through the existing watch operations; a projection failure rolls back both items and cursor, so the next pass replays without losing or duplicating a cause.,
+#   comment=The watch owner applies one committed Meta page and its intake cursor in one seats transaction; the queue schema is installed before that transaction, so an injected projection failure rolls back both items and cursor. The producer projects each row through the existing watch operations; a projection failure rolls back both items and cursor, so the next pass replays without losing or duplicating a cause.,
 # ]
 def intake_page(store, page: dict, project, *, at: float) -> dict:
     """Own the page's transaction and cursor; the injected producer keeps the source projection, not the writes."""
+    queue.ensure(store)   # outside the page's transaction: a projection failure rolls back items and cursor only
     with store.write("seats"):
         for row in page["rows"]:
             project(row)
@@ -241,13 +280,18 @@ def reaping(store, *, at: float) -> dict:
 #   id=engine-watch@raise_item,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=Admit a watch item and its JSON key in one seats transaction; an already indexed key returns its existing number with no write, including after disposition. Census generations are opaque scalars and census reasons are not session codes.,
+#   comment=Admit a watch item and its JSON key in one seats transaction, filling the typed seats_items mirror and the typed seats_item_keys row (subject_kind, subject_ref, reason_kind, reason_detail) from the item's structured fields; a card/program_core item's structured reason code must be a session_card.DIAG_CODES code or a WATCH_ITEM_KINDS code, while a census line's opaque reason passes unchanged. An already indexed key returns its existing number with no write, including after disposition. Census generations are opaque scalars and census reasons are not session codes.,
 # ]
 def raise_item(store, item: dict, *, source: str) -> int:
-    """Admit once per open key, through ``queue.admit``; the key and the row commit or roll back together."""
+    """Admit once per open key, through ``queue.admit``; the key and its typed row commit or roll back together."""
     if source not in SOURCES:
         raise ValueError(f"an item's source is one of {', '.join(SOURCES)}")
     key = key_text(item["key"])
+    subject_kind, subject_ref, reason_kind, reason_detail, _program_ap, _unanswered = \
+        queue._extract_item_typed(item)
+    if source in ("card", "program_core") and reason_kind is not None \
+            and reason_kind not in DIAG_CODES and reason_kind not in WATCH_ITEM_KINDS:
+        raise ValueError(f"a {source} item's reason code is a closed DIAG_CODES code, not {reason_kind!r}")
     queue.ensure(store)
     with store.write("seats") as tx:
         known = tx.execute("SELECT n FROM seats_item_keys WHERE role=? AND key=?", (ROLE, key)).fetchone()
@@ -258,7 +302,10 @@ def raise_item(store, item: dict, *, source: str) -> int:
         entry.setdefault("detail", None)
         n = queue.admit(store, ROLE, {"state": "new", "item": entry, "default": default_for(entry, source=source),
                                      "source": source, "cleared_at": None}, now=float(entry["raised_at"]))
-        tx.execute("INSERT INTO seats_item_keys(role, key, n) VALUES (?,?,?)", (ROLE, key, n))
+        tx.execute(
+            "INSERT INTO seats_item_keys(role, key, n, subject_kind, subject_ref, reason_kind, reason_detail) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (ROLE, key, n, subject_kind, subject_ref, reason_kind, reason_detail))
         return n
 
 

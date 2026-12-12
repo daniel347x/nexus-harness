@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import json
 import subprocess
 
 from .store import Desk, MAX_AUTO_RETRIES, _now, process_alive, delivery_alert
@@ -36,7 +35,7 @@ def _meta_state(value):
 #   id=engine-desk@sweep,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Exact-protocol-gated local Desk sweep: transfers matching accepted Seats offers read-only, alerts once for abandoned unruled runs, schedules the pending explain in one detached unit and stamps the heartbeat. Mail owns every delivery now, so no desk_deliveries row is claimed, retried or spawned here; the sweep uses indexed reads and tiny Desk transactions with zero serial Door look, steer or network work, and installs no timer.,
+#   comment=Exact-protocol-gated local Desk sweep: transfers matching accepted Seats offers read from the typed seats_batches columns (desk_state, desk_run_id, offer_token, offer_accepted_at_ms) with zero body parsing, marks a released/unknown/withdrawn offer's run withdrawn, alerts once for abandoned unruled runs, schedules the pending explain in one detached unit and stamps the heartbeat. When a run is retired abandoned or failed, its open desk_proxy_rounds are moved to 'abandoned' in the same desk transaction (guarded by the table's existence, since P4 installs it). Mail owns every delivery now, so no desk_deliveries row is claimed, retried or spawned here; the sweep uses indexed reads and tiny Desk transactions with zero serial Door look, steer or network work, and installs no timer.,
 # ]
 def sweep(store, cfg=None, *, spawn_fn=None, standing_fn=None, meta_reader=None,
           proc_alive_fn=None, now_ms=None) -> SweepReport:
@@ -55,17 +54,20 @@ def sweep(store, cfg=None, *, spawn_fn=None, standing_fn=None, meta_reader=None,
         proofs = {}
         if has_batches:
             for run in offers:
-                rows = snap.read("SELECT body FROM seats_batches WHERE role=? AND id=?",
-                                 (run["offer_role"], run["offer_batch"]))
-                proofs[run["run_id"]] = json.loads(rows[0][0]).get("desk", {}) if rows else {}
+                rows = snap.read(
+                    "SELECT desk_state, desk_run_id, offer_token, offer_accepted_at_ms "
+                    "FROM seats_batches WHERE role=? AND id=?",
+                    (run["offer_role"], run["offer_batch"]),
+                )
+                proofs[run["run_id"]] = dict(rows[0]) if rows else {}
     for run in offers:
         proof = proofs.get(run["run_id"], {})
-        if proof.get("token") != run["offer_token"] or proof.get("run") != run["run_id"]:
+        if proof.get("offer_token") != run["offer_token"] or proof.get("desk_run_id") != run["run_id"]:
             continue
-        if proof.get("state") == "accepted":
+        if proof.get("desk_state") == "accepted":
             if desk.stamp_offer_accepted(run["run_id"], now_ms=at):
                 report.accepted.append(run["run_id"])
-        elif proof.get("state") in ("released", "unknown", "withdrawn"):
+        elif proof.get("desk_state") in ("released", "unknown", "withdrawn"):
             with store.write("desk") as tx:
                 changed = tx.execute("UPDATE desk_runs SET state='withdrawn', why='Seats offer withdrawn'"
                     " WHERE run_id=? AND offer_token=? AND offer_accepted_at_ms IS NULL"
@@ -98,6 +100,12 @@ def sweep(store, cfg=None, *, spawn_fn=None, standing_fn=None, meta_reader=None,
             with store.write("desk") as tx:
                 changed = tx.execute("UPDATE desk_runs SET state=?, why=? WHERE run_id=? AND state=?",
                     (target, "Desk creator or seat ended before completion", run["run_id"], run["state"])).rowcount
+                if changed and tx.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_proxy_rounds'").fetchone():
+                    # A dead run's open proxy rounds are abandoned in the same transaction that retires the run, so a
+                    # round can never outlive the Desk whose claim would answer it (P4's table; absent standalone).
+                    tx.execute("UPDATE desk_proxy_rounds SET state='abandoned' "
+                               "WHERE run_id=? AND state IN ('claiming','dispatched')", (run["run_id"],))
             if changed and target == "abandoned":
                 report.abandoned.append(run["run_id"])
                 delivery_alert(store, "desk:abandoned-run:" + run["run_id"], "abandoned_run",
