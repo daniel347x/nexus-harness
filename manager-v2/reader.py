@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import zlib
@@ -13,6 +14,26 @@ import db as v2db
 
 DEFAULT_HISTORY_DB = Path.home() / ".local/state/opencode-companion/history/archive.sqlite3"
 DEFAULT_CACHE_MAX = 20
+_ARCHIVE_BANNER_RE = re.compile(r"⚠️⚠️⚠️ ARCHIVED NODE(?::.*| · .*)?")
+_STATUS_SORT_ORDER = {"running": 0, "waiting": 1, "paused": 2, "halted": 3, "done": 4, "UNKNOWN": 5}
+
+
+def _is_program_archived_or_sealed(prog: dict[str, Any]) -> bool:
+    if not isinstance(prog, dict):
+        return False
+    if str(prog.get("status") or "").lower() == "sealed":
+        return True
+    if prog.get("archived") is True:
+        return True
+    lc = prog.get("lifecycle")
+    if isinstance(lc, dict) and (lc.get("sealed") or lc.get("sealed_at")):
+        return True
+    name = prog.get("name")
+    if isinstance(name, str) and name:
+        first_line = name.partition("\n")[0]
+        if _ARCHIVE_BANNER_RE.fullmatch(first_line):
+            return True
+    return False
 
 
 def _row_to_turn(row: sqlite3.Row) -> dict[str, Any]:
@@ -55,7 +76,7 @@ def _public_turn(turn: dict[str, Any]) -> dict[str, Any]:
 #   id=opc-v2@V2Reader,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU, and in-memory Room programs snapshot refreshed exclusively via updater notify() with zero reader polling threads.,
+#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU, and in-memory Room programs/context snapshot (archived/sealed excluded; canonical Room status and turn_live passed through without V2 derivation) refreshed exclusively via updater notify() with zero reader polling threads.,
 # ]
 class V2Reader:
     def __init__(
@@ -232,38 +253,27 @@ class V2Reader:
         prog_map: dict[str, dict[str, Any]] = {}
         for p in programs_copy:
             h = p.get("handle")
-            if not h:
+            if not h or _is_program_archived_or_sealed(p):
                 continue
             slist = by_program.get(h, [])
             max_upd = max([int(p.get("updated_at") or 0)] + [int(s.get("updated_at") or 0) for s in slist])
+            active_sessions = list(p.get("active_sessions") or [])
+            # Pass Room's canonical status and turn_live through directly (no V2 status derivation).
+            p["status"] = p.get("status") or "UNKNOWN"
+            p["turn_live"] = bool(p.get("turn_live"))
+            p["active_sessions"] = active_sessions
+            p["quiet_since"] = p.get("quiet_since")
             p["sessions"] = slist
             p["updated_at"] = max_upd
-            p["open_count"] = max(int(p.get("open_count") or 0), sum(1 for s in slist if s.get("state") == "open"))
+            p["open_count"] = int(p.get("open_count") if p.get("open_count") is not None else len(active_sessions))
             p["session_count"] = max(int(p.get("session_count") or 0), len(slist))
             prog_map[h] = p
-
-        # Include any programs discovered on sessions even if absent from Room's top-200 list.
-        for h, slist in by_program.items():
-            if h not in prog_map:
-                prog_map[h] = {
-                    "handle": h,
-                    "name": h,
-                    "kind": None,
-                    "status": "running" if any(s.get("state") == "open" for s in slist) else "unknown",
-                    "conductor_id": None,
-                    "conductor_n": None,
-                    "conductor_state": None,
-                    "open_count": sum(1 for s in slist if s.get("state") == "open"),
-                    "session_count": len(slist),
-                    "updated_at": max((int(s.get("updated_at") or 0) for s in slist), default=0),
-                    "sessions": slist,
-                }
 
         programs_out = sorted(
             prog_map.values(),
             key=lambda p: (
-                p.get("status") != "running",
-                -(int(p.get("open_count") or 0) > 0),
+                not bool(p.get("turn_live")),
+                _STATUS_SORT_ORDER.get(str(p.get("status") or "UNKNOWN"), 5),
                 -(int(p.get("updated_at") or 0)),
                 str(p.get("handle") or ""),
             ),
@@ -443,6 +453,28 @@ class V2Reader:
             if con is not None:
                 con.close()
 
+    def _session_context(self, sid: str) -> dict[str, Any] | None:
+        with self._cache_lock:
+            rm = self._room_sessions.get(sid)
+            ctx = rm.get("context") if isinstance(rm, dict) else None
+            return dict(ctx) if isinstance(ctx, dict) else None
+
+    def _overlay_live_meta(self, sid: str, base_meta: dict[str, Any]) -> dict[str, Any]:
+        meta = dict(base_meta)
+        with self._cache_lock:
+            rm = self._room_sessions.get(sid)
+            if isinstance(rm, dict):
+                for key in ("program", "role", "kind", "socket", "title"):
+                    if rm.get(key) and not meta.get(key):
+                        meta[key] = rm[key]
+                if rm.get("state"):
+                    meta["state"] = rm["state"]
+                ctx = rm.get("context")
+                meta["context"] = dict(ctx) if isinstance(ctx, dict) else None
+            else:
+                meta.setdefault("context", None)
+        return meta
+
     def get_session(
         self,
         raw_id: str,
@@ -455,7 +487,8 @@ class V2Reader:
         entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
         if entry is None:
             return None
-        return {"ok": True, "session": entry["meta"], "rev": entry["rev"], "turn_count": len(entry["turns"]), "source": entry["source"]}
+        meta = self._overlay_live_meta(sid, entry["meta"])
+        return {"ok": True, "session": meta, "context": meta.get("context"), "rev": entry["rev"], "turn_count": len(entry["turns"]), "source": entry["source"]}
 
     def get_turns(
         self,
@@ -492,6 +525,7 @@ class V2Reader:
                     "ok": True,
                     "changed": False,
                     "session_id": sid,
+                    "context": self._session_context(sid),
                     "rev": entry["rev"],
                     "turn_count": len(entry["turns"]),
                     "turns": [],
@@ -508,11 +542,13 @@ class V2Reader:
         sliced = [t for t in entry["turns"] if t["seq"] > effective_after]
         has_more = len(sliced) > limit
         page = [_public_turn(t) for t in sliced[:limit]]
+        meta = self._overlay_live_meta(sid, entry["meta"])
         return {
             "ok": True,
             "changed": True,
             "session_id": sid,
-            "session": entry["meta"],
+            "session": meta,
+            "context": meta.get("context"),
             "rev": entry["rev"],
             "turn_count": len(entry["turns"]),
             "turns": page,

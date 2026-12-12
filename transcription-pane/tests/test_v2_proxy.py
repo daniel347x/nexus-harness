@@ -188,6 +188,84 @@ class V2ProxyAndToggleTests(unittest.TestCase):
         self.assertNotIn("v2-programs-toggle", m_programs_html)
         self.assertNotIn("v2-conversation-toggle", m_programs_html)
 
+    def test_v1_toggle_resume_and_new_session_bridge_wiring(self):
+        sessions_js = (PANE_DIR / "static" / "sessions.js").read_text(encoding="utf-8")
+        sessions_css = (PANE_DIR / "static" / "sessions.css").read_text(encoding="utf-8")
+
+        # Switching back to V1 must resume polling (bypassing stale card gating), reload empty views, and forward new-session clicks.
+        self.assertIn("function resumeV1Conversation()", sessions_js)
+        self.assertIn("state.cardEventsDue=true;", sessions_js)
+        self.assertIn("state.v2ResumePending=true;", sessions_js)
+        self.assertIn("event.data.type==='v2-new-session'", sessions_js)
+        self.assertIn("'history-new-sub':'history-new-manager'", sessions_js)
+        # Overlay CSS lets V1's existing New Manager / Sub-session dialog render cleanly above V2 Conversation without moving DOM nodes.
+        self.assertIn("#history.v2-active > #history-topbar:has(#history-new-slot", sessions_css)
+
+    def test_compute_server_python_closure_singleflight_and_warm_precompute(self):
+        """Concurrent post-push requests must compute _compute_server_python_closure once (zero ast.parse stampede)."""
+        root0 = Path(self.temp.name) / "c0"
+        root1 = Path(self.temp.name) / "c1"
+        for r in (root0, root1):
+            (r / "transcription-pane" / "static").mkdir(parents=True)
+            (r / "transcription-pane" / "server.py").write_text("x = 1\n", encoding="utf-8")
+            (r / "transcription-pane" / "static" / "app.js").write_text("console.log(1);\n", encoding="utf-8")
+
+        c0 = {"commit": "a" * 40, "root": str(root0)}
+        c1 = {"commit": "b" * 40, "root": str(root1)}
+
+        class FakeServer:
+            pass
+
+        srv = FakeServer()
+        call_count = 0
+        count_lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        def slow_closure(c0_root):
+            nonlocal call_count
+            with count_lock:
+                call_count += 1
+            time.sleep(0.08)
+            return frozenset({"transcription-pane/server.py"})
+
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait(timeout=5)
+                results.append(server._server_compat(srv, c0, c1))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with patch.object(server, "_compute_server_python_closure", side_effect=slow_closure):
+            threads = [threading.Thread(target=worker) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 8)
+        self.assertTrue(all(r.compatible for r in results))
+        self.assertEqual(call_count, 1, f"expected singleflight closure computation, got {call_count}")
+
+        # Startup precomputation warms closure cache before any post-push request arrives.
+        srv2 = FakeServer()
+        warm_calls = 0
+
+        def count_closure(c0_root):
+            nonlocal warm_calls
+            warm_calls += 1
+            return frozenset({"transcription-pane/server.py"})
+
+        with patch.object(server, "_compute_server_python_closure", side_effect=count_closure):
+            server._warm_server_python_closure(srv2, c0)
+            self.assertEqual(warm_calls, 1)
+            res = server._server_compat(srv2, c0, c1)
+            self.assertTrue(res.compatible)
+            self.assertEqual(warm_calls, 1, "post-push _server_compat should reuse startup-warmed closure")
+
 
 if __name__ == "__main__":
     unittest.main()

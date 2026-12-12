@@ -7896,7 +7896,7 @@
               !doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'),
             onStalled:()=>{warn('indexing cursor did not advance');state.nextPoll=Date.now()+3000;}});
         }
-      } finally {state.pollBusy=false;if(!sidebarOnly)enforceFollow();}
+      } finally {state.pollBusy=false;if(!sidebarOnly)enforceFollow();if(state.v2ResumePending && !state.v2ConversationOn){state.v2ResumePending=false;setTimeout(()=>void poll(),0);}}
     }
     // @beacon[
     //   id=opc-pane@sideDivider,
@@ -8182,13 +8182,17 @@
       postToV2Frame('v2-conversation-frame',{type:'v2-active-session',sessionId:sid});
       postToV2Frame('v2-programs-frame',{type:'v2-active-session',sessionId:sid});
     }
-    async function selectFromV2(rawId) {
+    async function selectFromV2(rawId, {forceReload=false}={}) {
       if(typeof rawId!=='string' || !rawId.trim())return;
       const sid=rawId.trim();
       syncV2Selection(sid);
       if(/^ses_[A-Za-z0-9]{8,64}$/.test(sid)) {
         showPane('conversation');
-        void openOpenCode(sid);
+        if(forceReload && state.session && isOpenCode(state.session) && state.session.id===sid) {
+          void browse(state.session,null,null,{reload:true});
+        } else {
+          void openOpenCode(sid);
+        }
         return;
       }
       if(sid.startsWith('agy-')) {
@@ -8198,20 +8202,62 @@
         if(!row) {
           try { row=await hostListRow({executionId:sid}); } catch(_) { row=null; }
         }
-        if(row && state.session?.sessionRef!==row.sessionRef)void browse(row);
+        if(row && (forceReload || state.session?.sessionRef!==row.sessionRef || (!snapshot().order.length && !state.loading))) {
+          void browse(row,null,null,{reload:forceReload || state.session?.sessionRef===row.sessionRef});
+        }
         return;
       }
       const uuid=sid.startsWith('cc-')?sid.slice(3):sid;
       if(CLAUDE_UUID.test(uuid)) {
         showPane('conversation');
-        void browseUuid(uuid);
+        const intent=selection.begin('view');
+        let row=state.inventory.find(r=>r.source==='host' && r.uuid===uuid && role(r)!=='subagent');
+        if(!row) {
+          try { row=await hostListRow({uuid}); } catch(_) { row=null; }
+          if(!selection.current(intent))return;
+        }
+        if(!row)row=state.inventory.find(r=>r.uuid===uuid && role(r)!=='subagent');
+        if(row && (forceReload || state.session?.sessionRef!==row.sessionRef || (!snapshot().order.length && !state.loading))) {
+          await browse(row,null,null,{intent,reload:forceReload || state.session?.sessionRef===row.sessionRef});
+        }
       }
+    }
+    function resumeV1Conversation() {
+      if(state.v2SelectedId && (!state.session || v2CanonicalId(state.session)!==state.v2SelectedId)) {
+        void selectFromV2(state.v2SelectedId,{forceReload:true});
+        return;
+      }
+      if(!state.session) {
+        activity();
+        return;
+      }
+      state.cardEventsDue=true;
+      state.nextPoll=0;
+      state.childNextPoll=0;
+      if(isOpenCode(state.session) && state.session.manager)state.ocManagerNextPoll=0;
+      flushRepaints();
+      ribbon();controls();activity();contextGauge();
+      const snap=snapshot();
+      if(snap.renewal) {
+        void resync();
+        return;
+      }
+      if(!snap.binding || (!snap.order.length && !state.loading)) {
+        void browse(state.session,state.scope,state.leaf,{readOnly:state.viewOnly===identityOf(state.session),reload:true});
+        return;
+      }
+      if(state.follow) {
+        stickToLatest();
+        view?.requestAnimationFrame?.(()=>{if(state.follow && state.session && !state.v2ConversationOn)stickToLatest();});
+      }
+      if(state.pollBusy)state.v2ResumePending=true;
+      else void poll();
     }
     // @beacon[
     //   id=opc-v2@wireV2Toggles,
     //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
     //   kind=ast,
-    //   comment=Wires the tiny V1/V2 toggles on the Programs and Conversation panes, lazily mounts /v2/?embed=programs and /v2/?embed=conversation iframes, pauses V1 conversation event polling while V2 Conversation shows, and keeps V1's single session selection (including raw Claude UUID to cc- mapping) in lockstep with V2 so Dictation always targets the same conversation.,
+    //   comment=Wires the tiny V1/V2 toggles on the Programs and Conversation panes, lazily mounts /v2/?embed=programs and /v2/?embed=conversation iframes, pauses V1 conversation event polling while V2 Conversation shows, cleanly resumes and repaints V1 (bypassing stale card-gating, reloading empty bindings, and pinning scroll) when toggling back to V1, forwards V2 new-session/sub-session clicks to V1's existing dialogs, and keeps V1's single session selection in lockstep with V2 so Dictation always targets the same conversation.,
     // ]
     function wireV2Toggles() {
       const progToggle=$('v2-programs-toggle'), convToggle=$('v2-conversation-toggle');
@@ -8224,6 +8270,7 @@
         const frameId=isProg?'v2-programs-frame':'v2-conversation-frame';
         const frame=$(frameId);
         if(!toggle || !container || !frame)return;
+        const wasOn=isProg?!!state.v2ProgramsOn:!!state.v2ConversationOn;
         if(isProg)state.v2ProgramsOn=on; else state.v2ConversationOn=on;
         container.classList.toggle('v2-active',on);
         frame.hidden=!on;
@@ -8239,7 +8286,7 @@
           syncV2Selection();
         } else {
           postToV2Frame(frameId,{type:'v2-visibility',visible:false});
-          if(!isProg && state.session) { state.nextPoll=0; void poll(); }
+          if(!isProg && (wasOn || save))resumeV1Conversation();
         }
       };
       for(const [kind, toggle, key] of [['programs',progToggle,'opc_v2_programs'],['conversation',convToggle,'opc_v2_conversation']]) {
@@ -8262,6 +8309,13 @@
           syncV2Selection(state.v2SelectedId || null);
         } else if(event.data.type==='v2-select-session' && typeof event.data.sessionId==='string') {
           void selectFromV2(event.data.sessionId);
+        } else if(event.data.type==='v2-new-session') {
+          const btn=$(event.data.kind==='sub'?'history-new-sub':'history-new-manager');
+          if(btn && typeof btn.onclick==='function') {
+            btn.click();
+          } else {
+            postToV2Frame('v2-conversation-frame',{type:'v2-new-session-error',message:'New session controls require the Manager App editor (:9911).'});
+          }
         }
       });
     }

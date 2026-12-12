@@ -1592,7 +1592,7 @@ class _ServerCompat(NamedTuple):
 
 
 def _compat_state(httpd):
-    """Lazily initialize per-server compatibility lock and bounded caches (works for test servers too)."""
+    """Lazily initialize per-server compatibility locks and bounded caches (works for test servers too)."""
     lock = getattr(httpd, "_compat_lock", None)
     if lock is None:
         with _COMPAT_INIT_LOCK:
@@ -1600,10 +1600,48 @@ def _compat_state(httpd):
             if lock is None:
                 lock = threading.Lock()
                 httpd._compat_lock = lock
+                httpd._compat_closure_lock = threading.Lock()
+                httpd._compat_compute_lock = threading.Lock()
                 httpd._c0_server_closure_cache = {}
                 httpd._server_compat_cache = {}
                 httpd._nexus_diff_cache = {}
     return lock, httpd._c0_server_closure_cache, httpd._server_compat_cache, httpd._nexus_diff_cache
+
+
+def _get_server_python_closure(httpd, c0_commit: str | None, c0_root: pathlib.Path) -> frozenset[str]:
+    """Singleflight-guarded C0 server Python closure lookup so concurrent requests never stampede ast.parse."""
+    lock, closure_cache, _compat_cache, _nexus_cache = _compat_state(httpd)
+    with lock:
+        cached = closure_cache.get(c0_commit)
+        if cached is not None:
+            return cached
+    closure_lock = getattr(httpd, "_compat_closure_lock", None)
+    if closure_lock is None:
+        _compat_state(httpd)
+        closure_lock = httpd._compat_closure_lock
+    with closure_lock:
+        with lock:
+            cached = closure_cache.get(c0_commit)
+            if cached is not None:
+                return cached
+        computed = _compute_server_python_closure(c0_root)
+        with lock:
+            closure_cache[c0_commit] = computed
+        return computed
+
+
+def _warm_server_python_closure(httpd, companion_source: dict | None) -> None:
+    """Precompute C0's server Python closure off the request path at startup."""
+    if not isinstance(companion_source, dict):
+        return
+    c0_commit = companion_source.get("commit")
+    c0_root = companion_source.get("root")
+    if not c0_commit or not c0_root:
+        return
+    try:
+        _get_server_python_closure(httpd, c0_commit, pathlib.Path(c0_root))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _files_equal(a: pathlib.Path, b: pathlib.Path) -> bool:
@@ -1776,41 +1814,47 @@ def _compute_server_python_closure(c0_root: pathlib.Path) -> frozenset[str]:
 
 
 def _server_compat(httpd, c0: dict, c1: dict) -> _ServerCompat:
-    """Compare the server-executing Python closure and browser assets between C0 and C1, cached per (C0, C1)."""
+    """Compare the server-executing Python closure and browser assets between C0 and C1, cached & singleflight per pair."""
     c0_commit = c0.get("commit")
     c1_commit = c1.get("commit")
     if c0_commit == c1_commit:
         return _ServerCompat(True, (), False)
-    lock, closure_cache, compat_cache, _nexus_cache = _compat_state(httpd)
+    lock, _closure_cache, compat_cache, _nexus_cache = _compat_state(httpd)
     pair = (c0_commit, c1_commit)
     with lock:
         cached = compat_cache.get(pair)
         if cached is not None:
             return cached
-        c0_closure = closure_cache.get(c0_commit)
 
-    c0_root = pathlib.Path(c0["root"])
-    c1_root = pathlib.Path(c1["root"])
-    if c0_closure is None:
-        c0_closure = _compute_server_python_closure(c0_root)
+    compute_lock = getattr(httpd, "_compat_compute_lock", None)
+    if compute_lock is None:
+        _compat_state(httpd)
+        compute_lock = httpd._compat_compute_lock
+    with compute_lock:
         with lock:
-            closure_cache[c0_commit] = c0_closure
+            cached = compat_cache.get(pair)
+            if cached is not None:
+                return cached
 
-    c1_pane_dir = c1_root / "transcription-pane"
-    c1_pane_py = (
-        {f"transcription-pane/{entry.name}" for entry in c1_pane_dir.glob("*.py") if entry.is_file()}
-        if c1_pane_dir.is_dir()
-        else set()
-    )
-    check_files = sorted(c0_closure | c1_pane_py)
-    changed = tuple(rel for rel in check_files if not _files_equal(c0_root / rel, c1_root / rel))
-    browser_changed = _companion_browser_changed(c0_root, c1_root) if changed else False
-    result = _ServerCompat(not changed, changed, browser_changed)
-    with lock:
-        if pair not in compat_cache and len(compat_cache) >= _SERVER_COMPAT_CACHE_MAX:
-            compat_cache.pop(next(iter(compat_cache)))
-        compat_cache[pair] = result
-    return result
+        c0_root = pathlib.Path(c0["root"])
+        c1_root = pathlib.Path(c1["root"])
+        c0_closure = _get_server_python_closure(httpd, c0_commit, c0_root)
+
+        c1_pane_dir = c1_root / "transcription-pane"
+        c1_pane_py = (
+            {f"transcription-pane/{entry.name}" for entry in c1_pane_dir.glob("*.py") if entry.is_file()}
+            if c1_pane_dir.is_dir()
+            else set()
+        )
+        check_files = sorted(c0_closure | c1_pane_py)
+        changed = tuple(rel for rel in check_files if not _files_equal(c0_root / rel, c1_root / rel))
+        browser_changed = _companion_browser_changed(c0_root, c1_root) if changed else False
+        result = _ServerCompat(not changed, changed, browser_changed)
+        with lock:
+            if pair not in compat_cache and len(compat_cache) >= _SERVER_COMPAT_CACHE_MAX:
+                compat_cache.pop(next(iter(compat_cache)))
+            compat_cache[pair] = result
+        return result
 
 
 def _nexus_renderer_changed(httpd, n0: dict, n1: dict) -> bool:
@@ -7254,7 +7298,7 @@ class Handler(BaseHTTPRequestHandler):
 #   id=opc-pane@main,
 #   slice_labels=opc-runtime-code,opc-pane,opc-view,
 #   kind=ast,
-#   comment=Starts PaneHTTPServer (whose shutdown wakes parked /api/cards requests with 503), resident readers, the pane-sampler and the one program-cards-builder from the bound companion snapshot; card routes read only that builder publication. Each waiting View owns one request thread. Startup companion_source (C0) and nexus_source (N0, honoring --nexus-commit) remain the running-code identities on /api/pane-quiet while HTML routes follow the newest server-compatible published snapshot via _page_source_plan; activation retains the quiet restart.,
+#   comment=Starts PaneHTTPServer (whose shutdown wakes parked /api/cards requests with 503), resident readers, the pane-sampler, background C0 server-Python-closure precomputation (preventing post-push ast.parse request stampedes) and the one program-cards-builder from the bound companion snapshot; card routes read only that builder publication. Each waiting View owns one request thread. Startup companion_source (C0) and nexus_source (N0, honoring --nexus-commit) remain the running-code identities on /api/pane-quiet while HTML routes follow the newest server-compatible published snapshot via _page_source_plan; activation retains the quiet restart.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Transcription pane HTTP server")
@@ -7292,6 +7336,13 @@ def main(argv: list[str] | None = None) -> int:
     httpd.source_store = store
     httpd.companion_source = companion_source
     httpd.nexus_source = nexus_source
+    # Warm C0's server Python closure off the request path so post-push HTML requests never stampede ast.parse.
+    threading.Thread(
+        target=_warm_server_python_closure,
+        args=(httpd, companion_source),
+        name="server-closure-warm",
+        daemon=True,
+    ).start()
     # The sidebar tree asks Meta (spec VXED27 §5 M13): one batch read of its index a read, wired here only, so a test
     # that imports this module never opens the live store.
     import oc_meta

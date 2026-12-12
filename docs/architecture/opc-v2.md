@@ -49,7 +49,7 @@ flowchart TB
 
 ## Architectural invariants
 
-- **One writer (`V2Updater`):** sole RW SQLite connection, 3 s delta tick across Claude JSONL, OpenCode `opencode.db` (RO, closed per tick), Antigravity `transcript_full.jsonl` + `native-acp.log`, and `Room` (closed per tick: `0` idle `engine.sqlite3` FDs).
-- **One serialized reader (`V2Reader`):** single `mode=ro` connection guarded by one `threading.Lock` (no Python 3.12 multi-thread `_sqlite3` GIL convoy), bounded 20-conversation RAM LRU, and in-memory Room programs snapshot refreshed exclusively by `Updater.notify()` (zero reader timer threads, zero stored `programs` table).
+- **One writer (`V2Updater`):** sole RW SQLite connection, 3 s delta tick with a persisted `bootstrap:v1` floor `cutoff_ms` enforced across restarts (zero historical backfill on restart), realpath-deduplicated `.claude*/projects` roots, OpenCode `opencode.db` (RO, closed per tick), Antigravity `transcript_full.jsonl` + `native-acp.log`, and `Room` (closed per tick: `0` idle `engine.sqlite3` FDs; archived/sealed programs excluded; canonical Room `status`, `turn_live`, and session `context` passed through without V2 derivation).
+- **One serialized reader (`V2Reader`):** single `mode=ro` connection guarded by one `threading.Lock` (no Python 3.12 multi-thread `_sqlite3` GIL convoy), bounded 20-conversation RAM LRU, and in-memory Room programs/context snapshot refreshed exclusively by `Updater.notify()` (zero reader timer threads, zero stored `programs` table).
 - **Zero `host.sqlite3` / `rows.sqlite3` reads:** Neon `agy-<host>` ↔ `brain/<native>` resolves 100% from `native-acp.log` + line 0.
-- **Zero V2 logic in V1:** V1 only forwards `/v2/*` and `/api/v2/*` behind `_claude_origin` and mounts the tiny V1/V2 toggles wired to V1's selection state.
+- **Zero V2 logic in V1:** V1 only forwards `/v2/*` and `/api/v2/*` behind `_claude_origin`, mounts the tiny V1/V2 toggles wired to V1's single selection state (cleanly resuming/repainting V1 on toggle back), and lets V2's `＋ New` / `↳ Sub` buttons open V1's existing session/sub-session dialogs.

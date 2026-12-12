@@ -44,6 +44,14 @@
     return bare ? 'cc-' + bare[0].toLowerCase() : null;
   }
 
+  function fmtTok(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v) || v < 0) return '';
+    if (v >= 1000000) return (Math.round(v / 100000) / 10) + 'M';
+    if (v >= 1000) return Math.round(v / 1000) + 'K';
+    return String(Math.round(v));
+  }
+
   function fmtBytes(n) {
     const v = Number(n || 0);
     if (v < 1024) return v + ' B';
@@ -88,7 +96,7 @@
   //   id=opc-v2@renderPrograms,
   //   slice_labels=opc-v2,opc-v2-programs,
   //   kind=ast,
-  //   comment=Renders the V2 Programs accordion and Recent/Freestanding session list from V2Reader's in-memory Room snapshot and forwards session clicks to V1's single selection state when embedded.,
+  //   comment=Renders the V2 Programs accordion (archived/sealed excluded) using Room's canonical status word and turn_live boolean (yellow border strictly for active turn_live with tooltip + legend) plus Recent/Freestanding list, forwarding session clicks to V1's single selection state when embedded.,
   // ]
   function renderPrograms(data) {
     const progList = $('v2-programs-list');
@@ -132,8 +140,10 @@
     for (const p of programs) {
       const det = document.createElement('details');
       det.className = 'v2-prog';
-      const running = p.status === 'running' || (p.open_count || 0) > 0;
-      det.dataset.running = String(running);
+      const turnLive = p.turn_live === true;
+      const progStatus = String(p.status || 'UNKNOWN');
+      det.dataset.turnLive = String(turnLive);
+      det.dataset.status = progStatus;
       const hasSelected = (p.sessions || []).some(s => s.id === state.selectedId);
       if (state.openPrograms.has(p.handle) || hasSelected) det.open = true;
       det.addEventListener('toggle', () => {
@@ -143,6 +153,13 @@
 
       const sum = document.createElement('summary');
       sum.className = 'v2-prog-head';
+      const activeCount = Array.isArray(p.active_sessions) ? p.active_sessions.length : Number(p.open_count || 0);
+      sum.title = (turnLive
+        ? 'Yellow border: active turn right now (Room turn_live=true)'
+        : 'No active turn right now (Room turn_live=false)')
+        + ` · Room status: ${progStatus}`
+        + (activeCount ? ` · ${activeCount} active` : '')
+        + ` · ${p.handle}`;
       const arrow = document.createElement('span');
       arrow.className = 'v2-prog-arrow';
       arrow.textContent = '▸';
@@ -151,7 +168,12 @@
       name.textContent = p.name || p.handle;
       const meta = document.createElement('span');
       meta.className = 'v2-prog-meta';
-      meta.textContent = `${p.open_count ? p.open_count + ' open · ' : ''}${(p.sessions || []).length}s`;
+      const stChip = document.createElement('span');
+      stChip.className = 'v2-prog-status v2-prog-status-' + progStatus.toLowerCase();
+      stChip.textContent = progStatus;
+      const cnt = document.createElement('span');
+      cnt.textContent = `${activeCount ? activeCount + ' active · ' : ''}${(p.sessions || []).length}s`;
+      meta.append(stChip, cnt);
       sum.append(arrow, name, meta);
       det.append(sum);
 
@@ -354,7 +376,60 @@
     return el;
   }
 
-  function paintConvHeader(sess, turnCount) {
+  function paintConvContext(ctx) {
+    const el = $('v2-conv-context');
+    if (!el) return;
+    if (!ctx || typeof ctx !== 'object') {
+      el.hidden = true;
+      el.textContent = '';
+      el.removeAttribute('data-level');
+      return;
+    }
+    const used = Number(ctx.occupancy_tokens);
+    const planRef = Number(ctx.planning_reference && ctx.planning_reference.tokens);
+    const winTok = Number(ctx.window_tokens);
+    const cap = (Number.isFinite(planRef) && planRef > 0) ? planRef : (Number.isFinite(winTok) && winTok > 0 ? winTok : 0);
+    if (ctx.state === 'measured' && Number.isFinite(used) && used >= 0) {
+      el.hidden = false;
+      if (cap > 0) {
+        const left = Math.max(0, cap - used);
+        const leftPct = Math.max(0, Math.round((left / cap) * 100));
+        const usedPct = Math.round((used / cap) * 100);
+        el.textContent = `${fmtTok(left)} left (${leftPct}%) · ${fmtTok(used)}/${fmtTok(cap)}`;
+        el.dataset.level = usedPct >= 88 ? 'high' : usedPct >= 70 ? 'warn' : 'ok';
+        const tip = [
+          `Context left: ${left.toLocaleString()} tokens (${leftPct}%)`,
+          `Used: ${used.toLocaleString()} / ${cap.toLocaleString()} (${usedPct}%)`,
+          Number.isFinite(planRef) && planRef > 0 && Number.isFinite(winTok) && winTok !== planRef
+            ? `Planning ref: ${planRef.toLocaleString()} (reported window: ${winTok.toLocaleString()})`
+            : null,
+          ctx.advisory && Number.isFinite(ctx.advisory.target_tokens)
+            ? `Advisory target: ${Number(ctx.advisory.target_tokens).toLocaleString()}`
+            : null,
+          ctx.model ? `Model: ${ctx.model}` : null,
+          ctx.source ? `Source: ${ctx.source}` : null,
+        ].filter(Boolean);
+        el.title = tip.join('\n');
+      } else {
+        el.textContent = `${fmtTok(used)} used`;
+        el.dataset.level = 'ok';
+        el.title = `Context used: ${used.toLocaleString()} tokens (window unknown)`;
+      }
+      return;
+    }
+    if (ctx.state === 'unknown' && ctx.reason) {
+      el.hidden = false;
+      el.textContent = 'ctx ?';
+      el.removeAttribute('data-level');
+      el.title = `Context unknown: ${ctx.reason}`;
+      return;
+    }
+    el.hidden = true;
+    el.textContent = '';
+    el.removeAttribute('data-level');
+  }
+
+  function paintConvHeader(sess, turnCount, ctx) {
     if (!sess) return;
     const rt = $('v2-conv-runtime');
     if (rt) {
@@ -379,13 +454,14 @@
     }
     const counts = $('v2-conv-counts');
     if (counts) counts.textContent = `${turnCount} turns`;
+    paintConvContext(ctx !== undefined ? ctx : sess.context);
   }
 
   // @beacon[
   //   id=opc-v2@pollConversation,
   //   slice_labels=opc-v2,opc-v2-conversation,
   //   kind=ast,
-  //   comment=Incrementally polls /api/v2/sessions/<id>/turns with after_seq and rev, applying only changed/appended turns into the DOM and keeping scroll pinned when Following.,
+  //   comment=Incrementally polls /api/v2/sessions/<id>/turns with after_seq and rev, applying only changed/appended turns into the DOM, refreshing Room context-left numbers on every poll, and keeping scroll pinned when Following.,
   // ]
   async function pollConversation(force = false) {
     if (embedMode === 'programs' || !state.selectedId) return;
@@ -408,10 +484,13 @@
       const data = await resp.json();
       if (sid !== state.selectedId) return;
       setConvStatus('');
+      if (Object.prototype.hasOwnProperty.call(data, 'context')) {
+        paintConvContext(data.context);
+      }
       if (!data.changed) return;
 
       state.rev = Number(data.rev || 0);
-      paintConvHeader(data.session, Number(data.turn_count || 0));
+      paintConvHeader(data.session, Number(data.turn_count || 0), Object.prototype.hasOwnProperty.call(data, 'context') ? data.context : data.session?.context);
       const list = $('v2-turns-list');
       const vp = $('v2-turns-viewport');
       const incoming = data.turns || [];
@@ -462,6 +541,7 @@
     state.nodesBySeq.clear();
     const list = $('v2-turns-list');
     if (list) list.replaceChildren();
+    paintConvContext(null);
     setFollow(true);
     highlightSelectedInSidebar();
     if (!embedMode) {
@@ -530,6 +610,19 @@
       for (const det of document.querySelectorAll('.v2-thinking')) det.open = state.thinkingAllOpen;
     };
 
+    const requestNewSession = kind => {
+      if (embedMode && window.parent && window.parent !== window) {
+        postToParent({ type: 'v2-new-session', kind });
+        return;
+      }
+      const target = location.port === '9911' ? '/' : 'http://127.0.0.1:9911/';
+      setConvStatus(`New ${kind === 'sub' ? 'sub-session' : 'Manager session'} creation runs through V1's Manager App (${target}).`);
+    };
+    const newMgrBtn = $('v2-new-manager-btn');
+    if (newMgrBtn) newMgrBtn.onclick = () => requestNewSession('manager');
+    const newSubBtn = $('v2-new-sub-btn');
+    if (newSubBtn) newSubBtn.onclick = () => requestNewSession('sub');
+
     const vp = $('v2-turns-viewport');
     if (vp) {
       vp.addEventListener('scroll', () => {
@@ -551,6 +644,8 @@
           if (embedMode !== 'conversation') void pollPrograms(true);
           if (embedMode !== 'programs' && state.selectedId) void pollConversation(true);
         }
+      } else if (m.type === 'v2-new-session-error' && m.message) {
+        setConvStatus(String(m.message));
       }
     });
 

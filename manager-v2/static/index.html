@@ -18,6 +18,10 @@
         <span id="v2-programs-status">Loading…</span>
         <button id="v2-programs-refresh" type="button" class="v2-mini" title="Refresh list">⟳</button>
       </div>
+      <div class="v2-prog-legend" title="A yellow border means Room reports an active turn (turn_live) on this program right now.">
+        <span class="v2-legend-swatch" aria-hidden="true"></span>
+        <span>Yellow border = active turn right now</span>
+      </div>
       <div id="v2-programs-scroll" class="v2-programs-scroll">
         <div class="v2-section-head">Programs</div>
         <div id="v2-programs-list"></div>
@@ -31,8 +35,13 @@
         <div class="v2-conv-title-row">
           <span id="v2-conv-runtime" class="v2-badge" hidden></span>
           <strong id="v2-conv-title" class="v2-conv-title">Select or paste a session</strong>
+          <span id="v2-conv-context" class="v2-context-chip" hidden></span>
           <span id="v2-conv-program" class="v2-meta-chip" hidden></span>
           <span id="v2-conv-state" class="v2-meta-chip" hidden></span>
+          <div class="v2-new-btns">
+            <button id="v2-new-manager-btn" type="button" class="v2-btn v2-new-btn" title="Start a new Manager session (uses V1's existing launch dialog)">＋ New</button>
+            <button id="v2-new-sub-btn" type="button" class="v2-btn v2-new-btn" title="Start a new sub-session of the newest Manager-Session (uses V1's existing sub-session dialog)">↳ Sub</button>
+          </div>
         </div>
         <div class="v2-conv-controls">
           <button id="v2-follow-btn" type="button" class="v2-btn v2-follow-on" aria-pressed="true" title="Follow latest turns">Following</button>

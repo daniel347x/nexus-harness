@@ -584,3 +584,269 @@ def test_detached_launch_strips_session_binding_env_and_closes_inherited_fds(tmp
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=3)
+
+
+def test_bootstrap_floor_cutoff_persists_across_restart_and_prevents_backfill(tmp_path: Path):
+    """Restarting V2 must keep the persisted bootstrap:v1 cutoff_ms floor and never backfill older files."""
+    db_path = tmp_path / "v2.sqlite3"
+    claude_root = tmp_path / "claude_projects"
+    proj_dir = claude_root / "-proj-hist"
+    proj_dir.mkdir(parents=True)
+
+    old_uuid = "11111111-2222-3333-4444-555555555551"
+    new_uuid = "11111111-2222-3333-4444-555555555552"
+    old_file = proj_dir / f"{old_uuid}.jsonl"
+    new_file = proj_dir / f"{new_uuid}.jsonl"
+    line = json.dumps({"type": "user", "uuid": "u1", "timestamp": "2026-12-11T10:00:00Z", "message": {"role": "user", "content": "hello"}}) + "\n"
+    old_file.write_text(line, encoding="utf-8")
+    new_file.write_text(line, encoding="utf-8")
+
+    # Set old_file mtime to 48 hours ago, new_file mtime to now.
+    old_ts = time.time() - 48 * 3600
+    os.utime(old_file, (old_ts, old_ts))
+
+    # Also create an old and a new Antigravity brain transcript.
+    agy_brain = tmp_path / "brain"
+    old_brain_id = "aaaaaaaa-0000-0000-0000-000000000001"
+    new_brain_id = "aaaaaaaa-0000-0000-0000-000000000002"
+    for bid, is_old in ((old_brain_id, True), (new_brain_id, False)):
+        tp = agy_brain / bid / ".system_generated/logs/transcript_full.jsonl"
+        tp.parent.mkdir(parents=True)
+        tp.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "timestamp": "2026-12-11T10:00:00Z", "user_input": {"user_response": "hi"}}) + "\n",
+            encoding="utf-8",
+        )
+        if is_old:
+            os.utime(tp, (old_ts, old_ts))
+
+    # First startup (fresh DB): only new_file and new_brain_id should be ingested.
+    upd1 = v2updater.V2Updater(
+        db_path,
+        claude_roots=(claude_root,),
+        opencode_db_path=tmp_path / "missing.db",
+        agy_brain_root=agy_brain,
+        agy_runs_root=tmp_path / "runs",
+        engine_db_path=None,
+        bootstrap_hours=6.0,
+    )
+    try:
+        upd1.tick()
+        boot_cur = v2db.get_cursor(upd1._conn, "bootstrap:v1")
+        assert boot_cur is not None and isinstance(boot_cur.get("cutoff_ms"), int)
+        sids1 = {r["id"] for r in upd1._conn.execute("SELECT id FROM sessions").fetchall()}
+        assert f"cc-{new_uuid}" in sids1
+        assert f"cc-{old_uuid}" not in sids1
+        assert f"agy-native:{new_brain_id}" in sids1
+        assert f"agy-native:{old_brain_id}" not in sids1
+    finally:
+        upd1.stop()
+
+    # Second startup (simulated restart with fresh empty in-memory stat caches): STILL must NOT backfill old files!
+    upd2 = v2updater.V2Updater(
+        db_path,
+        claude_roots=(claude_root,),
+        opencode_db_path=tmp_path / "missing.db",
+        agy_brain_root=agy_brain,
+        agy_runs_root=tmp_path / "runs",
+        engine_db_path=None,
+        bootstrap_hours=6.0,
+    )
+    try:
+        upd2.tick()
+        sids2 = {r["id"] for r in upd2._conn.execute("SELECT id FROM sessions").fetchall()}
+        assert sids2 == sids1
+        # Explicit on-demand ingest of the pre-cutoff session still succeeds when requested!
+        assert upd2.request_ingest(f"cc-{old_uuid}") is True
+        sids3 = {r["id"] for r in upd2._conn.execute("SELECT id FROM sessions").fetchall()}
+        assert f"cc-{old_uuid}" in sids3
+    finally:
+        upd2.stop()
+
+
+def test_claude_symlink_roots_deduplicated_by_realpath(tmp_path: Path):
+    """Symlinked .claude-third/projects and .claude-work/projects roots must be scanned once, never 3x."""
+    db_path = tmp_path / "v2.sqlite3"
+    real_root = tmp_path / "claude" / "projects"
+    proj = real_root / "-proj-sym"
+    proj.mkdir(parents=True)
+    uid = "22222222-3333-4444-5555-666666666661"
+    f = proj / f"{uid}.jsonl"
+    f.write_text(
+        json.dumps({"type": "user", "uuid": "u1", "timestamp": "2026-12-11T10:00:00Z", "message": {"role": "user", "content": "symlink test"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    sym_third = tmp_path / "claude-third"
+    sym_work = tmp_path / "claude-work"
+    sym_third.mkdir()
+    sym_work.mkdir()
+    (sym_third / "projects").symlink_to(real_root)
+    (sym_work / "projects").symlink_to(real_root)
+
+    upd = v2updater.V2Updater(
+        db_path,
+        claude_roots=(real_root, sym_third / "projects", sym_work / "projects"),
+        opencode_db_path=tmp_path / "missing.db",
+        agy_brain_root=tmp_path / "missing-brain",
+        agy_runs_root=tmp_path / "missing-runs",
+        engine_db_path=None,
+        bootstrap_hours=6.0,
+    )
+    ingest_calls: list[str] = []
+    orig_ingest = upd._ingest_claude_file
+
+    def _spy(path: Path, changed_seqs: dict[str, int]) -> bool:
+        ingest_calls.append(str(path))
+        return orig_ingest(path, changed_seqs)
+
+    upd._ingest_claude_file = _spy  # type: ignore[method-assign]
+    try:
+        upd.tick()
+        assert len(ingest_calls) == 1, f"expected 1 scan across 3 symlinked roots, got {ingest_calls}"
+        cursors = [r["source"] for r in upd._conn.execute("SELECT source FROM cursors WHERE source LIKE 'claude:%'").fetchall()]
+        assert len(cursors) == 1
+        assert cursors[0] == f"claude:{os.path.realpath(str(f))}"
+    finally:
+        upd.stop()
+
+
+def test_programs_filter_archived_and_sealed_and_use_canonical_room_state(tmp_path: Path):
+    """V2 programs view must exclude archived/sealed programs, never fabricate phantom programs, and pass Room status + turn_live directly."""
+    db_path = tmp_path / "v2.sqlite3"
+    conn = v2db.open_rw(db_path)
+    # Seed a session belonging to a sealed program that Room omitted (must NOT resurrect a phantom program card).
+    v2db.upsert_session(
+        conn,
+        sid="cc-33333333-4444-5555-6666-777777777771",
+        runtime="claude",
+        native_id="33333333-4444-5555-6666-777777777771",
+        program="[ap:SEAL01]",
+        state="open",
+        title="Old sealed program session",
+    )
+    v2db.upsert_session(
+        conn,
+        sid="cc-33333333-4444-5555-6666-777777777772",
+        runtime="claude",
+        native_id="33333333-4444-5555-6666-777777777772",
+        program="[ap:MOU3W0]",
+        state="closed",
+        title="Closed session in running-but-quiet program",
+    )
+    conn.commit()
+    conn.close()
+
+    rdr = v2reader.V2Reader(db_path, history_db_path=None)
+    try:
+        rdr.notify(
+            set(),
+            programs_snapshot=[
+                {
+                    "handle": "[ap:LIVE01]",
+                    "name": "Active live program",
+                    "status": "running",
+                    "turn_live": True,
+                    "active_sessions": ["cc-a"],
+                    "open_count": 1,
+                    "session_count": 2,
+                    "updated_at": 1000,
+                },
+                {
+                    # Matches [ap:MOU3W0]: Room says status=running, turn_live=False (must NOT get turn_live=True or workaround).
+                    "handle": "[ap:MOU3W0]",
+                    "name": "Quiet running program",
+                    "status": "running",
+                    "turn_live": False,
+                    "active_sessions": [],
+                    "open_count": 0,
+                    "session_count": 5,
+                    "updated_at": 2000,
+                },
+                {
+                    "handle": "[ap:ARCH01]",
+                    "name": "⚠️⚠️⚠️ ARCHIVED NODE: NOT IN WORKFLOWY. Served read-only from export file x.json.",
+                    "status": "done",
+                    "turn_live": False,
+                    "active_sessions": [],
+                    "open_count": 0,
+                    "session_count": 1,
+                    "updated_at": 3000,
+                },
+                {
+                    "handle": "[ap:SEAL02]",
+                    "name": "Sealed program",
+                    "status": "sealed",
+                    "turn_live": False,
+                    "lifecycle": {"sealed": "completed"},
+                    "active_sessions": [],
+                    "open_count": 0,
+                    "session_count": 1,
+                    "updated_at": 4000,
+                },
+            ],
+            room_sessions={},
+        )
+        payload = rdr.get_programs()
+        handles = [p["handle"] for p in payload["programs"]]
+        assert handles == ["[ap:LIVE01]", "[ap:MOU3W0]"], f"unexpected programs: {handles}"
+        by_h = {p["handle"]: p for p in payload["programs"]}
+        assert by_h["[ap:LIVE01]"]["turn_live"] is True
+        assert by_h["[ap:LIVE01]"]["status"] == "running"
+        assert by_h["[ap:MOU3W0]"]["turn_live"] is False
+        assert by_h["[ap:MOU3W0]"]["status"] == "running"
+        # Sealed/archived programs and phantom [ap:SEAL01] must not appear.
+        assert "[ap:SEAL01]" not in by_h
+        assert "[ap:SEAL02]" not in by_h
+        assert "[ap:ARCH01]" not in by_h
+    finally:
+        rdr.close()
+
+
+def test_room_context_returned_on_session_and_turns_polls(tmp_path: Path):
+    """Room session context figures must flow onto /api/v2/sessions/<id> and both changed/unchanged /turns polls."""
+    db_path = tmp_path / "v2.sqlite3"
+    sid = "cc-44444444-5555-6666-7777-888888888881"
+    conn = v2db.open_rw(db_path)
+    v2db.upsert_session(conn, sid=sid, runtime="claude", native_id=sid[3:], title="Manager-Session-398", state="open")
+    v2db.upsert_turn(conn, session_id=sid, role="user", ts=1000, text="hi", native_turn_id="t1")
+    conn.commit()
+    conn.close()
+
+    ctx1 = {"state": "measured", "occupancy_tokens": 526277, "window_tokens": 1000000, "model": "claude-opus-5-5", "source": "claude_host"}
+    ctx2 = {"state": "measured", "occupancy_tokens": 600000, "window_tokens": 1000000, "model": "claude-opus-5-5", "source": "claude_host"}
+
+    rdr = v2reader.V2Reader(db_path, history_db_path=None)
+    try:
+        rdr.notify(set(), room_sessions={sid: {"id": sid, "runtime": "claude", "state": "open", "context": ctx1}})
+        s_res = rdr.get_session(sid)
+        assert s_res is not None
+        assert s_res["context"]["occupancy_tokens"] == 526277
+        assert s_res["session"]["context"]["window_tokens"] == 1000000
+
+        t1 = rdr.get_turns(sid, after_seq=-1, rev=0)
+        assert t1 is not None and t1["changed"] is True
+        assert t1["context"]["occupancy_tokens"] == 526277
+
+        # Update Room context in RAM without modifying turns; unchanged fast-path must return fresh context!
+        rdr.notify(set(), room_sessions={sid: {"id": sid, "runtime": "claude", "state": "open", "context": ctx2}})
+        t2 = rdr.get_turns(sid, after_seq=0, rev=t1["rev"])
+        assert t2 is not None and t2["changed"] is False
+        assert t2["context"]["occupancy_tokens"] == 600000
+    finally:
+        rdr.close()
+
+
+def test_v2_static_ui_includes_legend_context_and_new_session_buttons():
+    html = (V2_DIR / "static" / "index.html").read_text(encoding="utf-8")
+    css = (V2_DIR / "static" / "style.css").read_text(encoding="utf-8")
+    js = (V2_DIR / "static" / "app.js").read_text(encoding="utf-8")
+
+    assert "Yellow border = active turn right now" in html
+    assert 'id="v2-conv-context"' in html
+    assert 'id="v2-new-manager-btn"' in html
+    assert 'id="v2-new-sub-btn"' in html
+    assert 'data-turn-live="true"' in css
+    assert 'data-running="true"' not in css
+    assert "v2-new-session" in js
+    assert "paintConvContext" in js
+    assert "det.dataset.turnLive" in js

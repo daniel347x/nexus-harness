@@ -750,6 +750,11 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 body.side-dragging .v2-pane-frame { pointer-events:none; }
 aside.v2-active > :not(.pane-title):not(#v2-programs-toggle):not(#v2-programs-frame) { display:none !important; }
 #history.v2-active > :not(.pane-title):not(#v2-conversation-toggle):not(#v2-conversation-frame) { display:none !important; }
+/* When V2 Conversation opens V1's existing New Manager / Sub-session box, overlay only #history-new-slot above the iframe. */
+#history.v2-active > #history-topbar:has(#history-new-slot :is(#claude-new-manager-form:not([hidden]),#claude-new-sub-form:not([hidden]),#claude-new-status:not(:empty))) { display:block !important; position:absolute; top:var(--pane-title-room); left:0; right:0; height:0; overflow:visible; z-index:20; }
+#history.v2-active > #history-topbar > :not(#history-new) { display:none !important; }
+#history.v2-active > #history-topbar > #history-new { display:block !important; }
+#history.v2-active > #history-topbar > #history-new > button { display:none !important; }
 body.embedded #history-switch { display:none; }
 /* 📄 View's column (sessions.html #desktop-view, shown by html.view-on above): glimpse.html fills it under its title. */
 .desktop-view { flex-direction:column; min-width:0; min-height:0; border:1px solid var(--line); border-radius:6px; background:var(--bg); overflow:hidden; }

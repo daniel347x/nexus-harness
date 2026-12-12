@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import sqlite3
 import sys
 import threading
@@ -28,6 +29,51 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+_ARCHIVE_BANNER_RE = re.compile(r"⚠️⚠️⚠️ ARCHIVED NODE(?::.*| · .*)?")
+
+
+def is_program_archived_or_sealed(prog: dict[str, Any]) -> bool:
+    """Return True iff Room's own program record marks it sealed or archived (no second rubric)."""
+    if not isinstance(prog, dict):
+        return False
+    if str(prog.get("status") or "").lower() == "sealed":
+        return True
+    if prog.get("archived") is True:
+        return True
+    lc = prog.get("lifecycle")
+    if isinstance(lc, dict) and (lc.get("sealed") or lc.get("sealed_at")):
+        return True
+    name = prog.get("name")
+    if isinstance(name, str) and name:
+        try:
+            import workflowy_read  # type: ignore[import-not-found]
+            is_arch, _, _ = workflowy_read.split_node_read(name)
+            if is_arch:
+                return True
+        except Exception:  # noqa: BLE001
+            first_line = name.partition("\n")[0]
+            if _ARCHIVE_BANNER_RE.fullmatch(first_line):
+                return True
+    return False
+
+
+def _dedupe_roots(roots: tuple[Path, ...]) -> list[Path]:
+    """Resolve and deduplicate directory roots by real path so symlinked .claude* roots scan once."""
+    seen: set[str] = set()
+    out: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            real = os.path.realpath(str(root))
+        except OSError:
+            real = str(root)
+        if real in seen:
+            continue
+        seen.add(real)
+        out.append(Path(real))
+    return out
+
 
 def _epoch_ms(val: Any) -> int | None:
     if val is None or isinstance(val, bool):
@@ -45,7 +91,7 @@ def _epoch_ms(val: Any) -> int | None:
 #   id=opc-v2@V2Updater,
 #   slice_labels=opc-v2,opc-v2-updater,
 #   kind=ast,
-#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick across Claude JSONL, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl (zero host.sqlite3 reads), and Room (closed per tick, in-memory programs snapshot), plus on-demand single-session ingest and daily 30-day archive pruning.,
+#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts, realpath-deduplicated Claude JSONL roots, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl (zero host.sqlite3 reads), and Room (closed per tick, canonical status/turn_live/context, archived/sealed excluded), plus on-demand single-session ingest and daily 30-day archive pruning.,
 # ]
 class V2Updater:
     def __init__(
@@ -210,15 +256,27 @@ class V2Updater:
         try:
             boot_cur = v2db.get_cursor(self._conn, "bootstrap:v1")
             is_fresh = boot_cur is None
-            cutoff_ms = v2db.now_ms() - int(self.bootstrap_hours * 3_600_000)
+            now_val = v2db.now_ms()
+            if boot_cur is not None and isinstance(boot_cur.get("cutoff_ms"), (int, float)) and boot_cur["cutoff_ms"] > 0:
+                floor_cutoff_ms = int(boot_cur["cutoff_ms"])
+                need_persist_boot = False
+            elif boot_cur is not None:
+                anchor = int(boot_cur.get("bootstrapped_at") or now_val)
+                floor_cutoff_ms = anchor - int(self.bootstrap_hours * 3_600_000)
+                need_persist_boot = True
+            else:
+                floor_cutoff_ms = now_val - int(self.bootstrap_hours * 3_600_000)
+                need_persist_boot = True
 
-            self._sync_claude(changed_seqs, cutoff_ms=cutoff_ms if is_fresh else None)
-            self._sync_opencode(changed_seqs, cutoff_ms=cutoff_ms if is_fresh else None)
-            self._sync_antigravity(changed_seqs, cutoff_ms=cutoff_ms if is_fresh else None)
+            # Always enforce the persisted bootstrap floor cutoff across restarts so restarting V2 never backfills history.
+            self._sync_claude(changed_seqs, cutoff_ms=floor_cutoff_ms)
+            self._sync_opencode(changed_seqs, cutoff_ms=floor_cutoff_ms if is_fresh else None, floor_cutoff_ms=floor_cutoff_ms)
+            self._sync_antigravity(changed_seqs, cutoff_ms=floor_cutoff_ms)
             programs_changed = self._sync_room(changed_seqs)
 
-            if is_fresh:
-                v2db.set_cursor(self._conn, "bootstrap:v1", {"bootstrapped_at": v2db.now_ms(), "cutoff_ms": cutoff_ms})
+            if need_persist_boot:
+                boot_at = int((boot_cur or {}).get("bootstrapped_at") or now_val)
+                v2db.set_cursor(self._conn, "bootstrap:v1", {"bootstrapped_at": boot_at, "cutoff_ms": floor_cutoff_ms})
 
             self._maybe_prune()
             self._conn.commit()
@@ -261,9 +319,7 @@ class V2Updater:
         candidates: list[Path] = []
         seen_paths: set[str] = set()
 
-        for root in self.claude_roots:
-            if not root.is_dir():
-                continue
+        for root in _dedupe_roots(self.claude_roots):
             try:
                 proj_dirs = list(os.scandir(root))
             except OSError:
@@ -288,8 +344,11 @@ class V2Updater:
                     stem = entry.name[:-6]
                     if not parsers._UUID_ONLY_RE.match(stem):
                         continue
-                    seen_paths.add(entry.path)
-                    candidates.append(Path(entry.path))
+                    real_entry = os.path.realpath(entry.path)
+                    if real_entry in seen_paths:
+                        continue
+                    seen_paths.add(real_entry)
+                    candidates.append(Path(real_entry))
 
         # Also directly stat known open/recently-active Claude files even if dir mtime did not change (appends update file mtime, not dir mtime!).
         for fpath in list(self._claude_open_paths):
@@ -401,7 +460,13 @@ class V2Updater:
 
     # ------------------------------------------------------------------ OpenCode
 
-    def _sync_opencode(self, changed_seqs: dict[str, int], *, cutoff_ms: int | None) -> None:
+    def _sync_opencode(
+        self,
+        changed_seqs: dict[str, int],
+        *,
+        cutoff_ms: int | None,
+        floor_cutoff_ms: int | None = None,
+    ) -> None:
         if not self.opencode_db_path.is_file():
             return
         con: sqlite3.Connection | None = None
@@ -412,26 +477,29 @@ class V2Updater:
 
             cur = v2db.get_cursor(self._conn, "opencode:meta")
             now = v2db.now_ms()
-            if cur is None and cutoff_ms is not None:
-                # Fresh bootstrap: start at the rowid window covering the last bootstrap_hours.
+            eff_cutoff = cutoff_ms if cutoff_ms is not None else floor_cutoff_ms
+            if cur is None and eff_cutoff is not None:
+                # Fresh bootstrap or missing opencode cursor: start at the rowid window covering the persisted floor cutoff.
                 m_row = con.execute(
                     "SELECT COALESCE(MIN(rowid) - 1, (SELECT COALESCE(MAX(rowid), 0) FROM session_message)) AS r "
                     "FROM session_message WHERE time_created >= ?",
-                    (cutoff_ms,),
+                    (eff_cutoff,),
                 ).fetchone()
                 p_row = con.execute(
                     "SELECT COALESCE(MIN(rowid) - 1, (SELECT COALESCE(MAX(rowid), 0) FROM session_part)) AS r "
                     "FROM session_part WHERE time_created >= ?",
-                    (cutoff_ms,),
+                    (eff_cutoff,),
                 ).fetchone()
                 msg_rowid = max(0, int(m_row["r"] or 0))
                 part_rowid = max(0, int(p_row["r"] or 0))
-                last_updated_ms = cutoff_ms
+                last_updated_ms = eff_cutoff
             else:
                 cur = cur or {}
                 msg_rowid = int(cur.get("msg_rowid") or 0)
                 part_rowid = int(cur.get("part_rowid") or 0)
                 last_updated_ms = int(cur.get("last_updated_ms") or 0)
+                if floor_cutoff_ms is not None and last_updated_ms < floor_cutoff_ms:
+                    last_updated_ms = floor_cutoff_ms
 
             new_msgs = con.execute(
                 "SELECT rowid, id, session_id, type, seq, time_created, time_updated, data "
@@ -872,14 +940,12 @@ class V2Updater:
         if sid.startswith("cc-"):
             native = sid[3:].lower()
             target_name = f"{native}.jsonl"
-            for root in self.claude_roots:
-                if not root.is_dir():
-                    continue
+            for root in _dedupe_roots(self.claude_roots):
                 try:
                     for pdir in os.scandir(root):
                         if not pdir.is_dir(follow_symlinks=False):
                             continue
-                        candidate = Path(pdir.path) / target_name
+                        candidate = Path(os.path.realpath(str(Path(pdir.path) / target_name)))
                         if candidate.is_file():
                             ok = self._ingest_claude_file(candidate, changed_seqs)
                             if ok:
@@ -979,23 +1045,42 @@ class V2Updater:
                     pass
 
     def _load_room_full(self, room: Any, changed_seqs: dict[str, int]) -> None:
-        prog_ans = room.programs(limit=200)
-        prog_items = prog_ans.get("items") or []
+        prog_items: list[dict[str, Any]] = []
+        cursor: str | None = None
+        for _ in range(10):
+            try:
+                prog_ans = room.programs(limit=500, include_sealed=False, cursor=cursor) if cursor else room.programs(limit=500, include_sealed=False)
+            except TypeError:
+                prog_ans = room.programs(limit=500)
+                prog_items.extend(prog_ans.get("items") or [])
+                break
+            prog_items.extend(prog_ans.get("items") or [])
+            if not prog_ans.get("has_more") or not prog_ans.get("next_cursor"):
+                break
+            cursor = prog_ans.get("next_cursor")
+
         programs: list[dict[str, Any]] = []
         for p in prog_items:
+            if is_program_archived_or_sealed(p):
+                continue
             holder = p.get("holder") or {}
             counts = p.get("counts") or {}
+            active_sessions = list(p.get("active_sessions") or [])
             programs.append({
                 "handle": p.get("program"),
                 "name": p.get("name") or p.get("program"),
                 "kind": p.get("kind"),
-                "status": p.get("status") or "unknown",
+                "status": p.get("status") or "UNKNOWN",
+                "turn_live": bool(p.get("turn_live")),
+                "active_sessions": active_sessions,
+                "quiet_since": _epoch_ms(p.get("quiet_since")),
+                "paused": bool(p.get("paused")),
                 "conductor_id": holder.get("session"),
                 "conductor_n": holder.get("number"),
                 "conductor_state": holder.get("state"),
-                "open_count": int(counts.get("active_sessions") or 0),
+                "open_count": int(counts.get("active_sessions") if counts.get("active_sessions") is not None else len(active_sessions)),
                 "session_count": int(counts.get("sessions") or 0),
-                "updated_at": _epoch_ms(holder.get("state_at")) or 0,
+                "updated_at": _epoch_ms(holder.get("state_at")) or _epoch_ms(p.get("quiet_since")) or 0,
             })
         self._room_programs = programs
 
@@ -1010,6 +1095,7 @@ class V2Updater:
 
     @staticmethod
     def _compact_room_session(sdata: dict[str, Any]) -> dict[str, Any]:
+        ctx = sdata.get("context")
         return {
             "id": sdata.get("id"),
             "runtime": sdata.get("backend") or _runtime_from_sid(str(sdata.get("id") or "")),
@@ -1025,6 +1111,7 @@ class V2Updater:
             "recency": sdata.get("recency"),
             "updated_at": _epoch_ms(sdata.get("recency") or sdata.get("state_at") or sdata.get("created")) or 0,
             "turn_live": bool(sdata.get("turn_live")),
+            "context": dict(ctx) if isinstance(ctx, dict) else None,
         }
 
     def _apply_room_meta_to_db(self, sid: str, meta: dict[str, Any], changed_seqs: dict[str, int]) -> None:
