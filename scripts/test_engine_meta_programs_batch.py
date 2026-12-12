@@ -71,7 +71,7 @@ def test_meta_programs_reads_the_seal_ledger_once_for_the_whole_listing():
 
 def test_meta_programs_batch_seals_keeps_each_view_identical_to_the_per_row_fallback():
     """The batch path and the per-row fallback project the same lifecycle, status and activity for every program."""
-    session = make_card1("cc-programs-batch", phase="done", program="[ap:P00001]")
+    session = make_card1("cc-00000000-0000-4000-8000-0000000000c1", phase="done", program="[ap:P00001]")
     programs = [{"handle": "[ap:P00001]", "core": "P00001", "name": "Sealed full", "kind": "full",
                  "status": "sealed", "records": {"seal": "[ap:SEAL01]"}},
                 {"handle": "[ap:P00002]", "core": "P00002", "name": "Open quick", "kind": "quick",
@@ -102,9 +102,10 @@ def test_meta_overview_also_reads_seals_once():
 def test_grouped_index_reads_match_their_per_program_queries():
     """The listing's three grouped reads answer exactly what legs()/sessions(program=)/tenures() answer per program."""
     store = make_meta_store(
-        sessions=[make_card1("cc-group-a", program="[ap:P00001]"), make_card1("cc-group-b", program="[ap:P00002]")],
+        sessions=[make_card1("cc-00000000-0000-4000-8000-0000000000a1", program="[ap:P00001]"),
+                  make_card1("cc-00000000-0000-4000-8000-0000000000b1", program="[ap:P00002]")],
         programs=_programs(3),
-        tenures=[{"program": "[ap:P00002]", "number": 1, "session": "cc-group-b"}])
+        tenures=[{"program": "[ap:P00002]", "number": 1, "session": "cc-00000000-0000-4000-8000-0000000000b1"}])
     with store.write("meta") as tx:
         for socket, program, at in (("[ap:SOCK01]", "[ap:P00001]", T0 + 30), ("[ap:SOCK02]", "[ap:P00001]", T0 + 10),
                                     ("[ap:SOCK03]", "[ap:P00002]", T0 + 20)):

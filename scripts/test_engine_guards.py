@@ -62,6 +62,41 @@ W4-E ([ap:HO3JKL] §6.5) adds the constant-SQL rule and the four App backdoor gu
     ``_seals_ledger_stamp``, ``change_witness``) never return to production code;
 19. ``PRAGMA data_version`` belongs to ``pane_tokens.py``'s own ``usage.sqlite`` connection, never the engine store;
 20. only the background followers (and ``pane_room``'s own definitions) drain sessions or programs.
+
+the mailbox's four sender pairs, the Desk mirror pair and the Strand's pair), Seats imports neither ``engine.msg``
+nor ``engine.strand``, and neither package uses SQL ``json_extract``.
+
+H04 (UnitBrief [ap:JAXQOI] rev 2, §1 item 4) adds the C23 guards for its one row-code registry, each planted and shown
+to bite:
+
+21. no private row-code table comes back to its former consumer: ``ROW_SEAT_ROLES`` and ``EXTRA_SEAT_ROLES`` in
+    ``usage_db_sources.py``, ``ROW_KINDS`` and ``SEAT_KINDS`` in ``usage_db_lines.py``, ``_STAMP_ROW_ROLES`` or
+    ``SUPPORTED`` in ``oc_telemetry.py``, ``SEAT_KINDS`` in ``oc_allocator.py``, and ``ROLE_GROUPS`` or
+    ``ROLE_BLOCKS`` in ``engine/meta/rules.py``;
+22. ``oc_stamp.py`` imports neither ``session_kinds``, ``engine`` nor ``tomllib``, deferred imports included;
+23. ``config/role_codes.toml`` neither exists nor is named by any production file: one registry, no projection twin;
+24. ``config/session_kinds.toml`` and ``config/standing_roles.toml`` name only live ``oc_stamp.ROWS`` codes and
+    declare none of the registry's own tables (A5 separation).
+
+C23 (H05 + H16, [ap:WJ02H1] §7) adds three: one record-kind map and one TOML reader across production ``scripts/``
+(the S4 sweep's own vocabulary left alone), one NEXUS Dock-vocabulary owner across ``scripts/`` and
+``transcription-pane/``, and the post-merge ``oc_export_layout`` link to ``record_kinds`` with its boundary
+isolation and Guard 7 preservation.
+
+H19 (H-IDs, [ap:WQO4VR] §6/§7, C23) adds five more, each planted and shown to bite: a duplicate AP, session,
+Manager-Session or Desk/Memory id regex in an H19-migrated file, a live ``normalize_legacy_*`` call, a
+``prefix_claude_host_uuid`` use outside ``claude_headless/``, a colon-packed item reason or colon-string equality,
+and the English ``"different programs"`` socket-conflict match.
+
+Sibling C23 `W6-Memory-Claims` ([ap:KLD8GG] rev 2 §6, `AT-A12..AT-A14`) adds three: no live v2
+`meta`/`docs.state`/`canonical_ref` surface, no live Markdown claims reader, and no hardcoded SQLite census group set.
+
+C23 (W6-Archive-Export, [ap:J9RX59] §6 AT-B10..AT-B12) adds three: no `is_quick_folder` or live `parts[3] == "quick"`
+in `scripts/oc_export*.py`, no `git grep "node: "` in `oc_export.py` / `git ls-files ... CARD.md` in `oc_desk.py` /
+`parse_header` outside `oc_export_manifest.py:backfill_from_git` & `oc_export_layout.py`, and no `--AP--` path regex
+in `memory/l3_nexus.py` or uppercase `'Manager'` archive `sessions.role` writes/queries in `oc_history.py` &
+`memory/l1_history.py` (never banning live host-catalog `sources.antigravity_list(role="Manager")` at
+`memory/manager_turns.py:120`).
 """
 from __future__ import annotations
 
@@ -2659,6 +2694,7 @@ W4C_UNRELATED_RUN_JSON = frozenset({
     "scripts/oc_optimizer.py",          # the optimizer once-over store: FO-*/run.json
     "scripts/engine/desk/migrate.py",   # the Desk run importer: desk/runs/DK-*/run.json
     "scripts/memory/claims.py",         # the memory claims store: claims/runs/CW-*/run.json
+    "scripts/memory/claims_store.py",   # the same claims store after W6-Memory-Claims: claims/runs/CW-*/run.json
 })
 
 
@@ -3919,3 +3955,1433 @@ def test_w4d_handoff_facts_pointer_only_and_no_duplicate_baton_columns(tmp_path)
         encoding="utf-8")
     found = w4d_handoff_facts_pointer_only(sample)
     assert any("duplicate baton column last_operation_key" in item for item in found), found
+
+
+# ------------------------------------------------------------------ H04: one row-code registry (UnitBrief [ap:JAXQOI])
+
+# The five consumers' private tables are deleted; each name may never come back to its former home (guard 21).
+H04_RETIRED_ROLE_TABLES: dict[str, tuple[str, ...]] = {
+    "scripts/usage_db_sources.py": ("ROW_SEAT_ROLES", "EXTRA_SEAT_ROLES"),
+    "scripts/usage_db_lines.py": ("ROW_KINDS", "SEAT_KINDS"),
+    "scripts/oc_telemetry.py": ("_STAMP_ROW_ROLES", "SUPPORTED"),
+    "scripts/oc_allocator.py": ("SEAT_KINDS",),
+    "scripts/engine/meta/rules.py": ("ROLE_GROUPS", "ROLE_BLOCKS"),
+}
+# The one registry file and the projection twin it retires, spelled apart so this guard never finds itself (guard 23).
+H04_TWIN = "role_codes" + ".toml"
+H04_TEXT_ROOTS = ("scripts", "proxy", "plugins", "transcription-pane", "config")
+H04_TEXT_SUFFIXES = frozenset({".py", ".ts", ".js", ".mjs", ".sh", ".toml"})
+# The registry's own top-level tables: a row-code declaration is one of these appearing in a vault TOML (guard 24).
+H04_REGISTRY_TABLES = ("schema_version", "families", "rows", "t3_row_order", "role_words", "audit_roles",
+                       "seat_role_aliases")
+
+
+def h04_retired_role_tables(root: Path) -> list[str]:
+    """Every definition, name, attribute, import or string of a retired H04 role-code table, in its former consumer."""
+    found = []
+    for rel, names in sorted(H04_RETIRED_ROLE_TABLES.items()):
+        path = root / rel
+        if not path.exists():
+            found.append(f"{rel} is missing")
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        prose = _w2b_docstrings(tree)
+        for node in ast.walk(tree):
+            said = None
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in names:
+                said = f"defines {node.name}"
+            elif isinstance(node, ast.Name) and node.id in names:
+                said = f"names {node.id}"
+            elif isinstance(node, ast.Attribute) and node.attr in names:
+                said = f"reads .{node.attr}"
+            elif isinstance(node, ast.alias) and node.name in names:
+                said = f"imports {node.name}"
+            elif (isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in names
+                  and id(node) not in prose):
+                said = f"spells {node.value!r}"
+            if said:
+                found.append(f"{rel}:{node.lineno} {said}")
+    return found
+
+
+def h04_stamp_imports(scripts: Path) -> list[str]:
+    """``oc_stamp.py`` importing ``session_kinds``, ``engine`` or ``tomllib``, deferred imports included."""
+    path = scripts / "oc_stamp.py"
+    if not path.exists():
+        return ["oc_stamp.py is missing"]
+    found = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or ""]
+        else:
+            continue
+        for name in names:
+            if name.split(".", 1)[0] in ("session_kinds", "engine", "tomllib"):
+                found.append(f"oc_stamp.py:{node.lineno} imports {name}")
+    return sorted(found)
+
+
+def h04_role_codes_twin(repo: Path) -> list[str]:
+    """``config/role_codes.toml`` existing, or named by a production file: one registry, no projection twin."""
+    found = []
+    if (repo / "config" / H04_TWIN).exists():
+        found.append(f"config/{H04_TWIN} exists")
+    for top in H04_TEXT_ROOTS:
+        for path in sorted((repo / top).rglob("*")):
+            if not path.is_file() or path.suffix not in H04_TEXT_SUFFIXES:
+                continue
+            rel = path.relative_to(repo).as_posix()
+            if (_is_test(rel) or "fixtures" in path.parts
+                    or path == repo / "scripts" / "test_engine_guards.py"):
+                continue
+            if H04_TWIN in path.read_text(encoding="utf-8", errors="replace"):
+                found.append(f"{rel} names {H04_TWIN}")
+    return sorted(found)
+
+
+def h04_toml_alignment(repo: Path) -> list[str]:
+    """The vault TOMLs name only live ``oc_stamp.ROWS`` codes and declare none of the registry's own tables."""
+    import oc_stamp
+    import tomllib
+
+    found = []
+    kinds = tomllib.loads((repo / "config" / "session_kinds.toml").read_text(encoding="utf-8"))
+    roles = tomllib.loads((repo / "config" / "standing_roles.toml").read_text(encoding="utf-8"))
+    if set(kinds) != {"list_version", "kinds"}:
+        found.append(f"session_kinds.toml top-level tables are {sorted(kinds)}")
+    if set(roles) != {"role", "address"}:
+        found.append(f"standing_roles.toml top-level tables are {sorted(roles)}")
+    for name, data in (("session_kinds.toml", kinds), ("standing_roles.toml", roles)):
+        for table in H04_REGISTRY_TABLES:
+            if table in data:
+                found.append(f"{name} declares the registry table {table!r}")
+        for section in ("kinds", "role"):
+            for entry, body in data.get(section, {}).items():
+                if isinstance(body, dict):
+                    for table in H04_REGISTRY_TABLES:
+                        if table in body:
+                            found.append(f"{name} [{section}.{entry}] declares {table!r}")
+    for name, body in kinds.get("kinds", {}).items():
+        row = body.get("default_row") if isinstance(body, dict) else None
+        if row is not None and row not in oc_stamp.ROWS:
+            found.append(f"session_kinds.toml [kinds.{name}] default_row {row!r} is not in oc_stamp.ROWS")
+    for name, body in roles.get("role", {}).items():
+        row = body.get("row") if isinstance(body, dict) else None
+        if row is not None and row not in oc_stamp.ROWS:
+            found.append(f"standing_roles.toml [role.{name}] row {row!r} is not in oc_stamp.ROWS")
+    return found
+
+
+def test_h04_private_role_code_tables_stay_gone(tmp_path):
+    """(a)–(e): every retired table bites in its former consumer, and none is in the repository as it is."""
+    originals = {}
+    for rel in H04_RETIRED_ROLE_TABLES:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        originals[rel] = (SCRIPTS.parent / rel).read_text(encoding="utf-8")
+        path.write_text(originals[rel], encoding="utf-8")
+    assert h04_retired_role_tables(tmp_path) == []          # the real consumers are clean
+    for rel, names in sorted(H04_RETIRED_ROLE_TABLES.items()):
+        for name in names:
+            value = '{"IMPLEMENTER", "STEP UP IMPLEMENTER"}' if name == "SUPPORTED" else "{'planted': 'value'}"
+            planted = f"{originals[rel]}\n{name} = {value}\n"
+            (tmp_path / rel).write_text(planted, encoding="utf-8")
+            assert h04_retired_role_tables(tmp_path) == [f"{rel}:{len(planted.splitlines())} names {name}"], name
+            (tmp_path / rel).write_text(originals[rel], encoding="utf-8")
+    assert h04_retired_role_tables(SCRIPTS.parent) == []    # the repository as it is
+
+
+def test_h04_oc_stamp_never_imports_its_consumers(tmp_path):
+    """(f): the producer imports no consumer, no engine and no TOML reader, a deferred import included."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    original = (SCRIPTS / "oc_stamp.py").read_text(encoding="utf-8")
+    path = scripts / "oc_stamp.py"
+    path.write_text(original, encoding="utf-8")
+    assert h04_stamp_imports(scripts) == []
+    cases = (
+        ("import session_kinds\n", "imports session_kinds"),
+        ("from engine.meta import rules\n", "imports engine.meta"),
+        ("import tomllib\n", "imports tomllib"),
+        ("def read(path):\n    import engine.store\n    return path\n", "imports engine.store"),
+        ("from session_kinds import catalog\n", "imports session_kinds"),
+    )
+    for text, said in cases:
+        path.write_text(f"{original}\n{text}", encoding="utf-8")
+        found = h04_stamp_imports(scripts)
+        assert len(found) == 1 and found[0].endswith(said), (said, found)
+    assert h04_stamp_imports(SCRIPTS) == []                 # the repository as it is
+
+
+def test_h04_one_registry_file_and_no_role_codes_twin(tmp_path):
+    """(g): no role_codes.toml on disk, and no production file naming the retired twin."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "config").mkdir()
+    assert h04_role_codes_twin(tmp_path) == []
+    (tmp_path / "scripts" / "oc_planted.py").write_text(f"SOURCE = {H04_TWIN!r}\n", encoding="utf-8")
+    assert h04_role_codes_twin(tmp_path) == [f"scripts/oc_planted.py names {H04_TWIN}"]
+    (tmp_path / "scripts" / "test_planted.py").write_text(f"SOURCE = {H04_TWIN!r}\n", encoding="utf-8")
+    assert h04_role_codes_twin(tmp_path) == [f"scripts/oc_planted.py names {H04_TWIN}"]   # a test is not production
+    (tmp_path / "scripts" / "oc_planted.py").unlink()
+    (tmp_path / "config" / H04_TWIN).write_text("", encoding="utf-8")
+    assert h04_role_codes_twin(tmp_path) == [f"config/{H04_TWIN} exists"]
+    assert h04_role_codes_twin(REPO) == []                  # the repository as it is
+
+
+def test_h04_session_kinds_and_standing_roles_name_only_live_registry_codes(tmp_path):
+    """(h): the two vault TOMLs reference live ``oc_stamp.ROWS`` codes and declare none of the registry's tables."""
+    config = tmp_path / "config"
+    config.mkdir()
+    kinds = (REPO / "config" / "session_kinds.toml").read_text(encoding="utf-8")
+    roles = (REPO / "config" / "standing_roles.toml").read_text(encoding="utf-8")
+    (config / "session_kinds.toml").write_text(kinds, encoding="utf-8")
+    (config / "standing_roles.toml").write_text(roles, encoding="utf-8")
+    assert h04_toml_alignment(tmp_path) == []
+    (config / "session_kinds.toml").write_text(
+        kinds.replace('default_row = "CONDUCTOR"', 'default_row = "CONDUCTOR.missing"', 1), encoding="utf-8")
+    assert h04_toml_alignment(tmp_path) == [
+        "session_kinds.toml [kinds.conductor] default_row 'CONDUCTOR.missing' is not in oc_stamp.ROWS"]
+    (config / "session_kinds.toml").write_text(
+        kinds + '\n[rows]\nIMPL.primary = "builds something new"\n', encoding="utf-8")
+    found = h04_toml_alignment(tmp_path)
+    assert "session_kinds.toml declares the registry table 'rows'" in found, found
+    (config / "session_kinds.toml").write_text(kinds, encoding="utf-8")
+    (config / "standing_roles.toml").write_text(
+        roles + '\n[role.planted]\nrow = "IMPL.missing"\n', encoding="utf-8")
+    assert h04_toml_alignment(tmp_path) == [
+        "standing_roles.toml [role.planted] row 'IMPL.missing' is not in oc_stamp.ROWS"]
+    assert h04_toml_alignment(REPO) == []                   # the repository as it is
+
+
+# ------------------------------------------------------------------ C23: H05 + H16 ([ap:WJ02H1] §7 AT-12..AT-14)
+
+# H05: one record-kind map, one TOML reader. H16: one NEXUS Dock-vocabulary owner. Both guards are static and
+# production-only: a planted violation in a throwaway tree must be found, then the repository must be clean, so a
+# deleted duplicate cannot quietly return and no node relearns the vocabulary from a hard-coded list.
+
+_H05_FORBIDDEN_IMPORT_ROOTS = ("engine", "memory", "sqlite3", "yaml")
+_H16_DOCK_LITERALS = ("#wfy-ns", "wfy-ns", "#mealplan-docks", "mealplan-docks")
+_H16_LEGACY_DOCK_SYMBOLS = ("DOCK_TAGS", "DOCK_FAMILIES", "NOT_A_DOCK")
+
+
+def _import_roots(tree: ast.AST) -> set[str]:
+    """The top-level module roots an AST imports (relative imports have no top-level root)."""
+    roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            roots.update(alias.name.split(".", 1)[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            roots.add(node.module.split(".", 1)[0])
+    return roots
+
+
+def _module_bindings(path: Path) -> set[str]:
+    """The names bound by module-level assignments in one Python file."""
+    names: set[str] = set()
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign):
+            names.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
+
+
+def _h05_record_kinds_shadow_findings(root: Path) -> list[str]:
+    """A module-level ``RECORD_KINDS`` in ``memory/labels.py``: H05 deletes the 21-key shadow dict."""
+    labels = root / "memory" / "labels.py"
+    if not labels.is_file():
+        return []
+    return [f"memory/labels.py:{node.lineno} defines RECORD_KINDS"
+            for node in ast.parse(labels.read_text(encoding="utf-8")).body
+            if isinstance(node, (ast.Assign, ast.AnnAssign))
+            for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            if isinstance(target, ast.Name) and target.id == "RECORD_KINDS"]
+
+
+def _h05_record_kinds_reader_findings(root: Path) -> list[str]:
+    """The record-kind config file may be named only by its loader and the engine facade."""
+    allowed = {root / "record_kinds.py", root / "engine" / "meta" / "kinds.py"}
+    found = []
+    for path in _w2c_production_python(root):
+        if path in allowed:
+            continue
+        if "record_kinds.toml" in path.read_text(encoding="utf-8", errors="replace"):
+            found.append(f"{path.relative_to(root).as_posix()} names record_kinds.toml")
+    return found
+
+
+def _h05_record_kinds_import_findings(path: Path) -> list[str]:
+    """``record_kinds.py`` is standard-library only: no engine, memory, sqlite3 or yaml import."""
+    roots = _import_roots(ast.parse(path.read_text(encoding="utf-8")))
+    return [f"{path.name} imports {root}" for root in sorted(roots & set(_H05_FORBIDDEN_IMPORT_ROOTS))]
+
+
+def _h16_dock_literal_findings(root: Path) -> list[str]:
+    """No production Python names a NEXUS Dock family literally: the configured snapshot is the one source."""
+    found = []
+    for path in _w2c_production_python(root):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        literal = next((item for item in _H16_DOCK_LITERALS if item in text), None)
+        if literal is not None:
+            found.append(f"{path.relative_to(root).as_posix()} contains {literal!r}")
+    return found
+
+
+def _h16_legacy_dock_symbol_findings(root: Path) -> list[str]:
+    """``DOCK_TAGS``/``DOCK_FAMILIES``/``NOT_A_DOCK`` must not return as module-level bindings."""
+    found = []
+    for path in _w2c_production_python(root):
+        for name in sorted(_module_bindings(path) & set(_H16_LEGACY_DOCK_SYMBOLS)):
+            found.append(f"{path.relative_to(root).as_posix()} binds {name}")
+    return found
+
+
+def _h16_nexus_vocab_import_findings(path: Path) -> list[str]:
+    """``nexus_vocab.py`` is the Dock boundary alone: no engine, backup, archive or export sibling."""
+    roots = _import_roots(ast.parse(path.read_text(encoding="utf-8")))
+    banned = sorted(root for root in roots
+                    if root in ("engine", "backup") or root.startswith(("oc_archive", "oc_export")))
+    return [f"{path.name} imports {root}" for root in banned]
+
+
+def test_h05_no_duplicate_record_kinds_map(tmp_path):
+    """AT-12: one record-kind map, one TOML reader; a planted shadow dict, reader or import bites."""
+    scripts = tmp_path / "scripts"
+    (scripts / "memory").mkdir(parents=True)
+    (scripts / "record_kinds.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (scripts / "memory" / "labels.py").write_text("KINDS = ('a',)\n", encoding="utf-8")
+    assert _h05_record_kinds_shadow_findings(scripts) == []
+    assert _h05_record_kinds_reader_findings(scripts) == []
+    assert _h05_record_kinds_import_findings(scripts / "record_kinds.py") == []
+
+    (scripts / "memory" / "labels.py").write_text("RECORD_KINDS = {'socket': 'result'}\n", encoding="utf-8")
+    assert _h05_record_kinds_shadow_findings(scripts) == ["memory/labels.py:1 defines RECORD_KINDS"]
+
+    (scripts / "oc_planted.py").write_text("PATH = 'config/record_kinds.toml'\n", encoding="utf-8")
+    assert _h05_record_kinds_reader_findings(scripts) == ["oc_planted.py names record_kinds.toml"]
+
+    (scripts / "record_kinds.py").write_text("import yaml\n", encoding="utf-8")
+    assert _h05_record_kinds_import_findings(scripts / "record_kinds.py") == ["record_kinds.py imports yaml"]
+
+    # The repository: no shadow dict, no second reader, no forbidden import, and the S4 sweep words stay.
+    assert _h05_record_kinds_shadow_findings(SCRIPTS) == []
+    assert _h05_record_kinds_reader_findings(SCRIPTS) == []
+    assert _h05_record_kinds_import_findings(SCRIPTS / "record_kinds.py") == []
+    assert _module_bindings(SCRIPTS / "oc_freeze_sweep.py") >= {"RECORD_KINDS", "S4_KINDS"}
+
+
+def test_h16_single_nexus_dock_vocabulary_owner(tmp_path):
+    """AT-13: one Dock vocabulary; planted literals, legacy constants and forbidden imports all bite."""
+    scripts = tmp_path / "scripts"
+    pane = tmp_path / "transcription-pane"
+    (scripts / "engine" / "meta").mkdir(parents=True)
+    (pane / "tests").mkdir(parents=True)
+    (scripts / "nexus_vocab.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (scripts / "engine" / "meta" / "planted.py").write_text("NAME = 'plain'\n", encoding="utf-8")
+    (pane / "server.py").write_text("NAME = 'plain'\n", encoding="utf-8")
+    (pane / "tests" / "test_planted.py").write_text("TITLE = 'Dock #wfy-ns--local'\n", encoding="utf-8")
+    assert _h16_dock_literal_findings(scripts) == []
+    assert _h16_dock_literal_findings(pane) == []       # tests/ is not production
+    assert _h16_legacy_dock_symbol_findings(scripts) == []
+    assert _h16_legacy_dock_symbol_findings(pane) == []
+    assert _h16_nexus_vocab_import_findings(scripts / "nexus_vocab.py") == []
+
+    (scripts / "engine" / "meta" / "planted.py").write_text("DOCK_TAGS = ()\n", encoding="utf-8")
+    assert _h16_legacy_dock_symbol_findings(scripts) == ["engine/meta/planted.py binds DOCK_TAGS"]
+    assert _h16_dock_literal_findings(scripts) == []    # a binding alone is not a literal
+
+    (scripts / "engine" / "meta" / "planted.py").write_text("TITLE = 'Dock #mealplan-docks--fav'\n", encoding="utf-8")
+    assert _h16_dock_literal_findings(scripts) == ["engine/meta/planted.py contains '#mealplan-docks'"]
+
+    (pane / "server.py").write_text("TITLE = 'Dock wfy-ns--local'\n", encoding="utf-8")
+    assert _h16_dock_literal_findings(pane) == ["server.py contains 'wfy-ns'"]
+
+    (scripts / "nexus_vocab.py").write_text("import oc_export_git\n", encoding="utf-8")
+    assert _h16_nexus_vocab_import_findings(scripts / "nexus_vocab.py") == ["nexus_vocab.py imports oc_export_git"]
+
+    # The repository, both trees: no literal, no legacy binding, no forbidden import.
+    for root in (SCRIPTS, REPO / "transcription-pane"):
+        assert _h16_dock_literal_findings(root) == []
+        assert _h16_legacy_dock_symbol_findings(root) == []
+    assert _h16_nexus_vocab_import_findings(SCRIPTS / "nexus_vocab.py") == []
+
+
+def test_h05_h16_post_merge_export_layout_link_boundaries_and_guard7() -> None:
+    """AT-14: the layout really imports the catalog, the two markers are its projections, the sources stay peers,
+    and Guard 7's meta-table boundary is no worse than its recorded base debt."""
+    import oc_export_layout
+    import record_kinds
+
+    # (a) identity, not a value that happens to match.
+    assert oc_export_layout.record_kinds is record_kinds
+
+    # (b) the module-level assignments call the catalog's functions (AST, not the values they return).
+    body = ast.parse((SCRIPTS / "oc_export_layout.py").read_text(encoding="utf-8")).body
+    assignments: dict[str, ast.expr] = {}
+    for node in body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            assignments[node.target.id] = node.value
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assignments[target.id] = node.value
+
+    def calls_record_kinds(value: ast.AST, attribute: str) -> bool:
+        while isinstance(value, ast.Subscript):
+            value = value.value
+        return (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                and value.func.attr == attribute and isinstance(value.func.value, ast.Name)
+                and value.func.value.id == "record_kinds")
+
+    assert calls_record_kinds(assignments["ROOT_TAG"], "program_root_tag")
+    assert calls_record_kinds(assignments["CARD_TAG"], "tags_for")
+    assert any(isinstance(node, ast.Constant) and node.value == "card" for node in ast.walk(assignments["CARD_TAG"]))
+
+    # (c) the values agree.
+    assert oc_export_layout.ROOT_TAG == record_kinds.program_root_tag()
+    assert oc_export_layout.CARD_TAG == record_kinds.tags_for("card")[0]
+
+    # Boundary isolation: the two sources never import each other or the layout that consumes them.
+    for path in (SCRIPTS / "record_kinds.py", SCRIPTS / "nexus_vocab.py"):
+        assert "oc_export_layout" not in _import_roots(ast.parse(path.read_text(encoding="utf-8")))
+    assert "nexus_vocab" not in _import_roots(ast.parse((SCRIPTS / "record_kinds.py").read_text(encoding="utf-8")))
+    assert "record_kinds" not in _import_roots(ast.parse((SCRIPTS / "nexus_vocab.py").read_text(encoding="utf-8")))
+    assert _h05_record_kinds_import_findings(SCRIPTS / "record_kinds.py") == []
+    assert _h16_nexus_vocab_import_findings(SCRIPTS / "nexus_vocab.py") == []
+
+    # Guard 7 preservation: no finding beyond the recorded base-pin debt.
+    _w2c_assert_no_new_findings(meta_tables_outside(REPO, ENGINE, besides=(Path(__file__).resolve(),)),
+                                W2C_BASE_PIN_KNOWN_RED["meta_tables"], "meta-table")
+
+
+# ------------------------------------------------------------------ H19 (H-IDs, [ap:WQO4VR] §6/§7, C23): single-source codecs & structured codes
+
+H19_AP_MIGRATED = (
+    "scripts/engine/seats/address.py", "scripts/engine/msg/vocab.py", "scripts/engine/meta/__init__.py",
+    "scripts/oc_stamp.py", "scripts/session_kinds.py", "scripts/usage_db_sources.py", "scripts/oc_managers.py",
+    "scripts/memory/edges.py",
+)
+H19_AP_REGEX = re.compile(r"ap:\(?\[(?:A-Za-z0-9|A-Z0-9|a-zA-Z0-9)")
+H19_SESSION_MIGRATED = (
+    "scripts/engine/seats/address.py", "scripts/engine/seats/tenures.py", "scripts/engine/msg/vocab.py",
+    "scripts/engine/mark/addresses.py", "scripts/engine/meta/closes.py", "scripts/engine/room.py",
+    "scripts/claude_headless/antigravity.py", "scripts/claude_headless/agy_reads.py", "scripts/oc_binding.py",
+    "scripts/oc_launch.py", "scripts/oc_doorbell.py",
+)
+H19_SESSION_TOKENS = ("cc-", "agy-", "ses_")
+H19_UUID_SHAPE = re.compile(r"\{8\}-.*\{4\}-.*\{12\}")
+H19_MANAGER_SESSION_MIGRATED = (
+    "scripts/oc_common.py", "scripts/oc_managers.py", "scripts/engine/seats/batch.py", "scripts/memory/edges.py",
+)
+H19_MEMORY_ID_MIGRATED = (
+    "scripts/oc_desk.py", "scripts/engine/desk/store.py", "scripts/memory/labels.py", "scripts/memory/claims.py",
+    "scripts/memory/edges.py", "scripts/memory/formats.py", "transcription-pane/desk_history.py",
+)
+H19_MEMORY_ID_TOKEN = re.compile(r"(?:DR|CLM|DK|CW)-")
+H19_MEMORY_FIXED3_SCOPE = (
+    "scripts/memory/formats.py", "scripts/memory/labels.py", "scripts/memory/edges.py", "scripts/memory/claims.py",
+    "scripts/oc_desk.py", "scripts/engine/desk/store.py", "transcription-pane/desk_history.py",
+)
+H19_MEMORY_FIXED3 = re.compile(r"(?:DR|CLM|DK|CW).*\\d\{3\}(?!,)")
+H19_RETIRED_REGEX_NAMES = ("AP_RE", "CLAIM_ID_RE", "RULING_ID_RE", "_SESSION_DOCK_RE", "_SESSION_ID_RE", "_REASON")
+
+
+# Pattern-named module constants are regexes in every way that matters to this guard even when they are never passed
+# to ``re`` directly (an interpolated f-string can carry the identity grammar through one). The retired names stay
+# covered too, so a re-introduced ``STAMP``/``_SESSION`` is seen whatever its width.
+_H19_PATTERN_CONSTANT_NAMES = frozenset({"STAMP", "MENTION", "UUID_RE", "SID_RE", "_SID", "_SESSION", "_TURN"})
+
+
+def _h19_pattern_constant(name: str) -> bool:
+    """Whether a module-level constant name declares a regex (``*_RE``, ``*_REGEX``, ``*_PATTERN`` or a known one)."""
+    return (name.endswith(("_RE", "_REGEX", "_PATTERN")) or name in _H19_PATTERN_CONSTANT_NAMES
+            or name in H19_RETIRED_REGEX_NAMES)
+
+
+def _h19_pattern_text(node, constants=None, seen=()):
+    """The literal text of a regex argument, resolving interpolated names from module-level pattern constants.
+
+    Covers a plain string, an f-string (``ast.JoinedStr``), a ``+`` concatenation and a named constant, so a grammar
+    split across ``UUID_RE`` -> ``SID_RE`` -> ``_SESSION`` is inspected as the one pattern it spells."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+            elif isinstance(value, ast.FormattedValue) and isinstance(value.value, ast.Name):
+                parts.append(_h19_pattern_text(value.value, constants, seen))
+            else:
+                parts.append("\x00")
+        return "".join(parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _h19_pattern_text(node.left, constants, seen) + _h19_pattern_text(node.right, constants, seen)
+    if isinstance(node, ast.Name) and constants:
+        if node.id in seen:
+            return ""
+        value = constants.get(node.id)
+        return "" if value is None else _h19_pattern_text(value, constants, (*seen, node.id))
+    return ""
+
+
+def _h19_pattern_constants(tree) -> dict:
+    """Module-level pattern constant name -> its value node (only pattern-named constants)."""
+    return {name: node.value for node, name in _h19_module_assignments(tree) if _h19_pattern_constant(name)}
+
+
+def _h19_regex_literals(tree, constants=None):
+    """(node, pattern text) for every regex passed to ``re``/``_re``'s compile, search, match, fullmatch or find*."""
+    constants = _h19_pattern_constants(tree) if constants is None else constants
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr not in ("compile", "search", "match", "fullmatch", "findall", "finditer"):
+            continue
+        receiver = node.func.value
+        if not (isinstance(receiver, ast.Name) and receiver.id in ("re", "_re")):
+            continue
+        arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "pattern"), None)
+        pattern = _h19_pattern_text(arg, constants)
+        if pattern:
+            yield arg, pattern
+
+
+def _h19_module_assignments(tree):
+    """(node, target name) for every module-level constant assignment."""
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    yield node, target.id
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            yield node, node.target.id
+
+
+def h19_migrated_id_regex_findings(repo: Path) -> list[str]:
+    """Every local AP, session, Manager-Session or Desk/Memory id regex (or retired regex constant) left in an
+    H19-migrated file: each family's one codec is the only parser (C23).
+
+    A pattern is inspected whether it is a plain literal, an interpolated f-string, a ``+`` concatenation, or a
+    module-level pattern constant another pattern interpolates (``UUID_RE`` -> ``SID_RE`` -> ``_SESSION``)."""
+    findings: list[str] = []
+    seen: set[str] = set()
+
+    def add(rel: str, line: int, why: str) -> None:
+        entry = f"{rel}:{line} {why}"
+        if entry not in seen:
+            seen.add(entry)
+            findings.append(entry)
+
+    def inspect(rel: str, line: int, pattern: str, owner: str | None = None) -> None:
+        if rel in H19_AP_MIGRATED and H19_AP_REGEX.search(pattern):
+            add(rel, line, "local AP id regex")
+        if rel == "scripts/oc_common.py" and "\\[ap:" in pattern:
+            add(rel, line, "local bracketed AP regex")
+        if rel in H19_SESSION_MIGRATED:
+            if any(token in pattern for token in H19_SESSION_TOKENS) or H19_UUID_SHAPE.search(pattern):
+                add(rel, line, "local session id regex")
+        if rel == "scripts/oc_agy.py" and owner in ("exact_id", "resolve_id"):
+            if "agy-" in pattern or H19_UUID_SHAPE.search(pattern):
+                add(rel, line, "local agy id regex")
+        if rel in H19_MANAGER_SESSION_MIGRATED and "Manager-Session" in pattern:
+            add(rel, line, "local Manager-Session id regex")
+        if rel in H19_MEMORY_ID_MIGRATED and H19_MEMORY_ID_TOKEN.search(pattern):
+            add(rel, line, "local Desk/Memory id regex")
+        if rel in H19_MEMORY_FIXED3_SCOPE and H19_MEMORY_FIXED3.search(pattern):
+            add(rel, line, "fixed-width Desk/Memory id regex")
+
+    files = sorted({*H19_AP_MIGRATED, *H19_SESSION_MIGRATED, *H19_MANAGER_SESSION_MIGRATED,
+                    *H19_MEMORY_ID_MIGRATED, *H19_MEMORY_FIXED3_SCOPE, "scripts/oc_agy.py", "scripts/oc_common.py"})
+    for rel in files:
+        path = repo / rel
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owners = _w2c_owners(tree)
+        constants = _h19_pattern_constants(tree)
+        retired = set()
+        if rel in H19_AP_MIGRATED or rel == "scripts/oc_common.py":
+            retired.add("AP_RE")
+        if rel in H19_MANAGER_SESSION_MIGRATED:
+            retired.update(("_SESSION_DOCK_RE", "_SESSION_ID_RE"))
+        if rel in ("scripts/memory/formats.py", "scripts/oc_desk.py"):
+            retired.update(("CLAIM_ID_RE", "RULING_ID_RE"))
+        for node, name in _h19_module_assignments(tree):
+            if name in retired and name in H19_RETIRED_REGEX_NAMES:
+                add(rel, node.lineno, f"retired regex constant {name}")
+            if _h19_pattern_constant(name):
+                pattern = _h19_pattern_text(node.value, constants, (name,))
+                if pattern:
+                    inspect(rel, node.lineno, pattern, owners.get(id(node)))
+        for argnode, pattern in _h19_regex_literals(tree, constants):
+            inspect(rel, argnode.lineno, pattern, owners.get(id(argnode)))
+    return sorted(findings)
+
+
+def test_h19_c23_no_local_id_regexes_in_migrated_files(tmp_path):
+    """H19 (a): one codec per id family; a local regex or retired constant in a migrated file fails, and the
+    repository as it is has none."""
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "engine" / "mark").mkdir(parents=True)
+    (scripts / "memory").mkdir(parents=True)
+    (scripts / "oc_stamp.py").write_text("import re\n_AP = re.compile(r'\\[ap:([A-Za-z0-9]{3,})\\]')\n")
+    (scripts / "oc_binding.py").write_text("import re\n_SID = re.compile(r'cc-[0-9a-f-]{36}')\n")
+    (scripts / "engine" / "seats" / "batch.py").write_text(
+        "import re\n_DOCK = re.compile(r'Manager-Session-(\\d{3})')\n")
+    (scripts / "oc_desk.py").write_text("import re\n_RULING = re.compile(r'\\bDR-\\d{8}')\n")
+    (scripts / "memory" / "edges.py").write_text("import re\n_STAMP = re.compile(r'DR-\\d{8}-\\d{3}')\n")
+    # The interpolated chain that shipped at the base: UUID_RE -> SID_RE -> _SESSION, never a plain literal.
+    (scripts / "engine" / "mark" / "addresses.py").write_text(
+        "import re\n"
+        "UUID_RE = r\"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\"\n"
+        "SID_RE = rf\"cc-{UUID_RE}\"\n"
+        "_SESSION = re.compile(rf\"^session:({SID_RE})$\")\n")
+    findings = h19_migrated_id_regex_findings(tmp_path)
+    for rel in ("oc_stamp.py", "oc_binding.py", "engine/seats/batch.py", "oc_desk.py", "memory/edges.py",
+                "engine/mark/addresses.py"):
+        assert any(rel in row for row in findings), (rel, findings)   # one violation planted per id family/form
+    assert h19_migrated_id_regex_findings(REPO) == []              # the repository as it is
+
+
+H19_PREFIX_NAME = "prefix_claude_host_uuid"
+
+
+def h19_prefix_claude_host_uuid_callers(repo: Path) -> list[str]:
+    """Every production ``scripts/`` or ``transcription-pane/`` use of the host-ingress-only Claude UUID prefixer
+    outside ``session_ids.py`` and the Claude host package (C23)."""
+    findings: list[str] = []
+    for top in ("scripts", "transcription-pane"):
+        root = repo / top
+        if not root.exists():
+            continue
+        for path in python_files(root):
+            rel = path.relative_to(repo).as_posix()
+            if _is_test(rel) or rel == "scripts/session_ids.py" or rel.startswith("scripts/claude_headless/"):
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            for node in ast.walk(tree):
+                hit = ((isinstance(node, ast.ImportFrom)
+                        and any(a.name == H19_PREFIX_NAME for a in node.names))
+                       or (isinstance(node, ast.Name) and node.id == H19_PREFIX_NAME)
+                       or (isinstance(node, ast.Attribute) and node.attr == H19_PREFIX_NAME))
+                if hit:
+                    findings.append(f"{rel}:{node.lineno} {H19_PREFIX_NAME}")
+    return sorted(findings)
+
+
+def test_h19_c23_prefix_claude_host_uuid_restricted_to_claude_headless(tmp_path):
+    """H19 (b): the bare Claude host UUID is prefixed only at the host ingress; a use anywhere else fails."""
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "claude_headless").mkdir(parents=True)
+    (scripts / "oc_planted.py").write_text("from session_ids import prefix_claude_host_uuid\n")
+    (scripts / "engine" / "seats" / "planted.py").write_text(
+        "def f(session_ids, u):\n    return session_ids.prefix_claude_host_uuid(u)\n")
+    (scripts / "claude_headless" / "planted_ingress.py").write_text(
+        "from session_ids import prefix_claude_host_uuid\n")
+    found = h19_prefix_claude_host_uuid_callers(tmp_path)
+    assert len(found) == 2 and not any("claude_headless" in row for row in found), found
+    assert h19_prefix_claude_host_uuid_callers(REPO) == []         # the repository as it is
+
+
+H19_LIVE_LEGACY_NAMES = frozenset({"normalize_legacy_reason", "normalize_legacy_item"})
+# The two historical normalizers are the only functions allowed to name their own grammar. Every other function in
+# session_card.py, _item_row and card included, is a live path: the old fixed name list let a live helper through.
+H19_ARCHIVE_NORMALIZER_DEFS = frozenset({"normalize_legacy_reason", "normalize_legacy_item"})
+H19_LIVE_LEGACY_FILES = (
+    "engine/meta/items.py", "engine/meta/closes.py", "engine/seats/watch.py", "engine/meta/__init__.py",
+    "engine/room.py", "seat_turn.py", "claude_headless/host.py", "claude_headless/antigravity.py",
+)
+
+
+def _h19_names_legacy(node) -> bool:
+    """Whether one AST node imports, names or calls a legacy reason normalizer."""
+    if isinstance(node, ast.ImportFrom) and any(a.name in H19_LIVE_LEGACY_NAMES for a in node.names):
+        return True
+    if isinstance(node, ast.Name) and node.id in H19_LIVE_LEGACY_NAMES:
+        return True
+    if isinstance(node, ast.Attribute) and node.attr in H19_LIVE_LEGACY_NAMES:
+        return True
+    if isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in H19_LIVE_LEGACY_NAMES:
+            return True
+        if isinstance(func, ast.Attribute) and func.attr in H19_LIVE_LEGACY_NAMES:
+            return True
+    return False
+
+
+def h19_live_legacy_reason_normalizer_calls(scripts_dir: Path) -> list[str]:
+    """Every live ``normalize_legacy_reason``/``normalize_legacy_item`` reference: forbidden in any session_card.py
+    function except the two historical normalizers themselves, module level included, and anywhere in the eight live
+    meta/host files (C23)."""
+    findings: list[str] = []
+    card = scripts_dir / "session_card.py"
+    if card.exists():
+        tree = ast.parse(card.read_text(encoding="utf-8"))
+        owners = _w2c_owners(tree)
+        for node in ast.walk(tree):
+            owner = owners.get(id(node))
+            if owner in H19_ARCHIVE_NORMALIZER_DEFS:
+                continue
+            if _h19_names_legacy(node):
+                findings.append(f"session_card.py:{node.lineno} legacy normalizer in {owner or '<module>'}")
+    for rel in H19_LIVE_LEGACY_FILES:
+        path = scripts_dir / rel
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if _h19_names_legacy(node):
+                findings.append(f"{rel}:{node.lineno} names a legacy normalizer")
+    return sorted(set(findings))
+
+
+def test_h19_c23_no_legacy_reason_normalizers_on_live_paths(tmp_path):
+    """H19 (c): the legacy colon normalizers stay historical-archive only; a live call in any named path fails."""
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "meta").mkdir(parents=True)
+    (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "session_card.py").write_text(
+        "def assess(card):\n    return normalize_legacy_reason('a:b')\n"
+        "def _item_row(row):\n    return normalize_legacy_item(row)\n"
+        "def card(items):\n    return [_item_row(row) for row in items]\n")
+    (scripts / "engine" / "meta" / "items.py").write_text("from session_card import normalize_legacy_item\n")
+    (scripts / "engine" / "meta" / "closes.py").write_text("def f(row):\n    return normalize_legacy_reason(row)\n")
+    (scripts / "engine" / "seats" / "watch.py").write_text(
+        "def f(entry):\n    return entry.normalize_legacy_item()\n")
+    findings = h19_live_legacy_reason_normalizer_calls(scripts)
+    assert len(findings) == 5, findings             # assess, _item_row and the three live meta/watch paths
+    assert any("_item_row" in row for row in findings), findings
+    assert h19_live_legacy_reason_normalizer_calls(SCRIPTS) == []       # the repository as it is
+
+
+def _h19_colon_string(node) -> bool:
+    """Whether an argument packs a colon string: a literal, a joined string's literal part, or a concatenation."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return ":" in node.value
+    if isinstance(node, ast.JoinedStr):
+        return any(isinstance(part, ast.Constant) and isinstance(part.value, str) and ":" in part.value
+                   for part in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _h19_colon_string(node.left) or _h19_colon_string(node.right)
+    return False
+
+
+H19_COLON_LITERAL_FILES = ("engine/meta/closes.py", "engine/meta/items.py", "engine/seats/watch.py",
+                           "claude_headless/host.py", "claude_headless/antigravity.py")
+H19_COLON_LITERALS = ("advisory:background_level_unknown", "collection_blocked:", "stalled:")
+H19_COLON_SPLIT_FILES = ("engine/meta/items.py", "engine/seats/watch.py")
+
+
+def h19_colon_packed_reason_findings(scripts_dir: Path) -> list[str]:
+    """Every live colon-packed reason: an ``item(..., 'a:b')`` third argument, a retired ``_REASON`` regex, a
+    colon-string reason literal or equality, or a reason/key ``.partition(':')``/``.split(':')`` (C23)."""
+    findings: list[str] = []
+    for path in _w2c_production_python(scripts_dir):
+        rel = path.relative_to(scripts_dir).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        prose = _w2c_docstrings(tree)
+        if rel == "session_card.py":
+            for node, name in _h19_module_assignments(tree):
+                if name == "_REASON":
+                    findings.append(f"{rel}:{node.lineno} retired _REASON regex")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                called = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+                if called == "item":
+                    packed = node.args[2] if len(node.args) >= 3 else None
+                    if packed is None:
+                        packed = next((k.value for k in node.keywords if k.arg == "reason"), None)
+                    if packed is not None and _h19_colon_string(packed):
+                        findings.append(f"{rel}:{node.lineno} colon-packed item reason")
+                if (isinstance(func, ast.Attribute) and func.attr in ("partition", "split")
+                        and len(node.args) == 1 and not node.keywords
+                        and isinstance(node.args[0], ast.Constant) and node.args[0].value == ":"):
+                    receiver = ast.unparse(func.value).lower()
+                    if rel in H19_COLON_SPLIT_FILES and ("reason" in receiver or "key" in receiver):
+                        findings.append(f"{rel}:{node.lineno} colon split of a reason or key")
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose:
+                if rel in H19_COLON_LITERAL_FILES and any(token in node.value for token in H19_COLON_LITERALS):
+                    findings.append(f"{rel}:{node.lineno} colon-packed reason literal")
+            if (isinstance(node, ast.Compare) and rel == "engine/meta/closes.py"
+                    and any(isinstance(part, ast.Constant) and part.value == "advisory:background_level_unknown"
+                            for part in [*node.comparators, node.left])):
+                findings.append(f"{rel}:{node.lineno} colon-string equality")
+    return sorted(set(findings))
+
+
+def test_h19_c23_no_colon_packed_item_reasons_or_closes_string_equality(tmp_path):
+    """H19 (d): a reason is a closed object, never a colon string; every planted packing fails, as does the runtime
+    ``item()``, and the repository as it is has none."""
+    import session_card
+
+    with pytest.raises(ValueError):
+        session_card.item("cc-00000000-0000-4000-8000-000000000001", 1, "collection_blocked:own_turn", raised_at=1.0)
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "meta").mkdir(parents=True)
+    (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "oc_planted.py").write_text(
+        "def f(sid, session_card):\n"
+        "    return session_card.item(sid, 1, 'collection_blocked:own_turn', raised_at=1.0)\n")
+    (scripts / "engine" / "meta" / "closes.py").write_text(
+        "def f(blockers):\n    if blockers != ['advisory:background_level_unknown']:\n        pass\n")
+    (scripts / "engine" / "seats" / "watch.py").write_text(
+        "def f(entry):\n    code = entry['item']['reason'].partition(':')[0]\n    return code\n")
+    (scripts / "session_card.py").write_text("import re\n_REASON = re.compile(r'a:b')\n")
+    assert len(h19_colon_packed_reason_findings(scripts)) == 4      # the four planted live paths
+    assert h19_colon_packed_reason_findings(SCRIPTS) == []          # the repository as it is
+
+
+def h19_english_conflict_match_findings(engine_dir: Path) -> list[str]:
+    """Every non-docstring English ``"different programs"`` match in the socket resolver: the conflict is the
+    structured ``problem['code'] == 'conflicting_programs'``, never prose (C23)."""
+    path = engine_dir / "seats" / "address.py"
+    if not path.exists():
+        return []
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    prose = _w2c_docstrings(tree)
+    findings = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose
+                and "different programs" in node.value.lower()):
+            findings.append(f"engine/seats/address.py:{node.lineno} English conflict match")
+    return sorted(findings)
+
+
+def test_h19_c23_no_english_conflict_substring_in_address(tmp_path):
+    """H19 (e): the socket conflict is decided by its structured code; an English substring match fails."""
+    seats = tmp_path / "engine" / "seats"
+    seats.mkdir(parents=True)
+    (seats / "address.py").write_text(
+        "def f(p):\n    if \"different programs\" in str(p):\n        return 'conflict'\n")
+    assert len(h19_english_conflict_match_findings(tmp_path / "engine")) == 1
+    assert h19_english_conflict_match_findings(ENGINE) == []        # the repository as it is
+
+# ------------------------------------------------------------------ C23: W6-Memory-Claims ([ap:KLD8GG] rev 2 §6 AT-A12..AT-A14)
+
+W6_MEM_RETIRED_META_SQL = re.compile(
+    r"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?meta\b"
+    r"|\b(?:FROM|INTO|UPDATE|DELETE\s+FROM)\s+meta\b"
+    r"|\b(?:docs|d)\.state\b", re.IGNORECASE)
+W6_MEM_CENSUS_GROUP_SET = frozenset({"B", "D", "E", "F", "M"})
+
+
+def _w6_mem_targets(scripts: Path):
+    """Every production memory module, plus the memory CLI when it is present."""
+    targets = list(_w2c_production_python(scripts / "memory"))
+    cli = scripts / "oc_mem.py"
+    if cli.is_file():
+        targets.append(cli)
+    return targets
+
+
+def _w6_mem_v2_retirement_findings(scripts: Path) -> list[str]:
+    """Every live trace of the retired v2 index surface: get_meta/set_meta, meta SQL, docs.state, canonical_ref."""
+    findings: list[str] = []
+    for path in _w6_mem_targets(scripts):
+        rel = path.relative_to(scripts).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        prose = _w2c_docstrings(tree)
+        owners = _w2c_owners(tree)
+        for node in ast.walk(tree):
+            owner = owners.get(id(node), "<module>")
+            legacy_meta = rel == "memory/store.py" and owner == "migrate_v2_to_v3"
+            legacy_canonical = legacy_meta or (rel == "memory/store.py" and owner == "upsert_doc")
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in ("get_meta", "set_meta"):
+                findings.append(f"{rel}:{node.lineno} retired definition {node.name}")
+            if isinstance(node, ast.ImportFrom) and any(a.name in ("get_meta", "set_meta") for a in node.names):
+                findings.append(f"{rel}:{node.lineno} retired import of get_meta/set_meta")
+            if isinstance(node, ast.Name) and node.id in ("get_meta", "set_meta"):
+                findings.append(f"{rel}:{node.lineno} retired name {node.id}")
+            if isinstance(node, ast.Attribute) and node.attr in ("get_meta", "set_meta"):
+                findings.append(f"{rel}:{node.lineno} retired call {node.attr}")
+            if isinstance(node, ast.Name) and node.id == "canonical_ref":
+                findings.append(f"{rel}:{node.lineno} retired name canonical_ref")
+            if isinstance(node, ast.Attribute) and node.attr == "canonical_ref":
+                findings.append(f"{rel}:{node.lineno} retired attribute canonical_ref")
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, str) or id(node) in prose:
+                continue
+            if "canonical_ref" in node.value and not legacy_canonical:
+                findings.append(f"{rel}:{node.lineno} retired field canonical_ref")
+            if W6_MEM_RETIRED_META_SQL.search(node.value) and not legacy_meta:
+                findings.append(f"{rel}:{node.lineno} retired v2 meta/state SQL")
+    return findings
+
+
+def _w6_mem_legacy_claims_findings(scripts: Path) -> list[str]:
+    """Every live Markdown-claims reader: read_topics, a stray parse_topic_file, and claims.py's YAML split."""
+    findings: list[str] = []
+    for path in _w6_mem_targets(scripts):
+        rel = path.relative_to(scripts).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owners = _w2c_owners(tree)
+        for node in ast.walk(tree):
+            owner = owners.get(id(node), "<module>")
+            permitted = (rel == "memory/formats.py"
+                         or (rel == "memory/claims_store.py" and owner == "import_from_git"))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "read_topics":
+                findings.append(f"{rel}:{node.lineno} retired definition read_topics")
+            if isinstance(node, ast.ImportFrom) and any(a.name == "read_topics" for a in node.names):
+                findings.append(f"{rel}:{node.lineno} retired import of read_topics")
+            if isinstance(node, ast.Name) and node.id == "read_topics":
+                findings.append(f"{rel}:{node.lineno} retired name read_topics")
+            if isinstance(node, ast.Attribute) and node.attr == "read_topics":
+                findings.append(f"{rel}:{node.lineno} retired call read_topics")
+            if not permitted:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "parse_topic_file":
+                    findings.append(f"{rel}:{node.lineno} live parse_topic_file definition (in {owner})")
+                if isinstance(node, ast.ImportFrom) and any(a.name == "parse_topic_file" for a in node.names):
+                    findings.append(f"{rel}:{node.lineno} live parse_topic_file import (in {owner})")
+                if isinstance(node, ast.Name) and node.id == "parse_topic_file":
+                    findings.append(f"{rel}:{node.lineno} live parse_topic_file name (in {owner})")
+                if isinstance(node, ast.Attribute) and node.attr == "parse_topic_file":
+                    findings.append(f"{rel}:{node.lineno} live parse_topic_file call (in {owner})")
+            if (rel == "memory/claims.py" and isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute) and node.func.attr == "split"
+                    and node.args and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == "---"):
+                findings.append(f"{rel}:{node.lineno} live YAML split(\"---\") in claims.py")
+    return findings
+
+
+def _w6_mem_census_sqlite_groups_findings(scripts: Path) -> list[str]:
+    """Every hardcoded SQLite census group set, and a tables() that does not discover groups from the catalog."""
+    path = scripts / "oc_census.py"
+    if not path.is_file():
+        return ["oc_census.py is missing"]
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    findings: list[str] = []
+    tables_defs = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Set, ast.Tuple, ast.List)):
+            elems = {element.value for element in node.elts
+                     if isinstance(element, ast.Constant) and isinstance(element.value, str)}
+            if W6_MEM_CENSUS_GROUP_SET <= elems:
+                findings.append(f"oc_census.py:{node.lineno} hardcoded SQLite group set {sorted(elems)}")
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "tables":
+            tables_defs.append(node)
+    if not tables_defs:
+        findings.append("oc_census.py defines no tables()")
+    for node in tables_defs:
+        discovery = any(
+            isinstance(call, ast.Call) and (
+                (isinstance(call.func, ast.Name) and call.func.id == "_sqlite_backup_groups")
+                or (isinstance(call.func, ast.Attribute) and call.func.attr == "_sqlite_backup_groups"))
+            for call in ast.walk(node))
+        if not discovery:
+            findings.append(f"oc_census.py:{node.lineno} tables() never calls _sqlite_backup_groups")
+    return findings
+
+
+def test_w6_memory_claims_at_a12_zero_v2_meta_state_or_canonical_ref(tmp_path) -> None:
+    """AT-A12: no live v2 meta/state/canonical_ref surface outside store.py's two Tier-3 legacy functions."""
+    scripts = tmp_path / "scripts"
+    memory = scripts / "memory"
+    memory.mkdir(parents=True)
+    (memory / "bad_meta.py").write_text(
+        "def touch(store, db):\n"
+        "    store.get_meta(db, 'k')\n"
+        "    store.set_meta(db, 'k', 'v')\n", encoding="utf-8")
+    (memory / "bad_sql.py").write_text(
+        "def build(db):\n"
+        "    db.execute('CREATE TABLE meta(key TEXT)')\n"
+        "    db.execute('SELECT docs.state FROM docs')\n", encoding="utf-8")
+    (memory / "bad_canon.py").write_text(
+        "def stamp(chunk):\n"
+        "    chunk['canonical_ref'] = 'nx:a\u00b60'\n", encoding="utf-8")
+    (scripts / "oc_mem.py").write_text(
+        "def status(db):\n"
+        "    return db.execute('SELECT key, value FROM meta')\n", encoding="utf-8")
+    (memory / "store.py").write_text(
+        '"""The two Tier-3 legacy functions keep the retired vocabulary on purpose."""\n'
+        "def migrate_v2_to_v3(db):\n"
+        "    db.execute('SELECT key,value FROM meta')\n"
+        "    db.execute('UPDATE meta SET value=1')\n"
+        "    return db.execute('SELECT canonical_ref FROM chunks')\n"
+        "def upsert_doc(chunk):\n"
+        "    if 'canonical_ref' in chunk:\n"
+        "        raise ValueError(\"legacy chunk field 'canonical_ref' is retired\")\n"
+        "    return chunk\n", encoding="utf-8")
+
+    found = _w6_mem_v2_retirement_findings(scripts)
+    for name, minimum in (("memory/bad_meta.py", 2), ("memory/bad_sql.py", 2),
+                          ("memory/bad_canon.py", 1), ("oc_mem.py", 1)):
+        hits = [finding for finding in found if finding.startswith(name + ":")]
+        assert len(hits) >= minimum, (name, found)
+    assert not [finding for finding in found if finding.startswith("memory/store.py:")], found
+
+    # The repository as it is: the retired surface is gone from live code.
+    assert _w6_mem_v2_retirement_findings(SCRIPTS) == []
+
+
+def test_w6_memory_claims_at_a13_zero_live_markdown_claims_or_yaml_split(tmp_path) -> None:
+    """AT-A13: the sole Markdown claimant is the one-time Git importer, and claims.py re-parses no YAML."""
+    scripts = tmp_path / "scripts"
+    memory = scripts / "memory"
+    memory.mkdir(parents=True)
+    (memory / "claims.py").write_text(
+        "def read_topics(path):\n"
+        "    return path.read_text().split('---', 2)\n", encoding="utf-8")
+    (memory / "gitwriter.py").write_text(
+        "def drain(formats, text):\n"
+        "    return formats.parse_topic_file(text)\n", encoding="utf-8")
+    (memory / "l45_files.py").write_text(
+        "def ingest(formats, text):\n"
+        "    return formats.parse_topic_file(text)\n", encoding="utf-8")
+    (memory / "claims_store.py").write_text(
+        "class ClaimsStore:\n"
+        "    def import_from_git(self, formats, text):\n"
+        "        return formats.parse_topic_file(text)\n"
+        "    def list_claims(self, formats, text):\n"
+        "        return formats.parse_topic_file(text)\n", encoding="utf-8")
+
+    found = _w6_mem_legacy_claims_findings(scripts)
+    for name, minimum in (("memory/claims.py", 2), ("memory/gitwriter.py", 1),
+                          ("memory/l45_files.py", 1), ("memory/claims_store.py", 1)):
+        hits = [finding for finding in found if finding.startswith(name + ":")]
+        assert len(hits) >= minimum, (name, found)
+    assert [finding for finding in found if "list_claims" in finding], found
+    assert not [finding for finding in found if finding.startswith("memory/formats.py:")], found
+
+    # The format owner and the one-time Git importer are the permitted control.
+    (memory / "claims.py").write_text(
+        "def list_claims(rows):\n"
+        "    return [row['claim_id'] for row in rows]\n", encoding="utf-8")
+    (memory / "gitwriter.py").write_text("RENDER = 'claims'\n", encoding="utf-8")
+    (memory / "l45_files.py").write_text("INGEST = 'claims'\n", encoding="utf-8")
+    (memory / "claims_store.py").write_text(
+        "class ClaimsStore:\n"
+        "    def import_from_git(self, formats, text):\n"
+        "        return formats.parse_topic_file(text)\n", encoding="utf-8")
+    (memory / "formats.py").write_text(
+        "def parse_topic_file(text):\n"
+        "    return {'claims': []}\n", encoding="utf-8")
+    assert _w6_mem_legacy_claims_findings(scripts) == []
+
+    # The repository as it is: no live Markdown claims reader remains.
+    assert _w6_mem_legacy_claims_findings(SCRIPTS) == []
+
+
+def test_w6_memory_claims_at_a14_zero_hardcoded_census_sqlite_groups(tmp_path) -> None:
+    """AT-A14: oc_census.tables discovers every kind == 'sqlite' Catalog group, never a letter literal."""
+    hardcoded = tmp_path / "hardcoded" / "scripts"
+    hardcoded.mkdir(parents=True)
+    (hardcoded / "oc_census.py").write_text(
+        "def tables(line, group=None):\n"
+        "    if group not in {'B', 'D', 'E', 'F', 'M'}:\n"
+        "        return {}\n"
+        "    return {}\n", encoding="utf-8")
+    found = _w6_mem_census_sqlite_groups_findings(hardcoded)
+    assert [finding for finding in found if "hardcoded SQLite group set" in finding], found
+    assert [finding for finding in found if "_sqlite_backup_groups" in finding], found
+
+    expanded = tmp_path / "expanded" / "scripts"
+    expanded.mkdir(parents=True)
+    (expanded / "oc_census.py").write_text(
+        "def tables(line, backup_config=None):\n"
+        "    GROUPS = ('B', 'D', 'E', 'F', 'M', 'N', 'P')\n"
+        "    sqlite_groups, local_root = _sqlite_backup_groups(backup_config)\n"
+        "    return {} if line.get('backup_group') not in sqlite_groups else GROUPS\n", encoding="utf-8")
+    found = _w6_mem_census_sqlite_groups_findings(expanded)
+    assert len(found) == 1 and "hardcoded SQLite group set" in found[0], found
+
+    control = tmp_path / "control" / "scripts"
+    control.mkdir(parents=True)
+    (control / "oc_census.py").write_text(
+        "_IEC = {'': 1, 'K': 1, 'M': 1, 'E': 1, 'P': 1}\n"
+        "def tables(line, backup_config=None):\n"
+        "    sqlite_groups, local_root = _sqlite_backup_groups(backup_config)\n"
+        "    return {} if line.get('backup_group') not in sqlite_groups else _IEC\n", encoding="utf-8")
+    assert _w6_mem_census_sqlite_groups_findings(control) == []
+
+    # The repository as it is: the census discovers groups from the catalog.
+    assert _w6_mem_census_sqlite_groups_findings(SCRIPTS) == []
+
+# ------------------------------------------------------------------ C23 W6-Archive-Export ([ap:J9RX59] §6, AT-B10..AT-B12)
+
+# The retired W6-Archive-Export path-as-schema decoders, one scanner each: a live hit is a real failure, and every
+# scanner is exercised against a planted violation before the repository as it is.
+_B12_PATH_REGEX = re.compile(r"\\d\{2\}--[^\"']*--")
+_B12_SQL_MANAGER_ROLE = re.compile(r"\brole\b[^;\n]*'Manager'|'Manager'[^;\n]*\brole\b")
+_B12_SQL_LOWER_ROLE = re.compile(r"lower\s*\(\s*(?:\w+\.)?role\s*\)\s*=\s*'manager'", re.I)
+
+
+def _w6_archive_call_strings(call: ast.Call) -> list[str]:
+    """Every literal string inside one call's arguments and keywords, an f-string's fragments included."""
+    found: list[str] = []
+    for argument in list(call.args) + [keyword.value for keyword in call.keywords]:
+        for node in ast.walk(argument):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                found.append(node.value)
+    return found
+
+
+def _w6_archive_internal_callers(tree: ast.AST) -> dict[str, set[str]]:
+    """Each called name (``Name.id`` or ``Attribute.attr``) → the functions in this module that call it."""
+    owners = _w2c_owners(tree)
+    callers: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        if name:
+            callers.setdefault(name, set()).add(owners.get(id(node), "<module>"))
+    return callers
+
+
+def _w6_archive_reaches_outside_backfill(tree: ast.AST, seed_owners: set[str]) -> set[str]:
+    """Functions that carry a seed helper's call outside ``backfill_from_git``: empty means backfill-only.
+
+    Walks this module's internal callers transitively upward from the seeds. A chain that reaches module level, a
+    non-private function other than ``backfill_from_git``, or a private helper nothing calls is a leak.
+    """
+    callers = _w6_archive_internal_callers(tree)
+    leaks: set[str] = set()
+    seen: set[str] = set()
+    stack = sorted(seed_owners)
+    while stack:
+        owner = stack.pop()
+        if owner == "backfill_from_git":
+            continue
+        if owner in seen:
+            continue
+        seen.add(owner)
+        callers_of_owner = callers.get(owner, set())
+        if not callers_of_owner:
+            leaks.add(owner)
+            continue
+        for caller in sorted(callers_of_owner):
+            if caller == "<module>" or (not caller.startswith("_") and caller != "backfill_from_git"):
+                leaks.add(caller)
+            else:
+                stack.append(caller)
+    return leaks
+
+
+def _w6_archive_is_parts3_eq_quick(node: ast.AST) -> bool:
+    """``parts[3] == "quick"`` in either operand order; the one move's ``!=`` is no equals comparison."""
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or not isinstance(node.ops[0], ast.Eq):
+        return False
+
+    def is_parts3(value: ast.AST) -> bool:
+        return (isinstance(value, ast.Subscript) and isinstance(value.slice, ast.Constant)
+                and value.slice.value == 3)
+
+    def is_quick(value: ast.AST) -> bool:
+        return isinstance(value, ast.Constant) and value.value == "quick"
+
+    return ((is_parts3(node.left) and is_quick(node.comparators[0]))
+            or (is_quick(node.left) and is_parts3(node.comparators[0])))
+
+
+def _w6_archive_b10_quick_path_findings(root: Path) -> list[str]:
+    """AT-B10: ``is_quick_folder`` or a live ``parts[3] == "quick"`` decode in ``oc_export*.py``.
+
+    ``oc_export_manifest.py`` may decode the old folder only inside its one-time backfill: every enclosing owner
+    must reach nothing outside ``backfill_from_git``.
+    """
+    found: list[str] = []
+    for path in sorted(Path(root).glob("oc_export*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owners = _w2c_owners(tree)
+        for node in ast.walk(tree):
+            label = f"{path.name}:{getattr(node, 'lineno', 0)}"
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "is_quick_folder":
+                found.append(f"{label} defines is_quick_folder")
+            elif isinstance(node, ast.Name) and node.id == "is_quick_folder":
+                found.append(f"{label} uses is_quick_folder")
+            elif isinstance(node, ast.Attribute) and node.attr == "is_quick_folder":
+                found.append(f"{label} uses is_quick_folder")
+            elif isinstance(node, ast.ImportFrom) and any(alias.name == "is_quick_folder" for alias in node.names):
+                found.append(f"{label} imports is_quick_folder")
+            elif _w6_archive_is_parts3_eq_quick(node):
+                if path.name == "oc_export_manifest.py":
+                    owner = owners.get(id(node), "<module>")
+                    if not _w6_archive_reaches_outside_backfill(tree, {owner}):
+                        continue
+                found.append(f'{label} decodes parts[3] == "quick"')
+    return found
+
+
+def _w6_archive_b11_git_grep_findings(root: Path) -> list[str]:
+    """AT-B11: ``git grep`` for a ``node: `` header in ``oc_export.py``, the retired live node lookup."""
+    path = Path(root) / "oc_export.py"
+    if not path.is_file():
+        return []
+    found: list[str] = []
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        strings = _w6_archive_call_strings(node)
+        if "grep" in strings and any("node:" in value for value in strings):
+            found.append(f'oc_export.py:{node.lineno} git grep "node: "')
+    return found
+
+
+def _w6_archive_b11_desk_ls_files_findings(root: Path) -> list[str]:
+    """AT-B11: ``git ls-files`` for a program ``CARD.md`` in ``oc_desk.py``, the retired path scan."""
+    path = Path(root) / "oc_desk.py"
+    if not path.is_file():
+        return []
+    found: list[str] = []
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        strings = _w6_archive_call_strings(node)
+        if "ls-files" in strings and any("CARD.md" in value for value in strings):
+            found.append(f"oc_desk.py:{node.lineno} git ls-files CARD.md")
+    return found
+
+
+def _w6_archive_b11_parse_header_findings(root: Path) -> list[str]:
+    """AT-B11: ``parse_header`` outside its one home; a live call belongs to the one-time backfill alone."""
+    found: list[str] = []
+    for path in _w2c_production_python(Path(root)):
+        if path.name == "oc_export_layout.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owners = _w2c_owners(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and any(alias.name == "parse_header" for alias in node.names):
+                if path.name != "oc_export_manifest.py":
+                    found.append(f"{path.name}:{node.lineno} imports parse_header")
+            elif isinstance(node, ast.Call) and (
+                    isinstance(node.func, ast.Name) and node.func.id == "parse_header"
+                    or isinstance(node.func, ast.Attribute) and node.func.attr == "parse_header"):
+                if path.name != "oc_export_manifest.py":
+                    found.append(f"{path.name}:{node.lineno} calls parse_header")
+                elif _w6_archive_reaches_outside_backfill(tree, {owners.get(id(node), "<module>")}):
+                    found.append(f"{path.name}:{node.lineno} calls parse_header outside backfill_from_git")
+    return found
+
+
+def _w6_archive_b12_l3_path_regex_findings(root: Path) -> list[str]:
+    """AT-B12: ``program_of`` or an ``--AP--`` folder regex in ``memory/l3_nexus.py``, the retired path decode."""
+    path = Path(root) / "memory" / "l3_nexus.py"
+    if not path.is_file():
+        return []
+    found: list[str] = []
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    docstrings = _w2c_docstrings(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "program_of":
+            found.append(f"memory/l3_nexus.py:{node.lineno} defines program_of")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings \
+                and _B12_PATH_REGEX.search(node.value):
+            found.append(f"memory/l3_nexus.py:{node.lineno} carries an --AP-- folder regex")
+    return found
+
+
+def _w6_archive_b12_uppercase_manager_role_findings(root: Path) -> list[str]:
+    """AT-B12: an uppercase ``'Manager'`` archive role in ``oc_history.py`` / ``memory/l1_history.py``.
+
+    Archive roles are the closed lowercase vocabulary after v3. ``memory/manager_turns.py`` is deliberately never
+    scanned: its live host catalog select keeps the cards' own ``'Manager'`` spelling.
+    """
+    found: list[str] = []
+    for path in (Path(root) / "oc_history.py", Path(root) / "memory" / "l1_history.py"):
+        if not path.is_file():
+            continue
+        label = path.relative_to(Path(root)).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        docstrings = _w2c_docstrings(tree)
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings):
+                continue
+            value = node.value
+            if value == "Manager" or _B12_SQL_MANAGER_ROLE.search(value) or _B12_SQL_LOWER_ROLE.search(value):
+                found.append(f"{label}:{node.lineno} writes or queries an uppercase archive role")
+    return found
+
+
+def _w6_archive_live_manager_role_select(scripts: Path) -> list[int]:
+    """The live host catalog's own select must keep ``role="Manager"``, never banned or lowercased."""
+    path = Path(scripts) / "memory" / "manager_turns.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        if name != "antigravity_list":
+            continue
+        if any(keyword.arg == "role" and isinstance(keyword.value, ast.Constant)
+               and keyword.value.value == "Manager" for keyword in node.keywords):
+            found.append(node.lineno)
+    return found
+
+
+def test_w6_archive_at_b10_no_quick_folder_or_parts3_path_decoding(tmp_path):
+    """AT-B10: no ``is_quick_folder`` or live ``parts[3] == "quick"``; a backfill-only decode stays and planted
+    uses bite."""
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    (clean / "oc_export_manifest.py").write_text(
+        "def _unit_folder_of(path):\n"
+        "    parts = path.split('/')\n"
+        "    if len(parts) >= 6 and parts[3] == 'quick':\n"
+        "        return '/'.join(parts[:5])\n"
+        "    return None\n"
+        "\n"
+        "\n"
+        "def backfill_from_git(repo):\n"
+        "    return _unit_folder_of('programs/2026/12/quick/08--AB12--x/a.md')\n",
+        encoding="utf-8")
+    assert _w6_archive_b10_quick_path_findings(clean) == []
+
+    planted_a = tmp_path / "planted-a"
+    planted_a.mkdir()
+    (planted_a / "oc_export.py").write_text(
+        "def prepare(self, folder):\n"
+        "    return L.is_quick_folder(folder) or folder.split('/')[3] == 'quick'\n",
+        encoding="utf-8")
+    findings = _w6_archive_b10_quick_path_findings(planted_a)
+    assert len(findings) == 2
+    assert any("is_quick_folder" in finding for finding in findings)
+    assert any('parts[3] == "quick"' in finding for finding in findings)
+
+    planted_b = tmp_path / "planted-b"
+    planted_b.mkdir()
+    (planted_b / "oc_export_layout.py").write_text(
+        "def is_quick_folder(folder):\n"
+        "    return 'quick' in folder\n",
+        encoding="utf-8")
+    assert _w6_archive_b10_quick_path_findings(planted_b) == [
+        "oc_export_layout.py:1 defines is_quick_folder"]
+
+    planted_c = tmp_path / "planted-c"
+    planted_c.mkdir()
+    (planted_c / "oc_export_manifest.py").write_text(
+        "def _helper(path):\n"
+        "    parts = path.split('/')\n"
+        "    return parts[3] == 'quick'\n"
+        "\n"
+        "\n"
+        "def load_index_manifest(repo):\n"
+        "    return _helper('programs/2026/12/quick/01--AB12--x/a.md')\n",
+        encoding="utf-8")
+    findings = _w6_archive_b10_quick_path_findings(planted_c)
+    assert len(findings) == 1 and findings[0].startswith("oc_export_manifest.py:3 ")
+
+    # The repository: no retired quick-folder decode in any oc_export*.py.
+    assert _w6_archive_b10_quick_path_findings(SCRIPTS) == []
+
+
+def test_w6_archive_at_b11_no_git_grep_ls_files_card_or_live_parse_header(tmp_path):
+    """AT-B11: no live ``git grep "node: "``, ``git ls-files ... CARD.md`` or live ``parse_header``; planted uses
+    bite and a backfill-only header read stays."""
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    (clean / "oc_export_manifest.py").write_text(
+        "def _header(text):\n"
+        "    return L.parse_header(text or '')\n"
+        "\n"
+        "\n"
+        "def _backfill_unit(repo):\n"
+        "    return _header(repo.show('CARD.md'))\n"
+        "\n"
+        "\n"
+        "def backfill_from_git(repo):\n"
+        "    return _backfill_unit(repo)\n",
+        encoding="utf-8")
+    assert _w6_archive_b11_parse_header_findings(clean) == []
+    assert _w6_archive_b11_git_grep_findings(clean) == []
+    assert _w6_archive_b11_desk_ls_files_findings(clean) == []
+
+    planted_grep = tmp_path / "planted-grep"
+    planted_grep.mkdir()
+    (planted_grep / "oc_export.py").write_text(
+        "def journaled_removals(self, nid):\n"
+        "    return self.repo.git('grep', '-l', '-F', '-e', f'node: {nid}', '--', 'file.md')\n",
+        encoding="utf-8")
+    assert _w6_archive_b11_git_grep_findings(planted_grep) == ['oc_export.py:2 git grep "node: "']
+
+    planted_desk = tmp_path / "planted-desk"
+    planted_desk.mkdir()
+    (planted_desk / "oc_desk.py").write_text(
+        "def proxy_context(cfg, core):\n"
+        "    return git(cfg['nexus_data'], 'ls-files', '--', f'programs/**/*--{core}--*/CARD.md')\n",
+        encoding="utf-8")
+    assert _w6_archive_b11_desk_ls_files_findings(planted_desk) == ["oc_desk.py:2 git ls-files CARD.md"]
+
+    planted_header = tmp_path / "planted-header"
+    planted_header.mkdir()
+    (planted_header / "oc_other.py").write_text(
+        "from oc_export_layout import parse_header\n"
+        "VALUE = parse_header('node: x')\n",
+        encoding="utf-8")
+    (planted_header / "oc_export_manifest.py").write_text(
+        "def _header(text):\n"
+        "    return L.parse_header(text or '')\n"
+        "\n"
+        "\n"
+        "def load_unit_manifest(repo, folder):\n"
+        "    return _header(folder)\n",
+        encoding="utf-8")
+    findings = _w6_archive_b11_parse_header_findings(planted_header)
+    assert "oc_other.py:1 imports parse_header" in findings
+    assert "oc_other.py:2 calls parse_header" in findings
+    assert any(finding.startswith("oc_export_manifest.py:2 calls parse_header outside") for finding in findings)
+
+    # The repository: no live git grep header lookup, no ls-files card scan, no live parse_header call.
+    assert _w6_archive_b11_git_grep_findings(SCRIPTS) == []
+    assert _w6_archive_b11_desk_ls_files_findings(SCRIPTS) == []
+    assert _w6_archive_b11_parse_header_findings(SCRIPTS) == []
+
+
+def test_w6_archive_at_b12_no_l3_path_regex_or_uppercase_archive_manager_role(tmp_path):
+    """AT-B12: no ``--AP--`` path regex in L3 and no uppercase archive role in History; planted uses bite, and the
+    live host catalog's ``antigravity_list(role="Manager")`` stays exactly as it is."""
+    planted_l3 = tmp_path / "planted-l3"
+    (planted_l3 / "memory").mkdir(parents=True)
+    (planted_l3 / "memory" / "l3_nexus.py").write_text(
+        "import re\n"
+        "\n"
+        "\n"
+        "def program_of(path):\n"
+        "    return re.search(r\"/\\d{2}--([A-Z0-9]{4,8})--\", path)\n",
+        encoding="utf-8")
+    findings = _w6_archive_b12_l3_path_regex_findings(planted_l3)
+    assert len(findings) == 2
+    assert any("program_of" in finding for finding in findings)
+    assert any("--AP--" in finding for finding in findings)
+
+    planted_history = tmp_path / "planted-history"
+    (planted_history / "memory").mkdir(parents=True)
+    (planted_history / "oc_history.py").write_text(
+        "def save():\n"
+        "    return {'role': 'Manager'}, \"UPDATE sessions SET role='Manager'\"\n",
+        encoding="utf-8")
+    assert len(_w6_archive_b12_uppercase_manager_role_findings(planted_history)) == 2
+
+    planted_lower = tmp_path / "planted-lower"
+    (planted_lower / "memory").mkdir(parents=True)
+    (planted_lower / "memory" / "l1_history.py").write_text(
+        "SQL = \"SELECT * FROM sessions s WHERE lower(s.role)='manager'\"\n",
+        encoding="utf-8")
+    assert _w6_archive_b12_uppercase_manager_role_findings(planted_lower) == [
+        "memory/l1_history.py:1 writes or queries an uppercase archive role"]
+
+    planted_turns = tmp_path / "planted-manager-turns"
+    (planted_turns / "memory").mkdir(parents=True)
+    (planted_turns / "memory" / "manager_turns.py").write_text(
+        "def rows(sources):\n"
+        "    return sources.antigravity_list(role=\"Manager\")\n",
+        encoding="utf-8")
+    assert all("manager_turns.py" not in finding
+               for finding in _w6_archive_b12_uppercase_manager_role_findings(planted_turns))
+
+    # The repository: the retired L3 regex and uppercase archive roles are gone; the live host select is kept.
+    assert _w6_archive_b12_l3_path_regex_findings(SCRIPTS) == []
+    assert _w6_archive_b12_uppercase_manager_role_findings(SCRIPTS) == []
+    assert _w6_archive_live_manager_role_select(SCRIPTS) != []

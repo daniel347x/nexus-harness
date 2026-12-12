@@ -31,7 +31,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from memory import config, desk_records as records, formats, manager_turns, seats, store
+from memory import config, desk_records as records, formats, ids as memory_ids, manager_turns, seats, store
 import claude_crunch
 from oc_export_git import proc_start_time
 from engine.desk import Desk, OfferWithdrawn, mirror_mail, process_alive
@@ -43,7 +43,6 @@ from engine.store import Store
 
 REPO = Path(__file__).resolve().parent.parent
 DESK_PERMISSION = "[ap:9CZAZP]"
-RULING_ID_RE = re.compile(r"DR-\d{8}-\d+")
 
 
 def emit(value, args):
@@ -398,11 +397,13 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
             return 0
         docket, _mail = _open_docket_and_mail(d)
         label = d.allocate_desk_label()
-        run_id = "DK-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        run_id = memory_ids.format_run_id("DK", datetime.now(timezone.utc))
         # A second launch in the same UTC second gets the next UTC second-shaped id.
         while run_dir(cfg, run_id).exists() or d.store.read("SELECT 1 FROM desk_runs WHERE run_id=?", (run_id,)):
-            stamp = datetime.strptime(run_id[3:], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp() + 1
-            run_id = "DK-" + datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y%m%d-%H%M%S")
+            minted = memory_ids.parse_id(run_id, expected_kind="DK")
+            stamp = datetime.strptime(minted.day + minted.seq_str, "%Y%m%d%H%M%S").replace(
+                tzinfo=timezone.utc).timestamp() + 1
+            run_id = memory_ids.format_run_id("DK", datetime.fromtimestamp(stamp, timezone.utc))
         path = run_dir(cfg, run_id)
         for child in ("drafts", "rounds"):
             (path / child).mkdir(parents=True, exist_ok=True)
@@ -1240,7 +1241,7 @@ def cmd_explain(args, cfg, *, caller_details=None, door=None, start=None, dock_p
 
             if ids:
                 for rid in ids:
-                    if not RULING_ID_RE.fullmatch(rid):
+                    if not memory_ids.is_valid(rid, expected_kind="DR"):
                         row = {"id": rid, "result": "not started",
                                "reason": "not a ruling id (DR-YYYYMMDD-NNN)", "report": None}
                     else:
@@ -1339,7 +1340,7 @@ def cmd_fate(args, cfg, *, caller_details=None, desk=None):
         if reason := caller_allowed(caller_details=caller_details):
             print("REFUSED: " + reason)
             return 1
-        if not RULING_ID_RE.fullmatch(args.ruling):
+        if not memory_ids.is_valid(args.ruling, expected_kind="DR"):
             raise ValueError("ruling not found: " + args.ruling)
         docket, mail = _open_docket_and_mail(d)
         try:
@@ -1380,7 +1381,7 @@ def validate_round(round_):
 #   id=opc-memory@desk_proxy_context,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Builds Grill Me proxy opening context from horizon.md, last-24h L1 turns (index + live), and the program CARD.md located by scanning the full nexus-data index with git ls-files across programs and quick folders.,
+#   comment=Builds Grill Me proxy opening context from horizon.md, last-24h L1 turns (index + live), and the program CARD.md selected by the root manifest's unit entry (card_path), with no git ls-files or path scan.,
 # ]
 def proxy_context(cfg, db, round_, *, live_turns=None, now_ms=None):
     """Horizon, recent chat words and a committed card, with explicit omissions."""
@@ -1420,9 +1421,12 @@ def proxy_context(cfg, db, round_, *, live_turns=None, now_ms=None):
         lines.append("Live read: " + str(getattr(db, "live_info", {}).get("reason") or "off"))
     program = round_.get("program")
     core = str(program or "").removeprefix("[ap:").removesuffix("]")
-    cards = git(cfg["nexus_data"], "ls-files", "--", f"programs/**/*--{core}--*/CARD.md",
-                f"quick/**/*--{core}--*/CARD.md").splitlines() if core else []
-    lines += ["# Program card", git(cfg["nexus_data"], "show", "HEAD:" + cards[0]) if cards
+    import oc_export_manifest as export_manifest
+    card_path = None
+    if core:
+        index = export_manifest.load_index_manifest(cfg["nexus_data"])
+        card_path = (index.get("units") or {}).get(core, {}).get("card_path")
+    lines += ["# Program card", git(cfg["nexus_data"], "show", "HEAD:" + card_path) if card_path
               else "Program CARD.md is not present at HEAD; omitted."]
     lines += ["# Round 1", "Use this round's explicit bar in searches (--bar " +
               ",".join(map(str, round_["bar"])) + ").", formats._dump(round_)]

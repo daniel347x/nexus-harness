@@ -159,8 +159,8 @@ def test_filter_revision_removes_a_historical_coordination_doc_and_its_false_quo
                   [{"text": text, "class": "manager"}],
                   [{"src": "wf:quoted¶0", "rel": "quotes", "dst": key + "¶0", "how": "verified",
                     "meta_json": {"quote": "not a new Dan ruling"}}])
-    store.set_meta(db, "l1_archived_at", 99999)
-    store.set_meta(db, "l1_reply_version", l1.REPLY_VERSION)
+    store.set_watermark(db, "l1_history", cursor_int=99999)
+    store.update_manifest(db, l1_reply_version=l1.REPLY_VERSION)
     result = l1.ingest(SimpleNamespace(store=db, full=False), {}, sessions=[{**SESSION, "turns": [
         {"seq": 0, "id": "coordination", "role": "user", "text": text}]}])
     assert result["deleted"] == 1
@@ -168,7 +168,7 @@ def test_filter_revision_removes_a_historical_coordination_doc_and_its_false_quo
     assert db.chunk_by_ref(key) is None
     assert not db.execute("SELECT 1 FROM edges WHERE rel='quotes'").fetchone()
     assert db.chunk_by_ref("wf:quoted")["meta"]["quotes"]["verified"] == 0
-    assert store.get_meta(db, "l1_filter_version") == l1.FILTER_VERSION
+    assert store.get_manifest(db)["l1_filter_version"] == l1.FILTER_VERSION
     db.close()
 
 

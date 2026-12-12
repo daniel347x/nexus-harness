@@ -18,7 +18,7 @@ The authority table (§4), and the function that decides each row:
 | a session's Conductor number | its own tenure, its stamp's ``conductor_n``/``registry_n``, its stamped Conductor's tenure | ``conductor_number`` |
 | a session's program | the ownership ladder: registry binding, launch stamp, parent link | ``RunningOwners`` |
 | who started it | the send stamp's sender, then the parent link | ``started_by`` |
-| its role | the launch stamp's codebook row (else the taxonomy's read row), one map to each display (posture's groups, the allocator's blocks); unstamped history: one derived reading of the ledger's typed role or agent | ``role_reading``, ``ROLE_GROUPS``, ``ROLE_BLOCKS`` |
+| its role | the launch stamp's codebook row (else the taxonomy's read row), one map to each display (posture's groups through ``oc_stamp.display_group``, the allocator's blocks through ``oc_stamp.allocator_block``); unstamped history: one derived reading of the ledger's typed role or agent | ``role_reading``, ``role_group``, ``role_block`` |
 | its place | the Manager test (``oc_running.is_manager_session``, kept), standing tenures, fork, forklift and boom stamps | ``place`` |
 | its socket, line and leg | the launch stamp's socket; the line its start stamped, then each follow-up's send stamp (M2) | ``session_socket``, ``vocab.line_of``, ``vocab.sent_line`` |
 | a leg's status | the socket's newest marker heading through ``oc_landing.read_landing`` | ``leg_status`` |
@@ -35,11 +35,11 @@ stays re-exported for the Claude host, which imports the name, and ``oc_running`
 (``brief``, ``metadata``, ``program_handle`` …) to their callers. M1a Leg 2 replaced the moved ``newest_live_row`` by
 ``conductor_now`` (R9): Meta's answer, ``acting_conductor`` and ``current_conductor`` all decide through it.
 
-Imports: the standard library, ``oc_binding`` and ``session_card`` (both stdlib only, import-free) at the top;
-``oc_common`` and ``oc_running`` only inside the two functions that read through them, so the old modules can re-export
-from here without an import cycle; PyYAML only inside ``pause_record``; ``program_cards``' stamp parser only inside
-``_quick_updated`` (quick_state's ``updated`` read as the card writer reads it, never a copy). Nothing here writes,
-sends, starts or stops anything (spec §9).
+Imports: the standard library, ``oc_binding``, ``session_card`` and ``session_ids`` (all stdlib only, import-free) at
+the top; ``oc_common`` and ``oc_running`` only inside the two functions that read through them, so the old modules can
+re-export from here without an import cycle; PyYAML only inside ``pause_record``; ``program_cards``' stamp parser only
+inside ``_quick_updated`` (quick_state's ``updated`` read as the card writer reads it, never a copy). Nothing here
+writes, sends, starts or stops anything (spec §9).
 """
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ from typing import Mapping
 
 from oc_binding import row_binding, row_session_id
 import session_card
+import session_ids
 import session_kinds
 from session_kinds import has_trait
 from .views import UNKNOWN, format_coverage, is_silent
@@ -637,10 +638,11 @@ def card_session(card: dict) -> dict:
 # ------------------------------------------------------------------------------ the current-Conductor rule (§4, R9)
 
 def backend_of(session: str | None) -> str:
-    """The backend a session id names: ``cc-…`` is Claude Code, ``agy-…`` Antigravity (the host's native seats, Neon
-    Piece 1), every other id OpenCode."""
-    text = str(session or "")
-    return "claude" if text.startswith("cc-") else "antigravity" if text.startswith("agy-") else "opencode"
+    """The backend a session id names, decided solely by the shared runtime-id codec: ``cc-<uuid>`` is Claude Code,
+    ``agy-<uuid>`` Antigravity (the host's native seats, Neon Piece 1) and ``ses_<token>`` OpenCode, with the short
+    OpenCode tokens the seats fixtures use admitted at ``min_opencode_len=1``. A malformed ``cc-``/``agy-`` string or
+    a bare UUID raises ``ValueError``: there is no prefix or catch-all default."""
+    return session_ids.parse_session_id(session, min_opencode_len=1).backend
 
 
 # @beacon[
@@ -941,57 +943,24 @@ def stamp_who(stamp) -> dict:
 
 # ------------------------------------------------------------------------------ the other duplicated questions (§5)
 
-# A codebook row's family (oc_stamp ROWS, the text before the first dot) → its display group: posture's five groups
-# (oc_posture.role_group reads it over role_reading's row); the allocator's blocks are ROLE_BLOCKS, below.
-ROLE_GROUPS: dict[str, str] = {
-    "CONDUCTOR": "conductor", "MANAGER": "manager",
-    "PROMPT_AUTHOR": "authors", "PREPASS": "authors", "SPEC_AUTHOR": "authors",
-    "AUDIT_IMPL": "auditors", "AUDIT_REMED": "auditors", "AUDIT_SPEC": "auditors", "AUDIT_WAVE": "auditors",
-    "AUDIT_CONSOL": "auditors", "AUDIT_OTHER": "auditors",
-    "IMPL": "doing",
-}
-
-
 def role_group(row) -> str:
     """The display group of one codebook row (``IMPL.primary`` → ``doing``); a row no family names → ``other``.
-    An ``AUDIT…`` family the table does not list yet is still an auditor (posture's prefix rule)."""
-    code = str(row or "").strip().upper()
-    if not code:
-        return "other"
-    family = code.split(".", 1)[0]
-    if family in ROLE_GROUPS:
-        return ROLE_GROUPS[family]
-    return "auditors" if family.startswith("AUDIT") else "other"
+    oc_stamp's live registry projection keeps the family rule and still calls any ``AUDIT…`` family an auditor."""
+    import oc_stamp
+    return oc_stamp.display_group(row)
 
 
-# The allocator's seven blocks (allocator_telemetry's rates, speed and costs), keyed by row beside ROLE_GROUPS: a full
-# code first, then its family; an audit row by its position (an adjudicator or a verdict writer decides, every other
-# audit finds). A row no key names has no block (``unknown``): Managers, the Manager's tools, forklifts, experiment
-# subjects, housekeeping and parked bases.
+# The allocator's seven blocks (allocator_telemetry's rates, speed and costs), in the solver's order. Each row's block
+# comes from oc_stamp's live registry (allocator_block): a full code first, then its family; an audit row by its
+# position (an adjudicator or a verdict writer decides, every other audit finds); a row no family names is unknown.
 BLOCKS = ("implementers", "authors", "findings", "deciding", "conductor", "support", "helpers")
-ROLE_BLOCKS: dict[str, str] = {
-    "IMPL": "implementers", "PROSE": "implementers", "RESEARCH": "implementers",
-    "SPEC_AUTHOR": "authors", "PROMPT_AUTHOR": "authors", "READER.planner": "authors",
-    "CONDUCTOR": "conductor",
-    "CONSOLIDATOR": "support", "READER.navigator": "support", "RECON_FALLBACK": "support", "SURVEY": "support",
-    "ANALYST": "support", "PREPASS": "support",
-    "HELPER": "helpers", "MEASURE_HELPER": "helpers",
-}
-DECIDING_POSITIONS = ("adjudicator", "verdict_writer")
 
 
 def role_block(row) -> str:
-    """The allocator's block of one codebook row (``ROLE_BLOCKS``): ``IMPL.repair`` → ``implementers``,
-    ``AUDIT_SPEC.adjudicator`` → ``deciding``; no row, ``unknown`` or a row no key names → ``unknown``."""
-    code = str(row or "").strip()
-    if not code or code == "unknown":
-        return "unknown"
-    if code in ROLE_BLOCKS:
-        return ROLE_BLOCKS[code]
-    family, _, position = code.partition(".")
-    if family.upper().startswith("AUDIT"):
-        return "deciding" if position.lower() in DECIDING_POSITIONS else "findings"
-    return ROLE_BLOCKS.get(family.upper(), "unknown")
+    """The allocator's block of one codebook row (``oc_stamp.allocator_block``): ``IMPL.repair`` → ``implementers``,
+    ``AUDIT_SPEC.adjudicator`` → ``deciding``; no row, ``unknown`` or a row no family names → ``unknown``."""
+    import oc_stamp
+    return oc_stamp.allocator_block(row)
 
 
 # ------------------------------------------------------------------------------ a session's role (§4 "its role")
@@ -1063,7 +1032,7 @@ def word_row(word) -> str | None:
 #   id=engine-meta@role_reading,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A session's role as a codebook row (§4 its role; ruling 72T3YU item 3): its own row (the launch stamp's, else the taxonomy's read row: session_rows.row_code) as given; with none, the ledger's typed seat_role through word_row, else AGENT_ROWS for conductor/manager agents; never parses titles; what still has none reads unknown. → (row, derived); the display tables (ROLE_GROUPS, ROLE_BLOCKS) read the row.,
+#   comment=A session's role as a codebook row (§4 its role; ruling 72T3YU item 3): its own row (the launch stamp's, else the taxonomy's read row: session_rows.row_code) as given; with none, the ledger's typed seat_role through word_row, else AGENT_ROWS for conductor/manager agents; never parses titles; what still has none reads unknown. → (row, derived); its display group and allocator block read the row through oc_stamp.display_group / allocator_block.,
 # ]
 def role_reading(row=None, seat_role=None, *, title=None, agent=None) -> tuple[str, bool]:
     """A session's role as a codebook row (§4 "its role"): its own row (the launch stamp's, else the taxonomy's read

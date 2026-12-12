@@ -196,9 +196,8 @@ def test_reply_version_rederives_unchanged_old_default_turn(tmp_path, monkeypatc
     key = old["key"]
     assert "REPLY TO AN EARLIER" in db.doc_text(key)
     watermark = SESSION["archived_at"] + 1000
-    store.set_meta(db, "l1_archived_at", watermark)
-    store.set_meta(db, "l1_filter_version", l1.FILTER_VERSION)
-    store.set_meta(db, "l1_reply_version", "2")
+    store.set_watermark(db, "l1_history", cursor_int=watermark)
+    store.update_manifest(db, l1_filter_version=l1.FILTER_VERSION, l1_reply_version="2")
     calls = []
     session = {**SESSION, "turns": [
         {"role": "assistant", "id": MESSAGE, "seq": 0, "text": "The original source."}, turn]}
@@ -217,12 +216,12 @@ def test_reply_version_rederives_unchanged_old_default_turn(tmp_path, monkeypatc
     assert calls[-1] == 0 and repaired["changed"] == 1
     assert repaired["reply_sections"] == repaired["companions_changed"] == 1
     assert not repaired["migration"]["pending"]
-    assert json.loads(store.get_meta(db, "l1_reply_pending")) == []
+    assert json.loads(store.get_manifest(db)["l1_reply_pending_json"]) == []
     assert all(words in db.doc_text(key) for words in (first, answer))
     assert "REPLY TO AN EARLIER" not in db.doc_text(key)
     assert db.execute("SELECT count(*) FROM docs WHERE kind='reply-context'").fetchone()[0] == 1
     assert db.execute("SELECT dst FROM edges WHERE src=? AND rel='replies_to'", (key,)).fetchone()[0] == f"h:{SOURCE}#{MESSAGE}"
-    assert store.get_meta(db, "l1_reply_version") == l1.REPLY_VERSION != "2"
+    assert store.get_manifest(db)["l1_reply_version"] == l1.REPLY_VERSION != "2"
     assert session["turns"][-1]["text"] == text
     unchanged = l1.ingest(args, {})
     assert calls[-1] == watermark and unchanged["changed"] == unchanged["companions_changed"] == 0
@@ -270,7 +269,7 @@ def test_ingest_migrates_quotes_copies_and_context_without_touching_history(tmp_
     assert not db.execute("SELECT 1 FROM edges WHERE rel='copy_of' AND src='wf:copy¶0' AND dst LIKE ?",
                           (key + "¶%",)).fetchone()
     assert db.execute("SELECT count(*) FROM docs WHERE kind='reply-context'").fetchone()[0] == 2
-    assert store.get_meta(db, "l1_reply_version") == l1.REPLY_VERSION
+    assert store.get_manifest(db)["l1_reply_version"] == l1.REPLY_VERSION
     # The second run is genuinely unchanged, including companion identities and verified targets.
     repeated = l1.ingest(SimpleNamespace(store=db, full=True), {}, sessions=[{**SESSION, "turns": [
         {"role": "assistant", "id": MESSAGE, "seq": 0, "text": "The actual dropdown source."},
@@ -292,7 +291,7 @@ def test_brittle_dependency_keeps_old_paragraphs_but_fixes_safe_parts(tmp_path, 
     assert "REPLY TO" in db.doc_text(key)
     assert db.execute("SELECT count(*) FROM docs WHERE kind='reply-context'").fetchone()[0] == 2
     assert all(row[0] == "explicit" for row in db.execute("SELECT how FROM edges WHERE rel='replies_to'"))
-    assert json.loads(store.get_meta(db, "l1_reply_pending"))
+    assert json.loads(store.get_manifest(db)["l1_reply_pending_json"])
     db.close()
 
 

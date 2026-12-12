@@ -1,15 +1,15 @@
-"""Git-backed L4 claims and DB-backed L5 Desk rulings, never authoritative writers."""
+"""SQLite-backed L4 claims and DB-backed L5 Desk rulings, never authoritative writers."""
 from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime
-import re
+from pathlib import Path
 import time
 
 from engine.desk import Desk
-from memory import edges, formats, quote, retention, store
+from memory import edges, formats, quote, retention, store, vocab
 from memory import l2_sessions as pages
-from memory.l3_nexus import GitRead
+from memory.claims_store import ClaimsStore
 from memory.labels import NY
 
 L5_PAGE_SIZE = 200
@@ -59,7 +59,7 @@ def replace_document(db, built):
 #   id=opc-memory@claim_document,
 #   slice_labels=opc-memory-time,
 #   kind=ast,
-#   comment=Builds the current L4 claim and verified quotation edges dated by said_at rather than written.at; composition metadata remains separate from its event date.,
+#   comment=Builds the current L4 claim from ClaimsStore claim and topic rows (no header column) and its verified quotation edges dated by said_at rather than written.at; composition metadata remains separate from its event date.,
 # ]
 def claim_document(db, claim, topic, path, modified):
     meta = deepcopy({key: value for key, value in claim.items() if key != "heading"})
@@ -72,7 +72,7 @@ def claim_document(db, claim, topic, path, modified):
         quote_texts.append('"' + item.get("text", "") + '"')
         if item["verified"]:
             linked.append(edge(key + "¶1", "quotes", item["ref"], 4, dst_level=1,
-                               how="verified", ts=pages.timestamp(item.get("said_at"))))
+                               how="verified", ts=pages.timestamp(item.get("said_at") or meta.get("said_at"))))
     if failed:
         meta["unverified"] = True
     else:
@@ -90,10 +90,13 @@ def claim_document(db, claim, topic, path, modified):
     programs = meta.get("programs", [])
     for program in programs:
         linked.append(edge(key, "about", "program:" + program_ref(program), 4))
-    # The embedder groups claim docs by source path into a topic page.
-    meta["topic_title"], meta["topic_header"] = topic["title"], topic["header"]
+    # The embedder groups claim docs by source path into a topic page; the locked
+    # claims schema keeps only the topic's slug, title and update clock.
+    title = (topic or {}).get("title") or meta.get("topic") or ""
+    header = (topic or {}).get("header") or (f"> {title}" if title else "")
+    meta["topic_title"], meta["topic_header"] = title, header
     doc = {"key": key, "level": 4, "author": "claim-writer", "kind": "claim",
-           "title": chunks[0]["text"], "state": meta.get("state"),
+           "title": chunks[0]["text"], "adjudication_state": meta.get("state"),
            "program": program_ref(programs[0]) if programs else None, "path": path,
            "event_ts": pages.timestamp(meta.get("said_at")), "modified_ts": modified, "meta_json": meta}
     return pages.finish_doc(doc, chunks, linked)
@@ -103,10 +106,14 @@ def claim_document(db, claim, topic, path, modified):
 #   id=opc-memory@ruling_document,
 #   slice_labels=opc-memory-time,opc-desk-rulings,
 #   kind=ast,
-#   comment=Builds DB-backed L5 docs at desk:DR ids with the authoritative update clock; content fingerprints include current fate delivery and report metadata while immutable summary and grill text keep page_sha and existing vectors unchanged.,
+#   comment=Builds DB-backed L5 docs at desk:DR ids with the authoritative update clock; filters the raw Desk state into the locked v3 adjudication_state while the raw state stays verbatim in meta_json, and content fingerprints include current fate delivery and report metadata while immutable summary and grill text keep page_sha and existing vectors unchanged.,
 # ]
 def ruling_document(db, ruling, path=None, modified=0):
     meta = deepcopy({key: value for key, value in ruling.items() if key not in {"title", "notes"}})
+    # Desk rulings legitimately use confirmed/overruled, which the locked v3
+    # adjudication_state CHECK does not allow; the raw state stays in meta_json.
+    raw_state = meta.get("state")
+    adj_state = raw_state if raw_state in vocab.load_vocab().adjudication_states else None
     key, ts = "ruling:" + ruling["id"], pages.timestamp((ruling.get("written") or {}).get("at"))
     program = (ruling.get("item") or {}).get("program")
     summary = f"Q: {ruling.get('question', '')} · Ruled ({ruling.get('outcome', '')}): {ruling.get('ruling', '')}"
@@ -152,64 +159,98 @@ def ruling_document(db, ruling, path=None, modified=0):
     title, stamped_title = edges.cut_stamps(ruling.get("title") or "", key, 5)
     linked.extend(stamped_title)
     doc = {"key": key, "level": 5, "author": "desk", "kind": "ruling",
-           "title": title, "state": meta.get("state"), "program": program,
+           "title": title, "adjudication_state": adj_state, "program": program,
            "path": path if path is not None else "desk:" + ruling["id"],
            "event_ts": ts, "modified_ts": modified, "meta_json": meta}
     return pages.finish_doc(doc, chunks, linked)
 
 
-def _ingest(args, cfg, level, *, repo=None):
-    db, reader = args.store, repo or GitRead(cfg["nexus_data"])
-    now = int(getattr(args, "now_ms", None) or time.time() * 1000)
-    own_watermark = f"l{level}_commit"
-    previous = store.get_meta(db, own_watermark)
-    prefix = "memory/claims"
-    paths = reader.changed(previous, full=getattr(args, "full", False), roots=(prefix,))
-    pattern = r"memory/claims/[^/]+\.md"
-    paths = [path for path in paths if re.fullmatch(pattern, path)]
-    files = reader.read(paths)
-    modified = reader.modified([path for path, text in files.items() if text is not None])
-    counts = {"files": len(paths), "documents": 0, "unchanged": 0, "deleted": 0,
-              "commit": reader.sha}
-    for path, text in files.items():
-        retained = []
-        if text is not None:
-            topic = formats.parse_topic_file(text)
-            built_docs = [claim_document(db, claim, topic, path, modified.get(path, 0))
-                          for claim in topic["claims"]]
-            for built in built_docs:
-                if retention.is_expired(level, built[0]["event_ts"], built[0].get("modified_ts"),
-                                        now, cfg, admission=True):
-                    counts["expired_skipped"] = counts.get("expired_skipped", 0) + 1
-                    continue
-                retained.append(built[0]["key"])
-                if replace_document(db, built):
-                    counts["documents"] += 1
-                else:
-                    counts["unchanged"] += 1
-        vanished = [row[0] for row in db.execute("SELECT key FROM docs WHERE level=? AND path=?", (level, path))
-                    if row[0] not in retained]
-        for key in vanished:
-            page_stamps = [dict(row) for row in db.execute(
-                "SELECT * FROM edges WHERE src=? AND rel='appears_in' AND dst<>?", (key, key))]
-            db.execute("DELETE FROM edges WHERE src=? AND how='declared'", (key,))
-            store.delete_doc(db, key)
-            store.add_edges(db, page_stamps)
-        counts["deleted"] += len(vanished)
-    if previous != reader.sha:
-        store.set_meta(db, own_watermark, reader.sha)
-    db.commit()
-    return counts
+def _claims_db_path(cfg) -> Path | None:
+    """The durable claims authority from config, or None when no path is configured."""
+    raw = cfg.get("claims_db_path")
+    if raw:
+        return Path(raw).expanduser()
+    state_dir = cfg.get("state_dir")
+    if state_dir:
+        return Path(state_dir).expanduser() / "claims.sqlite3"
+    return None
+
+
+def _delete_claim(db, key):
+    """Remove a derived L4 claim, not another page's external appears_in stamp."""
+    if db.execute("SELECT 1 FROM docs WHERE key=?", (key,)).fetchone() is None:
+        return False
+    stamps = [dict(r) for r in db.execute(
+        "SELECT * FROM edges WHERE src=? AND rel='appears_in' AND dst<>?", (key, key))]
+    had_vectors = db.execute(
+        "SELECT 1 FROM vec JOIN chunks USING(chunk_id) JOIN docs USING(doc_id) WHERE key=? LIMIT 1",
+        (key,)).fetchone() is not None
+    db.execute("DELETE FROM edges WHERE src=? AND how='declared'", (key,))
+    store.delete_doc(db, key)
+    store.add_edges(db, stamps)
+    if had_vectors:
+        store.bump_vec_generation(db)
+    return True
 
 
 # @beacon[
 #   id=opc-memory@l4_ingest_claims,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads changed claim topic files from pinned Git blobs through the shared parser and rechecks every quotation against its named level-one turn; claims and their declared relationships stay level four.,
+#   comment=Ingests the sole ClaimsStore authority incrementally by (store_id, updated_seq), rechecks every quotation against its named level-one turn and records ingest_watermarks('l4_claims'); zero Git or Markdown reads and the repository argument is accepted and ignored.,
 # ]
-def ingest_claims(args, cfg, *, repo=None):
-    return _ingest(args, cfg, 4, repo=repo)
+def ingest_claims(args, cfg, *, claims=None, repo=None):
+    """Ingest the sole ClaimsStore authority; repo is ignored, never a fallback source."""
+    db = args.store
+    now = int(getattr(args, "now_ms", None) or time.time() * 1000)
+    owned = claims is None
+    if owned:
+        path = _claims_db_path(cfg)
+        if path is None or not path.is_file():
+            return {"mode": "absent", "documents": 0, "unchanged": 0,
+                    "deleted": 0, "expired_skipped": 0}
+        claims = ClaimsStore(path)
+    try:
+        wm = store.get_watermark(db, "l4_claims") or {}
+        prev_id = wm.get("store_id")
+        prev_seq = int(wm.get("cursor_int") or 0)
+        delta = claims.changed_since(prev_id, prev_seq, full=bool(getattr(args, "full", False)))
+        identity, seq, full_rebuild = delta["store_id"], int(delta["seq"]), bool(delta["full_rebuild"])
+        topics, rows = delta["topics"], delta["claims"]
+        counts = {"mode": "rebuild" if full_rebuild else "incremental", "documents": 0,
+                  "unchanged": 0, "deleted": 0, "expired_skipped": 0,
+                  "store_id": identity, "seq": seq}
+        if not full_rebuild and not rows and prev_id == identity and prev_seq == seq:
+            return counts  # Caught-up run performs zero index writes, including watermarks.
+        seen: set[str] = set()
+        for claim in rows:
+            slug = claim.get("topic") or ""
+            topic = topics.get(slug) or {"slug": slug, "title": slug}
+            source_path = f"memory/claims/{slug}.md" if slug else "claims:" + claim["id"]
+            modified = int(claim.get("updated_at_ms") or 0)
+            built = claim_document(db, claim, topic, source_path, modified)
+            if retention.is_expired(4, built[0]["event_ts"], built[0].get("modified_ts"),
+                                    now, cfg, admission=True):
+                counts["expired_skipped"] += 1
+                if not full_rebuild:
+                    counts["deleted"] += int(_delete_claim(db, built[0]["key"]))
+                continue
+            seen.add(built[0]["key"])
+            if replace_document(db, built):
+                counts["documents"] += 1
+            else:
+                counts["unchanged"] += 1
+        if full_rebuild:
+            existing = {r[0] for r in db.execute("SELECT key FROM docs WHERE level=4")}
+            for key in sorted(existing - seen):
+                counts["deleted"] += int(_delete_claim(db, key))
+        store.set_watermark(db, "l4_claims", store_id=identity, cursor_int=seq,
+                            last_counts_json=store.json_text(counts))
+        db.commit()
+        return counts
+    finally:
+        if owned:
+            claims.close()
 
 
 def _desk_clocks(snap, rulings):
@@ -235,14 +276,12 @@ def _delete_ruling(db, key):
     store.delete_doc(db, key)
     store.add_edges(db, stamps)
     if had_vectors:
-        store.set_meta(db, "vec_generation", int(store.get_meta(db, "vec_generation", 0)) + 1)
+        store.bump_vec_generation(db)
     return True
 
 
 def _desk_watermark(db, identity, seq, chain):
-    store.set_meta(db, "l5_desk_store_id", identity)
-    store.set_meta(db, "l5_desk_seq", seq)
-    store.set_meta(db, "l5_desk_chain_hash", chain)
+    store.set_watermark(db, "l5_desk", store_id=identity, cursor_int=int(seq), chain_hash=chain)
 
 
 def _begin_page(db):
@@ -283,7 +322,7 @@ def _check_desk_prefix(desk, identity, seq, chain):
 #   id=opc-memory@l5_reconcile_rulings,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Reconciles derived Desk L5 in four phases: retain a start witness and rebuild flag then keyset scan eligible rows then catch up the witnessed tail then atomically prune only Desk L5 and publish progress. Short source snapshots never span index writes; a second restore restarts the scan.,
+#   comment=Reconciles derived Desk L5 in four phases: retain a start witness and the ingest_watermarks('l5_desk') rebuild flag then keyset scan eligible rows then catch up the witnessed tail then atomically prune only Desk L5 and publish progress. Short source snapshots never span index writes; a second restore restarts the scan.,
 # ]
 def _rebuild_rulings(db, desk, cutoff):
     """Reconcile eligible L5 Desk rows completely before pruning or advancing progress."""
@@ -292,7 +331,7 @@ def _rebuild_rulings(db, desk, cutoff):
         # Phase 0: keep the prior watermark intact until Phase 3 commits.
         with desk.store.read_snapshot():
             identity, start_seq, _, start_chain = desk.seq_witness(0)
-        store.set_meta(db, "l5_desk_rebuild_in_progress", "1")
+        store.set_watermark(db, "l5_desk", rebuild_in_progress=1)
         db.commit()
         seen, cursor_ms, cursor_id = set(), 0, ""
         try:
@@ -335,7 +374,7 @@ def _rebuild_rulings(db, desk, cutoff):
             for key in sorted(existing - {"ruling:" + rid for rid in seen}):
                 counts["deleted"] += int(_delete_ruling(db, key))
             _desk_watermark(db, identity, seq, chain)
-            store.set_meta(db, "l5_desk_rebuild_in_progress", "0")
+            store.set_watermark(db, "l5_desk", rebuild_in_progress=0)
             db.commit()
             return {**counts, "store_id": identity, "seq": seq, "chain_hash": chain}
         except _DeskGenerationChanged:
@@ -353,7 +392,7 @@ def _rebuild_rulings(db, desk, cutoff):
 #   id=opc-memory@l5_ingest_rulings,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Requires the live Desk protocol and reads only short read-only snapshot pages with SQL update clocks; incrementally commits nonce-chained witnesses per page or reconciles the full 730-day eligible L5 population in four phases after restore skew. Never reads Git or falls back to a second ruling store and never prunes authoritative rows.,
+#   comment=Requires the live Desk protocol and reads only short read-only snapshot pages with SQL update clocks; incrementally commits nonce-chained witnesses per page or reconciles the full 730-day eligible L5 population in four phases after restore skew, reading and writing ingest_watermarks('l5_desk'). Never reads Git or falls back to a second ruling store and never prunes authoritative rows.,
 # ]
 def ingest_rulings(args, cfg, *, desk=None, repo=None):
     """Ingest the sole Desk authority; repo is ignored, never a fallback source."""
@@ -365,13 +404,14 @@ def ingest_rulings(args, cfg, *, desk=None, repo=None):
         db = args.store
         now = int(getattr(args, "now_ms", None) or time.time() * 1000)
         cutoff = retention.cutoff_ms(5, now, cfg)
-        previous_id = store.get_meta(db, "l5_desk_store_id")
-        seq = int(store.get_meta(db, "l5_desk_seq", "0"))
-        chain = store.get_meta(db, "l5_desk_chain_hash")
-        rebuild = store.get_meta(db, "l5_desk_rebuild_in_progress")
+        wm = store.get_watermark(db, "l5_desk") or {}
+        previous_id = wm.get("store_id")
+        seq = int(wm.get("cursor_int") or 0)
+        chain = wm.get("chain_hash")
+        rebuild = bool(wm.get("rebuild_in_progress"))
         identity, maximum, witness, _ = desk.seq_witness(seq)
         incremental = (
-            not getattr(args, "full", False) and rebuild != "1" and previous_id == identity
+            not getattr(args, "full", False) and not rebuild and previous_id == identity
             and seq <= maximum and (seq == 0 or witness is not None and witness == chain))
         if not incremental:
             return _rebuild_rulings(db, desk, cutoff)
@@ -388,7 +428,7 @@ def ingest_rulings(args, cfg, *, desk=None, repo=None):
             except _DeskGenerationChanged:
                 return _rebuild_rulings(db, desk, cutoff)
             if not rulings and end == seq:
-                break  # A caught-up run performs zero index writes, including meta.
+                break  # A caught-up run performs zero index writes, including watermarks.
             _begin_page(db)
             try:
                 _admit_rulings(db, rulings, clocks, cutoff, counts)

@@ -15,6 +15,7 @@ import re
 import sqlite3
 import time
 
+import record_kinds
 from anchor_ids import canonical_ap, own_ap
 from ..store import RETENTION_DELETE_LIMIT, StoreError
 from . import index
@@ -126,10 +127,10 @@ def birth_rows(store, lines, *, nodes, now, findings) -> list[dict]:
     return out
 
 
-def _row(value) -> dict:
+def _row(value, *, catalog=None) -> dict:
     row = dict(value)
     row["refs"] = json.loads(row["refs"]) if row["refs"] else None
-    row["family"] = load_kinds().records.get(row["kind"], {}).get("family", "unknown")
+    row["family"] = record_kinds.family_of(row["kind"], catalog=catalog)
     return row
 
 
@@ -138,7 +139,9 @@ def _read(store, where="", args=()) -> list[dict]:
     try:
         if store is None or not present(store):
             return []
-        return [_row(row) for row in store.read("SELECT * FROM meta_records" + where + " ORDER BY ap", args)]
+        catalog = record_kinds.catalog()
+        return [_row(row, catalog=catalog)
+                for row in store.read("SELECT * FROM meta_records" + where + " ORDER BY ap", args)]
     except (StoreError, sqlite3.Error, OSError, ValueError, KeyError):
         return []
 
@@ -305,12 +308,13 @@ def _program_hints(nodes, exports, errors):
     """Reuse recorded cut identity, not a second placement inference or a filename guess."""
     from oc_archive_cut import ledger_read
     hints = defaultdict(set)
+    root_tag = record_kinds.program_root_tag()
     try:
         for event in ledger_read():
             program = canonical_ap(event.get("program"))
             if not program:
                 root = nodes.get(event.get("root"), {})
-                program = own_ap(root.get("name")) if "prog-root" in tags_of(root) else None
+                program = own_ap(root.get("name")) if root_tag in tags_of(root) else None
             if not program:
                 continue
             keys = [event.get("dock"), *(event.get("frozen_roots") or ()),
@@ -372,6 +376,7 @@ def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dr
     """
     started, now = time.monotonic(), time.time()
     catalog = load_kinds()
+    root_tag = record_kinds.program_root_tag()
     report = {"dry_run": dry_run, "source": source, "list_version": catalog.list_version, "snapshot": None, "archives": {},
               "live": {}, "counts": {}, "families": {}, "rules": {}, "planned": 0, "inserted": 0, "skipped": 0,
               "duplicates": [], "unknowns": [], "tag_findings": [], "outside_evidence": {"total": 0, "recovered": 0,
@@ -448,7 +453,7 @@ def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dr
         for row, origin in versions:
             chain = list(_ancestors(row, nodes))
             answer = classify(row, chain, catalog=catalog)
-            in_program = any("prog-root" in tags_of(item) for item in (row, *chain))
+            in_program = any(root_tag in tags_of(item) for item in (row, *chain))
             if not in_program and answer["rule"] in RULE_ORDER[:4]:
                 outside = True
                 for parent in (row, *chain):
@@ -495,7 +500,7 @@ def backfill_kinds(store, *, snapshot=None, archives=True, source="backfill", dr
         rules[rule or "none"] += 1
     # The AP-less nodes stay untyped, but count them for the census comparison.
     for row in live:
-        if not own_ap(row.get("name")) and any("prog-root" in tags_of(item)
+        if not own_ap(row.get("name")) and any(root_tag in tags_of(item)
                                               for item in (row, *_ancestors(row, nodes))):
             report["live"]["program_without_ap"] += 1
     report["live"].update(kinds=dict(live_counts), rules=dict(live_rules), program_kinds=dict(program_counts),

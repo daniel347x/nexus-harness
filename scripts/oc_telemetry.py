@@ -1701,63 +1701,10 @@ from engine.meta import vocab as _meta_vocab  # noqa: E402
 from engine.meta.rules import (fork_boundary_epoch, fork_origin, label_role as role_of_label)  # noqa: E402
 import oc_stamp  # noqa: E402
 
-SUPPORTED = {"IMPLEMENTER", "STEP DOWN IMPLEMENTER", "STEP UP IMPLEMENTER"}
-
-_STAMP_ROW_ROLES = {
-    "IMPL.step_up": "STEP UP IMPLEMENTER",
-    "IMPL.acceptance_tests": "TEST AUTHOR",
-    "SPEC_AUTHOR.write": "SPEC AUTHOR",
-    "PROMPT_AUTHOR": "PROMPT AUTHOR",
-    "CONSOLIDATOR.report": "CONSOLIDATOR",
-    "AUDIT_CONSOL.single": "CONSOLIDATION AUDITOR",
-    "AUDIT_REMED.focused": "FOCUSED AUDITOR",
-    "AUDIT_IMPL.closure": "CLOSURE AUDITOR",
-    "AUDIT_IMPL.single": "WHOLE UNIT AUDITOR",
-    "AUDIT_SPEC.single": "SPEC AUDITOR",
-    "AUDIT_SPEC.strictness": "STRICTNESS",
-    "AUDIT_SPEC.readiness": "READINESS READER",
-    "ANALYST.test_analyst": "TEST ANALYST",
-    "ANALYST.wallclock": "WALL-CLOCK OPTIMIZER",
-    "READER.navigator": "NAVIGATOR",
-    "READER.planner": "PLANNER",
-    "PROSE.prose": "PROSE WORKER",
-    "PROSE.docs": "DOCUMENTATION MAINTAINER",
-    "PREPASS.base": "PRE PASS",
-    "SURVEY.support": "SUPPORT",
-    "RECON_FALLBACK": "RECON",
-}
-
 
 def _row_to_role(row: str | None) -> str | None:
-    """Canonical telemetry role name from a typed launch-stamp codebook row, or None."""
-    if not isinstance(row, str) or not row:
-        return None
-    if row in _STAMP_ROW_ROLES:
-        return _STAMP_ROW_ROLES[row]
-    family, _, sub = row.partition(".")
-    if family == "IMPL":
-        return "IMPLEMENTER"
-    if family == "CONDUCTOR":
-        return "CONDUCTOR"
-    if family == "HELPER":
-        return "HELPER"
-    if family == "MANAGER":
-        return "MANAGER"
-    if family == "SPEC_AUTHOR":
-        return "SPEC AUTHOR"
-    if family == "CONSOLIDATOR":
-        return "CONSOLIDATOR"
-    if family == "PREPASS":
-        return "PRE PASS"
-    if family == "SURVEY":
-        return "SUPPORT"
-    if family.startswith("AUDIT_"):
-        if sub == "findings":
-            return "FINDINGS AUDITOR"
-        if sub == "adjudicator":
-            return "ADJUDICATOR"
-        return "AUDITOR"
-    return None
+    """Canonical telemetry role name from a typed launch-stamp codebook row, or None (oc_stamp's registry projection)."""
+    return oc_stamp.telemetry_role(row)
 
 
 def _stamp_leg(source) -> int | None:
@@ -2973,6 +2920,7 @@ def classify_all(loaded: list[tuple[dict, list[dict]]], target_ids: set[str], no
     oldest first; sessions of one job (same job root) are analysed in that order, so a leg sees the nodes earlier legs
     created and the titles they read. Non-target sessions only complete families (never reported)."""
     now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    supported = oc_stamp.telemetry_supported_roles()
     # first pass: each session alone, for its socket and job root
     solo = {s["sid"]: analyze_session(s, steps) for s, steps in loaded}
     families: dict[str, list] = {}
@@ -2996,11 +2944,11 @@ def classify_all(loaded: list[tuple[dict, list[dict]]], target_ids: set[str], no
             if s["sid"] not in target_ids:
                 continue
             forced = s.get("force_role")
-            if role not in SUPPORTED and not forced:
+            if role not in supported and not forced:
                 unsupported.append({"sid": s["sid"], "sid_short": short_sid(s["sid"]), "role": role or "unknown",
                                     "role_source": src or None, "title": s.get("title")})
                 continue
-            if forced and role not in SUPPORTED:
+            if forced and role not in supported:
                 role, src = forced, f"--role (recorded: {role or 'unknown'})"
             recs.extend(records(s, analysis, role, src, unit, now_ms))
     recs.sort(key=lambda r: (r["start"]["t"] or 0, r["sid"], r["segment"]))
@@ -3396,14 +3344,15 @@ def program_signature(inv: Inventory, prog: str) -> tuple:
 #   id=oc-telemetry@pane_program,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The batch child's program views: implementer jobs use the CLI's own context fields; other roles get per-run context/wall. GPT and Claude runs also carry shared phase_measure totals (native host clocks or explicit unavailability); memo probes include native event heads so live partials invalidate promptly. Its sessions are Meta's members (Inventory.program); a program Meta could not answer whole opens problems with one lower-bound line.,
+#   comment=The batch child's program views: implementer jobs use the CLI's own context fields; other roles get per-run context/wall. GPT and Claude runs also carry shared phase_measure totals (native host clocks or explicit unavailability); memo probes include native event heads so live partials invalidate promptly. Its sessions are Meta's members (Inventory.program); the implementer target set is oc_stamp.telemetry_supported_roles() read live per call, never a frozen set; a program Meta could not answer whole opens problems with one lower-bound line.,
 # ]
 def pane_program(inv: Inventory, prog: str, use_cache: bool = True, memo: dict | None = None) -> dict:
     """Every session of a program for the pane's rows: {program, sessions: {sid: entry}, rollup, problems, timing_ms}."""
     t0 = time.perf_counter()
     memo = {} if memo is None else memo
     members = inv.program(prog)
-    targets = [s for s in members if listed_role(s) in (None, *SUPPORTED)]
+    supported = oc_stamp.telemetry_supported_roles()
+    targets = [s for s in members if listed_role(s) in (None, *supported)]
     pre, problems = {}, unread_problem(inv, prog)
     for s in targets:
         try:
@@ -3434,12 +3383,13 @@ def pane_program(inv: Inventory, prog: str, use_cache: bool = True, memo: dict |
 def pane_session(inv: Inventory, sid: str, use_cache: bool = True) -> dict | None:
     """One session outside any program (a freestanding quick worker or helper) as `oc.sh telemetry --sid` classifies
     it, else role-free facts; None when the local records do not know it."""
+    supported = oc_stamp.telemetry_supported_roles()
     s = inv.get(sid)
     if s is None:
         return None
     first = load_steps(inv, s, use_cache)
     role = listed_role(s)
-    if role is not None and role not in SUPPORTED:
+    if role is not None and role not in supported:
         return pane_entry(s, role, "listed", basic_records(s, first[0]), False, first[0])
     return entries_of(sid_run(inv, s, use_cache, first), {sid: s}, {sid: first[0]}).get(sid)
 
@@ -4871,10 +4821,11 @@ def program_targets(inv: Inventory, prog: str) -> tuple[list[dict], list[dict]]:
     """(targets, skipped): every worker session of the program that may be an implementer job. Conductors, helpers
     and non-implementer roles recognised from typed metadata or launch stamps are skipped without reading; sessions
     without a typed role are read, since a leg's role may be in its socket."""
+    supported = oc_stamp.telemetry_supported_roles()
     targets, skipped = [], []
     for s in inv.program(prog):
         role = listed_role(s)
-        if role is None or role in SUPPORTED:
+        if role is None or role in supported:
             targets.append(s)
         else:
             skipped.append({"sid": s["sid"], "sid_short": short_sid(s["sid"]), "role": role,
@@ -4902,7 +4853,7 @@ def view_lines(prog: str, limit: int = 6) -> list[str]:
 #   id=oc-telemetry@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Implementer context telemetry or every-role --phases from read-only records, plus the additive --pane-batch --json entry that streams the App's program and session-group answers from one child inventory. Text --full bounds segments/steps via oc_common.cap_list (--all uncaps); --json schemas, cached CLI reads, throttled GC and exit codes stay unchanged.,
+#   comment=Implementer context telemetry or every-role --phases from read-only records, plus the additive --pane-batch --json entry that streams the App's program and session-group answers from one child inventory. The --role gate is oc_stamp.is_telemetry_supported (the live registry, never a frozen set). Text --full bounds segments/steps via oc_common.cap_list (--all uncaps); --json schemas, cached CLI reads, throttled GC and exit codes stay unchanged.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh telemetry", description=__doc__,
@@ -4974,7 +4925,7 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(phase_report(res, args.full, show_all=args.all)))
         return 0 if res["total"]["completed"] and not res["problems"] else 1
     role = (args.role or "IMPLEMENTER").strip().upper()
-    if role not in SUPPORTED:
+    if not oc_stamp.is_telemetry_supported(role):
         print(f"role {role}: not supported yet (this build classifies implementers only)")
         return 2
     t0 = time.perf_counter()

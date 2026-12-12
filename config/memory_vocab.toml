@@ -1,0 +1,27 @@
+vocab_version = 1
+
+[source_kinds]
+history = "h:"
+app_note = "app-note:"
+reply_context = "reply:"
+workflowy = "wf:"
+nexus_export = "nx:"
+claim = "claim:"
+ruling = "ruling:"
+
+[enums]
+export_states = ["live", "frozen"]
+adjudication_states = ["active", "superseded", "revoked", "answered", "wiped"]
+claim_kinds = ["decision", "priority", "rule", "plan", "circumstance", "idea"]
+claim_scopes = ["one-off", "time-bounded", "standing"]
+claim_states = ["active", "superseded", "revoked"]
+claim_run_states = ["starting", "running", "finished", "failed"]
+chunk_classes = ["said", "relayed", "pasted", "unsure", "reply", "assistant", "note", "body", "claim", "ruling", "summary"]
+edge_hows = ["exact", "cite", "quote", "reply", "supersedes", "carries", "answers", "derived"]
+ingest_scopes = ["l1_history", "l2_sessions", "l3_history", "l3_nexus", "l4_claims", "l5_desk", "l6_docks", "app_notes"]
+
+[claim_default_days]
+circumstance = 3
+priority = 7
+plan = 14
+decision = 30

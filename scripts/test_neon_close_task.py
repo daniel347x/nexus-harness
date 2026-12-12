@@ -136,13 +136,15 @@ def test_the_host_escalates_once_then_waits_without_more_signals(feed, monkeypat
         task = close_task.start(feed, session)
         for _ in range(1000):
             await asyncio.sleep(.001)
-            if task.done() or any(i['reason'] == 'close_stuck' for i in session.record.get('items', [])):
+            if task.done() or any((i.get('reason') or {}).get('code') == 'close_stuck'
+                                  for i in session.record.get('items', [])):
                 break
         assert signals == [signal.SIGTERM, signal.SIGKILL]
         assert waits[:2] == [10, 10]
         if survives_kill:
             assert session.record['close']['state'] == 'closing'
-            assert len([i for i in session.record['items'] if i['reason'] == 'close_stuck']) == 1
+            assert len([i for i in session.record['items']
+                        if (i.get('reason') or {}).get('code') == 'close_stuck']) == 1
             assert not task.done()
             session.process.exit()
         await task
@@ -388,7 +390,8 @@ def test_release_stuck_is_one_item_and_ends_when_the_entry_releases(feed, monkey
         session.process.close_readers = stuck
         close_task.release_tick(feed)
         close_task.release_tick(feed)
-        opened = [row for row in session.record['items'] if row['reason'] == 'release_stuck']
+        opened = [row for row in session.record['items']
+                  if (row.get('reason') or {}).get('code') == 'release_stuck']
         assert len(opened) == 1 and opened[0]['detail']['outstanding'] == ['readers']
         session.process.close_readers = lambda: None
         close_task.release_tick(feed)
@@ -512,7 +515,7 @@ def test_a_prior_generation_finishes_release_without_overwriting_the_resume(feed
             2, 'owned', 'ready', 'new input')
         assert stored['close']['state'] == 'none'
         assert neon_card(record, source={})['process']['unreleased_generations'] == 0
-        assert any(row['reason'] == 'work_cut_by_close' for row in stored['items'])
+        assert any((row.get('reason') or {}).get('code') == 'work_cut_by_close' for row in stored['items'])
         assert feed.sessions[resumed.sid] is resumed
     asyncio.run(scenario())
 
@@ -1340,7 +1343,7 @@ def test_close_task_census_skips_redundant_scans_when_clean_and_rescans_when_nee
         assert len(orphan_calls) == 1
         assert found['processes'] == []
         assert all(i['disposed'] is not None for i in session2.record.get('items', [])
-                   if i['reason'] == 'orphan_descendant')
+                   if (i.get('reason') or {}).get('code') == 'orphan_descendant')
 
         # 3. Reaped zombie without orphans -> skips end_orphans, re-snapshots once after reap.
         session3, _ = native(feed, monkeypatch, tmp_path)
@@ -1409,7 +1412,8 @@ def test_close_task_census_child_failure_finishes_release_without_fabricating_cl
 
         # Even if release_tick runs again, zero release_stuck items exist.
         close_task.release_tick(feed)
-        assert not any(row['reason'] == 'release_stuck' for row in session.record.get('items') or ())
+        assert not any((row.get('reason') or {}).get('code') == 'release_stuck'
+                       for row in session.record.get('items') or ())
 
         # Census failure is recorded transparently; clean census is NOT fabricated.
         evidence = session.record.get('owner_evidence') or {}
@@ -1478,9 +1482,11 @@ def test_close_task_census_followup_failure_keeps_orphan_item_open_and_finishes_
         assert session.record['close']['state'] == 'closed'
         assert session.record['release']['outstanding'] == []
         assert session.record['release']['released_at'] is not None
-        assert not any(row['reason'] == 'release_stuck' for row in session.record.get('items') or ())
+        assert not any((row.get('reason') or {}).get('code') == 'release_stuck'
+                       for row in session.record.get('items') or ())
         # Orphan item was raised by scan #1 and stays open (not falsely disposed after child failure).
-        orphan_items = [row for row in session.record.get('items') or () if row['reason'] == 'orphan_descendant']
+        orphan_items = [row for row in session.record.get('items') or ()
+                        if (row.get('reason') or {}).get('code') == 'orphan_descendant']
         assert len(orphan_items) == 1 and orphan_items[0]['disposed'] is None
         evidence = session.record.get('owner_evidence') or {}
         assert evidence.get('census_checked') is False
@@ -1529,6 +1535,7 @@ def test_native_exited_and_terminal_lock_snapshot_failure_preserve_census_error_
         assert evidence.get('census_checked') is False
         assert evidence.get('binding_processes') is None
         assert (evidence.get('census_error') or {}).get('error') == 'TimeoutExpired'
-        assert not any(row['reason'] == 'release_stuck' for row in session.record.get('items') or ())
+        assert not any((row.get('reason') or {}).get('code') == 'release_stuck'
+                       for row in session.record.get('items') or ())
 
     asyncio.run(scenario())

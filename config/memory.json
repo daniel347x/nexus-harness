@@ -3,6 +3,7 @@
   "index_path": "~/.cache/opencode-companion/memory/index.sqlite3",
   "cache_dir": "~/.cache/opencode-companion/memory",
   "state_dir": "~/.local/state/opencode-companion/memory",
+  "claims_db_path": "~/.local/state/opencode-companion/memory/claims.sqlite3",
   "manager_sessions_root": "adee3c89-5cf4-4c77-8887-a7c08b28f5cf",
   "stream_roots": {"residue": "[ap:3J7T4A]", "field-notes": "[ap:YQFR9H]", "board": "[ap:QHUADA]", "sub-session-page": "1a58a7e3"},
   "l6_docks": [],

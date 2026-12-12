@@ -125,7 +125,15 @@
       "way": "windowed", "line": 1000000000,
       "judged_from": {"activation": "M1:trim", "after_days": 14},
       "rule": "memory:trim", "owner": "b196a429",
+      "exclude": ["~/.local/state/opencode-companion/memory/claims.sqlite3*"],
       "basis": "P4 section 4.2, 4.4, 11b: desk/runs, ingest.log, claims; 80 MB on 12-07, about 18 MB a day"
+    },
+    {
+      "id": "store:memory-claims", "kind": "sqlite",
+      "paths": ["~/.local/state/opencode-companion/memory/claims.sqlite3"], "backup_group": "P",
+      "way": "windowed", "line": 500000000, "judged_from": "now",
+      "owner": "b196a429",
+      "basis": "Durable L4 memory claims authority (W6-Memory-Claims §3.4); windowed tracking against 500 MB line."
     },
     {
       "id": "store:backup-decisions", "kind": "tree",
@@ -167,7 +175,7 @@
     },
     {
       "id": "store:engine", "kind": "sqlite",
-      "paths": ["~/.local/state/opencode-companion/engine/engine.sqlite3"],
+      "paths": ["~/.local/state/opencode-companion/engine/engine.sqlite3"], "backup_group": "N",
       "way": "windowed", "line": 500000000, "judged_from": "now",
       "owner": "[ap:KAGHVA]", "basis": "rev 3 section 5.8, E1; live bytes and WAL reported separately"
     },

@@ -13,6 +13,7 @@ import tomllib
 from types import MappingProxyType
 
 from session_card import LIFETIME_CLASSES
+import anchor_ids  # the one AP codec
 
 
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "config" / "session_kinds.toml"
@@ -138,6 +139,18 @@ def list_kinds(*, lifetime_class: str | None = None, path: Path | None = None) -
     return tuple(row for row in _load(path).values() if lifetime_class is None or row.lifetime_class == lifetime_class)
 
 
+def _program_ap(text: str) -> str | None:
+    """A program accounting owner expressed as an AP: an explicit `[ap:CORE]`/`ap:CORE`, or the legacy bare six
+    ASCII alphanumerics with no lowercase letters (a digit-only core such as `123456` is valid); anything else (a role
+    word, a lane name) is not an AP."""
+    lowered = text.lower()
+    if lowered.startswith("[ap:") or lowered.startswith("ap:"):
+        return anchor_ids.canonical_ap(text)
+    if len(text) == 6 and text.isascii() and text.isalnum() and text == text.upper():
+        return anchor_ids.canonical_ap(text)
+    return None
+
+
 # @beacon[
 #   id=session-kinds@accounting_owner,
 #   slice_labels=opc-session-lifecycle,opc-program-core,
@@ -149,11 +162,7 @@ def accounting_owner(kind: str, *, program: str | None = None, standing_role: st
     """Resolve the owner once at birth, with program and explicit relationships first."""
     row = get_kind(kind, path=path)
     if isinstance(program, str) and program.strip():
-        text = program.strip()
-        match = re.fullmatch(r"\[?ap:([A-Za-z0-9]+)\]?", text, re.I)
-        if match:
-            return f"[ap:{match[1].upper()}]"
-        return f"[ap:{text}]" if re.fullmatch(r"[A-Z0-9]{6}", text) else text
+        return _program_ap(program.strip()) or program.strip()
     if kind == "standing" and isinstance(standing_role, str) and standing_role.strip():
         return f"standing:{standing_role.strip()}"
     if kind in ("helper", "seat_fork") and isinstance(parent_owner, str) and parent_owner.strip():
