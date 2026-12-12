@@ -467,9 +467,14 @@ def test_claims_recheck_quotes_and_replace_declared_edges(tmp_path):
 
 def live_desk(tmp_path):
     """A private live Desk store: the L5 ingest's only source, never a live database."""
+    from engine.msg import Mail
+    from engine.seats import Seats
     desk = Desk.open(tmp_path / "desk-test.sqlite3")
-    with desk.store.write("desk") as tx:
+    Mail.ensure(desk.store)
+    desk.mail = Mail(desk.store, Seats(desk.store))
+    with desk.store.write(("desk", "msg")) as tx:
         tx.execute("UPDATE desk_counters SET value=1, text_value='live' WHERE key='cutover_state'")
+        tx.execute("UPDATE msg_counters SET value=1, text_value='live' WHERE key='cutover_state'")
     return desk
 
 

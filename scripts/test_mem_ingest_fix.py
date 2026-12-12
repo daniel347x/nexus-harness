@@ -248,7 +248,10 @@ def test_indivisible_oversized_blob_is_committed_alone_without_truncation(tmp_pa
     result = l3.ingest(args(db, full=True), config(repo), wf=FakeWF([]), repo=reader)
     assert result["documents"] == 2
     assert reader.payload_batches == [[first], [second]]
-    assert ("Whole source words. " * 900_000).rstrip() in db.doc_text("nx:" + first)
+    indexed = db.doc_text("nx:" + first)
+    # Normal paragraph chunk boundaries add whitespace, not lost source words.
+    assert indexed.count("Whole source words.") == 900_000
+    assert indexed.replace("Whole source words.", "").strip() == ""
     db.close()
 
 
