@@ -1025,13 +1025,15 @@ def _standing_line(index: int, raw: Any) -> dict:
 
 
 def _first_input(item: Mapping[str, Any], what: str) -> dict[str, Any]:
-    """The first-input witness and the leg/audit's flat aliases, in the six typed columns."""
+    """Preserve native answer objects as JSON text alongside leg and audit first-input witnesses."""
     nested = item.get("first_input")
     data = _mapping(nested, f"{what}.first_input") if nested is not None else item
+    answer = data.get("answer") if nested is not None else data.get("first_input_answer")
+    answer = (_dump(answer, f"{what}.first_input.answer") if isinstance(answer, (dict, list))
+              else _text(answer, f"{what}.first_input.answer", optional=True))
     return {"first_input_session": _text(data.get("session") if nested is not None else data.get("first_input_session"),
                                          f"{what}.first_input.session", optional=True),
-            "first_input_answer": _text(data.get("answer") if nested is not None else data.get("first_input_answer"),
-                                        f"{what}.first_input.answer", optional=True),
+            "first_input_answer": answer,
             "first_input_witness_json": _json_or_none(
                 data.get("witness") if nested is not None else data.get("first_input_witness"),
                 f"{what}.first_input.witness"),
@@ -1241,6 +1243,10 @@ def _handup(leg_num: int, index: int, raw: Any, *, recorded_default: float) -> t
            "pieces_done_json": _dump(_strings(item.get("pieces_done"), "pieces_done"), "pieces_done"),
            "piece_open": _text(item.get("piece_open"), "hand-up piece_open", optional=True),
            "next_step": _text(item.get("next_step"), "hand-up next_step", optional=True),
+           "step_up": _text(item.get("step_up"), "hand-up step_up", optional=True)
+           if item.get("step_up") != "none" else None,
+           "doubts": _path(item.get("doubts"), "hand-up doubts"),
+           "flag_detail": _path(item.get("flag_detail"), "hand-up flag_detail"),
            "evidence_path": _text(item.get("evidence_path"), "hand-up evidence_path", optional=True),
            "evidence_sha256": _text(item.get("evidence_sha256"), "hand-up evidence_sha256", optional=True),
            "recorded_at": _epoch(item.get("recorded_at"), "hand-up recorded_at", optional=True)
@@ -1250,7 +1256,7 @@ def _handup(leg_num: int, index: int, raw: Any, *, recorded_default: float) -> t
 
 def _handup_from_addendum(leg_num: int, leg: Mapping[str, Any], addendum: Mapping[str, Any], *,
                           fallback: float) -> dict:
-    """The production addendum as one structured hand-up: its landing, confidence, flag and piece set."""
+    """Preserve production authored fields, including the stronger-seat request, without parsing note prose."""
     landing_stop = leg.get("landing_stop")
     if leg.get("credited"):
         leg_status = "credited"
@@ -1270,6 +1276,10 @@ def _handup_from_addendum(leg_num: int, leg: Mapping[str, Any], addendum: Mappin
                                       "addendum.pieces_done"),
             "piece_open": _text(addendum.get("piece_open"), "addendum.piece_open", optional=True),
             "next_step": _text(addendum.get("next_step"), "addendum.next_step", optional=True),
+            "step_up": _text(addendum.get("step_up"), "addendum.step_up", optional=True)
+            if addendum.get("step_up") != "none" else None,
+            "doubts": _path(addendum.get("doubts"), "addendum.doubts"),
+            "flag_detail": _path(addendum.get("flag_detail"), "addendum.flag_detail"),
             "evidence_path": None,
             "evidence_sha256": None,
             "recorded_at": leg.get("ended_at") or leg.get("started_at") or fallback}
@@ -1817,7 +1827,7 @@ UNSTARTED_COLUMNS: tuple[str, ...] = ("series_ap", "seq", "leg_num", "dispositio
 
 HANDUP_COLUMNS: tuple[str, ...] = ("series_ap", "leg_num", "attempt", "landing", "confidence", "flag", "head_sha",
                                    "base_sha", "leg_status", "pieces_done_json", "piece_open", "next_step",
-                                   "evidence_path", "evidence_sha256", "recorded_at")
+                                   "step_up", "doubts", "flag_detail", "evidence_path", "evidence_sha256", "recorded_at")
 
 REF_COLUMNS: tuple[str, ...] = ("series_ap", "leg_num", "attempt", "seq", "ref_kind", "line_id", "piece_id",
                                 "detail")
@@ -2084,11 +2094,11 @@ def _apply(store: Store, plan: list[dict[str, Any]], *, stamp: float) -> None:
 #   id=engine-relay@migrate,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Import real relay-series/1 and canonical records offline into 16 typed tables; validate attempts and paired recovery fields, deduplicate standalone-first and topologically order the complete lump graph before one atomic UPSERT transaction.,
+#   comment=Import real relay-series/1 and canonical records offline with authored hand-ups and native answer JSON preserved; validate recovery fields and topologically order standalone-first records before one atomic UPSERT transaction.,
 # ]
 def migrate(store: Store, *, relay_dir: Path | str | None = None, apply: bool = False, verify: bool = False,
             now: float | None = None) -> dict:
-    """Import the legacy relay folder into the ``relay_*`` rows - or, without ``apply``, validate and report."""
+    """Import legacy rows losslessly, including authored hand-ups and native answer objects, or validate only."""
     stamp = _epoch(now, "now") if now is not None else time.time()
     directory = _relay_dir(relay_dir)
     files = _legacy_files(directory)

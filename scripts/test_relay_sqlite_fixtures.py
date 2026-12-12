@@ -386,7 +386,7 @@ def submit_handup(series, leg_num: int, value: dict, head, *, attempt: int | Non
 
     ``series`` may be a ``RelayFixture`` or a ``RelayRun``; a plain handle opens its own run.  ``value`` is the
     legacy-shaped addendum dict every old fixture already builds; its landing, confidence, flag, pieces, open
-    piece, next step and declarations become the typed hand-up and refs.
+    piece, next step, authored doubts, stronger-seat request, flag detail and declarations become typed rows.
     """
     runner = series if isinstance(series, RelayFixture) else None
     run = runner.run if runner is not None else (series if isinstance(series, R.RelayRun) else R.RelayRun(series))
@@ -400,6 +400,7 @@ def submit_handup(series, leg_num: int, value: dict, head, *, attempt: int | Non
         base_sha=base if base is not None else (leg.get("base_sha") or view.get("base")),
         leg_status=leg_status, pieces_done=value.get("pieces_done") or (),
         piece_open=value.get("piece_open") or None, next_step=value.get("next_step") or None,
+        step_up=value.get("step_up"), doubts=value.get("doubts", ""), flag_detail=value.get("flag_detail", ""),
         refs=handup_refs(value))
 
 

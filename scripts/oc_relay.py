@@ -348,7 +348,9 @@ def handup_instruction(series, leg):
             f"bash {stable_entry('scripts/oc.sh', origin=__file__)} relay land --series \"{series}\" --leg {leg} "
             "--landing next --confidence high --head HEAD_SHA --pieces-done P1 "
             "[--piece-open P2] [--flag question] [--stale-line S4=reason] "
-            "[--departure P1=detail] [--next-step-file /absolute/next-step.txt] --json\n"
+            "[--departure P1=detail] [--next-step-file /absolute/next-step.txt] "
+            "[--step-up P2] [--doubts-file /absolute/doubts.txt] "
+            "[--flag-detail-file /absolute/flag-detail.txt] --json\n"
             "Replace the example values with your landing, confidence, committed head and piece ids. "
             "The structured submission is authoritative; a YAML addendum or title alone is not a submission.\n")
 
@@ -1657,13 +1659,14 @@ def decode_first_input_answer(value):
 
 
 def handup_addendum(row):
-    """Render a committed hand-up and its typed references into the landing table's working form."""
+    """Render complete authored hand-up columns and typed references into the landing table's working form."""
     if row is None:
         return None
     value = {"landing": row["landing"], "confidence": row["confidence"], "flag": row["flag"],
              "pieces_done": row["pieces_done"], "piece_open": row.get("piece_open") or "",
              "next_step": row.get("next_step") or "", "new_facts": [], "dead_ends": [], "stale": [],
-             "departures": [], "done_when_unsure": [], "doubts": "", "step_up": "none", "flag_detail": "",
+             "departures": [], "done_when_unsure": [], "doubts": row["doubts"],
+             "step_up": row["step_up"] or "none", "flag_detail": row["flag_detail"],
              "submission_attempt": row["attempt"]}
     fields = {"stale_line": "stale", "departure": "departures", "new_fact": "new_facts",
               "dead_end": "dead_ends", "done_when_unsure": "done_when_unsure"}
@@ -1757,10 +1760,10 @@ def load_evaluation_detail(view):
 #   id=oc-relay@project_series,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Projects Room rows into active plans and retained history, restoring native answer values and split pre-screen fields and deriving P0 baseline availability from its committed evaluation; no snapshot or live prose is authoritative.,
+#   comment=Projects Room rows into active plans and retained history, reading authored hand-up fields from their own columns and restoring native answers and P0 baseline availability; no live prose or old evaluation overrides a submission.,
 # ]
 def project_series(snapshot, series):
-    """One transient working view of normalized Room rows; it is never persisted as a state blob."""
+    """Project normalized Room rows, with current authored hand-ups authoritative over old evaluation snapshots."""
     rows = lambda key: [row for row in snapshot[key] if row["series_ap"] == series]
     root = next(row for row in snapshot["series_rows"] if row["series_ap"] == series)
     pieces = [row for row in rows("pieces") if row["state"] != "retired"]
@@ -1902,16 +1905,6 @@ def project_series(snapshot, series):
         handups = [item for item in rows("handups") if item["leg_num"] == row["leg_num"]]
         latest = handups[-1] if handups else None
         value = handup_addendum(latest)
-        evaluation_rows = [item for item in rows("evaluations") if item["leg_num"] == row["leg_num"]]
-        if value and evaluation_rows:
-            previous_row = evaluation_rows[-1]
-            if latest["recorded_at"] <= previous_row["updated_at"]:
-                retained = previous_row.get("addendum") or {}
-                # Preserve already committed legacy authored fields during a ruled
-                # re-evaluation. A newer submission never inherits an older claim.
-                for key in ("doubts", "step_up", "flag_detail"):
-                    if key in retained:
-                        value[key] = retained[key]
         requests = [item for item in rows("series_orders")
                     if item["order_kind"] == "hand_up" and item["leg_num"] == row["leg_num"]]
         if value and requests:
@@ -5615,10 +5608,11 @@ def resume(args, *, runtime: Runtime | None = None) -> int:
 #   id=oc-relay@commit_resume,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Commits resume admission through typed CAS, reconciles released held-credit reopen markers without moving heads or losing flags, and resumes unfinished closes without clearing their pre-screen journal; metadata is durable before any owner start.,
+#   comment=Commits working resume admission, complete leg re-entry, evaluation abandonment and cleared reopen markers in one typed CAS transaction without moving credited heads or losing flags; unfinished closes retain their pre-screen journal.,
 # ]
 def commit_resume(store, args, admitted, *, expected_version, require_owner_pid=None,
                   finish_piece_check_phase=False, phase_outcome=None, cast_updates=None):
+    """Prepare re-entry metadata in memory, then commit the entire working resume through one CAS."""
     state = store.read()
     if state["revision"] != expected_version:
         raise RelayConflict("the relay changed during resume admission")
@@ -5656,13 +5650,28 @@ def commit_resume(store, args, admitted, *, expected_version, require_owner_pid=
     archived = next((leg["leg"] for leg in state["legs"]
                      if not any(other["leg"] == leg["leg"] for other in revised["legs"])), None)
     cleared_reopens = set(state["reopened"]) - set(revised["reopened"])
+    reentries = []
+    for leg in revised["legs"]:
+        original = next(item for item in state["legs"] if item["leg"] == leg["leg"])
+        entry = {"leg_num": leg["leg"]}
+        for key, column in (("phase", "status"), ("agent_index", "agent_index"),
+                            ("resumed_after", "resumed_after"), ("destructive_ruling", "destructive_ruling")):
+            if leg.get(key) != original.get(key):
+                entry[column] = leg.get(key)
+        pending = original.get("evaluation_pending")
+        if pending and not leg.get("evaluation_pending"):
+            entry["abandoned_evaluation_num"] = pending["number"]
+        if len(entry) > 1:
+            reentries.append(entry)
     kwargs = {"expected_version": expected_version, "require_owner_pid": require_owner_pid,
               "ruling_ap": revised["ruling"], "cast_updates": cast_updates,
               "reopen_orders": reopen, "hand_up_orders": handups, "archive_unstarted_leg_num": archived,
               "reopen_audit_partial_role": reopening_partial,
               "audit_deferred": bool(getattr(args, "audit_deferred", False)),
               "deferred_report_ap": state.get("report") if getattr(args, "audit_deferred", False) else None,
-              "finish_piece_check_phase": finish_piece_check_phase, "phase_outcome": phase_outcome}
+              "finish_piece_check_phase": finish_piece_check_phase, "phase_outcome": phase_outcome,
+              "leg_reentries": reentries, "cleared_reopens": sorted(cleared_reopens),
+              "clear_piece_check_phase": bool(not finish_piece_check_phase and state.get("piece_check_phase"))}
     if admitted:
         recording = acceptance_columns(admitted["recording"]) if admitted.get("recording") else None
         if recording is not None:
@@ -5676,31 +5685,12 @@ def commit_resume(store, args, admitted, *, expected_version, require_owner_pid=
         if admitted["git"].status == "available" and admitted["git"].value.get("head"):
             kwargs["head_sha"] = admitted["git"].value["head"]
     store.writer.apply_resume(store.series, **kwargs)
-    if cleared_reopens:
-        # apply_resume preserves reopen provenance. A ruled release of an already
-        # credited held landing finalizes only its active markers through the
-        # existing typed credit writer. Keep the original flags and both heads.
-        last = revised["legs"][-1]
-        evaluation_num = last["evaluations"][-1]["number"]
-        store.writer.credit_landing(
-            store.series, last["leg"], evaluation_num, leg_status=last["phase"],
-            piece_updates=[{"piece_id": piece, "reopened_ruling_ap": None, "reopened_check_ap": None}
-                           for piece in sorted(cleared_reopens)],
-            leg_flags=[flag for flag in state["flags"] if flag.get("leg") == last["leg"]])
-    if admitted:
-        for leg in revised["legs"]:
-            original = next(item for item in state["legs"] if item["leg"] == leg["leg"])
-            if leg != original:
-                save_leg(store, leg)
-    elif reopening_partial:
+    if not admitted and reopening_partial:
         run = state["audit_progress"].get(reopening_partial) or {}
         if run.get("id"):
             store.writer.update_audit_slot(store.series, run["id"], slot_phase="running")
     if getattr(args, "audit_deferred", False):
         store.writer.update_series_audit(store.series, audit_status="none", audit_complete=False, audit_partial_role=None)
-    if not finish_piece_check_phase and state.get("piece_check_phase"):
-        store.writer.update_piece_check_phase(store.series, active=False, stop_reason=None, stop_detail=None,
-                                               stop_landing_stop=None, stop_note=None)
     return store.read()
 
 
@@ -6811,10 +6801,10 @@ def _print_submission(args, data) -> int:
 #   id=oc-relay@record_submission,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Commits uncredited structured hand-ups, resolved checker submissions and finder or audit verdicts through RelayStore; migration precedes payload reads, and only the owner later grants landing credit or applies a checker verdict.,
+#   comment=Commits complete authored hand-ups including stronger-seat requests, doubts and flag detail, plus checker and audit submissions through RelayStore; migration precedes payload reads and the owner alone grants landing credit.,
 # ]
 def record_submission(args) -> int:
-    """The structured CLI door into RelayStore, with no Workflowy or legacy-file reads."""
+    """Commit authored landing and audit facts directly through RelayStore, with no note-parser fallback."""
     from engine.room import Room
     from engine.store import Store
 
@@ -6830,9 +6820,10 @@ def record_submission(args) -> int:
                 raise RelayNotFound(f"leg {args.leg} of series {args.series} does not exist")
             data = writer.record_handup(
                 args.series, args.leg, landing=args.landing, confidence=args.confidence, leg_status="held",
-                flag=args.flag, head_sha=args.head, base_sha=leg["base_sha"],
+                flag=args.flag, head_sha=args.head, base_sha=leg["base_sha"] or None,
                 pieces_done=[piece.strip() for piece in (args.pieces_done or "").split(",") if piece.strip()],
                 piece_open=args.piece_open, next_step=_submission_text(args.next_step_file),
+                step_up=args.step_up, doubts=args.doubts, flag_detail=args.flag_detail,
                 refs=_submission_refs(args))
         elif args.command == "piece-check":
             note = _submission_text(args.note_file)
@@ -6965,6 +6956,11 @@ def parser() -> argparse.ArgumentParser:
     handup.add_argument("--stale-line", action="append", default=[])
     handup.add_argument("--departure", action="append", default=[])
     handup.add_argument("--next-step-file")
+    handup.add_argument("--step-up", help="The planned piece requesting a stronger seat, or none")
+    prose_flag(handup, "--doubts", default="", strip=False, allow_empty=True,
+               help="Authored doubts supporting the hand-up")
+    prose_flag(handup, "--flag-detail", default="", strip=False, allow_empty=True,
+               help="Authored detail for the landing flag")
     handup.add_argument("--json", action="store_true")
     checker = commands.add_parser("piece-check", help="Record a delegated piece check")
     checking = checker.add_subparsers(dest="check_command", required=True)

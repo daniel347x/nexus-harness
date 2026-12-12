@@ -863,6 +863,45 @@ def resume_store(process_fixture, monkeypatch):
     return relay()
 
 
+def test_commit_resume_is_complete_when_the_caller_dies_after_the_single_cas(resume_store, monkeypatch):
+    runtime = FakeRuntime(pieces=[piece(check="after"), piece("P2", after=["P1"])],
+                          landings=[addendum()])
+    assert R.start(start_args(), runtime=runtime) == 3
+    writer = resume_store.writer
+    held = resume_store.read()
+    writer.credit_landing(
+        "[ap:SERIES]", 1, 1, leg_status=held["legs"][0]["phase"],
+        piece_updates=[{"piece_id": "P1", "reopened_ruling_ap": "[ap:OLDRUL]", "reopened_check_ap": "[ap:OLDCHK]"}],
+        leg_flags=[flag for flag in held["flags"] if flag.get("leg") == 1])
+    writer.upsert_evaluation("[ap:SERIES]", 1, 2, status="pending")
+    state = resume_store.read()
+    assert state["outcome"]["landing_stop"] == "held" and "P1" in state["reopened"]
+    args = resume_args("--ruling", "[ap:DECISION]")
+    admitted = R.prepare_resume_inputs(state, args, runtime)
+    native = writer.apply_resume
+    calls = []
+
+    def die_after_commit(*values, **fields):
+        calls.append(fields)
+        native(*values, **fields)
+        raise OwnerDied("The caller died after the atomic resume")
+
+    monkeypatch.setattr(writer, "apply_resume", die_after_commit)
+    with pytest.raises(OwnerDied):
+        R.commit_resume(resume_store, args, admitted, expected_version=state["revision"])
+    after = resume_store.read()
+    assert len(calls) == 1 and calls[0]["cleared_reopens"] == ["P1"]
+    assert calls[0]["leg_reentries"] == [{
+        "leg_num": 1, "status": "processed", "resumed_after": "check_due", "abandoned_evaluation_num": 2}]
+    assert after["outcome"] is None and after["reopened"] == {}
+    assert after["legs"][0]["phase"] == "processed"
+    assert after["legs"][0]["resumed_after"] == "check_due"
+    assert not after["legs"][0].get("evaluation_pending")
+    assert after["legs"][0]["evaluations"][-1]["abandoned"]
+    assert after["head"] == state["head"] and after["credited_head"] == state["credited_head"]
+    assert after["flags"] == state["flags"]
+
+
 def without_test_runs(snapshot):
     """The typed graph without the append-only test-run journal an admission probe legitimately records."""
     return {key: value for key, value in snapshot.items() if key != "test_runs"}

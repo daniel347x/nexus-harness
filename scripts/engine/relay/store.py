@@ -318,10 +318,10 @@ def _fields(table: str, fields: Mapping[str, Any]) -> dict:
 #   id=engine-relay@RelayStore,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Sole typed CAS writer for 16 relay tables with owner and recovery transitions, atomic landing and UPSERT-only resume with retired pieces, and O(1) 1-CTE snapshots; whole-value evidence fields never become opaque state.,
+#   comment=Sole typed CAS writer for 16 relay tables with complete authored hand-ups, atomic landing and resume re-entry with retired pieces, and O(1) 1-CTE snapshots; whole-value evidence fields never become opaque state.,
 # ]
 class RelayStore:
-    """Sole typed CAS writer and batched snapshot reader for all sixteen physical relay domain tables."""
+    """Sole typed writer for authored hand-ups and atomic recovery, with batched relay domain readers."""
 
     MIGRATED_KEY = MIGRATED_KEY
 
@@ -973,13 +973,20 @@ class RelayStore:
             self._change(tx, "relay_legs", series, {"leg_num": leg_num}, values, stamp)
             return self._leg_row(series, leg_num)
 
+    # @beacon[
+    #   id=engine-relay@RelayStore.record_handup,
+    #   slice_labels=opc-relay-series,opc-engine,
+    #   kind=ast,
+    #   comment=Commits each authored landing with its stronger-seat request, doubts, flag detail and references in one transaction; only credited submissions advance the credited head.,
+    # ]
     def record_handup(self, series_ap: str, leg_num: int, *, attempt: int | None = None, landing: str,
                       confidence: str, flag: str = "none", head_sha: str | None = None, base_sha: str | None = None,
                       leg_status: str = "credited", pieces_done: Sequence[str] = (), piece_open: str | None = None,
-                      next_step: str | None = None, evidence_path: str | None = None,
+                      next_step: str | None = None, step_up: str | None = None, doubts: str = "",
+                      flag_detail: str = "", evidence_path: str | None = None,
                       evidence_sha256: str | None = None, refs: Sequence[Mapping[str, Any]] = (),
                       recorded_at: float | None = None) -> dict:
-        """One attempt's structured hand-up and its refs; a credited hand-up moves the series' head."""
+        """Atomically retain the full authored hand-up and refs; only credited hand-ups advance credit."""
         self.require_migrated(self.store)
         series = canon_ap(series_ap)
         landing = _enum(landing, "landing", LANDINGS)
@@ -989,6 +996,10 @@ class RelayStore:
         head = _text(head_sha, "head_sha", optional=True)
         base = _text(base_sha, "base_sha", optional=True)
         done = _strings(pieces_done, "pieces_done")
+        step_up = None if step_up == "none" else _text(step_up, "step_up", optional=True)
+        for name, text in (("doubts", doubts), ("flag_detail", flag_detail)):
+            if not isinstance(text, str):
+                raise RelayInvalidRecord(f"{name} must be text")
         if attempt is not None and (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1):
             raise RelayInvalidRecord(f"attempt is a whole number >= 1, not {attempt!r}")
         refs_rows = [self._ref_row(index, ref) for index, ref in enumerate(refs, 1)]
@@ -1002,10 +1013,10 @@ class RelayStore:
                     (series, leg_num))[0][0])
             tx.execute(
                 "INSERT INTO relay_leg_handups(series_ap, leg_num, attempt, landing, confidence, flag, head_sha, "
-                "base_sha, leg_status, pieces_done_json, piece_open, next_step, evidence_path, evidence_sha256, "
-                "recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "base_sha, leg_status, pieces_done_json, piece_open, next_step, step_up, doubts, flag_detail, "
+                "evidence_path, evidence_sha256, recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (series, leg_num, attempt, landing, confidence, flag, head, base, status, _dump(done), piece_open,
-                 next_step, evidence_path, evidence_sha256, stamp))
+                 next_step, step_up, doubts, flag_detail, evidence_path, evidence_sha256, stamp))
             for ref in refs_rows:
                 tx.execute(
                     "INSERT INTO relay_leg_refs(series_ap, leg_num, attempt, seq, ref_kind, line_id, piece_id, detail) "
@@ -1357,7 +1368,7 @@ class RelayStore:
     #   id=engine-relay@RelayStore.apply_resume,
     #   slice_labels=opc-relay-series,opc-engine,
     #   kind=ast,
-    #   comment=Resume under one CAS with typed plan and cast refresh, UPSERT-only pieces and retired exits, preserved done and reopened history, ruled orders, unstarted-leg archival and delegated phase completion.,
+    #   comment=Resume under one CAS with typed plan and cast refresh, leg re-entry and evaluation abandonment, explicit reopen-marker clearing, retired piece history, ruled orders, unstarted-leg archival and delegated phase completion.,
     # ]
     def apply_resume(self, series_ap, *, expected_version, require_owner_pid=None, state="running",
                      standing_prompt_sha256=_UNSET, ruling_ap=_UNSET, head_sha=_UNSET, cast_updates=None,
@@ -1365,8 +1376,14 @@ class RelayStore:
                      acceptance_recording=None, archive_unstarted_leg_num=None, clear_audit_partial=False,
                      reopen_audit_partial_role=None, audit_deferred=False, deferred_report_ap=None,
                      finish_piece_check_phase=False, phase_outcome=None, owner_pid=_UNSET,
-                     owner_start=_UNSET, owner_boot_id=_UNSET, now=None) -> dict:
-        """Resume with an UPSERT-only plan refresh; checked history survives retirement and reactivation."""
+                     owner_start=_UNSET, owner_boot_id=_UNSET, leg_reentries=(), cleared_reopens=(),
+                     clear_piece_check_phase=False, now=None) -> dict:
+        """Atomically resume the plan, legs, evaluations and reopen markers under the series CAS.
+
+        Each leg_reentries item names leg_num and optional status, agent_index, resumed_after,
+        destructive_ruling and abandoned_evaluation_num. No arbitrary leg columns are accepted.
+        cleared_reopens removes active ruling/check markers only, retaining piece state and history.
+        """
         self.require_migrated(self.store)
         series = canon_ap(series_ap)
         _integer(expected_version, "expected_version", 1)
@@ -1388,6 +1405,23 @@ class RelayStore:
         reopen = [self._order_row({**item, "order_kind": "reopen"}, stamp) for item in reopen_orders]
         hand_up = [self._order_row({**item, "order_kind": "hand_up"}, stamp) for item in hand_up_orders]
         acceptance = self._acceptance_row(acceptance_recording, stamp) if acceptance_recording is not None else None
+        cleared = _strings(cleared_reopens, "cleared_reopens")
+        reentries = []
+        for item in leg_reentries:
+            if not isinstance(item, Mapping) or set(item) - {
+                "leg_num", "status", "agent_index", "resumed_after", "destructive_ruling",
+                "abandoned_evaluation_num"
+            }:
+                raise RelayInvalidRecord("leg re-entry contains invalid fields")
+            number = _integer(item.get("leg_num"), "leg_num", 1)
+            leg_values = _fields("relay_legs", {
+                "status": item.get("status", _UNSET), "agent_index": item.get("agent_index", _UNSET),
+                "resumed_after_json": item.get("resumed_after", _UNSET),
+                **self._destructive_fields(item.get("destructive_ruling", _UNSET))})
+            abandoned = item.get("abandoned_evaluation_num")
+            if abandoned is not None:
+                abandoned = _integer(abandoned, "abandoned_evaluation_num", 1)
+            reentries.append((number, leg_values, abandoned))
         if clear_audit_partial:
             values.update(audit_partial_role=None)
         if reopen_audit_partial_role is not None:
@@ -1430,6 +1464,10 @@ class RelayStore:
                 tx.execute("DELETE FROM relay_standing_lines WHERE series_ap = ?", (series,))
                 for line in lines:
                     _insert(tx, "relay_standing_lines", {"series_ap": series, **line})
+            for piece_id in cleared:
+                self._domain_row("relay_pieces", series, {"piece_id": piece_id})
+                _update(tx, "relay_pieces", {"series_ap": series, "piece_id": piece_id},
+                        {"reopened_ruling_ap": None, "reopened_check_ap": None}, version=True)
             for order in reopen:
                 piece = self._domain_row("relay_pieces", series, {"piece_id": order["piece_id"]})
                 _update(tx, "relay_pieces", {"series_ap": series, "piece_id": order["piece_id"]},
@@ -1447,6 +1485,16 @@ class RelayStore:
                 self._append_recording(tx, series, acceptance)
             if archive_unstarted_leg_num is not None:
                 self._archive_leg(tx, series, archive_unstarted_leg_num, "unstarted", stamp)
+            for number, leg_values, abandoned in reentries:
+                self._leg_row(series, number)
+                if leg_values:
+                    self._change(tx, "relay_legs", series, {"leg_num": number}, leg_values, stamp)
+                if abandoned is not None:
+                    keys = {"leg_num": number, "evaluation_num": abandoned}
+                    self._domain_row("relay_evaluations", series, keys)
+                    self._change(tx, "relay_evaluations", series, keys,
+                                 {"status": "abandoned", "abandoned": 1, "updated_at": stamp}, stamp,
+                                 version=False)
             if finish_piece_check_phase:
                 self._domain_row("relay_piece_check_phases", series)
                 phase = {"active": 0, "transitioned": 1, "updated_at": stamp}
@@ -1458,6 +1506,11 @@ class RelayStore:
                         "stop_landing_stop": phase_outcome.get("landing_stop"), "stop_note": phase_outcome.get("note")}))
                 _update(tx, "relay_piece_check_phases", {"series_ap": series}, phase, version=True)
                 tx.event("relay.piece_check_changed", at=stamp, program=current["program_ap"], subject=series)
+            elif clear_piece_check_phase:
+                self._domain_row("relay_piece_check_phases", series)
+                self._change(tx, "relay_piece_check_phases", series, {},
+                             {"active": 0, "stop_reason": None, "stop_detail": None,
+                              "stop_landing_stop": None, "stop_note": None, "updated_at": stamp}, stamp)
             self._change(tx, "relay_series", series, {}, values, stamp)
             return self._series_row(series)
 
