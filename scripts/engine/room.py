@@ -3065,7 +3065,7 @@ class Room:
     #   id=engine-room@Room.relay_status,
     #   slice_labels=opc-room-api,opc-engine,opc-relay-series,
     #   kind=ast,
-    #   comment=Project one migrated relay series with terminal and interim outcomes, UTC stop identity and live proc_witness ownership; RelayNotMigrated propagates to return-lane and bookkeeping callers.,
+    #   comment=Project migrated relay outcomes, cancel and ruling state, audit status, distinct evaluated and credited heads, UTC stop identity and live proc_witness ownership without legacy JSON fallback.,
     # ]
     @_query
     def relay_status(self, series_ap: str) -> dict:
@@ -3091,11 +3091,13 @@ class Room:
             current_boot_id=boot_id()) is True)
         data = {key: row[key] for key in (
             "program_ap", "state", "stop_reason", "worktree_path", "scratch_path", "branch", "base_sha", "head_sha",
-            "report_ap", "report_error", "started_at", "updated_at", "finished_at",
+            "report_ap", "report_error", "started_at", "updated_at", "finished_at", "cancel_requested", "ruling_ap",
+            "audit_status", "credited_head_sha",
             "owner_pid", "owner_start", "owner_boot_id", "version")}
         data.update(series=row["series_ap"], ended=ended,
                     stop_generation=ended if ended is not None else f"v{row['version']}",
-                    outcome=outcome, interim_return=interim, owner_alive=owner_alive)
+                    outcome=outcome, interim_return=interim, owner_alive=owner_alive,
+                    cancel_requested=bool(row["cancel_requested"]))
         return self._answer(data=data, coverage={"relay": "ok"})
 
     @_query
@@ -3122,11 +3124,12 @@ class Room:
     #   id=engine-room@Room.relay_roots,
     #   slice_labels=opc-room-api,opc-engine,opc-relay-series,
     #   kind=ast,
-    #   comment=Resolve session roots with one indexed join or at most two SELECTs using Python-owned-session decoding; nullable scratch is preserved and missing or ambiguous series return found false.,
+    #   comment=Require the relay migration gate before resolving session roots with an indexed join or one fallback whole-column session scan; nullable scratch and ambiguous or missing matches remain explicit.,
     # ]
     @_query
     def relay_roots(self, session_id: str) -> dict:
-        """One indexed current-session lookup, then only on a miss one whole-column owned-session scan."""
+        """Gate migration, then one indexed session lookup or one fallback whole-column owned-session scan."""
+        RelayStore.require_migrated(self.store)
         sid = str(session_id or "").strip()
         if not sid:
             raise ValueError("session_id must be a non-empty string")
@@ -3148,4 +3151,77 @@ class Room:
                     "worktree": row["worktree_path"], "scratch": row["scratch_path"]}
         else:
             data = {"found": False, "reason": "ambiguous" if matches else "not_found"}
+        return self._answer(data=data, coverage={"relay": "ok"})
+
+    @_query
+    def relay_pieces(self, series_ap: str) -> dict:
+        """All typed plan rows, including retired pieces, in one ordered query."""
+        RelayStore.require_migrated(self.store)
+        canonical = canon_ap(series_ap)
+        items = RelayStore.list_pieces(self.store, canonical)
+        return self._answer(data={"series": canonical, "count": len(items), "items": items},
+                            items=items, coverage={"relay": "ok"})
+
+    @_query
+    def relay_standing_lines(self, series_ap: str) -> dict:
+        """Standing policy lines in stored ordinal order."""
+        RelayStore.require_migrated(self.store)
+        canonical = canon_ap(series_ap)
+        items = RelayStore.list_standing_lines(self.store, canonical)
+        return self._answer(data={"series": canonical, "count": len(items), "items": items},
+                            items=items, coverage={"relay": "ok"})
+
+    @_query
+    def relay_handups(self, series_ap: str, *, leg_num: int | None = None) -> dict:
+        """Structured hand-ups and attached references, read in two batched queries."""
+        RelayStore.require_migrated(self.store)
+        canonical = canon_ap(series_ap)
+        items = RelayStore.list_handups(self.store, canonical, leg_num=leg_num)
+        return self._answer(data={"series": canonical, "count": len(items), "items": items},
+                            items=items, coverage={"relay": "ok"})
+
+    @_query
+    def relay_evaluations(self, series_ap: str, *, leg_num: int | None = None) -> dict:
+        """Compact typed evaluation metadata and immutable publication locators."""
+        RelayStore.require_migrated(self.store)
+        canonical = canon_ap(series_ap)
+        items = RelayStore.list_evaluations(self.store, canonical, leg_num=leg_num)
+        return self._answer(data={"series": canonical, "count": len(items), "items": items},
+                            items=items, coverage={"relay": "ok"})
+
+    @_query
+    def relay_piece_checks(self, series_ap: str, *, piece_id: str | None = None, leg_num: int | None = None) -> dict:
+        """Delegated phase and filtered checks, always two batched queries."""
+        RelayStore.require_migrated(self.store)
+        canonical = canon_ap(series_ap)
+        phase = RelayStore.get_piece_check_phase(self.store, canonical)
+        items = RelayStore.list_piece_checks(self.store, canonical, piece_id=piece_id, leg_num=leg_num)
+        return self._answer(data={"series": canonical, "phase": phase, "count": len(items), "items": items},
+                            items=items, coverage={"relay": "ok"})
+
+    @_query
+    def relay_test_runs(self, series_ap: str, *, leg_num: int | None = None, scope_kind: str | None = None,
+                        limit: int = 20) -> dict:
+        """Recent structured test runs, filtered by leg and scope in one query."""
+        RelayStore.require_migrated(self.store)
+        _limit(limit)
+        canonical = canon_ap(series_ap)
+        items = RelayStore.list_test_runs(self.store, canonical, leg_num=leg_num, scope_kind=scope_kind, limit=limit)
+        return self._answer(data={"series": canonical, "count": len(items), "items": items},
+                            items=items, coverage={"relay": "ok"})
+
+    # @beacon[
+    #   id=engine-room@Room.relay_snapshot,
+    #   slice_labels=opc-room-api,opc-engine,opc-relay-series,
+    #   kind=ast,
+    #   comment=Read the complete normalized relay graph through one consistent fixed-query snapshot with an optional 1-CTE lump chain; migration is mandatory and retired pieces remain visible.,
+    # ]
+    @_query
+    def relay_snapshot(self, series_ap: str, *, include_lumped: bool = False) -> dict:
+        """One authoritative typed domain graph; active-plan filtering belongs to the caller."""
+        RelayStore.require_migrated(self.store)
+        data = RelayStore.load_series_snapshot(self.store, series_ap, include_lumped=include_lumped)
+        if data["series"] is None:
+            return self._answer(coverage={"relay": "ok"},
+                                error=("not_found", f"relay series not found: {canon_ap(series_ap)}"))
         return self._answer(data=data, coverage={"relay": "ok"})
