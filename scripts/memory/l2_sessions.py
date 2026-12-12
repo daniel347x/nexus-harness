@@ -386,8 +386,8 @@ async def _ingest(args, cfg, wf, archive_paths=None):
         for path in map(Path, paths):
             stat = path.stat()
             signature = f"{stat.st_mtime_ns}:{stat.st_size}"
-            watermark = "l2_archive:" + str(path)
-            if not full and store.get_meta(db, watermark) == signature:
+            marked = store.get_source_watermark(db, "l2_archive", str(path))
+            if not full and marked is not None and marked.get("signature") == signature:
                 counts["archive_files_unchanged"] += 1
                 continue
             raw = path.read_bytes()
@@ -398,9 +398,9 @@ async def _ingest(args, cfg, wf, archive_paths=None):
                 match = SESSION.fullmatch(identity(row.get("name"))[0])
                 if match and not match[2]:
                     await scan(row, archived, match.group(), archive=path)
-            store.set_meta(db, watermark, signature)
+            store.set_source_watermark(db, "l2_archive", str(path), signature=signature)
     if level == 2:
-        store.set_meta(db, "l2_scan_at", now)
+        store.set_watermark(db, "l2_sessions", scan_ts=now)
     counts.update(source_bytes=source.bytes_read, daemon_calls=source.calls,
                   daemon_seconds=round(source.seconds, 3))
     db.commit()

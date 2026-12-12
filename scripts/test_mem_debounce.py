@@ -216,6 +216,9 @@ def test_legacy_schema_upgrade_and_legacy_vector_reuse(tmp_path, cfg, clock, cli
     old.executescript(store.SCHEMA.replace("v BLOB NOT NULL,\n  page_sha TEXT", "v BLOB NOT NULL"))
     for level in range(1, 7):
         old.execute(f"CREATE VIRTUAL TABLE fts_l{level} USING fts5(text,heading,title)")
+    old.execute("INSERT INTO index_manifest(id,schema_version,vector_encoding,vec_generation,"
+                "embed_mode,updated_ts) VALUES(1,3,'f16',0,'not built yet',0)")
+    old.execute("PRAGMA user_version=3")
     old.commit()
     old.close()
     migrated = store.open_index(path)
@@ -269,9 +272,9 @@ def test_ingest_advances_covered_observations_even_with_embedding_disabled(db, c
         db.execute("SELECT page_sha FROM docs").fetchone()[0])
     clock[0] += 15 * 60_000
     assert oc_mem.main(["ingest", "--levels", "3"]) == 0
-    receipt = json.loads(store.get_meta(db, "last_ingest"))
+    receipt = json.loads(store.get_manifest(db)["last_ingest_json"])
     assert receipt["embed"]["chunks"] == 0
     assert receipt["embed"]["documents"][0]["decision"] == "deferred until interval"
     clock[0] += 30 * 60_000
     assert oc_mem.main(["ingest", "--levels", "3"]) == 0
-    assert json.loads(store.get_meta(db, "last_ingest"))["embed"]["chunks"] == 1
+    assert json.loads(store.get_manifest(db)["last_ingest_json"])["embed"]["chunks"] == 1

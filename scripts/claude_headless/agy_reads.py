@@ -17,6 +17,7 @@ from typing import NamedTuple
 import uuid
 
 from oc_agy import socket_occupied  # at import: the Reader's processes read no module from disk (reader._NoDiskImport)
+import session_ids  # the one runtime-session codec
 
 from . import lexical
 from .catalog.rules import socket_core
@@ -47,7 +48,6 @@ _CARD1_WRITER_BYTES = 2 * _WRITER_BYTES
 READ_COUNTS = {'card_computes_on_read': 0}
 _reading = threading.local()
 HOLD_MS_MAX = 30_000  # a held `changes` (§5.8): the Reader front holds it at most this long
-_PREFIX = re.compile(r'[0-9a-f]{8,32}')
 _UUID_GROUPS = (8, 4, 4, 4, 12)
 NO_TYPED_TOOL_NAME = {'complete': False, 'reason': 'no typed tool name'}
 _ACCEPTANCE = "COALESCE(json_extract(body,'$.accepted_at'),0)"  # the pin's receipt key: row.get('accepted_at', 0)
@@ -203,12 +203,19 @@ def _dashed(flat):
 #   comment=an id prefix by primary-key range, at most two rows,
 # ]
 def resolve(conn, prefix):
-    """``resolve`` (§5.3): the one execution whose host UUID starts with ``prefix`` (8 to 32 lowercase hex, dashes
-    ignored), read by the ``agy_versions`` primary-key range ``[P, P_next)`` with P the prefix re-dashed to UUID form,
-    ``LIMIT 2``: ``{execution_id}``, else ``prefix_ambiguous`` or ``prefix_not_found``. Never an inventory walk."""
-    flat = prefix.replace('-', '') if isinstance(prefix, str) else None
-    if flat is None or not _PREFIX.fullmatch(flat):
-        raise ValueError('resolve takes a prefix of 8 to 32 lowercase hex digits (dashes ignored)')
+    """``resolve`` (§5.3): the one execution whose host UUID starts with ``prefix`` (8 to 32 hex, an optional
+    ``agy-`` prefix and dashes ignored, case-folded), read by the ``agy_versions`` primary-key range ``[P, P_next)``
+    with P the prefix re-dashed to UUID form, ``LIMIT 2``: ``{execution_id}``, else ``prefix_ambiguous`` or
+    ``prefix_not_found``. Never an inventory walk."""
+    flat = prefix if isinstance(prefix, str) else None
+    if flat is not None:
+        try:
+            flat = session_ids.parse_agy_prefix(flat)
+        except ValueError as error:
+            raise ValueError('resolve takes a prefix of 8 to 32 hex digits (an optional agy- prefix and dashes '
+                             'are ignored)') from error
+    if flat is None:
+        raise ValueError('resolve takes a prefix of 8 to 32 hex digits (dashes ignored)')
     low, following = _dashed(flat), int(flat, 16) + 1
     if following < 16 ** len(flat):
         high = _dashed(format(following, f'0{len(flat)}x'))

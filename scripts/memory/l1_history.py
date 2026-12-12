@@ -25,7 +25,7 @@ from oc_steer import ADDS_LABEL, LABEL_HEAD, LABEL_TAIL, SENDER_PATTERN
 from sqlite_errors import is_sqlite_locked
 from usage_db_turns import RECOVERY_RX
 from memory import chunking, edges, refs
-from memory.store import digest, get_meta, set_meta
+from memory.store import digest, get_manifest, get_watermark, set_watermark, update_manifest
 
 NY = ZoneInfo("America/New_York")
 FILTER_VERSION = "2"
@@ -226,27 +226,84 @@ def reply_document(session, turn, section, number, source, original=None):
             "page_sha": digest("\n\n".join(c["text"] for c in chunks)), "chunks": chunks, "edges": linked}
 
 
+def _metadata_segments(metadata: dict) -> list[dict]:
+    """A session_turns row's ``segments_json`` or a V4 body turn's ``segments``, as the segment list."""
+    value = metadata.get("segments")
+    if not isinstance(value, list):
+        try:
+            value = json.loads(metadata.get("segments_json") or "[]")
+        except (ValueError, TypeError):
+            value = []
+    return [segment for segment in value if isinstance(segment, dict)] if isinstance(value, list) else []
+
+
+def _persisted_authorship(turn: dict, metadata: dict) -> tuple[Verdict, list[dict]]:
+    """The stored ``author_kind`` and ``segments`` as one Verdict plus its pre-classified paragraph chunks."""
+    raw = str(turn.get("text") or "")
+    sections, prefix, paragraphs = [], None, []
+    for segment in _metadata_segments(metadata):
+        start, end = segment.get("start"), segment.get("end")
+        if type(start) is not int or type(end) is not int or not 0 <= start <= end <= len(raw):
+            continue
+        kind, piece = segment.get("kind"), raw[start:end]
+        if kind == "reply_prefix":
+            prefix = (piece, segment.get("item_key"))
+            continue
+        if kind == "reply_user":
+            label, item_key = prefix or ("", None)
+            sections.append(ReplySection(label, piece, segment.get("item_key") or item_key))
+            prefix = None
+            paragraphs.append({"text": piece, "class": "said", "retrievable": 1})
+            continue
+        if kind in ("said", "relayed", "pasted", "unsure"):
+            paragraphs.append({"text": piece, "class": kind, "retrievable": 1})
+    text = "\n\n".join(part["text"] for part in paragraphs if part["text"])
+    verdict = Verdict("relayed" if metadata.get("author_kind") == "relayed_dan" else "dan", "persisted", text,
+                      replies_to=sections[0].item_key if sections else None,
+                      reply_sections=tuple(sections))
+    return verdict, paragraphs
+
+
 # @beacon[
 #   id=opc-memory@make_doc,
 #   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Builds L1 words and L3 Reply companions at the turn timestamp with session creation as fallback; named sources stay distinct from mechanical adjacency.,
+#   comment=Builds L1 words and L3 Reply companions at the turn timestamp with session creation as fallback; a V4 row's persisted author_kind and offset segments are sliced as the authorship (never reclassified, never ahead of unknown_legacy), named sources stay distinct from mechanical adjacency.,
 # ]
-def make_doc(session: dict, turn: dict, previous: dict | None = None, *, lookup=None) -> dict | None:
+def make_doc(session: dict, turn: dict, previous: dict | None = None, *, lookup=None,
+             metadata: dict | None = None) -> dict | None:
     """Archive and live reads share authorship, source identity, context and companion construction."""
     previous = previous or {}
-    verdict = classify_turn(turn, previous.get("text", ""))
-    if verdict.kind == "drop":
-        return None
+    persisted = metadata if metadata and metadata.get("author_kind") not in (None, "unknown_legacy") else None
+    if persisted is None:
+        verdict = classify_turn(turn, previous.get("text", ""))
+        if verdict.kind == "drop":
+            return None
+        paragraphs = None
+    else:
+        if persisted["author_kind"] not in ("dan", "relayed_dan"):
+            return None
+        verdict, paragraphs = _persisted_authorship(turn, persisted)
     key = refs.history_ref(session["key"], turn.get("id") or "s" + str(turn["seq"]))
-    text, stamp_edges = edges.cut_stamps(verdict.text, key, 1)
     ts = int(turn.get("ts") or session.get("created_at") or 0)
     name = session.get("chosen_name") or session.get("title") or session.get("id")
     relation = "reply to the named message" if verdict.reply_sections else "the message before his"
     opening = f"Dan, {name}, {datetime.fromtimestamp(ts / 1000, NY):%Y-%m-%d %H:%M %Z} · {relation}:"
     cls = "relayed" if verdict.kind == "relayed" else None
-    paragraphs = chunking.paragraphs(text, classify=(lambda _: cls) if cls else paragraph_class,
-                                     default_class=cls or "said")
+    if paragraphs is None:
+        text, stamp_edges = edges.cut_stamps(verdict.text, key, 1)
+        paragraphs = chunking.paragraphs(text, classify=(lambda _: cls) if cls else paragraph_class,
+                                         default_class=cls or "said")
+    else:
+        # The persisted segments are the authorship; the stamp cut stays this module's one post-step.
+        stamp_edges, stamped = [], []
+        for part in paragraphs:
+            piece, found = edges.cut_stamps(part["text"], key, 1)
+            stamp_edges += found
+            if piece.strip():
+                stamped.append({**part, "text": piece})
+        paragraphs = stamped
+        text = "\n\n".join(part["text"] for part in paragraphs)
     targets, companions, contexts = [], [], []
     for number, section in enumerate(verdict.reply_sections, 1):
         source = reply_source(section.item_key, session["key"])
@@ -301,6 +358,12 @@ def excluded_source(session: dict) -> bool:
     return (source.get("labels") or {}).get("kind") in ("desk", "proxy", "claim-writer")
 
 
+# @beacon[
+#   id=opc-memory@history_rows,
+#   slice_labels=opc-memory,
+#   kind=ast,
+#   comment=History's Manager rows through one read-only pass and one connection: canonical lowercase s.role = 'manager' on the v3 archive (no live-spelling workaround), and when bodies are read, each archive_version >= 4 row also carries its persisted session_turns authorship keyed by seq, so the caller never reclassifies it.,
+# ]
 def history_rows(*, after: int = 0, archive_path=None, bodies: bool = True) -> list[dict]:
     """One read-only pass; close History before decompression, filtering or index writes."""
     if archive_path is None:
@@ -313,10 +376,14 @@ def history_rows(*, after: int = 0, archive_path=None, bodies: bool = True) -> l
             db = sqlite3.connect(f"file:{Path(archive_path).expanduser()}?mode=ro", uri=True, timeout=1)
             try:
                 db.row_factory = sqlite3.Row
-                rows = db.execute(f"""SELECT s.*{body_columns} FROM sessions s{join}
-                    WHERE lower(s.role)='manager' AND s.archived_at>? ORDER BY s.archived_at,s.key""",
-                                  (after,)).fetchall()
-                return [dict(row) for row in rows if not excluded_source(dict(row))]
+                rows = [dict(row) for row in db.execute(f"""SELECT s.*{body_columns} FROM sessions s{join}
+                    WHERE s.role='manager' AND s.archived_at>? ORDER BY s.archived_at,s.key""",
+                                                        (after,))]
+                if bodies:
+                    persisted = _session_turn_rows(db, rows)
+                    for row in rows:
+                        row["_session_turns"] = persisted.get(row["key"], {})
+                return [row for row in rows if not excluded_source(row)]
             finally:
                 db.close()
         except sqlite3.OperationalError as error:
@@ -324,6 +391,19 @@ def history_rows(*, after: int = 0, archive_path=None, bodies: bool = True) -> l
                 raise
             time.sleep(1)
     return []
+
+
+def _session_turn_rows(db, rows: list[dict]) -> dict:
+    """``{key: {seq: session_turn row}}`` for the v4 rows of one pass, from the same read-only connection."""
+    keys = [row["key"] for row in rows if int(row.get("archive_version") or 0) >= 4]
+    if not keys:
+        return {}
+    marks = ','.join('?' for _ in keys)
+    found: dict = {}
+    for turn in db.execute(f"SELECT key,seq,turn_id,role,ts,origin,author_kind,segments_json FROM session_turns "
+                           f"WHERE key IN ({marks}) ORDER BY key,seq", keys):
+        found.setdefault(turn["key"], {})[turn["seq"]] = dict(turn)
+    return found
 
 
 def decode_turns(row: dict) -> list[dict]:
@@ -340,10 +420,13 @@ def session_turns(row: dict) -> list[dict]:
 
 def documents(session: dict, turns: list[dict], *, lookup=None, since: int = 0):
     """Dan's turn documents in source order; `since` keeps only turns at or after that epoch-ms clock (the turn's
-    own, never the session's), while the preceding Manager turn still supplies its context."""
+    own, never the session's), while the preceding Manager turn still supplies its context. A v4 session's persisted
+    authorship (its ``_session_turns`` rows, else a body turn's own fields) is handed to make_doc, never reclassified."""
     local = {refs.history_ref(session["key"], t.get("id") or "s" + str(t["seq"])): t for t in turns}
     def source(ref):
         return local.get(ref) or (lookup(ref) if lookup else None)
+    persisted = session.get("_session_turns") or {}
+    v4 = int(session.get("archive_version") or 0) >= 4
     previous = None
     for turn in turns:
         if turn.get("role") == "assistant":
@@ -351,7 +434,10 @@ def documents(session: dict, turns: list[dict], *, lookup=None, since: int = 0):
         elif turn.get("role") == "user":
             if since and int(turn.get("ts") or 0) < since:
                 continue
-            doc = make_doc(session, turn, previous, lookup=source)
+            metadata = persisted.get(turn.get("seq")) if v4 else None
+            if metadata is None and v4 and turn.get("author_kind"):
+                metadata = turn
+            doc = make_doc(session, turn, previous, lookup=source, metadata=metadata)
             if doc:
                 yield doc
 
@@ -378,10 +464,12 @@ def ingest(args, cfg, *, sessions=None, archive_path=None, agy=None) -> dict:
     db = args.store
     now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     full = bool(getattr(args, "full", False))
-    after = 0 if full else int(get_meta(db, "l1_archived_at", 0))
-    filter_migrate = get_meta(db, "l1_filter_version") != FILTER_VERSION
-    migrate = filter_migrate or get_meta(db, "l1_reply_version") != REPLY_VERSION or bool(
-        json.loads(get_meta(db, "l1_reply_pending", "[]")))
+    state = get_watermark(db, "l1_history") or {}
+    manifest = get_manifest(db)
+    after = 0 if full else int(state.get("cursor_int") or 0)
+    filter_migrate = manifest.get("l1_filter_version") != FILTER_VERSION
+    migrate = filter_migrate or manifest.get("l1_reply_version") != REPLY_VERSION or bool(
+        json.loads(manifest.get("l1_reply_pending_json") or "[]"))
     sessions = history_rows(after=0 if migrate else after, archive_path=archive_path) if sessions is None else sessions
     lookup = HistoryLookup(archive_path)
     counts = {"sessions": 0, "user_turns": 0, "kept": 0, "changed": 0, "chunks": 0, "dropped": {},
@@ -397,9 +485,21 @@ def ingest(args, cfg, *, sessions=None, archive_path=None, agy=None) -> dict:
         expected = set()
         dropped_by_key = {}
         only_replies = migrate and not full and int(session.get("archived_at") or 0) <= after
+        persisted = session.get("_session_turns") or {}
+        v4 = int(session.get("archive_version") or 0) >= 4
         for turn in turns:
             if turn.get("role") == "user":
                 counts["user_turns"] += 1
+                metadata = persisted.get(turn.get("seq")) if v4 else None
+                if metadata is None and v4 and turn.get("author_kind"):
+                    metadata = turn
+                author_kind = (metadata or {}).get("author_kind")
+                if author_kind and author_kind != "unknown_legacy":
+                    if author_kind not in ("dan", "relayed_dan"):
+                        reasons["author:" + author_kind] += 1
+                        dropped_by_key[refs.history_ref(session["key"], turn.get("id") or "s" + str(turn["seq"]))] = (
+                            "author:" + author_kind)
+                    continue   # V4 authorship is persisted: never reclassify it
                 verdict = classify_turn(turn)
                 if verdict.kind == "drop":
                     reasons[verdict.reason] += 1
@@ -457,11 +557,9 @@ def ingest(args, cfg, *, sessions=None, archive_path=None, agy=None) -> dict:
             counts["live_companions"] += db.upsert_doc(companion, companion["chunks"], companion["edges"])
     edges.copy_of(db)
     counts["dropped"] = dict(reasons)
-    set_meta(db, "l1_archived_at", watermark)
-    set_meta(db, "l1_filter_version", FILTER_VERSION)
-    set_meta(db, "l1_reply_version", REPLY_VERSION)
-    set_meta(db, "l1_reply_pending", json.dumps(counts["migration"]["pending"]))
-    set_meta(db, "last_l1_ingest", json.dumps(counts))
+    set_watermark(db, "l1_history", cursor_int=watermark, last_counts_json=json.dumps(counts))
+    update_manifest(db, l1_filter_version=FILTER_VERSION, l1_reply_version=REPLY_VERSION,
+                    l1_reply_pending_json=json.dumps(counts["migration"]["pending"]))
     db.commit()
     return counts
 

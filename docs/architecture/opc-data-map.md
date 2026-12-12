@@ -28,6 +28,16 @@ The W4-C Boom cutover ([ap:0OECIY]) makes `prog_boom_*` the one standing-account
 (`scripts/engine/prog/boom.py`), read through read-only `Room.boom*` and `BoomBridge` and written only by `Boom`,
 and retires the per-program `entry.json`, `run.json` and `program.json`.
 
+**Single-source identity codecs and structured codes (H19).** Five zero-dependency stdlib codecs are the only
+parsers and formatters for every identity stored here — `anchor_ids.py` (AP handles), `session_ids.py` (runtime
+session ids), `manager_session_ids.py` (Manager-Session ids), `memory/ids.py` (Desk/Memory ids) and
+`engine/seats/address.py` (the eight logical addresses) — and each exports a JSON-serializable
+`grammar_descriptor()` for `H20`'s `GET /api/app/metadata`; their grammar and `AddressKind` forms are drawn in
+[addressing](opc-addressing.md). Every machine reason, error and problem they feed is one closed, non-English code
+(`reason_obj`, `problem_obj`, `END_REASONS`, `PROBLEM_CODES`, `ROOM_ERROR_CODES`, `HOLD_REFUSAL_CODES`,
+`POLICY_ERROR_CODES`, `RESOLVE_REASON_CODES`), never an English substring or a colon-packed string, and the C23
+static guards in `scripts/test_engine_guards.py` keep every migrated file delegating to those codecs.
+
 ## 1. Stores grouped by entity, with their writers
 
 Solid arrows write; dotted arrows are the main readers. "truth" marks the one store whose loss loses the fact; every
@@ -56,7 +66,7 @@ flowchart LR
         NAT[("native truth: ~/.claude/projects/*.jsonl ·<br/>opencode.db session_v2 / session_message / session_part ·<br/>~/.gemini/antigravity-cli brain/ + conversations/*.db")]
         HOSTDB[("host.sqlite3: sessions, cards, receipts, events ·<br/>agy_records, agy_cards, agy_versions, agy_event_order<br/>(truth for Claude/Neon host state)")]
         ROWS[("rows.sqlite3 (Claude display rows; derived)")]
-        HISTDB[("history/archive.sqlite3: sessions, bodies, facts, units<br/>(truth after a trim)")]
+        HISTDB[("history/archive.sqlite3 (v3/v4): sessions (lowercase role, H19 ids/ordinals,<br/>is_subagent/agent_id), bodies, session_turns (author_kind, segments_json), facts, units<br/>(truth after a trim)")]
         USE[("usage.sqlite: sessions, calls, turns, tool_calls<br/>(turns/tool_calls: Claude + OpenCode only)")]
         META[("engine.sqlite3 meta_sessions<br/>assignment_at + accepted qualifying_assignments<br/>(rebuildable index, all three runtimes)")]
         CLOSE[("engine.sqlite3 meta_session_closes<br/>(truth for per-generation close and release)")]
@@ -72,7 +82,7 @@ flowchart LR
         CARDS[("Library app-marks/program-cards/CORE.json<br/>(rebuildable Workflowy card cache only;<br/>zero local sections)")]
         PROGDB[("engine.sqlite3 prog_records + prog_meta (truth):<br/>6 lean kinds · CAS version · zero json_extract ·<br/>records_migrated_at cutover gate · seal_queue_meta")]
         BKDB[("engine.sqlite3 SCHEMA prog.bookkeeping (W4-D truth):<br/>prog_bookkeeping_meta (migrated_at gate, exit 75) ·<br/>prog_conductor_state · prog_conductor_items ·<br/>prog_operation_journals · prog_bookkeeping_reclaim")]
-        ND[("nexus-data Git programs/ (readable copy)")]
+        ND[("nexus-data Git programs/ & docks/ (readable copy)<br/>+ root & unit manifest.json (nexus-export-index/1, nexus-export-unit/1)")]
         ALLOC[("engine.sqlite3 alloc_program_policy + alloc_look_state<br/>truth for live policy and look closures; Allocator sole writer")]
         ROOM["Room.program: work_facts + clock_passes + allocator<br/>Room.allocator: SQLite union and exact provenance"]
         OPT[("optimizer/programs/CORE.json: wallclock-state/2<br/>cadence only; per-program flock and pass-session CAS")]
@@ -114,8 +124,8 @@ flowchart LR
     end
 
     subgraph MEM["Dan's memory"]
-        IDX[("~/.cache memory/index.sqlite3 (L1-L6 index; derived)")]
-        CLAIMS[("nexus-data memory/claims/*.md, horizon.md (truth)")]
+        IDX[("~/.cache memory/index.sqlite3 (v3 L1-L6 index; derived)")]
+        CLAIMS[("~/.local/state memory/claims.sqlite3 (truth: 9 tables, Group P)<br/>→ one-way S10 nexus-data memory/claims/*.md, horizon.md")]
     end
 
     subgraph SEAT["Seats and standing roles"]
@@ -198,6 +208,7 @@ flowchart LR
     SUMS -.->|"read-only Room.programs page and Room.changes feed"| APP
     RUL -.-> IDX
     HISTDB -.-> IDX
+    CLAIMS -.->|"changed_since"| IDX
 ```
 
 ### 1a. Marks, notes and views: one engine store, no JSON fallback (W5-A)
@@ -250,6 +261,16 @@ flowchart LR
 parent's program or stamped lane for helpers/subagents) with display names from `config/session_kinds.toml` and
 `config/standing_roles.toml` while pre-cutover rows stay unchanged.
 
+The row codes themselves have one owner: `config/stamp_rows.json`, declared as JSON (`schema_version` 1) and loaded
+only by `scripts/oc_stamp.py` through the standard library's `json`, with a stat-keyed cache and live reload;
+`oc_stamp.ROWS` is a read-only mapping over it. Every role-code projection reads that registry rather than a table of
+its own: `usage_db_sources.role` (the ledger seat role), `usage_db_lines.kind_of` (the work kind),
+`oc_telemetry._row_to_role`, `oc_allocator`'s solver seat kinds, and `rules.role_group`/`role_block` for posture's
+display groups and the allocator's seven blocks. The separation is strict (A5): `config/session_kinds.toml` keeps
+session kinds (`lifetime_class`, `accounting_owner`, `default_row`), `config/standing_roles.toml` keeps standing roles
+(`row`, duties), neither declares row codes, both validate their row references against `oc_stamp.ROWS`, and
+`oc_stamp` imports none of them — nor `engine`, nor `tomllib`.
+
 `Room` (`scripts/engine/room.py`, read-only verbs over `Store.reader()` plus explicit close/hold commands), `Meta`
 (`Meta._session_view` → `Room._session_data`, projecting `tenure`, `conductor_n`, `is_conductor`, and
 `kind='conductor'` from 6-column `meta_tenures` in registry order across Claude, OpenCode, and Neon while excluding
@@ -284,7 +305,7 @@ flowchart TD
     subgraph COPIES["Copies made later"]
         MS["engine.sqlite3 meta_sessions / meta_programs<br/>(Meta.step; rebuildable index, read-only toward seats_tenures)"]
         US["usage.sqlite sessions.program_root, socket"]
-        HS["history archive.sqlite3 sessions.program_core, units"]
+        HS["history archive.sqlite3 v3/v4:<br/>sessions (lowercase role, H19 native_uuid & manager_ordinal/sub_ordinal,<br/>is_subagent/agent_id), session_turns, units"]
     end
     REG --> MS
     OCMD --> MS
@@ -480,7 +501,7 @@ flowchart LR
 | Session closes | `engine.sqlite3` `meta_session_closes` (`meta.closes`) | one generation's admission, teardown, absence and release receipt; old generations remain visible | truth | `Close.admit` / `Close.step`; host `close_task` and natural exit write the `card/1` release evidence; read by `Room` through Meta only. By-hand `oc.sh seat close` / `oc_agy.close` ask the host directly and write no row |
 | Turns | `claude-headless/rows.sqlite3` `rows`, `row_keys`, … | one Claude display row | derived (rebuilt) | host projector |
 | Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
-| Turns | `history/archive.sqlite3` `sessions`, `bodies`, `facts`, `units` | one archived conversation | truth after a trim | `oc_history.write_session` |
+| Turns | `history/archive.sqlite3` `sessions`, `bodies`, `session_turns`, `facts`, `units` | one archived conversation, and one persisted turn authorship (`author_kind`, offset-addressed `segments_json` with no prose duplicated) | truth after a trim (v3/v4: closed lowercase `role`, H19 `native_uuid` + manager ordinals, subagent flags; `oc.sh history migrate` metadata-only v2→v3 and `oc.sh history backfill-turns`; an unmigrated v2 fails closed with `ArchiveMigrationRequired`) | `oc_history.write_session` |
 | Programs | Workflowy program root (`program_interface.sessions` ≤2-row human mirror, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record + a one-way mirror of the tenure authority | truth (authored) / mirror (W4-A) | `tenures.bind` + `oc_registry.sync_root_mirror` (mirror), `oc_launch`, Conductors, `oc_seal` |
 | Programs | `engine/engine.sqlite3` `meta_programs`, `meta_legs`, `meta_sessions`, `meta_cursors`, and `seats_tenures` as the one tenure authority | one program / socket leg / session / Conductor tenure | rebuildable projection (`seats_tenures` projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; `meta_programs` carries Migration #8's eight policy-cache columns and its `session.context` fingerprint; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step` (read-only toward `seats_tenures`), `Meta.seed_program_policy`, `Meta.upsert_program_policy` |
 | Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record | truth | `oc_launch`, `oc_registry`, Conductors, `oc_seal` |
@@ -499,6 +520,9 @@ flowchart LR
 | Booms | `view-summaries/v2/<uuid>/blobs/<run_id>.md`, `cut_path`, `gathering.md`/`gathering.json`, `threads.json`, `questions/<record_id>.json` | one immutable answer body / diff cut / rebuildable content or memo / permanent question record | content referenced by SQLite path + SHA-256; `questions/*.json` permanent history | `oc_view_run` (write+fsync before publish), `oc_view_cache` blob helpers; reclamation never removes question files |
 | Records | `engine.sqlite3` `meta_records`, `meta_retypes` | one anchor point's record kind / one retype | truth | `engine/meta/records.py` |
 | Records | `ManagerLibrary/workflowy/state/activity-YYYY-MM.jsonl`, `freeze-register.jsonl`; `ManagerLibrary/workflowy/*.json` | one daemon write / freeze event / archived subtree | truth | NEXUS daemon |
+| Record kinds | `config/record_kinds.toml` → `scripts/record_kinds.py` | one record kind's family, test, tags and L3 retrieval projection | config (single source) | `scripts/record_kinds.py` (read-only projection; no shadow dict) |
+| Dock vocabulary | `config/nexus_vocab.toml` → `scripts/nexus_vocab.py` | one NEXUS Dock base/postfix snapshot and its live `system.config.get` decoder | config (single source; live decode only on explicit fetch) | `scripts/nexus_vocab.py` (pure local classifier; zero per-node RPC) |
+| Memory vocab | `config/memory_vocab.toml` → `scripts/memory/vocab.py` | the seven document-key prefixes, the closed enums and the claim default days | config (single source, stat-cached frozen loader) | `scripts/memory/vocab.py` (`load_vocab`, `split_doc_key`, `format_doc_key`, `validate_enum`) |
 | Messages | `engine.sqlite3` `seats_items`, `seats_batches`, `seats_batch_replies`, `engine_once`, `sb_watches`, `sb_actions`, `sb_commitments`, `sb_unsettled_episodes` | one inbox item / batch / Manager-answer reply / once-only send / watch / action / commitment / idle-unsettled episode | truth (7- to 30-day retention; `seats_deliveries` and `sb_digest` are dropped at W2-C) | keeper, `oc_inbox_agent`, `oc_steer`, `batch.on_mail_returned` |
 | Messages | `inbox-agent/log.jsonl`; `asks/<mid>.json`; `doorbells/<sid>.json`; `desk-wakes/` + `~/.config/systemd/user/desk-wake-*` | one inbox event / ask / shell-wait claim / deferred wake | **retired at W2-C**: no live writer; a pre-cutover `log.jsonl` is read-only history | none (the Mail rows are truth) |
 | Messages | process memory of `oc_steer.py --queue` (**retired at W2-C**) | a held send is a `msg_messages` row (`when='idle'`) | truth is the Mail row | `Mail.send` / `MailWorker` |
@@ -510,16 +534,20 @@ flowchart LR
 | Accounts | `~/.config/opencode-companion/{claude-accounts,chatgpt-accounts,subscriptions}.json`, `state/claude-account.json` | account identities, credential references, the selected Claude account | truth | account commands |
 | Manager | `engine.sqlite3` `seats_tenures` (`scope=''`, `role='primary'`) | the acting Manager tenure — number, sub-ordinal and dock from the typed row | truth (W4-A absorbed the `.oc_config.json` `manager_session` pointer; `.oc_config.json` keeps only the Claude settings) | `tenures.bind`/`tenures.end`; read by `Room.holder("primary")` / `oc_common.primary_manager_session` |
 | Programs | `nexus-data/.git/nexus-export/{state.json,render/}` and `.git/nexus-export-locks/{run,writer}.lock` | the exporter's journal cursor and watched units / shared writer lock / render staging | truth (local, not in Git history) | `oc_export.Exporter`, `oc_export_git.Repo`, `oc_export_relocate` |
+| Programs | `nexus-data/manifest.json` (`nexus-export-index/1`) and `‹unit›/manifest.json` (`nexus-export-unit/1`) | one deterministic validated export unit / record / dock / artifact manifest (record kinds via H05 `record_kinds.is_known_record_kind`, Dock vocabulary via H16 `nexus_vocab`, AP identity via H19 `anchor_ids`) | truth for machine-read export identity and structure; committed atomically by `oc_export` + `oc_export_manifest` (`oc.sh export manifest-backfill` for a pre-manifest history); read O(1) by `oc_export`, `oc_desk.proxy_context` and `memory.l3_nexus` (fail-closed `ManifestMissingError`) | `oc_export`, `oc_export_manifest` |
 | Operations | `~/.local/state/opencode-companion/upgrade-watch/` | latest upgrade check, history, per-version reports | truth (operational) | `oc_upgrade_watch.check` (weekly timer) |
 | Backups | `~/.local/state/opencode-companion/backup/decisions/` (`active/`, `consumed/`, `receipts/`, `shrink-credits.json`) and `E:\WSL-Backup\receipts\{health,alarms,deletes}` | one backup delete/ignore/allowlist decision, shrink credit, health verdict, or domain alarm | truth (90-day retention on consumed/applied) | `backup.decisions`, `backup.engine`, `backup.health`, `backup.vault` |
 | Backups | `engine.sqlite3` `engine_restore_receipts` + `restore-marker.json` (Group N write-before-link) | one consumed or quarantined Group N restore marker receipt | truth (deterministic crash-stable quarantine) | `backup.vault.restore_in_place`, `engine.store.Store.open` |
 | Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / mode / sequence witness / counter | truth (W2-C: `commit_ruling`/`finish_run` also commit the ruling's `msg_messages` row in ONE `("desk","msg")` transaction; `desk_rulings.delivery_state` mirrors the Mail state; `desk_deliveries` is dropped) | `engine.desk` (`oc_desk`), `oc-desk-sweep` |
 | Desk (pre-D-4 archive) | `nexus-data/memory/archive/rulings-pre-db/` and `desk-modes-pre-db.yaml` | one pre-cutover ruling file / the old modes file | read-only history | none (archived at the D-4 cutover) |
 | Marks | `engine.sqlite3` `mark_*` (`mark_marks`, `mark_tag_defs`, `mark_notes`, `mark_note_parts`, `mark_views`, `mark_history`, `mark_meta`) | one star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session name, note or saved/recent view | truth (no age deletion: an explicit clear/delete only; every version stays in `mark_history`) | `engine.mark.MarkStore` (writes) and `Room` (reads); the retired `ManagerLibrary/app-marks/*.json`, `round-reads/` and `item-favorites/` are one-time import inputs of `oc.sh room mark import-legacy` |
-| Memory | `~/.cache/opencode-companion/memory/index.sqlite3`; `nexus-data/memory/claims/` | one indexed document, chunk, vector, edge / one claim | derived / truth | `oc.sh mem ingest`, claim writer |
+| Memory | `~/.local/state/opencode-companion/memory/claims.sqlite3` (9 tables, `0600`, Group `P`); `~/.cache/opencode-companion/memory/index.sqlite3` (v3); `nexus-data/memory/claims/*.md`, `horizon.md` | one claim / claim run / S10 render receipt; one indexed document, chunk, vector, edge; one strictly one-way rendered copy | truth (`claims.sqlite3`; no persisted topic header or per-quote metadata) / derived (`index.sqlite3`) / rendered copy (the Markdown) | `ClaimsStore` + `oc.sh mem claims`, `oc.sh mem ingest`, `gitwriter`'s S10 renderer |
 | Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` (with `seats_batch_replies` and `sb_unsettled_episodes` beside them) | one tenure (program Conductor or standing role) / duty / coverage / waited-on mark / Manager-answer reply / idle-unsettled episode | truth (every Seats message producer commits through the injected `seats.mail`, never a native Door send; `Seats.deliver` is deleted at W2-C) | `engine/seats/*`, `oc_managers.adopt_primary` |
 | Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
 | Decisions | `engine.sqlite3` `dk_decisions`, `dk_counters`, `dk_handover_watermarks` | one decision / counter / handover watermark | truth | `engine.dk.Docket`, `oc_desk`, `oc_inbox_agent`, `oc_room`, `Keeper` |
+
+Both vocabularies are distinct from W7's `scripts/nexus_adapter.py`, which decodes snapshot and export JSON; neither
+row routes through it.
 
 ## 5. What the slices select
 
@@ -546,6 +574,12 @@ flowchart LR
   `oc_ask.ask`, `Switchboard._wake`, `Watches.step`, `ProgramCards.scheduled_wait`, `oc_strands.sweep`,
   `Allocator.set_policy_and_notify`, `oc_optimizer.ring_conductor`, `oc_archive_schedule.deliver_notice` and
   `ConductorNotices`.
+- **H19 single-source codecs and structured codes:** `anchor_ids.parse_handle` and `ap_core`,
+  `session_ids.parse_session_id` and `prefix_claude_host_uuid`, `manager_session_ids.parse_manager_session`,
+  `memory/ids.parse_id`, `format_id` and `format_run_id`, `engine.seats.address.parse_address` and
+  `format_address` (`opc-addressing`); `session_card.reason_obj` and `phase_reason_codes`,
+  `meta.views.END_REASONS`, `PROBLEM_CODES` and `problem_obj`, `room.ROOM_ERROR_CODES`, `HOLD_REFUSAL_CODES` and
+  `POLICY_ERROR_CODES`, and `seats.address.RESOLVE_REASON_CODES` (`opc-engine`, `opc-session-lifecycle`).
 - **`opc-decisions` (W3-A Decisions):** `engine.dk.Docket` (`open`/`answer`/`applied`/`effective`/`instruction_valid`/
   `close`/`close_for_seal`/`step`/`backfill_cohort`), `Room.decisions`/`decision`/`cards`/`program`, `oc_room`
   (`decisions`/`decision`/`cards`/`decide`), `Desk.create_run`/`commit_ruling`/`record_fate`, `oc_inbox_agent.admit`/
@@ -592,3 +626,4 @@ flowchart LR
         RS --> VW
     end
 ```
+

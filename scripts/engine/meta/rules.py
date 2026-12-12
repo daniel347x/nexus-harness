@@ -18,7 +18,7 @@ The authority table (§4), and the function that decides each row:
 | a session's Conductor number | its own tenure, its stamp's ``conductor_n``/``registry_n``, its stamped Conductor's tenure | ``conductor_number`` |
 | a session's program | the ownership ladder: registry binding, launch stamp, parent link | ``RunningOwners`` |
 | who started it | the send stamp's sender, then the parent link | ``started_by`` |
-| its role | the launch stamp's codebook row (else the taxonomy's read row), one map to each display (posture's groups, the allocator's blocks); unstamped history: one derived reading of the ledger's typed role or agent | ``role_reading``, ``ROLE_GROUPS``, ``ROLE_BLOCKS`` |
+| its role | the launch stamp's codebook row (else the taxonomy's read row), one map to each display (posture's groups through ``oc_stamp.display_group``, the allocator's blocks through ``oc_stamp.allocator_block``); unstamped history: one derived reading of the ledger's typed role or agent | ``role_reading``, ``role_group``, ``role_block`` |
 | its place | the Manager test (``oc_running.is_manager_session``, kept), standing tenures, fork, forklift and boom stamps | ``place`` |
 | its socket, line and leg | the launch stamp's socket; the line its start stamped, then each follow-up's send stamp (M2) | ``session_socket``, ``vocab.line_of``, ``vocab.sent_line`` |
 | a leg's status | the socket's newest marker heading through ``oc_landing.read_landing`` | ``leg_status`` |
@@ -35,11 +35,11 @@ stays re-exported for the Claude host, which imports the name, and ``oc_running`
 (``brief``, ``metadata``, ``program_handle`` …) to their callers. M1a Leg 2 replaced the moved ``newest_live_row`` by
 ``conductor_now`` (R9): Meta's answer, ``acting_conductor`` and ``current_conductor`` all decide through it.
 
-Imports: the standard library, ``oc_binding`` and ``session_card`` (both stdlib only, import-free) at the top;
-``oc_common`` and ``oc_running`` only inside the two functions that read through them, so the old modules can re-export
-from here without an import cycle; PyYAML only inside ``pause_record``; ``program_cards``' stamp parser only inside
-``_quick_updated`` (quick_state's ``updated`` read as the card writer reads it, never a copy). Nothing here writes,
-sends, starts or stops anything (spec §9).
+Imports: the standard library, ``oc_binding``, ``session_card`` and ``session_ids`` (all stdlib only, import-free) at
+the top; ``oc_common`` and ``oc_running`` only inside the two functions that read through them, so the old modules can
+re-export from here without an import cycle; PyYAML only inside ``pause_record``; ``program_cards``' stamp parser only
+inside ``_quick_updated`` (quick_state's ``updated`` read as the card writer reads it, never a copy). Nothing here
+writes, sends, starts or stops anything (spec §9).
 """
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ from typing import Mapping
 
 from oc_binding import row_binding, row_session_id
 import session_card
+import session_ids
 import session_kinds
 from session_kinds import has_trait
 from .views import UNKNOWN, format_coverage, is_silent
@@ -66,9 +67,9 @@ BOOM_ROWS = frozenset(("MGR_TOOL.boom", "MGR_TOOL.finder"))
 BOOM_LAUNCHERS = ("oc_view.", "oc_view_find.")
 
 
-def is_manager_agent(agent, kind=None) -> bool:
+def is_manager_agent(agent, kind=None, *, catalog=None) -> bool:
     """The shared Manager identity predicate: the primary agents or a registered Manager kind."""
-    return agent in MANAGER_AGENTS or has_trait(kind, "is_manager")
+    return agent in MANAGER_AGENTS or has_trait(kind, "is_manager", catalog=catalog)
 
 
 def brief(value, width=90):
@@ -131,10 +132,10 @@ def session_socket(session, first_prompt=None) -> tuple[str | None, bool]:
 #   kind=ast,
 #   comment=The shared typed Conductor check uses registry traits and excludes all fork traits or Conductor fork sources; preserve explicit registry binding and Neon's standing_role or role branch while rejecting registered non-Conductor kinds on Claude and OpenCode. Never parses titles.,
 # ]
-def is_conductor_session(session: dict, numbers=None) -> bool:
+def is_conductor_session(session: dict, numbers=None, *, catalog=None) -> bool:
     """Whether ``session`` (OpenCode session, Claude host record or Antigravity card) is a Conductor, from typed facts
     alone. Antigravity Conductors keep ``role: worker`` and carry ``standing_role: conductor`` (never keyed on
-    ``kind``)."""
+    ``kind``). ``catalog``: a caller's hoisted session-kind catalog (a per-member loop then pays no stat)."""
     if not isinstance(session, dict):
         return False
     sid = session.get("id") or session.get("execution_id")
@@ -142,7 +143,7 @@ def is_conductor_session(session: dict, numbers=None) -> bool:
     labels = session.get("labels") if isinstance(session.get("labels"), dict) else {}
     kind = md.get("kind") or labels.get("kind")
     fork_source = md.get("fork_source") or labels.get("fork_source")
-    if fork_source == "conductor" or has_trait(kind, "is_fork"):
+    if fork_source == "conductor" or has_trait(kind, "is_fork", catalog=catalog):
         return False
     if numbers and sid in numbers:
         return True
@@ -150,9 +151,9 @@ def is_conductor_session(session: dict, numbers=None) -> bool:
     if backend == "antigravity":
         standing_role = md.get("standing_role") or labels.get("standing_role")
         return standing_role == "conductor" or session.get("role") == "conductor"
-    if kind and not has_trait(kind, "is_conductor"):
+    if kind and not has_trait(kind, "is_conductor", catalog=catalog):
         return False
-    if has_trait(kind, "is_conductor") or session.get("role") == "conductor":
+    if has_trait(kind, "is_conductor", catalog=catalog) or session.get("role") == "conductor":
         return True
     return not session.get("parentID") and session.get("agent") == "conductor"
 
@@ -218,7 +219,7 @@ def _parse_iso_epoch(value) -> float | None:
 #   kind=ast,
 #   comment=Read a fork's own birth boundary from typed lineage registered is_fork traits or historical fork flags; warm bases remain excluded and missing timestamps stay unknown. No title or live source history is consulted.,
 # ]
-def fork_boundary_epoch(source) -> float | None:
+def fork_boundary_epoch(source, *, catalog=None) -> float | None:
     """Epoch seconds at which a forked session's own history begins, from typed fork metadata alone; else None."""
     if not isinstance(source, dict):
         return None
@@ -228,7 +229,7 @@ def fork_boundary_epoch(source) -> float | None:
         return None
     is_fork = (bool(fork_origin(source)) or md.get("kind") == "fork" or labels.get("kind") == "fork"
                or source.get("kind") == "fork" or md.get("fork") is True or labels.get("fork") is True
-               or any(has_trait(holder.get("kind"), "is_fork") for holder in (md, labels, source)))
+               or any(has_trait(holder.get("kind"), "is_fork", catalog=catalog) for holder in (md, labels, source)))
     if not is_fork:
         return None
     launched = source.get("first_launched_at")
@@ -280,13 +281,14 @@ class Owner:
 #   comment=Resolve ownership from registry bindings typed launch and parent facts including registered Manager kinds and historical unstamped Manager agents; preserve fork-source attribution and explicit disagreement problems. Titles supply display labels only and never ownership.,
 # ]
 class RunningOwners:
-    def __init__(self, sessions, roots=None):
+    def __init__(self, sessions, roots=None, *, catalog=None):
+        self.catalog = session_kinds.catalog() if catalog is None else catalog
         self.by_id = {s["id"]: s for s in sessions if isinstance(s, dict) and s.get("id")}
         self.aliases = {handle: facts.get("canonical", handle) for handle, facts in (roots or {}).items()}
         self.roots = {self.aliases[handle]: facts for handle, facts in (roots or {}).items()}
         self.program_names = {}
         for s in self.by_id.values():
-            if not is_conductor_session(s):
+            if not is_conductor_session(s, catalog=self.catalog):
                 continue
             handle = program_handle(metadata(s).get("program"))
             if handle:
@@ -354,8 +356,10 @@ class RunningOwners:
             elif not identities:
                 # Native Manager sessions are keyed by their SID via agent/role alone (never title words).
                 # Not a second Manager test: this keys display ownership; place reads is_manager (the one test).
-                if not md.get("quick") and (not md.get("kind") or has_trait(md.get("kind"), "is_manager")) and (
-                        is_manager_agent(s.get("agent"), md.get("kind")) or s.get("role") == "Manager"):
+                if not md.get("quick") and (not md.get("kind") or has_trait(md.get("kind"), "is_manager",
+                                                                            catalog=self.catalog)) and (
+                        is_manager_agent(s.get("agent"), md.get("kind"), catalog=self.catalog)
+                        or s.get("role") == "Manager"):
                     result = Owner("manager", sid, "parent")
                 elif md.get("quick") and isinstance(md.get("forked_from"), str):
                     source = self.owner(md["forked_from"], (*path, sid))
@@ -637,10 +641,11 @@ def card_session(card: dict) -> dict:
 # ------------------------------------------------------------------------------ the current-Conductor rule (§4, R9)
 
 def backend_of(session: str | None) -> str:
-    """The backend a session id names: ``cc-…`` is Claude Code, ``agy-…`` Antigravity (the host's native seats, Neon
-    Piece 1), every other id OpenCode."""
-    text = str(session or "")
-    return "claude" if text.startswith("cc-") else "antigravity" if text.startswith("agy-") else "opencode"
+    """The backend a session id names, decided solely by the shared runtime-id codec: ``cc-<uuid>`` is Claude Code,
+    ``agy-<uuid>`` Antigravity (the host's native seats, Neon Piece 1) and ``ses_<token>`` OpenCode, with the short
+    OpenCode tokens the seats fixtures use admitted at ``min_opencode_len=1``. A malformed ``cc-``/``agy-`` string or
+    a bare UUID raises ``ValueError``: there is no prefix or catch-all default."""
+    return session_ids.parse_session_id(session, min_opencode_len=1).backend
 
 
 # @beacon[
@@ -941,57 +946,24 @@ def stamp_who(stamp) -> dict:
 
 # ------------------------------------------------------------------------------ the other duplicated questions (§5)
 
-# A codebook row's family (oc_stamp ROWS, the text before the first dot) → its display group: posture's five groups
-# (oc_posture.role_group reads it over role_reading's row); the allocator's blocks are ROLE_BLOCKS, below.
-ROLE_GROUPS: dict[str, str] = {
-    "CONDUCTOR": "conductor", "MANAGER": "manager",
-    "PROMPT_AUTHOR": "authors", "PREPASS": "authors", "SPEC_AUTHOR": "authors",
-    "AUDIT_IMPL": "auditors", "AUDIT_REMED": "auditors", "AUDIT_SPEC": "auditors", "AUDIT_WAVE": "auditors",
-    "AUDIT_CONSOL": "auditors", "AUDIT_OTHER": "auditors",
-    "IMPL": "doing",
-}
-
-
 def role_group(row) -> str:
     """The display group of one codebook row (``IMPL.primary`` → ``doing``); a row no family names → ``other``.
-    An ``AUDIT…`` family the table does not list yet is still an auditor (posture's prefix rule)."""
-    code = str(row or "").strip().upper()
-    if not code:
-        return "other"
-    family = code.split(".", 1)[0]
-    if family in ROLE_GROUPS:
-        return ROLE_GROUPS[family]
-    return "auditors" if family.startswith("AUDIT") else "other"
+    oc_stamp's live registry projection keeps the family rule and still calls any ``AUDIT…`` family an auditor."""
+    import oc_stamp
+    return oc_stamp.display_group(row)
 
 
-# The allocator's seven blocks (allocator_telemetry's rates, speed and costs), keyed by row beside ROLE_GROUPS: a full
-# code first, then its family; an audit row by its position (an adjudicator or a verdict writer decides, every other
-# audit finds). A row no key names has no block (``unknown``): Managers, the Manager's tools, forklifts, experiment
-# subjects, housekeeping and parked bases.
+# The allocator's seven blocks (allocator_telemetry's rates, speed and costs), in the solver's order. Each row's block
+# comes from oc_stamp's live registry (allocator_block): a full code first, then its family; an audit row by its
+# position (an adjudicator or a verdict writer decides, every other audit finds); a row no family names is unknown.
 BLOCKS = ("implementers", "authors", "findings", "deciding", "conductor", "support", "helpers")
-ROLE_BLOCKS: dict[str, str] = {
-    "IMPL": "implementers", "PROSE": "implementers", "RESEARCH": "implementers",
-    "SPEC_AUTHOR": "authors", "PROMPT_AUTHOR": "authors", "READER.planner": "authors",
-    "CONDUCTOR": "conductor",
-    "CONSOLIDATOR": "support", "READER.navigator": "support", "RECON_FALLBACK": "support", "SURVEY": "support",
-    "ANALYST": "support", "PREPASS": "support",
-    "HELPER": "helpers", "MEASURE_HELPER": "helpers",
-}
-DECIDING_POSITIONS = ("adjudicator", "verdict_writer")
 
 
 def role_block(row) -> str:
-    """The allocator's block of one codebook row (``ROLE_BLOCKS``): ``IMPL.repair`` → ``implementers``,
-    ``AUDIT_SPEC.adjudicator`` → ``deciding``; no row, ``unknown`` or a row no key names → ``unknown``."""
-    code = str(row or "").strip()
-    if not code or code == "unknown":
-        return "unknown"
-    if code in ROLE_BLOCKS:
-        return ROLE_BLOCKS[code]
-    family, _, position = code.partition(".")
-    if family.upper().startswith("AUDIT"):
-        return "deciding" if position.lower() in DECIDING_POSITIONS else "findings"
-    return ROLE_BLOCKS.get(family.upper(), "unknown")
+    """The allocator's block of one codebook row (``oc_stamp.allocator_block``): ``IMPL.repair`` → ``implementers``,
+    ``AUDIT_SPEC.adjudicator`` → ``deciding``; no row, ``unknown`` or a row no family names → ``unknown``."""
+    import oc_stamp
+    return oc_stamp.allocator_block(row)
 
 
 # ------------------------------------------------------------------------------ a session's role (§4 "its role")
@@ -1063,7 +1035,7 @@ def word_row(word) -> str | None:
 #   id=engine-meta@role_reading,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A session's role as a codebook row (§4 its role; ruling 72T3YU item 3): its own row (the launch stamp's, else the taxonomy's read row: session_rows.row_code) as given; with none, the ledger's typed seat_role through word_row, else AGENT_ROWS for conductor/manager agents; never parses titles; what still has none reads unknown. → (row, derived); the display tables (ROLE_GROUPS, ROLE_BLOCKS) read the row.,
+#   comment=A session's role as a codebook row (§4 its role; ruling 72T3YU item 3): its own row (the launch stamp's, else the taxonomy's read row: session_rows.row_code) as given; with none, the ledger's typed seat_role through word_row, else AGENT_ROWS for conductor/manager agents; never parses titles; what still has none reads unknown. → (row, derived); its display group and allocator block read the row through oc_stamp.display_group / allocator_block.,
 # ]
 def role_reading(row=None, seat_role=None, *, title=None, agent=None) -> tuple[str, bool]:
     """A session's role as a codebook row (§4 "its role"): its own row (the launch stamp's, else the taxonomy's read
@@ -2450,7 +2422,7 @@ PLACES = ("PROGRAM", "MANAGER", "SUB_SESSION", "FORK", "FORKLIFT", "QUICK_JOB", 
           "UNPLACED")
 
 
-def place(session: dict, owner: Owner, holds: str | None = None) -> str:
+def place(session: dict, owner: Owner, holds: str | None = None, *, catalog=None) -> str:
     """Where a session sits (§3 ``place``): a standing tenure first (INBOX · ALLOCATOR, from ``seats.holder()``), a
     genuine Manager, a warm base, a program's member, a Manager's fork, forklift or sub-session, its quick job, else
     UNPLACED. Pure over the session, its owner (the ladder's) and the role it holds."""
@@ -2464,7 +2436,8 @@ def place(session: dict, owner: Owner, holds: str | None = None) -> str:
     if owner.kind == "program":
         return "PROGRAM"
     if owner.kind in ("manager", "manager-label"):
-        if md.get("kind") == "fork" or has_trait(md.get("kind"), "is_fork") or md.get("fork") or md.get("forked_from"):
+        if (md.get("kind") == "fork" or has_trait(md.get("kind"), "is_fork", catalog=catalog)
+                or md.get("fork") or md.get("forked_from")):
             return "FORKLIFT" if md.get("quick") else "FORK"
         if session.get("parentID"):
             return "SUB_SESSION"

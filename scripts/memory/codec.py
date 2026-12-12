@@ -25,8 +25,8 @@ def valid_sizes(dimensions):
 
 
 def index_sizes(db, dimensions):
-    from memory.store import get_meta
-    return (valid_sizes(dimensions) if get_meta(db, "vector_encoding") == ENCODING
+    from memory.store import get_manifest
+    return (valid_sizes(dimensions) if get_manifest(db)["vector_encoding"] == ENCODING
             else (dimensions * 2, dimensions * 2))
 
 
@@ -164,6 +164,6 @@ def pack(blob, dimensions):
 
 
 def for_index(db, vector):
-    from memory.store import get_meta
-    return (encode(vector) if get_meta(db, "vector_encoding") == ENCODING
+    from memory.store import get_manifest
+    return (encode(vector) if get_manifest(db)["vector_encoding"] == ENCODING
             else vector.astype("<f2").tobytes())

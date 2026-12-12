@@ -27,7 +27,9 @@ def add(db, key, text, *, level=1, age=0, cls=None, state=None, meta=None, **ext
     doc = {"key": key, "level": level, "author": {1: "dan", 2: "manager", 3: "program-agent",
            4: "claim-writer", 5: "desk", 6: "human-curated"}[level],
            "kind": {1: "turn", 2: "anchor-point", 3: "result", 4: "claim", 5: "ruling", 6: "dock-page"}[level],
-           "event_ts": NOW - int(age * 86400000), "state": state, "meta_json": meta or {}, **extra}
+           "event_ts": NOW - int(age * 86400000), "meta_json": meta or {},
+           **({"adjudication_state": state} if level in (4, 5)
+              else {"export_state": state} if level in (3, 6) else {}), **extra}
     db.upsert_doc(doc, [{"text": text, "class": cls}])
     return db.chunk_by_ref(key + "¶0")
 
@@ -91,7 +93,8 @@ def test_climb_and_carried_into_and_labelled_json(db, monkeypatch):
             assert hit["label"].startswith("L") and hit["ref"] and hit["date"] and "age_days" in hit
             assert set(hit) == set(("ref level label class author kind doc seq date event_ts age_days session "
                 "program ap title path text heading answering ranks score time_weight verified quotes_verified "
-                "effective_level state stale copies climbs_to carried_into").split())
+                "effective_level export_state adjudication_state state stale copies climbs_to "
+                "carried_into").split())
     text = search.render_text(answer)
     assert "[L1·said]" in text and "EST" in text and "ref h:original#turn¶0" in text
     assert "newer than CLM-20261201-001 on this" in text
@@ -196,7 +199,8 @@ def test_vectors_fail_open_without_provider_details(db, monkeypatch):
 def test_claim_quote_row_climbs_in_two_steps_and_relay_needs_original(db):
     original = add(db, "h:original#turn", "These original words settle the shadow question.")
     claim = {"key": "claim:CLM-20261202-001", "level": 4, "author": "claim-writer", "kind": "claim",
-             "state": "active", "event_ts": NOW, "meta_json": {"kind": "rule", "scope": "standing"}}
+             "adjudication_state": "active", "event_ts": NOW,
+             "meta_json": {"kind": "rule", "scope": "standing"}}
     db.upsert_doc(claim, [{"text": "The shadow question is settled.", "class": "claim"},
                          {"text": original["text"], "class": "claim"}],
                   [{"src": claim["key"] + "¶1", "rel": "quotes", "dst": original["ref"], "how": "verified"}])
@@ -362,19 +366,18 @@ def test_status_text_is_concise_and_omits_raw_watermark_and_run_dumps(db, tmp_pa
     cfg = {**CFG, "state_dir": str(state),
            "retention_days": {"1": None, "2": 730, "3": 180, "4": None, "5": 730, "6": None}}
     add(db, "h:dan#t1", "Dan's concise status fixture words.")
-    store.set_meta(db, "app_note:deadbeef", "x" * 5000)
-    store.set_meta(db, "l1_archived_at", str(NOW))
-    store.set_meta(db, "l3_history_archived_at", str(NOW))
-    store.set_meta(db, "l2_scan_at", str(NOW))
-    store.set_meta(db, "l3_commit", "c56e578f3f22953d35c17c47c0aff6d01bd10d48")
-    store.set_meta(db, "embed_mode", "contextual")
+    store.set_source_watermark(db, "app_notes", "app_note:deadbeef", signature="x" * 5000)
+    store.set_watermark(db, "l1_history", cursor_int=NOW)
+    store.set_watermark(db, "l3_history", cursor_int=NOW)
+    store.set_watermark(db, "l2_sessions", scan_ts=NOW)
+    store.set_watermark(db, "l3_nexus", cursor_text="c56e578f3f22953d35c17c47c0aff6d01bd10d48")
     run_record = {
         "at": NOW, "command": "ingest", "exit_code": 0, "seconds": 12.34,
         "levels": {"1": {"changed": 3, "deleted": 0, "dropped": {"noise": 999}},
                    "3": {"documents": 5, "stream_documents": 1, "deleted": 2, "history": {"changed": 4, "deleted": 0}}},
         "embed": {"chunks": 20, "failed_requests": 1}, "dollars": 0.015,
     }
-    store.set_meta(db, "last_ingest", json.dumps(run_record))
+    store.update_manifest(db, embed_mode="contextual", last_ingest_json=json.dumps(run_record))
     (state / "ingest.log").write_text(json.dumps(run_record) + "\n", encoding="utf-8")
     fake_timers = {"units": {
         "oc-mem-ingest.service": {"installed": True, "enabled": "static", "active": "inactive", "matches": True, "need_daemon_reload": "no"},
@@ -395,7 +398,8 @@ def test_status_text_is_concise_and_omits_raw_watermark_and_run_dumps(db, tmp_pa
     assert len(out) < 2000
     assert oc_mem.cmd_status(SimpleNamespace(store=db, json=True), cfg) == 0
     wire = json.loads(capsys.readouterr().out)
-    assert wire["watermarks"]["app_note:deadbeef"] == "x" * 5000
+    assert wire["watermarks"]["l3_nexus"]["cursor_text"] == "c56e578f3f22953d35c17c47c0aff6d01bd10d48"
+    assert wire["manifest"]["embed_mode"] == "contextual"
     assert len(wire["last_runs"]) == 1
 
 

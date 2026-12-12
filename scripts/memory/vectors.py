@@ -21,7 +21,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from memory import codec, embed
 from memory.spaces import HOSTED, configured_space
-from memory.store import get_meta
+from memory.store import get_manifest
+
+
+def _embed_mode(db) -> str:
+    """The recorded probe mode; an index that has not been probed still means contextual."""
+    mode = get_manifest(db)["embed_mode"]
+    return "contextual" if mode in (None, "", "not built yet") else mode
 
 
 def cache_paths(cfg, level):
@@ -47,7 +53,7 @@ def load_matrix(paths, generation, identity, *, space=HOSTED, encoding=codec.ENC
     matrix_path, ids_path, generation_path = paths
     try:
         metadata = json.loads(generation_path.read_text(encoding="utf-8"))
-        if (metadata["generation"] != generation or metadata["index"] != identity
+        if (int(metadata["generation"]) != int(generation) or metadata["index"] != identity
                 or metadata.get("space") != space.name or metadata.get("model") != space.model
                 or metadata.get("dimensions") != space.dimensions
                 or metadata.get("encoding", "float16") != encoding):
@@ -80,7 +86,7 @@ def build_matrix(db, paths, generation, identity, level, *, space=HOSTED):
     np = embed.numpy_module()
     matrix_path, ids_path, generation_path = paths
     matrix_path.parent.mkdir(parents=True, exist_ok=True)
-    encoding = get_meta(db, "vector_encoding", "float16")
+    encoding = get_manifest(db)["vector_encoding"] or "float16"
     packed = encoding == codec.ENCODING
     sql = """SELECT v.chunk_id,v.v FROM vec v JOIN chunks c USING(chunk_id)
         WHERE c.level=? AND c.retrievable=1 AND v.space=? AND v.model=? ORDER BY v.chunk_id"""
@@ -122,10 +128,10 @@ def build_matrix(db, paths, generation, identity, level, *, space=HOSTED):
 
 def level_matrix(db, level, cfg):
     space = configured_space(cfg)
-    generation = get_meta(db, "vec_generation", "0")
+    generation = get_manifest(db)["vec_generation"]
     identity = database_identity(db)
     paths = cache_paths(cfg, level)
-    encoding = get_meta(db, "vector_encoding", "float16")
+    encoding = get_manifest(db)["vector_encoding"] or "float16"
     result = load_matrix(paths, generation, identity, space=space, encoding=encoding)
     if result is None:
         build_matrix(db, paths, generation, identity, level, space=space)
@@ -144,15 +150,15 @@ def level_matrix(db, level, cfg):
 def maintain(db, cfg, *, rebuild=False, retire=None):
     """Explicit matrix rebuild and legacy retirement with the index's reclaim mode."""
     space = configured_space(cfg)
-    result = {"mode": get_meta(db, "embed_mode", "contextual")}
+    result = {"mode": _embed_mode(db)}
     if rebuild:
-        generation, identity = get_meta(db, "vec_generation", "0"), database_identity(db)
+        generation, identity = get_manifest(db)["vec_generation"], database_identity(db)
         levels = {}
         for level in range(1, 7):
             paths = cache_paths(cfg, level)
             build_matrix(db, paths, generation, identity, level, space=space)
             matrix, ids = load_matrix(paths, generation, identity, space=space,
-                                     encoding=get_meta(db, "vector_encoding", "float16"))
+                                     encoding=get_manifest(db)["vector_encoding"] or "float16")
             levels[str(level)] = len(ids)
             del matrix, ids
         result["matrix_rows"] = levels
@@ -195,7 +201,7 @@ def maintain(db, cfg, *, rebuild=False, retire=None):
 # ]
 def source(store, phrasings: list[str], levels: list[int], *, cfg: dict | None = None) -> dict | None:
     """Score the named model space in either encoding without another full float cache."""
-    result = {"lists": {}, "reason": None, "mode": get_meta(store, "embed_mode", "contextual")}
+    result = {"lists": {}, "reason": None, "mode": _embed_mode(store)}
     try:
         np = embed.numpy_module()
         if cfg is None:

@@ -13,6 +13,7 @@
                                              crash-safe move of nexus-data to Linux ext4 with read-only E: clone (dry run by default)
     oc.sh export timer --install | --on | --off | --status
                                              the system timer (every minute); --install leaves it OFF; --on is Dan's word
+    oc.sh export manifest-backfill [--dry-run] one-time: build every nexus-export manifest from committed nexus-data
 
 The contract is plan.html §4 of program [ap:EU5RD2] (Leg 5, locked); the layout lives in oc_export_layout.py, Git in
 oc_export_git.py. The export reads only the daemon's cache (node.export, the composer's render to a file): it needs no
@@ -45,7 +46,9 @@ import sys
 import time
 import uuid
 
+import anchor_ids
 import oc_export_layout as L
+import oc_export_manifest as M
 from oc_export_git import Busy, GitError, Repo
 from published_source import stable_entry
 from workflowy_invocation import tool_error, tool_error_code
@@ -173,14 +176,27 @@ def save_settings(settings: Settings, path: Path | None = None) -> None:
 #   id=oc-export@artifact_dir,
 #   slice_labels=opc-export,opc-html-report,
 #   kind=ast,
-#   comment=The one place that finds an artifact folder by its name on disk, with no Workflowy and the standard library only (the phone-links server imports it): a report's identifier, six of A-Z0-9 or eight hex (anything else refused), under a full or quick program, a tagged Dock, or reports/; None when there is none. Several (a stale copy): the first in sorted order, a promoted folder before its old quick/ twin.,
+#   comment=The one place that finds an artifact folder by its name on disk, with no Workflowy and the standard library only (the phone-links server imports it): a report's identifier, six of A-Z0-9 or eight hex (anything else refused). A committed artifact is one root manifest lookup with zero directory walks; an unlanded oc.sh html open folder is tried next under each unit's artifacts/ and reports/; a bare pre-manifest repository falls back to oc_export_layout.artifact_globs. None when there is none.,
 # ]
 def artifact_dir(repository: Path, ident: str) -> Path | None:
-    """The existing folder named `ident` under one of oc_export_layout.artifact_globs' patterns, else None. A malformed
-    identifier is refused (ValueError), so no pattern ever carries a path."""
+    """The existing folder named `ident`: root manifest O(1) first, unlanded unit/reports next, globs pre-manifest.
+    A malformed identifier is refused (ValueError), so no pattern ever carries a path."""
     if not isinstance(ident, str) or not ARTIFACT_IDENT.fullmatch(ident):
         raise ValueError(f"not a report identifier (six of A-Z0-9, or eight hex): {ident!r}")
     repository = Path(repository)
+    if (repository / "manifest.json").is_file():
+        index = M.load_index_manifest(repository)
+        entry = (index.get("artifacts") or {}).get(ident)
+        if entry:
+            candidate = repository / entry["repo_dir"]
+            if candidate.is_dir():
+                return candidate
+        for unit in sorted((index.get("units") or {}).values(), key=lambda u: str(u.get("folder") or "")):
+            candidate = repository / str(unit.get("folder") or "") / "artifacts" / ident
+            if candidate.is_dir():
+                return candidate
+        found = sorted(path for path in repository.glob(f"reports/*/*/{ident}") if path.is_dir())
+        return found[0] if found else None
     found = sorted({path for pattern in L.artifact_globs(ident) for path in repository.glob(pattern) if path.is_dir()})
     return found[0] if found else None
 
@@ -442,6 +458,11 @@ class PreparedUnit:
     leaving: dict | None = None
     skipped: str | None = None
     gone: bool = False
+    existing_manifest: dict | None = None
+    manifest_records: list[dict] = field(default_factory=list)
+    manifest_docks: list[dict] = field(default_factory=list)
+    extra_records: list[dict] = field(default_factory=list)
+    archived_marks: dict[str, str] = field(default_factory=dict)
 
 
 # ============================================================================= the exporter
@@ -542,23 +563,33 @@ class Exporter:
         return max((c for c in (committed, local) if c), key=cursor_key, default=None)
 
     # ------------------------------------------------------------------ finding folders by AP-ID
-    def committed_dirs(self) -> list[str]:
-        if self._dirs is None:
-            self._dirs = self.repo.ls_dirs("programs") + self.repo.ls_dirs("docks")
-        return self._dirs
+    def _load_index(self) -> dict:
+        """The root manifest; a repository with committed export content but no manifest is refused, never
+        read as empty (a fresh repository bootstraps to an empty index)."""
+        if (self.repo.path / "manifest.json").is_file():
+            return M.load_index_manifest(self.repo.path)
+        if self.repo.ls_files("programs") or self.repo.ls_files("docks") or self.repo.ls_files("reports"):
+            raise M.ManifestMissingError(
+                "Root manifest.json is missing beside committed export content; "
+                "run `oc.sh export manifest-backfill` first.")
+        return M.empty_index_manifest(L.iso_utc(self.clock()))
+
+    def _load_unit_manifest(self, folder: str | None, *, advertised: bool = False) -> dict | None:
+        """The unit's manifest from its folder. `advertised` (a folder the root manifest already names) fails
+        closed with ManifestMissingError, so a lost unit manifest is never mistaken for a brand-new unit."""
+        if not folder:
+            return None
+        if advertised or (self.repo.path / folder / "manifest.json").is_file():
+            return M.load_unit_manifest(self.repo, folder)
+        return None
 
     def find_folder(self, unit: Unit) -> str | None:
+        """The unit's committed folder, from the root manifest's unit entry (zero directory walk)."""
         core = unit.core
         if not core:
             return None
-        for path in self.committed_dirs():
-            parts = path.split("/")
-            if unit.kind == "program" and parts[0] == "programs" and len(parts) in (4, 5):
-                if (len(parts) == 4 or parts[3] == "quick") and L.ident_in(parts[-1]) == core:
-                    return path
-            if unit.kind == "dock" and parts[0] == "docks" and len(parts) == 2 and parts[1].startswith(f"{core}--"):
-                return path
-        return None
+        entry = (self._load_index().get("units") or {}).get(core)
+        return entry.get("folder") if entry and entry.get("unit_kind") == unit.kind else None
 
     # ------------------------------------------------------------------ stage helper (prepare phase)
     def _stage_file(self, staged_dir: Path, staged_files: dict[str, Path], rel: str, data: bytes) -> None:
@@ -573,6 +604,7 @@ class Exporter:
     async def prepare_unit(self, unit: Unit, *, paths=None, deletes=(), reason: str, journal_through: str | None,
                            promote_journal_through=_UNSET, advance_cursor: str | None = None,
                            full: bool = False, extra_files: dict[str, bytes] | None = None,
+                           extra_records: list[dict] | None = None,
                            archived=None, leaving: dict | None = None) -> PreparedUnit:
         """Prepare one unit outside writer.lock (holding only run.lock): daemon reads/renders staged under
         .git/nexus-export/render/<unit>/; touches zero working-tree paths and makes zero Git writes."""
@@ -580,6 +612,8 @@ class Exporter:
         prepared = PreparedUnit(
             unit=unit, reason=reason, journal_through=journal_through, promote_journal_through=promo_through,
             advance_cursor=advance_cursor, deletes=set(deletes or ()), leaving=leaving, full=full,
+            extra_records=[dict(record) for record in extra_records or ()],
+            archived_marks=dict(archived or ()),
         )
         try:
             records = await self.source.records(unit.root_id)
@@ -605,12 +639,15 @@ class Exporter:
         self._dirs = None
         existing_folder = self.find_folder(unit)
         prepared.folder_at_prepare = existing_folder
+        existing_manifest = self._load_unit_manifest(existing_folder, advertised=existing_folder is not None)
+        prepared.existing_manifest = existing_manifest
         if existing_folder is None:
             folder = (L.program_folder(root.created, unit.core, root.name, quick) if unit.kind == "program"
                       else L.dock_folder(unit.core, root.name))
             full = True
             promote_from = None
-        elif unit.kind == "program" and L.is_quick_folder(existing_folder) and not quick:
+        elif (unit.kind == "program" and existing_manifest is not None
+              and existing_manifest.get("program_profile") == "quick" and not quick):
             promote_from = existing_folder
             folder = L.promoted_folder(existing_folder)
         else:
@@ -632,7 +669,7 @@ class Exporter:
         staged_dir.mkdir(parents=True, exist_ok=True)
         prepared.staged_dir = staged_dir
 
-        chapters = f"{folder}/README.md" in committed and f"{folder}/PROGRAM.md" not in committed
+        chapters = bool(existing_manifest and existing_manifest.get("layout_mode") == "chapters")
         structural_removed: list[str] = []
         notes: list[str] = []
         preview_removed = self.journaled_removals(promote_from or folder, prepared.deletes, nodes)
@@ -677,19 +714,20 @@ class Exporter:
     async def _prepare_chapters(self, prepared: PreparedUnit, committed: set[str], paths, full: bool,
                                 preview_removed: list[str], *, archived: dict, head_folder: str) -> None:
         unit, root, folder = prepared.unit, prepared.root, prepared.folder
+        manifest, promote_from = prepared.existing_manifest, prepared.promote_from
         files_by_ident, dirs_by_ident = {}, {}
-        for path in committed:
-            parent, _, leaf = path.rpartition("/")
-            if leaf.endswith(".md") and leaf not in ("README.md", "PROGRAM.md", "CARD.md") and "/artifacts/" not in f"/{path}":
-                token = L.ident_in(leaf)
-                if token:
-                    files_by_ident[token] = path
-            if parent != folder and "/artifacts" not in parent[len(folder):]:
-                sub = parent[len(folder) + 1:].split("/")
-                for depth in range(len(sub)):
-                    token = L.ident_in(sub[depth])
-                    if token:
-                        dirs_by_ident.setdefault(token, sub[depth])
+
+        def remap(path: str) -> str:
+            return folder + path[len(promote_from):] if promote_from and path.startswith(promote_from + "/") else path
+
+        for rec in (manifest or {}).get("records") or ():
+            token = L.ap_of(rec.get("ap_id")) or str(rec.get("node_uuid") or "").replace("-", "")[:8].lower()
+            if token:
+                files_by_ident[token] = remap(str(rec.get("path") or ""))
+        for dock in (manifest or {}).get("docks") or ():
+            token = L.ap_of(dock.get("ap_id")) or str(dock.get("node_uuid") or "").replace("-", "")[:8].lower()
+            if token:
+                dirs_by_ident[token] = remap(str(dock.get("path") or "")).rpartition("/")[2]
         placement = L.place(root, folder, dirs_by_ident)
         dirty = set()
         for path_ids in paths or ():
@@ -713,6 +751,15 @@ class Exporter:
                                                            repo_windows=repo_windows)
             live_files.add(target)
             file_of[record_id] = target
+            prepared.manifest_records.append({
+                "path": target,
+                "node_uuid": node.id,
+                "ap_id": anchor_ids.canonical_ap(L.ap_of(node.name)),
+                "record_kind": M.infer_record_kind(node.name, node.record_kind),
+                "export_state": "frozen" if L.is_frozen(node.name) else "live",
+                "created_at": L.iso_utc(node.created),
+                "archived_to": None,
+            })
             if full or not current or record_id in dirty:
                 body = await self.source.render(node.id)
                 state = "frozen" if L.is_frozen(node.name) else "live"
@@ -752,6 +799,125 @@ class Exporter:
                 prepared.staged_dir, prepared.staged_files, f"{path}/README.md",
                 L.with_header(L.header(node.id, ap, unit.core, node.created, "live"), body),
             )
+            if node is not root:
+                prepared.manifest_docks.append({
+                    "path": path,
+                    "node_uuid": node.id,
+                    "ap_id": anchor_ids.canonical_ap(ap),
+                    "title": node.title,
+                })
+
+    def _manifest_shape(self, manifest: dict) -> dict:
+        """A manifest without its timestamp and with dump_manifest's list order: equality of meaning."""
+        return {
+            **{key: value for key, value in manifest.items()
+               if key not in ("updated_at", "records", "docks", "artifacts")},
+            "records": sorted((dict(row) for row in manifest.get("records") or []),
+                              key=lambda row: str(row.get("path") or "")),
+            "docks": sorted((dict(row) for row in manifest.get("docks") or []),
+                            key=lambda row: str(row.get("path") or "")),
+            "artifacts": sorted(({**row, "files": sorted(row.get("files") or [])}
+                                 for row in manifest.get("artifacts") or []),
+                                key=lambda row: str(row.get("ident") or "")),
+        }
+
+    def publish_manifests(self, prepared: PreparedUnit, folder: str, removed, artifacts) -> list[str]:
+        """Write this unit's manifest and the root index inside the caller's writer.lock; return both paths to stage.
+        A manifest equal to the committed one ignoring updated_at keeps its stamp, so an unchanged unit writes nothing."""
+        unit, root = prepared.unit, prepared.root
+        if prepared.folder_at_prepare is None:
+            existing = None  # a genuinely brand-new unit: nothing to carry over
+        else:
+            # An existing — or just-promoted — unit: promote() has already committed the remapped manifest
+            # under the new folder, and it is the only source of the carried-over non-live records and docks.
+            existing = self._load_unit_manifest(folder, advertised=True)
+        ap = L.ap_of(root.name)
+        core = ap or root.id.replace("-", "")[:8].lower()
+        live_records = [dict(record) for record in prepared.manifest_records]
+        live_paths = {record["path"] for record in live_records}
+        extra_paths = {record["path"] for record in prepared.extra_records}
+        dropped = set(removed or ()) | {src for src, _ in prepared.moves}
+        records = live_records + [dict(record) for record in prepared.extra_records]
+        for record in (existing or {}).get("records") or ():
+            path = str(record.get("path") or "")
+            if path in live_paths or path in extra_paths or path in dropped:
+                continue
+            carried = dict(record)
+            if path in prepared.archived_marks:
+                carried["archived_to"] = prepared.archived_marks[path]
+            records.append(carried)
+        for record in records:
+            if record.get("path") in prepared.archived_marks:
+                record["archived_to"] = prepared.archived_marks[record["path"]]
+        live_docks = [dict(dock) for dock in prepared.manifest_docks]
+        live_dock_paths = {dock["path"] for dock in live_docks}
+        docks = live_docks + [dict(dock) for dock in (existing or {}).get("docks") or ()
+                              if str(dock.get("path") or "") not in live_dock_paths]
+        prefix = f"{folder}/artifacts/"
+        by_ident: dict[str, list[str]] = {}
+        for path in artifacts or ():
+            if str(path).startswith(prefix):
+                rest = str(path)[len(prefix):].split("/")
+                if len(rest) >= 2:
+                    by_ident.setdefault(rest[0], []).append("/".join(rest[1:]))
+        unit_artifacts = [{"ident": ident, "rel_dir": f"artifacts/{ident}",
+                           "repo_dir": f"{folder}/artifacts/{ident}", "files": sorted(names),
+                           "has_lead": "lead.json" in names}
+                          for ident, names in sorted(by_ident.items())]
+        chaptered = bool(prepared.chapters)
+        unit_manifest = {
+            "schema": M.UNIT_SCHEMA,
+            "unit_id": anchor_ids.canonical_ap(ap) if ap else None,
+            "unit_core": core,
+            "node_uuid": root.id,
+            "unit_kind": unit.kind,
+            "program_profile": ("quick" if prepared.quick else "full") if unit.kind == "program" else None,
+            "layout_mode": "chapters" if chaptered else "book",
+            "folder": folder,
+            "title": root.title,
+            "created_at": L.iso_utc(root.created),
+            "created_day_ny": f"{L.eastern(root.created):%Y-%m-%d}",
+            "updated_at": L.iso_utc(self.clock()),
+            "card_path": f"{folder}/CARD.md" if unit.kind == "program" else None,
+            "book_path": None if chaptered else f"{folder}/PROGRAM.md",
+            "index_path": f"{folder}/README.md" if chaptered else None,
+            "records": records,
+            "docks": docks,
+            "artifacts": unit_artifacts,
+        }
+        if existing is not None and self._manifest_shape(existing) == self._manifest_shape(unit_manifest):
+            unit_manifest["updated_at"] = existing.get("updated_at") or unit_manifest["updated_at"]
+        index = self._load_index()
+        M.upsert_index_entry(index, unit_manifest, updated_at=unit_manifest["updated_at"])
+        idents = set()
+        for artifact in unit_artifacts:
+            idents.add(artifact["ident"])
+            M.upsert_artifact_entry(index, artifact["ident"], artifact["repo_dir"], unit_core=core,
+                                    updated_at=unit_manifest["updated_at"])
+        for ident, entry in list((index.get("artifacts") or {}).items()):
+            if (entry or {}).get("unit_core") == core and ident not in idents:
+                index["artifacts"].pop(ident, None)
+        M.atomic_write_manifest(self.repo, f"{folder}/manifest.json", unit_manifest)
+        M.atomic_write_manifest(self.repo, "manifest.json", index)
+        return [f"{folder}/manifest.json", "manifest.json"]
+
+    def _publish_earlier_manifests(self, folder: str, extra_records: list[dict], archive: str) -> None:
+        """The typed `not_found` fallback's manifests: the archived pages join the unit's records with their
+        destination, and the root index entry follows; staged under the caller's Repo.bulk()."""
+        unit_manifest = self._load_unit_manifest(folder, advertised=True)
+        if unit_manifest is None:
+            return
+        paths = {record["path"] for record in extra_records}
+        records = [dict(record) for record in unit_manifest.get("records") or ()
+                   if record.get("path") not in paths]
+        records.extend({**record, "archived_to": archive} for record in extra_records)
+        unit_manifest["records"] = records
+        unit_manifest["updated_at"] = L.iso_utc(self.clock())
+        index = self._load_index()
+        M.upsert_index_entry(index, unit_manifest, updated_at=unit_manifest["updated_at"])
+        M.atomic_write_manifest(self.repo, f"{folder}/manifest.json", unit_manifest)
+        M.atomic_write_manifest(self.repo, "manifest.json", index)
+        self.repo.add([f"{folder}/manifest.json", "manifest.json"])
 
     def apply_unit(self, prepared: PreparedUnit, out: Outcome) -> str:
         """Apply one prepared unit under writer.lock (Repo.bulk()): reconcile folder with HEAD, recompute
@@ -786,6 +952,7 @@ class Exporter:
                 out.files = len(written)
                 self.repo.add(sorted(set(written + artifacts)))
                 self.repo.remove(sorted(set(removed)))
+                self.repo.add(sorted(self.publish_manifests(prepared, folder, removed, artifacts)))
                 if self.repo.staged() or prepared.leaving:
                     changes = self.repo.staged_names()
                     out.changed = len(changes)
@@ -815,11 +982,12 @@ class Exporter:
     #   id=oc-export@export_unit,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=One program or tagged Dock brought up to date in two phases: prepare_unit (outside writer.lock: daemon reads/renders staged under .git/nexus-export/render/<unit>/) then apply_unit (under Repo.bulk() writer.lock: reconcile folder by AP-ID with HEAD, re-prepare once outside writer if moved, recompute removals, promotion+unit commits under the unified Journal-Through rule, advance cursor, drain pending requests, release writer). A failed prepare writes nothing; a unit gone from Workflowy keeps its files.,
+    #   comment=One program or tagged Dock brought up to date in two phases: prepare_unit (outside writer.lock: daemon reads/renders staged under .git/nexus-export/render/<unit>/) then apply_unit (under Repo.bulk() writer.lock: reconcile folder from the root manifest, re-prepare once outside writer if moved, recompute removals, publish <unit>/manifest.json and the root manifest in the same commit, promotion+unit commits under the unified Journal-Through rule, advance cursor, drain pending requests, release writer). A failed prepare writes nothing; a unit gone from Workflowy keeps its files.,
     # ]
     async def export_unit(self, unit: Unit, *, paths=None, deletes=(), reason: str, journal_through: str | None,
                           promote_journal_through=_UNSET, advance_cursor: str | None = None,
                           full: bool = False, extra_written=(), extra_files: dict[str, bytes] | None = None,
+                          extra_records: list[dict] | None = None,
                           archived=None, leaving: dict | None = None) -> Outcome:
         """Bring one program (or tagged Dock) up to date via Prepare (no writer) -> Apply (writer.lock)."""
         started = time.perf_counter()
@@ -837,7 +1005,8 @@ class Exporter:
                 prepared = await self.prepare_unit(
                     unit, paths=paths, deletes=deletes, reason=reason, journal_through=journal_through,
                     promote_journal_through=promote_journal_through, advance_cursor=advance_cursor,
-                    full=full, extra_files=merged_extra, archived=archived, leaving=leaving,
+                    full=full, extra_files=merged_extra, extra_records=extra_records, archived=archived,
+                    leaving=leaving,
                 )
                 if prepared.staged_dir is not None:
                     staged_dirs.append(prepared.staged_dir)
@@ -879,14 +1048,38 @@ class Exporter:
     #   id=oc-export@promote,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=The one promotion move out of quick/ as a rename-only commit inside apply_unit's writer hold: its Journal-Through obeys the unified trailer rule (earliest first-write among later ripe, unripe, failed, and the promoted unit itself) so a failure before the unit's content commit leaves the cursor at or before this unit's first write.,
+    #   comment=The one promotion move out of quick/ as a rename-only commit inside apply_unit's writer hold, carrying the two manifests changed with it (folder, program_profile "full", and every card/book/index/record/dock/artifact path remapped): its Journal-Through obeys the unified trailer rule (earliest first-write among later ripe, unripe, failed, and the promoted unit itself) so a failure before the unit's content commit leaves the cursor at or before this unit's first write.,
     # ]
     def promote(self, unit: Unit, folder: str, journal_through: str | None, out: Outcome) -> str:
-        """The one move: out of quick/, as a commit that only moves (Git sees renames, byte for byte)."""
+        """The one move: out of quick/, as a commit that only moves (Git sees renames, byte for byte) plus manifests."""
         new = L.promoted_folder(folder)
+
+        def remap(path: str | None) -> str | None:
+            return new + str(path)[len(folder):] if path and str(path).startswith(folder + "/") else path
+
         if self.repo.staged():
             self.repo.reset_index()
         self.repo.move(folder, new)
+        unit_manifest = M.load_unit_manifest(self.repo, new)
+        unit_manifest["folder"] = new
+        unit_manifest["program_profile"] = "full"
+        for key in ("card_path", "book_path", "index_path"):
+            unit_manifest[key] = remap(unit_manifest.get(key))
+        for record in unit_manifest.get("records") or ():
+            record["path"] = remap(record.get("path"))
+        for dock in unit_manifest.get("docks") or ():
+            dock["path"] = remap(dock.get("path"))
+        for artifact in unit_manifest.get("artifacts") or ():
+            artifact["repo_dir"] = remap(artifact.get("repo_dir"))
+        unit_manifest["updated_at"] = L.iso_utc(self.clock())
+        M.atomic_write_manifest(self.repo, f"{new}/manifest.json", unit_manifest)
+        index = self._load_index()
+        M.upsert_index_entry(index, unit_manifest, updated_at=unit_manifest["updated_at"])
+        for entry in (index.get("artifacts") or {}).values():
+            if entry and str(entry.get("repo_dir") or "").startswith(folder + "/"):
+                entry["repo_dir"] = new + str(entry["repo_dir"])[len(folder):]
+        M.atomic_write_manifest(self.repo, "manifest.json", index)
+        self.repo.add([f"{new}/manifest.json", "manifest.json"])
         message = (f"{unit.core} · promoted · moved out of quick/\n\nMoved-From: {folder}\nMoved-To: {new}\n"
                    f"Reason: promoted to the full procedure (a commit of renames only)\n"
                    + (f"Journal-Through: {journal_through}\n" if journal_through else ""))
@@ -915,27 +1108,26 @@ class Exporter:
         return keep, skipped
 
     def journaled_removals(self, folder: str, deletes, nodes) -> list[str]:
-        """A file is removed only for a journaled delete of an unfrozen page: the page is gone from Workflowy, the
-        journal says an agent deleted it, and its file's last header did not say frozen."""
+        """A file is removed only for a journaled delete of an unfrozen page: the unit manifest names the file the
+        page had and whether it was frozen, so no Git search or file header is read."""
+        unit_manifest = self._load_unit_manifest(folder)
+        if unit_manifest is None:
+            return []
         out = []
         for node_id in deletes or ():
             if node_id in nodes:
                 continue  # still there (deleted and restored, or a different subtree)
-            code, listing = self.repo.git("grep", "-l", "-F", "-e", f"node: {node_id}", "HEAD", "--", folder, check=False)
-            for line in (listing.splitlines() if code == 0 else []):
-                path = line.split(":", 1)[1] if line.startswith("HEAD:") else line
-                if path.rpartition("/")[2] in ("README.md", "PROGRAM.md", "CARD.md"):
-                    continue
-                fields = L.parse_header(self.repo.show(path) or "")
-                if fields.get("node") == node_id and fields.get("state") != "frozen":
-                    out.append(path)
+            for record in unit_manifest.get("records") or ():
+                if record.get("node_uuid") == node_id and record.get("export_state") != "frozen":
+                    out.append(record["path"])
         return out
 
     def message(self, unit, root, changes, reason, journal_through, notes, *, leaving=None) -> str:
         kinds = {"A": 0, "M": 0, "D": 0, "R": 0}
         for line in changes:
             kinds[line[:1]] = kinds.get(line[:1], 0) + 1
-        only_card = len(changes) == 1 and changes[0].endswith("/CARD.md")
+        content_changes = [line for line in changes if not M.is_manifest_path(line.partition("\t")[2])]
+        only_card = len(content_changes) == 1 and content_changes[0].endswith("/CARD.md")
         title = L.short_title(root.name)[:60]
         if only_card:
             what = "card"
@@ -1075,16 +1267,14 @@ class Exporter:
             pins = set(_mark_cores(settings.mark_path("showcase"), "showcase"))
             rows = []
             self._dirs = None
-            folders = {L.ident_in(p.split("/")[-1]): p for p in self.committed_dirs()
-                       if p.startswith("programs/") and p.count("/") in (3, 4) and L.ident_in(p.split("/")[-1])}
+            index = self._load_index()
             for core in stars | pins:
-                folder = folders.get(core)
-                if not folder:
+                entry = (index.get("units") or {}).get(core)
+                if not entry or entry.get("unit_kind") != "program":
                     continue
-                parts = folder.split("/")
-                leaf = parts[-1]
-                rows.append({"core": core, "folder": folder, "starred": core in stars, "pinned": core in pins,
-                             "date": f"{parts[1]}-{parts[2]}-{leaf[:2]}", "title": leaf.split("--", 2)[-1]})
+                rows.append({"core": core, "folder": entry.get("folder"), "starred": core in stars,
+                             "pinned": core in pins, "date": entry.get("created_day_ny"),
+                             "title": entry.get("title")})
             rows.sort(key=lambda r: (r["date"], r["core"]), reverse=True)
             data = L.starred_text(rows).encode("utf-8")
             staged_dir = self.repo.state_dir() / "render" / f"STARRED-{os.getpid()}-{uuid.uuid4().hex[:6]}"
@@ -1180,7 +1370,7 @@ class Exporter:
     #   id=oc-export@export_earlier,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=The checkpoint for an earlier-record Dock about to be archived: renders every page outside writer.lock (in-memory/render scratch), then applies into the program's folder under Repo.bulk() (a page that had a file keeps its file; a nested page gets its own file; README marks archived; one commit with an Archive line). When the program is gone (not_found), commits the pages alone under Repo.bulk().,
+    #   comment=The checkpoint for an earlier-record Dock about to be archived: renders every page outside writer.lock (in-memory/render scratch), then applies into the program's folder under Repo.bulk() (a page's file is found by the unit manifest, a nested page gets its own file, README marks archived, the manifest records archived_to; one commit with an Archive line). When the program is gone (not_found), commits the pages alone under Repo.bulk() and carries them into both manifests there too.,
     # ]
     async def export_earlier(self, unit: Unit, *, reason: str, journal_through: str | None) -> Outcome:
         started = time.perf_counter()
@@ -1197,15 +1387,14 @@ class Exporter:
                     raise ExportFailed(f"its program {unit.core} could not be exported first: {first.error}")
                 out.commits += first.commits
                 folder = first.folder
-            committed = set(self.repo.ls_files(folder))
+            unit_manifest = self._load_unit_manifest(folder, advertised=True) or {}
             by_ident = {}
-            for path in committed:
-                leaf = path.rpartition("/")[2]
-                token = L.ident_in(leaf) if leaf.endswith(".md") and "/artifacts/" not in path else None
+            for record in unit_manifest.get("records") or ():
+                token = L.ap_of(record.get("ap_id")) or str(record.get("node_uuid") or "").replace("-", "")[:8].lower()
                 if token:
-                    by_ident[token] = path
-            working = next((d for d in self.repo.ls_dirs(folder) if d.count("/") == folder.count("/") + 1
-                            and d.rpartition("/")[2].startswith("working-notes--")), None)
+                    by_ident[token] = str(record.get("path") or "")
+            working = next((str(dock_entry.get("path")) for dock_entry in unit_manifest.get("docks") or ()
+                            if str(dock_entry.get("title") or "").strip().lower() == EARLIER_WORKING.lower()), None)
             pages = []
             for child in dock.children:
                 if child.title.strip() == EARLIER_WORKING:
@@ -1214,6 +1403,7 @@ class Exporter:
                     pages.append((child, folder))
             repo_windows = L.windows_path(str(self.repo.path))
             extra_files: dict[str, bytes] = {}
+            extra_records: list[dict] = []
             lines = []
             for page, place_in in pages:
                 target = by_ident.get(L.ident(page.id, page.name)) or f"{place_in}/" + L.record_file_name(
@@ -1222,6 +1412,12 @@ class Exporter:
                 state = "frozen" if L.is_frozen(page.name) else "live"
                 extra_files[target] = L.with_header(
                     L.header(page.id, L.ap_of(page.name), unit.core, page.created, state), body)
+                extra_records.append({
+                    "path": target, "node_uuid": page.id,
+                    "ap_id": anchor_ids.canonical_ap(L.ap_of(page.name)),
+                    "record_kind": M.infer_record_kind(page.name, page.record_kind),
+                    "export_state": state, "created_at": L.iso_utc(page.created), "archived_to": None,
+                })
                 lines.append(target)
             archive = unit.archive or "an archive file"
             number = EARLIER_NAME.search(L.name_text(dock.name))
@@ -1230,8 +1426,8 @@ class Exporter:
                        "archive": archive, "lines": lines}
             program.folder = folder
             result = await self.export_unit(program, reason=reason, journal_through=journal_through,
-                                            extra_files=extra_files, archived={p: archive for p in lines},
-                                            leaving=leaving)
+                                            extra_files=extra_files, extra_records=extra_records,
+                                            archived={p: archive for p in lines}, leaving=leaving)
             if result.error and result.error_code == "not_found":
                 with self.repo.bulk():
                     apply_started = time.perf_counter()
@@ -1243,6 +1439,7 @@ class Exporter:
                         for rel in written_paths:
                             self.repo.write(rel, extra_files[rel])
                         self.repo.add(written_paths)  # the program itself is gone: commit the pages alone
+                        self._publish_earlier_manifests(folder, extra_records, archive)
                         result = Outcome(unit=unit.core, folder=folder)
                         result.commit = self.repo.commit(
                             f"{unit.core} · {leaving['subject']}\n\n"
@@ -1314,11 +1511,51 @@ class Exporter:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def _publish_artifact_manifests(self, rel: Path, paths: list[str]) -> None:
+        """Carry one artifact folder into its unit's manifest and the root index (inside the caller's writer.lock);
+        the root manifest is staged only when its bytes changed. A standalone reports/ artifact carries no unit.
+        An advertised unit's manifest must exist (ManifestMissingError otherwise): a genuinely empty repository
+        bootstraps, while a pre-manifest repository with export content is refused until
+        `oc.sh export manifest-backfill` runs."""
+        ident = rel.name
+        prefix = rel.as_posix().rstrip("/") + "/"
+        rel_files = sorted(path[len(prefix):] for path in paths if path.startswith(prefix))
+        index = self._load_index()
+        unit_core = M.unit_ident_for_path(index, rel.as_posix())
+        if unit_core:
+            folder = str(((index.get("units") or {}).get(unit_core) or {}).get("folder") or "")
+            unit_manifest = self._load_unit_manifest(folder, advertised=True)
+            if unit_manifest is None:
+                raise M.ManifestMissingError(
+                    f"the root manifest names no folder for {unit_core}; run `oc.sh export manifest-backfill` first.")
+            artifacts = [artifact for artifact in unit_manifest.get("artifacts") or ()
+                         if artifact.get("ident") != ident]
+            if rel_files:
+                artifacts.append({"ident": ident, "rel_dir": f"artifacts/{ident}", "repo_dir": rel.as_posix(),
+                                  "files": rel_files, "has_lead": "lead.json" in rel_files})
+            unit_manifest["artifacts"] = artifacts
+            unit_manifest["updated_at"] = L.iso_utc(self.clock())
+            M.atomic_write_manifest(self.repo, f"{folder}/manifest.json", unit_manifest)
+            if rel_files:
+                M.upsert_artifact_entry(index, ident, rel.as_posix(), unit_core=unit_core,
+                                        updated_at=unit_manifest["updated_at"])
+            else:
+                (index.get("artifacts") or {}).pop(ident, None)
+            M.atomic_write_manifest(self.repo, "manifest.json", index)
+            self.repo.add([f"{folder}/manifest.json", "manifest.json"])
+            return
+        if rel_files:
+            M.upsert_artifact_entry(index, ident, rel.as_posix(), unit_core=None)
+        else:
+            (index.get("artifacts") or {}).pop(ident, None)
+        if M.atomic_write_manifest(self.repo, "manifest.json", index):
+            self.repo.add(["manifest.json"])
+
     # @beacon[
     #   id=oc-export@commit_artifact,
     #   slice_labels=opc-export,opc-html-report,
     #   kind=ast,
-    #   comment=Commit one artifact folder now, including tracked files gone from that folder, in a commit of its own under the caller's writer lock (Repo.foreground() via gitwriter's artifact applier or direct caller). Request-driven commits carry Request: <id> and no Journal-Through trailer. Every existing file up to the 5 MB limit, never a .nexus-tmp; nothing staged, no commit (None). No other folder is staged.,
+    #   comment=Commit one artifact folder now, including tracked files gone from that folder, in a commit of its own under the caller's writer lock (Repo.foreground() via gitwriter's artifact applier or direct caller), carrying the folder into <unit>/manifest.json and the root manifest. Request-driven commits carry Request: <id> and no Journal-Through trailer. Every existing file up to the 5 MB limit, never a .nexus-tmp; nothing staged, no commit (None). No other folder is staged.,
     # ]
     def commit_artifact(self, folder: Path, *, title: str, reason: str,
                         request_id: str | None = None, carry_journal_through: bool = True) -> str | None:
@@ -1349,6 +1586,7 @@ class Exporter:
                               if not (self.repo.path / path).exists()])
             if not self.repo.staged():
                 return None
+            self._publish_artifact_manifests(rel, paths)
             through = self.cursor() if (carry_journal_through and not request_id) else None
             body = [f"{ident} · HTML report · {' '.join(str(title).split())}", ""]
             for line in self.repo.staged_names():
@@ -1484,6 +1722,8 @@ def timer(action: str) -> int:
 # ============================================================================= S10.6 status record & churn_7d
 
 def _is_record_path(path: str) -> bool:
+    if M.is_manifest_path(path):
+        return False
     if not (path.startswith("programs/") or path.startswith("docks/")):
         return False
     if not path.endswith(".md") or "/artifacts/" in f"/{path}":
@@ -1492,22 +1732,17 @@ def _is_record_path(path: str) -> bool:
     return leaf not in ("README.md", "PROGRAM.md", "CARD.md")
 
 
-def _program_ident_of(path: str) -> str:
-    parts = path.split("/")
-    if parts[0] == "programs" and len(parts) >= 5:
-        folder = parts[4] if parts[3] == "quick" and len(parts) >= 6 else parts[3]
-        ident = L.ident_in(folder)
-        if ident:
-            return ident
-    if parts[0] == "docks" and len(parts) >= 3:
-        return parts[1].split("--", 1)[0]
-    return parts[0]
+def _program_ident_of(path: str, index: dict | None = None) -> str:
+    """The unit the path belongs to, from the root manifest's longest-folder rule; else its top segment."""
+    return (M.unit_ident_for_path(index, path) if index is not None else None) or path.split("/", 1)[0]
 
 
 def compute_churn_7d(repo: Repo, *, now: float | None = None) -> dict:
     """Count record files added and then deleted over the last 7 days (S10.6), plus bytes and top 5 programs."""
     if not repo.exists() or not repo.head():
         return {"files": 0, "bytes": 0, "top_programs": []}
+    index = (M.load_index_manifest(repo.path) if (repo.path / "manifest.json").is_file()
+             else {"units": {}})
     now = time.time() if now is None else float(now)
     since = datetime.fromtimestamp(now - CHURN_WINDOW_DAYS * 86400.0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     code, raw = repo.git("log", "--reverse", f"--since={since}", "--diff-filter=AD",
@@ -1549,7 +1784,7 @@ def compute_churn_7d(repo: Repo, *, now: float | None = None) -> dict:
     for path, blob in churned:
         b = sizes.get(blob, 0)
         total_bytes += b
-        prog = _program_ident_of(path)
+        prog = _program_ident_of(path, index)
         entry = by_prog.setdefault(prog, {"program": prog, "files": 0, "bytes": 0})
         entry["files"] += 1
         entry["bytes"] += b
@@ -1998,6 +2233,9 @@ def main(argv=None) -> int:
     group = tm.add_mutually_exclusive_group(required=True)
     for flag in ("install", "on", "off", "status"):
         group.add_argument(f"--{flag}", action="store_const", const=flag, dest="action")
+    backfill = sub.add_parser("manifest-backfill",
+                              help="one-time: build the nexus-export manifests for committed nexus-data")
+    backfill.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.verb == "run":
@@ -2010,6 +2248,10 @@ def main(argv=None) -> int:
             return cmd_status(args)
         if args.verb == "relocate":
             return cmd_relocate(args)
+        if args.verb == "manifest-backfill":
+            summary = M.backfill_from_git(open_repo(load_settings(), create=False), dry_run=args.dry_run)
+            print(json.dumps(summary, indent=2))
+            return 0
         return timer(args.action)
     except NotSetUp as error:
         print(f"oc.sh export: {error}", file=sys.stderr)

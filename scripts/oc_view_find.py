@@ -116,6 +116,12 @@ def _ms_number(entry) -> int:
 
 # ----------------------------------------------------------------------------- the index: sources
 
+# @beacon[
+#   id=opc-history@history_programs,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=History's facts per archived program unit; the Manager session comes strictly from the typed manager_ordinal and manager_sub_ordinal columns (never the stale legacy projection), while a table without those columns still reads its legacy stamp and a Conductor's lowercase role supplies the title.,
+# ]
 def history_programs(con) -> dict:
     """core → History's facts for every archived program unit: dates, conversations (and how many were trimmed),
     seal, its Conductor's title and Manager session. Read-only; quick seats outside programs are not units here."""
@@ -125,14 +131,19 @@ def history_programs(con) -> dict:
             "WHERE kind = 'program' AND program_core IS NOT NULL"):
         out[core] = {"first": first, "last": last, "conversations": conversations or 0, "trimmed": 0,
                      "sealedAt": sealed_at, "seal": seal, "title": None, "ms": None}
-    for core, title, ms, role, pruned in con.execute(
-            "SELECT program_core, title, manager_session, role, pruned_at FROM sessions "
+    typed = {'manager_ordinal', 'manager_sub_ordinal'} <= {r[1] for r in con.execute('PRAGMA table_info(sessions)')}
+    ordinals = 'manager_ordinal, manager_sub_ordinal' if typed else 'NULL, NULL'
+    for core, title, ordinal, sub_ordinal, legacy, role, pruned in con.execute(
+            f"SELECT program_core, title, {ordinals}, manager_session, role, pruned_at FROM sessions "
             "WHERE program_core IS NOT NULL ORDER BY created_at"):
         entry = out.get(core)
         if entry is None:
             continue
         entry["trimmed"] += 1 if pruned else 0
-        entry["ms"] = entry["ms"] or manager_session(ms)
+        if ordinal is not None:   # the typed columns are the authority; the legacy string is never read on a v3 table
+            entry["ms"] = entry["ms"] or (f"{ordinal}-{sub_ordinal}" if sub_ordinal else str(ordinal))
+        elif not typed:
+            entry["ms"] = entry["ms"] or manager_session(legacy)
         if role == "conductor" and title and not entry["title"]:
             entry["title"] = conductor_title(title)
         entry.setdefault("anyTitle", conductor_title(title) if title else None)

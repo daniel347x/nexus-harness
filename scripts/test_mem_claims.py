@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from argparse import Namespace
 from datetime import datetime, timedelta, timezone
+import gzip
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -13,6 +15,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from memory import claims, formats, seats, store
+from memory.claims_store import ClaimsStore
 from oc_export_git import Repo
 
 NOW = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
@@ -36,7 +39,9 @@ def env(tmp_path, monkeypatch):
     repo.init()
     db = store.open_index(tmp_path / "index.sqlite3")
     cfg = {"nexus_data": str(repo.path), "state_dir": str(tmp_path / "state"),
+           "claims_db_path": str(tmp_path / "state/claims.sqlite3"),
            "index_path": str(tmp_path / "index.sqlite3")}
+    Path(cfg["state_dir"]).mkdir()
     monkeypatch.setattr(claims, "_now", lambda: NOW)
     monkeypatch.setattr(claims, "_ingest", lambda levels: None)
     identity = {"backend": None, "conversation": None}
@@ -69,7 +74,8 @@ def add(env, *items, dry=False, run=None):
 
 
 def contents(env):
-    return claims._all_claims(claims.read_topics(env.repo))
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        return claims_store.list_claims()
 
 
 def test_exact_quotation_and_topic_round_trip(env, capsys):
@@ -78,13 +84,16 @@ def test_exact_quotation_and_topic_round_trip(env, capsys):
     assert data["commit"] == env.repo.head()
     value = contents(env)[0]
     assert value["id"] == "CLM-20261202-001"
-    assert value["quotes"] == [{"ref": REF, "said_at": "2026-12-02T12:00:00Z",
-                                "session": "Manager-Session-351", "class": "said", "text": WORDS}]
-    assert value["written"] == {"by": "terminal", "at": "2026-12-02T12:00:00Z", "run": None}
+    assert value["quotes"] == [{"ref": REF, "text": WORDS}]
+    assert value["said_at"] == "2026-12-02T12:00:00Z"
+    assert value["programs"] == ["[ap:31RYU5]"]
+    assert value["body"] == WORDS
     text = env.repo.show("memory/claims/audits-and-findings.md")
     topic = formats.parse_topic_file(text)
     assert formats.parse_topic_file(formats.render_topic_file(topic)) == topic
     assert topic["header"].startswith("> The small sure changes")
+    assert topic["claims"][0]["id"] == value["id"]
+    assert topic["claims"][0]["quotes"] == [{"ref": REF, "text": WORDS}]
     assert "Reason: oc.sh mem claim add" in env.repo.head_message()
     assert "Level: 4\nWritten-By: terminal" in env.repo.head_message()
 
@@ -176,7 +185,8 @@ def test_superseding_and_id_allocation_share_one_commit(env):
     assert values[old["id"]]["superseded_by"] == "CLM-20261202-002"
     assert values["CLM-20261202-002"]["supersedes"] == [old["id"]]
     assert env.repo.git("rev-parse", "HEAD^").strip() == before
-    assert env.repo.git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines() == [
+    assert sorted(env.repo.git(
+        "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()) == [
         "memory/claims/audits-and-findings.md", "memory/claims/fixing.md"]
 
 
@@ -198,30 +208,41 @@ def test_claim_ids_follow_recovered_request_without_reusing_or_losing_claims(env
                 draft(topic="recovered-topic", heading="Interrupted claim in a new topic"))
     active = gitwriter.list_requests(Path(env.cfg["state_dir"]))["active"]
     assert len(active) == 1 and active[0]["state"] == "pending" and active[0]["kind"] == "claim"
+    # SQLite-first: the claims committed durably before their render request, so
+    # the crash cost only the Markdown. Git still shows the first claim alone.
     assert env.repo.head() == before
-    assert [item["id"] for item in contents(env)] == ["CLM-20261202-001"]
+    assert [item["id"] for item in formats.parse_topic_file(
+        env.repo.show("memory/claims/audits-and-findings.md"))["claims"]] == ["CLM-20261202-001"]
+    assert [item["id"] for item in contents(env)] == [
+        f"CLM-20261202-{n:03d}" for n in range(1, 4)]
     capsys.readouterr()
 
     assert add(env, draft(heading="Next claim in the existing topic"),
                draft(topic="next-topic", heading="Next claim in a new topic")) == 0
     data = json.loads(capsys.readouterr().out)
+    assert [item["id"] for item in data["written"]] == ["CLM-20261202-004", "CLM-20261202-005"]
+    final = contents(env)
+    assert sorted(item["id"] for item in final) == [
+        f"CLM-20261202-{n:03d}" for n in range(1, 6)]
+    # The recovered request drained first, rendering the same durable store; the
+    # second request follows it. No id was reused and the queue is empty.
     recovered = env.repo.git("rev-parse", "HEAD^").strip()
     assert env.repo.git("rev-parse", f"{recovered}^").strip() == before
     recovered_claims = [
         item
         for rel in ("memory/claims/audits-and-findings.md", "memory/claims/recovered-topic.md")
-        for item in formats.parse_topic_file(env.repo.git("show", f"{recovered}:{rel}"))["claims"]
-        if item["id"] != "CLM-20261202-001"
-    ]
+        for item in formats.parse_topic_file(env.repo.git("show", f"{recovered}:{rel}"))["claims"]]
     recovered_ids = {item["id"] for item in recovered_claims}
-    new_ids = [item["id"] for item in data["written"]]
-    assert not recovered_ids.intersection(new_ids)
-    assert new_ids == ["CLM-20261202-004", "CLM-20261202-005"]
-    final = contents(env)
-    assert sorted(item["id"] for item in final) == [
+    assert {"CLM-20261202-002", "CLM-20261202-003"} <= recovered_ids
+    assert recovered_ids <= {item["id"] for item in final}
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        head_claims = [
+            item
+            for topic in claims_store.list_topics()
+            for item in formats.parse_topic_file(
+                env.repo.show(f"memory/claims/{topic['slug']}.md"))["claims"]]
+    assert sorted(item["id"] for item in head_claims) == [
         f"CLM-20261202-{n:03d}" for n in range(1, 6)]
-    assert {item["id"]: item for item in final if item["id"] in recovered_ids} == {
-        item["id"]: item for item in recovered_claims}
     assert gitwriter.list_requests(Path(env.cfg["state_dir"]))["active"] == []
 
 
@@ -229,7 +250,8 @@ def test_inventory_and_ids_ignore_uncommitted_files(env):
     env.repo.write("memory/claims/fake.md", "# Fake\n\n## CLM-20261202-999 · Not committed\n".encode())
     assert add(env, draft()) == 0
     assert contents(env)[0]["id"] == "CLM-20261202-001"
-    assert "fake" not in claims.read_topics(env.repo)
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        assert "fake" not in {topic["slug"] for topic in claims_store.list_topics()}
 
 
 def test_new_topic_requires_title_and_header(env, capsys):
@@ -257,7 +279,7 @@ def test_quote_dates_preserve_level_one_milliseconds(env):
                                                  {"ref": REF, "text": WORDS}])) == 0
     claim = contents(env)[0]
     assert claim["said_at"] == "2026-12-02T12:00:00.123Z"
-    assert claim["quotes"][0]["said_at"] == "2026-12-02T12:00:00.123Z"
+    assert claim["quotes"][0]["ref"] == ref
     assert claim["holds_until"] == "2026-12-09T12:00:00.123Z"
 
 
@@ -270,12 +292,14 @@ def test_caller_categories_and_dry_run(env, category, capsys):
     assert add(env, draft(), dry=True) == 0
     assert env.repo.head() == before
     assert not (env.repo.path / "memory/claims/audits-and-findings.md").exists()
+    assert not contents(env)
     code = add(env, draft())
     allowed = category in {"terminal", "claim-writer"}
     assert code == (0 if allowed else 1)
     if allowed:
-        assert contents(env)[0]["written"]["by"] == (
-            "terminal" if category == "terminal" else "claim-writer cc-writer")
+        assert contents(env)[0]["id"] == "CLM-20261202-001"
+        assert ("Written-By: terminal" if category == "terminal"
+                else "Written-By: claim-writer cc-writer") in env.repo.head_message()
     else:
         assert "caller is " + category in capsys.readouterr().out
         assert env.repo.head() == before
@@ -308,7 +332,7 @@ def test_revoke_confirm_and_read_filters(env, capsys):
     assert claims.cmd_claim_revoke(args, env.cfg) == 0
     assert contents(env)[0]["state"] == "revoked"
     assert contents(env)[0]["revoked"] == {"at": "2026-12-02T12:00:00Z",
-                                          "reason": "Dan replaced the rule.", "by_turn": REF}
+                                          "reason": "Dan replaced the rule."}
     assert contents(env)[0]["heading"] == draft()["heading"]
 
 
@@ -388,11 +412,11 @@ def test_digest_eastern_day_classes_context_abbreviation_and_fate(env):
         {"class": "unsure", "text": "| A table | not his own words |"}])
     env.db.add_edges([{"src": key + "¶2", "rel": "confirms", "dst": "ruling:DR-20261202-001"}])
     env.db.commit()
-    text = claims.build_digest(env.db, "2026-12-02", company_pattern="AcmeCorp")
-    front = yaml.safe_load(text.split("---", 2)[1])
-    assert front["day"] == "2026-12-02"
-    assert front["turns"] == 2 and front["characters"] > len(pasted)
-    assert front["company"] is True
+    bundle = claims.build_digest(env.db, "2026-12-02", company_pattern="AcmeCorp")
+    assert bundle.day == "2026-12-02"
+    assert bundle.turns == 2 and bundle.characters > len(pasted)
+    assert bundle.company is True
+    text = bundle.markdown
     assert "### 05:00 EST · Manager-Session-351 · turn 11223344 · " + key in text
     assert "> answering the Manager: " in text
     assert "Manager context:" not in text  # Only its last 600 characters.
@@ -403,10 +427,10 @@ def test_digest_eastern_day_classes_context_abbreviation_and_fate(env):
     assert text.index("turn 11223344") < text.index("turn d394e9cc")
     # Before 05:00 UTC is still the prior Eastern day.
     add_turn(env.db, "h:claude:cc-fixture#previous-day", at=NOW.replace(hour=4))
-    assert "previous" not in claims.build_digest(env.db, "2026-12-02")
+    assert "previous" not in claims.build_digest(env.db, "2026-12-02").markdown
     # The printed zone follows daylight saving time, not a hard-coded EST.
     add_turn(env.db, "h:claude:cc-fixture#summer", at=NOW.replace(month=7))
-    assert "08:00 EDT" in claims.build_digest(env.db, "2026-07-02")
+    assert "08:00 EDT" in claims.build_digest(env.db, "2026-07-02").markdown
 
 
 def test_run_files_first_message_agents_and_own_id(env, monkeypatch, capsys):
@@ -428,18 +452,22 @@ def test_run_files_first_message_agents_and_own_id(env, monkeypatch, capsys):
     assert claims.cmd_claims_run(args, env.cfg) == 0
     data = json.loads(capsys.readouterr().out.splitlines()[-1])
     folder = Path(env.cfg["state_dir"]) / "claims/runs" / data["run"]
-    record = json.loads((folder / "run.json").read_text())
+    record = claims._previous_runs(env.cfg)[0]
     assert record["state"] == "running"
     assert record["session"] in data["wait_command"]
     assert record["since"] == int((NOW - timedelta(days=1)).timestamp() * 1000)
     assert record["until"] == int(NOW.timestamp() * 1000)
     assert sorted(p.name for p in folder.iterdir()) == [
         "candidates", "digest-2026-12-01.md", "digest-2026-12-02.md", "drafts", "helpers",
-        "horizon.md", "inventory.md", "l2-leads.md", "run.json"]
+        "horizon.md", "inventory.md", "l2-leads.md"]
     leads = (folder / "l2-leads.md").read_text()
     assert "Manager lead · [ap:LEAD] · Manager-Session-351 · ref wf:lead" in leads
     assert "✓ " + REF in leads and "✗ not found" in leads
-    assert calls[0]["labels"] == {"kind": "claim-writer", "memory_role": "claim-writer", "run": data["run"]}
+    labels = calls[0]["labels"]
+    # The H05+H16 launch stamp adds accounting labels to every seat; the run
+    # attribution this test owns is the exact kind, memory role and run label.
+    assert (labels["kind"], labels["memory_role"], labels["run"]) == (
+        "claim-writer", "claim-writer", data["run"])
     assert calls[0]["model"] == "anthropic/claude-opus-5-5"
     assert calls[0]["effort"] == "xhigh" and calls[0]["context_target"] == 0.6
     prompt = calls[0]["prompt"]
@@ -464,7 +492,7 @@ def test_no_l2_leads_is_one_line_and_missing_horizon_is_not_copied(env, monkeypa
     fake_launcher(monkeypatch, calls)
     assert claims.cmd_claims_run(Namespace(store=env.db, since="1d", no_wait=True, json=True), env.cfg) == 0
     record = claims._previous_runs(env.cfg)[0]
-    folder = claims._run_file(env.cfg, record["run"]).parent
+    folder = Path(env.cfg["state_dir"]) / "claims/runs" / record["run"]
     assert not (folder / "horizon.md").exists()
     assert (folder / "l2-leads.md").read_text() == "No level-2 leads are indexed in this window.\n"
 
@@ -501,9 +529,11 @@ def test_busy_previous_run_exits_zero_without_ingest_or_new_run(env, monkeypatch
     import oc_claude
 
     run_config(env)
-    path = claims._run_file(env.cfg, "CW-20261202-110000")
-    claims._save_json(path, {"run": "CW-20261202-110000", "session": "cc-busy", "state": "running",
-                              "until": int(NOW.timestamp() * 1000)})
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        claims_store.create_run(
+            "CW-20261202-110000", state="running",
+            started_at_ms=int(NOW.timestamp() * 1000), session_id="cc-busy",
+            summary={"until": int(NOW.timestamp() * 1000)})
     monkeypatch.setattr(oc_claude, "status", lambda eid: {"busy": eid == "cc-busy"})
     monkeypatch.setattr(claims, "_ingest", lambda *_: pytest.fail("a busy run must skip ingest"))
     assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=False), env.cfg) == 0
@@ -577,3 +607,184 @@ def test_ingest_tolerates_only_unbuilt_a2(monkeypatch):
         returncode=1, stdout="ingest L2: not built yet (piece A2)\ningest failed: broken reader", stderr=""))
     with pytest.raises(RuntimeError, match="broken reader"):
         claims._ingest("1,2")
+
+
+# WO-A1/WO-A2 remediation: cross-file supersession import and Group P restore identity.
+def legacy_claim(**fields):
+    """One committed legacy claim record; the strict importer owns every validation decision."""
+    return {
+        "id": "CLM-20261201-001", "heading": "An older rule in the later topic file",
+        "body": "The later topic file keeps this statement until a newer claim replaces it.",
+        "kind": "rule", "scope": "standing", "state": "active",
+        "said_at": "2026-12-01T12:00:00Z", "programs": ["[ap:31RYU5]"],
+        "quotes": [], "supersedes": [],
+        **fields,
+    }
+
+
+def legacy_topic(slug, *records):
+    title = slug.replace("-", " ").title()
+    return formats.render_topic_file({
+        "title": title, "header": f"> {title}, rendered from the claims store.",
+        "claims": list(records)})
+
+
+def commit_claims(env, files, message="Legacy claims fixture"):
+    with env.repo.bulk():
+        for path, text in files.items():
+            env.repo.write(path, text.encode("utf-8"))
+        env.repo.add(sorted(files))
+        env.repo.commit(message + "\n")
+
+
+def test_import_supersession_across_topic_files_commits_every_link(env):
+    """An alphabetically earlier topic file may supersede a later file's claim, atomically."""
+    older = legacy_claim(topic="zz-older")
+    newer = legacy_claim(id="CLM-20261202-001", topic="aa-newer",
+                         heading="The newer rule replaces the old one",
+                         supersedes=[older["id"]])
+    commit_claims(env, {
+        "memory/claims/aa-newer.md": legacy_topic("aa-newer", newer),
+        "memory/claims/zz-older.md": legacy_topic("zz-older", older),
+    })
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        imported = claims_store.import_from_git(env.repo, Path(env.cfg["state_dir"]))
+        assert imported["claims"] == 2 and imported["runs"] == 0
+        states = {row["claim_id"]: row["state"] for row in claims_store.db.execute(
+            "SELECT claim_id, state FROM mem_claims")}
+        assert states == {older["id"]: "active", newer["id"]: "active"}
+        links = [tuple(row) for row in claims_store.db.execute(
+            "SELECT claim_id, superseded_claim_id FROM mem_claim_supersedes")]
+        assert links == [(newer["id"], older["id"])]
+        assert claims_store.meta()["imported_from_git_sha"] == env.repo.head()
+
+
+def test_import_refuses_a_dangling_supersession_before_writing_any_row(env):
+    """A superseded id outside the staged corpus fails by file and line with zero rows committed."""
+    dangling = legacy_claim(topic="aa-newer", supersedes=["CLM-20261203-004"])
+    commit_claims(env, {"memory/claims/aa-newer.md": legacy_topic("aa-newer", dangling)})
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        with pytest.raises(ValueError) as caught:
+            claims_store.import_from_git(env.repo, Path(env.cfg["state_dir"]))
+        message = str(caught.value)
+        assert "memory/claims/aa-newer.md:" in message
+        assert "unknown superseded claim id: 'CLM-20261203-004'" in message
+        assert message.split("aa-newer.md:", 1)[1].split(":", 1)[0].isdigit()
+        for table in ("mem_claim_topics", "mem_claims", "mem_claim_quotes",
+                      "mem_claim_programs", "mem_claim_supersedes"):
+            assert claims_store.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+        assert claims_store.meta()["imported_from_git_sha"] is None
+
+
+def _group_p_catalog(tmp_path):
+    """The real Group P declaration (restore marker included) over pytest's private home."""
+    from backup import catalog as backup_catalog
+
+    value = json.loads((Path(__file__).resolve().parent.parent / "config/backup.json")
+                       .read_text(encoding="utf-8"))
+    value.update(home=str(tmp_path / "home"), local_root=str(tmp_path / "vault"),
+                 state_dir=str(tmp_path / "backup-state"), library_root=None,
+                 decisions_dir=str(tmp_path / "decisions"), stage_reserve_bytes=0)
+    value["groups"] = {group: value["groups"][group] for group in ("P", "M")}
+    (tmp_path / "home").mkdir(exist_ok=True)
+    path = tmp_path / "backup-config.json"
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return backup_catalog.load_catalog(path, Path(value["decisions_dir"]))
+
+
+def _pack_group_p(catalog, claims_path, vault, zones, name):
+    """A real online snapshot, packed under a clean snapshot receipt as the backup engine leaves it."""
+    snapshot = vault.sqlite_snapshot(claims_path, "P", catalog, zones["stage"])
+    assert snapshot["quick_check"] == "ok"
+    staged = Path(snapshot["staged"])
+    folder = zones["snapshots"].container / name
+    folder.mkdir()
+    packed = folder / "P.sqlite3.gz"
+    with gzip.open(packed, "wb") as sink:
+        sink.write(staged.read_bytes())
+    checksum = hashlib.sha256(packed.read_bytes()).hexdigest()
+    entry = {"status": "ok", "held_in": name, "mode": "packed", "kind": "sqlite",
+             "bytes": staged.stat().st_size,
+             "packed": [{"file": packed.name, "sha256": checksum,
+                         "bytes": packed.stat().st_size}]}
+    (folder / "receipt.json").write_text(json.dumps({
+        "groups": {"P": entry}, "checksums": {packed.name: checksum},
+        "started_at": "2026-12-11T12:00:00Z"}), encoding="utf-8")
+    assert vault.guarded_delete(staged, zones["stage"], catalog) is True
+    return name
+
+
+def test_group_p_restore_rotates_identity_and_level_four_rebuilds(env, tmp_path, monkeypatch):
+    """Restored claims.sqlite3 gets a fresh store_id; even a seq that caught up again rebuilds L4."""
+    from backup import vault
+    from memory import l45_files
+
+    catalog = _group_p_catalog(tmp_path)
+    marker = catalog.home / ".local/state/opencode-companion/memory/claims-restore-marker.json"
+    declared = catalog.groups["P"].restore
+    assert declared["restore_marker"] == (
+        ".local/state/opencode-companion/memory/claims-restore-marker.json")
+    claims_path = catalog.home / ".local/state/opencode-companion/memory/claims.sqlite3"
+    cfg = {**env.cfg, "claims_db_path": str(claims_path)}
+    now_ms = int(NOW.timestamp() * 1000)
+
+    def draft(heading):
+        return {"topic_title": "Restore checks",
+                "topic_header": "The claims a restored copy must reconcile.",
+                "claim": {"topic": "restore-checks", "heading": heading, "kind": "rule",
+                          "scope": "standing", "said_at": "2026-12-02T12:00:00Z",
+                          "quotes": [], "programs": [], "supersedes": []}}
+
+    with ClaimsStore(claims_path) as claims_store:
+        seeded = claims_store.add_claims([draft("Claim C before the backup")],
+                                         day="20261202", now_ms=now_ms)
+        assert [item["state"] for item in seeded["accepted"]] == ["active"]
+        claim_c = seeded["accepted"][0]["id"]
+        identity_before = claims_store.meta()["store_id"]
+
+    vault.init_vaults(catalog)
+    zones = vault.zones(catalog)
+    name = _pack_group_p(catalog, claims_path, vault, zones, "20261211T1200Z-6h-claims")
+
+    with ClaimsStore(claims_path) as claims_store:
+        added = claims_store.add_claims([draft("Claim D after the backup")],
+                                        day="20261202", now_ms=now_ms + 1)
+        claim_d = added["accepted"][0]["id"]
+        assert claim_d != claim_c and claims_store.meta()["seq"] == 2
+        assert claims_store.meta()["store_id"] == identity_before
+
+    args = Namespace(store=env.db, full=False, now_ms=now_ms)
+    first = l45_files.ingest_claims(args, cfg)
+    assert first["mode"] == "rebuild" and first["documents"] == 2
+    watermark = store.get_watermark(env.db, "l4_claims")
+    assert watermark["store_id"] == identity_before and watermark["cursor_int"] == 2
+
+    monkeypatch.setattr(vault, "owner_running", lambda *args, **kwargs: [])
+    restored = vault.restore_in_place(catalog, "P", name, now=NOW)
+    assert restored["quick_check"] == restored["quick_check_in_place"] == "ok"
+    assert Path(restored["restore_marker"]) == marker
+    pending = json.loads(marker.read_text(encoding="utf-8"))
+    assert pending["group"] == "P" and pending["consumed_at"] is None
+
+    with ClaimsStore(claims_path) as claims_store:
+        identity_after = claims_store.meta()["store_id"]
+        assert identity_after != identity_before
+        assert claims_store.meta()["seq"] == 1  # the restored copy holds claim C alone
+        assert claims_store.get_claim(claim_d) is None
+        revoked = claims_store.revoke_claim(
+            claim_c, revoked_at="2026-12-02T13:00:00Z",
+            reason="Restored-copy reconciliation check.", now_ms=now_ms + 2)
+        assert revoked["state"] == "revoked"
+        assert claims_store.meta()["seq"] == 2  # caught back up with the old watermark
+    consumed = json.loads(marker.read_text(encoding="utf-8"))
+    assert consumed["consumed_at"] is not None
+    assert marker.stat().st_mode & 0o777 == 0o600
+
+    second = l45_files.ingest_claims(args, cfg)
+    assert second["mode"] == "rebuild"
+    docs = {row["key"]: row["adjudication_state"] for row in env.db.execute(
+        "SELECT key, adjudication_state FROM docs WHERE level=4")}
+    assert docs["claim:" + claim_c] == "revoked"
+    assert "claim:" + claim_d not in docs
+    watermark = store.get_watermark(env.db, "l4_claims")
+    assert watermark["store_id"] == identity_after and watermark["cursor_int"] == 2

@@ -41,7 +41,8 @@ def expected_identity(program, number, *, current=True, conductor=True, bound=Tr
     return {
         "tenure": {
             "role": "conductor", "scope": f"program:{program}", "number": number,
-            "sub_ordinal": 0, "current": current,
+            # W4-A: the authority's ``seats_tenures.sub_ordinal`` is TEXT and is read verbatim; no seed gives one here.
+            "sub_ordinal": "", "current": current,
         } if bound and conductor else None,
         "conductor_n": number, "is_conductor": conductor,
         "kind": "conductor" if conductor else kind,
@@ -61,8 +62,8 @@ def identity_errors(actual, expected, label):
         if key == "tenure" and isinstance(wanted, dict) and isinstance(actual.get(key), dict):
             if actual[key].get("current") is not wanted["current"]:
                 errors.append(f"{label}: tenure.current is not the expected boolean")
-            if type(actual[key].get("number")) is not int or type(actual[key].get("sub_ordinal")) is not int:
-                errors.append(f"{label}: tenure number and sub_ordinal must be integers")
+            if type(actual[key].get("number")) is not int or type(actual[key].get("sub_ordinal")) is not str:
+                errors.append(f"{label}: tenure number must be an int and sub_ordinal the authority's text")
     if "bound" in actual or isinstance(actual.get("tenure"), dict) and "bound" in actual["tenure"]:
         errors.append(f"{label}: fabricated bound key")
     return errors
@@ -73,9 +74,10 @@ def room_over(store):
 
 
 def test_room_session_projects_conductor_tenure_across_three_backends():
-    claude, opencode, neon = "cc-bound-070", "ses_bound071", "agy-bound-072"
-    stopped, older = "cc-stopped-085", "ses_older082"
-    presync = "agy-presync-069"
+    claude, opencode, neon = ("cc-00000000-0000-4000-8000-000000000070", "ses_bound071",
+                              "agy-00000000-0000-4000-8000-000000000072")
+    stopped, older = "cc-00000000-0000-4000-8000-000000000085", "ses_older082"
+    presync = "agy-00000000-0000-4000-8000-000000000069"
     stopped_program, presync_program = "[ap:STOP01]", "[ap:PRESYN]"
     rows = [
         session_row(claude, number=70),
@@ -108,9 +110,10 @@ def test_room_session_projects_conductor_tenure_across_three_backends():
         presync: expected_identity(presync_program, 69, bound=False),
     }
     with closing(make_meta_store(sessions=rows, programs=programs, tenures=tenures)) as store:
-        columns = list(store.read("SELECT * FROM meta_tenures LIMIT 1")[0].keys())
-        assert columns == ["program", "number", "session", "state", "since", "until"]
-        assert all(set(row) == set(columns) for row in index.tenures(store, PROGRAM))
+        columns = set(store.read("SELECT * FROM seats_tenures LIMIT 1")[0].keys())
+        rows = index.tenures_for(store, PROGRAM)
+        assert columns and all(columns <= set(row) for row in rows)
+        assert {(row["number"], row["session"]) for row in rows} == {(70, claude), (71, opencode), (72, neon)}
         room = room_over(store)
         statements = []
         store.db.set_trace_callback(statements.append)
@@ -136,7 +139,7 @@ def test_room_session_projects_conductor_tenure_across_three_backends():
 
 
 def test_conductor_fork_never_promoted_and_preserves_base_conductor_n():
-    base, fork = "agy-base-072", "agy-self-fork"
+    base, fork = "agy-00000000-0000-4000-8000-000000000072", "agy-00000000-0000-4000-8000-000000000099"
     rows = [
         session_row(base, kind=None, role="worker", labels={"standing_role": "conductor"}),
         session_row(fork, kind="fork", role="worker", parent=base,
@@ -164,7 +167,9 @@ def test_batch_sessions_reads_program_tenures_once_no_n_plus_one(monkeypatch):
     rows, tenures, expected = [], [], {}
     for p_index, program in enumerate(programs):
         for offset, prefix in enumerate(("cc-", "ses_", "agy-")):
-            number, sid = 70 + offset, f"{prefix}batch{p_index}{offset:02d}"
+            number = 70 + offset
+            sid = (f"{prefix}batch{p_index}{offset:02d}" if prefix == "ses_"
+                   else f"{prefix}00000000-0000-4000-8000-{p_index * 10 + offset:012d}")
             rows.append(session_row(
                 sid, program=program, number=number, kind=None if prefix == "agy-" else "conductor",
                 role="worker" if prefix == "agy-" else "conductor",
@@ -175,7 +180,7 @@ def test_batch_sessions_reads_program_tenures_once_no_n_plus_one(monkeypatch):
     with closing(make_meta_store(
         sessions=rows, programs=[{"handle": p, "kind": "full"} for p in programs], tenures=tenures,
     )) as store:
-        real_tenures, real_grouped, calls, grouped = index.tenures, index.tenures_by_program, [], []
+        real_tenures, real_grouped, calls, grouped = index.tenures_for, index.tenures_by_program, [], []
 
         def counted(given_store, program):
             calls.append(program)
@@ -185,7 +190,7 @@ def test_batch_sessions_reads_program_tenures_once_no_n_plus_one(monkeypatch):
             grouped.append(None)
             return real_grouped(given_store)
 
-        monkeypatch.setattr(index, "tenures", counted)
+        monkeypatch.setattr(index, "tenures_for", counted)
         monkeypatch.setattr(index, "tenures_by_program", counted_grouped)
         room = room_over(store)
         errors = []
@@ -223,7 +228,7 @@ def test_antigravity_wire_role_untouched_and_codebook_workers_stay_workers():
     for n, stamp in enumerate(("RECON_FALLBACK", "IMPL.code", "MGR_TOOL.desk_report", "worker", "helper")):
         kind = "helper" if stamp == "helper" else "desk_report" if stamp == "MGR_TOOL.desk_report" else "worker"
         rows.append(session_row(
-            f"agy-worker-{n}", kind=kind, role=stamp,
+            f"agy-00000000-0000-4000-8000-{n:012d}", kind=kind, role=stamp,
             labels={"row": stamp, "kind": kind, "conductor_n": 72},
         ))
     with closing(make_meta_store(sessions=rows, programs=[{"handle": PROGRAM, "kind": "full"}])) as store:

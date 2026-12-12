@@ -66,7 +66,8 @@ ROUTES = {'/api/history/programs': ('before', 'limit'), '/api/history/sessions':
           '/api/history/trimmed': ()}
 UNIT_COLUMNS = 'unit_key, kind, program_core, first_at, last_at, sessions, cost_usd, sealed_at'
 SESSION_COLUMNS = ('key, unit_key, backend, id, native_uuid, parent_key, kind, title, chosen_name, cwd, created_at, '
-                   'last_at, models_json, turn_facts_json, telemetry_json, source_json, body_sha256, archived_at, pruned_at')
+                   'last_at, models_json, turn_facts_json, telemetry_json, source_json, body_sha256, archived_at, '
+                   'pruned_at, role, is_subagent, agent_id, manager_ordinal, manager_sub_ordinal')
 _DECODER = json.JSONDecoder()
 
 
@@ -470,6 +471,16 @@ class _Rows:
                 row['role'] = 'history'
             row.update(executionId=None, generation=None, state='unmanaged-history', createdAt=created, liveState=None,
                        lifecycle='ended', successor=None, lastContext=None)
+        # Stored canonical v3 columns win over stale source_json or host labels: the archive is the authority.
+        if m['role']:
+            row['role'] = m['role']
+        if m['manager_ordinal'] is not None:
+            from manager_session_ids import ManagerSessionId, format_short_stamp
+            row['managerSession'] = format_short_stamp(
+                ManagerSessionId(m['manager_ordinal'], m['manager_sub_ordinal'] or ''))
+        if m['is_subagent']:
+            row['role'] = m['role'] or 'subagent'
+            row['agentId'] = m['agent_id'] or (agent.group(2) if agent else source.get('agentId'))
         claude_launch.apply_names([row], {row['uuid']: m['chosen_name']} if m['chosen_name'] else {})
         if row['source'] == 'native' and not agent and 'displayRole' not in row:
             role = folder_role(row['cwd'], bool(row.get('sessionLabel')))
@@ -757,7 +768,7 @@ class HistoryArchive:
     #   id=opc-history@HistoryArchive.sessions,
     #   slice_labels=opc-history,
     #   kind=ast,
-    #   comment=Read one whole archived unit or exact Claude OpenCode and Neon session keys with their unit context; optional native rows share the existing host sidebar shape, missing keys stay explicit and no conversation body or live source is read.,
+    #   comment=Read one whole archived unit or exact Claude OpenCode and Neon session keys with their unit context; optional native rows share the existing host sidebar shape, whose canonical stored role, Manager short stamp and subagent agent id always win over stale source_json, missing keys stay explicit and no conversation body or live source is read.,
     # ]
     def sessions(self, unit=None, keys=None) -> dict:
         """Read stored rows for one unit or exact permanent keys, including Antigravity host keys."""

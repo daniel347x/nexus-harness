@@ -210,6 +210,9 @@ def test_info_prints_one_neutral_doctrine_drift_line(monkeypatch):
         assert len(lines) == 1 and drift in lines[0]
         assert "skipped prompt overrides or worker-only marker faults" in lines[0]
         assert "kept the OpenCode wording" not in lines[0]
+        detailed = []
+        oc_agy.info(EID, host=H1Host(row, []), turn=turn, out=detailed.append, diagnostics=True)
+        assert f"prompt_drift: {drift}" in detailed
 
 
 def test_info_is_silent_when_prompt_drift_is_absent_or_empty():

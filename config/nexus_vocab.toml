@@ -1,0 +1,8 @@
+schema_version = 1
+source = "nexus:system.config.get"
+
+[dock]
+anchor_dock_tags = ["#wfy-ns", "#mealplan-docks"]
+local_dock_postfixes = ["local"]
+favorite_dock_postfixes = ["fav"]
+deprecated_dock_postfixes = ["deprecated"]

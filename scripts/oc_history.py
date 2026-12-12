@@ -37,6 +37,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import tomllib
 import zlib
 
 # The archiver's only persistent outputs are its configured data/logs, not
@@ -44,8 +45,10 @@ import zlib
 sys.dont_write_bytecode = True
 
 import history_capture_units
+import manager_session_ids
 import oc_client
 import oc_history_settings
+import session_ids
 from oc_claude_view import queued_message
 import oc_seal_ledger
 from claude_headless.catalog.rules import program_of as list_program, recency as list_recency  # the one copy (§3)
@@ -62,13 +65,34 @@ from opencode_programs import opencode_row, _core, SESSION_ID
 # keeps what V2 dropped: Claude messages delivered into a running turn (queued_command attachments) and OpenCode's
 # end-of-turn marker (`end`) and notices (origin synthetic). An older row is copied again once (cheap_match), and
 # valid_turns accepts every shape, so V1 and V2 bodies stay valid where no source is left.
-SCHEMA_VERSION, ARCHIVE_VERSION = 2, 3
+# ARCHIVE_VERSION 4 adds each turn's persisted authorship (`author_kind`, a closed TURN_AUTHOR_KINDS value) and its
+# offset-addressed `segments` (character ranges into the same `text`, never duplicated prose), so memory reads a
+# turn's authorship instead of recomputing it; V1-V3 bodies are read and backfilled, never rewritten in place.
+SCHEMA_VERSION, ARCHIVE_VERSION = 3, 4
 NOTICE_LABEL = 1000                              # characters of an OpenCode notice History keeps: its wake label
+# v3: one closed lowercase role vocabulary. An archived role is never the live host catalog's spelling ('Manager' is
+# the live select's word, never a stored one); unknown live roles raise, unknown historical ones become 'utility'
+# with their raw value kept in notes_json.legacy_role by the one-time migration.
+ARCHIVE_ROLES: tuple[str, ...] = ('manager', 'conductor', 'worker', 'helper', 'seat', 'base', 'subagent', 'standing',
+                                  'desk', 'proxy', 'utility')
+ROLE_ALIASES: dict[str, str] = {'manager_fork': 'worker', 'conductor_fork': 'conductor', 'seat_fork': 'seat',
+                                'warm': 'base', 'desk_report': 'desk', 'claim-writer': 'utility',
+                                'engine-daily': 'utility', 'boom': 'utility', 'finder': 'utility', 'probe': 'utility'}
+# The mailbox's one closed author vocabulary plus the agent's own turns: loaded from its one config source, never a
+# second copy. `assistant` is History's own name for the agent side of a turn, not a mailbox author.
+_ACTORS_PATH = Path(__file__).resolve().parents[1] / 'config' / 'actors.toml'
+TURN_AUTHOR_KINDS: tuple[str, ...] = tuple(
+    tomllib.loads(_ACTORS_PATH.read_text(encoding='utf-8'))['author_kinds']['values']) + ('assistant',)
+SEGMENT_KINDS = ('said', 'relayed', 'pasted', 'unsure', 'reply_prefix', 'reply_user', 'assistant')
 SESSION_TYPES = (
     ('key', 'TEXT PRIMARY KEY NOT NULL'), ('unit_key', 'TEXT NOT NULL'),
-    ('backend', 'TEXT NOT NULL'), ('id', 'TEXT NOT NULL'), ('native_uuid', 'TEXT'),
+    ('backend', "TEXT NOT NULL CHECK(backend IN ('claude','antigravity','opencode'))"),
+    ('id', 'TEXT NOT NULL'),
+    ('native_uuid', 'TEXT NOT NULL CHECK(length(native_uuid) > 0)'),
     ('program_core', 'TEXT'), ('parent_key', 'TEXT'), ('kind', 'TEXT NOT NULL'),
-    ('role', 'TEXT'), ('title', 'TEXT'), ('chosen_name', 'TEXT'), ('socket', 'TEXT'),
+    ('role', "TEXT CHECK(role IS NULL OR role IN ('manager','conductor','worker','helper','seat','base','subagent',"
+             "'standing','desk','proxy','utility'))"),
+    ('title', 'TEXT'), ('chosen_name', 'TEXT'), ('socket', 'TEXT'),
     ('manager_session', 'TEXT'), ('cwd', 'TEXT'), ('created_at', 'INTEGER NOT NULL'),
     ('first_at', 'INTEGER'), ('last_at', 'INTEGER NOT NULL'), ('close_reason', 'TEXT'),
     ('outcome', 'TEXT'), ('cost_usd', 'REAL'), ('tokens_json', 'TEXT'),
@@ -79,8 +103,14 @@ SESSION_TYPES = (
     ('body_sha256', 'TEXT NOT NULL'), ('body_bytes', 'INTEGER NOT NULL'),
     ('archived_at', 'INTEGER NOT NULL'), ('pruned_at', 'INTEGER'), ('restored_at', 'INTEGER'),
     ('archive_version', 'INTEGER NOT NULL'),
+    ('is_subagent', 'INTEGER NOT NULL DEFAULT 0 CHECK(is_subagent IN (0, 1))'),
+    ('agent_id', 'TEXT CHECK(agent_id IS NULL OR (is_subagent = 1 AND length(agent_id) > 0))'),
+    ('manager_ordinal', 'INTEGER CHECK(manager_ordinal IS NULL OR manager_ordinal >= 1)'),
+    ('manager_sub_ordinal', "TEXT CHECK(manager_sub_ordinal IS NULL OR (manager_ordinal IS NOT NULL "
+                            "AND length(manager_sub_ordinal) = 1 AND manager_sub_ordinal BETWEEN 'a' AND 'z'))"),
 )
 SESSION_COLUMNS = tuple(name for name, _ in SESSION_TYPES)
+TURN_COLUMNS = ('key', 'seq', 'turn_id', 'role', 'ts', 'origin', 'author_kind', 'segments_json')
 UNIT_COLUMNS = ('unit_key', 'kind', 'program_core', 'first_at', 'last_at', 'sessions',
                 'cost_usd', 'backends_json', 'sealed_at', 'seal', 'telemetry_json', 'archived_at')
 DDL = f"""
@@ -92,6 +122,8 @@ CREATE TABLE IF NOT EXISTS sessions ({','.join(n + ' ' + t for n, t in SESSION_T
 CREATE INDEX IF NOT EXISTS sessions_unit_last ON sessions(unit_key,last_at);
 CREATE INDEX IF NOT EXISTS sessions_program ON sessions(program_core);
 CREATE INDEX IF NOT EXISTS sessions_last ON sessions(last_at);
+CREATE INDEX IF NOT EXISTS sessions_manager_ord ON sessions(manager_ordinal, manager_sub_ordinal)
+    WHERE manager_ordinal IS NOT NULL;
 CREATE TABLE IF NOT EXISTS bodies (key TEXT PRIMARY KEY REFERENCES sessions(key),
     codec TEXT NOT NULL CHECK(codec = 'zlib-json'), body BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS units (unit_key TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL,
@@ -102,6 +134,28 @@ CREATE INDEX IF NOT EXISTS units_last ON units(last_at DESC,unit_key DESC);
 CREATE TABLE IF NOT EXISTS facts (key TEXT PRIMARY KEY,
     version INTEGER NOT NULL, codec TEXT NOT NULL CHECK(codec = 'zlib-json'), body BLOB NOT NULL, sha256 TEXT NOT NULL);
 """
+TURNS_DDL = """
+CREATE TABLE IF NOT EXISTS session_turns (
+    key TEXT NOT NULL REFERENCES sessions(key) ON DELETE CASCADE,
+    seq INTEGER NOT NULL CHECK(seq >= 0),
+    turn_id TEXT,
+    role TEXT NOT NULL CHECK(role IN ('user','assistant')),
+    ts INTEGER,
+    origin TEXT,
+    author_kind TEXT NOT NULL CHECK(author_kind IN (
+        'dan','relayed_dan','agent_steer','desk_ruling','inbox_batch','system_notice',
+        'opener','diagnostic','interrupt','recovery','manager_coordination',
+        'unknown_legacy','assistant')),
+    segments_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(segments_json)),
+    PRIMARY KEY(key, seq));
+CREATE INDEX IF NOT EXISTS session_turns_author ON session_turns(key, author_kind);
+"""
+DDL += TURNS_DDL
+
+
+class ArchiveMigrationRequired(RuntimeError):
+    """A read-only request met an archive older than this reader's schema (run the writer once to migrate)."""
+
 # The compact copy's telemetry rows (usage_db_turns), beside the body: {stamp, turns, tool_calls} in the ledger's
 # shape with epoch-ms clocks. A side table, so valid_turns, ARCHIVE_VERSION and the trim gate are untouched; an
 # older reader ignores it, an older backup simply has none. No foreign key: nothing that deletes a session row
@@ -130,12 +184,346 @@ def stamp_ms(value):
     return None
 
 
+# @beacon[
+#   id=opc-history@normalize_role,
+#   slice_labels=opc-history,opc-stores,
+#   kind=ast,
+#   comment=The one role normalizer: closed lowercase ARCHIVE_ROLES, the fixed ROLE_ALIASES map, an empty role becoming subagent only for a subagent kind, and an unknown live role raising instead of coercing while the one-time migration keeps it as utility plus its raw value in notes_json.legacy_role.,
+# ]
+def normalize_role(raw, *, kind=None, migration=False):
+    """``(canonical_role, legacy_note)``: ``legacy_note`` is the raw unknown historical role, else None."""
+    if raw is None or str(raw).strip() == '':
+        return ('subagent', None) if kind == 'subagent' else (None, None)
+    low = str(raw).strip().lower()
+    if low in ARCHIVE_ROLES:
+        return (low, None)
+    if low in ROLE_ALIASES:
+        return (ROLE_ALIASES[low], None)
+    if migration:
+        return ('utility', str(raw))
+    raise ValueError(f"unknown archive role: {raw!r}")
+
+
+def _session_ref(row, *, migration):
+    """The row's ``session_ids.SessionRef``; a live row must parse, a migrated one may fall back to its key."""
+    try:
+        return session_ids.parse_session_id(row.get('id'))
+    except ValueError:
+        if not migration:
+            raise ValueError(f"{row.get('key')}: invalid session id {row.get('id')!r}") from None
+    stripped = str(row.get('key') or '')
+    for prefix in ('claude:', 'opencode:', 'antigravity:'):
+        if stripped.startswith(prefix):
+            stripped = stripped[len(prefix):]
+            break
+    try:
+        return session_ids.parse_session_id(stripped)
+    except ValueError:
+        raise ValueError(f"{row.get('key')}: cannot backfill native_uuid") from None
+
+
+def _notes_with_legacy(row, updates):
+    """Preserve every existing notes_json key and add the migration's legacy readings beside them."""
+    try:
+        notes = json.loads(row.get('notes_json') or '{}')
+        if not isinstance(notes, dict):
+            notes = {'legacy_notes_json': notes}
+    except (ValueError, TypeError, RecursionError):
+        notes = {'legacy_notes_json': row.get('notes_json')}
+    notes.update(updates)
+    return compact(notes)
+
+
+def _prepare_session_row(row, *, migration=False):
+    """One v3 row from a live capture or a v1-v3 backup/migration image (identity, role, manager ordinals).
+
+    Live writes never coerce: an unparseable session id or manager_session raises ``ValueError`` naming the row's
+    key, before anything is written. The migration keeps what it cannot parse in ``notes_json`` and stores NULL.
+    """
+    out = dict(row)
+    out['role'], legacy_role = normalize_role(out.get('role'), kind=out.get('kind'), migration=migration)
+    if migration and isinstance(out.get('native_uuid'), str) and out['native_uuid']:
+        try:
+            ref = session_ids.parse_session_id(out.get('id'))   # only to read a Claude subagent id
+        except ValueError:
+            ref = None
+    elif migration:
+        ref = _session_ref(out, migration=True)
+        out['native_uuid'] = ref.native_id
+    else:
+        ref = _session_ref(out, migration=False)
+        out['native_uuid'] = ref.native_id
+    out['is_subagent'] = 1 if (out.get('kind') == 'subagent' or out.get('is_subagent')) else 0
+    if out['is_subagent'] == 0:
+        out['agent_id'] = None
+    elif not (isinstance(out.get('agent_id'), str) and out['agent_id']):
+        agent = ref.agent_id if ref is not None else None
+        if agent is None and out.get('backend') == 'claude':
+            try:
+                source = json.loads(out.get('source_json') or '{}')
+            except (ValueError, TypeError, RecursionError):
+                source = {}
+            if isinstance(source, dict) and isinstance(source.get('agentId'), str) and source['agentId']:
+                agent = source['agentId']
+        out['agent_id'] = agent or None
+    legacy_ms = None
+    raw_ms = out.get('manager_session')
+    if isinstance(raw_ms, str) and raw_ms.strip():
+        try:
+            msid = manager_session_ids.parse_manager_session(raw_ms, allow_bare=True)
+        except ValueError:
+            if not migration:
+                raise
+            out['manager_ordinal'] = None
+            out['manager_sub_ordinal'] = None
+            out['manager_session'] = None
+            legacy_ms = raw_ms
+        else:
+            out['manager_ordinal'] = msid.ordinal
+            out['manager_sub_ordinal'] = msid.sub_ordinal or None
+            out['manager_session'] = manager_session_ids.format_manager_session(msid)
+    elif out.get('manager_ordinal') is not None:
+        out['manager_sub_ordinal'] = out.get('manager_sub_ordinal') or None
+        out['manager_session'] = manager_session_ids.format_manager_session(
+            out['manager_ordinal'], out['manager_sub_ordinal'] or '')
+    else:
+        out['manager_ordinal'] = None
+        out['manager_sub_ordinal'] = None
+        out['manager_session'] = None
+    if legacy_role is not None or legacy_ms is not None:
+        out['notes_json'] = _notes_with_legacy(out, {
+            **({'legacy_role': legacy_role} if legacy_role is not None else {}),
+            **({'legacy_manager_session': legacy_ms} if legacy_ms is not None else {})})
+    return out
+
+
+def _classifier():
+    """``memory.l1_history``, imported once on first use (one classifier, no second regex set here)."""
+    global _L1_HISTORY
+    if _L1_HISTORY is None:
+        from memory import l1_history
+        _L1_HISTORY = l1_history
+    return _L1_HISTORY
+
+
+_L1_HISTORY = None
+
+
+def _reply_spans(text):
+    """``(start, end)`` of every unfenced Reply/plain section of ``text``, exactly as ``parse_replies`` splits them."""
+    chunking = _classifier().chunking
+    break_len, starts, fence, offset = len(_classifier().REPLY_BREAK), [0], None, 0
+    for line in text.splitlines(keepends=True):
+        if not fence and offset and text.endswith(_classifier().REPLY_BREAK, 0, offset):
+            starts.append(offset)
+        content = line.rstrip('\r\n')
+        opening = chunking.FENCE_OPEN.match(content)
+        if fence:
+            closing = chunking.FENCE_CLOSE.match(content)
+            if closing and closing[1][0] == fence[0] and len(closing[1]) >= len(fence):
+                fence = None
+        elif opening:
+            fence = opening[1]
+        offset += len(line)
+    return [(start, (starts[n + 1] - break_len) if n + 1 < len(starts) else len(text))
+            for n, start in enumerate(starts)]
+
+
+def _paragraph_spans(text):
+    """``(start, end)`` of each non-empty paragraph block; a fenced code block is one block."""
+    chunking = _classifier().chunking
+    spans, start, fence, offset = [], None, None, 0
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip('\r\n')
+        opening = chunking.FENCE_OPEN.match(content)
+        if fence:
+            closing = chunking.FENCE_CLOSE.match(content)
+            if closing and closing[1][0] == fence[0] and len(closing[1]) >= len(fence):
+                fence = None
+        elif opening:
+            fence = opening[1]
+        blank = not content.strip()
+        if start is None:
+            if not blank:
+                start = offset
+        elif blank and not fence:
+            spans.append((start, offset))
+            start = None
+        offset += len(line)
+    if start is not None:
+        spans.append((start, offset))
+    out = []
+    for begin, end in spans:
+        while end > begin and text[end - 1] in ' \t\r\n':
+            end -= 1
+        if end > begin:
+            out.append((begin, end))
+    return out
+
+
+def _shifted(spans, offset):
+    return [(start + offset, end + offset) for start, end in spans]
+
+
+def _valid_segments(segments, length):
+    """The exact segments_json item shape and its ordered, non-overlapping bounds inside one turn's text."""
+    if not isinstance(segments, list):
+        return False
+    last = 0
+    for segment in segments:
+        if not isinstance(segment, dict) or set(segment) != {'kind', 'start', 'end', 'item_key'}:
+            return False
+        if segment['kind'] not in SEGMENT_KINDS:
+            return False
+        if type(segment['start']) is not int or type(segment['end']) is not int:
+            return False
+        if not last <= segment['start'] <= segment['end'] <= length:
+            return False
+        if segment['item_key'] is not None and not isinstance(segment['item_key'], str):
+            return False
+        last = segment['end']
+    return True
+
+
+# @beacon[
+#   id=opc-history@classify_turn_metadata,
+#   slice_labels=opc-history,opc-stores,
+#   kind=ast,
+#   comment=The one turn classifier behind a body's author_kind and its offset-addressed segments: assistant turns are assistant; a user turn's L1 verdict (classify_turn, reused, never copied) maps onto the closed TURN_AUTHOR_KINDS and exact character ranges of its said relayed pasted unsure reply-prefix and reply-user parts, so memory slices prose instead of re-deriving it and no prose is duplicated. A relayed turn's range starts past its sender label and must slice back to the verdict text; an App Reply section takes its item_key from the paired L1 ReplySection in source order, never from the section string itself.,
+# ]
+def classify_turn_metadata(turn, prev_assistant_text=''):
+    """``(author_kind, segments)`` for one reduced turn; segments are ordered ranges into ``turn['text']``."""
+    raw = str(turn.get('text') or '')
+    if turn.get('role') == 'assistant':
+        kind = 'assistant'
+        segments = [{'kind': 'assistant', 'start': 0, 'end': len(raw), 'item_key': None}] if raw else []
+        return kind, _checked_segments(segments, raw)
+    l1 = _classifier()
+    verdict = l1.classify_turn(turn, prev_assistant_text)
+    if verdict.kind == 'drop':
+        return _drop_author_kind(verdict.reason), []
+    stripped = raw.strip()
+    base = raw.find(stripped) if stripped else 0
+    if verdict.kind == 'relayed':
+        head = l1.LABEL_HEAD.match(stripped)
+        body = stripped[head.end():] if head else stripped
+        tail = l1.LABEL_TAIL.search(body)
+        if tail:
+            body = body[:tail.start()]
+        addition = l1.ADDS.search(body)
+        if addition:
+            body = body[:addition.start()]
+        start = base + (head.end() if head else 0) + (len(body) - len(body.lstrip()))
+        end = start + len(verdict.text)
+        if verdict.text and raw[start:end] != verdict.text:
+            raise ValueError(f'relayed turn text is not at its computed offset: {start}-{end}')
+        return 'relayed_dan', _checked_segments(
+            [{'kind': 'relayed', 'start': start, 'end': end, 'item_key': None}]
+            if verdict.text else [], raw)
+    segments = []
+    if verdict.reply_sections:
+        replies = list(verdict.reply_sections)
+        found = 0
+        for section_start, section_end in _reply_spans(stripped):
+            section = stripped[section_start:section_end]
+            says = l1.USER_SAYS.search(section)
+            if l1.REPLY.match(section):
+                # parse_replies keeps one ReplySection per REPLY.match section, in this same source order.
+                item_key = replies[found].item_key if found < len(replies) else None
+                found += 1
+                prefix = section[:says.end()] if says else section
+                prefix_start = base + section_start + (len(prefix) - len(prefix.lstrip()))
+                prefix_end = base + section_start + len(prefix.rstrip())
+                if prefix_end > prefix_start:
+                    segments.append({'kind': 'reply_prefix', 'start': prefix_start, 'end': prefix_end,
+                                     'item_key': item_key})
+                user = section[says.end():] if says else ''
+                user_start = base + section_start + (says.end() if says else 0) + (len(user) - len(user.lstrip()))
+                user_end = base + section_start + (says.end() if says else 0) + len(user.rstrip())
+                if user_end > user_start:
+                    segments.append({'kind': 'reply_user', 'start': user_start, 'end': user_end,
+                                     'item_key': item_key})
+                continue
+            for start, end in _shifted(_paragraph_spans(section), base + section_start):
+                segments.append({'kind': l1.paragraph_class(stripped[start - base:end - base]),
+                                 'start': start, 'end': end, 'item_key': None})
+    else:
+        for start, end in _shifted(_paragraph_spans(stripped), base):
+            segments.append({'kind': l1.paragraph_class(raw[start:end]), 'start': start, 'end': end,
+                             'item_key': None})
+    return 'dan', _checked_segments(segments, raw)
+
+
+_DROP_AUTHOR_KINDS = {
+    'head:opener': 'opener', 'head:batch': 'inbox_batch', 'head:desk': 'desk_ruling',
+    'head:recovery': 'recovery', 'head:manager-coordination': 'manager_coordination',
+    'head:strip': 'diagnostic', 'head:finish': 'diagnostic', 'head:send-record': 'diagnostic',
+    'head:delivery-proof': 'diagnostic', 'tail:from': 'agent_steer', 'empty': 'dan',
+}
+
+
+def _drop_author_kind(reason):
+    """The closed author kind for one L1 drop reason (every unlisted scripted head is a system notice)."""
+    if reason in ('origin:interrupt', 'head:interrupt'):
+        return 'interrupt'
+    if reason.startswith('label:') or reason == 'tail:from':
+        return 'agent_steer'
+    return _DROP_AUTHOR_KINDS.get(reason, 'system_notice')
+
+
+def _checked_segments(segments, raw):
+    """Every generated segment must be inside the turn and ordered; an impossible range is a bug, never written."""
+    if not _valid_segments(segments, len(raw)):
+        raise ValueError(f"segment outside a turn: {segments!r}")
+    return segments
+
+
+def _migrate_archive(con, path):
+    """Rebuild v2 ``sessions`` as v3 in one transaction: metadata only, zero ``bodies`` reads, atomic on failure."""
+    columns = ', '.join(SESSION_COLUMNS)
+    marks = ','.join('?' for _ in SESSION_COLUMNS)
+    con.execute('PRAGMA foreign_keys=OFF')
+    con.execute('PRAGMA legacy_alter_table=ON')
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        rows = [dict(row) for row in con.execute('SELECT * FROM sessions')]
+        prepared = [_prepare_session_row(row, migration=True) for row in rows]
+        con.execute(f'CREATE TABLE sessions_v3 ({",".join(n + " " + t for n, t in SESSION_TYPES)}, UNIQUE(backend,id))')
+        con.executemany(f'INSERT INTO sessions_v3 ({columns}) VALUES ({marks})',
+                        [tuple(row.get(name) for name in SESSION_COLUMNS) for row in prepared])
+        con.execute('DROP TABLE sessions')
+        con.execute('ALTER TABLE sessions_v3 RENAME TO sessions')
+        for statement in (
+                'CREATE INDEX IF NOT EXISTS sessions_unit_last ON sessions(unit_key,last_at)',
+                'CREATE INDEX IF NOT EXISTS sessions_program ON sessions(program_core)',
+                'CREATE INDEX IF NOT EXISTS sessions_last ON sessions(last_at)',
+                'CREATE INDEX IF NOT EXISTS sessions_manager_ord ON sessions(manager_ordinal, manager_sub_ordinal) '
+                'WHERE manager_ordinal IS NOT NULL'):
+            con.execute(statement)
+        for statement in TURNS_DDL.strip().rstrip(';').split(';'):
+            if statement.strip():
+                con.execute(statement.strip())
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version',?)", (str(SCHEMA_VERSION),))
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('archive_version',?)", (str(ARCHIVE_VERSION),))
+        con.execute('INSERT OR IGNORE INTO meta VALUES (?,?)', ('created_at', str(now_ms())))
+        con.commit()
+    except BaseException:
+        con.rollback()
+        con.execute('PRAGMA legacy_alter_table=OFF')
+        con.execute('PRAGMA foreign_keys=ON')
+        raise
+    con.execute('PRAGMA legacy_alter_table=OFF')
+    con.execute('PRAGMA foreign_keys=ON')
+
+
 def open_archive(path, *, readonly=False):
     """Open/migrate the writer schema, or read an existing archive without migration (absent = None).
 
     Read-only connections let SQLite map existing main-file pages on demand, avoiding a filesystem
     read per page on mounted drives. SQLite still reads committed WAL pages and owns snapshot isolation;
     this is a per-connection access path, not immutable mode, a body cache or a persistent setting.
+    A reader never migrates: an older archive raises ArchiveMigrationRequired (the writer's one fast
+    metadata-only transaction is ``oc.sh history migrate``).
     """
     path = Path(path) if str(path) != ':memory:' else ':memory:'
     if readonly:
@@ -143,30 +531,43 @@ def open_archive(path, *, readonly=False):
             return None
         con = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, isolation_level=None)
         con.execute('PRAGMA mmap_size=268435456')
-    else:
-        if path != ':memory:':
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            os.chmod(path.parent, 0o700)
-        con = sqlite3.connect(str(path), isolation_level=None, timeout=10)
         con.execute('PRAGMA busy_timeout=10000')
-        con.execute('PRAGMA journal_mode=WAL')
-        con.execute('PRAGMA synchronous=FULL')
-        con.execute('PRAGMA foreign_keys=ON')
-        try:
-            con.executescript('BEGIN IMMEDIATE;\n' + DDL)
-            if 'restored_at' not in {r[1] for r in con.execute('PRAGMA table_info(sessions)')}:
-                con.execute('ALTER TABLE sessions ADD COLUMN restored_at INTEGER')
-            con.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version',?)", (str(SCHEMA_VERSION),))
-            for key, value in (('schema_version', SCHEMA_VERSION), ('archive_version', ARCHIVE_VERSION),
-                               ('created_at', now_ms())):
-                con.execute('INSERT OR IGNORE INTO meta VALUES (?,?)', (key, str(value)))
-            con.commit()
-        except BaseException:
-            con.rollback()
+        con.row_factory = sqlite3.Row
+        tables = {row[0] for row in con.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        version = int(meta_get(con, 'schema_version') or 0) if 'meta' in tables else 0
+        if version < SCHEMA_VERSION:
             con.close()
-            raise
-        if path != ':memory:':
-            os.chmod(path, 0o600)
+            raise ArchiveMigrationRequired(
+                f"{path}: schema_version < {SCHEMA_VERSION}; run `oc.sh history migrate` first.")
+        return con
+    if path != ':memory:':
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+    con = sqlite3.connect(str(path), isolation_level=None, timeout=10)
+    con.row_factory = sqlite3.Row
+    con.execute('PRAGMA busy_timeout=10000')
+    con.execute('PRAGMA journal_mode=WAL')
+    con.execute('PRAGMA synchronous=FULL')
+    con.execute('PRAGMA foreign_keys=ON')
+    try:
+        tables = {row[0] for row in con.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        version = int(meta_get(con, 'schema_version') or 0) if 'meta' in tables else 0
+        if 'sessions' in tables and version < SCHEMA_VERSION:
+            _migrate_archive(con, path)
+        con.executescript('BEGIN IMMEDIATE;\n' + DDL)
+        if 'restored_at' not in {r[1] for r in con.execute('PRAGMA table_info(sessions)')}:
+            con.execute('ALTER TABLE sessions ADD COLUMN restored_at INTEGER')
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version',?)", (str(SCHEMA_VERSION),))
+        for key, value in (('schema_version', SCHEMA_VERSION), ('archive_version', ARCHIVE_VERSION),
+                           ('created_at', now_ms())):
+            con.execute('INSERT OR IGNORE INTO meta VALUES (?,?)', (key, str(value)))
+        con.commit()
+    except BaseException:
+        con.rollback()
+        con.close()
+        raise
+    if path != ':memory:':
+        os.chmod(path, 0o600)
     con.row_factory = sqlite3.Row
     con.execute('PRAGMA busy_timeout=10000')
     return con
@@ -1245,6 +1646,72 @@ def backfill_facts(con, settings, *, sources=None, batch=20, limit=None):
 
 
 # @beacon[
+#   id=opc-history@backfill_turns,
+#   slice_labels=opc-history,opc-stores,
+#   kind=ast,
+#   comment=The bounded one-off backfill of persisted V4 turn authorship: for every legacy or turn-table-less session, classify its stored body turns into session_turns rows and raise archive_version to 4 in short key-ordered transactions, leaving the compressed body byte-identical unless rewrite-bodies is asked. Each backfilled session's export period joins export_stale_periods in the same transaction, so a following export_archive re-images that period with the new turn rows. Never reads a live source, never rewrites history by accident, and resumes where it stopped.,
+# ]
+def backfill_turns(con, *, batch=50, max_seconds=None, rewrite_bodies=False, export_grain=None):
+    """Populate ``session_turns`` for V1-V3 rows; ``batch`` is one transaction's size, not a total cap."""
+    started = time.perf_counter()
+    grain = export_grain or oc_history_settings.load().export_grain
+    report = {'sessions': 0, 'turns': 0, 'rewritten': 0, 'skipped': 0, 'failed': [], 'stopped': None}
+    last = ''
+    while True:
+        keys = [row[0] for row in con.execute(
+            'SELECT s.key FROM sessions s WHERE s.key > ? AND (s.archive_version < ? OR NOT EXISTS '
+            '(SELECT 1 FROM session_turns t WHERE t.key = s.key)) ORDER BY s.key LIMIT ?',
+            (last, ARCHIVE_VERSION, batch))]
+        if not keys:
+            break
+        progressed = 0
+        con.execute('BEGIN IMMEDIATE')
+        try:
+            periods = set()
+            for key in keys:
+                stored = con.execute('SELECT archive_version, created_at FROM sessions WHERE key=?',
+                                     (key,)).fetchone()
+                body = con.execute('SELECT body FROM bodies WHERE key=?', (key,)).fetchone()
+                if stored is None or body is None:
+                    report['skipped'] += 1
+                    continue
+                try:
+                    turns, turn_rows = _v4_turns(json.loads(zlib.decompress(body[0])), key=key)
+                except (ValueError, zlib.error, TypeError, UnicodeError, AttributeError, RecursionError) as error:
+                    report['failed'].append({'key': key, 'reason': f'{type(error).__name__}: {error}'[:200]})
+                    continue
+                con.execute('DELETE FROM session_turns WHERE key=?', (key,))
+                _write_turn_rows(con, turn_rows)
+                if rewrite_bodies:
+                    raw = compact(turns).encode('utf-8')
+                    compressed = zlib.compress(raw, 6)
+                    con.execute('UPDATE bodies SET body=? WHERE key=?', (compressed, key))
+                    con.execute('UPDATE sessions SET body_sha256=?,body_bytes=?,turns=? WHERE key=?',
+                                (hashlib.sha256(raw).hexdigest(), len(compressed), len(turns), key))
+                    report['rewritten'] += 1
+                con.execute('UPDATE sessions SET archive_version=? WHERE key=?', (ARCHIVE_VERSION, key))
+                periods.add(period_for(stored['created_at'], grain))
+                report['sessions'] += 1
+                report['turns'] += len(turn_rows)
+                progressed += 1
+            stale = set(json.loads(meta_get(con, 'export_stale_periods') or '[]'))
+            if periods - stale:
+                meta_set(con, 'export_stale_periods', compact(sorted(stale | periods)))
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+        last = keys[-1]
+        if not progressed:
+            break   # every key in this page is unreadable: another pass would repeat it forever
+        if max_seconds is not None and time.perf_counter() - started >= max_seconds:
+            report['stopped'] = 'max-seconds'
+            break
+    report['duration_seconds'] = round(time.perf_counter() - started, 3)
+    return report
+
+
+# @beacon[
 #   id=opc-history@programs_for_opencode,
 #   slice_labels=opc-history,opc-engine,
 #   kind=ast,
@@ -1346,22 +1813,64 @@ def _older_capture(new, old):
 
 
 # @beacon[
+#   id=opc-history@v4_turns,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Builds one capture's V4 body turns and their session_turns rows together: the reducer's turn keeps its exact key order and gains author_kind and offset segments from the one classifier, so the body and the table can never disagree.,
+# ]
+def _v4_turns(turns, *, key=None):
+    """The V4 body turns and their ``session_turns`` rows: the reducer's turn verbatim plus its authorship."""
+    body, rows, previous = [], [], ''
+    for turn in turns:
+        item = dict(turn)
+        author_kind, segments = classify_turn_metadata(item, previous)
+        ordered = {}
+        for name in ('seq', 'role', 'ts', 'text'):
+            if name in item:
+                ordered[name] = item[name]
+        for name in ('id', 'tools', 'model', 'effort', 'origin', 'end'):
+            if name in item:
+                ordered[name] = item[name]
+        for name, value in item.items():
+            if name not in ordered:
+                ordered[name] = value
+        ordered['author_kind'] = author_kind
+        ordered['segments'] = segments
+        body.append(ordered)
+        rows.append({'key': key, 'seq': item.get('seq'), 'turn_id': item.get('id'), 'role': item.get('role'),
+                     'ts': item.get('ts'), 'origin': item.get('origin'), 'author_kind': author_kind,
+                     'segments_json': compact(segments)})
+        if item.get('role') == 'assistant':
+            previous = str(item.get('text') or '')
+    return body, rows
+
+
+def _write_turn_rows(con, rows):
+    con.executemany(f"INSERT INTO session_turns ({','.join(TURN_COLUMNS)}) "
+                    f"VALUES ({','.join('?' for _ in TURN_COLUMNS)})",
+                    [tuple(row.get(name) for name in TURN_COLUMNS) for row in rows])
+
+
+# @beacon[
 #   id=opc-history@write_session,
 #   slice_labels=opc-history,opc-data-map,
 #   kind=ast,
-#   comment=The one session writer: take its publication lock without waiting so trimming defers only this key; preserve restored_at and commit row/body/compact-copy facts/unit together after rereading the stored row. Trimmed rows, transcript-to-record downgrades, older overlapping captures and equal witnesses write nothing.,
+#   comment=The one session writer: normalize the row first (live identity and Manager session raise before any write), persist V4 body turns carrying author_kind and offset segments plus their session_turns rows, then take its publication lock without waiting so trimming defers only this key; preserve restored_at and commit row/body/turn table/compact-copy facts/unit together after rereading the stored row. Trimmed rows, transcript-to-record downgrades, older overlapping captures and equal witnesses write nothing.,
 # ]
 def write_session(con, row, reduced, *, ledger, unit_telemetry, settings=None):
     """Publish one capture atomically, or raise HistoryBusy for this key only."""
-    body = compact(reduced.turns).encode('utf-8')
-    compressed = zlib.compress(body, 6)
+    row = dict(row)
     row.update(first_at=next((t['ts'] for t in reduced.turns if t['ts'] is not None), None),
                cost_usd=reduced.cost, tokens_json=compact(reduced.tokens) if reduced.tokens is not None else None,
                models_json=compact(list(dict.fromkeys(t['model'] for t in reduced.turns if 'model' in t))),
                levels_json=compact(list(dict.fromkeys(t['effort'] for t in reduced.turns if 'effort' in t))),
                turns=len(reduced.turns), turn_facts_json=compact(reduced.facts), notes_json=compact(reduced.notes),
-               raw_bytes=reduced.raw_bytes, witness=reduced.witness, body_sha256=hashlib.sha256(body).hexdigest(),
-               body_bytes=len(compressed), archive_version=ARCHIVE_VERSION)
+               raw_bytes=reduced.raw_bytes, witness=reduced.witness, archive_version=ARCHIVE_VERSION)
+    row = _prepare_session_row(row, migration=False)
+    turns, turn_rows = _v4_turns(reduced.turns, key=row['key'])
+    body = compact(turns).encode('utf-8')
+    compressed = zlib.compress(body, 6)
+    row.update(body_sha256=hashlib.sha256(body).hexdigest(), body_bytes=len(compressed))
     with history_session_locks(settings or oc_history_settings.load(), [row['key']], 'archive'):
         con.execute('BEGIN IMMEDIATE')
         try:
@@ -1396,6 +1905,8 @@ def write_session(con, row, reduced, *, ledger, unit_telemetry, settings=None):
                                              for grain in ('month', 'year')])
             _upsert(con, 'sessions', SESSION_COLUMNS, row)
             _upsert(con, 'bodies', ('key', 'codec', 'body'), {'key': row['key'], 'codec': 'zlib-json', 'body': compressed})
+            con.execute('DELETE FROM session_turns WHERE key=?', (row['key'],))
+            _write_turn_rows(con, turn_rows)
             if reduced.compact is not None:
                 raw = compact(reduced.compact, sort_keys=True).encode('utf-8')
                 _upsert(con, 'facts', FACTS_COLUMNS, {'key': row['key'], 'version': reduced.compact.get('v', 1),
@@ -1743,6 +2254,7 @@ def archive(con, selection, *, sources=None, telemetry=None, settings=None):
                 reduced.compact = compact_facts('opencode', key, info=info, messages=messages, sources=sources)
                 fields = fields or {}
                 save({'key': key, 'unit_key': unit_key(key, core, parents, cores), 'backend': 'opencode', 'id': sid,
+                      'native_uuid': session_ids.parse_session_id(sid).native_id,
                       'program_core': core, 'parent_key': parents[key],
                       'kind': 'subagent' if info.get('parentID') else 'session', 'role': fields.get('kind'),
                       'title': info.get('title'), 'socket': fields.get('socket'),
@@ -2423,7 +2935,7 @@ def _remember_export_periods(con, labels):
 #   id=opc-history@export_archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=One atomic month/year export writer from one read transaction: missing or stale whole-period images (a period backfill_facts marked stale included) include source-clock relocations and remembered periods now empty; each session's compact-copy facts follow it as a facts line. Header counts detect departures as well as through advances; gzip to same-folder temp then fsync/replace heals interrupted and overlapping publications. A conversation in the image being replaced that the archive has never seen (no row at all) is carried over verbatim with its unit, never dropped; the header counts it as carried.,
+#   comment=One atomic month/year export writer from one read transaction: missing, stale or pre-v3 whole-period images (a period backfill_facts marked stale included) include source-clock relocations and remembered periods now empty; each session's compact-copy facts and its persisted session_turns rows follow it as their own lines. Header counts detect departures as well as through advances; gzip to same-folder temp then fsync/replace heals interrupted and overlapping publications. A conversation in the image being replaced that the archive has never seen (no row at all) is carried over verbatim with its unit and turn metadata, never dropped; the header counts it as carried.,
 # ]
 def export_archive(con, settings=None, *, month=None):
     """Publish complete periods, including seals and clock moves out of an old period."""
@@ -2444,8 +2956,8 @@ def export_archive(con, settings=None, *, month=None):
             with gzip.open(path, 'rt', encoding='utf-8') as source:
                 for line in source:
                     value = json.loads(line)
-                    if value.get('type') in ('session', 'facts') and value.get('key') not in known:
-                        # a never-seen session's compact copy travels right after it, as it was written
+                    if value.get('type') in ('session', 'facts', 'session_turns') and value.get('key') not in known:
+                        # a never-seen session's compact copy and turn metadata travel with it, as written
                         sessions.append((value.get('unit_key') if value['type'] == 'session' else sessions[-1][0]
                                          if sessions else None, line.rstrip('\n')))
                     elif value.get('type') == 'unit':
@@ -2472,8 +2984,8 @@ def export_archive(con, settings=None, *, month=None):
                 continue
             path = folder / f'session-history-{label}.jsonl.gz'
             old = export_header(path)
-            if old and old['through'] >= period['through'] and (
-                    old.get('sessions'), old.get('units')) == (period['sessions'], period['units']) and label not in stale:
+            if (old and old.get('schema_version') == SCHEMA_VERSION and old['through'] >= period['through'] and (
+                    old.get('sessions'), old.get('units')) == (period['sessions'], period['units']) and label not in stale):
                 continue
             try:
                 emitted_units = {row[0] for row in con.execute(
@@ -2485,7 +2997,7 @@ def export_archive(con, settings=None, *, month=None):
                           'schema_version': SCHEMA_VERSION, 'archive_version': ARCHIVE_VERSION,
                           'month': label, 'sessions': period['sessions'], 'units': period['units'],
                           'through': period['through'],
-                          **({'carried': sum(1 for line in carried if line.startswith('{"type":"session"'))}
+                          **({'carried': sum(1 for line in carried if line.startswith('{"type":"session",'))}
                              if carried else {})}
                 fd, temp = tempfile.mkstemp(prefix=f'.session-history-{label}-', suffix='.tmp', dir=folder)
                 with os.fdopen(fd, 'wb') as raw:
@@ -2506,9 +3018,14 @@ def export_archive(con, settings=None, *, month=None):
                             row = dict(session)
                             turns = json.loads(zlib.decompress(row.pop('body')))
                             facts = [row.pop(name) for name in ('facts_version', 'facts_body', 'facts_sha256')]
+                            turn_rows = [dict(turn) for turn in con.execute(
+                                f"SELECT {','.join(TURN_COLUMNS)} FROM session_turns WHERE key=? ORDER BY seq",
+                                (row['key'],))]
                             # L-07: the decoded body is called turns; its row count is recovered by len on rebuild.
                             row['turns'] = turns
                             emit({'type': 'session', **row})
+                            # The persisted V4 turn authorship, right after the session it belongs to.
+                            emit({'type': 'session_turns', 'key': row['key'], 'rows': turn_rows})
                             if facts[1] is not None:
                                 # The compact copy's telemetry rows, right after their session (rebuild pairs them).
                                 emit({'type': 'facts', 'key': row['key'], 'version': facts[0], 'sha256': facts[2],
@@ -2570,11 +3087,11 @@ class ExportIndex:
 #   id=opc-history@valid_turns,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The exact §3.4 body shape, V1 to V3 alike (not a second reducer): dense ordered turns and tool stubs; V2 adds an optional native `id` right after a turn's text and after a stub's child; V3 adds the user origins queued steer relay synthetic and an optional last key `end` (an OpenCode turn's end-of-turn outcome). Used by verified (trim rule R7) and rebuild, so a V3 body is never body-corrupt and V1 and V2 bodies stay valid.,
+#   comment=The exact §3.4 body shape, V1 to V4 alike (not a second reducer): dense ordered turns and tool stubs; V2 adds an optional native `id` right after a turn's text and after a stub's child; V3 adds the user origins queued steer relay synthetic and an optional last key `end` (an OpenCode turn's end-of-turn outcome); V4 adds each turn's optional `author_kind` (a closed TURN_AUTHOR_KINDS value) and offset-addressed `segments` that stay ordered and inside the turn's text without duplicating it. Used by verified (trim rule R7), rebuild and backfill, so an older body is never body-corrupt and V1-V3 bodies stay valid.,
 # ]
 def valid_turns(turns):
-    """The §3.4 shape of V1-V3 bodies, not a second reducer: dense ordered turns and tool entries (V2: optional ids;
-    V3: the mid-turn and notice origins, and `end`)."""
+    """The §3.4 shape of V1-V4 bodies, not a second reducer: dense ordered turns and tool entries (V2: optional ids;
+    V3: the mid-turn and notice origins, and `end`; V4: optional author_kind and offset segments)."""
     if not isinstance(turns, list):
         return False
     for seq, value in enumerate(turns):
@@ -2584,7 +3101,8 @@ def valid_turns(turns):
             return False
         if value['ts'] is not None and type(value['ts']) is not int or not isinstance(value['text'], str):
             return False
-        optional = ('id', 'tools', 'model', 'effort', 'end') if value['role'] == 'assistant' else ('id', 'origin', 'end')
+        optional = (('id', 'tools', 'model', 'effort', 'end', 'author_kind', 'segments') if value['role'] == 'assistant'
+                    else ('id', 'origin', 'end', 'author_kind', 'segments'))
         if list(value)[4:] != [key for key in optional if key in value]:
             return False
         if 'id' in value and not native_id(value['id']):
@@ -2593,6 +3111,10 @@ def valid_turns(turns):
                 'task-notification', 'interrupt', 'shell', 'queued', 'steer', 'relay', 'synthetic'):
             return False
         if 'end' in value and not (isinstance(value['end'], str) and value['end']):
+            return False
+        if 'author_kind' in value and value['author_kind'] not in TURN_AUTHOR_KINDS:
+            return False
+        if 'segments' in value and not _valid_segments(value['segments'], len(value['text'])):
             return False
         if any(key in value and not isinstance(value[key], str) for key in ('model', 'effort')):
             return False
@@ -3235,7 +3757,7 @@ def _print_restore(result):
 #   id=opc-history@rebuild,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Rebuild from backups alone: verify canonical body hashes, recover counts from turns arrays and retain newest session/unit images across periods, each with the compact-copy facts that followed it (hash-checked; an old backup has none); restore the period inventory including empty images so later exports still heal them. Required meta is initialized and a complete temporary database replaces the target, or (replace=False, the missing-archive seed) is linked in only while no archive exists.,
+#   comment=Rebuild from backups alone: verify canonical body hashes, recover counts from turns arrays, apply the same v3 metadata rules to v1-v3 images (closed lowercase role, Manager ordinals, subagent flags, native id) and retain newest session/unit images across periods, each with the compact-copy facts and session_turns rows that followed it (hash-checked; an old backup has none); restore the period inventory including empty images so later exports still heal them. Required meta is initialized and a complete temporary database replaces the target, or (replace=False, the missing-archive seed) is linked in only while no archive exists.,
 # ]
 def rebuild(folder, target, *, replace=True):
     """Restore rows and period inventory from exports alone, with no live source reads.
@@ -3266,6 +3788,14 @@ def rebuild(folder, target, *, replace=True):
                         _upsert(con, 'facts', FACTS_COLUMNS, {'key': accepted, 'version': value.get('version') or 1,
                                 'codec': 'zlib-json', 'body': zlib.compress(raw, 6), 'sha256': value['sha256']})
                         continue
+                    if kind in ('session_turn', 'session_turns'):
+                        if value.get('key') == accepted:
+                            rows = value.get('rows') if isinstance(value.get('rows'), list) else [value]
+                            con.executemany(
+                                f"INSERT OR REPLACE INTO session_turns ({','.join(TURN_COLUMNS)}) "
+                                f"VALUES ({','.join('?' for _ in TURN_COLUMNS)})",
+                                [tuple(row.get(name) for name in TURN_COLUMNS) for row in rows])
+                        continue
                     accepted = None
                     if kind == 'unit':
                         previous = con.execute('SELECT archived_at FROM units WHERE unit_key=?',
@@ -3282,12 +3812,20 @@ def rebuild(folder, target, *, replace=True):
                         incoming = max(value['archived_at'], value.get('pruned_at') or 0)
                         if previous and max(previous['archived_at'], previous['pruned_at'] or 0) >= incoming:
                             continue
+                        embedded = value.pop('session_turns', None)
+                        value = _prepare_session_row(value, migration=True)
                         compressed = zlib.compress(raw, 6)
                         value['turns'], value['body_bytes'] = len(turns), len(compressed)
                         _upsert(con, 'sessions', SESSION_COLUMNS, value)
                         _upsert(con, 'bodies', ('key', 'codec', 'body'),
                                 {'key': value['key'], 'codec': 'zlib-json', 'body': compressed})
                         con.execute('DELETE FROM facts WHERE key=?', (value['key'],))   # an older image's copy
+                        con.execute('DELETE FROM session_turns WHERE key=?', (value['key'],))
+                        if isinstance(embedded, list):
+                            con.executemany(
+                                f"INSERT OR REPLACE INTO session_turns ({','.join(TURN_COLUMNS)}) "
+                                f"VALUES ({','.join('?' for _ in TURN_COLUMNS)})",
+                                [tuple(row.get(name) for name in TURN_COLUMNS) for row in embedded])
                         accepted = value['key']
         con.commit()
         counts = {table: con.execute('SELECT count(*) FROM ' + table).fetchone()[0]
@@ -3425,6 +3963,11 @@ def parser():
     native = verbs.add_parser('restore', help='restore a full original as a live conversation with its native ids')
     native.add_argument('key', type=_restore_key, metavar='KEY')
     verbs.add_parser('status', help='counts, sizes, last runs, capture timer and settings problems; no source reads')
+    verbs.add_parser('migrate', help='run the one-time metadata-only v2 to v3 archive migration (writer, fast)')
+    turns = verbs.add_parser('backfill-turns', help='populate V4 turn authorship for older rows, bounded and offline')
+    turns.add_argument('--batch', type=int, default=50, help='sessions per write transaction, not a total cap')
+    turns.add_argument('--max-seconds', type=float, default=None, help='stop after this many seconds')
+    turns.add_argument('--rewrite-bodies', action='store_true', help='also rewrite each stored body as V4 turns')
     verbs.add_parser('sweep', help='archive changed idle conversations and publish backups in the background')
     verbs.add_parser('capture', help='copy every conversation changed since its last capture, open ones included '
                                      '(the 15-minute timer; no images, seals or trimming)')
@@ -3515,6 +4058,22 @@ def main(argv=None):
         report['capture_timer'] = history_capture_units.timer_status()
         print(compact(report))
         return 0
+    if args.verb == 'migrate':
+        con = open_archive(settings.archive_path)
+        try:
+            print(compact({'schema_version': SCHEMA_VERSION, 'archive_path': str(settings.archive_path)}))
+            return 0
+        finally:
+            con.close()
+    if args.verb == 'backfill-turns':
+        con = open_archive(settings.archive_path)
+        try:
+            result = backfill_turns(con, batch=args.batch, max_seconds=args.max_seconds,
+                                    rewrite_bodies=args.rewrite_bodies)
+            print(compact(result))
+            return int(bool(result['failed']))
+        finally:
+            con.close()
     if args.verb == 'rebuild':
         print(compact(rebuild(args.from_exports, args.to)))
         return 0

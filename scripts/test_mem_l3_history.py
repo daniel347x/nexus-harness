@@ -17,15 +17,15 @@ def test_one_native_message_each_keeps_prose_with_tools_and_uses_independent_wat
         {"seq": 2, "id": "only_tools", "role": "assistant", "ts": 3000, "text": "", "tools": [{"name": "tools only"}]},
         {"seq": 3, "id": "user", "role": "user", "ts": 4000, "text": "I want my own words kept at L1."}]
     args = SimpleNamespace(store=db, full=False)
-    store.set_meta(db, "l3_commit", "git-is-not-history")
+    store.set_watermark(db, "l3_nexus", cursor_text="git-is-not-history")
     result = l3_history.ingest(args, {}, conversations=[conv], read=lambda c: reduced)
     assert result == {"sessions": 1, "messages": 2, "changed": 2, "chunks": 2, "deleted": 0}
     assert db.chunk_by_ref("h:claude:cc-fixture#first")["author"] == "manager"
     assert db.chunk_by_ref("h:claude:cc-fixture#second")["level"] == 3
     assert db.chunk_by_ref("h:claude:cc-fixture#only_tools") is None
     assert not db.execute("SELECT text FROM fts_l3 WHERE fts_l3 MATCH 'never_index_tool'").fetchall()
-    assert store.get_meta(db, "l3_history_archived_at") == "5000"
-    assert store.get_meta(db, "l3_commit") == "git-is-not-history"
+    assert store.get_watermark(db, "l3_history")["cursor_int"] == 5000
+    assert store.get_watermark(db, "l3_nexus")["cursor_text"] == "git-is-not-history"
     assert oc_mem.cmd_show(SimpleNamespace(store=db, ref="h:claude:cc-fixture#first", around=2, json=True), {}) == 0
     shown = json.loads(capsys.readouterr().out)
     assert shown["hit"]["kind"] == "assistant-turn" and shown["hit"]["author"] == "manager"
