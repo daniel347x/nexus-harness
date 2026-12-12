@@ -9,7 +9,8 @@ Four deterministic checks over the production files a branch changes:
       one parent while the other side's substantive lines vanish;
    1C a merge hunk that restored the pre-merge lines and lost the side's new ones;
 2. branch-vs-base symbol and ``add_parser("<verb>")`` CLI-verb deletion;
-3. non-merge hunk inversion and tuning-literal revert against a 60-day ancestor window;
+3. non-merge hunk inversion and tuning-literal revert against a DAG-checked ancestor window
+   anchored to the base commit's own timestamp;
 4. AST duplicate definitions and dead residue after ``return`` / ``raise`` at HEAD.
 
 Read-only toward the repository: it never writes the working tree, the index, refs or hooks.
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from collections import Counter
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import NamedTuple
@@ -106,17 +108,29 @@ def substantive_lines(lines) -> list:
 
 DEFINITION_LINE_RE = re.compile(r"^(?:async\s+def|def|class)\s+[A-Za-z_]")
 CONSTANT_LINE_RE = re.compile(r"^[A-Z][A-Z0-9_]*\s*(?::|=)")
+JS_DEFINITION_LINE_RE = re.compile(
+    r"^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class)\s+[A-Za-z_$]")
+JS_BINDING_LINE_RE = re.compile(r"^export\s+(?:const|let|var)\s+[A-Za-z_$]")
 
 
-def could_define(lines) -> bool:
+def could_define(lines, path: str | None = None) -> bool:
     """Could these changed lines introduce or remove an extracted symbol?
 
-    Symbols the gate extracts (def / async def / class / Class.method / UPPER_CASE constant)
-    can only appear or vanish through a line of one of those shapes, so a file whose changed
-    lines carry none of them needs no AST parse at all.
+    Symbols the gate extracts (def / async def / class / Class.method / UPPER_CASE constant,
+    and the JS/TS function, class and export binding forms) can only appear or vanish
+    through a line of one of those shapes, so a file whose changed lines carry none of
+    them needs no parse at all. ``path`` picks the grammar; with no path both are tested,
+    which is safe because this is only a prefilter.
     """
-    return any(DEFINITION_LINE_RE.match(line) or CONSTANT_LINE_RE.match(line)
-               or "add_parser(" in line for line in lines)
+    python_shapes = path is None or is_python_path(path)
+    script_shapes = path is None or is_script_path(path)
+    for line in lines:
+        if python_shapes and (DEFINITION_LINE_RE.match(line) or CONSTANT_LINE_RE.match(line)
+                              or "add_parser(" in line):
+            return True
+        if script_shapes and (JS_DEFINITION_LINE_RE.match(line) or JS_BINDING_LINE_RE.match(line)):
+            return True
+    return False
 
 
 def line_diff(old: str, new: str):
@@ -145,11 +159,14 @@ def stripped_line_set(text: str) -> set:
 
 
 def tuning_values(lines) -> dict:
-    """key -> set of literal values, for tracked tuning assignments in these lines."""
+    """key -> set of literal values, for EVERY tracked tuning assignment in these lines.
+
+    ``finditer`` rather than ``search``: one call can carry several tracked parameters
+    (``r.get(timeout=5, limit=20)``), and dropping all but the first blinds check 3.
+    """
     found = {}
     for line in lines:
-        match = TUNING_RE.search(line)
-        if match:
+        for match in TUNING_RE.finditer(line):
             found.setdefault(match.group(1), set()).add(match.group(2))
     return found
 
@@ -276,7 +293,7 @@ class SymbolIndex:
             except SyntaxError:
                 symbols, bodies = frozenset(), {}
             record = Record(symbols, bodies)
-        elif is_script_path(path) and not with_verbs:
+        elif is_script_path(path):
             record = Record(extract_js_symbols(text), {})
         else:
             record = EMPTY_RECORD
@@ -496,15 +513,34 @@ class Waivers:
         entries = load_allow_file(Path(options.allow_file)) if options.allow_file else []
         return cls(by_path, flat, options.allow, entries)
 
+    def _path_symbol_match(self, path, name) -> bool:
+        return any(name in symbols and (path == rel or path.endswith("/" + rel))
+                   for rel, symbols in self.by_path.items())
+
     def _guard_hit(self, finding) -> bool:
+        """A retirement declared in the guards file waives only a deletion/drop finding.
+
+        Guard constants name deleted code (Check 1A drops and Check 2 deletions); they must
+        never forgive a Check 3 revert or a Check 4 duplicate/dead definition that merely
+        reuses a retired name. A qualified ``Class.method`` also matches its owning class
+        (every method of a retired class) and its bare non-dunder method name (a retired
+        named method), since the guards list those either qualified or bare.
+        """
+        if finding.get("check") not in ("1A", "2"):
+            return False
         symbol = finding.get("symbol")
         if not symbol:
             return False
-        if symbol in self.flat:
-            return True
         path = finding["path"]
-        for rel, symbols in self.by_path.items():
-            if symbol in symbols and (path == rel or path.endswith("/" + rel)):
+        names = {symbol}
+        if "." in symbol:
+            owner = symbol.split(".", 1)[0]
+            member = symbol.rsplit(".", 1)[-1]
+            names.add(owner)
+            if not (member.startswith("__") and member.endswith("__")):
+                names.add(member)
+        for name in names:
+            if name in self.flat or self._path_symbol_match(path, name):
                 return True
         return False
 
@@ -588,18 +624,76 @@ class Git:
             commits.append(Commit(parts[0], tuple(parts[1:]), int(stamp)))
         return commits
 
+    def base_timestamp(self, base: str) -> int:
+        try:
+            return int(self.run("log", "-1", "--format=%ct", base).strip())
+        except (GateError, ValueError) as exc:
+            raise GateError(f"cannot read the commit time of {base[:9]}: {exc}") from None
+
     def ancestor_commits(self, base: str, paths, window_days: int) -> list:
-        output = self.run(
-            "log", "--no-merges", "--first-parent", f"--since={int(window_days)}.days",
-            "--format=%H %P|%ct", base, "--", *sorted(paths))
+        """(sha, first parent, stamp) for the base-reachable non-merge commits touching paths.
+
+        No ``--first-parent``: commits on merged feature/train branches are ancestors too,
+        and hiding them blinded check 3 to every revert of a merged change. The cutoff is
+        anchored to ``base``'s own commit timestamp, never wall-clock now, so a historical
+        or reproduced run over the same refs returns the same ancestors.
+        """
+        cutoff = self.base_timestamp(base) - int(window_days) * 86400
+        output = self.run("log", "--no-merges", "--format=%H %P|%ct", base, "--", *sorted(paths))
         ancestors = []
         for line in output.splitlines():
             if "|" not in line:
                 continue
             left, stamp = line.split("|", 1)
             parts = left.split()
-            ancestors.append((parts[0], parts[1] if len(parts) > 1 else None, int(stamp)))
+            if not parts:
+                continue
+            stamp_value = int(stamp)
+            if stamp_value < cutoff:
+                continue
+            ancestors.append((parts[0], parts[1] if len(parts) > 1 else None, stamp_value))
         return ancestors
+
+    def graph(self, first: str, second: str) -> list:
+        """``(sha, parents)`` lines, parents always before children, for both tips' history."""
+        output = self.run(
+            "rev-list", "--parents", "--topo-order", "--reverse", first, second)
+        return output.splitlines()
+
+
+class CommitDag:
+    """True ancestry over every commit reachable from the base and head tips.
+
+    One bitmask per commit (bit *i* = the *i*-th commit of the parents-first order), so an
+    ancestry question is a bit test. Never a timestamp comparison: clock skew and rebased
+    commits with older stamps on sibling branches cannot be misclassified as ancestors.
+    """
+
+    def __init__(self, lines):
+        order, parents = [], {}
+        for line in lines:
+            parts = line.split()
+            if not parts:
+                continue
+            order.append(parts[0])
+            parents[parts[0]] = tuple(parts[1:])
+        self.parents = parents
+        self._index = {sha: position for position, sha in enumerate(order)}
+        self._masks = {}
+        for sha in order:
+            mask = 1 << self._index[sha]
+            for parent in parents[sha]:
+                mask |= self._masks.get(parent, 0)
+            self._masks[sha] = mask
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        if ancestor == descendant:
+            return True
+        position = self._index.get(ancestor)
+        mask = self._masks.get(descendant)
+        if position is None or mask is None:
+            return False
+        return bool(mask >> position & 1)
 
 
 def load_tree(git: Git, commit: str) -> dict:
@@ -642,6 +736,9 @@ class Gate:
         self.diffs = {}
         self._line_cache = {}
         self._line_set_cache = {}
+        self._line_count_cache = {}
+        self._dag = None
+        self._transitions = {}
         self.findings = []
         self._seen = set()
         self.base = self.head = self.merge_base_sha = ""
@@ -671,6 +768,41 @@ class Gate:
         if sha not in self._line_set_cache:
             self._line_set_cache[sha] = stripped_line_set(self.reader.get(sha) or "")
         return self._line_set_cache[sha]
+
+    def line_counts(self, sha) -> Counter:
+        """Multiset of substantive stripped lines in one blob: counts, not just presence."""
+        if sha not in self._line_count_cache:
+            text = self.reader.get(sha) or ""
+            self._line_count_cache[sha] = Counter(substantive_lines(text.splitlines()))
+        return self._line_count_cache[sha]
+
+    def unaccounted_additions(self, base_sha, side_sha, merge_sha, head_sha) -> list:
+        """Substantive lines ``side`` added above ``base`` that neither merge nor HEAD kept.
+
+        A line already present in ``base`` (``return None``, ``else:``, ``continue``) is
+        accounted only up to its base count plus what ``side`` added, so one boilerplate
+        copy elsewhere in the file can never excuse a dropped patch. ``HEAD`` counts as a
+        fix-forward restoration.
+        """
+        base = self.line_counts(base_sha)
+        extra = self.line_counts(side_sha) - base
+        if not extra:
+            return []
+        merge = self.line_counts(merge_sha)
+        head = self.line_counts(head_sha)
+        return [line for line, count in extra.items()
+                if max(merge.get(line, 0), head.get(line, 0)) < base.get(line, 0) + count]
+
+    def net_new_lines(self, old_sha, new_sha, lines) -> list:
+        """The lines among ``lines`` whose count in ``new`` genuinely exceeds ``old``'s."""
+        old_counts = self.line_counts(old_sha)
+        new_counts = self.line_counts(new_sha)
+        return [line for line in lines if new_counts.get(line, 0) > old_counts.get(line, 0)]
+
+    def commit_dag(self) -> "CommitDag":
+        if self._dag is None:
+            self._dag = CommitDag(self.git.graph(self.base, self.head))
+        return self._dag
 
     def add_finding(self, check, code, path, detail, *, line=None, commit=None,
                     symbol=None, allow_token=None, ancestor=None):
@@ -754,7 +886,7 @@ class Gate:
 
     def _check_1a(self, merge, merge_base_sha, side, path, old_sha, new_sha, merge_tree, head_tree):
         added_lines, _deleted, _replaces = self.lines(old_sha, new_sha)
-        if not could_define(added_lines):
+        if not could_define(added_lines, path):
             return
         added = self.index.get(path, new_sha).symbols - self.index.get(path, old_sha).symbols
         if not added:
@@ -777,19 +909,22 @@ class Gate:
         merge_sha = self.tree(merge).get(path)
         if merge_sha == new_sha:
             return
+        head_sha = self.tree(self.head).get(path)
         detail_side = None
         if merge_sha == old_sha:
+            additions = self.line_counts(new_sha) - self.line_counts(old_sha)
+            restored = head_sha == new_sha or (
+                bool(additions)
+                and not self.unaccounted_additions(old_sha, new_sha, old_sha, head_sha))
+            if restored:
+                return
             detail_side = f"merge {merge[:9]} reverted {path} to the merge base"
         else:
-            added, _deleted, _replaces = self.lines(old_sha, new_sha)
-            if not added:
+            unaccounted = self.unaccounted_additions(old_sha, new_sha, merge_sha, head_sha)
+            if not unaccounted:
                 return
-            merge_lines = self.line_set(merge_sha)
-            head_lines = self.line_set(self.tree(self.head).get(path))
-            if any(line in merge_lines or line in head_lines for line in added):
-                return
-            detail_side = (f"merge {merge[:9]} lost every substantive line {side[:9]} added "
-                           f"to {path}")
+            detail_side = (f"merge {merge[:9]} lost {len(unaccounted)} substantive line(s) "
+                           f"{side[:9]} added to {path}")
         self.add_finding(
             "1B", "evil_merge_side_drop", path, detail_side,
             commit=merge, allow_token=f"{path}:{merge[:9]}")
@@ -813,17 +948,15 @@ class Gate:
                 dropped, kept = first, second
             else:
                 dropped, kept = second, first
-            added, _deleted, _replaces = self.lines(
-                base_sha, first_sha if dropped == first else second_sha)
-            if not added:
-                continue
-            merge_lines = self.line_set(merge_sha)
-            head_lines = self.line_set(head_tree.get(path))
-            if any(line in merge_lines or line in head_lines for line in added):
+            dropped_sha = first_sha if dropped == first else second_sha
+            unaccounted = self.unaccounted_additions(
+                base_sha, dropped_sha, merge_sha, head_tree.get(path))
+            if not unaccounted:
                 continue
             self.add_finding(
                 "1B", "onesided_conflict_resolution", path,
-                f"merge {merge[:9]} took {kept[:9]}'s file whole and lost every line {dropped[:9]} added",
+                f"merge {merge[:9]} took {kept[:9]}'s file whole and lost "
+                f"{len(unaccounted)} substantive line(s) {dropped[:9]} added",
                 commit=merge, allow_token=f"{path}:{merge[:9]}")
 
     def _check_1b_functions(self, merge, first, second, merge_base_sha, path):
@@ -863,7 +996,10 @@ class Gate:
             merge_lines = self.line_set(self.tree(merge).get(path))
             head_lines = self.line_set(head_tree.get(path))
             for old_hunk, new_hunk in replaces:
-                if not all(line not in merge_lines and line not in head_lines for line in new_hunk):
+                # A boilerplate line that already existed in base proves nothing was kept;
+                # test disappearance on the lines the side genuinely introduced.
+                probe = self.net_new_lines(old_sha, new_sha, new_hunk) or new_hunk
+                if not all(line not in merge_lines and line not in head_lines for line in probe):
                     continue
                 if not all(line in merge_lines and line in head_lines for line in old_hunk):
                     continue
@@ -879,7 +1015,7 @@ class Gate:
                 continue
             if status != "D":
                 _added, deleted_lines, _replaces = self.lines(old_sha, new_sha)
-                if not could_define(deleted_lines):
+                if not could_define(deleted_lines, path):
                     continue
             before = self.index.get(path, old_sha, with_verbs=True).symbols
             after = self.index.get(path, new_sha, with_verbs=True).symbols
@@ -913,19 +1049,28 @@ class Gate:
             if parent:
                 self.check3_pairs.add((parent, sha))
         self.load_diffs(self.check3_pairs, paths=touched)
-        branch_index = {commit.sha: index for index, commit in enumerate(self.commits)}
+        dag = self.commit_dag()
         ancestors_for, branch_for = {}, {}
-        for sha, parent, stamp in ancestors:
+        for sha, parent, _stamp in ancestors:
             if not parent:
                 continue
             for path in self.diff(parent, sha):
                 if path in touched:
-                    ancestors_for.setdefault(path, []).append((stamp, sha, parent))
+                    ancestors_for.setdefault(path, []).append((sha, parent))
         for commit in non_merge:
             for path in self.diff(commit.parents[0], commit.sha):
                 if path in touched:
-                    branch_for.setdefault(path, []).append(
-                        (commit.time, commit.sha, commit.parents[0], branch_index[commit.sha]))
+                    branch_for.setdefault(path, []).append((commit.sha, commit.parents[0]))
+        self._transitions = {}
+        for sha, parent, _stamp in ancestors:
+            if parent:
+                for path, entry in self.diff(parent, sha).items():
+                    if path in touched:
+                        self._record_transitions(sha, path, entry)
+        for commit in non_merge:
+            for path, entry in self.diff(commit.parents[0], commit.sha).items():
+                if path in touched:
+                    self._record_transitions(commit.sha, path, entry)
         head_lines_by_path = {}
         for commit in non_merge:
             for path, entry in self.diff(commit.parents[0], commit.sha).items():
@@ -939,29 +1084,25 @@ class Gate:
                 c_added_values = tuning_values(c_added)
                 c_deleted_values = tuning_values(c_deleted)
                 if path not in head_lines_by_path:
-                    head_sha = self.tree(self.head).get(path)
-                    head_lines_by_path[path] = (
-                        self.line_set(head_sha),
-                        tuning_values((self.reader.get(head_sha) or "").splitlines()))
-                head_lines, head_values = head_lines_by_path[path]
-                candidates = []
-                for stamp, sha, parent in ancestors_for.get(path, []):
-                    if sha != commit.sha and (stamp < commit.time or sha not in branch_index):
-                        candidates.append((sha, parent))
-                for stamp, sha, parent, position in branch_for.get(path, []):
-                    if sha != commit.sha and (
-                            stamp < commit.time
-                            or (stamp == commit.time and position > branch_index[commit.sha])):
-                        candidates.append((sha, parent))
+                    head_lines_by_path[path] = self.line_set(self.tree(self.head).get(path))
+                head_lines = head_lines_by_path[path]
+                # Ancestry is a DAG walk over self.commits plus the base-reachable history:
+                # an older stamp on a sibling branch is never an ancestor.
+                candidates = [
+                    (sha, parent) for sha, parent in ancestors_for.get(path, [])
+                    if sha != commit.sha and dag.is_ancestor(sha, commit.sha)]
+                candidates += [
+                    (sha, parent) for sha, parent in branch_for.get(path, [])
+                    if sha != commit.sha and dag.is_ancestor(sha, commit.sha)]
                 for ancestor, ancestor_parent in candidates:
                     self._check_one_ancestor(commit, path, ancestor, ancestor_parent,
-                                             c_added_set, c_deleted_set,
+                                             c_added_set, c_deleted_set, c_added,
                                              c_added_values, c_deleted_values,
-                                             head_lines, head_values)
+                                             head_lines)
 
     def _check_one_ancestor(self, commit, path, ancestor, ancestor_parent,
-                            c_added, c_deleted, c_added_values, c_deleted_values,
-                            head_lines, head_values):
+                            c_added, c_deleted, c_added_lines, c_added_values,
+                            c_deleted_values, head_lines):
         entry = self.diff(ancestor_parent, ancestor).get(path)
         if not entry:
             return
@@ -992,9 +1133,15 @@ class Gate:
                         continue
                     if old_value not in c_added_values.get(key, set()):
                         continue
-                    if old_value not in head_values.get(key, set()):
+                    reverted_lines = [line for line in c_added_lines
+                                      if old_value in tuning_values([line]).get(key, set())]
+                    if not reverted_lines:
                         continue
-                    if new_value in head_values.get(key, set()):
+                    if not self._tuning_revert_persists(
+                            commit, path, reverted_lines, head_lines, key, new_value):
+                        continue
+                    if self._tuning_revert_of_a_revert(
+                            ancestor, path, key, old_value, new_value):
                         continue
                     self.add_finding(
                         "3", "tuning_literal_revert", path,
@@ -1002,6 +1149,67 @@ class Gate:
                         f"{key}={old_value}",
                         commit=commit.sha, symbol=key, allow_token=f"{path}:{key}",
                         ancestor=ancestor)
+
+    def _record_transitions(self, sha, path, entry):
+        """Remember every tuning value move one commit made, for the revert-of-a-revert guard."""
+        _status, old_sha, new_sha = entry
+        added, deleted, _replaces = self.lines(old_sha, new_sha)
+        if not added or not deleted:
+            return
+        added_values = tuning_values(added)
+        deleted_values = tuning_values(deleted)
+        for key in deleted_values.keys() & added_values.keys():
+            for old_value in deleted_values[key]:
+                for new_value in added_values[key]:
+                    if old_value != new_value:
+                        self._transitions.setdefault((path, key), []).append(
+                            (sha, old_value, new_value))
+
+    def _tuning_revert_of_a_revert(self, ancestor, path, key, old_value, new_value) -> bool:
+        """``ancestor`` merely undid an older inverse move: it is a fix, not a protected gain.
+
+        A commit that restores a value an earlier commit had moved away from is itself a
+        revert; protecting its state would flag the very fix-forward that undoes a bad
+        revert (``20 -> DRAIN -> 20 -> DRAIN`` must settle clean).
+        """
+        dag = self.commit_dag()
+        for other, other_old, other_new in self._transitions.get((path, key), []):
+            if other == ancestor:
+                continue
+            if other_old == new_value and other_new == old_value and dag.is_ancestor(other, ancestor):
+                return True
+        return False
+
+    def _tuning_revert_persists(self, commit, path, reverted_lines, head_lines,
+                                key, new_value) -> bool:
+        """The reverted site holds at HEAD: the line is still there, or nothing re-applied it.
+
+        The whole-file ``new_value in head_values`` test is deliberately gone: another call
+        site keeping ``new_value`` says nothing about the site this commit reverted.
+        """
+        if any(line in head_lines for line in reverted_lines):
+            return True
+        return not self._tuning_restored_later(commit, path, reverted_lines, key, new_value)
+
+    def _tuning_restored_later(self, commit, path, reverted_lines, key, new_value) -> bool:
+        """A later branch commit put ``key=new_value`` back over a line this commit reverted."""
+        reverted = set(reverted_lines)
+        dag = self.commit_dag()
+        for other in self.commits:
+            if other.sha == commit.sha or len(other.parents) != 1:
+                continue
+            if not dag.is_ancestor(commit.sha, other.sha):
+                continue
+            entry = self.diff(other.parents[0], other.sha).get(path)
+            if not entry:
+                continue
+            _status, old_sha, new_sha = entry
+            added, deleted, _replaces = self.lines(old_sha, new_sha)
+            if not reverted & set(deleted):
+                continue
+            if new_value in tuning_values(added).get(key, set()):
+                return True
+        return False
 
     # -- check 4 ------------------------------------------------------------
     def check_ast_at_head(self):
