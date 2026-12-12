@@ -4188,6 +4188,10 @@ def wait_auditor(store: RelayRun, runtime: Runtime, role: str) -> int | None:
             state = store.read()
             if state["cancel_requested"]:
                 return finish(store, runtime, "cancelled", "No further auditor was started")
+            try:
+                store.writer.update_series(store.series, state="auditing", expected_version=state["revision"])
+            except RelayConflict:
+                continue
             run.update(phase="starting", agent=state["cast"][role], start=utc_now())
             save_audit_progress(store, progress)
             instruction = (f"\n## Relay structured return\n\nSubmit completion through the launcher, not a title or "
@@ -4468,7 +4472,8 @@ def save_evaluation(store, leg, evaluation, *, completed=False):
         ledger_status=ledger.get("status"), ledger_detail=ledger.get("detail"),
         ledger_path=artifact["file"] if artifact else None, ledger_sha256=artifact["sha256"] if artifact else None,
         git_status=git.get("status"), git_detail=git.get("detail"), git_base_sha=git_value.get("base"),
-        git_head_sha=git_value.get("head"), git_summary=measurement_summary(git.get("value")),
+        git_head_sha=git_value.get("head"), git_summary=(measurement_summary(
+            {key: value for key, value in git_value.items() if key != "integrity"}) if git.get("value") is not None else None),
         git_integrity=measurement_summary(git_value.get("integrity")),
         receipts_status=receipts.get("status"), receipts_detail=receipts.get("detail"),
         facts_refreshed_at=facts.get("refreshed_at"), facts_sessions=facts.get("sessions"),
@@ -4490,7 +4495,7 @@ def save_evaluation(store, leg, evaluation, *, completed=False):
 #   id=oc-relay@save_leg,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Persists the existing leg owner's typed start, BACK, witness, attempt and evaluation fields through named RelayStore methods; raw evidence is staged and hashed on disk rather than copied into SQLite.,
+#   comment=Persists typed start, BACK, witness, attempt and evaluation fields without overwriting a concurrently submitted hand-up head; raw evidence is hashed on disk and head credit stays with its named atomic writer.,
 # ]
 def save_leg(store: RelayRun, leg: dict, **fields) -> dict:
     """Persist a leg transition, not a mutable series snapshot or arbitrary callback."""
@@ -4502,7 +4507,7 @@ def save_leg(store: RelayRun, leg: dict, **fields) -> dict:
     facts = leg.get("facts") or {}
     totals = facts.get("totals") or {}
     kwargs = {"status": leg["phase"], "session_id": leg.get("session"), "own_sessions": leg.get("own_sessions") or [],
-              "head_sha": git.get("head"), "ended_at": epoch(leg.get("end")), "agent": leg.get("agent") or "",
+              "ended_at": epoch(leg.get("end")), "agent": leg.get("agent") or "",
               "agent_list": leg.get("agent_list") or [], "agent_index": leg.get("agent_index", 0),
               "start_error": leg.get("start_error"), "unknown_since": leg.get("unknown_since"),
               "last_wait_code": wait.get("code"), "last_wait_text": wait.get("text"),
@@ -4623,7 +4628,7 @@ def leg_agents(cast: dict, role: str) -> list[str]:
 #   id=oc-relay@start_with_fallback,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Journals typed start attempts while walking only the leg's armed fallback list; an existing session is adopted through full first-input proof or retained as unknown or crashed, and a prior attempt never proves a new start refused.,
+#   comment=CAS-orders start intent against cast and cancellation before journaling the leg's typed fallback attempt; existing sessions still require full first-input proof and prior attempts never prove a new start refused.,
 # ]
 def start_with_fallback(store: RelayRun, runtime: Runtime, leg: dict) -> int | None:
     """Step-down and step-up legs each try their own ordered list. A start that fails after its session existed
@@ -4650,6 +4655,10 @@ def start_with_fallback(store: RelayRun, runtime: Runtime, leg: dict) -> int | N
         if current["cancel_requested"]:
             return finish(store, runtime, "cancelled", "No further leg was started")
         if leg_agents(current["cast"], role) != agents:
+            continue
+        try:
+            store.writer.update_series(store.series, state="running", expected_version=current["revision"])
+        except RelayConflict:
             continue
         leg.update(phase="starting", agent=agents[index], start=leg["start"] or utc_now())
         attempts = leg.setdefault("attempts", [])
@@ -5537,7 +5546,7 @@ def resume(args, *, runtime: Runtime | None = None) -> int:
 #   id=oc-relay@commit_resume,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Commits plan and delegated resumes through apply_resume CAS, or resumes an unfinished close through resume_series without clearing its closing and pre-screen journal; re-entry metadata is durable before any owner start.,
+#   comment=Commits resume admission through typed CAS, reconciles released held-credit reopen markers without moving heads or losing flags, and resumes unfinished closes without clearing their pre-screen journal; metadata is durable before any owner start.,
 # ]
 def commit_resume(store, args, admitted, *, expected_version, require_owner_pid=None,
                   finish_piece_check_phase=False, phase_outcome=None, cast_updates=None):
@@ -5577,6 +5586,7 @@ def commit_resume(store, args, admitted, *, expected_version, require_owner_pid=
                for item in orders if item.get("reason", "").strip()]
     archived = next((leg["leg"] for leg in state["legs"]
                      if not any(other["leg"] == leg["leg"] for other in revised["legs"])), None)
+    cleared_reopens = set(state["reopened"]) - set(revised["reopened"])
     kwargs = {"expected_version": expected_version, "require_owner_pid": require_owner_pid,
               "ruling_ap": revised["ruling"], "cast_updates": cast_updates,
               "reopen_orders": reopen, "hand_up_orders": handups, "archive_unstarted_leg_num": archived,
@@ -5591,6 +5601,17 @@ def commit_resume(store, args, admitted, *, expected_version, require_owner_pid=
         if admitted["git"].status == "available" and admitted["git"].value.get("head"):
             kwargs["head_sha"] = admitted["git"].value["head"]
     store.writer.apply_resume(store.series, **kwargs)
+    if cleared_reopens:
+        # apply_resume preserves reopen provenance. A ruled release of an already
+        # credited held landing finalizes only its active markers through the
+        # existing typed credit writer. Keep the original flags and both heads.
+        last = revised["legs"][-1]
+        evaluation_num = last["evaluations"][-1]["number"]
+        store.writer.credit_landing(
+            store.series, last["leg"], evaluation_num, leg_status=last["phase"],
+            piece_updates=[{"piece_id": piece, "reopened_ruling_ap": None, "reopened_check_ap": None}
+                           for piece in sorted(cleared_reopens)],
+            leg_flags=[flag for flag in state["flags"] if flag.get("leg") == last["leg"]])
     if admitted:
         for leg in revised["legs"]:
             original = next(item for item in state["legs"] if item["leg"] == leg["leg"])
