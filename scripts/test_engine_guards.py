@@ -2307,7 +2307,7 @@ def w2c_engine_unit_gaps(unit_names, units) -> list[str]:
 
 
 def w2c_engine_install_gaps(commands, units) -> list[str]:
-    """Every unit written and chmod-ed, the sweep timer enabled --now, and no mail worker enabled or started."""
+    """Every unit written and chmod-ed, sweep enabled, mail workers never started; exact sudo -l reads are not starts."""
     problems: list[str] = []
     lines = [" ".join(str(part) for part in command) for command in commands]
     for unit in units:
@@ -2319,6 +2319,8 @@ def w2c_engine_install_gaps(commands, units) -> list[str]:
         problems.append("install does not enable --now oc-desk-sweep.timer")
     for unit in ("oc-mail-claude.service", "oc-mail-opencode.service", "oc-mail-antigravity.service"):
         for line in lines:
+            if line == f"sudo -n -l /usr/bin/systemctl start --no-block {unit}":
+                continue
             if ("systemctl enable" in line or "systemctl start" in line) and line.endswith(unit):
                 problems.append(f"install enables or starts {unit}")
     return problems
@@ -2416,6 +2418,9 @@ def test_w2c_engine_systemd_units_and_tripwire_coverage(tmp_path):
     assert unit_names, "the systemd templates are missing"
     assert w2c_engine_unit_gaps(unit_names, oc_engine.UNITS) == []
     assert w2c_engine_install_gaps(oc_engine.install_commands(), oc_engine.UNITS) == []
+    planted = oc_engine.install_commands() + [
+        ["sudo", "-n", "systemctl", "start", "--no-block", "oc-mail-claude.service"]]
+    assert w2c_engine_install_gaps(planted, oc_engine.UNITS) == ["install enables or starts oc-mail-claude.service"]
     assert w2c_tripwire_unit_gaps(oc_tripwire.DEFAULT_TIMERS["system"], W2C_TRIPWIRE_UNITS) == []
     assert w2c_engine_tripwire_io(ENGINE) == []
 
@@ -2435,3 +2440,43 @@ def test_w2c_engine_systemd_units_and_tripwire_coverage(tmp_path):
     (engine / "desk" / "sweep.py").write_text(
         "import oc_tripwire\nPATH = '/etc/oc-tripwire/state.json'\n")
     assert len(w2c_engine_tripwire_io(engine)) == 2
+
+
+def w5b3_retired_mail_launcher(msg: Path) -> list[str]:
+    return [str(path.relative_to(msg)) for path in python_files(msg)
+            if "oc_usage_wake" in path.read_text(encoding="utf-8")]
+
+
+def w5b3_mail_halt_condition_gaps(units: Path) -> list[str]:
+    import configparser
+    from oc_engine import MAIL_UNITS
+    missing = []
+    for unit in MAIL_UNITS:
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        parser.read(units / unit)
+        if parser.get("Unit", "ConditionPathExists", fallback=None) != "!/var/lib/oc-tripwire/halt.lock":
+            missing.append(unit)
+    return missing
+
+
+def test_w5b3_no_retired_mail_launcher_and_planted_import_bites(tmp_path):
+    assert w5b3_retired_mail_launcher(ENGINE / "msg") == []
+    (tmp_path / "worker.py").write_text("import oc_usage_wake\noc_usage_wake._SPAWN([])\n")
+    assert w5b3_retired_mail_launcher(tmp_path) == ["worker.py"]
+
+
+def test_w5b3_no_engine_private_halt_reads_and_planted_read_bites(tmp_path):
+    assert w2c_engine_tripwire_io(ENGINE) == []
+    (tmp_path / "reader.py").write_text("from pathlib import Path\nPath('/etc/oc-tripwire/halt.lock').read_text()\n")
+    assert len(w2c_engine_tripwire_io(tmp_path)) == 1
+
+
+def test_w5b3_all_mail_units_have_pid1_halt_condition_and_removal_bites(tmp_path):
+    from oc_engine import MAIL_UNITS
+    assert w5b3_mail_halt_condition_gaps(SCRIPTS / "systemd") == []
+    for unit in MAIL_UNITS:
+        text = (SCRIPTS / "systemd" / unit).read_text()
+        (tmp_path / unit).write_text(text)
+    unit = MAIL_UNITS[0]
+    (tmp_path / unit).write_text("[Unit]\nDescription=Planted missing condition\n[Service]\nType=oneshot\n")
+    assert w5b3_mail_halt_condition_gaps(tmp_path) == [unit]

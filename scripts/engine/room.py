@@ -1411,6 +1411,61 @@ class Room:
         data["handover_obligation"] = dict(obligation[0]) if obligation else None
         return self._answer(data=data)
 
+    # @beacon[
+    #   id=engine-room@Room.mail_health,
+    #   slice_labels=opc-room-api,opc-engine-check,
+    #   kind=ast,
+    #   comment=One read snapshot reports overdue non-legacy now messages with a live recipient holder, stuck sending attempts and overdue scheduled uncertain probes. Parked or future uncertainty is a distinct informational message count, never an alarm; no schema admission or writes.,
+    # ]
+    @_query
+    def mail_health(self, *, now=None, overdue_pending_s=900.0, stuck_sending_s=600.0,
+                    unresolved_uncertain_s=600.0) -> dict:
+        """Read mailbox liveness in one snapshot; durable uncertainty alone is not a fault.
+
+        Recipient resolution reuses Room's canonical index-only reader (including open seats_tenures), rather than
+        inventing a second routing predicate. Lists contain envelope/attempt facts, never message bodies.
+        """
+        at = float(self.clock() if now is None else now)
+        with self.store.read_snapshot() as snap:
+            overdue = []
+            holders = {}
+            candidates = snap.read(
+                'SELECT id, recipient, program, created_at FROM msg_messages '
+                'WHERE legacy = 0 AND state = \'pending\' AND "when" = \'now\' AND created_at < ? ORDER BY id',
+                (at - overdue_pending_s,))
+            for row in candidates:
+                recipient = row["recipient"]
+                if recipient not in holders:
+                    resolved = self.resolve(recipient, index_only=True, fallback_program=row["program"])
+                    if (resolved.get("error") or {}).get("code") == "unknown_coverage":
+                        return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
+                                            error=("unknown_coverage", "mail recipient holder is unreadable"))
+                    holders[recipient] = resolved.get("data") or {}
+                held = holders[recipient]
+                if held.get("status") == "live" and held.get("session") and held.get("state") in ("open", "closed"):
+                    overdue.append({"id": int(row["id"]), "mail_id": f"M-{row['id']}", "recipient": recipient,
+                                    "age_s": at - float(row["created_at"])})
+            sending = [dict(row) for row in snap.read(
+                "SELECT id, message, session, adapter, taken_at, write_started_at FROM msg_attempts "
+                "WHERE state = 'sending' AND COALESCE(write_started_at, taken_at) < ? ORDER BY id",
+                (at - stuck_sending_s,))]
+            uncertain = [dict(row) for row in snap.read(
+                "SELECT id, message, session, adapter, next_look_at FROM msg_attempts "
+                "WHERE state = 'uncertain' AND next_look_at IS NOT NULL AND next_look_at + ? < ? ORDER BY id",
+                (unresolved_uncertain_s, at))]
+            # Count messages, not both the message and its attempt. An uncertain envelope with no uncertain
+            # attempt is also parked; a due probe inside its grace window is neither overdue nor future.
+            durable = int(snap.read(
+                "SELECT COUNT(*) FROM ("
+                "SELECT message FROM msg_attempts WHERE state = 'uncertain' "
+                "AND (next_look_at IS NULL OR next_look_at > ?) "
+                "UNION SELECT id FROM msg_messages m WHERE m.state = 'uncertain' "
+                "AND NOT EXISTS (SELECT 1 FROM msg_attempts a WHERE a.message = m.id AND a.state = 'uncertain'))",
+                (at,))[0][0])
+            return self._answer(
+                data={"overdue_pending": overdue, "stuck_sending": sending, "actionable_uncertain": uncertain,
+                      "durable_uncertain_count": durable}, coverage={})
+
     @_query
     def mail_by_record(self, record_ap: str, *, limit: int = 20, cursor: str | None = None) -> dict:
         """Every message anchored to one Workflowy record, oldest first, 20 per page."""

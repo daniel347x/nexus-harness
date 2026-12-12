@@ -53,6 +53,7 @@ DEFAULT_CONFIG = '/etc/oc-tripwire/sentinels.toml'
 INSTALL_DIR = '/usr/local/lib/oc-tripwire'
 UNIT_PATH = '/etc/systemd/system/oc-tripwire.service'
 DEFAULT_STATE_DIR = '/var/lib/oc-tripwire'
+HALT_LOCK = os.path.join(DEFAULT_STATE_DIR, 'halt.lock')  # Layer 2: the mail units' ConditionPathExists=! gate
 STATE_ENV = 'OC_TRIPWIRE_STATE'          # History's halt check reads this state file instead (tests, the drill)
 REPO_DEFAULT = '/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion'
 SENTINEL_NAME = 'OC-SENTINEL-DO-NOT-DELETE'
@@ -101,6 +102,8 @@ DEFAULT_TIMERS = {
                'oc-desk-sweep', 'oc-mail-claude', 'oc-mail-opencode', 'oc-mail-antigravity', 'oc-mem-claims'],
     'user': ['usage-db-backup', 'oc-strands', 'oc-base-warm'],
 }
+# The three on-demand mail worker services: a real halt runtime-masks them so nothing can start one past Layer 2.
+MAIL_UNITS = ('oc-mail-claude.service', 'oc-mail-opencode.service', 'oc-mail-antigravity.service')
 SYSTEM_PROCS = ('init', 'systemd', 'sd-pam', 'dbus-daemon', 'dbus-broker', 'agetty', 'login', 'cron', 'rsyslogd',
                 'plan9', 'unattended-upgr', 'wsl-pro-service', 'cloudflared', 'sshd', 'udevadm')
 INTERPRETERS = ('python', 'node', 'perl', 'ruby', 'bash', 'sh', 'dash', 'zsh', 'bun', 'deno', 'pwsh')
@@ -856,10 +859,10 @@ def unit_states(cfg: Config, scope: str, units: list[str]) -> dict[str, str]:
 #   id=oc-tripwire@pause_timers,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Stops each configured timer that is active (backups, History capture, archive, the nexus-data export, the Desk's sweep, the three on-demand mail workers oc-mail-claude, oc-mail-opencode and oc-mail-antigravity, usage-db backup rotation, the strands waker, and two that start agent work: the memory's claim writer and the fork-base warmer) and freezes its service if a run is under way (the engine's keeper, oc-engine.service, has no timer: a halt freezes it) (systemctl freeze, cgroup v2); records exactly what it changed so resume undoes only that. dry_run (the drill) reads states and prints the commands, changing nothing.,
+#   comment=Stops each configured timer that is active (backups, History capture, archive, the nexus-data export, the Desk's sweep, the three on-demand mail workers oc-mail-claude, oc-mail-opencode and oc-mail-antigravity, usage-db backup rotation, the strands waker, and two that start agent work: the memory's claim writer and the fork-base warmer) and freezes its service if a run is under way (the engine's keeper, oc-engine.service, has no timer: a halt freezes it) (systemctl freeze, cgroup v2); then runtime-masks the three mail worker services (systemctl mask --runtime) so no launch can start one while the halt stands, recording the masked units; records exactly what it changed so resume undoes only that. dry_run (the drill) reads states and prints the commands, changing and masking nothing.,
 # ]
 def pause_timers(cfg: Config, *, dry_run: bool) -> dict:
-    out = {'stopped': [], 'frozen': [], 'commands': [], 'errors': []}
+    out = {'stopped': [], 'frozen': [], 'masked': [], 'commands': [], 'errors': []}
     for scope, names in (('system', cfg.timers_system), ('user', cfg.timers_user)):
         if not names:
             continue
@@ -889,11 +892,22 @@ def pause_timers(cfg: Config, *, dry_run: bool) -> dict:
                 out['frozen'].append({'scope': scope, 'unit': u})
             else:
                 out['errors'].append(crop(f'freeze {u}: {r.stderr.strip()}', 200))
+    out['commands'].append(' '.join(['systemctl', 'mask', '--runtime', *MAIL_UNITS]))
+    if not dry_run:
+        r = systemctl(cfg, 'system', 'mask', '--runtime', *MAIL_UNITS)
+        if r.returncode == 0:
+            out['masked'].extend(MAIL_UNITS)
+        else:
+            out['errors'].append(crop(f"mask: {r.stderr.strip()}", 200))
     return out
 
 
 def restore_timers(cfg: Config, paused: dict) -> list[str]:
     done = []
+    masked = [m['unit'] if isinstance(m, dict) else m for m in paused.get('masked') or []]
+    if masked:
+        r = systemctl(cfg, 'system', 'unmask', '--runtime', *masked)
+        done.append(f"unmask {' '.join(masked)}: {'ok' if r.returncode == 0 else crop(r.stderr.strip(), 120)}")
     for f in paused.get('frozen', []):
         r = systemctl(cfg, f['scope'], 'thaw', f['unit'])
         done.append(f"thaw {f['unit']}: {'ok' if r.returncode == 0 else crop(r.stderr.strip(), 120)}")
@@ -1216,7 +1230,7 @@ class Watcher:
     #   id=oc-tripwire@Watcher.trip,
     #   slice_labels=opc-tripwire,
     #   kind=ast,
-    #   comment=The halt itself, within a second of the event: halt mode freezes first (freeze), then writes the record and the halted state, pauses the timers; a background step names the culprit, interrupts every running turn, pops up the Windows alert and messages the Manager on duty (oc.sh steer --tripwire). observe records and alerts only; off logs one line. A further trip while halted freezes again and is appended to the same record.,
+    #   comment=The halt itself, within a second of the event: a real halt (never a drill) atomically writes the mail gate /var/lib/oc-tripwire/halt.lock at the start, before anything is frozen or paused; halt mode freezes first (freeze), then writes the record and the halted state, pauses the timers; a background step names the culprit, interrupts every running turn, pops up the Windows alert and messages the Manager on duty (oc.sh steer --tripwire). observe records and alerts only; off logs one line. A further trip while halted freezes again and is appended to the same record.,
     # ]
     def trip(self, trips: list[dict]) -> None:
         cfg = self.cfg
@@ -1242,9 +1256,12 @@ class Watcher:
                 self.incident = current
                 return
             t0 = time.time()
+            iid = stamp(trips[0]['at_epoch'])
+            if cfg.mode == 'halt' and not cfg.drill:
+                os.makedirs(os.path.dirname(HALT_LOCK), exist_ok=True)
+                write_atomic(HALT_LOCK, json.dumps({'state': 'halted', 'incident': iid, 'since': now_iso(t0)}))
             new, layout = freeze(cfg, zone, own={os.getpid()}) if cfg.mode == 'halt' else ([], {})
             t1 = time.time()
-            iid = stamp(trips[0]['at_epoch'])
             record = os.path.join(cfg.state_dir, 'incidents', f'{iid}.json')
             incident = {'id': iid, 'mode': cfg.mode, 'drill': cfg.drill, 'trips': trips, 'zone': zone,
                         'opened': now_iso(), 'opened_epoch': t0, 'record_path': record,
@@ -1405,16 +1422,26 @@ def place(cfg: Config) -> list[str]:
     return out
 
 
+def clear_halt_lock() -> None:
+    """Remove the Layer 2 mail gate; a missing lock is fine (already resumed, or a stale crash lock)."""
+    try:
+        os.unlink(HALT_LOCK)
+    except FileNotFoundError:
+        pass
+
+
 # @beacon[
 #   id=oc-tripwire@resume,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=`oc.sh tripwire resume`: refuses while a named culprit is still alive unless --kill-culprits (SIGKILL each culprit's whole tool tree, exact PIDs, start time checked) or --force; then SIGCONT every other frozen process children first (so no shell sees a stop and runs on), thaws and restarts exactly the timers the halt paused, puts the missing sentinels back, marks the state armed and lists the interrupted sessions to wake.,
+#   comment=`oc.sh tripwire resume`: on a successful real halt (never a drill), once the culprit check has passed and before thawing, unlinks the mail gate /var/lib/oc-tripwire/halt.lock; refuses while a named culprit is still alive unless --kill-culprits (SIGKILL each culprit's whole tool tree, exact PIDs, start time checked) or --force (a refusal leaves the gate standing); then SIGCONT every other frozen process children first (so no shell sees a stop and runs on), unmasks the halted mail units and thaws and restarts exactly the timers the halt paused, puts the missing sentinels back, marks the state armed and lists the interrupted sessions to wake.,
 # ]
 def resume(cfg: Config, *, kill_culprits: bool, force: bool) -> int:
     state = read_json(cfg.state_path, {}) or {}
     record = state.get('record')
     if state.get('state') != 'halted' or not record:
+        if not cfg.drill:
+            clear_halt_lock()                 # no halt stands: any lock left behind is stale
         print('No halt stands.')
         for line in place(cfg):
             print('  ' + line)
@@ -1448,6 +1475,8 @@ def resume(cfg: Config, *, kill_culprits: bool, force: bool) -> int:
             continue
         result = stop_exact(f, signal.SIGCONT, cfg)
         (continued if result == 'sent' else gone).append(f['pid'])
+    if not cfg.drill:
+        clear_halt_lock()                     # the halt is lifting: open the mail gate before any thaw/start
     timers = restore_timers(cfg, incident.get('timers') or {}) if not cfg.drill else ['drill: no real timer was paused']
     placed = place(cfg)
     write_atomic(cfg.state_path, json.dumps({'state': 'armed', 'since': now_iso(), 'last_incident': incident.get('id')}))

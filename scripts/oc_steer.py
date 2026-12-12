@@ -1574,8 +1574,7 @@ def _mail_commit(store, mail, *, recipient: str, text: str, kind: str, when: str
                  delegation_ap: str | None = None, resume_grant: str = "none", follow_up_ap: str | None = None,
                  wake_landed: bool = False, no_redirect: bool = False, records=(), on_dispatch=None,
                  on_delivered=None, inbox_item: int | None = None, sender_session: str | None = None) -> dict:
-    """One Mail.send admission behind the live gate, with its receipt, the caller's sender session and hooks on the
-    Mail identity."""
+    """One Mail.send admission with its receipt and pending-only dispatch hook; admission never proves delivery."""
     row = mail.send(key=key, kind=kind, sender=identity["sender"], recipient=recipient, body=text,
                     authority=identity["authority"], sender_actor=identity["sender_actor"],
                     sender_class=identity["sender_class"], author_kind=identity["author_kind"],
@@ -1588,11 +1587,9 @@ def _mail_commit(store, mail, *, recipient: str, text: str, kind: str, when: str
                "state": row["state"], "backend": "mail"}
     if inbox_item is not None:
         payload["inbox_item"] = inbox_item
-    for hook in (on_dispatch, on_delivered):
-        if not hook:
-            continue
+    if row["state"] == "pending" and on_dispatch is not None:
         try:
-            hook(dict(payload))
+            on_dispatch(dict(payload))
         except Exception as error:  # noqa: BLE001 — a hook failure never resends or reopens a committed row
             print(f"⚠️  committed, but its hook failed ({type(error).__name__}: {str(error)[:160]}); not resent")
     return row

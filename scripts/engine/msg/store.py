@@ -56,6 +56,7 @@ from ..store import (
     Store,
     Tx,
     WriteRefused,
+    default_path as default_store_path,
 )
 from .schema import MESSAGE_VERSION_ALTER_SQL, MSG_SCHEMA
 from .vocab import (
@@ -175,7 +176,7 @@ def _should_return_unlive(resolved: address.Resolved) -> bool:
 #   id=msg@Mail,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=The durable mailbox core over one Store: canonical recipients and closed envelopes in Mail.send, first-settlement-wins answers, reviewed resolution, an atomic settlement in a literal "msg"/("msg","seats")/("msg","desk") outbox declaration with its declared mirror, Mail.ensure's three additive steps plus its guarded PRAGMA table_info heal of msg_attempts.message_version (so a 27e744d4 store gains the column and a 1e3890ce store gains msg_counters, with no duplicate column and no overwritten cutover counter, and a read-only store writes nothing), the fail-closed cutover gate (cutover_status/is_live/require_live over msg_counters), Mail.cutover_in_progress (a W2-C import still active before the atomic live flip) fencing Mail.step with zero writes and zero launches, the bounded Mail.step keeper pass (dead custody, due pending rows returned through Mail.settle when their address is gone — landed, sealed, a missing programme, a standalone ended session or socket — while an existing programme with no live holder waits, 15-minute overdue notices, finite handover wrap scan with definite carry and notice-only rearm, detached worker launches, zero native I/O) and stepped retention that keeps key tombstones; every entry point that resolves an address inside a "msg" transaction first applies the Seats read-path schemas (tenures, queue, clock) outside it, so a fresh store never attempts a widening seats write mid-transaction.,
+    #   comment=The durable mailbox core over one Store: canonical envelopes and keyed admission, atomic settlement with declared mirrors, schema healing and the live cutover gate, bounded keeper maintenance and retention that keeps key tombstones. Mail.step launches through Mail.launch_worker: the live default always uses the system oc-mail units, with no user-unit or process fallback; only explicit isolated stores may launch detached test workers. Address-resolving transactions apply Seats schemas before opening their msg transaction.,
 # ]
 class Mail:
     """The mailbox over one engine store: every message, attempt, record and handover review lives in it."""
@@ -198,6 +199,45 @@ class Mail:
         # finite due-pending scan hint: (cursor, H] on ascending numeric message ids, reset on wrap/restart
         self._active_cursor: int = 0
         self._active_high: int = 0
+
+    # @beacon[
+    #   id=engine-msg@Mail.launch_worker,
+    #   slice_labels=opc-engine,opc-engine-check,
+    #   kind=ast,
+    #   comment=Kick one runtime worker through sudo -n systemctl start --no-block for the live default store with or without INVOCATION_ID; refusal never falls back. Explicit isolated stores alone may use detached Popen, and spawn(runtime) is the injected test seam.,
+    # ]
+    @staticmethod
+    def launch_worker(runtime: str, *, spawn=None, store_path=None) -> dict:
+        """Start the system mailbox singleton, or an explicit isolated store's detached test worker.
+
+        PID 1 owns production halt protection. This launcher never reads private tripwire state.
+        """
+        if spawn is not None:
+            result = spawn(runtime)
+            return result if isinstance(result, dict) else {"launched": True, "runtime": runtime}
+        if os.environ.get("OC_ENGINE_SENDS") == "off":
+            return {"launched": False, "reason": "sends_off"}
+        if store_path is None or Path(store_path).resolve() == default_store_path().resolve():
+            argv = ["sudo", "-n", "/usr/bin/systemctl", "start", "--no-block", f"oc-mail-{runtime}.service"]
+            try:
+                done = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.SubprocessError) as error:
+                return {"launched": False, "error": "systemctl_refused", "exit_code": None,
+                        "stderr": str(error)[:200]}
+            if done.returncode:
+                return {"launched": False, "error": "systemctl_refused", "exit_code": done.returncode,
+                        "stderr": (done.stderr or "")[:200]}
+            return {"launched": True, "runtime": runtime, "exit_code": 0}
+        argv = ["/bin/bash", str(Path(__file__).resolve().parents[2] / "oc.sh"), "mail_worker",
+                "--runtime", runtime]
+        try:
+            process = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True,
+                env={**os.environ, STORE_DIR_ENV: str(Path(store_path).resolve().parent)})
+        except OSError as error:
+            return {"launched": False, "error": "worker_spawn_failed", "stderr": str(error)[:200]}
+        return {"launched": True, "runtime": runtime, "pid": process.pid}
 
     @classmethod
     def ensure(cls, store: Store) -> int:
@@ -630,10 +670,10 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=The keeper's bounded mailbox pass with zero native I/O: a W2-C cutover import in progress (an interrupted phase before the atomic live flip) fences the whole pass with zero writes and zero launches, otherwise it classifies dead sending custody (abandoned before the write mark, uncertain after), select due pending rows (when='now' ahead of 'idle') through a numeric (cursor, H] wrap cursor that advances only on a full page below H and resets both hints to (0, 0) on an empty, short or exhausted page exactly as the Phase 4 scan does, so a quiet pass never leaves a high frozen below a message sent later and every due row is eventually reached, maintain waiting_for, settle every return-bound pending row — landed, sealed, a programme no source has (NO_ROW), a standalone ended or vanished session/socket — through Mail.settle in its declared mirror transaction while an existing unheld programme waits as no_live_holder, surface manager/Dan when='now' rows pending past 900 s once (rows that already carry their notice excluded in SQL), apply the Seats read-path schemas outside every transaction, then run the finite (cursor, H] handover wrap scan (consumed resolution, definite carry on non-consumption plus a non-open predecessor and valid source, otherwise a keyed presentation with proved-unadmitted rearm), then launch only detached runtime workers: due looks only for active non-held attempts, each runtime launched independently so one failure never blocks another.,
+    #   comment=Bounded keeper mailbox maintenance with zero native I/O: fence interrupted cutovers, classify dead custody, scan due pending rows through finite cursor/high-water wraps, maintain waiting_for and settle return-bound recipients with declared mirrors, surface overdue now rows and reconcile handover reviews. Apply Seats read schemas before transactions. Phase 5 kicks each due runtime independently through Mail.launch_worker, preserving the legacy injected argv seam while live default stores always use system mail units with no launch fallback.,
     # ]
     def step(self, now: float | None = None, *, world: dict | None = None) -> dict:
-        """One bounded keeper pass (ZERO native I/O); returns what it classified, noticed, scanned and launched."""
+        """One bounded keeper pass with zero native I/O; Phase 5 requests system workers through launch_worker."""
         ts = float(self.clock()) if now is None else float(now)
         if self.cutover_in_progress():
             return {"dead_classified": 0, "overdue_notices": 0, "handover_scanned": 0,
@@ -796,21 +836,12 @@ class Mail:
                 "AND a.adapter IN ('claude', 'opencode', 'antigravity')", (ts,)):
             deliverable_runtimes.add(row["adapter"])
         for runtime in sorted(deliverable_runtimes):
-            argv = ["/bin/bash", str(Path(__file__).resolve().parents[2] / "oc.sh"), "mail_worker",
-                    "--runtime", runtime]
             try:
-                if self.spawn is not None:
-                    self.spawn(argv, unit_name=f"oc-mail-{runtime}")
-                elif os.environ.get("OC_ENGINE_SENDS") != "off":
-                    import oc_usage_wake
-                    launch: dict[str, Any] = {
-                        "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-                        "stderr": subprocess.DEVNULL, "unit_name": f"oc-mail-{runtime}",
-                        "start_new_session": True, "close_fds": True,
-                    }
-                    if self.store.path is not None:
-                        launch["env"] = {**os.environ, STORE_DIR_ENV: str(self.store.path.parent)}
-                    oc_usage_wake._SPAWN(argv, **launch)
+                # Keep Mail.step's established argv/unit_name injection while the public launcher accepts runtime.
+                spawn = (lambda rt: self.spawn(
+                    ["/bin/bash", str(Path(__file__).resolve().parents[2] / "oc.sh"), "mail_worker",
+                     "--runtime", rt], unit_name=f"oc-mail-{rt}")) if self.spawn is not None else None
+                self.launch_worker(runtime, spawn=spawn, store_path=self.store.path)
             except Exception:  # noqa: BLE001 — one runtime's worker already active never blocks the others
                 continue
         return {"dead_classified": dead_classified, "overdue_notices": overdue_notices,
