@@ -995,6 +995,29 @@ def test_phase_four_c_zero_commit_noop_and_plus_k_versions_without_triggers(tmp_
         store.db.close()
 
 
+@pytest.mark.parametrize("kind,key,column", [
+    ("execution", "", "first_launched_at"), ("receipt", "send", "accepted_at")])
+@pytest.mark.parametrize("timestamp", [10, 10.25])
+def test_phase_four_c_real_affinity_preserves_zero_commit_noops(tmp_path, kind, key, column, timestamp):
+    """The codec comparison must match SQLite REAL affinity, including integer input timestamps."""
+    from claude_headless import agy_control
+    from claude_headless.store import Store
+    store = Store(tmp_path / "host")
+    try:
+        body = {"host_uuid": HOST, "generation": 1, "state": "ready", column: timestamp}
+        if kind == "receipt":
+            body = {"message_uuid": key, "generation": 1, "original": "Exact Send", column: timestamp}
+        store.agy_put(kind, HOST, body, key)
+        before = store.commit_seq, store.agy_version(), store.agy_records_version(HOST)
+        assert store.agy_put(kind, HOST, dict(body), key) == 0
+        prepared = agy_control.encode(kind, HOST, key, body, generation=1)
+        assert store.agy_put_encoded([prepared]) == 0
+        assert (store.commit_seq, store.agy_version(), store.agy_records_version(HOST)) == before
+        assert store.agy_get(kind, HOST, key)[column] == timestamp
+    finally:
+        store.db.close()
+
+
 def test_phase_four_c_live_generation_exit_wipe_and_forget_ownership(tmp_path):
     from claude_headless.store import Store, NEON_FORGET_TABLES
     store = Store(tmp_path / "host")

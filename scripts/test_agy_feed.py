@@ -28,7 +28,7 @@ def execution(**values):
         'host_uuid': sid, 'execution_id': 'agy-' + sid, 'backend': 'antigravity',
         'generation': 1, 'owner': 'owned', 'durability': 'verified', 'state': 'ready',
         'role': 'worker', 'agent': 'quick-neon-xhigh', 'model': 'gemini-4-neon', 'effort': 'xhigh',
-        'native_session_id': str(uuid.uuid4()), 'first_launched_at': 10.0,
+        'native_session_id': str(uuid.uuid4()), 'first_launched_at': 10,
         'setup_complete': True, 'choices': {'verified': True}, 'own_turn': 'idle',
         'tasks': {'coverage': 'complete', 'items': []}, 'wake_pending': False,
         'fully_idle': True, 'pending_inputs': [], 'active_response': None,

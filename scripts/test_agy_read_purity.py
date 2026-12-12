@@ -84,7 +84,7 @@ def test_unchanged_put_writes_nothing(tmp_path, kind, key):
     real = store.db
     try:
         sid = str(uuid.uuid4())
-        body = execution(host_uuid=sid, execution_id='agy-' + sid, first_launched_at=10.0) if kind == 'execution' else {
+        body = execution(host_uuid=sid, execution_id='agy-' + sid) if kind == 'execution' else {
             'message_uuid': key, 'generation': 1, 'nested': {'b': 2, 'a': [1.5, None, 'ü']}}
         store.agy_put(kind, sid, body, key)
         syncs = []

@@ -79,10 +79,10 @@ def location(kind, host_uuid, key=''):
 #   id=opc-neon-host@agy_control.encode,
 #   slice_labels=opc-neon-host,opc-host-store,
 #   kind=ast,
-#   comment=Pack surviving Neon controls into typed columns and small residual JSON; retain only equality-preserving tool-argument digests, drop prompt and redundant native or callback payloads, canonicalize execution states and compact exact Sends without losing receipt flags.,
+#   comment=Pack surviving Neon controls into typed columns and small residual JSON; canonicalize execution states and REAL timestamp affinity so repeated puts remain zero-commit no-ops, retain equality-preserving tool-argument digests, and compact exact Sends without losing receipt flags or copying prompt and callback payloads.,
 # ]
 def encode(kind, host_uuid, key, body, *, generation=None):
-    """Return a worker-ready put with typed columns and its canonical public comparison text."""
+    """Return a worker-ready put whose comparison text matches typed SQLite values, including REAL timestamps."""
     if kind not in KINDS:
         raise ValueError('unsupported Antigravity record kind')
     body = dict(body)
@@ -135,6 +135,11 @@ def encode(kind, host_uuid, key, body, *, generation=None):
         cols.update(generation=body.get('generation') or (
             int(inferred) if inferred and inferred.isdigit() else None) or generation or 1,
             kind=kind, record_key=str(key))
+    # SQLite REAL affinity returns these as floats even when the caller supplied an integer.
+    # Canonicalize before comparison, not by rewriting an identical row on every repeated put.
+    for column in ('first_launched_at', 'accepted_at'):
+        if isinstance(cols.get(column), (int, float)):
+            cols[column] = float(cols[column])
     for column in BOOLS & cols.keys():
         cols[column] = int(bool(body.get(column, column == 'prefix_ok')))
     for column in JSON_COLUMNS & cols.keys():
