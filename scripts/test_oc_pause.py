@@ -28,7 +28,7 @@ import oc_seal
 import oc_seal_ledger
 import oc_seal_status
 from engine.meta import rules
-from test_engine_meta import C1, T0, card, meta_indexed
+from test_engine_meta import C1, CARD_EDIT, T0, card, meta_indexed
 from test_oc_seal import CORE, Down, FakeDaemon, Lost, root_note, with_archive
 
 ROOT = f"[ap:{CORE}]"
@@ -106,11 +106,12 @@ class Daemon(FakeDaemon):
         return answer
 
 
-def program_core(monkeypatch, wf, *, sessions=()):
+def program_core(monkeypatch, wf, store, *, sessions=()):
     """The real Program Core (Meta, indexed as the keeper's step indexes it) whose records read the fake daemon's root
-    as it is now, handed to oc_pause through oc_meta.open_meta (the conftest fence refuses the live one)."""
+    as it is now, handed to oc_pause through oc_meta.open_meta (the conftest fence refuses the live one). ``store``: the
+    fixture's one engine store, so Program Core, ``Room.over(store)`` and the writer all read the same SQLite file."""
     meta = meta_indexed(roots={ROOT: {"name": f"{ROOT} ⚡ QUICK PROGRAM · Test program", "note": wf.nodes[ROOT]["note"],
-                                      "registry": []}}, claude=sessions)
+                                      "registry": []}}, claude=sessions, store=store)
 
     def root(handle):
         node = wf.nodes.get(rules.program_handle(handle) or handle)
@@ -145,14 +146,20 @@ def env(monkeypatch):
             return "sealed", "sealed [ap:SEAL01] (completion recorded)"
         return "open", "Room reads the program unsealed"
     monkeypatch.setattr(oc_seal_status, "sealed_now", sealed_now)
-    meta = program_core(monkeypatch, wf)
     engine_ready()
+    from engine.store import Store
+    store = Store.open()                               # the ONE store Program Core, Room and the writer share
+    meta = program_core(monkeypatch, wf, store)
 
     def run(*argv):
         library = oc_history_settings.load().library_dir          # never the real Manager Library
         assert "ManagerLibrary" not in library
         return asyncio.run(oc_pause.run(oc_pause.parser().parse_args([ROOT, *argv])))
-    return SimpleNamespace(wf=wf, state=state, meta=meta, run=run, real_quiescence=real_quiescence)
+    env = SimpleNamespace(wf=wf, state=state, meta=meta, store=store, run=run, real_quiescence=real_quiescence)
+    try:
+        yield env
+    finally:
+        store.close()
 
 
 def reply(capsys) -> dict:
@@ -246,21 +253,100 @@ def test_pause_while_paused_and_unpause_while_not_paused_are_no_ops(env, capsys)
     assert r["message"] == f"Not paused (its pause ended by unpause at {iso(NOW + 5)}): nothing written."
 
 
-def test_the_typed_record_decides_the_no_op_never_the_card(env, capsys):
-    """§5.4, invariant 1 (W6): whether a pause is in force is the typed record's answer. A card's later resume is not
-    an unpause, so the record still holds the pause and an unpause lifts it; a further pause writes a new act."""
+def index_program(env, *, resumed_at=None):
+    """Give ROOT its index row the keeper's own way: a tracked session names it, and the first-sight read indexes it.
+    ``resumed_at``: the 📇 card's resume the same pass reads (a later second than the pause ends it)."""
+    from engine.meta import index
+
+    env.meta.feeds["claude"].put(card(C1, program=ROOT, title=f"{ROOT}-001 · Test", created=T0))
+    if resumed_at is not None:
+        env.meta.feeds["records"].cards[ROOT] = {"resumed_at": resumed_at}
+        env.meta.feeds["journal"].append(dict(CARD_EDIT))
+    assert env.meta.step(NOW + 60)["errors"] == []          # the card's resume is read and indexed
+    assert env.meta.step(NOW + 61)["errors"] == []          # its first-sight read gives the program its index row
+    assert index.program(env.store, ROOT) is not None       # the index the writer's Room answer reads
+
+
+def test_a_resume_ends_the_pause_for_program_core_the_status_and_the_writer(env, capsys):
+    """§5.2, §6.4 (W6, WO-3): a 📇 card's resume in a later second ends Dan's pause for Program Core too. Room's own
+    answer and `--status` both read ended by resume; an unpause is then a no-op; and Dan can pause again at once,
+    without a synthetic unpause first."""
+    from engine.room import Room
+
     assert env.run("--by", "Dan", "--json") == 0 and reply(capsys)["result"] == "paused"
-    env.meta.feeds["records"].cards[ROOT] = {"resumed_at": NOW + 30}
+    index_program(env, resumed_at=NOW + 30)
     env.state["now"] = NOW + 60
+    answer = Room.over(env.store, meta=env.meta).program(ROOT, index_only=True)
+    assert answer["ok"] is True and answer["data"]["pause"]["in_force"] is False
+    assert answer["data"]["pause"]["ended"] == {"by": "resume", "at": NOW + 30}
+    assert env.run("--status", "--json") == 0
+    r = reply(capsys)
+    assert r["result"] == "status" and r["pause"]["in_force"] is False
+    assert r["pause"]["ended"] == {"by": "resume", "at": NOW + 30}
     assert env.run("--undo", "--by", "Dan", "--json") == 0
     r = reply(capsys)
-    assert r["result"] == "unpaused" and r["pause"]["in_force"] is False
-    assert typed()["unpaused_at"] == iso(NOW + 60) and env.wf.edits == 2
+    assert r["result"] == "not_paused" and r["writes"] == []
+    assert r["message"] == f"Not paused (its pause ended by resume at {iso(NOW + 30)}): nothing written."
+    assert typed()["unpaused_at"] is None and env.wf.edits == 1
     env.state["now"] = NOW + 120
     assert env.run("--by", "Dan", "--json") == 0
     r = reply(capsys)
     assert r["result"] == "paused" and r["pause"]["in_force"] is True and r["pause"]["since"] == NOW + 120
-    assert typed()["paused_at"] == iso(NOW + 120) and env.wf.edits == 3
+    assert typed()["paused_at"] == iso(NOW + 120) and env.wf.edits == 2
+
+
+def test_a_worked_at_exit_ends_the_pause_for_the_status_and_the_no_op(env, capsys):
+    """§5.2 (W6, WO-3): real work recorded after the pause — a leg dispatched under the program — ends it exactly as
+    Program Core reads it: `--status` says ended by work, `--undo` writes nothing, and a re-pause writes a new act."""
+    from engine.meta import index
+
+    assert env.run("--by", "Dan", "--json") == 0 and reply(capsys)["result"] == "paused"
+    index_program(env)
+    with env.store.write("meta") as tx:
+        index.put_leg(tx, {"socket": "[ap:SOCK01]", "program": ROOT, "line": "001", "leg": 1,
+                           "title": f"[ap:SOCK01] ⚖️ DISPATCHED · RESULT · Test · 001 · Leg 1",
+                           "dispatched_at": NOW + 30, "read_at": NOW})
+    env.state["now"] = NOW + 60
+    assert env.run("--status", "--json") == 0
+    r = reply(capsys)
+    assert r["pause"]["in_force"] is False and r["pause"]["ended"] == {"by": "work", "at": NOW + 30}
+    assert env.run("--undo", "--by", "Dan", "--json") == 0
+    r = reply(capsys)
+    assert r["result"] == "not_paused" and r["writes"] == [] and env.wf.edits == 1
+    env.state["now"] = NOW + 120
+    assert env.run("--by", "Dan", "--json") == 0
+    r = reply(capsys)
+    assert r["result"] == "paused" and r["pause"]["in_force"] is True and r["pause"]["since"] == NOW + 120
+    assert env.wf.edits == 2
+
+
+def test_room_pause_db_writes_only_that_store_and_never_the_default(env, capsys, tmp_path):
+    """WO-3 (`[ap:HRHQU6]`): `oc.sh room pause --db ‹path›` evaluates the seal, commits the typed record and reads the
+    answer back on that path ONLY; the default `engine.sqlite3` is byte-for-byte untouched and holds no pause."""
+    import hashlib
+
+    import oc_room
+    from engine.prog.store import ProgRecords
+    from engine.store import Store
+
+    default_path = Path(env.store.path)
+    before = hashlib.sha256(default_path.read_bytes()).hexdigest()
+    custom = tmp_path / "custom-engine.sqlite3"
+    with Store.open(custom) as store:
+        ProgRecords.ensure(store)
+        owner = ProgRecords(store, clock=lambda: NOW)
+        owner.mark_migrated(at=T0)
+        owner.mark_engine_typed_migrated(at=T0)
+        owner.mark_engine_typed_verified(at=T0)
+    assert oc_room.main(["pause", ROOT, "--by", "Dan", "--db", str(custom), "--json"]) == 0
+    answer = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert answer["ok"] is True and answer["data"]["result"] == "paused"
+    assert hashlib.sha256(default_path.read_bytes()).hexdigest() == before
+    with Store.open(custom) as store:
+        assert ProgRecords.pause(store, ROOT) is not None
+    with Store.open(env.store.path) as store:
+        assert ProgRecords.pause(store, ROOT) is None
+    assert rules.pause_record(note(env)) is not None                # the one-way mirror still landed
 
 
 def test_a_timed_pause_carries_until_and_expires_without_new_traffic(env, capsys):
@@ -301,7 +387,7 @@ def test_a_full_program_whose_status_is_unknown_is_paused_with_underlying_unknow
     """§6.1 (A3 of [ap:INI0Z6]), §6.3: an UNKNOWN status is not a precondition. A full program whose halted Result
     predates its card's last resume reads UNKNOWN; quiet, live and unsealed, it is paused, underlying UNKNOWN."""
     env.wf.nodes[ROOT]["note"] = root_note(quick=None)
-    meta = program_core(monkeypatch, env.wf)                  # indexed as a full program
+    meta = program_core(monkeypatch, env.wf, env.store)       # indexed as a full program
     meta.feeds["records"].cards[ROOT] = {"result": {"state": "halted", "at": T0 - 100, "text": "stopped for Dan"},
                                          "owed": {"items": []}, "resumed_at": T0 - 50}
     view = meta.program(ROOT, fresh=True)
@@ -445,7 +531,8 @@ def test_real_quiescence_through_program_core_refuses_a_busy_member_and_a_sessio
     """The pause runs the seal's own quiescence (oc_seal.quiescence over Program Core's fresh members): a busy seat
     of the program refuses `running`; a member Program Core cannot read now is "can't tell" (exit 4)."""
     monkeypatch.setattr(oc_seal, "quiescence", env.real_quiescence)
-    meta = program_core(monkeypatch, env.wf, sessions=[card(C1, program=ROOT, title=f"{ROOT}-001 · Test")])
+    meta = program_core(monkeypatch, env.wf, env.store,
+                        sessions=[card(C1, program=ROOT, title=f"{ROOT}-001 · Test")])
     meta.feeds["claude"].put(card(C1, program=ROOT, title=f"{ROOT}-001 · Test", busy=True))
     assert env.run("--by", "Dan", "--json") == 3
     r = reply(capsys)

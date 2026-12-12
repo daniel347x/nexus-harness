@@ -1,5 +1,6 @@
 """Fixture tests for oc.sh records_check: every YAML error in a program's records, with its line and exact repair."""
 import asyncio
+import contextlib
 import json
 import pytest
 
@@ -229,3 +230,148 @@ def test_records_check_prints_the_state_pointer_and_whether_it_resolves(pointer,
     text, total = records.render("[ap:PROG01]", name, [(label, records.check_note(n)) for label, _, n in notes], state)
     assert (("· " if ok else "✗ ") + line) in text
     assert total >= (0 if ok else 1)
+
+
+# ----------------------------------------------------------------------------- the guarded policy mirror (WO-8)
+
+PROGRAM = "[ap:PROG01]"
+POLICY_ROOT = """📇 Program interface
+
+```yaml
+program_interface:
+  schema_version: 1
+  state: "[ap:STATE1]"
+```
+"""
+POLICY_STATE = """⚙️ ConductorState
+
+```yaml
+conductor_state:
+  version: 7
+  stage_configuration: "[ap:SC0001]"
+```
+"""
+POLICY_STAGE = """🎛️ StageConfiguration
+
+```yaml
+stage_configuration:
+  sensitivity_class: standard
+  profile: full
+```
+"""
+
+
+class MirrorWorkflowy:
+    """The notes ``_mirror_policy`` reads, plus every exact-text edit it writes."""
+
+    def __init__(self, notes):
+        self.notes = dict(notes)
+        self.edits = []
+
+    async def read_note(self, handle):
+        return f"name of {handle}", self.notes[handle]
+
+    async def children(self, handle):
+        raise AssertionError("a pinned state pointer never lists the root's children")
+
+    async def call(self, family, verb, params):
+        assert (family, verb) == ("node", "edit"), (family, verb)
+        node = params["node_handle"]
+        old, new = params["note_search"], params["note_replace"]
+        assert self.notes[node].count(old) == 1, (node, old)
+        self.notes[node] = self.notes[node].replace(old, new, 1)
+        self.edits.append(params)
+        return json.dumps({"success": True})
+
+
+def policy_workflowy():
+    return MirrorWorkflowy({PROGRAM: POLICY_ROOT, "[ap:STATE1]": POLICY_STATE, "[ap:SC0001]": POLICY_STAGE})
+
+
+@contextlib.contextmanager
+def policy_store(digest=None):
+    """The one engine store past the cutover, holding the program_config whose mirror digest is ``digest``."""
+    from engine.prog.store import ProgRecords, policy_source_sha256
+    from engine.store import Store
+
+    store = Store.open()
+    try:
+        ProgRecords.ensure(store)
+        owner = ProgRecords(store, clock=lambda: 1000.0)
+        owner.mark_migrated(at=900.0)
+        owner.mark_engine_typed_migrated(at=900.0)
+        owner.mark_engine_typed_verified(at=900.0)
+        if digest is None:
+            digest = policy_source_sha256(POLICY_ROOT, POLICY_STATE, "[ap:SC0001]", POLICY_STAGE)
+        owner.set_program_config(PROGRAM, kind="full", stage_config_handle="[ap:SC0001]",
+                                 policy_source="stage_config", policy={"profile": "full"},
+                                 mirror_sha256=digest)
+        yield store
+    finally:
+        store.close()
+
+
+async def run_mirror(store, wf, *, dry_run=False, force=False):
+    from engine.prog.store import ProgRecords
+
+    cfg = ProgRecords.program_config(store, PROGRAM)
+    return await records._mirror_policy(store, wf, ProgRecords(store), PROGRAM, wf.notes[PROGRAM], cfg, dry_run, force)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_an_in_sync_full_program_is_in_sync_with_zero_writes(dry_run):
+    """WO-8 (`[ap:HRHQU6]`): the pointer AND the live StageConfiguration's note both make the digest, so a healthy
+    program that already matches its recorded mirror digest answers in_sync — never a false MirrorDriftConflict — and
+    writes nothing."""
+    wf = policy_workflowy()
+    with policy_store() as store:
+        assert asyncio.run(run_mirror(store, wf, dry_run=dry_run)) == "in_sync"
+        assert wf.edits == []
+
+
+def test_a_live_stage_configuration_edited_under_the_same_pointer_still_conflicts():
+    """A pointer that has not moved is not proof: the selected note's own text is in the digest, so a hand edit of the
+    same-pointed StageConfiguration is genuine drift and refuses with zero writes when force=False."""
+    wf = policy_workflowy()
+    wf.notes["[ap:SC0001]"] = POLICY_STAGE.replace("standard", "company_restricted")
+    with policy_store() as store:
+        with pytest.raises(records.MirrorDriftConflict):
+            asyncio.run(run_mirror(store, wf))
+        assert wf.edits == []
+
+
+def test_a_moved_pointer_is_drift_and_force_overwrites_it_exactly_once():
+    """The ConductorState's stage_configuration moved: drift when force is False; --force-overwrite-mirror writes the
+    recorded handle back in one exact edit, after which the same call reads in_sync with no second write."""
+    wf = policy_workflowy()
+    wf.notes["[ap:STATE1]"] = POLICY_STATE.replace("[ap:SC0001]", "[ap:SC0002]")
+    wf.notes["[ap:SC0002]"] = POLICY_STAGE
+    with policy_store() as store:
+        with pytest.raises(records.MirrorDriftConflict):
+            asyncio.run(run_mirror(store, wf))
+        assert wf.edits == []
+        assert asyncio.run(run_mirror(store, wf, force=True)) == "written"
+        assert len(wf.edits) == 1 and 'stage_configuration: "[ap:SC0001]"' in wf.notes["[ap:STATE1]"]
+        assert asyncio.run(run_mirror(store, wf)) == "in_sync" and len(wf.edits) == 1
+
+
+def test_sync_mirrors_propagates_the_conflict_and_the_command_exits_six(monkeypatch, capsys):
+    """The command's own contract: `--sync-mirrors` turns the same refusal into exit 6, with zero Workflowy writes."""
+    import oc_common
+
+    wf = policy_workflowy()
+    wf.notes["[ap:SC0001]"] = POLICY_STAGE.replace("standard", "company_restricted")
+    with policy_store() as store:
+        with pytest.raises(records.MirrorDriftConflict):
+            asyncio.run(records.sync_mirrors(store, wf, program=PROGRAM))
+
+    class Client:
+        async def __aenter__(self):
+            return wf
+
+        async def __aexit__(self, *exc):
+            return False
+    monkeypatch.setattr(oc_common, "Workflowy", Client)
+    assert records.main(["--sync-mirrors", PROGRAM, "--json"]) == 6
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["ok"] is False and answer["error"] == "mirror_drift" and wf.edits == []
