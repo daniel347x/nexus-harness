@@ -16,9 +16,12 @@ L5_PAGE_SIZE = 200
 L5_INCREMENTAL_PAGES = 5
 
 
-def edge(src, rel, dst, level, *, dst_level=None, how="declared", ts=None):
-    return {"src": src, "rel": rel, "dst": dst, "src_level": level,
+def edge(src, rel, dst, level, *, dst_level=None, how="declared", ts=None, meta_json=None):
+    item = {"src": src, "rel": rel, "dst": dst, "src_level": level,
             "dst_level": dst_level, "how": how, "ts": ts}
+    if meta_json is not None:
+        item["meta_json"] = meta_json
+    return item
 
 
 def program_ref(value):
@@ -106,9 +109,10 @@ def claim_document(db, claim, topic, path, modified):
 #   id=opc-memory@ruling_document,
 #   slice_labels=opc-memory-time,opc-desk-rulings,
 #   kind=ast,
-#   comment=Builds DB-backed L5 docs at desk:DR ids with the authoritative update clock; filters the raw Desk state into the locked v3 adjudication_state while the raw state stays verbatim in meta_json, and content fingerprints include current fate delivery and report metadata while immutable summary and grill text keep page_sha and existing vectors unchanged.,
+#   comment=Builds DB-backed L5 docs at desk:DR ids with the authoritative update clock; filters the raw Desk state into the locked v3 adjudication_state while the raw state stays verbatim in meta_json, and content fingerprints include current fate delivery and report metadata while immutable summary and grill text keep page_sha and existing vectors unchanged; a verified rests_on edge carries its exact quotation in edge metadata, chosen from a note whose quotation actually verifies, so a later level-one rechunk can recover it without guessing.,
 # ]
 def ruling_document(db, ruling, path=None, modified=0):
+    """Build L5 text and keep the exact verified rests_on quotation on its edge for L1 migrations."""
     meta = deepcopy({key: value for key, value in ruling.items() if key not in {"title", "notes"}})
     # Desk rulings legitimately use confirmed/overruled, which the locked v3
     # adjudication_state CHECK does not allow; the raw state stays in meta_json.
@@ -136,18 +140,20 @@ def ruling_document(db, ruling, path=None, modified=0):
             linked.extend(edges.mentions(chunk["text"], f"{key}¶{chunk['seq']}", 5, ts))
     for rest in meta.get("rests_on", []):
         target = rest["ref"] if isinstance(rest, dict) else rest
+        climbs_to = rest.get("climbs_to") if isinstance(rest, dict) else None
         matching = [note for note in notes if note.get("basis") == "quoted"
                     and note.get("load_bearing") and note.get("ref") == target and note.get("quote")]
-        verified = any(
-            quote.check(note["quote"], db.doc_text(target)) and
-            (verified_quote(db, note["quote"], target) if target.startswith("h:") else
-             quote.find(db, note["quote"], source_ref=rest.get("climbs_to")).found)
-            for note in matching)
+        chosen = next((note for note in matching
+                       if quote.check(note["quote"], db.doc_text(target)) and
+                       (verified_quote(db, note["quote"], target) if target.startswith("h:") else
+                        quote.find(db, note["quote"], source_ref=climbs_to).found)), None)
+        verified = chosen is not None
         if isinstance(rest, dict):
             rest["verified"] = verified
         linked.append(edge(key, "rests_on", target, 5,
                            dst_level=rest.get("level") if isinstance(rest, dict) else None,
-                           how="verified" if verified else "declared", ts=ts))
+                           how="verified" if verified else "declared", ts=ts,
+                           meta_json={"quote": chosen["quote"]} if chosen else None))
     item = (meta.get("item") or {}).get("ref")
     if item:
         linked.append(edge(key, "for_item", "item:" + item, 5, ts=ts))
@@ -392,10 +398,10 @@ def _rebuild_rulings(db, desk, cutoff):
 #   id=opc-memory@l5_ingest_rulings,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Requires the live Desk protocol and reads only short read-only snapshot pages with SQL update clocks; incrementally commits nonce-chained witnesses per page or reconciles the full 730-day eligible L5 population in four phases after restore skew, reading and writing ingest_watermarks('l5_desk'). Never reads Git or falls back to a second ruling store and never prunes authoritative rows.,
+#   comment=Requires the live Desk protocol and reads only structured Desk snapshot pages with SQL update clocks. Checks once for pre-fix verified ruling rests_on edges missing quote metadata and uses the existing four-phase L5 rebuild to repair them from structured notes or downgrade unverifiable edges, so later runs stay incremental and L1 can clear pending references without parsing prose. Otherwise commits nonce-chained incremental pages or reconciles restore skew through the same watermark path; never reads Git or a second ruling store and never prunes authoritative rows.,
 # ]
 def ingest_rulings(args, cfg, *, desk=None, repo=None):
-    """Ingest the sole Desk authority; repo is ignored, never a fallback source."""
+    """Ingest the sole structured Desk authority and repair pre-fix quote metadata in one rebuild."""
     owned = desk is None
     if owned:
         desk = Desk.reader(cfg.get("engine_store_path"))
@@ -409,9 +415,13 @@ def ingest_rulings(args, cfg, *, desk=None, repo=None):
         seq = int(wm.get("cursor_int") or 0)
         chain = wm.get("chain_hash")
         rebuild = bool(wm.get("rebuild_in_progress"))
+        missing_quotes = db.execute("""SELECT 1 FROM edges
+            WHERE src LIKE 'ruling:%' AND rel='rests_on' AND how='verified'
+              AND (meta_json IS NULL OR meta_json='' OR meta_json='{}'
+                   OR meta_json NOT LIKE '%"quote"%') LIMIT 1""").fetchone() is not None
         identity, maximum, witness, _ = desk.seq_witness(seq)
         incremental = (
-            not getattr(args, "full", False) and not rebuild and previous_id == identity
+            not getattr(args, "full", False) and not rebuild and not missing_quotes and previous_id == identity
             and seq <= maximum and (seq == 0 or witness is not None and witness == chain))
         if not incremental:
             return _rebuild_rulings(db, desk, cutoff)

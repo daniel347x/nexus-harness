@@ -199,10 +199,10 @@ def dispatch(module, name, args, cfg):
 #   id=opc-memory@cmd_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Updates sources under the non-blocking ingest lock and records vector cadence and retention; L5 requires the live Desk protocol or returns TEMPFAIL 75 without fallback. Successful L5 coverage also trims old terminal Desk scratch using DB run state; every attempt is logged.,
+#   comment=Updates sources under the non-blocking ingest lock and records vector cadence and retention; each per-level result line flushes as its level finishes so a long ingest streams instead of buffering; L5 requires the live Desk protocol or returns TEMPFAIL 75 without fallback. Successful L5 coverage also trims old terminal Desk scratch using DB run state; every attempt is logged.,
 # ]
 def cmd_ingest(args, cfg):
-    """Index current sources and trim covered scratch; record a pre-flip Desk TEMPFAIL as exit 75."""
+    """Index current sources with flushed per-level progress; trim covered scratch and retain TEMPFAIL 75."""
     from memory import l1_history
     state = Path(cfg["state_dir"])
     state.mkdir(parents=True, exist_ok=True)
@@ -232,7 +232,7 @@ def cmd_ingest(args, cfg):
                                     6: ("l2_sessions", "ingest")}[level]
                     fn = lazy(module, name)
                 if fn is None:
-                    print(f"ingest L{level}: not built yet (piece A2)")
+                    print(f"ingest L{level}: not built yet (piece A2)", flush=True)
                     missing.append(level)
                     continue
                 part = argparse.Namespace(**vars(args))
@@ -249,7 +249,7 @@ def cmd_ingest(args, cfg):
                 if history_result is not None:
                     result = {**(result or {}), "history": history_result}
                 record["levels"][str(level)] = result or {}
-                print(f"ingest L{level}: " + json.dumps(result, ensure_ascii=False))
+                print(f"ingest L{level}: " + json.dumps(result, ensure_ascii=False), flush=True)
             if 1 in levels or 3 in levels:
                 fn = lazy("app_notes", "ingest")
                 if fn is not None:

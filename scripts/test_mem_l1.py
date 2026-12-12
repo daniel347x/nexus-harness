@@ -4,7 +4,7 @@ import zlib
 
 import pytest
 
-from memory import edges, l1_history as l1, store
+from memory import edges, l1_history as l1, l1_migration, l45_files as l45, store
 
 SESSION = {"key": "claude:cc-fixture", "id": "cc-fixture", "chosen_name": "Manager-Session-351",
            "created_at": 1000, "archived_at": 10000}
@@ -174,18 +174,31 @@ def test_filter_revision_removes_a_historical_coordination_doc_and_its_false_quo
 
 def test_history_reader_is_read_only_and_excludes_workers(tmp_path):
     import sqlite3
+    from oc_history import DDL, SESSION_COLUMNS
     path = tmp_path / "history.sqlite3"
     db = sqlite3.connect(path)
-    db.executescript("""CREATE TABLE sessions(key TEXT, role TEXT, archived_at INTEGER, source_json TEXT);
-        CREATE TABLE bodies(key TEXT, codec TEXT, body BLOB);""")
-    for key, role, source in [("a", "Manager", {}), ("b", "manager", {"labels": {"kind": "proxy"}}),
-                              ("c", "worker", {})]:
-        db.execute("INSERT INTO sessions VALUES(?,?,?,?)", (key, role, 5, json.dumps(source)))
-        db.execute("INSERT INTO bodies VALUES(?,?,?)", (key, "zlib", zlib.compress(b"[]")))
+    db.executescript(DDL)
+
+    def session(key, role, source):
+        row = dict.fromkeys(SESSION_COLUMNS)
+        row.update(key=key, unit_key="unit", backend="claude", id=key, native_uuid=key,
+                   kind="manager-session", role=role, created_at=1000, last_at=2000,
+                   models_json="[]", levels_json="[]", turns=0, turn_facts_json="{}",
+                   source_json=json.dumps(source), raw_bytes=0, witness="w", body_sha256="s",
+                   body_bytes=0, archived_at=5, archive_version=4, is_subagent=0)
+        db.execute("INSERT INTO sessions VALUES(" + ",".join("?" for _ in SESSION_COLUMNS) + ")",
+                   [row[name] for name in SESSION_COLUMNS])
+
+    session("a", "manager", {})
+    session("b", "manager", {"labels": {"kind": "proxy"}})
+    session("c", "worker", {})
+    for key in ("a", "b", "c"):
+        db.execute("INSERT INTO bodies VALUES(?,?,?)", (key, "zlib-json", zlib.compress(b"[]")))
     db.commit()
     before = path.read_bytes()
     rows = l1.history_rows(archive_path=path)
     assert [r["key"] for r in rows] == ["a"] and l1.decode_turns(rows[0]) == []
+    assert rows[0]["_session_turns"] == {}
     assert path.read_bytes() == before
     db.close()
 
@@ -217,4 +230,135 @@ def test_live_reducer_host_role_and_transient_only(tmp_path):
             raise RuntimeError("host unavailable")
     assert l1.live_turns(db, sessions=[session], host=Unavailable(), projects=tmp_path, agy=False) == []
     assert not db.live_info["on"] and "host unavailable" in db.live_info["reason"]
+    db.close()
+
+
+def _turn_session(text):
+    return {**SESSION, "turns": [{"seq": 0, "id": "turn", "role": "user", "ts": 2000, "text": text}]}
+
+
+def test_pending_safe_migration_is_unchanged_on_its_second_pass(tmp_path, monkeypatch):
+    """The retained-paragraph fallback keeps no database row identity in its fingerprint."""
+    db = store.open_index(tmp_path / "index.sqlite3")
+    monkeypatch.setattr(l1, "live_turns", lambda *a, **kw: [])
+    key = "h:claude:cc-fixture#turn"
+    text = "A first paragraph with his exact original words."
+    changed = text + "\n\nA new paragraph added after the first pass."
+    args = SimpleNamespace(store=db, full=True)
+    l1.ingest(args, {}, sessions=[_turn_session(text)])
+    db.add_edges([{"src": "wf:unknown¶3", "rel": "quotes", "dst": key + "¶2", "how": "verified"}])
+    store.update_manifest(db, l1_reply_version="0")
+    db.commit()
+    first = l1.ingest(args, {}, sessions=[_turn_session(changed)])
+    assert first["changed"] == 1 and first["migration"]["pending"]
+    assert "A first paragraph with his exact original words." in db.doc_text(key)
+    generation = store.get_manifest(db)["vec_generation"]
+    second = l1.ingest(args, {}, sessions=[_turn_session(changed)])
+    assert second["changed"] == 0 and second["migration"]["pending"]
+    assert store.get_manifest(db)["vec_generation"] == generation
+    db.close()
+
+
+QUOTED = "Just bring the whole thing live today."
+FIRST = ("This first paragraph of his own words is deliberately long enough that the paragraph chunker "
+         "keeps it as a chunk of its own, because a paragraph shorter than two hundred characters "
+         "joins the next paragraph of the same class and heading, and this fixture needs the first "
+         "paragraph to keep its separate identity when the turn is re-read after the correction.")
+SECOND = ("This second paragraph is also deliberately long enough to stand alone in the paragraph "
+          "chunker, and it ends with the exact sentence that the Desk ruling quotes as its basis. "
+          "The sentence itself is what the quotation edge must recover, not a paragraph number. ")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_ruling_rests_on_quote_remaps_and_clears_pending(tmp_path, monkeypatch, legacy):
+    """Structured L5 repair supplies missing edge metadata before a later L1 pass clears pending."""
+    from memory import formats
+    from test_mem_l3 import live_desk, issue_ruling
+    db = store.open_index(tmp_path / "index.sqlite3")
+    monkeypatch.setattr(l1, "live_turns", lambda *a, **kw: [])
+    monkeypatch.setattr(formats, "parse_grill_note",
+                        lambda text: pytest.fail("Ingest must never parse rendered grill notes"))
+    key = "h:claude:cc-fixture#turn"
+    old_text = FIRST + "\n\n" + SECOND + QUOTED
+    new_text = SECOND + QUOTED + "\n\n" + FIRST
+    args = SimpleNamespace(store=db, full=True)
+    l1.ingest(args, {}, sessions=[_turn_session(old_text)])
+    old_ref = key + "¶3"
+    assert db.chunk_by_ref(old_ref)["text"].endswith(QUOTED)
+    payload = {"title": "A quoted basis", "outcome": "settled", "state": "active",
+              "question": "Did he ask for live operation?", "ruling": "Yes.",
+              "written": {"by": "desk fixture", "at": "2026-12-02T07:00:00Z"},
+              "rests_on": [{"ref": old_ref, "level": 1, "verified": True}],
+              "notes": [{"n": 1, "basis": "quoted", "level": 1, "load_bearing": True,
+                         "q": "Is this invented quotation exact?", "a": "No.",
+                         "quote": "An invented direction must not replace his actual words.", "ref": old_ref},
+                        {"n": 2, "basis": "quoted", "level": 1, "load_bearing": True,
+                         "q": "Did he ask for live operation?", "a": "Yes.",
+                         "quote": QUOTED, "ref": old_ref}]}
+    desk = live_desk(tmp_path)
+    ruling = issue_ruling(desk, **payload)
+    l5_args = SimpleNamespace(store=db, full=False)
+    l5_cfg = {"engine_store_path": str(desk.store.path)}
+    l45.ingest_rulings(l5_args, l5_cfg, desk=desk)
+    stored = db.execute("SELECT * FROM edges WHERE rel='rests_on'").fetchone()
+    assert stored["how"] == "verified" and json.loads(stored["meta_json"])["quote"] == QUOTED
+    if legacy:
+        modified = db.execute("SELECT modified_ts FROM docs WHERE key=?", (stored["src"],)).fetchone()[0]
+        built = l45.ruling_document(db, ruling, modified=modified)
+        old_edges = [{**edge, "meta_json": {}} if edge["rel"] == "rests_on" else edge
+                     for edge in built[2]]
+        old = l45.pages.finish_doc({k: v for k, v in built[0].items()
+                                   if k not in ("content_sha", "page_sha")}, built[1], old_edges)
+        l45.replace_document(db, old)
+    store.update_manifest(db, l1_reply_version="0",
+                          l1_reply_pending_json=json.dumps([{"ref": key, "reason": "fixture"}]))
+    db.commit()
+    if legacy:
+        pending = l1.ingest(args, {}, sessions=[_turn_session(new_text)])
+        assert pending["migration"]["pending"]
+        assert json.loads(store.get_manifest(db)["l1_reply_pending_json"])
+        repaired = l45.ingest_rulings(l5_args, l5_cfg, desk=desk)
+        assert repaired["mode"] == "rebuild"
+        assert l45.ingest_rulings(l5_args, l5_cfg, desk=desk)["mode"] == "incremental"
+    result = l1.ingest(args, {}, sessions=[_turn_session(new_text)])
+    assert result["migration"]["reverified"] == 1 and result["migration"]["remapped"] == 1
+    assert json.loads(store.get_manifest(db)["l1_reply_pending_json"]) == []
+    remapped = db.execute("SELECT dst,how,meta_json FROM edges WHERE rel='rests_on'").fetchone()
+    assert (remapped["dst"], remapped["how"]) == (key + "¶2", "verified")
+    assert json.loads(remapped["meta_json"])["quote"] == QUOTED
+    # Subsequent corrections continue to use the structured edge metadata, never note prose.
+    again = l1.ingest(args, {}, sessions=[_turn_session(old_text)])
+    assert again["migration"]["reverified"] == 1 and not again["migration"]["pending"]
+    assert json.loads(store.get_manifest(db)["l1_reply_pending_json"]) == []
+    assert db.execute("SELECT dst FROM edges WHERE rel='rests_on'").fetchone()[0] == old_ref
+    db.close()
+    desk.close()
+
+
+def test_migration_edge_queries_plan_as_indexed_searches(tmp_path):
+    """The real migration edge reads use indexed ranges, never substr scans, even for a direct key."""
+    db = store.open_index(tmp_path / "index.sqlite3")
+    key = "h:claude:cc-fixture#turn"
+    db.upsert_doc({"key": key, "level": 1, "author": "dan", "kind": "turn", "event_ts": 1000},
+                  [{"seq": 0, "text": "His one exact kept paragraph.", "class": "said"}])
+    db.add_edges([{"src": "wf:incoming¶3", "rel": "mentions", "dst": key + "¶0"},
+                  {"src": "wf:incoming¶4", "rel": "mentions", "dst": key},
+                  {"src": key + "¶0", "rel": "mentions", "dst": "wf:other"}])
+    captured = []
+    db.set_trace_callback(captured.append)
+    try:
+        l1_migration.replace_doc(db, {"key": key, "level": 1, "author": "dan", "kind": "turn",
+                                      "event_ts": 1000, "chunks": [{"seq": 0, "class": "said",
+                                      "text": "His one exact kept paragraph."}], "edges": []})
+        l1_migration.remove_doc(db, key)
+    finally:
+        db.set_trace_callback(None)
+    queries = {sql for sql in captured
+               if sql.lstrip().upper().startswith("SELECT") and " from edges" in sql.lower()}
+    assert len(queries) >= 3
+    for sql in queries:
+        assert "substr" not in sql.lower()
+        plan = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql)]
+        assert any("SEARCH" in detail for detail in plan), (sql, plan)
+        assert not any("SCAN" in detail for detail in plan), (sql, plan)
     db.close()
