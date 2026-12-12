@@ -47,7 +47,7 @@ can take seconds): the database keeps it once-only, across threads as across pro
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -138,6 +138,13 @@ ENGINE_SCHEMA: tuple = (
      "target_key = COALESCE(NULLIF(json_extract(intent, '$.socket'), ''), "
      "NULLIF(json_extract(intent, '$.target'), ''), key) "
      "WHERE owner_module IS NULL"),
+    # 8 · W6-Engine-Typed P8 Enforcement: abort untyped 3-col inserts from old-snapshot detached children
+    ("CREATE TRIGGER IF NOT EXISTS engine_once_require_typed "
+     "BEFORE INSERT ON engine_once "
+     "WHEN NEW.owner_module IS NULL OR NEW.intent_kind IS NULL OR NEW.target_key IS NULL "
+     "BEGIN "
+     "SELECT RAISE(ABORT, 'engine_once requires typed owner_module, intent_kind, target_key'); "
+     "END",),
 )
 RETENTION_DELETE_LIMIT = 500      # P3 E3.2: maximum rows deleted in one retention transaction
 RETENTION_EXAMINE_LIMIT = 2000    # P3 E3.2: maximum index entries examined in one retention transaction
@@ -266,35 +273,6 @@ class Pending:
     owner_module: str | None = None
     intent_kind: str | None = None
     target_key: str | None = None
-
-
-def _infer_once_fields(key: str, intent: Mapping[str, Any]) -> tuple[str, str, str]:
-    """The Python mirror of ``ENGINE_SCHEMA`` Step 7's CASE: ``(owner_module, intent_kind, target_key)`` for a key and
-    its intent. P1's transitional backfill for a caller that omits the typed fields (Grok A1); the P8 Enforcement
-    commit removes the shim and refuses an omission instead."""
-    if key.startswith(("sb:", "told:")):
-        owner = "sb"
-    elif key.startswith("seats:"):
-        owner = "seats"
-    elif key.startswith("desk:"):
-        owner = "desk"
-    else:
-        owner = "msg"
-    data = intent if isinstance(intent, Mapping) else {}
-    if key.startswith(("sb:start:", "sb:start_seat:")):
-        kind = "start_seat"
-    elif key.startswith("sb:wake:"):
-        kind = "wake"
-    elif key.startswith("sb:write:"):
-        kind = "write"
-    elif key.startswith("told:"):
-        kind = "watch_told"
-    elif key.startswith("sb:"):
-        kind = str(data.get("kind") or "") or "sb_action"
-    else:
-        kind = "send"
-    target = str(data.get("socket") or "") or str(data.get("target") or "") or key
-    return owner, kind, target
 
 
 @dataclass(frozen=True)
@@ -517,7 +495,7 @@ def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, desk, alloc, mark, msg, strand, dk and prog (PROG_KINDS are journaled by prog alone, and ProgError/ProgNotMigrated live here so W4-B readers in switchboard and msg import them with no engine.prog import): additive schemas whose applied versions are hydrated from engine_schema when a store opens (a fresh Store.open() recognizes what is on disk, so a lazy schema check inside an open transaction is a no-op instead of a refused widening write), and prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting (the table-catalog PRAGMAs read their table argument, and a module may drop only a trigger named and owned with its own prefix), plus a journal whose Tx.event records the one writer a kind allows, the docket's five decision.* kinds and the program records' seven prog.* kinds (the pause and config change facts included) among them. OUTBOX_WRITES is the closed declared cross-module write allowlist, W6-P1's ('meta', 'prog') pair added strictly for the one-time typed cutover's atomic commit. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(); nested snapshots join a write without ending it and exclude further writes or once-only records. once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled before inserting on refusal. Two closed-allowlist retirement primitives own the only drops the store ever performs: drop_retired_tables drops RETIRED_TABLES and clears their RETIRED_SCHEMA_NAMES versions in one trusted transaction only after PRAGMA foreign_key_check passes, and rebuild_table_drop_fk rebuilds an FK_CLEANUP_TABLES table whose replacement DDL carries no desk_deliveries reference, copying every row through a side table and proving column order, row count and FK integrity before it commits. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. ENGINE_SCHEMA Step 7 adds engine_once's typed owner_module/intent_kind/target_key columns, the partial index engine_once_owner_kind and a deterministic CASE backfill (the enforcement trigger is P8's Step 8, never here); Act.intend takes those three fields and backfills any omitted one from its key and intent (the Grok A1 transitional P1 behavior), a caller guard runs under a read-only ReadSnapshot inside the same BEGIN IMMEDIATE and a refusal rolls back as OnceCancelled with zero rows, and Store.pending_once filters pending intents by the typed columns. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
+#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, desk, alloc, mark, msg, strand, dk and prog (PROG_KINDS are journaled by prog alone, and ProgError/ProgNotMigrated live here so W4-B readers in switchboard and msg import them with no engine.prog import): additive schemas whose applied versions are hydrated from engine_schema when a store opens (a fresh Store.open() recognizes what is on disk, so a lazy schema check inside an open transaction is a no-op instead of a refused widening write), and prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting (the table-catalog PRAGMAs read their table argument, and a module may drop only a trigger named and owned with its own prefix), plus a journal whose Tx.event records the one writer a kind allows, the docket's five decision.* kinds and the program records' seven prog.* kinds (the pause and config change facts included) among them. OUTBOX_WRITES is the closed declared cross-module write allowlist, W6-P1's ('meta', 'prog') pair added strictly for the one-time typed cutover's atomic commit. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(); nested snapshots join a write without ending it and exclude further writes or once-only records. once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled before inserting on refusal. Two closed-allowlist retirement primitives own the only drops the store ever performs: drop_retired_tables drops RETIRED_TABLES and clears their RETIRED_SCHEMA_NAMES versions in one trusted transaction only after PRAGMA foreign_key_check passes, and rebuild_table_drop_fk rebuilds an FK_CLEANUP_TABLES table whose replacement DDL carries no desk_deliveries reference, copying every row through a side table and proving column order, row count and FK integrity before it commits. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. ENGINE_SCHEMA Step 7 adds engine_once's typed owner_module/intent_kind/target_key columns, the partial index engine_once_owner_kind and a deterministic CASE backfill ; Step 8 adds the BEFORE INSERT trigger engine_once_require_typed, which aborts an untyped 3-column insert from an old-snapshot child with sqlite3.IntegrityError and zero rows (FM-5). Act.intend takes those three fields and refuses a missing, empty or non-str one, or an owner_module outside MODULES, with ValueError before BEGIN IMMEDIATE and zero rows; a caller guard runs under a read-only ReadSnapshot inside the same BEGIN IMMEDIATE and a refusal rolls back as OnceCancelled with zero rows, and Store.pending_once filters pending intents by the typed columns. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
@@ -1302,17 +1280,23 @@ class Act:
                target_key: str | None = None,
                guard: Callable[[ReadSnapshot], bool] | None = None) -> dict:
         """Commit intent before effect. A caller's ``guard`` runs read-only inside the same ``BEGIN IMMEDIATE`` before
-        the row is written, so a falsy answer raises ``OnceCancelled`` with zero rows. An omitted typed field is
-        backfilled from ``(self.key, intent)`` by the Step 7 CASE in P1; the P8 Enforcement commit refuses the
-        omission instead."""
+        the row is written, so a falsy answer raises ``OnceCancelled`` with zero rows.
+
+        A typed act names its owner and kind: ``owner_module`` (one of ``MODULES``), ``intent_kind`` and ``target_key``
+        must all be non-empty strings, or the intent is refused with ``ValueError`` before ``BEGIN IMMEDIATE`` opens —
+        nothing is written and no transaction is taken (``FM-5``). The ``ENGINE_SCHEMA`` Step 8 trigger
+        ``engine_once_require_typed`` is the same rule at the SQLite boundary, for an old-snapshot child whose own
+        Python predates it."""
         if self.outcome is not None:
             raise OnceRefused(f"{self.key} was already acted on ({self.outcome}); it is never acted on again")
         if self.intent is not None:
             raise OnceRefused(f"{self.key} already holds an intent: reconcile it, never replace it")
-        inferred_owner, inferred_kind, inferred_target = _infer_once_fields(self.key, intent)
-        owner_module = inferred_owner if owner_module is None else owner_module
-        intent_kind = inferred_kind if intent_kind is None else intent_kind
-        target_key = inferred_target if target_key is None else target_key
+        if not isinstance(owner_module, str) or not owner_module.strip() or owner_module not in MODULES:
+            raise ValueError(f"owner_module must be one of {MODULES}, got {owner_module!r}")
+        if not isinstance(intent_kind, str) or not intent_kind.strip():
+            raise ValueError(f"intent_kind must be a non-empty string, got {intent_kind!r}")
+        if not isinstance(target_key, str) or not target_key.strip():
+            raise ValueError(f"target_key must be a non-empty string, got {target_key!r}")
         text, at = _dump(intent), time.time()
         try:
             with self.store._own():

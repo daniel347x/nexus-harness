@@ -788,7 +788,8 @@ def test_engine_restore_receipt_schema_appends_step_five_and_migrates_additively
                     "VALUES ('fixture:receipt', 'valid', 'held', 1796850001.0)"
                 )
         with store.once("fixture:old-intent") as act:
-            act.intend({"detail": "An existing D-1 intent must survive migration"})
+            act.intend({"detail": "An existing D-1 intent must survive migration"},
+                       owner_module="msg", intent_kind="send", target_key="fixture:old-intent")
         store.schema("desk.p1_existing", ["CREATE TABLE desk_p1_existing(value TEXT)"])
         with store.write("desk") as tx:
             tx.execute("INSERT INTO desk_p1_existing VALUES ('Retain this Desk row')")

@@ -33,7 +33,8 @@ def test_a_once_key_survives_a_crash_between_intent_and_outcome(tmp_path):
         from engine.store import Store
         store = Store.open(sys.argv[1])
         with store.once("wake:inbox:1") as act:
-            act.intend({"session": "cc-one", "message_id": "m-1"})
+            act.intend({"session": "cc-one", "message_id": "m-1"},
+                       owner_module="msg", intent_kind="send", target_key="wake:inbox:1")
             os._exit(9)   # dies after the intent, before the act and its outcome
     """, str(path))
     assert crashed.returncode == 9, crashed.stderr
@@ -44,13 +45,15 @@ def test_a_once_key_survives_a_crash_between_intent_and_outcome(tmp_path):
     with store.once("wake:inbox:1") as act:
         assert act.intent == {"session": "cc-one", "message_id": "m-1"} and act.outcome is None
         with pytest.raises(OnceRefused, match="already holds an intent"):
-            act.intend({"session": "cc-two", "message_id": "m-2"})   # reconciled, never replaced
+            act.intend({"session": "cc-two", "message_id": "m-2"},   # reconciled, never replaced
+                       owner_module="msg", intent_kind="send", target_key="wake:inbox:1")
         assert act.done("delivered", {"by": "reconciliation"}) == "delivered"
     assert store.intents_pending() == []
     with store.once("wake:inbox:1") as act:
         assert (act.outcome, act.evidence, act.intent["message_id"]) == ("delivered", {"by": "reconciliation"}, "m-1")
         with pytest.raises(OnceRefused, match="already acted on"):
-            act.intend({"session": "cc-one", "message_id": "m-3"})
+            act.intend({"session": "cc-one", "message_id": "m-3"},
+                       owner_module="msg", intent_kind="send", target_key="wake:inbox:1")
         with pytest.raises(OnceRefused, match="never released"):
             act.release()
 
@@ -60,12 +63,12 @@ def test_a_once_key_is_released_only_when_nothing_was_done_and_its_first_outcome
     with store.once("k") as act:
         with pytest.raises(StoreError, match="before intend"):
             act.done("delivered")
-        act.intend({"n": 1})
+        act.intend({"n": 1}, owner_module="msg", intent_kind="send", target_key="k")
         act.release()
         assert act.intent is None
     with store.once("k") as act:
         assert act.intent is None   # free again
-        act.intend({"n": 2})
+        act.intend({"n": 2}, owner_module="msg", intent_kind="send", target_key="k")
     with store.once("k") as first, store.once("k") as second:   # two holders of the same pending intent
         assert first.done("pending", {"seen": 1}) == "pending"
         assert second.done("delivered", {"seen": 2}) == "pending"   # the first outcome recorded wins
@@ -123,7 +126,7 @@ def test_the_memory_adapter_keeps_the_same_rules_and_backs_up_to_a_file(tmp_path
         with store.write("seats") as inner:   # the same module nests into the open transaction
             inner.execute("INSERT INTO seats_u(v) VALUES ('c')")
     with store.once("k") as act:
-        act.intend({"x": 1})
+        act.intend({"x": 1}, owner_module="msg", intent_kind="send", target_key="k")
 
     copy = store.backup(tmp_path / "copies" / "engine-copy.sqlite3")
     reopened = Store.open(copy)
@@ -207,7 +210,8 @@ def test_a_concurrent_first_intent_has_one_winner(tmp_path):
             while not go.exists():
                 time.sleep(0.002)
             try:
-                act.intend({"by": sys.argv[3]})
+                act.intend({"by": sys.argv[3]},
+                           owner_module="msg", intent_kind="send", target_key="batch:B0141")
                 print("won")
             except OnceRefused:
                 print("refused")
@@ -308,19 +312,20 @@ def test_a_store_opened_on_one_thread_serves_every_other(tmp_path, kind):
     assert store.event("sb", "seat.rested", program="[ap:PROG01]") > 0
     assert [e["kind"] for e in store.events()] == ["seat.waiting", "seat.rested"]
     with store.once("wake:inbox:1") as act:
-        act.intend({"session": "cc-one"})
+        act.intend({"session": "cc-one"}, owner_module="msg", intent_kind="send", target_key="wake:inbox:1")
     assert [p.key for p in store.intents_pending()] == ["wake:inbox:1"]
     with store.once("wake:inbox:1") as act:
         assert act.done("delivered", {"by": "this thread"}) == "delivered"
     with store.once("wake:inbox:2") as act:
-        act.intend({"session": "cc-two"})
+        act.intend({"session": "cc-two"}, owner_module="msg", intent_kind="send", target_key="wake:inbox:2")
         act.release()
 
     def worker_turn():   # and back again: a third thread writes and reads the same store
         with store.write("sb") as tx:
             tx.execute("INSERT INTO sb_t(v) VALUES ('executor')")
         with store.once("wake:inbox:3") as act:
-            act.intend({"session": "cc-three"})
+            act.intend({"session": "cc-three"}, owner_module="msg", intent_kind="send",
+                       target_key="wake:inbox:3")
         return [r["v"] for r in store.read("SELECT v FROM sb_t ORDER BY rowid")]
     assert asyncio.run(asyncio.to_thread(worker_turn)) == ["loop", "executor"]
     assert [p.key for p in store.intents_pending()] == ["wake:inbox:3"]
@@ -431,7 +436,7 @@ def test_threads_sharing_one_store_see_only_whole_transactions_and_one_intent_wi
         with store.once("batch:B0141") as act:
             gate.wait(10)   # all eight hold the key's act, read before any intent
             try:
-                act.intend({"by": r})
+                act.intend({"by": r}, owner_module="msg", intent_kind="send", target_key="batch:B0141")
                 winners.append(r)
             except OnceRefused:
                 pass

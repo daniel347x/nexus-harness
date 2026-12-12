@@ -109,14 +109,18 @@ def seed_delivery(store, label, *, state="pending", legacy=0, bound=False,
     with store.write("desk") as tx:
         tx.execute("INSERT INTO desk_runs(run_id,state,started_at_ms,finished_at_ms,"
                    "card_notice_delivery_key) VALUES (?,?,?,?,?)",
-                   (run, "finished", at_ms, at_ms + 1000, key if ruling is None else None))
+                   # card_notice_delivery_key stays NULL here too: desk_runs and desk_deliveries reference each
+                   # other, so the parent row is written below and the link set after it.
+                   (run, "finished", at_ms, at_ms + 1000, None))
         if ruling is not None:
             tx.execute(
                 "INSERT INTO desk_rulings(ruling_id,run_id,item_ref,program_ap,outcome,state,"
                 "written_at_ms,written_day,delivery_key,delivery_state,legacy_imported,"
                 "updated_seq,updated_at_ms,authority_actor) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                # delivery_key stays NULL here: desk_rulings and desk_deliveries reference each other and SQLite
+                # enforces a foreign key immediately, so the parent row is written below and the link set after it.
                 (ruling, run, f"item:{label}", PROGRAM, outcome, "active" if valid else "wiped",
-                 at_ms, "2027-01-15", key, state, legacy, sequence, at_ms, "desk"),
+                 at_ms, "2027-01-15", None, state, legacy, sequence, at_ms, "desk"),
             )
             tx.execute("INSERT INTO desk_ruling_bodies(ruling_id,title,question,ruling_text,"
                        "recommend,extra_json) VALUES (?,?,?,?,?,?)",
@@ -145,6 +149,10 @@ def seed_delivery(store, label, *, state="pending", legacy=0, bound=False,
              at_ms + 3000 if state in ("delivered", "queued", "logged", "superseded", "resolved_legacy") else None,
              json.dumps(receipt) if receipt is not None else None, at_ms, at_ms + 3000),
         )
+        if ruling is not None:
+            tx.execute("UPDATE desk_rulings SET delivery_key=? WHERE ruling_id=?", (key, ruling))
+        else:
+            tx.execute("UPDATE desk_runs SET card_notice_delivery_key=? WHERE run_id=?", (key, run))
     return NS(key=key, ruling=ruling, run=run, native_id=native_id, session=dispatched_session,
               created=(at_ms / 1000.0), settled=(at_ms + 3000) / 1000.0)
 
@@ -301,22 +309,33 @@ def test_desk_fk_cleanup_preserves_rows_and_foreign_key_check(tmp_path, monkeypa
         assert store.drop_retired_tables(["desk_deliveries"]) == ["desk_deliveries"]
 
 
-def test_once_cancelled_and_act_guard_removed_from_store(tmp_path, monkeypatch):
+def test_once_cancelled_and_act_guard_kept_on_store(tmp_path, monkeypatch):
+    """W6-Engine-Typed P1 restores the caller's read-only ``guard`` on ``Act.intend`` and the ``OnceCancelled`` a
+    falsy guard raises (Grok A1), so this test now pins the restoration, and the act lifecycle it always checked."""
     import engine.store as module
 
-    assert not hasattr(module, "OnceCancelled"), "P1 must delete the obsolete OnceCancelled type"
-    assert "guard" not in inspect.signature(module.Act.intend).parameters
+    assert hasattr(module, "OnceCancelled") and issubclass(module.OnceCancelled, module.OnceRefused)
+    assert "guard" in inspect.signature(module.Act.intend).parameters
     with private_store(tmp_path, monkeypatch) as store:
+        with store.once("a cancelled ordinary act") as act:
+            with pytest.raises(module.OnceCancelled):
+                act.intend({"why": "The caller's guard refused"},
+                           owner_module="msg", intent_kind="send",
+                           target_key="a cancelled ordinary act", guard=lambda snap: False)
+        assert not store.read("SELECT * FROM engine_once WHERE key='a cancelled ordinary act'")
         with store.once("a completed ordinary act") as act:
-            act.intend({"session": SESSIONS["claude"], "message_id": "an exact old receipt"})
+            act.intend({"session": SESSIONS["claude"], "message_id": "an exact old receipt"},
+                       owner_module="msg", intent_kind="send", target_key="a completed ordinary act")
             act.done("delivered", {"confirmed": True})
         with store.once("a completed ordinary act") as act:
             assert act.outcome == "delivered"
         with store.once("a released ordinary act") as act:
-            act.intend({"why": "No external effect occurred"})
+            act.intend({"why": "No external effect occurred"},
+                       owner_module="msg", intent_kind="send", target_key="a released ordinary act")
             act.release()
         assert not store.read("SELECT * FROM engine_once WHERE key='a released ordinary act'")
         with store.once("a released ordinary act") as act:
-            act.intend({"why": "The released key can be used once"})
+            act.intend({"why": "The released key can be used once"},
+                       owner_module="msg", intent_kind="send", target_key="a released ordinary act")
             act.done("done", {})
         assert store.intents_pending() == []
