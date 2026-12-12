@@ -87,7 +87,7 @@ registry rather than a code edit.
 
 | Component | Reads | Writes |
 |---|---|---|
-| `oc_posture` | usage ledger, logins, spend, the status page | stdout only |
+| `oc_posture` | usage ledger, logins, spend, typed queue, holds and spikes through Room | stdout only |
 | `oc_allocator_queue` | typed queue and holds through Room | `alloc_*` through Allocator, then one-way mirrors |
 | `oc_allocator_statements` / `oc_allocator_compile` | typed queue and ladders, program policy and tenures, agent files, `config/allocator-providers.json` | typed corrections through Allocator; no settings or statements authority file |
 | `oc_seat_posture` | posture output, typed ladders, `Room.allocator` | the chosen agent; no closure cache |
