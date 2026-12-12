@@ -280,7 +280,7 @@ def test_existing_legacy_own_words_get_checked_without_retyping(db):
     db.upsert_doc(doc, doc["chunks"])
     fingerprint = store.digest(store.json_text({"sha": n.sha, "date": n.date, "target": n.target,
                                                "session": n.session, "path": n.path}))
-    store.set_meta(db, app_notes.coverage_key(n.source), store.json_text(
+    store.set_source_watermark(db, "app_notes", app_notes.coverage_key(n.source), payload_json=store.json_text(
         {"version": note_parts.VERSION, "sha": n.sha, "fingerprint": fingerprint, "partition": legacy}))
     def verify(batch, **kwargs):
         return check.verify(batch, call=lambda system, user, **kw: answer(json.loads(user), decision="agent"))
@@ -293,7 +293,7 @@ def test_existing_legacy_own_words_get_checked_without_retyping(db):
 def test_corrupt_legacy_partition_reclassifies_only_that_note(db):
     n = app_notes.Note("item:fixture@message", "A generated topic summary.", {},
                        "read-only.json", "h:fixture#message")
-    store.set_meta(db, app_notes.coverage_key(n.source), store.json_text(
+    store.set_source_watermark(db, "app_notes", app_notes.coverage_key(n.source), payload_json=store.json_text(
         {"version": note_parts.VERSION, "sha": n.sha, "partition": {"method": "model", "spans": []}}))
     called = []
     def classify(batch, **kwargs):
@@ -309,9 +309,9 @@ def test_legacy_notes_with_no_candidates_are_not_rewritten(db):
     legacy = partition(n.text, [{"kind": "summary", "all": True}])
     app_notes.ingest(SimpleNamespace(store=db), {}, notes=[n],
         classifier=lambda *a, **k: ({n.source: legacy}, {}))
-    coverage = json.loads(store.get_meta(db, app_notes.coverage_key(n.source)))
+    coverage = json.loads(store.get_source_watermark(db, "app_notes", app_notes.coverage_key(n.source))["payload_json"])
     coverage["partition"].pop("verification")
-    store.set_meta(db, app_notes.coverage_key(n.source), store.json_text(coverage))
+    store.set_source_watermark(db, "app_notes", app_notes.coverage_key(n.source), payload_json=store.json_text(coverage))
     before = [tuple(row) for row in db.execute("SELECT * FROM docs")]
     result = app_notes.ingest(SimpleNamespace(store=db), {}, notes=[n],
         verifier=lambda *a, **k: pytest.fail("there are no candidates to check"))

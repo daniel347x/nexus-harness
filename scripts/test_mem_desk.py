@@ -31,7 +31,9 @@ def db(tmp_path):
 def add_doc(db, ref, level, cls, text, *, age=1, meta=None, state=None):
     db.upsert_doc({"key": ref.split("¶")[0], "level": level, "kind": "turn" if level == 1 else "other",
         "author": "dan" if level == 1 else "manager", "event_ts": NOW - age * 86400000,
-        "session": "Manager-Session-351", "state": state, "meta": meta or {},
+        "session": "Manager-Session-351",
+        **({"adjudication_state": state} if level in (4, 5)
+           else {"export_state": state} if level in (3, 6) else {}), "meta": meta or {},
         "content_sha": store.digest(json.dumps([text, age, cls, state, meta], sort_keys=True))},
         [{"text": text, "class": cls}])
     db.commit()

@@ -309,7 +309,8 @@ def document(db, path, item, modified, program_title=None):
         "🚜" in item["title"]) else "program-agent"
     doc = {"key": key, "level": 3, "author": author, "kind": kind,
            "title": item["title"], "program": program, "ap": item["ap"],
-           "path": path, "event_ts": created, "modified_ts": modified, "state": meta.get("state"),
+           "path": path, "event_ts": created, "modified_ts": modified,
+           "export_state": meta.get("state") if meta.get("state") in ("live", "frozen") else None,
            "meta_json": meta}
     context = (f"Program {program or '(none)'} {program_title or ''} · {kind} · "
                f"{'[ap:' + item['ap'] + ']' if item['ap'] else ''} {item['title']} · "
@@ -410,7 +411,7 @@ def ingest(args, cfg, *, wf=None, repo=None):
     db = args.store
     now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     reader = repo or GitRead(cfg["nexus_data"])
-    previous = store.get_meta(db, "l3_commit")
+    previous = (store.get_watermark(db, "l3_nexus") or {}).get("cursor_text")
     paths = reader.changed(previous, full=getattr(args, "full", False),
                            since=first_since(args, cfg) if not previous else None)
     paths = [path for path in paths if path.endswith(".md") or
@@ -458,6 +459,6 @@ def ingest(args, cfg, *, wf=None, repo=None):
     counts.update(asyncio.run(stream_roots(args, cfg, wf=wf)))
     counts.update(git_seconds=round(reader.seconds, 3), git_bytes=reader.bytes_read)
     if previous != reader.sha:
-        store.set_meta(db, "l3_commit", reader.sha)
+        store.set_watermark(db, "l3_nexus", cursor_text=reader.sha)
     db.commit()
     return counts

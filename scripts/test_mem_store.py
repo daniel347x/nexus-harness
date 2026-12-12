@@ -12,7 +12,8 @@ def doc(key="h:test#turn", text="One original paragraph with searchable words.")
 def test_schema_and_context(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master")}
-    assert {"meta", "docs", "chunks", "vec", "edges", *(f"fts_l{i}" for i in range(1, 7))} <= tables
+    assert {"index_manifest", "ingest_watermarks", "source_watermarks", "docs", "chunks", "vec",
+            "edges", *(f"fts_l{i}" for i in range(1, 7))} <= tables
     assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     d, chunks = doc()

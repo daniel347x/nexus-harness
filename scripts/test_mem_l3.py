@@ -202,6 +202,7 @@ def test_export_card_frontmatter_keeps_colons_and_literal_title_text(tmp_path):
 
 from engine.desk import Desk
 from memory import formats, l45_files as l45
+from memory.claims_store import ClaimsStore
 
 
 def claim_fixture(**kw):
@@ -236,21 +237,34 @@ def test_claims_recheck_quotes_and_replace_declared_edges(tmp_path):
     seed_l1(db)
     repo = fixture_repo(tmp_path)
     path = "memory/claims/memory.md"
-    topic = {"title": "Memory", "header": "> The claim writer's thread.", "claims": [claim_fixture()]}
+    earlier = claim_fixture(id="CLM-20261201-001", heading="An earlier claim.",
+                            state="superseded", supersedes=[], quotes=[])
+    topic = {"title": "Memory", "header": "> The claim writer's thread.",
+             "claims": [earlier, claim_fixture()]}
     commit(repo, {path: formats.render_topic_file(topic)})
-    result = l45.ingest_claims(args(db), config(repo))
-    assert result["documents"] == 1
-    doc = db.execute("SELECT * FROM docs WHERE level=4").fetchone()
+    claims_path = tmp_path / "claims.sqlite3"
+    with ClaimsStore(claims_path) as claims:
+        claims.import_from_git(repo, tmp_path / "state")
+    cfg = config(repo, claims_db_path=str(claims_path))
+    result = l45.ingest_claims(args(db), cfg)
+    assert result["documents"] == 2
+    doc = db.execute("SELECT * FROM docs WHERE key=?", ("claim:CLM-20261202-001",)).fetchone()
     meta = json.loads(doc["meta_json"])
-    assert doc["author"] == "claim-writer" and doc["state"] == "active"
+    assert doc["author"] == "claim-writer" and doc["adjudication_state"] == "active"
     assert meta["quotes"][0]["verified"] is True and not meta.get("unverified")
     assert db.execute("SELECT src,how FROM edges WHERE rel='quotes'").fetchone()[0] == "claim:CLM-20261202-001¶1"
     assert db.execute("SELECT count(*) FROM edges WHERE rel='supersedes'").fetchone()[0] == 1
-    topic["claims"][0]["quotes"][0]["text"] = "Just bring an invented system live."
-    topic["claims"][0]["supersedes"] = []
-    commit(repo, {path: formats.render_topic_file(topic)})
-    l45.ingest_claims(args(db), config(repo))
-    meta = json.loads(db.execute("SELECT meta_json FROM docs WHERE level=4").fetchone()[0])
+    with ClaimsStore(claims_path) as claims:
+        claims.db.execute("UPDATE mem_claim_quotes SET quote_text=? WHERE claim_id=?",
+                          ("Just bring an invented system live.", "CLM-20261202-001"))
+        claims.db.execute("DELETE FROM mem_claim_supersedes")
+        next_seq = int(claims.meta()["seq"]) + 1
+        claims.db.execute("UPDATE mem_claims SET updated_seq=? WHERE claim_id=?",
+                          (next_seq, "CLM-20261202-001"))
+        claims.db.execute("UPDATE mem_claims_meta SET seq=?", (next_seq,))
+    l45.ingest_claims(args(db), cfg)
+    meta = json.loads(db.execute("SELECT meta_json FROM docs WHERE key=?",
+                                 ("claim:CLM-20261202-001",)).fetchone()[0])
     assert meta["unverified"] and not meta["quotes"][0]["verified"]
     assert db.execute("SELECT count(*) FROM edges WHERE rel='quotes'").fetchone()[0] == 0
     assert db.execute("SELECT count(*) FROM edges WHERE rel='supersedes'").fetchone()[0] == 0
@@ -319,22 +333,31 @@ def test_independent_level_four_and_five_watermarks_do_not_skip_other_files(tmp_
     desk = live_desk(tmp_path)
     issue_ruling(desk)
     claim_path = "memory/claims/memory.md"
-    sha = commit(repo, {claim_path: formats.render_topic_file(
-        {"title": "Memory", "header": "", "claims": [claim_fixture()]})})
-    assert l45.ingest_claims(args(db), config(repo))["documents"] == 1
-    assert store.get_meta(db, "l4_commit") == sha
-    assert store.get_meta(db, "l5_desk_seq") is None
-    cfg = config(repo, engine_store_path=str(desk.store.path))
+    commit(repo, {claim_path: formats.render_topic_file(
+        {"title": "Memory", "header": "", "claims": [claim_fixture(supersedes=[])]})})
+    claims_path = tmp_path / "claims.sqlite3"
+    with ClaimsStore(claims_path) as claims:
+        claims.import_from_git(repo, tmp_path / "state")
+        identity = claims.meta()["store_id"]
+    cfg = config(repo, claims_db_path=str(claims_path))
+    assert l45.ingest_claims(args(db), cfg)["documents"] == 1
+    l4 = store.get_watermark(db, "l4_claims")
+    assert l4["store_id"] == identity and l4["cursor_int"] == 1
+    assert store.get_watermark(db, "l5_desk") is None
+    cfg = config(repo, claims_db_path=str(claims_path),
+                 engine_store_path=str(desk.store.path))
     first = l45.ingest_rulings(args(db), cfg, desk=desk)
     assert first["mode"] == "rebuild" and first["documents"] == 1
-    assert store.get_meta(db, "l4_commit") == sha
-    assert store.get_meta(db, "l5_commit") is None and store.get_meta(db, "l45_commit") is None
+    assert store.get_watermark(db, "l4_claims")["store_id"] == identity
+    assert store.get_watermark(db, "l3_nexus") is None
+    assert store.get_watermark(db, "l3_history") is None
     seq = desk.seq_witness(0)[1]
-    assert store.get_meta(db, "l5_desk_store_id") == first["store_id"]
-    assert store.get_meta(db, "l5_desk_seq") == str(seq)
-    assert store.get_meta(db, "l5_desk_chain_hash") == first["chain_hash"]
+    l5 = store.get_watermark(db, "l5_desk")
+    assert l5["store_id"] == first["store_id"]
+    assert l5["cursor_int"] == seq
+    assert l5["chain_hash"] == first["chain_hash"]
     changes = db.total_changes
-    assert l45.ingest_claims(args(db), cfg)["files"] == 0
+    assert l45.ingest_claims(args(db), cfg)["documents"] == 0
     assert l45.ingest_rulings(args(db), cfg, desk=desk)["documents"] == 0
     assert db.total_changes == changes
     db.close()
@@ -345,12 +368,13 @@ def test_empty_claim_and_ruling_sources_succeed_without_documents(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     repo = fixture_repo(tmp_path)
     desk = live_desk(tmp_path)
-    cfg = config(repo, engine_store_path=str(desk.store.path))
+    cfg = config(repo, claims_db_path=str(tmp_path / "claims.sqlite3"),
+                 engine_store_path=str(desk.store.path))
     assert l45.ingest_claims(args(db), cfg)["documents"] == 0
     # No desk= seam: the ingest opens Desk.reader(cfg['engine_store_path']) itself.
     result = l45.ingest_rulings(args(db), cfg)
     assert result["documents"] == 0
-    assert store.get_meta(db, "l5_desk_seq") == "0"
+    assert (store.get_watermark(db, "l5_desk") or {}).get("cursor_int") == 0
     assert db.execute("SELECT count(*) FROM docs").fetchone()[0] == 0
     db.close()
     desk.close()

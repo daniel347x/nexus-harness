@@ -9,8 +9,9 @@ copies).
 the 249-line `scripts/oc_backup.py` CLI shim) as shipped on v2 (MasterSpec `[ap:K22O85]` rev 3,
 program `[ap:64F35O]`): the six independent system timers (including `wsl-backup-library.timer`
 at 05:35 and `wsl-backup-weekly.timer` on Sunday 09:30), explicit Asset Catalog v2 (`config/backup.json`:
-allowlist Group `A`, dedicated 15m+daily SQLite Group `N` for `engine.sqlite3`, daily delta
-Group `S`, and Group `C` with optional `.gemini/antigravity-cli` stores), per-domain retention
+allowlist Group `A`, dedicated 15m+daily SQLite Group `N` for `engine.sqlite3`, dedicated `6h+daily` SQLite
+Group `P` for `memory/claims.sqlite3`, daily delta Group `S`, and Group `C` with optional `.gemini/antigravity-cli`
+stores), per-domain retention
 with universal Last-Good Pin and scoped `receipts/alarms.json`, atomic 3-state `receipts/health.json`,
 the unrecognized-path surfacing and guard-compatible approved-delete loop, and `scripts/headless_chrome.sh`.
 People's guide: `docs/backup.md`.
@@ -22,17 +23,17 @@ flowchart TD
     subgraph Timers["6 Clean Systemd Timers (Zero OnSuccess Fragility, Zero Sun Collision)"]
         T15["wsl-backup-15m.timer (:00/:15/:30/:45)<br/>A (~60MB) + N (engine) + B + C(delta, +.gemini) + D"]
         T1h["wsl-backup-1h.timer (:05)<br/>G + Library catch-up"]
-        T6h["wsl-backup-6h.timer (00/06/12/18:20)<br/>E + F"]
-        Tday["wsl-backup-daily.timer (05:15, 1h cap)<br/>A,N,B,C(full, +.gemini),D,H,I,J,K,L,M,S(delta)"]
+        T6h["wsl-backup-6h.timer (00/06/12/18:20)<br/>E + F + P"]
+        Tday["wsl-backup-daily.timer (05:15, 1h cap)<br/>A,N,P,B,C(full, +.gemini),D,H,I,J,K,L,M,S(delta)"]
         Tlib["wsl-backup-library.timer (05:35, 3h cap)<br/>Waits on run.lock (3600s); never starved by daily"]
         Twk["wsl-backup-weekly.timer (Sun 09:30, 2h cap, 3600s wait)<br/>Verify checksums, quick_check, fsck, Library, delete receipts"]
     end
 
     subgraph Pkg["scripts/backup/ — 4 Deep Modules + 1 Shared Decision Seam (thin oc_backup.py CLI)"]
-        CAT["1. catalog (pure)<br/>Explicit Asset Catalog (allowlist A, SQLite N, delta S, C+.gemini)<br/>watched_roots + known_unbacked/ephemeral + dynamic allowlist merge"]
+        CAT["1. catalog (pure)<br/>Explicit Asset Catalog (allowlist A, SQLite N + P, delta S, C+.gemini)<br/>watched_roots + known_unbacked/ephemeral + dynamic allowlist merge"]
         ENG["2. engine (run_tier / run_library / run_verify / prune_now / scan_unaccounted)<br/>Single-flight run.lock · isolated capture · staged hot-journal recovery<br/>UNCONDITIONAL per-domain retention + Last-Good Pin + shrink-credit offset"]
         HLT["3. health (evaluate_health / publish_health / ack_alarms)<br/>3-state ok | degraded | red · scoped alarms.json<br/>unaccounted[] surfaced without crying red · atomic receipts/health.json"]
-        VLT["4. vault (check_root / guarded_delete / execute_approved_delete / restore)<br/>Marked roots · restore --in-place (B,D,E,F + N with L1 marker)<br/>witness + live-holder verified bottom-up delete · receipt LAST"]
+        VLT["4. vault (check_root / guarded_delete / execute_approved_delete / restore)<br/>Marked roots · restore --in-place (every catalog in_place_enabled SQLite group: B,D,E,F,N,P; N with L1 marker)<br/>witness + live-holder verified bottom-up delete · receipt LAST"]
         DEC["5. decisions (shared stdlib seam: scripts/backup/decisions.py)<br/>Decision-Record v1 (delete | ignore | allowlist) · per-target one-shot CAS<br/>-shm-immune witness + SingletonLock/fd check · shrink-credits.json"]
     end
 
@@ -79,7 +80,7 @@ flowchart TD
   `catalog_fingerprint` stamps each group's receipt so intentional scope changes emit a
   one-shot `baseline_reset` notice instead of a false shrink alarm.
 - **SQLite & incidental hot-journal recovery (`backup.vault.sqlite_snapshot`):** Declared
-  SQLite groups (`B`, `D`, `E`, `F`, `M`, `N`) use online backup + `PRAGMA quick_check` with
+  SQLite groups (`B`, `D`, `E`, `F`, `M`, `N`, `P`) use online backup + `PRAGMA quick_check` with
   zero inline-size cap (`engine.sqlite3` moved from `A` to dedicated Group `N`; `events.sqlite3`
   lives in daily delta Group `S`). Incidental SQLite files inside tree groups (`A`, `C`, `S`)
   attempt read-only online backup first, then strictly read-only private-staged hot-journal
@@ -93,7 +94,9 @@ flowchart TD
   fallback), gzips into `G.json.gz`, and enforces a `floor_only` shrink floor (`min_nodes: 1000`).
 - **Unconditional per-domain retention, Last-Good Pin, and scoped `alarms.json`:** Each asset
   maps to an explicit `retention_domain` (`ladder`, `engine`, `usage`, `host`, `nodes`, `claude`,
-  `git`, `memory`, `state`, and Library domains). `plan_thinning` and `plan_library_thinning` run
+  `git`, `memory`, `state`, and Library domains). A declared per-asset `retention` overrides its
+  domain's `keep` ladder, so Group `P` keeps `6h:4, daily:14, weekly:4` while the 42 GB Group `M`
+  stays `newest: 1`. `plan_thinning` and `plan_library_thinning` run
   unconditionally post-capture: a latched entry in `receipts/alarms.json` pauses ONLY its own
   domain (and dependent Library sets), while every sibling domain continues rotating. Active
   degraded items and single-day missed Git repos hold a **Last-Good Pin** on their newest clean
@@ -116,8 +119,10 @@ flowchart TD
   (`state == "executing"` vs `admitted_at != null`, overridable only with explicit
   `--takeover-shell`). Delete receipts are written LAST and mirrored atomically to
   `E:\WSL-Backup\receipts\deletes\`, verified weekly by `run_verify`.
-- **Group `N` L1 restore marker:** `restore_in_place` (`scripts/backup/vault.py`) supports `B`,
-  `D`, `E`, `F`, and `N`: it verifies clean receipts (`is_clean_group_receipt`), runs a pre-link
+- **Group `N` L1 restore marker:** `restore_in_place` (`scripts/backup/vault.py`) supports every
+  catalog SQLite group whose `restore.in_place_enabled` is true — `B`, `D`, `E`, `F`, `N` and `P`
+  today, derived from `cat.groups` with zero letter literal, and the vault guard patterns accept the
+  widened `[A-JLMNPS]` set: it verifies clean receipts (`is_clean_group_receipt`), runs a pre-link
   `PRAGMA quick_check` on the staged copy, and for Group `N` writes and `fsync`s
   `restore-marker.json` (`0600`, `phase="linking"`, `consumed_at: null`) plus its parent directory
   strictly BEFORE moving the current database and `-wal/-shm/-journal` aside under unique dated

@@ -87,6 +87,9 @@ H19 (H-IDs, [ap:WQO4VR] §6/§7, C23) adds five more, each planted and shown to 
 Manager-Session or Desk/Memory id regex in an H19-migrated file, a live ``normalize_legacy_*`` call, a
 ``prefix_claude_host_uuid`` use outside ``claude_headless/``, a colon-packed item reason or colon-string equality,
 and the English ``"different programs"`` socket-conflict match.
+
+Sibling C23 `W6-Memory-Claims` ([ap:KLD8GG] rev 2 §6, `AT-A12..AT-A14`) adds three: no live v2
+`meta`/`docs.state`/`canonical_ref` surface, no live Markdown claims reader, and no hardcoded SQLite census group set.
 """
 from __future__ import annotations
 
@@ -4751,3 +4754,243 @@ def test_h19_c23_no_english_conflict_substring_in_address(tmp_path):
         "def f(p):\n    if \"different programs\" in str(p):\n        return 'conflict'\n")
     assert len(h19_english_conflict_match_findings(tmp_path / "engine")) == 1
     assert h19_english_conflict_match_findings(ENGINE) == []        # the repository as it is
+
+# ------------------------------------------------------------------ C23: W6-Memory-Claims ([ap:KLD8GG] rev 2 §6 AT-A12..AT-A14)
+
+W6_MEM_RETIRED_META_SQL = re.compile(
+    r"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?meta\b"
+    r"|\b(?:FROM|INTO|UPDATE|DELETE\s+FROM)\s+meta\b"
+    r"|\b(?:docs|d)\.state\b", re.IGNORECASE)
+W6_MEM_CENSUS_GROUP_SET = frozenset({"B", "D", "E", "F", "M"})
+
+
+def _w6_mem_targets(scripts: Path):
+    """Every production memory module, plus the memory CLI when it is present."""
+    targets = list(_w2c_production_python(scripts / "memory"))
+    cli = scripts / "oc_mem.py"
+    if cli.is_file():
+        targets.append(cli)
+    return targets
+
+
+def _w6_mem_v2_retirement_findings(scripts: Path) -> list[str]:
+    """Every live trace of the retired v2 index surface: get_meta/set_meta, meta SQL, docs.state, canonical_ref."""
+    findings: list[str] = []
+    for path in _w6_mem_targets(scripts):
+        rel = path.relative_to(scripts).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        prose = _w2c_docstrings(tree)
+        owners = _w2c_owners(tree)
+        for node in ast.walk(tree):
+            owner = owners.get(id(node), "<module>")
+            legacy_meta = rel == "memory/store.py" and owner == "migrate_v2_to_v3"
+            legacy_canonical = legacy_meta or (rel == "memory/store.py" and owner == "upsert_doc")
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in ("get_meta", "set_meta"):
+                findings.append(f"{rel}:{node.lineno} retired definition {node.name}")
+            if isinstance(node, ast.ImportFrom) and any(a.name in ("get_meta", "set_meta") for a in node.names):
+                findings.append(f"{rel}:{node.lineno} retired import of get_meta/set_meta")
+            if isinstance(node, ast.Name) and node.id in ("get_meta", "set_meta"):
+                findings.append(f"{rel}:{node.lineno} retired name {node.id}")
+            if isinstance(node, ast.Attribute) and node.attr in ("get_meta", "set_meta"):
+                findings.append(f"{rel}:{node.lineno} retired call {node.attr}")
+            if isinstance(node, ast.Name) and node.id == "canonical_ref":
+                findings.append(f"{rel}:{node.lineno} retired name canonical_ref")
+            if isinstance(node, ast.Attribute) and node.attr == "canonical_ref":
+                findings.append(f"{rel}:{node.lineno} retired attribute canonical_ref")
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, str) or id(node) in prose:
+                continue
+            if "canonical_ref" in node.value and not legacy_canonical:
+                findings.append(f"{rel}:{node.lineno} retired field canonical_ref")
+            if W6_MEM_RETIRED_META_SQL.search(node.value) and not legacy_meta:
+                findings.append(f"{rel}:{node.lineno} retired v2 meta/state SQL")
+    return findings
+
+
+def _w6_mem_legacy_claims_findings(scripts: Path) -> list[str]:
+    """Every live Markdown-claims reader: read_topics, a stray parse_topic_file, and claims.py's YAML split."""
+    findings: list[str] = []
+    for path in _w6_mem_targets(scripts):
+        rel = path.relative_to(scripts).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owners = _w2c_owners(tree)
+        for node in ast.walk(tree):
+            owner = owners.get(id(node), "<module>")
+            permitted = (rel == "memory/formats.py"
+                         or (rel == "memory/claims_store.py" and owner == "import_from_git"))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "read_topics":
+                findings.append(f"{rel}:{node.lineno} retired definition read_topics")
+            if isinstance(node, ast.ImportFrom) and any(a.name == "read_topics" for a in node.names):
+                findings.append(f"{rel}:{node.lineno} retired import of read_topics")
+            if isinstance(node, ast.Name) and node.id == "read_topics":
+                findings.append(f"{rel}:{node.lineno} retired name read_topics")
+            if isinstance(node, ast.Attribute) and node.attr == "read_topics":
+                findings.append(f"{rel}:{node.lineno} retired call read_topics")
+            if not permitted:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "parse_topic_file":
+                    findings.append(f"{rel}:{node.lineno} live parse_topic_file definition (in {owner})")
+                if isinstance(node, ast.ImportFrom) and any(a.name == "parse_topic_file" for a in node.names):
+                    findings.append(f"{rel}:{node.lineno} live parse_topic_file import (in {owner})")
+                if isinstance(node, ast.Name) and node.id == "parse_topic_file":
+                    findings.append(f"{rel}:{node.lineno} live parse_topic_file name (in {owner})")
+                if isinstance(node, ast.Attribute) and node.attr == "parse_topic_file":
+                    findings.append(f"{rel}:{node.lineno} live parse_topic_file call (in {owner})")
+            if (rel == "memory/claims.py" and isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute) and node.func.attr == "split"
+                    and node.args and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == "---"):
+                findings.append(f"{rel}:{node.lineno} live YAML split(\"---\") in claims.py")
+    return findings
+
+
+def _w6_mem_census_sqlite_groups_findings(scripts: Path) -> list[str]:
+    """Every hardcoded SQLite census group set, and a tables() that does not discover groups from the catalog."""
+    path = scripts / "oc_census.py"
+    if not path.is_file():
+        return ["oc_census.py is missing"]
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    findings: list[str] = []
+    tables_defs = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Set, ast.Tuple, ast.List)):
+            elems = {element.value for element in node.elts
+                     if isinstance(element, ast.Constant) and isinstance(element.value, str)}
+            if W6_MEM_CENSUS_GROUP_SET <= elems:
+                findings.append(f"oc_census.py:{node.lineno} hardcoded SQLite group set {sorted(elems)}")
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "tables":
+            tables_defs.append(node)
+    if not tables_defs:
+        findings.append("oc_census.py defines no tables()")
+    for node in tables_defs:
+        discovery = any(
+            isinstance(call, ast.Call) and (
+                (isinstance(call.func, ast.Name) and call.func.id == "_sqlite_backup_groups")
+                or (isinstance(call.func, ast.Attribute) and call.func.attr == "_sqlite_backup_groups"))
+            for call in ast.walk(node))
+        if not discovery:
+            findings.append(f"oc_census.py:{node.lineno} tables() never calls _sqlite_backup_groups")
+    return findings
+
+
+def test_w6_memory_claims_at_a12_zero_v2_meta_state_or_canonical_ref(tmp_path) -> None:
+    """AT-A12: no live v2 meta/state/canonical_ref surface outside store.py's two Tier-3 legacy functions."""
+    scripts = tmp_path / "scripts"
+    memory = scripts / "memory"
+    memory.mkdir(parents=True)
+    (memory / "bad_meta.py").write_text(
+        "def touch(store, db):\n"
+        "    store.get_meta(db, 'k')\n"
+        "    store.set_meta(db, 'k', 'v')\n", encoding="utf-8")
+    (memory / "bad_sql.py").write_text(
+        "def build(db):\n"
+        "    db.execute('CREATE TABLE meta(key TEXT)')\n"
+        "    db.execute('SELECT docs.state FROM docs')\n", encoding="utf-8")
+    (memory / "bad_canon.py").write_text(
+        "def stamp(chunk):\n"
+        "    chunk['canonical_ref'] = 'nx:a\u00b60'\n", encoding="utf-8")
+    (scripts / "oc_mem.py").write_text(
+        "def status(db):\n"
+        "    return db.execute('SELECT key, value FROM meta')\n", encoding="utf-8")
+    (memory / "store.py").write_text(
+        '"""The two Tier-3 legacy functions keep the retired vocabulary on purpose."""\n'
+        "def migrate_v2_to_v3(db):\n"
+        "    db.execute('SELECT key,value FROM meta')\n"
+        "    db.execute('UPDATE meta SET value=1')\n"
+        "    return db.execute('SELECT canonical_ref FROM chunks')\n"
+        "def upsert_doc(chunk):\n"
+        "    if 'canonical_ref' in chunk:\n"
+        "        raise ValueError(\"legacy chunk field 'canonical_ref' is retired\")\n"
+        "    return chunk\n", encoding="utf-8")
+
+    found = _w6_mem_v2_retirement_findings(scripts)
+    for name, minimum in (("memory/bad_meta.py", 2), ("memory/bad_sql.py", 2),
+                          ("memory/bad_canon.py", 1), ("oc_mem.py", 1)):
+        hits = [finding for finding in found if finding.startswith(name + ":")]
+        assert len(hits) >= minimum, (name, found)
+    assert not [finding for finding in found if finding.startswith("memory/store.py:")], found
+
+    # The repository as it is: the retired surface is gone from live code.
+    assert _w6_mem_v2_retirement_findings(SCRIPTS) == []
+
+
+def test_w6_memory_claims_at_a13_zero_live_markdown_claims_or_yaml_split(tmp_path) -> None:
+    """AT-A13: the sole Markdown claimant is the one-time Git importer, and claims.py re-parses no YAML."""
+    scripts = tmp_path / "scripts"
+    memory = scripts / "memory"
+    memory.mkdir(parents=True)
+    (memory / "claims.py").write_text(
+        "def read_topics(path):\n"
+        "    return path.read_text().split('---', 2)\n", encoding="utf-8")
+    (memory / "gitwriter.py").write_text(
+        "def drain(formats, text):\n"
+        "    return formats.parse_topic_file(text)\n", encoding="utf-8")
+    (memory / "l45_files.py").write_text(
+        "def ingest(formats, text):\n"
+        "    return formats.parse_topic_file(text)\n", encoding="utf-8")
+    (memory / "claims_store.py").write_text(
+        "class ClaimsStore:\n"
+        "    def import_from_git(self, formats, text):\n"
+        "        return formats.parse_topic_file(text)\n"
+        "    def list_claims(self, formats, text):\n"
+        "        return formats.parse_topic_file(text)\n", encoding="utf-8")
+
+    found = _w6_mem_legacy_claims_findings(scripts)
+    for name, minimum in (("memory/claims.py", 2), ("memory/gitwriter.py", 1),
+                          ("memory/l45_files.py", 1), ("memory/claims_store.py", 1)):
+        hits = [finding for finding in found if finding.startswith(name + ":")]
+        assert len(hits) >= minimum, (name, found)
+    assert [finding for finding in found if "list_claims" in finding], found
+    assert not [finding for finding in found if finding.startswith("memory/formats.py:")], found
+
+    # The format owner and the one-time Git importer are the permitted control.
+    (memory / "claims.py").write_text(
+        "def list_claims(rows):\n"
+        "    return [row['claim_id'] for row in rows]\n", encoding="utf-8")
+    (memory / "gitwriter.py").write_text("RENDER = 'claims'\n", encoding="utf-8")
+    (memory / "l45_files.py").write_text("INGEST = 'claims'\n", encoding="utf-8")
+    (memory / "claims_store.py").write_text(
+        "class ClaimsStore:\n"
+        "    def import_from_git(self, formats, text):\n"
+        "        return formats.parse_topic_file(text)\n", encoding="utf-8")
+    (memory / "formats.py").write_text(
+        "def parse_topic_file(text):\n"
+        "    return {'claims': []}\n", encoding="utf-8")
+    assert _w6_mem_legacy_claims_findings(scripts) == []
+
+    # The repository as it is: no live Markdown claims reader remains.
+    assert _w6_mem_legacy_claims_findings(SCRIPTS) == []
+
+
+def test_w6_memory_claims_at_a14_zero_hardcoded_census_sqlite_groups(tmp_path) -> None:
+    """AT-A14: oc_census.tables discovers every kind == 'sqlite' Catalog group, never a letter literal."""
+    hardcoded = tmp_path / "hardcoded" / "scripts"
+    hardcoded.mkdir(parents=True)
+    (hardcoded / "oc_census.py").write_text(
+        "def tables(line, group=None):\n"
+        "    if group not in {'B', 'D', 'E', 'F', 'M'}:\n"
+        "        return {}\n"
+        "    return {}\n", encoding="utf-8")
+    found = _w6_mem_census_sqlite_groups_findings(hardcoded)
+    assert [finding for finding in found if "hardcoded SQLite group set" in finding], found
+    assert [finding for finding in found if "_sqlite_backup_groups" in finding], found
+
+    expanded = tmp_path / "expanded" / "scripts"
+    expanded.mkdir(parents=True)
+    (expanded / "oc_census.py").write_text(
+        "def tables(line, backup_config=None):\n"
+        "    GROUPS = ('B', 'D', 'E', 'F', 'M', 'N', 'P')\n"
+        "    sqlite_groups, local_root = _sqlite_backup_groups(backup_config)\n"
+        "    return {} if line.get('backup_group') not in sqlite_groups else GROUPS\n", encoding="utf-8")
+    found = _w6_mem_census_sqlite_groups_findings(expanded)
+    assert len(found) == 1 and "hardcoded SQLite group set" in found[0], found
+
+    control = tmp_path / "control" / "scripts"
+    control.mkdir(parents=True)
+    (control / "oc_census.py").write_text(
+        "_IEC = {'': 1, 'K': 1, 'M': 1, 'E': 1, 'P': 1}\n"
+        "def tables(line, backup_config=None):\n"
+        "    sqlite_groups, local_root = _sqlite_backup_groups(backup_config)\n"
+        "    return {} if line.get('backup_group') not in sqlite_groups else _IEC\n", encoding="utf-8")
+    assert _w6_mem_census_sqlite_groups_findings(control) == []
+
+    # The repository as it is: the census discovers groups from the catalog.
+    assert _w6_mem_census_sqlite_groups_findings(SCRIPTS) == []

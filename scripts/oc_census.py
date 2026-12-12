@@ -10,6 +10,7 @@ report pruning.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 import fnmatch
@@ -1300,15 +1301,41 @@ def status(folder=None, *, now=None):
     return {**report, "line": line}
 
 
-def _newest_backup(group, config):
+# @beacon[
+#   id=oc-census@_sqlite_backup_groups,
+#   slice_labels=opc-stores,opc-backup,
+#   kind=ast,
+#   comment=Discover the SQLite groups and vault root from the backup catalog (a Catalog, an injected Mapping, or None to load backup.catalog.load_catalog at call time): the census measures every kind "sqlite" group by discovery, never a hardcoded letter set.,
+# ]
+def _sqlite_backup_groups(backup_config=None) -> tuple[set[str], Path | None]:
+    """The catalog's SQLite group letters and vault root; tests may inject a Catalog or a Mapping."""
+    if backup_config is None:
+        from backup import catalog as backup_catalog
+        backup_config = backup_catalog.load_catalog()
+    if isinstance(backup_config, Mapping):
+        groups = backup_config.get("groups") or {}
+        root = backup_config.get("local_root")
+        return (
+            {g for g, gcfg in groups.items() if isinstance(gcfg, Mapping) and gcfg.get("kind") == "sqlite"},
+            Path(root).expanduser() if root else None,
+        )
+    return (
+        {g for g, a in backup_config.groups.items() if a.kind == "sqlite"},
+        backup_config.local_root,
+    )
+
+
+def _newest_backup(group, local_root):
     from oc_backup import list_snapshots
-    snapshots = list_snapshots(Path(config["local_root"]))
+    if local_root is None:
+        raise ValueError(f"the backup catalog has no local_root for group {group}")
+    snapshots = list_snapshots(Path(local_root))
     for snapshot in reversed(snapshots):
         record = ((snapshot["receipt"] or {}).get("groups") or {}).get(group) or {}
         if record.get("status") != "ok":
             continue
         holder = record.get("held_in") or record.get("copy_in") or snapshot["name"]
-        path = Path(config["local_root"]) / "snapshots" / holder / f"{group}.sqlite3.gz"
+        path = Path(local_root) / "snapshots" / holder / f"{group}.sqlite3.gz"
         if path.is_file():
             return path
     raise ValueError(f"no good group {group} backup copy is available")
@@ -1318,14 +1345,14 @@ def _newest_backup(group, config):
 #   id=oc-census@tables,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Measure dbstat only on the newest B/D/E/F/M backup copy, decompressed at idle priority into a private temporary census-cache folder and removed on success or failure. Report table and index bytes; the Sunday host-Neon step uses agy_records and never opens the live host store.,
+#   comment=Measure dbstat only on the newest backup copy of the line's backup group when that group is declared kind "sqlite" in the backup catalog (the SQLite group set is discovered, never a letter literal, and any other kind returns {}), decompressed at idle priority into a private temporary census-cache folder and removed on success or failure. Report table and index bytes; the Sunday host-Neon step uses agy_records and never opens the live host store.,
 # ]
 def tables(line, *, backup_config=None, cache=None):
-    config = backup_config or _backup_config()
     group = line.get("backup_group")
-    if group not in {"B", "D", "E", "F", "M"}:
-        raise ValueError(f"{line['id']} has no SQLite backup group in B, D, E, F or M")
-    path = _newest_backup(group, config)
+    sqlite_groups, local_root = _sqlite_backup_groups(backup_config)
+    if group not in sqlite_groups:
+        return {}
+    path = _newest_backup(group, local_root)
     cache = Path(cache or Path.home() / ".cache/opencode-companion/census")
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="tables-", dir=cache) as temporary:

@@ -1,13 +1,16 @@
 """Level-four claims and the dedicated claim-writer run (spec §7).
 
-Command handlers follow oc_mem's ``fn(args, cfg) -> int`` convention. Topic
-inventory is always read from nexus-data's Git HEAD, not its working tree or
-the derived index. Only the quotation text is Dan's; headings are the writer's.
+``claims.sqlite3`` is the sole authority for claims and runs; the committed
+``nexus-data/memory/claims/*.md`` files are a strictly one-way S10 render of it.
+Command handlers follow oc_mem's ``fn(args, cfg) -> int`` convention. Only the
+quotation text is Dan's; headings are the writer's.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, time as day_time, timedelta, timezone
 import fcntl
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -21,16 +24,19 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from oc_export_git import Repo
-from memory import formats, ids, quote, seats, store
+from anchor_ids import parse_handle as _parse_handle
+from memory import formats, ids as memory_ids, quote, seats, store, vocab
+from memory.claims_store import ClaimsStore
 from memory.gitwriter import MemoryWriter, Queued, RequestFailed
 from published_source import latest_published_root, stable_entry
 
 REPO = Path(__file__).resolve().parents[2]
 _DEFAULT_REPO = REPO
 NY = ZoneInfo("America/New_York")
-KINDS = {"decision", "priority", "rule", "plan", "circumstance", "idea"}
-SCOPES = {"one-off", "time-bounded", "standing"}
-DEFAULT_DAYS = {"circumstance": 3, "priority": 7, "plan": 14, "decision": 30}
+_VOCAB = vocab.load_vocab()
+KINDS = set(_VOCAB.claim_kinds)
+SCOPES = set(_VOCAB.claim_scopes)
+DEFAULT_DAYS = dict(_VOCAB.claim_default_days)
 TOPIC = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
@@ -86,65 +92,38 @@ def _repo(cfg) -> Repo:
     return Repo(Path(path).expanduser())
 
 
-# @beacon[
-#   id=memory-claims@read_topics,
-#   slice_labels=opc-memory,opc-desk-rulings,
-#   kind=ast,
-#   comment=Reads every committed Markdown topic file under memory/claims at HEAD via repo.ls_files plus one git show subprocess per topic file; called outside locks by cmd_claim_add, _change_claim, cmd_claims_list and _start_run, and inside writer.lock by gitwriter claim and horizon appliers.,
-# ]
-def read_topics(repo: Repo) -> dict[str, dict]:
-    """Read the exact §2.4 records at HEAD; uncommitted files are not inventory."""
-    topics = {}
-    for rel in repo.ls_files("memory/claims/"):
-        if re.fullmatch(r"memory/claims/[^/]+\.md", rel):
-            text = repo.show(rel)
-            if text is not None:
-                topics[Path(rel).stem] = formats.parse_topic_file(text)
-    return topics
-
-
-def _all_claims(topics) -> list[dict]:
-    return [claim for topic in topics.values() for claim in topic["claims"]]
+def _claims_store(cfg) -> ClaimsStore:
+    """The one durable authority for claims and claim-writer runs."""
+    return ClaimsStore.from_config(cfg)
 
 
 def _stale(claim, now) -> bool:
     return bool(claim.get("holds_until") and _instant(claim["holds_until"]) < now)
 
 
-def _run_file(cfg, run: str) -> Path:
-    try:
-        parsed = ids.parse_id(run, expected_kind="CW")
-    except ValueError as error:
-        raise ValueError("a claim-writer run must be CW-YYYYMMDD-HHMMSS") from error
-    if len(parsed.seq_str) != 6:
-        raise ValueError("a claim-writer run must be CW-YYYYMMDD-HHMMSS")
-    return Path(cfg["state_dir"]).expanduser() / "claims/runs" / run / "run.json"
-
-
-def _save_json(path: Path, value) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    side = path.with_name("." + path.name + ".tmp")
-    side.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    side.replace(path)
-
-
 def _record_run(cfg, run, *, written=(), refused=(), superseded=(), commit=None, horizon=None):
+    """Accumulate one command's receipts in the durable run row."""
     if not run:
         return
-    path = _run_file(cfg, run)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    counts = data.setdefault("counts", {})
-    for key, rows in (("written", written), ("refused", refused), ("superseded", superseded)):
-        counts[key] = counts.get(key, 0) + len(rows)
-    counts["topics"] = sorted(set(counts.get("topics", [])) | {row["topic"] for row in written})
-    if written or refused:
-        data.setdefault("batches", []).append({
-            "at": _milliseconds(_now()), "written": list(written), "refused": list(refused),
-            "superseded": list(superseded), "commit": commit,
-        })
-    if horizon is not None:
-        data["horizon_commit"] = horizon
-    _save_json(path, data)
+    with _claims_store(cfg) as claims:
+        record = claims.get_run(memory_ids.parse_id(run, expected_kind="CW").canonical)
+        if record is None:
+            return
+        counts = record.get("counts") or {}
+        for key, rows in (("written", written), ("refused", refused), ("superseded", superseded)):
+            counts[key] = int(counts.get(key) or 0) + len(rows)
+        counts["topics"] = sorted(set(counts.get("topics") or [])
+                                  | {row["topic"] for row in written})
+        batches = list(record.get("batches") or [])
+        if written or refused:
+            batches.append({
+                "at": _milliseconds(_now()), "written": list(written), "refused": list(refused),
+                "superseded": list(superseded), "commit": commit,
+            })
+        summary = {"counts": counts, "batches": batches}
+        if horizon is not None:
+            summary["horizon_commit"] = horizon
+        claims.update_run(record["run"], summary=summary)
 
 
 def _ingest(levels: str) -> None:
@@ -204,6 +183,7 @@ def _verified_quote(db, draft) -> dict:
 
 
 def _prepare_claim(db, draft, topics, existing, *, now, by, run) -> dict:
+    book = vocab.load_vocab()
     if not isinstance(draft, dict):
         raise ValueError("quotation draft must be a mapping")
     quotes = draft.get("quotes")
@@ -213,7 +193,7 @@ def _prepare_claim(db, draft, topics, existing, *, now, by, run) -> dict:
     topic = draft.get("topic", "")
     if not isinstance(topic, str) or len(topic) > 40 or not TOPIC.fullmatch(topic):
         raise ValueError("quotation draft needs a kebab-case topic of at most 40 characters")
-    if draft.get("kind") not in KINDS or draft.get("scope") not in SCOPES:
+    if draft.get("kind") not in book.claim_kinds or draft.get("scope") not in book.claim_scopes:
         raise ValueError("quotation draft has an unknown kind or scope")
     if not isinstance(draft.get("heading"), str) or not draft["heading"].strip():
         raise ValueError("quotation draft needs a heading in the writer's words")
@@ -225,16 +205,26 @@ def _prepare_claim(db, draft, topics, existing, *, now, by, run) -> dict:
     for ident in supersedes:
         if not isinstance(ident, str) or ident not in existing or existing[ident]["state"] != "active":
             raise ValueError(f"quotation draft supersedes a missing or non-active claim: {ident}")
+    programs = []
+    for value in draft.get("programs") or []:
+        handle = _parse_handle(value)
+        if handle.kind != "ap":
+            raise ValueError(f"quotation draft program must be an [ap:CORE] handle: {value!r}")
+        programs.append(handle.canonical)
     said_at = max((item["said_at"] for item in verified), key=_instant)
     until = draft.get("holds_until")
-    if until is None and draft["kind"] in DEFAULT_DAYS:
+    if until is None and draft["kind"] in book.claim_default_days:
         # Defaults run from Dan's said_at, never the date the writer catches up.
-        until = _instant(said_at) + timedelta(days=DEFAULT_DAYS[draft["kind"]])
+        until = _instant(said_at) + timedelta(days=book.claim_default_days[draft["kind"]])
     if until is not None:
         until = _iso(until)
-    return {"heading": draft["heading"], "level": 4, "kind": draft["kind"], "scope": draft["scope"],
-            "state": "active", "said_at": said_at, "holds_until": until, "confirmed_at": None,
-            "topic": topic, "programs": draft.get("programs") or [], "quotes": verified,
+    body = draft.get("body")
+    if not isinstance(body, str) or not body.strip():
+        body = "\n\n".join(item["text"] for item in verified) or draft["heading"]
+    return {"heading": draft["heading"], "body": body, "level": 4, "kind": draft["kind"],
+            "scope": draft["scope"], "state": "active", "said_at": said_at,
+            "holds_until": until, "confirmed_at": None, "topic": topic,
+            "programs": programs, "quotes": verified,
             "supersedes": list(dict.fromkeys(supersedes)), "superseded_by": None, "revoked": None,
             "written": {"by": by, "at": _iso(now), "run": run}}
 
@@ -243,103 +233,110 @@ def _message(subject: str, reason: str, by: str) -> str:
     return f"{subject}\n\nReason: {reason}\nLevel: 4\nWritten-By: {by}\n"
 
 
+@dataclass(frozen=True)
+class DigestBundle:
+    """One Eastern day's digest: its identity, counts and the exact Markdown written."""
+
+    day: str
+    turns: int
+    characters: int
+    company: bool
+    markdown: str
+
+
 # @beacon[
 #   id=memory-claims@cmd_claim_add,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Writes verified level-4 claims for the claim writer or a terminal: reads HEAD topics via read_topics and verifies quotations against the index, then submits a durable claim request through MemoryWriter whose pure applier re-reads HEAD topics under writer.lock, allocates CLM-YYYYMMDD-NNN ids, and commits exact topic files.,
+#   comment=Writes verified level-4 claims for the claim writer or a terminal: verifies quotations against the index, commits rows to claims.sqlite3 first (allocating CLM-YYYYMMDD-NNN through H19), then submits one strictly one-way S10 topic render request whose applier reads only ClaimsStore.,
 # ]
 def cmd_claim_add(args, cfg) -> int:
-    """Verify quotations against the index, then commit through a durable claim request."""
+    """Verify quotations against the index, commit to SQLite, then request a one-way render."""
     dry = getattr(args, "dry_run", False)
     category = seats.caller_category() if dry else _allowed(args)
     if category is None:
         return 1
     run = getattr(args, "run", None)
-    if run:
-        # Read before a nexus-data write, so an invalid run cannot hide a commit.
-        json.loads(_run_file(cfg, run).read_text(encoding="utf-8"))
     payload = yaml.safe_load(Path(args.file).read_text(encoding="utf-8"))
     if not isinstance(payload, dict) or not isinstance(payload.get("claims"), list):
         raise ValueError("a claim draft needs a claims list")
     repo, now = _repo(cfg), _now()
     by = _written_by(category) if category in {"terminal", "claim-writer"} else category
-    topics = read_topics(repo)
-    existing = {item["id"]: item for item in _all_claims(topics)}
-    prepared_entries, refused = [], []
-    preview_accepted, preview_superseded = [], []
-    for n, draft in enumerate(payload["claims"], 1):
-        try:
-            claim = _prepare_claim(args.store, draft, topics, existing, now=now, by=by, run=run)
-        except (ValueError, TypeError, KeyError) as error:
-            reason = str(error)
-            if "quotation" not in reason.lower():
-                reason = "quotation draft refused: " + reason
-            refused.append({"item": n, "heading": draft.get("heading") if isinstance(draft, dict) else None,
-                            "reason": reason})
-            continue
-        slug = claim["topic"]
-        if slug not in topics:
-            header = "\n".join(line if line.startswith(">") else "> " + line
-                               for line in str(draft["topic_header"]).splitlines())
-            topics[slug] = {"title": draft["topic_title"], "header": header, "claims": []}
-        prepared_entries.append({
-            "item": n,
-            "claim": claim,
-            "topic_title": draft.get("topic_title"),
-            "topic_header": draft.get("topic_header"),
-        })
-        preview_accepted.append(claim)
-        topics[slug]["claims"].append(claim)
-        for ident in claim["supersedes"]:
-            old = existing[ident]
-            old["state"] = "superseded"
-            old["superseded_by"] = claim
-            preview_superseded.append(ident)
-
-    accepted, superseded, commit = [], [], None
-    if dry:
-        accepted, superseded = preview_accepted, preview_superseded
-        if accepted:
-            prefix = f"CLM-{now:%Y%m%d}-"
-            occupied = [
-                int(item["id"][len(prefix):])
-                for item in _all_claims(topics)
-                if isinstance(item.get("id"), str) and item["id"].startswith(prefix)
-                and item["id"][len(prefix):].isdigit()
-            ]
-            counter = max(occupied, default=0)
-            for claim in accepted:
-                counter += 1
-                claim["id"] = ids.format_id("CLM", now, counter)
-            for item in _all_claims(topics):
-                if isinstance(item.get("superseded_by"), dict):
-                    item["superseded_by"] = item["superseded_by"]["id"]
-    elif prepared_entries:
-        mw = MemoryWriter(repo.path, Path(cfg["state_dir"]))
-        req = mw.submit(
-            "claim",
-            f"claim:add:{run or 'terminal'}:{_milliseconds(now)}",
-            {
-                "action": "add",
-                "claims": prepared_entries,
-                "day": f"{now:%Y%m%d}",
-                "run": run,
-                "by": by,
-                "reason": "oc.sh mem claim add",
-            },
-        )
-        try:
-            done = mw.complete(req["id"])
-        except Queued as queued:
-            _emit(args, {"queued": True, "request_id": queued.request_id, "identity": queued.identity},
-                  f"queued · {queued.identity}")
-            return 4
-        res = done.get("result") or {}
-        accepted = res.get("accepted") or []
-        refused.extend(res.get("refused") or [])
-        superseded = res.get("superseded") or []
-        commit = None if done.get("commit") in (None, "noop") else done.get("commit")
+    day = f"{now:%Y%m%d}"
+    with _claims_store(cfg) as claims:
+        if run:
+            canonical_run = memory_ids.parse_id(run, expected_kind="CW").canonical
+            if claims.get_run(canonical_run) is None:
+                raise ValueError(f"claim-writer run not found: {run}")
+        topics = {topic["slug"]: topic for topic in claims.list_topics()}
+        existing = {claim["id"]: claim for claim in claims.list_claims()}
+        prepared_entries, refused = [], []
+        preview_accepted, preview_superseded = [], []
+        for n, draft in enumerate(payload["claims"], 1):
+            try:
+                claim = _prepare_claim(args.store, draft, topics, existing, now=now, by=by, run=run)
+            except (ValueError, TypeError, KeyError) as error:
+                reason = str(error)
+                if "quotation" not in reason.lower():
+                    reason = "quotation draft refused: " + reason
+                refused.append({"item": n, "heading": draft.get("heading") if isinstance(draft, dict) else None,
+                                "reason": reason})
+                continue
+            slug = claim["topic"]
+            if slug not in topics:
+                topics[slug] = {"slug": slug, "title": draft.get("topic_title"), "claims": 0}
+            prepared_entries.append({
+                "item": n,
+                "claim": claim,
+                "topic_title": draft.get("topic_title"),
+                "topic_header": draft.get("topic_header"),
+            })
+            preview_accepted.append(claim)
+            for ident in claim["supersedes"]:
+                existing[ident]["state"] = "superseded"
+                preview_superseded.append(ident)
+        accepted, superseded, commit = [], [], None
+        if dry:
+            accepted, superseded = preview_accepted, preview_superseded
+            if accepted:
+                counter = int(claims.next_claim_id(day).rsplit("-", 1)[1])
+                for claim in accepted:
+                    claim["id"] = memory_ids.format_id("CLM", day, counter)
+                    counter += 1
+                for item in existing.values():
+                    if isinstance(item.get("superseded_by"), dict):
+                        item["superseded_by"] = item["superseded_by"]["id"]
+        elif prepared_entries:
+            res = claims.add_claims(prepared_entries, day=day, now_ms=_milliseconds(now))
+            accepted = res["accepted"]
+            refused.extend(res["refused"])
+            superseded = res["superseded"]
+            changed = res["changed_slugs"]
+            topic_headers = {entry["claim"]["topic"]: entry["topic_header"]
+                             for entry in prepared_entries if entry.get("topic_header")}
+            mw = MemoryWriter(repo.path, Path(cfg["state_dir"]))
+            req = mw.submit(
+                "claim",
+                f"claim:render:{run or 'terminal'}:{_milliseconds(now)}",
+                {
+                    "action": "render_topics",
+                    "slugs": changed,
+                    "topics": changed,
+                    "target_slug": changed[0] if len(changed) == 1 else None,
+                    "topic_headers": topic_headers,
+                    "claims_db_path": str(claims.path),
+                    "run": run,
+                    "by": by,
+                    "reason": "oc.sh mem claim add",
+                },
+            )
+            try:
+                done = mw.complete(req["id"])
+            except Queued as queued:
+                _emit(args, {"queued": True, "request_id": queued.request_id, "identity": queued.identity},
+                      f"queued · {queued.identity}")
+                return 4
+            commit = None if done.get("commit") in (None, "noop") else done.get("commit")
     data = {"written": [] if dry else accepted, "accepted": accepted, "refused": refused,
             "superseded": superseded, "commit": commit, "dry_run": dry}
     if not dry:
@@ -354,41 +351,40 @@ def cmd_claim_add(args, cfg) -> int:
     return 1 if refused else 0
 
 
-def _find_claim(topics, ident):
-    for topic in topics.values():
-        for claim in topic["claims"]:
-            if claim["id"] == ident:
-                return claim
-    raise ValueError(f"claim not found: {ident}")
-
-
 def _change_claim(args, cfg, operation) -> int:
     category = _allowed(args)
     if category is None:
         return 1
-    repo = _repo(cfg)
-    topics = read_topics(repo)
-    ident = getattr(args, "claim_id", None) or args.id
-    claim = _find_claim(topics, ident)
+    ident = getattr(args, "claim_id", None) or getattr(args, "id", None)
     now, by = _now(), _written_by(category)
-    req_payload = {
-        "action": operation,
-        "claim_id": ident,
-        "topic": claim["topic"],
-        "by": by,
-        "message": _message(f"memory · L4 · {ident} · {operation}", f"oc.sh mem claim {operation}", by),
-    }
-    if operation == "revoke":
-        req_payload.update(at=_iso(now), reason=args.reason, by_turn=getattr(args, "by_turn", None))
-    else:
-        turn = store.chunk_by_ref(args.store, args.by_turn)
-        if turn is None or turn["level"] != 1 or turn["class"] != "said":
-            _emit(args, {"error": "Confirmation needs a said level-1 turn."},
-                  "Refused: confirmation needs a said level-1 turn.")
-            return 1
-        req_payload["confirmed_at"] = _iso(turn["event_ts"])
-    mw = MemoryWriter(repo.path, Path(cfg["state_dir"]))
-    req = mw.submit("claim", f"claim:{operation}:{ident}", req_payload)
+    with _claims_store(cfg) as claims:
+        if claims.get_claim(ident) is None:
+            raise ValueError(f"claim not found: {ident}")
+        if operation == "revoke":
+            updated = claims.revoke_claim(
+                ident, revoked_at=_iso(now), reason=args.reason, now_ms=_milliseconds(now))
+        else:
+            turn = store.chunk_by_ref(args.store, args.by_turn)
+            if turn is None or turn["level"] != 1 or turn["class"] != "said":
+                _emit(args, {"error": "Confirmation needs a said level-1 turn."},
+                      "Refused: confirmation needs a said level-1 turn.")
+                return 1
+            updated = claims.confirm_claim(
+                ident, confirmed_at=_iso(turn["event_ts"]), now_ms=_milliseconds(now))
+        req_payload = {
+            "action": "render_topics",
+            "claim_id": ident,
+            "topic": updated["topic"],
+            "target_slug": updated["topic"],
+            "slugs": [updated["topic"]],
+            "topics": [updated["topic"]],
+            "claims_db_path": str(claims.path),
+            "by": by,
+            "message": _message(f"memory · L4 · {ident} · {operation}",
+                                f"oc.sh mem claim {operation}", by),
+        }
+        mw = MemoryWriter(_repo(cfg).path, Path(cfg["state_dir"]))
+        req = mw.submit("claim", f"claim:{operation}:{ident}", req_payload)
     try:
         done = mw.complete(req["id"])
     except Queued as queued:
@@ -398,7 +394,6 @@ def _change_claim(args, cfg, operation) -> int:
     except RequestFailed as failed:
         raise ValueError(failed.error) from None
     sha = None if done.get("commit") in (None, "noop") else done.get("commit")
-    updated = (done.get("result") or {}).get("claim") or claim
     _emit(args, {"claim": updated, "commit": sha}, f"{ident} · {operation} · commit {sha or 'unchanged'}")
     _ingest("4")
     return 0
@@ -415,21 +410,24 @@ def cmd_claim_confirm(args, cfg) -> int:
 
 
 def cmd_claims_list(args, cfg) -> int:
-    """Any caller may read HEAD; stale is computed and never persisted."""
-    topics, now = read_topics(_repo(cfg)), _now()
-    wanted = getattr(args, "state", "active")
-    rows = []
-    for claim in _all_claims(topics):
-        if getattr(args, "topic", None) and claim["topic"] != args.topic:
-            continue
-        stale = _stale(claim, now)
-        if wanted == "active" and (claim["state"] != "active" or stale):
-            continue
-        if wanted == "stale" and (claim["state"] != "active" or not stale):
-            continue
-        rows.append({**claim, "stale": stale})
-    data = {"claims": rows, "topics": [{"slug": slug, "title": topic["title"], "header": topic["header"],
-                                      "claims": len(topic["claims"])} for slug, topic in topics.items()]}
+    """Any caller may read the durable store; stale is computed and never persisted."""
+    now = _now()
+    with _claims_store(cfg) as claims:
+        topics = claims.list_topics()
+        rows = []
+        for claim in claims.list_claims():
+            if getattr(args, "topic", None) and claim["topic"] != args.topic:
+                continue
+            stale = _stale(claim, now)
+            if getattr(args, "state", "active") == "active" and (claim["state"] != "active" or stale):
+                continue
+            if getattr(args, "state", "active") == "stale" and (claim["state"] != "active" or not stale):
+                continue
+            rows.append({**claim, "stale": stale})
+        listing = [{"slug": topic["slug"], "title": topic["title"],
+                    "header": claims.topic_payload(topic["slug"])["header"],
+                    "claims": topic["claims"]} for topic in topics]
+    data = {"claims": rows, "topics": listing}
     text = "\n".join(f"{row['id']} · {row['kind']} · {row['scope']} · "
                      f"{'stale' if row['stale'] and row['state'] == 'active' else row['state']} · "
                      f"{row['holds_until'] or 'until replaced'} · {row['topic']} · {row['heading']}"
@@ -442,7 +440,7 @@ def cmd_claims_list(args, cfg) -> int:
 #   id=memory-claims@cmd_claims_horizon,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Compiles the capped horizon from every topic file at Git HEAD via a durable horizon request through MemoryWriter; only the claim writer or a terminal may submit it.,
+#   comment=Compiles the capped horizon strictly from claims.sqlite3 through one durable horizon request whose applier reads only ClaimsStore; only the claim writer or a terminal may submit it.,
 # ]
 def cmd_claims_horizon(args, cfg) -> int:
     """Compile orientation, never evidence, through a durable horizon request."""
@@ -450,15 +448,18 @@ def cmd_claims_horizon(args, cfg) -> int:
     if category is None:
         return 1
     run = getattr(args, "run", None)
-    if run:
-        json.loads(_run_file(cfg, run).read_text(encoding="utf-8"))
     repo, now = _repo(cfg), _now()
-    mw = MemoryWriter(repo.path, Path(cfg["state_dir"]))
-    req = mw.submit(
-        "horizon",
-        f"horizon:{run or 'terminal'}",
-        {"now_iso": _iso(now), "by": _written_by(category), "run": run, "reason": "oc.sh mem claims horizon"},
-    )
+    with _claims_store(cfg) as claims:
+        if run and claims.get_run(memory_ids.parse_id(run, expected_kind="CW").canonical) is None:
+            raise ValueError(f"claim-writer run not found: {run}")
+        mw = MemoryWriter(repo.path, Path(cfg["state_dir"]))
+        req = mw.submit(
+            "horizon",
+            f"horizon:{run or 'terminal'}",
+            {"action": "render_horizon", "claims_db_path": str(claims.path),
+             "now_iso": _iso(now), "by": _written_by(category), "run": run,
+             "reason": "oc.sh mem claims horizon"},
+        )
     try:
         done = mw.complete(req["id"])
     except Queued as queued:
@@ -481,9 +482,10 @@ def cmd_claims_horizon(args, cfg) -> int:
 #   id=memory-claims@build_digest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Builds one Eastern day's ordered level-one digest with Manager context labelled separately paragraph classes and refs abbreviated pasted text ruling-answer marks and the company routing flag.,
+#   comment=Builds one Eastern day's ordered level-one digest with Manager context labelled separately paragraph classes and refs abbreviated pasted text ruling-answer marks and the company routing flag, returned as a typed DigestBundle so no frontmatter is re-parsed.,
 # ]
-def build_digest(db, day: str, *, since=None, until=None, company_pattern: str = "") -> str:
+def build_digest(db, day: str, *, since=None, until=None,
+                 company_pattern: str = "") -> DigestBundle:
     """One §7.3 day; company matching sees full source paragraphs, not previews."""
     local_day = date.fromisoformat(day)
     start = datetime.combine(local_day, day_time(), NY)
@@ -515,22 +517,26 @@ def build_digest(db, day: str, *, since=None, until=None, company_pattern: str =
                 body.append(f"[pasted ¶{seq} · {len(text):,} characters: {text[:200]}…]{marks}\n")
             else:
                 body.append(f"[{cls} ¶{seq}]{marks} {text}\n")
-    front = {"day": day, "turns": len(docs), "characters": sum(len(text) for text in original)}
-    if company_pattern and re.search(company_pattern, "\n\n".join(original), re.I):
+    characters = sum(len(text) for text in original)
+    company = bool(company_pattern and re.search(company_pattern, "\n\n".join(original), re.I))
+    front = {"day": day, "turns": len(docs), "characters": characters}
+    if company:
         front["company"] = True
-    return "---\n" + yaml.safe_dump(front, sort_keys=False, allow_unicode=True) + "---\n\n" + "\n".join(body)
+    markdown = "---\n" + yaml.safe_dump(front, sort_keys=False, allow_unicode=True) + "---\n\n" + "\n".join(body)
+    return DigestBundle(day=day, turns=len(docs), characters=characters,
+                        company=company, markdown=markdown)
 
 
-def _inventory(topics, now) -> str:
+def _inventory(claims, now) -> str:
     lines = ["# Claims inventory", "", "Active and stale claims (stale is computed, never stored):", ""]
-    for claim in _all_claims(topics):
+    for claim in claims.list_claims():
         if claim["state"] == "active":
             state = "stale" if _stale(claim, now) else "active"
             lines.append(f"{claim['id']} · {claim['kind']} · {claim['scope']} · {state} · "
                          f"{claim.get('holds_until') or 'until replaced'} · {claim['topic']} · {claim['heading']}")
     lines.extend(["", "## Topics", ""])
-    lines.extend(f"{slug} · {topic['title']} · {len(topic['claims'])} claims"
-                 for slug, topic in topics.items())
+    lines.extend(f"{topic['slug']} · {topic['title']} · {topic['claims']} claims"
+                 for topic in claims.list_topics())
     return "\n".join(lines) + "\n"
 
 
@@ -595,9 +601,9 @@ def _l2_leads(db, since: int, until: int) -> str:
 
 
 def _previous_runs(cfg) -> list[dict]:
-    root = Path(cfg["state_dir"]).expanduser() / "claims/runs"
-    return [json.loads(path.read_text(encoding="utf-8"))
-            for path in sorted(root.glob("CW-*/run.json"), reverse=True)]
+    """Every durable run, newest first, exactly as the App and the writer see it."""
+    with _claims_store(cfg) as claims:
+        return claims.list_runs()
 
 
 def _window(since, previous, now) -> tuple[int, int]:
@@ -698,81 +704,83 @@ def _start_run(args, cfg):
     now = _now()
     since, until = _window(getattr(args, "since", None), previous[0] if previous else None, now)
     root = Path(cfg["state_dir"]).expanduser() / "claims/runs"
-    stamp = now
-    run = ids.format_run_id("CW", stamp)
-    while (root / run).exists():
-        stamp += timedelta(seconds=1)
-        run = ids.format_run_id("CW", stamp)
-    folder = (root / run).resolve()
-    folder.mkdir(parents=True)
-    path = folder / "run.json"
-    data = {"run": run, "since": since, "until": until, "session": None, "state": "starting",
-            "started_at": _milliseconds(now), "finished_at": None,
-            "counts": {"written": 0, "refused": 0, "superseded": 0, "topics": []}}
-    _save_json(path, data)
+    claims = _claims_store(cfg)
     try:
-        _ingest("1,2")
-        repo = _repo(cfg)
-        (folder / "inventory.md").write_text(_inventory(read_topics(repo), now), encoding="utf-8")
-        (folder / "l2-leads.md").write_text(_l2_leads(args.store, since, until), encoding="utf-8")
-        horizon = repo.show("memory/horizon.md")
-        if horizon is not None:
-            (folder / "horizon.md").write_text(horizon, encoding="utf-8")
+        run = claims.allocate_run_id(now)
+        folder = (root / run).resolve()
+        folder.mkdir(parents=True)
         for name in ("candidates", "drafts", "helpers"):
             (folder / name).mkdir()
-        extract_root = REPO if REPO != _DEFAULT_REPO else latest_published_root(__file__)
-        extract = (extract_root / "agents/memory/claim-extract.md").read_text(encoding="utf-8")
-        first_day = _instant(since).astimezone(NY).date()
-        last_day = _instant(until - 1).astimezone(NY).date()
-        digests = []
-        settings = cfg.get("seats", {})
-        day = first_day
-        while day <= last_day:
-            text = build_digest(args.store, day.isoformat(), since=since, until=until,
-                                company_pattern=cfg.get("company_pattern", ""))
-            digest = folder / f"digest-{day}.md"
-            digest.write_text(text, encoding="utf-8")
-            front = yaml.safe_load(text.split("---", 2)[1])
-            output = folder / f"candidates/{day}.yaml"
-            helper_prompt = folder / f"helpers/extract-{day}.md"
-            helper_prompt.write_text(extract.replace("‹digest path›", str(digest)).replace(
-                "‹output path›", str(output)), encoding="utf-8")
-            company = front.get("company", False)
-            agent = settings.get("company_helper_agent", "quick-haiku55-high") if company else settings.get(
-                "helper_agent", "quick-ds41ollama-flash")
-            digests.append({"day": day.isoformat(), "path": str(digest), "characters": len(text),
-                            "bytes": len(text.encode("utf-8")), "turns": front["turns"], "company": company,
-                            "agent": agent, "helper_prompt": str(helper_prompt), "output": str(output)})
-            day += timedelta(days=1)
-        data["digests"] = digests
-        _save_json(path, data)
+        claims.create_run(
+            run, state="starting", started_at_ms=_milliseconds(now),
+            summary={"since": since, "until": until,
+                     "counts": {"written": 0, "refused": 0, "superseded": 0, "topics": []},
+                     "digests": []})
+        try:
+            _ingest("1,2")
+            all_claims = claims.list_claims()
+            (folder / "inventory.md").write_text(_inventory(claims, now), encoding="utf-8")
+            (folder / "l2-leads.md").write_text(_l2_leads(args.store, since, until), encoding="utf-8")
+            horizon = (formats.render_horizon(all_claims, now) if all_claims
+                       else _repo(cfg).show("memory/horizon.md"))
+            if horizon is not None:
+                (folder / "horizon.md").write_text(horizon, encoding="utf-8")
+            extract_root = REPO if REPO != _DEFAULT_REPO else latest_published_root(__file__)
+            extract = (extract_root / "agents/memory/claim-extract.md").read_text(encoding="utf-8")
+            first_day = _instant(since).astimezone(NY).date()
+            last_day = _instant(until - 1).astimezone(NY).date()
+            digests = []
+            settings = cfg.get("seats", {})
+            day = first_day
+            while day <= last_day:
+                bundle = build_digest(args.store, day.isoformat(), since=since, until=until,
+                                      company_pattern=cfg.get("company_pattern", ""))
+                digest = folder / f"digest-{day}.md"
+                digest.write_text(bundle.markdown, encoding="utf-8")
+                output = folder / f"candidates/{day}.yaml"
+                helper_prompt = folder / f"helpers/extract-{day}.md"
+                helper_prompt.write_text(extract.replace("‹digest path›", str(digest)).replace(
+                    "‹output path›", str(output)), encoding="utf-8")
+                agent = settings.get("company_helper_agent", "quick-haiku55-high") if bundle.company else settings.get(
+                    "helper_agent", "quick-ds41ollama-flash")
+                digests.append({"day": day.isoformat(), "path": str(digest),
+                                "characters": bundle.characters,
+                                "bytes": len(bundle.markdown.encode("utf-8")),
+                                "turns": bundle.turns, "company": bundle.company,
+                                "agent": agent, "helper_prompt": str(helper_prompt),
+                                "output": str(output)})
+                claims.record_run_day(
+                    run, day.isoformat(), turn_count=bundle.turns,
+                    digest_sha=hashlib.sha256(bundle.markdown.encode("utf-8")).hexdigest())
+                day += timedelta(days=1)
+            claims.update_run(run, summary={"digests": digests})
 
-        def message(execution_id):
-            data["session"] = execution_id
-            _save_json(path, data)
-            return _first_message(data, folder, cfg, execution_id)
+            def message(execution_id):
+                claims.update_run(run, session_id=execution_id)
+                return _first_message(claims.get_run(run), folder, cfg, execution_id)
 
-        receipt = seats.start_seat("claim-writer", folder, message,
-                                   **cfg["seats"]["claim_writer"], extra_labels={"run": run})
-        data = json.loads(path.read_text(encoding="utf-8"))
-        data["session"] = receipt["execution_id"]
-        if data["state"] == "starting":
-            data["state"] = "running"
-        _save_json(path, data)
-        return 0, data
-    except Exception as error:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        data.update(state="failed", finished_at=_milliseconds(_now()), error=str(error))
-        _save_json(path, data)
-        _emit(args, data, f"{run} failed: {error}")
-        return (3 if isinstance(error, SeatError) else 1), None
+            receipt = seats.start_seat("claim-writer", folder, message,
+                                       **cfg["seats"]["claim_writer"], extra_labels={"run": run})
+            data = claims.get_run(run)
+            if data["state"] == "starting":
+                claims.update_run(run, session_id=receipt["execution_id"], state="running")
+            else:
+                claims.update_run(run, session_id=receipt["execution_id"])
+            return 0, claims.get_run(run)
+        except Exception as error:
+            data = claims.update_run(
+                run, state="failed", finished_at_ms=_milliseconds(_now()), error=str(error))
+            _emit(args, data, f"{run} failed: {error}")
+            return (3 if isinstance(error, SeatError) else 1), None
+    finally:
+        claims.close()
 
 
 # @beacon[
 #   id=memory-claims@cmd_claims_run,
 #   slice_labels=opc-memory,opc-addressing,
 #   kind=ast,
-#   comment=Any caller may start one unattended claim-writer run after ingesting levels one and two; builds Eastern-day digests filled helper prompts and HEAD inventory launches the explicitly configured frontier seat and reports SeatError as exit three without retry.,
+#   comment=Any caller may start one unattended claim-writer run after ingesting levels one and two; allocates the CW id and creates the durable run row in claims.sqlite3 before launching the explicitly configured frontier seat, builds Eastern-day DigestBundles and helper prompts from that store, and reports SeatError as exit three without retry.,
 # ]
 def cmd_claims_run(args, cfg) -> int:
     """One run at a time; no caller restriction and no vector prerequisite."""
@@ -798,7 +806,8 @@ def cmd_claims_run(args, cfg) -> int:
         code = oc_claude.wait(data["session"], max_s=540, out=lambda line: print(line, file=sys.stderr))
         if code != 2:
             break
-    data = json.loads(_run_file(cfg, data["run"]).read_text(encoding="utf-8"))
+    with _claims_store(cfg) as claims:
+        data = claims.get_run(data["run"])
     _emit(args, data, _summary(data))
     return 0 if code == 0 and data["state"] == "finished" else 1
 
@@ -807,10 +816,25 @@ def cmd_claims_finish(args, cfg) -> int:
     """Close the run with its actual command receipts, never inferred claims."""
     if _allowed(args) is None:
         return 1
-    path = _run_file(cfg, args.run)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data.update(state="finished", finished_at=_milliseconds(_now()))
+    run = memory_ids.parse_id(args.run, expected_kind="CW").canonical
+    with _claims_store(cfg) as claims:
+        if claims.get_run(run) is None:
+            raise ValueError(f"claim-writer run not found: {run}")
+        data = claims.update_run(run, state="finished", finished_at_ms=_milliseconds(_now()))
     data.setdefault("counts", {"written": 0, "refused": 0, "superseded": 0, "topics": []})
-    _save_json(path, data)
     _emit(args, data, _summary(data))
+    return 0
+
+
+def cmd_claims_import_legacy(args, cfg) -> int:
+    """One-time strict import of committed topic Markdown and legacy run.json files."""
+    repo = _repo(cfg)
+    dry = bool(getattr(args, "dry_run", False))
+    with _claims_store(cfg) as claims:
+        result = claims.import_from_git(repo, Path(cfg["state_dir"]).expanduser(), dry_run=dry)
+    text = ("Dry run: " if dry else "Imported ") + (
+        f"{result['claims']} claims · {result['topics']} topics · {result['runs']} runs"
+        f" · Git {result.get('git_sha') or 'no commit'}"
+        + (" (already imported)" if result.get("already_imported") else ""))
+    _emit(args, result, text)
     return 0

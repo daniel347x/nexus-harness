@@ -629,6 +629,12 @@ def _rank_line(hit: dict) -> str:
 #   kind=ast,
 #   comment=Renders the locked level and kind labels; note words stay L1 and assistant turns and agent-written note or Reply context stay visibly distinct at L3.,
 # ]
+def _display_state(hit: dict, meta: dict):
+    """The one outward state word: adjudication first, then export, then a caller's own."""
+    return (hit.get("adjudication_state") or hit.get("export_state")
+            or hit.get("state") or meta.get("state"))
+
+
 def label(hit: dict) -> str:
     """The bracketed label's content; hit_header wraps it and hit_json keeps it bare."""
     if hit.get("label"):
@@ -666,11 +672,11 @@ def label(hit: dict) -> str:
     if level == 4:
         parts = ["L4·claim", meta.get("kind") or hit.get("claim_kind")
                  or hit.get("scope_kind"), meta.get("scope") or hit.get("scope"),
-                 hit.get("state") or meta.get("state")]
+                 _display_state(hit, meta)]
         return "·".join(str(part) for part in parts if part)
     if level == 5:
         parts = ["L5·ruling", meta.get("outcome") or hit.get("outcome"),
-                 hit.get("state") or meta.get("state")]
+                 _display_state(hit, meta)]
         return "·".join(str(part) for part in parts if part)
     if level == 6:
         return "L6·dock"
@@ -732,7 +738,7 @@ def _effective(hit: dict, meta: dict, level: int, now_ms: int) -> int:
     if level in (2, 3) and hit.get("verified"):
         return 1
     if (level == 4 and _claim_verified(hit, meta) and not meta.get("unverified")
-            and (hit.get("state") or meta.get("state")) == "active"
+            and _display_state(hit, meta) == "active"
             and not _stale(hit, meta, level, now_ms)):
         return 1
     return level
@@ -781,7 +787,8 @@ def _carried(items) -> list[dict]:
         if not isinstance(item, dict):
             continue
         result.append({"ref": item.get("ref"), "level": _num(item.get("level")),
-                       "state": item.get("state")})
+                       "state": (item.get("state") or item.get("adjudication_state")
+                                 or item.get("export_state"))})
     return result
 
 
@@ -789,7 +796,7 @@ def _carried(items) -> list[dict]:
 #   id=opc-memory@hit_json,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Builds the complete JSON hit object with source-aware authorship and authority; explicitly undated notes and their climbs keep null dates rather than a Unix epoch date.,
+#   comment=Builds the complete JSON hit object with source-aware authorship and authority, emitting export_state and adjudication_state on their own axes plus the derived display state for older readers; explicitly undated notes and their climbs keep null dates rather than a Unix epoch date.,
 # ]
 def hit_json(hit: dict, now_ms: int | None = None) -> dict:
     """The JSON hit object §2.1 locks: every key present, unset values null."""
@@ -833,7 +840,9 @@ def hit_json(hit: dict, now_ms: int | None = None) -> dict:
         "verified": hit.get("verified"),
         "quotes_verified": _quotes_json(hit, meta),
         "effective_level": _effective(hit, meta, level, now),
-        "state": hit.get("state") or meta.get("state"),
+        "export_state": hit.get("export_state"),
+        "adjudication_state": hit.get("adjudication_state"),
+        "state": _display_state(hit, meta),
         "stale": _stale(hit, meta, level, now),
         "copies": _copies(hit),
         "climbs_to": _climbs(hit.get("climbs_to")),

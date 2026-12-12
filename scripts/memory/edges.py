@@ -108,16 +108,17 @@ def copy_of(db, doc_key: str | None = None) -> list[dict]:
     written = []
     from memory.store import add_edges
     for sha in hashes:
-        rows = db.execute("""SELECT c.chunk_id,c.seq,c.level,d.key FROM chunks c JOIN docs d USING(doc_id)
+        rows = db.execute("""SELECT c.chunk_id,c.doc_id,c.seq,c.level,d.key FROM chunks c JOIN docs d USING(doc_id)
             WHERE c.norm_sha=? AND c.retrievable=1 ORDER BY c.level,d.event_ts,d.key,c.seq""", (sha,)).fetchall()
         if not rows:
             continue
         canonical = f"{rows[0]['key']}¶{rows[0]['seq']}"
+        target = (rows[0]["doc_id"], rows[0]["seq"]) if len(rows) > 1 else (None, None)
         for row in rows:
             ref = f"{row['key']}¶{row['seq']}"
             db.execute("DELETE FROM edges WHERE src=? AND rel='copy_of'", (ref,))
-            db.execute("UPDATE chunks SET canonical_ref=? WHERE chunk_id=?",
-                       (canonical if len(rows) > 1 else None, row["chunk_id"]))
+            db.execute("""UPDATE chunks SET canonical_doc_id=?,canonical_chunk_index=?
+                          WHERE chunk_id=?""", (*target, row["chunk_id"]))
             if ref != canonical:
                 written.append({"src": ref, "rel": "copy_of", "dst": canonical,
                                 "src_level": row["level"], "dst_level": rows[0]["level"],
