@@ -526,5 +526,5 @@ def test_proxy_status_endpoint_includes_source(rig):
     """GET /_proxy/status carries the exact immutable identity the running proxy captured from its snapshot."""
     rig.control("start")
     status = rig.status()
-    assert status["source"] == rig.manifest
+    assert status["source"] == {**rig.manifest, "mode": "published"}
     assert status["source"]["commit"] == rig.commit and status["source"]["root"] == str(rig.root)

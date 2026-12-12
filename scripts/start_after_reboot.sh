@@ -12,8 +12,14 @@
 # This observation never stops/restarts a host or prevents the remaining recovery steps.
 set -u
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-if [ ! -f "$HERE/../.published-source.json" ]; then
-  exec /bin/bash "$HERE/source_entry.sh" scripts/start_after_reboot.sh -- "$@"
+OPC_PRELUDE_SCRIPT=scripts/start_after_reboot.sh
+OPC_PRELUDE_REFRESH=0
+OPC_PRELUDE_SKIP=0
+if [ -f "$HERE/_published_source_prelude.sh" ]; then
+  source "$HERE/_published_source_prelude.sh"
+elif _opc_mode="$(/bin/bash "$HERE/source_entry.sh" --read-mode 2>/dev/null)"; then
+  # A tree copied without scripts/ (a staged lone launcher, a fixture) still rebinds when not published.
+  [ "$_opc_mode" = "published" ] || exec /bin/bash "$HERE/source_entry.sh" "$OPC_PRELUDE_SCRIPT" -- "$@"
 fi
 # The proxy, the OpenCode service and the standing call build their own environments at their own start lines: no
 # name of the caller's session (an agent's shell may run this) reaches them, and none is copied here.

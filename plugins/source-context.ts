@@ -17,6 +17,7 @@ export interface SourceIdentity {
   tree: string
   root: string
   checkout: string
+  mode: "published" | "checkout_local"
 }
 
 const HEX40 = /^[0-9a-f]{40}$/
@@ -44,6 +45,9 @@ function loadIdentity(): SourceIdentity | null {
     if (typeof data.root !== "string" || !data.root) return null
     if (typeof data.checkout !== "string" || !data.checkout) return null
     if (resolveReal(data.root) !== PARENT_ROOT) return null
+    const mode: "published" | "checkout_local" =
+      data.mode === undefined ? "published" : data.mode
+    if (mode !== "published" && mode !== "checkout_local") return null
     return {
       schema: 1,
       repository: data.repository,
@@ -53,6 +57,7 @@ function loadIdentity(): SourceIdentity | null {
       tree: data.tree,
       root: data.root,
       checkout: data.checkout,
+      mode,
     }
   } catch {
     return null

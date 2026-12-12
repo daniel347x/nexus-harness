@@ -85,23 +85,24 @@ def test_contract_check_reads_receipt_and_never_falls_back_to_prose(tmp_path, mo
     import oc_receipt
     seen = []
 
-    def stub_run(code, stdout, stderr=""):
+    def stub_run(code, stdout, stderr="", *, receipt=None):
         def _fake(cmd, timeout):
-            seen.append(cmd)
+            seen.append(list(cmd))
+            if receipt is not None:
+                oc_receipt.write_receipt_file(cmd[cmd.index("--receipt-file") + 1], receipt)
             return code, stdout, stderr
         monkeypatch.setattr(w, "_run_split", _fake)
 
-    ok_rec = oc_receipt.format_receipt(oc_receipt.build_receipt("ok", checks_failed=0))
-    stub_run(0, f"all green\n{ok_rec}\n")
+    stub_run(0, "all green\n", receipt=oc_receipt.build_receipt("ok", checks_failed=0))
     r = w.contract_check("v2.3.0", tmp_path)
-    assert r["verdict"] == "passes" and "--json" in seen[-1]
+    assert r["verdict"] == "passes" and "--json" in seen[-1] and "--receipt-file" in seen[-1]
+    assert (tmp_path / "check-v2.3.0.txt").read_text(encoding="utf-8") == "all green\n"
     assert "receipt" not in (tmp_path / "check-v2.3.0.txt").read_text(encoding="utf-8")
 
-    fail_rec = oc_receipt.format_receipt(oc_receipt.build_receipt("failed", checks_failed=4))
-    stub_run(1, f"4 check(s) failed\n{fail_rec}\n")
+    stub_run(1, "4 check(s) failed\n", receipt=oc_receipt.build_receipt("failed", checks_failed=4))
     assert w.contract_check("v2.3.1", tmp_path)["verdict"] == "4 contract check(s) fail"
 
-    # Prose without a Contract C receipt never falls back to regexing "9 check(s) failed".
+    # Prose without a Contract C file receipt never falls back to regexing "9 check(s) failed".
     stub_run(1, "9 check(s) failed\n")
     assert w.contract_check("v2.3.2", tmp_path)["verdict"] == "exit 1"
     stub_run(0, "all checks pass\n")
