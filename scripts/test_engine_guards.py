@@ -3765,16 +3765,10 @@ def test_w4e4_app_drain_calls_outside_followers_live_and_planted(tmp_path):
 
 # --- W5-B.1 C23 guards ---
 
-# Remove at W5-B join once W5-B.2 removes BoomBridge's self.hub is None fallback
-_PRE_W5B2_JOIN_EXEMPT = frozenset({"boom_bridge.py"})
-
-
 def w5b1_app_reader_violations(repo: Path) -> list[str]:
     """One App engine read owner, including aliased imports and indirect script readers."""
     found = []
     for path in _w4e_production_files(repo, ("transcription-pane",)):
-        if path.name in _PRE_W5B2_JOIN_EXEMPT:
-            continue
         rel = path.relative_to(repo).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"))
         aliases = {}
@@ -3910,8 +3904,9 @@ def test_w5b1_deleted_paths_live():
     "seat_turn.card(sid)",
     "seat_turn.changes(ids)",
 ])
-def test_w5b1_reader_guard_bites_planted_paths(tmp_path, source):
-    path = tmp_path / "transcription-pane/server.py"
+@pytest.mark.parametrize("filename", ["server.py", "boom_bridge.py"])
+def test_w5b1_reader_guard_bites_planted_paths(tmp_path, source, filename):
+    path = tmp_path / "transcription-pane" / filename
     path.parent.mkdir()
     path.write_text(source + "\n", encoding="utf-8")
     assert w5b1_app_reader_violations(tmp_path)

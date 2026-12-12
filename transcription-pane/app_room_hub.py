@@ -20,7 +20,7 @@ import pane_room
 from engine.mark import MarkStore
 from engine.meta import Meta
 from engine.prog import ProgRecords
-from engine.prog.boom import Boom
+from engine.prog.boom import Boom, BoomAnswerError, BoomNotMigrated
 from engine.room import PROGRAM_CARD_EVENT_KINDS, SESSION_EVENT_KINDS, Room
 from engine.store import MARK_EVENT_KINDS, Store, default_path
 
@@ -120,7 +120,7 @@ def _core(handle):
 #   id=opc-pane@AppRoomHub,
 #   slice_labels=opc-pane,opc-programs,opc-room-api,opc-marks,
 #   kind=ast,
-#   comment=The sole Manager App engine reader: one daemon and non-reentrant I/O lock; one short shared Store per lap, fail-closed paged cold reads, per-entity event patches, immutable RAM snapshots, demand-driven health and closed named reads with read-your-own-write receipts and zero idle engine FDs.,
+#   comment=The sole Manager App engine reader: one daemon and non-reentrant I/O lock; one short shared Store per lap, fail-closed paged cold reads, per-entity event patches, immutable RAM snapshots, demand-driven health and closed named reads with read-your-own-write receipts and zero idle engine FDs. Boom metadata uses one shared snapshot and the indexed reader; body/cut/question verification runs after the reader and I/O lock close.,
 # ]
 class AppRoomHub:
     """Own the App's SQLite read boundary, never its mutators or host IPC."""
@@ -192,6 +192,9 @@ class AppRoomHub:
                 store = Store.reader(self.path)
                 with store.table_census():
                     yield store
+            except (BoomAnswerError, BoomNotMigrated):
+                # Preserve the closed Boom error vocabulary for the Bridge's HTTP mapping.
+                raise
             except pane_room.ROOM_READ_ERRORS as error:
                 raise HubUnavailableError(f"engine room unavailable: {error}") from error
             finally:
@@ -687,22 +690,18 @@ class AppRoomHub:
             return Boom.is_migrated(store)
 
     def boom_program(self, handle):
-        with self._io() as store:
+        """Read program and answer metadata in one snapshot, then verify body and cut outside the Hub I/O lock."""
+        meta = None
+        with self._io() as store, store.read_snapshot():
             room = Room(store)
             res = _answer(room.boom(handle, include_runs=True), allow_missing=True)
             page = _answer(room.program(handle, index_only=True), allow_missing=True)
+            account = (res.get("data") or {}).get("account") or {}
+            if account.get("published_run_id"):
+                meta = Boom.read_account_meta(store, handle, account["published_run_id"])
         # Room's metadata read and connection are finished before large body I/O.
-        account = (res.get("data") or {}).get("account") or {}
-        if account.get("body_path"):
-            try:
-                raw = Path(account["body_path"]).read_bytes()
-            except OSError:
-                raw = None
-            if raw is None or hashlib.sha256(raw).hexdigest() != account.get("body_sha256"):
-                res = {**res, "ok": False, "data": None,
-                       "error": {"code": "corrupt_blob", "message": "the standing body failed SHA-256 verification"}}
-            else:
-                res["data"]["body"] = raw.decode("utf-8")
+        if meta is not None:
+            res["data"]["body"] = Boom.verify_and_load_answer(meta)["text"]
         return res, page
 
     def boom_questions(self, handle):
@@ -718,9 +717,8 @@ class AppRoomHub:
             return _answer(Room(store).boom_run(run_or_op_id), allow_missing=True)
 
     def boom_answer_meta(self, handle, key):
-        with self._io() as store:
-            return (Boom.read_account_meta(store, handle, key) if hasattr(Boom, "read_account_meta")
-                    else Room(store).resolve_boom_program(handle))
+        with self._io() as store, store.read_snapshot():
+            return Boom.read_account_meta(store, handle, key)
 
 
 _default_hub = None

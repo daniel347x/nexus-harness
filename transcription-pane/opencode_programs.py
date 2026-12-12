@@ -65,7 +65,7 @@ class Unavailable(Exception):
 
 
 # ------------------------------------------------------------------ AppRoomHub RAM seam
-# The Manager App has one engine.sqlite3 reader (transcription-pane/app_room_hub.py). This observer
+# The Manager App has one engine store reader (transcription-pane/app_room_hub.py). This observer
 # reads only the frozen HubSnapshot it publishes: plain attribute/mapping reads of immutable RAM, no
 # lock, no callback into Hub SQLite, and explicit unavailability when no ready snapshot exists.
 

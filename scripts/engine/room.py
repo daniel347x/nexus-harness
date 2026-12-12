@@ -2031,7 +2031,7 @@ class Room:
     #   id=engine-room@Room.session_evidence,
     #   slice_labels=opc-room-api,opc-host-callers,opc-programs,
     #   kind=ast,
-    #   comment=The App Hub's stored card evidence for exact session IDs on its existing Store: batched keeper-owned Meta rows plus the OpenCode feed writer age and index identity. No native observation, second reader, schema write or lifecycle re-projection; seat_turn consumes the published rows through its canonical card adapter.,
+    #   comment=The App Hub's stored card evidence for exact session IDs on its existing Store: batched keeper-owned Meta rows plus the OpenCode feed writer age and the typed singleton's index identity. Feed cursors stay cohort-scoped; no native observation, second reader, schema write or lifecycle re-projection occurs, and seat_turn consumes the published rows through its canonical card adapter.,
     # ]
     @_query
     @_listing
@@ -2041,12 +2041,13 @@ class Room:
         rows = {}
         for at in range(0, len(wanted), 500):
             rows.update((row["id"], row) for row in index.sessions(self.store, ids=wanted[at:at + 500]))
-        cursors = index.cursors(self.store, feeds=("opencode", index.IDENTITY))
+        cursors = index.cursors(self.store, feeds=("opencode",))
         at = (cursors.get("opencode") or {}).get("at")
         age = max(0.0, (self.clock() - at) * 1000) if isinstance(at, (float, int)) else None
         writer = {"tick_age_ms": age, "stalled": age is None or age > session_card.WRITER_STALL_MS["engine"]}
+        identity = (index.index_meta(self.store) or {}).get("index_identity")
         return self._answer(data={"rows": rows, "writer": writer,
-                                  "identity": (cursors.get(index.IDENTITY) or {}).get("cursor")})
+                                  "identity": identity})
 
     # @beacon[
     #   id=engine-room@Room.active_conductor_blocker,
@@ -2441,11 +2442,11 @@ class Room:
     #   id=engine-room@Room.keeper,
     #   slice_labels=opc-room-api,opc-engine,opc-programs,
     #   kind=ast,
-    #   comment=The keeper heartbeat's freshness and keeper-owned index identity from primary-key rows only, so AppRoomHub detects index rebuilds and store replacement without a second reader or PRAGMA side channel; absent, stale and silent remain explicit.,
+    #   comment=Keeper heartbeat freshness and the typed meta_index_meta index identity from primary-key rows only, so AppRoomHub detects index rebuilds and store replacement without a retired cursor row, second reader or PRAGMA side channel; absent, stale and silent remain explicit.,
     # ]
     @_query
     def keeper(self, *, now: float | None = None) -> dict:
-        """Whether the keeper heartbeat is fresh enough for its feeds to read current, at ``now`` (default: this clock)."""
+        """Keeper heartbeat freshness at ``now`` and the typed index identity used by the Hub's store witness."""
         now = float(self.clock() if now is None else now)
         rows = self.store.read("SELECT started_at, ended_at FROM engine_heartbeat WHERE id=1")
         beat = rows[0] if rows else {}
@@ -2454,7 +2455,7 @@ class Room:
         state = "silent" if at is None else "stale" if age > STALE_AFTER else "ok"
         why = None if state == "ok" else (
             "the keeper has recorded no heartbeat yet" if at is None else f"the keeper heartbeat is {age:.0f} s old")
-        identity = index.cursor(self.store, index.IDENTITY) if index.present(self.store) else None
+        identity = (index.index_meta(self.store) or {}).get("index_identity")
         return self._answer(data={"present": bool(rows), "last_at": at, "age_s": age, "state": state,
                                   "store_identity": identity,
                                   "stale": state != "ok", "why": why}, coverage={"store": "ok"})

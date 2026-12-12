@@ -10,8 +10,7 @@ zero raw `prog_boom_*` SQL and zero direct Room opens here: an answer is resolve
 verified by `Boom.verify_and_load_answer` strictly after the hub returned (its store and I/O lock already released), so
 the standing `blobs/<run_id>.md` body and cut, or the permanent `questions/<record_id>.json` history (which outlives
 reclaimed account rows), is SHA-256-checked off-lock. The durable `prog_boom_operations` mapping lets an operation id
-survive a Manager App restart. Only the temporary standalone branch (`hub=None`, before the W5-B.1 hub merges) reads
-through one read-only Room helper, and a broken or unavailable hub never falls back to it: it answers a typed 503. `rebuild` and `ask`
+survive a Manager App restart. A missing, broken or unavailable hub never opens a substitute Room: it answers a typed 503. `rebuild` and `ask`
 deduplicate and conflict-check that operation id against SQLite, then run one `oc.sh view` child (fixed argv in this
 checkout, `--operation-id` included) under PaneActivity('/api/boom'); the child's JSON comes back unchanged with
 servedAt and cacheHit beside it, and an unusable answer is a plain 502. Polling a just-dispatched operation id is never
@@ -44,6 +43,7 @@ import threading
 import time
 
 import pane_room  # its import puts scripts/ on sys.path, before the engine imports below
+from app_room_hub import HubUnavailableError
 from engine.prog.boom import Boom, BoomAnswerError, BoomNotMigrated
 from engine.store import Store, StoreError
 
@@ -97,15 +97,6 @@ def _answer_error(code, message):
     if code in ('boom_not_migrated', 'boom_migration_pending'):
         return BoomMigrationPending(words, detail_code=code)
     return BoomError(ANSWER_STATUS.get(code, 502), words, detail_code=code)
-
-
-def _hub_unavailable_error():
-    """W5-B.1's hub exception when its module is present; this standalone branch carries no app_room_hub."""
-    try:
-        from app_room_hub import HubUnavailableError
-    except ImportError:
-        return None
-    return HubUnavailableError
 
 
 def _touch_bg(db_path, program_uuid, account_key, at, clock):
@@ -303,7 +294,7 @@ class _Job:
 #   id=opc-pane@BoomBridge,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=POST /api/boom's owner: a fail-closed boom_migrated gate returns HTTP 503 with Retry-After 5 for every mode before the cutover; after it, program, operation, questions and answer read strictly in-process through the five-method AppRoomHub (boom_migrated, boom_program, boom_questions, boom_run, boom_answer_meta: zero raw prog_boom_* SQL and zero direct Room opens here), and an answer is SHA-256-verified by Boom.verify_and_load_answer strictly after the hub released its store and I/O lock, with typed 404/409/502/503 refusals (boom_answer_not_found, ambiguous_boom_answer_key, blob_missing/blob_corrupt/question_sha_mismatch, store_unavailable) and never a Room fallback from a broken hub. The same typed mapping covers non-raising Room/Hub envelopes: every typed answer code keeps its status, unknown_coverage with store coverage silent is store_unavailable, and only a real not_found may continue an operation poll or start a child. Only the temporary hub=None standalone branch reads through one read-only Room helper (marked for removal at the W5-B join). rebuild and ask deduplicate by the durable SQLite operation id and run one fixed-argv oc.sh view child per new request under PaneActivity, and mode='operation' checks SQLite first, then an active in-flight child of that id (state running) and a bounded short-lived pre-claim child error (state done, result.code 502) before any 404; mode='answer' dispatches the 1-hour debounced non-standing Boom.touch off the request thread only for a verified question open. List and the read-only cast keep their existing contracts, no RAM payload or operation map survives a restart, and BoomBridge keeps zero self.kept, self.operations and REUSE_SECONDS state.,
+#   comment=POST /api/boom's owner: every read uses the five-method AppRoomHub with zero standalone Room paths or raw Boom SQL. The migration gate returns HTTP 503 before cutover; answer verification follows the metadata return after the Hub reader and I/O lock close, preserving typed 404/409/502/503 errors. Only genuine not_found continues a poll or dispatch. Rebuild and ask deduplicate durable operation IDs and launch one fixed-argv child under PaneActivity; polls consult SQLite, in-flight work and bounded pre-claim faults. Verified question opens retain the off-thread hourly touch. List and cast retain their existing contracts without a RAM answer cache.,
 # ]
 class BoomBridge:
     def __init__(self, *, runner=None, clock=time.time, activity=None, start=None, oc_sh=OC_SH, cwd=REPO, hub=None):
@@ -363,35 +354,20 @@ class BoomBridge:
         except (StoreError, sqlite3.Error) as error:
             raise _answer_error('store_unavailable',
                                 f'The Engine Room store is unavailable. ({type(error).__name__})') from None
-        except Exception as error:
-            unavailable = _hub_unavailable_error()
-            if unavailable is not None and isinstance(error, unavailable):
-                raise BoomMigrationPending('The Manager App Room hub is unavailable; retry shortly.') from None
-            raise
+        except HubUnavailableError:
+            raise BoomMigrationPending('The Manager App Room hub is unavailable; retry shortly.') from None
 
     def _require_migrated(self):
         """Fail closed before any mode: a readable store whose prog_boom_meta carries migrated_v2_at."""
-        if self.hub is not None:
-            try:
-                migrated = self._hub_call('boom_migrated')
-            except BoomError:
-                raise
-            except Exception as error:  # noqa: BLE001 — an unreadable gate is a pending migration, never an empty answer
-                raise BoomMigrationPending(
-                    f'Boom SQLite migration is pending; retry shortly. ({type(error).__name__})') from None
-        else:
-            migrated = self._standalone_room(self._room_migrated)
-        if not migrated:
-            raise BoomMigrationPending()
-
-    @staticmethod
-    def _room_migrated(room):
-        """The cutover gate read from the one temporary standalone Room."""
         try:
-            return bool(Boom.is_migrated(room.store))
+            migrated = self._hub_call('boom_migrated')
+        except BoomError:
+            raise
         except Exception as error:  # noqa: BLE001 — an unreadable gate is a pending migration, never an empty answer
             raise BoomMigrationPending(
                 f'Boom SQLite migration is pending; retry shortly. ({type(error).__name__})') from None
+        if not migrated:
+            raise BoomMigrationPending()
 
     @staticmethod
     def _pending(res):
@@ -424,28 +400,11 @@ class BoomBridge:
             return None
         raise BoomError(502, 'The Boom operation state could not be read from SQLite.')
 
-    # W5-B join: remove self.hub is None Room fallback once merged with W5-B.1 AppRoomHub
-    def _standalone_room(self, read):
-        """The standalone branch's one read-only Room open, before the W5-B.1 hub merges. Every hub=None path routes
-        through here, so deleting this helper at the join leaves zero Room opens in this module."""
-        room = pane_room.open_room()
-        if room is None:
-            raise BoomMigrationPending('Engine Room store unavailable or unmigrated.')
-        try:
-            return read(room)
-        finally:
-            pane_room.close_room(room)
-
     # ------------------------------------------------------------------ read-only modes (in-process, zero children)
 
     def _program(self, handle):
         """One standing account, built from the hub's read-only program and verified-body reads; never a child."""
-        if self.hub is not None:
-            res, page = self._hub_call('boom_program', handle)
-        else:
-            res, page = self._standalone_room(
-                lambda room: (room.boom(handle, include_runs=True, body=True),
-                              room.program(handle, index_only=True)))
+        res, page = self._hub_call('boom_program', handle)
         error = res.get('error') or {}
         if not res.get('ok') or error.get('code'):
             self._pending(res)
@@ -500,10 +459,7 @@ class BoomBridge:
 
     def _questions(self, handle):
         """The program's permanent question history from the hub's read (disk records), never a child."""
-        if self.hub is not None:
-            res = self._hub_call('boom_questions', handle)
-        else:
-            res = self._standalone_room(lambda room: room.boom(handle, include_questions=True))
+        res = self._hub_call('boom_questions', handle)
         error = res.get('error') or {}
         if not res.get('ok') or error.get('code'):
             self._pending(res)
@@ -520,19 +476,11 @@ class BoomBridge:
         """One SHA-256-verified permanent answer (the standing body/cut or the question record) plus the one
         explicit-open touch of a stale non-standing account. Metadata is resolved by the hub in SQLite only; the
         disk read and verification run strictly after the hub returned, its store and I/O lock already released."""
-        if self.hub is not None:
-            meta = self._hub_call('boom_answer_meta', handle, run)
-            try:
-                answer = Boom.verify_and_load_answer(meta)
-            except BoomAnswerError as error:
-                raise _answer_error(error.code, str(error)) from None
-        else:
-            res = self._standalone_room(lambda room: room.boom_answer(handle, run))
-            if not res.get('ok'):
-                self._pending(res)
-                error = res.get('error') or {}
-                raise _answer_error(error.get('code'), error.get('message'))
-            answer = res.get('data') or {}
+        meta = self._hub_call('boom_answer_meta', handle, run)
+        try:
+            answer = Boom.verify_and_load_answer(meta)
+        except BoomAnswerError as error:
+            raise _answer_error(error.code, str(error)) from None
         if not answer.get('is_standing'):
             now = float(self.clock())
             last_used_at = answer.get('last_used_at')
@@ -556,9 +504,7 @@ class BoomBridge:
 
     def _read_operation_row(self, operation):
         """One read-only hub boom_run lookup for operation_id."""
-        if self.hub is not None:
-            return self._hub_call('boom_run', operation)
-        return self._standalone_room(lambda room: room.boom_run(operation))
+        return self._hub_call('boom_run', operation)
 
     def _operation_payload(self, handle, operation, run):
         if run.get('program') != handle:

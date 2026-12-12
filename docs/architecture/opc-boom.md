@@ -86,4 +86,4 @@ flowchart LR
 
 The two partial indexes are schema **Step 2**, upgrading existing v1 stores. Both account-key arms use their indexes; the run arm retains `record_id` when an account was reclaimed. Multiple distinct accounts fail with `ambiguous_boom_answer_key`, a miss with `boom_answer_not_found`. Verification checks every present, non-empty `sha256`, `answerSha256` and `answer_sha256`; legacy checksum-free questions remain readable. Missing blobs, corrupt content, checksum mismatch and unreadable stores retain `blob_missing`, `blob_corrupt`, `question_sha_mismatch` and `store_unavailable`.
 
-The sole temporary `self.hub is None` Room helper remains explicitly marked for deletion at the W5-B join; an injected but unavailable Hub never falls back to it. `boom_program` and `boom_questions` must also release the Hub I/O lock before their body/history reads.
+The joined Bridge has no standalone Room helper: all five reads require AppRoomHub. `boom_program` and `boom_questions` release the Hub I/O lock and close the reader before body/history reads; standing program reads use the same body/cut verifier as answer reads.

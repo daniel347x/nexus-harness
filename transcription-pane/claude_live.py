@@ -77,7 +77,7 @@ _PROJECT_THROUGH_HAS_DOMAIN = 'domain' in inspect.signature(host_rows.project_th
 
 
 # ------------------------------------------------------------------ AppRoomHub RAM seam
-# The Manager App has exactly one reader of engine.sqlite3 (transcription-pane/app_room_hub.py). Every
+# The Manager App has exactly one engine store reader (transcription-pane/app_room_hub.py). Every
 # observer here consumes the frozen HubSnapshot it publishes: plain attribute/mapping reads of immutable
 # RAM, no lock, no callback into Hub SQLite. A snapshot that is not 'ready' is explicit unavailability.
 
