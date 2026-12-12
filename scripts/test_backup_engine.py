@@ -370,6 +370,54 @@ def test_catalog_fingerprint_baseline_reset_and_shrink_credit_prevents_false_ala
     assert any(a["domain"] == "ladder" and a["group"] == "A" for a in e_alarm["alarms"])
 
 
+def test_census_catalog_scan_leaves_only_extra_engine_file_visible(tmp_path):
+    """Scan a private copy of the real catalog without opening either engine file."""
+    raw = json.loads((SCRIPTS_DIR.parent / "config" / "backup.json").read_text(encoding="utf-8"))
+    home = tmp_path / "home"
+    raw.update(
+        home=str(home),
+        local_root=str(tmp_path / "vault"),
+        library_root=str(tmp_path / "library"),
+        state_dir=str(tmp_path / "state"),
+        decisions_dir=str(tmp_path / "decisions"),
+    )
+    raw["library_repository"]["source"] = str(tmp_path / "nexus-data")
+    for group in ("G", "H"):
+        raw["groups"][group]["root"] = str(tmp_path / "workflowy")
+    raw["groups"]["K"]["roots"] = [str(tmp_path / "repos")]
+    cfg_path = tmp_path / "backup.json"
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+    cat = catalog.load_catalog(cfg_path, raw["decisions_dir"])
+
+    (home / ".config/lazygit").mkdir(parents=True)
+    (home / ".config/lazygit/config.yml").write_text("gui: {}\n", encoding="utf-8")
+    (home / ".config/zed").mkdir()
+    state = home / ".local/state/opencode-companion"
+    (state / "antigravity-known-good").mkdir(parents=True)
+    (state / "antigravity-known-good/saved-binary").write_bytes(b"known-good bytes")
+    (state / "pane.registration.json").write_text("{}", encoding="utf-8")
+    (state / "engine").mkdir()
+    real_engine = state / "engine/engine.sqlite3"
+    real_engine.write_bytes(b"private fixture, never opened as SQLite")
+    extra_engine = state / "engine.sqlite3"
+    extra_engine.write_bytes(b"")
+    before = {path: (path.stat(), path.read_bytes()) for path in (real_engine, extra_engine)}
+
+    rows = scan_unaccounted(cat, prev_seen={}, persist_seen=False)
+    assert [row["canonical_path"] for row in rows] == [str(extra_engine)]
+    assert rows[0]["source_kind"] == "watched_root_unaccounted"
+    assert rows[0]["entry_type"] == "file"
+    assert rows[0]["size_bytes"] == 0
+    assert rows[0]["pending_decision_id"] is None
+    assert not cat.state_dir.exists()
+    for path, (stat, content) in before.items():
+        after = path.stat()
+        assert (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
+            stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        )
+        assert path.read_bytes() == content
+
+
 def test_scan_unaccounted_persistence_active_holder_and_verify_delete_receipts(tmp_path):
     cat, _cfg, home, local_root, state_dir, dec_dir = _make_engine_fixture(tmp_path, with_git=True, with_library=True)
     t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)

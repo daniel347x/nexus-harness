@@ -26,7 +26,7 @@ refuses bare catch-all roots (`.config`, `.local/state/opencode-companion`, `.cl
 
 | Group | Kind | Tiers | Domain · Shrink | What |
 |---|---|---|---|---|
-| **A** | `tree` | `15m`, `daily` | `ladder` · `strict` | **Explicit allowlist (~60 MB):** `.config/{opencode,opencode-companion,workflowy-mcp,systemd,gh,uv,antigravity,OC-SENTINEL-DO-NOT-DELETE}`, `.claude.json`, `.claude/{settings*,remote-settings*,policy-limits*,plugins,skills,OC-SENTINEL*}`, `.claude-third`, `.claude-work` (excl. ephemeral subdirs), `.codex`, `.codex-2`, `.ssh`, `.databucket`, `.amr`, dotfiles, explicit small companion state (`billing-identity`, `claude-annual-enrollments`, `transcription-pane/{chatgpt-switch,opencode-managers}.sqlite3`, `delete-guard/mode.json`, `opencode-payload-proxy`). Never bare `.config`, `.local/state/opencode-companion`, or `.claude`. |
+| **A** | `tree` | `15m`, `daily` | `ladder` · `strict` | **Explicit allowlist (~60 MB):** `.config/{opencode,opencode-companion,workflowy-mcp,systemd,gh,uv,antigravity,OC-SENTINEL-DO-NOT-DELETE}`, optional `.config/lazygit` and `.config/zed`, `.claude.json`, `.claude/{settings*,remote-settings*,policy-limits*,plugins,skills,OC-SENTINEL*}`, `.claude-third`, `.claude-work` (excl. ephemeral subdirs), `.codex`, `.codex-2`, `.ssh`, `.databucket`, `.amr`, dotfiles, explicit small companion state (`billing-identity`, `claude-annual-enrollments`, `transcription-pane/{chatgpt-switch,opencode-managers}.sqlite3`, `delete-guard/mode.json`, `opencode-payload-proxy`). Never bare `.config`, `.local/state/opencode-companion`, or `.claude`. |
 | **N** | `sqlite` | `15m`, `daily` | `engine` · `strict` | **Engine Room database** (`~/.local/state/opencode-companion/engine/engine.sqlite3`), promoted out of `A` into its own online SQLite group (`folder: "engine"`, zero 256 MB cap cliff). Also included in the daily Library set. |
 | **B** | `sqlite` | `15m`, `daily` | `ladder` · `strict` | OpenCode's database (`~/.local/share/opencode/opencode.db`). |
 | **C** | `tree` (delta) | `15m`, `daily` | `ladder` · `strict` | Claude transcripts (`~/.claude/projects`), host run folders (`claude-headless`, excl. `host.sqlite3*`, `rows.sqlite3*`, and `antigravity-{removing,parked,restoring}/`), plus optional `.gemini/antigravity-cli/{conversations,brain,annotations}` (`optional_absent` if missing, never `red`). 15m saves files changed since the daily base. |
@@ -36,7 +36,7 @@ refuses bare catch-all roots (`.config`, `.local/state/opencode-companion`, `.cl
 | **G** | `nodes` | `1h` | `nodes` · `floor_only` (`min_nodes: 1000`) | Workflowy nodes cache: the snapshot named by `cartographer_jobs/.coherence/*/manifest.json` (:05). `floor_only` prevents daily Workflowy archiving from false-alarming. |
 | **H** | `tree` | `daily` | `ladder` · `off` | Workflowy daemon's `archive_folder.json`, `broker_token`, and pre-delete exports (`nexus_backups\`). |
 | **I** | `rebuild` | `daily` | `ladder` · `off` | Version manifests, dpkg/unit lists, `/etc` pieces (root-only files via narrow sudo rule), repo-local files, five AutoHotkey Startup shortcuts, and checkout patches (`git --no-optional-locks`). |
-| **J** | `tree` | `daily` | `claude` · `off` | Claude Code binaries (`only_when_changed: true`, stored once per version). |
+| **J** | `tree` | `daily` | `claude` · `off` | Claude Code versions (`.local/share/claude/versions`) and known-good runtime binaries (`.local/state/opencode-companion/{claude-code-known-good,antigravity-known-good}`); `only_when_changed: true`, newest 2 copies retained. |
 | **K** | `git` | `daily` | `git` · `strict` | Local Git stores and working changes for ordinary clones under `__repos`. |
 | **L** | `tree` | `daily` | `ladder` · `floor_only` (`min_files: 1`) | Engine's Library folder (`‹library_dir›/engine`, via `root_key: "library_dir"`; never re-enters the Library's own daily set). |
 | **M** | `sqlite` | `daily` | `memory` · `strict` | Manager memory search index (`~/.cache/opencode-companion/memory/index.sqlite3`, including paid embeddings): 1 local copy, 3 in `system-backup\memory\`. |
@@ -152,6 +152,10 @@ Because Group `A` is now an explicit allowlist, `backup.engine.scan_unaccounted`
 assets, `known_unbacked`, `known_ephemeral`, and active `ignore`/`allowlist` decisions (persisting
 transient-process suppression counts in `/var/lib/wsl-backup/unaccounted-seen.json`), and also
 surfaces persistent cataloged degraded captures (`consecutive >= 2`).
+The regenerable App process registration is declared ephemeral by the exact
+`pane.registration.json` entry under `.local/state/opencode-companion`, not a wildcard or
+a Group `A`/`S` source. The separate `.local/state/opencode-companion/engine.sqlite3` has no
+catalog rule and remains unaccounted; Group `N` covers only `engine/engine.sqlite3`.
 
 All decisions live in one ext4 ledger at `~/.local/state/opencode-companion/backup/decisions/`
 (`0700`/`0600`, `<1 ms` `decisions.lock`, strict lock order `run.lock → decisions.lock`,
