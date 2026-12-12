@@ -231,7 +231,7 @@ _registry_compat_failures = set()
 #   id=oc-common@extract_yaml_block,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Compatibility seam for the unchanged allocator's program-interface reader: only migrated roots project full registry history, history=False stays raw for writers, and unavailable history warns once per revision then returns live rows. Remove the default projection when the allocator explicitly calls the shared registry reader.,
+#   comment=Plain YAML parsing, except that a `program_interface` root carrying an archive pointer also projects its archived registry history, so the allocator's Conductor-model read still sees closed rows; history=False stays raw for writers, and an unreadable history warns once per revision then returns the live rows.,
 # ]
 def extract_yaml_block(note: str, key: str, *, history: bool = True) -> dict | None:
     """Plain YAML parsing except the unchanged allocator's migrated-root read.

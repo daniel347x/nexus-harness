@@ -694,7 +694,7 @@ _OLD_BLOCKS = {
 #   id=oc-meta@_blocks_compare,
 #   slice_labels=opc-engine,opc-allocator,
 #   kind=ast,
-#   comment=oc.sh meta compare blocks ‹window›: the allocator's seven blocks before M1a Leg 7 (_OLD_BLOCKS over the ledger's seat_role alone) beside what allocator_telemetry reads now (the session's row through rules.ROLE_BLOCKS, else Meta's derived reading), read-only over a ledger window (14d: the allocator's own): calls and sessions moved by old → new block with the rows behind them, the bootstrap's block token profiles old and new, and every SEAT LADDERS role's priced profile (what _list_rate prices a missing cell with), old and new.,
+#   comment=oc.sh meta compare blocks ‹window›: the allocator's seven blocks under the old seat_role-only reading, beside what allocator_telemetry reads now (the session's row through rules.ROLE_BLOCKS, else Meta's derived reading), read-only over a ledger window (14d: the allocator's own): calls and sessions moved by old → new block with the rows behind them, the bootstrap's block token profiles old and new, and every SEAT LADDERS role's priced profile (what _list_rate prices a missing cell with), old and new.,
 # ]
 def _blocks_compare(handle) -> dict:
     """The allocator's blocks, old and new, over one ledger window (``handle``: "14d", the allocator's long window)."""

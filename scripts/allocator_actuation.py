@@ -288,7 +288,7 @@ def _role(row) -> tuple[str, str]:
 #   id=allocator-actuation@count_lines,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads one fresh running envelope for the standalone lines verb and delegates the unchanged role and pool projection; the look shares its own observation instead.,
+#   comment=Reads one fresh running envelope for the standalone lines verb and delegates to the role and pool projection; the look shares its own observation instead.,
 # ]
 def count_lines(program) -> dict:
     """Read the fleet once for the standalone verb, then project this program."""
