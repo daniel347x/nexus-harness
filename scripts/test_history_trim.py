@@ -35,10 +35,11 @@ def _seed_prog_migration(_private_engine_store):
 
 
 @pytest.fixture(autouse=True)
-def _rewind_archive_launch(archive_env):
-    """The shared fixture's Claude record launches before its archived activity and seal."""
-    archive_env.sources.records[0]['first_launched_at'] = MS / 1000.0 - 30 * DAY
-    return archive_env
+def _rewind_archive_launch(request):
+    """Rewind the shared Claude fixture only for tests that use it; Neon archives stay isolated."""
+    if 'archive_env' in request.fixturenames:
+        archive_env = request.getfixturevalue('archive_env')
+        archive_env.sources.records[0]['first_launched_at'] = MS / 1000.0 - 30 * DAY
 
 
 @pytest.fixture(autouse=True)
