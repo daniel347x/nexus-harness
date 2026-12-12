@@ -77,6 +77,11 @@ to bite:
 23. ``config/role_codes.toml`` neither exists nor is named by any production file: one registry, no projection twin;
 24. ``config/session_kinds.toml`` and ``config/standing_roles.toml`` name only live ``oc_stamp.ROWS`` codes and
     declare none of the registry's own tables (A5 separation).
+
+C23 (H05 + H16, [ap:WJ02H1] §7) adds three: one record-kind map and one TOML reader across production ``scripts/``
+(the S4 sweep's own vocabulary left alone), one NEXUS Dock-vocabulary owner across ``scripts/`` and
+``transcription-pane/``, and the post-merge ``oc_export_layout`` link to ``record_kinds`` with its boundary
+isolation and Guard 7 preservation.
 """
 from __future__ import annotations
 
@@ -4132,3 +4137,204 @@ def test_h04_session_kinds_and_standing_roles_name_only_live_registry_codes(tmp_
     assert h04_toml_alignment(tmp_path) == [
         "standing_roles.toml [role.planted] row 'IMPL.missing' is not in oc_stamp.ROWS"]
     assert h04_toml_alignment(REPO) == []                   # the repository as it is
+
+
+# ------------------------------------------------------------------ C23: H05 + H16 ([ap:WJ02H1] §7 AT-12..AT-14)
+
+# H05: one record-kind map, one TOML reader. H16: one NEXUS Dock-vocabulary owner. Both guards are static and
+# production-only: a planted violation in a throwaway tree must be found, then the repository must be clean, so a
+# deleted duplicate cannot quietly return and no node relearns the vocabulary from a hard-coded list.
+
+_H05_FORBIDDEN_IMPORT_ROOTS = ("engine", "memory", "sqlite3", "yaml")
+_H16_DOCK_LITERALS = ("#wfy-ns", "wfy-ns", "#mealplan-docks", "mealplan-docks")
+_H16_LEGACY_DOCK_SYMBOLS = ("DOCK_TAGS", "DOCK_FAMILIES", "NOT_A_DOCK")
+
+
+def _import_roots(tree: ast.AST) -> set[str]:
+    """The top-level module roots an AST imports (relative imports have no top-level root)."""
+    roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            roots.update(alias.name.split(".", 1)[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            roots.add(node.module.split(".", 1)[0])
+    return roots
+
+
+def _module_bindings(path: Path) -> set[str]:
+    """The names bound by module-level assignments in one Python file."""
+    names: set[str] = set()
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign):
+            names.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
+
+
+def _h05_record_kinds_shadow_findings(root: Path) -> list[str]:
+    """A module-level ``RECORD_KINDS`` in ``memory/labels.py``: H05 deletes the 21-key shadow dict."""
+    labels = root / "memory" / "labels.py"
+    if not labels.is_file():
+        return []
+    return [f"memory/labels.py:{node.lineno} defines RECORD_KINDS"
+            for node in ast.parse(labels.read_text(encoding="utf-8")).body
+            if isinstance(node, (ast.Assign, ast.AnnAssign))
+            for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            if isinstance(target, ast.Name) and target.id == "RECORD_KINDS"]
+
+
+def _h05_record_kinds_reader_findings(root: Path) -> list[str]:
+    """The record-kind config file may be named only by its loader and the engine facade."""
+    allowed = {root / "record_kinds.py", root / "engine" / "meta" / "kinds.py"}
+    found = []
+    for path in _w2c_production_python(root):
+        if path in allowed:
+            continue
+        if "record_kinds.toml" in path.read_text(encoding="utf-8", errors="replace"):
+            found.append(f"{path.relative_to(root).as_posix()} names record_kinds.toml")
+    return found
+
+
+def _h05_record_kinds_import_findings(path: Path) -> list[str]:
+    """``record_kinds.py`` is standard-library only: no engine, memory, sqlite3 or yaml import."""
+    roots = _import_roots(ast.parse(path.read_text(encoding="utf-8")))
+    return [f"{path.name} imports {root}" for root in sorted(roots & set(_H05_FORBIDDEN_IMPORT_ROOTS))]
+
+
+def _h16_dock_literal_findings(root: Path) -> list[str]:
+    """No production Python names a NEXUS Dock family literally: the configured snapshot is the one source."""
+    found = []
+    for path in _w2c_production_python(root):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        literal = next((item for item in _H16_DOCK_LITERALS if item in text), None)
+        if literal is not None:
+            found.append(f"{path.relative_to(root).as_posix()} contains {literal!r}")
+    return found
+
+
+def _h16_legacy_dock_symbol_findings(root: Path) -> list[str]:
+    """``DOCK_TAGS``/``DOCK_FAMILIES``/``NOT_A_DOCK`` must not return as module-level bindings."""
+    found = []
+    for path in _w2c_production_python(root):
+        for name in sorted(_module_bindings(path) & set(_H16_LEGACY_DOCK_SYMBOLS)):
+            found.append(f"{path.relative_to(root).as_posix()} binds {name}")
+    return found
+
+
+def _h16_nexus_vocab_import_findings(path: Path) -> list[str]:
+    """``nexus_vocab.py`` is the Dock boundary alone: no engine, backup, archive or export sibling."""
+    roots = _import_roots(ast.parse(path.read_text(encoding="utf-8")))
+    banned = sorted(root for root in roots
+                    if root in ("engine", "backup") or root.startswith(("oc_archive", "oc_export")))
+    return [f"{path.name} imports {root}" for root in banned]
+
+
+def test_h05_no_duplicate_record_kinds_map(tmp_path):
+    """AT-12: one record-kind map, one TOML reader; a planted shadow dict, reader or import bites."""
+    scripts = tmp_path / "scripts"
+    (scripts / "memory").mkdir(parents=True)
+    (scripts / "record_kinds.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (scripts / "memory" / "labels.py").write_text("KINDS = ('a',)\n", encoding="utf-8")
+    assert _h05_record_kinds_shadow_findings(scripts) == []
+    assert _h05_record_kinds_reader_findings(scripts) == []
+    assert _h05_record_kinds_import_findings(scripts / "record_kinds.py") == []
+
+    (scripts / "memory" / "labels.py").write_text("RECORD_KINDS = {'socket': 'result'}\n", encoding="utf-8")
+    assert _h05_record_kinds_shadow_findings(scripts) == ["memory/labels.py:1 defines RECORD_KINDS"]
+
+    (scripts / "oc_planted.py").write_text("PATH = 'config/record_kinds.toml'\n", encoding="utf-8")
+    assert _h05_record_kinds_reader_findings(scripts) == ["oc_planted.py names record_kinds.toml"]
+
+    (scripts / "record_kinds.py").write_text("import yaml\n", encoding="utf-8")
+    assert _h05_record_kinds_import_findings(scripts / "record_kinds.py") == ["record_kinds.py imports yaml"]
+
+    # The repository: no shadow dict, no second reader, no forbidden import, and the S4 sweep words stay.
+    assert _h05_record_kinds_shadow_findings(SCRIPTS) == []
+    assert _h05_record_kinds_reader_findings(SCRIPTS) == []
+    assert _h05_record_kinds_import_findings(SCRIPTS / "record_kinds.py") == []
+    assert _module_bindings(SCRIPTS / "oc_freeze_sweep.py") >= {"RECORD_KINDS", "S4_KINDS"}
+
+
+def test_h16_single_nexus_dock_vocabulary_owner(tmp_path):
+    """AT-13: one Dock vocabulary; planted literals, legacy constants and forbidden imports all bite."""
+    scripts = tmp_path / "scripts"
+    pane = tmp_path / "transcription-pane"
+    (scripts / "engine" / "meta").mkdir(parents=True)
+    (pane / "tests").mkdir(parents=True)
+    (scripts / "nexus_vocab.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (scripts / "engine" / "meta" / "planted.py").write_text("NAME = 'plain'\n", encoding="utf-8")
+    (pane / "server.py").write_text("NAME = 'plain'\n", encoding="utf-8")
+    (pane / "tests" / "test_planted.py").write_text("TITLE = 'Dock #wfy-ns--local'\n", encoding="utf-8")
+    assert _h16_dock_literal_findings(scripts) == []
+    assert _h16_dock_literal_findings(pane) == []       # tests/ is not production
+    assert _h16_legacy_dock_symbol_findings(scripts) == []
+    assert _h16_legacy_dock_symbol_findings(pane) == []
+    assert _h16_nexus_vocab_import_findings(scripts / "nexus_vocab.py") == []
+
+    (scripts / "engine" / "meta" / "planted.py").write_text("DOCK_TAGS = ()\n", encoding="utf-8")
+    assert _h16_legacy_dock_symbol_findings(scripts) == ["engine/meta/planted.py binds DOCK_TAGS"]
+    assert _h16_dock_literal_findings(scripts) == []    # a binding alone is not a literal
+
+    (scripts / "engine" / "meta" / "planted.py").write_text("TITLE = 'Dock #mealplan-docks--fav'\n", encoding="utf-8")
+    assert _h16_dock_literal_findings(scripts) == ["engine/meta/planted.py contains '#mealplan-docks'"]
+
+    (pane / "server.py").write_text("TITLE = 'Dock wfy-ns--local'\n", encoding="utf-8")
+    assert _h16_dock_literal_findings(pane) == ["server.py contains 'wfy-ns'"]
+
+    (scripts / "nexus_vocab.py").write_text("import oc_export_git\n", encoding="utf-8")
+    assert _h16_nexus_vocab_import_findings(scripts / "nexus_vocab.py") == ["nexus_vocab.py imports oc_export_git"]
+
+    # The repository, both trees: no literal, no legacy binding, no forbidden import.
+    for root in (SCRIPTS, REPO / "transcription-pane"):
+        assert _h16_dock_literal_findings(root) == []
+        assert _h16_legacy_dock_symbol_findings(root) == []
+    assert _h16_nexus_vocab_import_findings(SCRIPTS / "nexus_vocab.py") == []
+
+
+def test_h05_h16_post_merge_export_layout_link_boundaries_and_guard7() -> None:
+    """AT-14: the layout really imports the catalog, the two markers are its projections, the sources stay peers,
+    and Guard 7's meta-table boundary is no worse than its recorded base debt."""
+    import oc_export_layout
+    import record_kinds
+
+    # (a) identity, not a value that happens to match.
+    assert oc_export_layout.record_kinds is record_kinds
+
+    # (b) the module-level assignments call the catalog's functions (AST, not the values they return).
+    body = ast.parse((SCRIPTS / "oc_export_layout.py").read_text(encoding="utf-8")).body
+    assignments: dict[str, ast.expr] = {}
+    for node in body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            assignments[node.target.id] = node.value
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assignments[target.id] = node.value
+
+    def calls_record_kinds(value: ast.AST, attribute: str) -> bool:
+        while isinstance(value, ast.Subscript):
+            value = value.value
+        return (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                and value.func.attr == attribute and isinstance(value.func.value, ast.Name)
+                and value.func.value.id == "record_kinds")
+
+    assert calls_record_kinds(assignments["ROOT_TAG"], "program_root_tag")
+    assert calls_record_kinds(assignments["CARD_TAG"], "tags_for")
+    assert any(isinstance(node, ast.Constant) and node.value == "card" for node in ast.walk(assignments["CARD_TAG"]))
+
+    # (c) the values agree.
+    assert oc_export_layout.ROOT_TAG == record_kinds.program_root_tag()
+    assert oc_export_layout.CARD_TAG == record_kinds.tags_for("card")[0]
+
+    # Boundary isolation: the two sources never import each other or the layout that consumes them.
+    for path in (SCRIPTS / "record_kinds.py", SCRIPTS / "nexus_vocab.py"):
+        assert "oc_export_layout" not in _import_roots(ast.parse(path.read_text(encoding="utf-8")))
+    assert "nexus_vocab" not in _import_roots(ast.parse((SCRIPTS / "record_kinds.py").read_text(encoding="utf-8")))
+    assert "record_kinds" not in _import_roots(ast.parse((SCRIPTS / "nexus_vocab.py").read_text(encoding="utf-8")))
+    assert _h05_record_kinds_import_findings(SCRIPTS / "record_kinds.py") == []
+    assert _h16_nexus_vocab_import_findings(SCRIPTS / "nexus_vocab.py") == []
+
+    # Guard 7 preservation: no finding beyond the recorded base-pin debt.
+    _w2c_assert_no_new_findings(meta_tables_outside(REPO, ENGINE, besides=(Path(__file__).resolve(),)),
+                                W2C_BASE_PIN_KNOWN_RED["meta_tables"], "meta-table")

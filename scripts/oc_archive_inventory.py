@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 import re
 import unicodedata
 
+import nexus_vocab
 from oc_view import extract_yaml_block
 
 
@@ -21,7 +22,6 @@ TAGS_RE = re.compile(r"(?:^|\s)(#[\w-]+)(?=\s|$)")
 HANDLE_RE = re.compile(r"\[ap:[a-z0-9]+\]|\[[a-z0-9]{3,}\]|ap:[a-z0-9]{3,}|(?<![\w-])[a-f0-9]{8,}(?:-[a-f0-9]+)*(?![\w-])", re.I)
 TARGET_FIELDS = {"socket", "target", "targets", "target_handle", "target_handles", "region", "regions",
                  "write_region", "write_regions", "declared_write_region", "declared_write_regions"}
-DOCK_TAGS = ("#wfy-ns", "#mealplan-docks")
 WORKING = "📁 Working notes"
 CONDUCTOR_HISTORY = "📁 Conductor history"
 
@@ -232,19 +232,33 @@ def unix_time(value):
     return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).timestamp()
 
 
-def inventory_row(record, order=0, dock_tags=()):
-    """Normalize a cache record or existing row without inventing unread notes."""
+def _dock_vocabulary(dock_tags):
+    """ONE DockVocabulary for a whole walk: a snapshot passes through, ``None`` is the configured
+    file, an explicit base sequence is the ``--dock-tags`` override, and ``()`` matches no base."""
+    if isinstance(dock_tags, nexus_vocab.DockVocabulary):
+        return dock_tags
+    if dock_tags is None:
+        return nexus_vocab.load_dock_vocabulary()
+    return nexus_vocab.vocabulary_from_bases(dock_tags)
+
+
+def inventory_row(record, order=0, dock_tags=(), *, vocab=None):
+    """Normalize a cache record or existing row without inventing unread notes.
+
+    Dock identity is one configured snapshot (``vocab`` when given, else ``dock_tags``): ``()`` keeps
+    empty-base semantics, ``None`` loads ``config/nexus_vocab.toml`` and a base sequence is the
+    explicit ``--dock-tags`` override. The row's tags are the shared trailing-tag reader's, so the
+    column and ``is_dock`` can never disagree.
+    """
     name = record.get("name") or ""
     ap = leading_ap(name)
-    trailing = re.search(r"(?:\s+#[\w-]+)+\s*$", name)
-    tags = trailing.group().split() if trailing else []
+    tags = [f"#{tag}" for tag in nexus_vocab.trailing_tags(name)]
     # Full source names own identity/tags; separate columns remain compatible
     # with callers of the original row interface.
     ap_id = f"[ap:{ap[1].upper()}]" if ap else record.get("ap_id")
     if not tags:
         tags = record.get("tags") or []
-    bases = {str(t).lstrip("#") for t in dock_tags}
-    is_dock = any(t.lstrip("#") in bases or any(t.lstrip("#") == f"{b}--{p}" for b in bases for p in ("local", "fav")) for t in tags)
+    is_dock = nexus_vocab.is_dock_tags(tags, vocab if vocab is not None else _dock_vocabulary(dock_tags))
     note = record.get("note")
     if note is not None and not isinstance(note, str):
         raise ValueError(f"inventory note is not a string: {record.get('id') or record.get('uuid')}")
@@ -264,16 +278,18 @@ def inventory_row(record, order=0, dock_tags=()):
 #   id=oc-archive-cut@inventory_from_scry,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Validates an uncapped complete scry body then projects raw root and ordered descendants through the shared row interface; an explicit null note is empty in both transports while missing or invalid notes truncation duplicate IDs and count mismatches remain errors without using preview text.,
+#   comment=Validates an uncapped complete scry body then projects raw root and ordered descendants through the shared row interface; an explicit null note is empty in both transports while missing or invalid notes truncation duplicate IDs and count mismatches remain errors without using preview text. Dock identity comes from ONE configured vocabulary snapshot, never a NEXUS call per node.,
 # ]
-def inventory_from_scry(reply, dock_tags=DOCK_TAGS, terrain=None):
+def inventory_from_scry(reply, dock_tags=None, terrain=None):
     """Pure tab-free scry adapter; incomplete records never reach the planner.
 
     Root timestamps/completion/priority remain None; descendant fields are
     retained and sibling order comes from children, never preview_tree.
     Both transports carry `note: null` for a node created without a note:
     that is empty, not unread. Missing note fields remain incomplete evidence.
+    ``dock_tags=None`` uses the configured snapshot; one vocabulary serves every row.
     """
+    vocabulary = _dock_vocabulary(dock_tags)
     original_ids = None
     if isinstance(reply,dict) and reply.get("mode") == "file":
         if not isinstance(terrain,dict):
@@ -320,7 +336,7 @@ def inventory_from_scry(reply, dock_tags=DOCK_TAGS, terrain=None):
                            "completed":None,"priority":None})
         records.append(record)
         if isinstance(record.get("note"), str):
-            rows.append({**inventory_row(record,len(rows),dock_tags),"sibling_order":sibling,"in_program":True})
+            rows.append({**inventory_row(record,len(rows),vocab=vocabulary),"sibling_order":sibling,"in_program":True})
         stack.extend((child,child.get("children") if isinstance(child,dict) else None,identifier,n,False)
                      for n,child in reversed(list(enumerate(children))))
     for field in ("node_count","total_nodes","total_node_count"):
@@ -371,10 +387,11 @@ def parent_cycles(records):
 #   id=oc-archive-cut@inventory_from_snapshot,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Projects complete ordered program rows from an offline snapshot (the cut's offline inventory: ids, parents, names, notes, bytes, times; no ConductorState is read); preserves completed and decorated leading-AP identities and reports parent cycles.,
+#   comment=Projects complete ordered program rows from an offline snapshot (the cut's offline inventory: ids, parents, names, notes, bytes, times; no ConductorState is read); preserves completed and decorated leading-AP identities and reports parent cycles. Dock identity comes from ONE configured vocabulary snapshot, never a NEXUS call per node.,
 # ]
-def inventory_from_snapshot(snapshot, program, dock_tags):
-    """Pure snapshot adapter retaining completed rows."""
+def inventory_from_snapshot(snapshot, program, dock_tags=None):
+    """Pure snapshot adapter retaining completed rows; one vocabulary serves every row."""
+    vocabulary = _dock_vocabulary(dock_tags)
     records = snapshot["nodes_export"]["nodes"]
     index = {r["id"]: r for r in records}
     if len(index) != len(records):
@@ -391,10 +408,10 @@ def inventory_from_snapshot(snapshot, program, dock_tags):
         siblings.sort(key=lambda r: r.get("priority") if r.get("priority") is not None else 0)
     edges = {p: [r["id"] for r in rs] for p, rs in children.items()}
     selected = list(subtree_ids(root_record["id"], edges))
-    rows = [inventory_row(index[i], n, dock_tags) for n, i in enumerate(selected)]
+    rows = [inventory_row(index[i], n, vocab=vocabulary) for n, i in enumerate(selected)]
     for row in rows:
         row["in_program"] = True
     cycles = parent_cycles(records)
-    return {"root": rows[0], "parent": inventory_row(index[root_record["parent_id"]], dock_tags=dock_tags) if root_record.get("parent_id") in index else None,
+    return {"root": rows[0], "parent": inventory_row(index[root_record["parent_id"]], vocab=vocabulary) if root_record.get("parent_id") in index else None,
             "rows": rows, "warnings": ["parent_pointer_cycle: " + " -> ".join(c) for c in cycles],
             "snapshot_timestamp": snapshot.get("snapshot_timestamp")}
