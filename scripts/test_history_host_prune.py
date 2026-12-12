@@ -94,6 +94,22 @@ def test_archive_skips_forgotten_neon_tombstone_without_failing(tmp_path):
         neon.close()
 
 
+def test_archive_handles_concurrent_neon_forget_mid_capture(tmp_path):
+    """If Host.forget_neon lands between antigravity_list() and antigravity_reduce(), treat as source_gone."""
+    neon = NeonHostFixture(tmp_path, closed=True)
+    con, settings, sources, _pins, _wf = archive_neon(tmp_path, neon, sealed=False)
+    try:
+        # Card in antigravity_list() is NOT yet forgotten, but host refuses reduce because forget raced ahead.
+        sources.antigravity_reduce = lambda rec: (_ for _ in ()).throw(
+            RuntimeError(f'Claude host antigravity: ValueError: {neon.eid} was forgotten: rows deleted'))
+        rep = h.archive(con, h.Selection(), sources=sources, telemetry=FakeTelemetry(), settings=settings)
+        assert rep['failed'] == 0 and not rep['failures']
+        assert ('antigravity:' + neon.eid) in rep.get('source_gone', [])
+    finally:
+        con.close()
+        neon.close()
+
+
 def test_verified_require_export_false_validates_compact_history_without_monthly_image(tmp_path):
     neon = NeonHostFixture(tmp_path, closed=True)
     con, settings, sources = _archive_neon_compact_only(tmp_path, neon)

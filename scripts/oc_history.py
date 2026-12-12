@@ -1772,6 +1772,11 @@ def archive(con, selection, *, sources=None, telemetry=None, settings=None):
                 row['chosen_name'] = names.get(row['native_uuid']) or row.get('chosen_name')
                 save(row, reduced)
             except Exception as error:
+                if key in old and (getattr(error, 'code', None) == 'event_not_retained'
+                                   or 'was forgotten:' in str(error)):
+                    report['unchanged'] += 1
+                    report.setdefault('source_gone', []).append(key)
+                    continue
                 failed(key, error)
         if wanted:
             found = (set(transcripts) | {'opencode:' + sid for sid in by_id} |
