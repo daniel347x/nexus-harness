@@ -272,6 +272,28 @@ def test_owner_probe_reads_room_and_never_calls_an_unreadable_session_gone(monke
         assert unknown["reach"] == "unknown" and "reach unknown" in alerts.owner_short(unknown)
 
 
+def test_a_force_closed_session_assessed_from_its_real_card_refuses_never_reads_gone(monkeypatch):
+    """session_card.assess always ends a force-closed session, so its refusal must be judged before that ending."""
+    from fixtures.w1_fixtures import make_card1
+    import session_card
+    sid = "cc-11111111-1111-4111-8111-111111111111"
+    card = make_card1(sid, operator_force_closed={"at": 1000.0, "decider": {"kind": "dan"}})
+    assessment = session_card.assess(card, context={"coverage_state": "ok"}, now=1000.0)
+    assert assessment["lifecycle"]["state"] == "ended"
+    assert assessment["work"]["can_receive_now"]["code"] == "operator_force_closed"
+    assert assessment["work"]["can_receive_now"]["status"] == "refused"
+    room = install(monkeypatch, FakeRoom(
+        holder=envelope(data={"status": "live", "session": sid, "number": 3, "backend": "claude"}),
+        session=envelope(data={"id": sid, "backend": "claude", "phase": assessment["work"]["phase"],
+                               "state": assessment["lifecycle"]["state"],
+                               "socket_occupied": assessment["lifecycle"]["socket_occupied"],
+                               "assessment": assessment},
+                         coverage={"store": "ok", "claude": "ok"})))
+    probe = alerts.owner_probe("[ap:OWNER1]", room=room)
+    assert probe["reach"] == "refuse"
+    assert "NOT REACHABLE" in alerts.owner_short(probe)
+
+
 def test_repair_text_is_a_ready_to_send_instruction_for_the_owning_conductor():
     parse_msg = ("quick program records do not parse (root note policy/quick_state: expected <block end>, but found "
                  "'<scalar>' at note line 71 (x…))")

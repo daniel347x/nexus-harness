@@ -412,18 +412,20 @@ Sources: `scripts/engine/keeper.py:Keeper.run_pass,run,_housekeeping`;
 At source `d3f1e2d3`, each default-reading Meta instance owns one parsed-snapshot
 cache shared by its birth and hourly paths. The companion only reads the daemon's
 manifest-selected nodes-export file; it checks the current selection and file witness
-on every default read, reusing unchanged nodes instead of parsing again. This describes
-published source, not activation or the code loaded by a resident keeper. A first or
-changed snapshot still requires a whole parse (about 275 MiB and 84,000 nodes at 12-08).
+on every default read, reusing unchanged nodes instead of parsing again, and decodes the
+envelope only through `scripts/nexus_adapter.py` (strict manifest v1 + snapshot v1, never
+a private fallback). This describes published source, not activation or the code loaded
+by a resident keeper. A first or changed snapshot still requires a whole parse (about
+275 MiB and 84,000 nodes at 12-08).
 
 ```mermaid
 flowchart TD
   DAEMON["Workflowy MCP daemon: coalesced async nodes-export refresh"] --> SNAP["runtime nodes_export_cache/*_nodes_export_snapshot.json<br/>named by the newest cartographer_jobs/.coherence/*/manifest.json"]
   PASS["Keeper.run_pass (nominal 5 s)"] --> STEP["Meta.step part B: journal feed"]
-  STEP -->|"births, default reader"| READ["records.read_snapshot(_cache=Meta._snapshot_cache)<br/>one entry per Meta; current path/device/inode/size/mtime/ctime witness"]
+  STEP -->|"births, default reader"| READ["records.read_snapshot(_cache=Meta._snapshot_cache)<br/>nexus_adapter.read_manifest_snapshot(cache=...): one entry per Meta;<br/>strict manifest v1 + snapshot v1 + epoch match; current path/device/inode/size/mtime/ctime witness"]
   SNAP -.->|"current selected path and file metadata"| READ
   READ -->|"unchanged witness: reuse cached nodes"| NODES["(path, nodes) returned to caller"]
-  READ -->|"miss: release prior entry"| PARSE["_read_export: one JSON parse<br/>retain only if the post-read witness still matches"]
+  READ -->|"miss: release prior entry"| PARSE["nexus_adapter.parse_snapshot_v1: one JSON parse<br/>retain only if the post-read witness still matches"]
   PARSE --> NODES
   NODES -->|"births"| BROWS["records.birth_rows(journal items, nodes): program hints from ancestors"]
   PASS --> HK["Keeper._housekeeping: one retention step or hourly piece per pass, round-robin"]
@@ -436,12 +438,15 @@ flowchart TD
   REC -->|"exhausted"| DONE["cycle cleared; next_at = now + 3600 s"]
 ```
 
-- **Default cache:** `_snapshot_identity` checks the absolute selected path, device,
+- **Default cache:** `nexus_adapter.snapshot_identity` checks the absolute selected path, device,
   inode, size and nanosecond mtime and ctime. A hit reuses the parsed nodes; a miss
   releases the prior entry before parsing. A changed or unreadable post-read witness
   leaves the successful observation usable but uncached. No content hash or source
   write is added; an unreadable current snapshot retains the callers' existing fallback
-  and error behavior rather than serving old cached nodes.
+  and error behavior rather than serving old cached nodes. Every envelope is decoded by
+  `nexus_adapter` alone (`read_manifest_snapshot`, `parse_snapshot_v1`, or
+  `parse_archive_export` for a verified `{archive, nodes}` file); the retired
+  `_read_export`/`_nodes_snapshot`/`_parse_nexus_snapshot_v1` decoders no longer exist.
 - **Hourly cycle** (`meta:kinds`, P3 E3.2): the starting pass observes the snapshot
   through that cache and walks it for classification and the compact carrier map.
   Writes remain stepped at 500 rows a pass. The cycle retains its compact map and
@@ -450,17 +455,21 @@ flowchart TD
 - **Births pass** (`Meta.step`): any journal batch carrying births obtains nodes through
   the same cache for `birth_rows`' ancestor hints. It can run on any keeper pass,
   without another JSON parse while the selected file witness is unchanged.
-- **Uncached readers:** direct `read_snapshot()` or `read_snapshot(path)` calls still
-  parse afresh. An injected `self.snapshot` callable bypasses the default cache and
-  is invoked without arguments on each birth pass or hourly-cycle start.
-  Other parsers outside the keeper include `oc.sh meta backfill-kinds` and
-  `oc.sh meta kindless` (through `read_snapshot`), `backup.engine.pack_nodes_group` (hourly
-  backup group G), `oc_archive.measure_cache` (nightly size check and `oc_map_refresh`).
+- **Uncached readers:** an explicit `read_snapshot(path)` clears the cache entry and
+  parses afresh, still through `nexus_adapter`. An injected `self.snapshot` callable
+  bypasses the default cache and is invoked without arguments on each birth pass or
+  hourly-cycle start. Other readers outside the keeper also go through the one adapter:
+  `oc.sh meta backfill-kinds` and `oc.sh meta kindless` (through `read_snapshot`),
+  `backup.engine.pack_nodes_group` (hourly backup group G, via
+  `nexus_adapter.read_manifest_snapshot`), `oc_archive.measure_cache` (nightly size
+  check and `oc_map_refresh`), and the archiving/sealed/carry-forward export readers via
+  `nexus_adapter.read_archive_export`.
 
 Sources: `scripts/engine/keeper.py:Keeper.run_pass,_build_housekeeping_slots,_housekeeping,_PieceSlot.run`;
 `scripts/engine/meta/__init__.py:Meta.__init__,step,housekeeping_kinds_step`;
-`scripts/engine/meta/records.py:_snapshot_identity,_read_export,read_snapshot,birth_rows,carrier_map,backfill_kinds,put_kinds_step,reconcile_carriers_step`;
-`scripts/backup/engine.py:_nodes_snapshot,pack_nodes_group`; `scripts/oc_archive.py:runtime_path,measure_cache`.
+`scripts/engine/meta/records.py:read_snapshot,birth_rows,carrier_map,backfill_kinds,put_kinds_step,reconcile_carriers_step`;
+`scripts/nexus_adapter.py:read_manifest_snapshot,snapshot_identity,parse_snapshot_v1,parse_archive_export`;
+`scripts/backup/engine.py:pack_nodes_group`; `scripts/oc_archive.py:runtime_path,measure_cache`.
 
 ## Record kind birth is not Result landing
 

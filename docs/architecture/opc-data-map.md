@@ -287,7 +287,7 @@ flowchart TD
         VIEW["oc_view_now.window_inventory / program_sessions ·<br/>oc_running.collect_running (Room + exact-ID native joins)"]
         PEEK["oc_peek / oc_search (Room membership + oc_claude_view.conversation)"]
         PANE["Manager App via pane_room.py (Room / Store.reader + drain_programs):<br/>ClaudeList, OpenCodePrograms (Conductor slots + C6 observation),<br/>sessions.js + running-strip.js (desktop & /m), SnapshotBuilder,<br/>view_writer, ClaudeGlance & /api/claude/turns (zero meta_* SQL)"]
-        FRZ["oc_freeze.live_sessions · oc_seal.quiescence<br/>(Room + native durability/in-flight diagnostics)"]
+        FRZ["oc_freeze.live_sessions · oc_seal.quiescence<br/>(Room + assessment; zero private 3-runtime calls)"]
         FORK["oc_seat.conductor_of / start_conductor_fork ·<br/>oc_manager_fork.start_conductor · seat_turn.read_state · oc_standing.read_session"]
         SNAP["oc_sessions.programs_from_meta · oc_telemetry · oc_doorbells · oc_optimizer"]
         LPRE["oc_launch / oc_preflight (Room.active_conductor_blocker + Room.policy; zero private native busy/occupancy probes)"]
@@ -391,7 +391,6 @@ atomically.
 | Sessions | `~/.local/share/opencode/{shell,tool-output,snapshot,log}/` | shell outputs / retained tool outputs / snapshots / service log | truth (native) | OpenCode service; `plugins/tool-output-stub.ts` |
 | Source | `/var/lib/opencode-companion/runtime/` (commit trees, `blobs/`, `.published-source.json`) | one published commit of a repository | derived from published Git | `published_source.SourceStore.materialize`; read by launchers and resident services |
 | Accounts | `~/.config/opencode-companion/{claude-accounts,chatgpt-accounts,subscriptions}.json`, `state/claude-account.json` | account identities, credential references, the selected Claude account | truth | account commands |
-| Manager | `<repo>/scripts/.oc_config.json` | the acting Manager session pointer | truth, kept in step with the newest Manager-Session Dock | `oc_common.save_config`, `verify_manager_session` |
 | Programs | `nexus-data/.git/nexus-export/{state.json,render/}` and `.git/nexus-export-locks/{run,writer}.lock` | the exporter's journal cursor and watched units / shared writer lock / render staging | truth (local, not in Git history) | `oc_export.Exporter`, `oc_export_git.Repo`, `oc_export_relocate` |
 | Operations | `~/.local/state/opencode-companion/upgrade-watch/` | latest upgrade check, history, per-version reports | truth (operational) | `oc_upgrade_watch.check` (weekly timer) |
 | Backups | `~/.local/state/opencode-companion/backup/decisions/` (`active/`, `consumed/`, `receipts/`, `shrink-credits.json`) and `E:\WSL-Backup\receipts\{health,alarms,deletes}` | one backup delete/ignore/allowlist decision, shrink credit, health verdict, or domain alarm | truth (90-day retention on consumed/applied) | `backup.decisions`, `backup.engine`, `backup.health`, `backup.vault` |
@@ -406,6 +405,17 @@ atomically.
 
 Both vocabularies are distinct from W7's `scripts/nexus_adapter.py`, which decodes snapshot and export JSON; neither
 row routes through it.
+
+**Two external adapter boundaries (`W7-Backup-Archive`).** `scripts/nexus_adapter.py` (pure
+stdlib) is the ONE decoder of the daemon's coherence manifest, `nodes_export` snapshots and
+verified archive exports: `read_manifest_snapshot`, `snapshot_identity`, `parse_snapshot_v1`,
+`parse_archive_export`/`read_archive_export`, and the isolated historical
+`parse_inventory_snapshot`; no other script keeps a `nodes_export` decoder. `scripts/adapters/os_probes.py`
+(pure stdlib) is the ONE `/proc/<pid>/fd`, Chromium `SingletonLock`, `/proc/locks` and process
+RSS sampler used by `delete_guard`/`backup.decisions`, `backup.vault` and `oc_census`
+(`pid_is_alive` delegates strictly to `proc_witness.proc_witness`). Neither adapter imports
+`engine.*`, `Room` or `Mail`, so WSL backup capture/restore and the delete guards stay usable
+with `oc-engine.service` stopped; they read raw files and the OS, never the rows above.
 
 ## 5. What the slices select
 
@@ -430,8 +440,9 @@ row routes through it.
   `oc_room.main`, and the W2-B entry points: `engine.desk.mirror_mail`, `batch._settle`/`batch.on_mail_returned`,
   `queue.RETAIN_UNTIL_CLEARED`, `oc_inbox_agent.{seats,dismiss,requeue}`, `oc_steer.{run,run_manager}`,
   `oc_ask.ask`, `Switchboard._wake`, `Watches.step`, `ProgramCards.scheduled_wait`, `oc_strands.sweep`,
-  `Allocator.set_policy_and_notify`, `oc_optimizer.ring_conductor`, `oc_archive_schedule.deliver_notice` and
-  `ConductorNotices`.
+  `Allocator.set_policy_and_notify`, `oc_optimizer.ring_conductor`, and both notice producers
+  (`oc_archive_schedule.deliver_notice` and `oc_wfsize.deliver_notice`, each via the shared
+  `commit_notice_to_mail` → `Mail.send`), plus `ConductorNotices`.
 - **H19 single-source codecs and structured codes:** `anchor_ids.parse_handle` and `ap_core`,
   `session_ids.parse_session_id` and `prefix_claude_host_uuid`, `manager_session_ids.parse_manager_session`,
   `memory/ids.parse_id`, `format_id` and `format_run_id`, `engine.seats.address.parse_address` and

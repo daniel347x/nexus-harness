@@ -130,11 +130,14 @@ async def tree_bytes(wf, handle):
 def _reach_sentence(send, lifecycle, row, why=""):
     """The eight reach states in their one precedence order; unknown is never reported as gone."""
     code = send.get("code")
+    status = str(send.get("status") or "")
+    if (code in ("operator_force_closed", "closing", "account_unknown")
+            or (send.get("ok") is False and (status == "refused" or status.startswith("refused:"))
+                and code not in ("not_ready", "forgotten", "unknown"))):
+        return "refuse", why or (send.get("message") or "its session refuses a send")
     if (lifecycle.get("state") == "ended" or row.get("phase") == "gone" or code == "forgotten"):
         return "gone", why or "its session ended"
-    if (code in ("operator_force_closed", "closing", "account_unknown") or row.get("phase") == "attention"
-            or (send.get("ok") is False and str(send.get("status") or "").startswith("refused:")
-                and code not in ("not_ready", "forgotten", "unknown"))):
+    if row.get("phase") == "attention":
         return "refuse", why or (send.get("message") or "its session refuses a send")
     if send.get("ok") is True and send.get("resume") is True:
         return "resume", why or "its process ended: a steer resumes it first"
