@@ -404,32 +404,37 @@ def test_new_backup_config_lines_are_the_locked_section_5_11_ones(census):
     assert decisions["owner"] == "[ap:64F35O]"
 
 
-def test_backup_config_falls_back_to_the_published_file_when_the_shim_has_no_loader(census, monkeypatch):
+def test_backup_config_uses_the_catalog_loader_directly(census, monkeypatch):
     import sys
     import types
+    from backup import catalog
     shim = types.ModuleType("oc_backup")
     monkeypatch.setitem(sys.modules, "oc_backup", shim)
     config = census._backup_config()
-    assert config and config["local_root"]
-    assert config["local_root"] == json.loads((ROOT / "config/backup.json").read_text())["local_root"]
+    assert config and str(config.local_root) == json.loads((ROOT / "config/backup.json").read_text())["local_root"]
+    sentinel = object()
+    calls = []
+    monkeypatch.setattr(catalog, "load_catalog", lambda *a, **k: calls.append(True) or sentinel)
+    assert census._backup_config() is sentinel and calls == [True]
 
 
-def test_backup_success_reads_health_json_tiers_before_snapshot_receipts(census, tmp_path):
+def test_backup_success_reads_strict_health_v2_tiers_without_legacy_fallback(census, tmp_path):
     root = tmp_path / "WSL-Backup"
     receipts = root / "receipts"
     receipts.mkdir(parents=True)
-    (receipts / "health.json").write_text(json.dumps({"tiers": {
-        "15m": {"last_good_at": "2027-01-15T07:45:00Z", "last_outcome": "ok"},
-        "1h": {"last_good_at": "2027-01-15T07:05:00Z", "last_outcome": "degraded"},
-        "6h": {"last_good_at": "2027-01-14T20:20:00Z", "last_outcome": "red"},
-        "library": {"last_good_at": "2027-01-14T09:40:00Z", "last_outcome": "ok"},
-    }}))
+    (receipts / "health.json").write_text(json.dumps({
+        "schema": "backup-health/2", "schema_version": 2, "tiers": {
+            "15m": {"last_good_at": "2027-01-15T07:45:00Z", "last_outcome": "ok"},
+            "1h": {"last_good_at": "2027-01-15T07:05:00Z", "last_outcome": "degraded"},
+            "6h": {"last_good_at": "2027-01-14T20:20:00Z", "last_outcome": "red"},
+            "library": {"last_good_at": "2027-01-14T09:40:00Z", "last_outcome": "ok"},
+        }}))
     assert census._backup_success({"local_root": str(root)}) == {
         "15m": census.epoch("2027-01-15T07:45:00Z"),
         "1h": census.epoch("2027-01-15T07:05:00Z"),
         "library": census.epoch("2027-01-14T09:40:00Z"),
     }
-    # An absent health.json falls back to the older snapshot receipts and library-*.json files.
+    # An absent health.json has no legacy snapshot-receipt or library-*.json fallback.
     (receipts / "health.json").unlink()
     snap = root / "snapshots" / "20270114T2000Z-6h-usage"
     snap.mkdir(parents=True)
@@ -437,9 +442,7 @@ def test_backup_success_reads_health_json_tiers_before_snapshot_receipts(census,
         {"started_at": "2027-01-14T20:00:00Z", "groups": {"E": {"status": "ok"}}}))
     (receipts / "library-20270114.json").write_text(json.dumps(
         {"outcome": "ok", "started_at": "2027-01-14T09:30:00Z"}))
-    fallback = census._backup_success({"local_root": str(root)})
-    assert fallback["6h"] == census.epoch("2027-01-14T20:00:00Z")
-    assert fallback["library"] == census.epoch("2027-01-14T09:30:00Z")
+    assert census._backup_success({"local_root": str(root)}) == {}
 
 
 def test_backup_library_unit_is_discovered_and_judged_without_a_duration_line(census, monkeypatch, tmp_path):
@@ -563,7 +566,7 @@ def test_table_failure_also_removes_its_copy(census, tmp_path):
 def test_locked_table_has_every_explicit_line_and_the_right_lines():
     config = json.loads((ROOT / "config/census.json").read_text())
     lines = {r["id"]: r for r in config["lines"]}
-    assert len(config["roots"]) == 10 and config["revision"] == "P4-2.9-s11"
+    assert len(config["roots"]) == 10 and config["revision"] == "P4-2.10-w7"
     assert "~/oc-worktrees" in config["roots"]
     assert "/var/lib/opencode-companion/runtime" in config["roots"]
     expected = {"store:host", "store:host-wal", "store:host:neon", "store:rows", "store:rows-wal",
