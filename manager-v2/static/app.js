@@ -605,7 +605,7 @@
         callbacks: {
           onJumpTurn: ({ sessionId, subject, seq }) => {
             if (sessionId) chooseSession(sessionId, false);
-            if (convCtrl) convCtrl.jumpToTurn(sessionId || state.selectedId, subject || null, typeof seq === 'number' ? seq : null);
+            if (convCtrl) convCtrl.jumpToTurn({ sessionId: sessionId || state.selectedId, subject: subject || null, seq: typeof seq === 'number' ? seq : null });
           },
           onJumpLatest: () => {
             if (convCtrl) convCtrl.jumpLatest();

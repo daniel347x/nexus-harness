@@ -138,6 +138,7 @@
       busy: false,
       data: null,
       revSig: null,
+      renderDeferred: false,
       destroyed: false,
       undoTimer: null,
     };
@@ -380,7 +381,7 @@
         if (!state.tagSel.delete(notTok)) state.tagSel.add(notTok);
         clearDimmedUnstarred();
         saveTagSel();
-        render();
+        render({ forceDom: true });
       };
       btn.addEventListener('click', e => {
         if (swallow) {
@@ -397,7 +398,7 @@
         }
         clearDimmedUnstarred();
         saveTagSel();
-        render();
+        render({ forceDom: true });
       });
       if (!id || id === UNTAGGED_KEY) return;
       btn.addEventListener('contextmenu', e => {
@@ -474,89 +475,55 @@
       tagsBar.replaceChildren(frag);
     }
 
-    function openInlineNoteEditor(card, item) {
-      const existing = card.querySelector('.v2-round-note-editor');
-      if (existing) { existing.remove(); return; }
-      const ed = doc.createElement('div');
-      ed.className = 'v2-round-note-editor';
-      const ta = doc.createElement('textarea');
-      ta.value = item.note || '';
-      ta.placeholder = 'Add a Markdown note on this turn…';
-      const acts = doc.createElement('div');
-      acts.className = 'v2-round-note-editor-actions';
-      const opId = (globalThis.crypto?.randomUUID?.() || (`v2rnote-${Date.now()}-${Math.random().toString(36).slice(2)}`));
-
-      const saveBtn = doc.createElement('button');
-      saveBtn.type = 'button';
-      saveBtn.className = 'v2-mini v2-mark-all-btn';
-      saveBtn.textContent = 'Save note';
-      saveBtn.onclick = async e => {
-        e.stopPropagation();
-        saveBtn.disabled = true;
-        try {
-          await marksClient.postMark({
-            subject: item.subject,
-            kind: 'note',
-            action: ta.value.trim() ? 'set' : 'clear',
-            value: ta.value,
-            base: item.note || null,
-            operation_id: opId,
-            ...(typeof item.note_version === 'number' ? { expected_version: item.note_version } : {}),
-          });
-          ed.remove();
-        } catch (err) {
-          saveBtn.disabled = false;
-          setBanner('Note save failed: ' + err.message);
-        }
-      };
-
-      const cancelBtn = doc.createElement('button');
-      cancelBtn.type = 'button';
-      cancelBtn.className = 'v2-mini';
-      cancelBtn.textContent = 'Cancel';
-      cancelBtn.onclick = e => { e.stopPropagation(); ed.remove(); };
-
-      acts.append(saveBtn);
-      if (item.note && item.note.trim()) {
-        const delBtn = doc.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'v2-mini';
-        delBtn.textContent = 'Delete note';
-        delBtn.onclick = async e => {
-          e.stopPropagation();
-          delBtn.disabled = true;
-          try {
-            await marksClient.postMark({
-              subject: item.subject,
-              kind: 'note',
-              action: 'clear',
-              operation_id: opId,
-              ...(typeof item.note_version === 'number' ? { expected_version: item.note_version } : {}),
-            });
-            ed.remove();
-          } catch (err) {
-            delBtn.disabled = false;
-            setBanner('Note delete failed: ' + err.message);
-          }
-        };
-        acts.append(delBtn);
+    function hasActiveSelectionInList() {
+      if (!doc || typeof doc.getSelection !== 'function') return false;
+      const sel = doc.getSelection();
+      if (!sel || sel.isCollapsed) return false;
+      try {
+        return (sel.anchorNode && listEl.contains(sel.anchorNode)) || (sel.focusNode && listEl.contains(sel.focusNode));
+      } catch (_) {
+        return false;
       }
-      acts.append(cancelBtn);
-      ed.append(ta, acts);
-      ed.onclick = e => e.stopPropagation();
-      card.append(ed);
-      ta.focus();
+    }
+
+    function hasOpenInlineEditorInList() {
+      return !!listEl.querySelector?.('.v2-round-note-editor');
+    }
+
+    function liveTagsForSubject(subject, sessionId) {
+      if (!subject) return [];
+      const liveItem = (state.data && Array.isArray(state.data.items))
+        ? state.data.items.find(x => x && x.subject === subject)
+        : null;
+      if (liveItem && Array.isArray(liveItem.tags)) return liveItem.tags;
+      const tm = sessionId ? marksClient.getTurnMarks(sessionId)?.[subject] : null;
+      return (tm && Array.isArray(tm.tags)) ? tm.tags : [];
+    }
+
+    function openInlineNoteEditor(card, item) {
+      M.openInlineNoteEditor({
+        doc,
+        containerEl: card,
+        marksClient,
+        subject: item.subject,
+        existingNote: item.note || '',
+        onError: (err, label) => setBanner(`Note ${label === 'delete' ? 'delete' : 'save'} failed: ${err.message}`),
+        onNotice: msg => setBanner(msg),
+        onClose: () => {
+          if (state.renderDeferred) render();
+        },
+      });
     }
 
     async function toggleDecisionDisclosure(subject, rulingId) {
       const key = `${subject || ''}:${rulingId}`;
       if (state.expandedDecisions.has(key)) {
         state.expandedDecisions.delete(key);
-        render();
+        render({ forceDom: true });
         return;
       }
       state.expandedDecisions.set(key, { loading: true, data: null, error: null });
-      render();
+      render({ forceDom: true });
       try {
         const data = await marksClient.fetchDecision(rulingId);
         if (!state.expandedDecisions.has(key)) return;
@@ -564,11 +531,11 @@
         if (typeof callbacks.onOpenDecision === 'function') {
           callbacks.onOpenDecision(rulingId, data);
         }
-        render();
+        render({ forceDom: true });
       } catch (err) {
         if (!state.expandedDecisions.has(key)) return;
         state.expandedDecisions.set(key, { loading: false, data: null, error: err?.message || String(err) });
-        render();
+        render({ forceDom: true });
       }
     }
 
@@ -577,11 +544,11 @@
       if (!subj || !subj.startsWith('turn:')) return;
       if (state.expandedBodies.has(subj)) {
         state.expandedBodies.delete(subj);
-        render();
+        render({ forceDom: true });
         return;
       }
       state.expandedBodies.set(subj, { loading: true, text: '', error: null });
-      render();
+      render({ forceDom: true });
       try {
         const noteId = subj.slice('turn:'.length);
         const res = await marksClient.fetchNote('turn', noteId);
@@ -592,11 +559,11 @@
           || (typeof noteObj.captured === 'string' && noteObj.captured)
           || [item.excerpt || '', item.excerpt_tail || ''].filter(Boolean).join('\n');
         state.expandedBodies.set(subj, { loading: false, text: fullText, error: null });
-        render();
+        render({ forceDom: true });
       } catch (err) {
         if (!state.expandedBodies.has(subj)) return;
         state.expandedBodies.set(subj, { loading: false, text: '', error: err?.message || String(err) });
-        render();
+        render({ forceDom: true });
       }
     }
 
@@ -668,7 +635,7 @@
       return box;
     }
 
-    function render() {
+    function render({ forceDom = false } = {}) {
       btnConv.classList.toggle('active', state.scope === 'conversation');
       btnConv.setAttribute('aria-checked', String(state.scope === 'conversation'));
       btnAll.classList.toggle('active', state.scope === 'all');
@@ -733,6 +700,13 @@
       const parts = [`${items.length}${items.length !== rawItems.length ? '/' + rawItems.length : ''} items`];
       if (state.scope === 'conversation' && unreadCount > 0) parts.push(`${unreadCount} unread`);
       summaryEl.textContent = parts.join(' · ');
+
+      // Never wipe an open inline note editor or active user text selection on a background 3 s poll.
+      if (!forceDom && (hasOpenInlineEditorInList() || hasActiveSelectionInList())) {
+        state.renderDeferred = true;
+        return;
+      }
+      state.renderDeferred = false;
 
       const frag = doc.createDocumentFragment();
       let lastGroupSid = null;
@@ -870,7 +844,7 @@
           tbtn.onclick = e => {
             e.stopPropagation();
             marksClient.openTagPopover(tbtn, it.subject, 'Turn tags', {
-              getTags: () => it.tags || [],
+              getTags: () => liveTagsForSubject(it.subject, it.session_id),
               capture: { role: it.role, text: it.excerpt || '', ts: it.ts, seq: it.seq },
               onError: err => setBanner('Tag write failed: ' + err.message),
             });
@@ -909,22 +883,18 @@
               pr.textContent = entry.program;
               drow.append(pr);
             }
-            const viewBtn = doc.createElement('button');
-            viewBtn.type = 'button';
-            viewBtn.className = 'v2-desk-view-link';
-            viewBtn.textContent = 'View ↗';
-            viewBtn.title = `Open ${entry.id} in View`;
-            viewBtn.onclick = e => {
-              e.stopPropagation();
-              if (typeof callbacks.onOpenView === 'function') {
+            if (typeof callbacks.onOpenView === 'function') {
+              const viewBtn = doc.createElement('button');
+              viewBtn.type = 'button';
+              viewBtn.className = 'v2-desk-view-link';
+              viewBtn.textContent = 'View ↗';
+              viewBtn.title = `Open ${entry.id} in View`;
+              viewBtn.onclick = e => {
+                e.stopPropagation();
                 callbacks.onOpenView(entry.id, { from: 'rounds' });
-              } else if (typeof globalThis.opcOpenInView === 'function') {
-                globalThis.opcOpenInView(entry.id, { node: viewBtn });
-              } else {
-                win.open('/glimpse.html?handle=' + encodeURIComponent(entry.id), '_blank', 'noopener');
-              }
-            };
-            drow.append(viewBtn);
+              };
+              drow.append(viewBtn);
+            }
             chips.append(drow);
 
             const discKey = `${it.subject || ''}:${entry.id}`;
@@ -1039,11 +1009,15 @@
         const data = await marksClient.fetchRounds(state.scope, state.sessionId);
         if (state.destroyed) return;
         setBanner('');
-        const sig = `${data.scope}:${data.session_id || ''}:${data.rev}:${data.unread_count}:${(data.items || []).length}`;
+        const readDigest = (data.items || [])
+          .map(it => (it.read === true ? '1' : it.read === false ? '0' : '.'))
+          .join('');
+        const sig = `${data.scope}:${data.session_id || ''}:${data.rev}:${data.unread_count}:${(data.items || []).length}:${readDigest}`;
         if (force || sig !== state.revSig) {
           state.revSig = sig;
           state.data = data;
           render();
+          marksClient.refreshTagPopover();
         }
       } catch (err) {
         if (state.destroyed) return;
@@ -1073,18 +1047,18 @@
     sortSelect.onchange = () => {
       state.sortMode = sortSelect.value === 'date' ? 'date' : 'manager';
       try { win.localStorage?.setItem('v2_rounds_sort', state.sortMode); } catch (_) {}
-      render();
+      render({ forceDom: true });
     };
-    btnStar.onclick = () => { state.filterStar = !state.filterStar; clearDimmedUnstarred(); render(); };
-    btnNote.onclick = () => { state.filterNote = !state.filterNote; clearDimmedUnstarred(); render(); };
-    btnDesk.onclick = () => { state.filterDesk = !state.filterDesk; clearDimmedUnstarred(); render(); };
+    btnStar.onclick = () => { state.filterStar = !state.filterStar; clearDimmedUnstarred(); render({ forceDom: true }); };
+    btnNote.onclick = () => { state.filterNote = !state.filterNote; clearDimmedUnstarred(); render({ forceDom: true }); };
+    btnDesk.onclick = () => { state.filterDesk = !state.filterDesk; clearDimmedUnstarred(); render({ forceDom: true }); };
     btnCollapse.onclick = () => {
       state.notesCollapsedAll = !state.notesCollapsedAll;
       state.noteFoldOverrides.clear();
-      render();
+      render({ forceDom: true });
     };
     btnRefresh.onclick = () => void poll(true);
-    searchInput.addEventListener('input', () => { state.search = searchInput.value; clearDimmedUnstarred(); render(); });
+    searchInput.addEventListener('input', () => { state.search = searchInput.value; clearDimmedUnstarred(); render({ forceDom: true }); });
 
     btnMarkAll.onclick = async () => {
       if (!state.sessionId || !state.data) return;
@@ -1120,10 +1094,35 @@
       if (ev.type === 'availability') {
         if (ev.unavailable) setBanner(ev.message || M.UNAVAIL_MSG);
         else setBanner('');
+      } else if (ev.type === 'session_marks' && ev.data?.turns && state.data && Array.isArray(state.data.items)) {
+        for (const it of state.data.items) {
+          if (it && it.subject && ev.data.turns[it.subject]) {
+            it.tags = [...(ev.data.turns[it.subject].tags || [])];
+            it.starred = !!ev.data.turns[it.subject].starred;
+          }
+        }
+        marksClient.refreshTagPopover();
       } else if (ev.type === 'marks') {
+        if (ev.result?.session_marks?.turns && state.data && Array.isArray(state.data.items)) {
+          const turns = ev.result.session_marks.turns;
+          for (const it of state.data.items) {
+            if (it && it.subject && turns[it.subject]) {
+              it.tags = [...(turns[it.subject].tags || [])];
+              it.starred = !!turns[it.subject].starred;
+            }
+          }
+        }
         void poll(true);
       }
     });
+
+    const onSelectionChange = () => {
+      if (state.destroyed || !state.renderDeferred) return;
+      if (!hasActiveSelectionInList() && !hasOpenInlineEditorInList()) {
+        render();
+      }
+    };
+    doc.addEventListener('selectionchange', onSelectionChange);
 
     const onVisChange = () => {
       if (!doc.hidden && state.visible && !state.destroyed) void poll(true);
@@ -1166,6 +1165,7 @@
         clearUndoOffer();
         win.clearInterval(timer);
         unsubMarks();
+        doc.removeEventListener('selectionchange', onSelectionChange);
         doc.removeEventListener('visibilitychange', onVisChange);
         root.remove();
       },

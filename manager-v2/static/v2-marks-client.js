@@ -169,9 +169,9 @@
 
   // @beacon[
   //   id=opc-v2@createMarksClient,
-  //   slice_labels=opc-v2,opc-v2-reader,opc-marks,
+  //   slice_labels=opc-v2,opc-v2-reader,opc-v2-conversation,opc-v2-rounds,opc-marks,
   //   kind=ast,
-  //   comment=Single in-memory browser client over /api/v2/{marks,rounds,managers,notes,decisions} with subscriber fan-out (replacing cross-iframe postMessage sync between conversation and rounds), shared floating tag-picker popover, and HTTP 503 availability tracking with zero blind mutations.,
+  //   comment=Single in-memory browser client over /api/v2/{marks,rounds,managers,notes,decisions} with subscriber fan-out (replacing cross-iframe postMessage sync between conversation and rounds), accurate received/status error classification for C8 note retries, shared floating tag-picker popover, shared C8 standalone inline note editor, and HTTP 503 availability tracking with zero blind mutations.,
   // ]
   function createMarksClient({ baseUrl = '', fetchImpl = null, doc = typeof document !== 'undefined' ? document : null, onExternalNotify = null } = {}) {
     const doFetch = fetchImpl || ((...args) => globalThis.fetch(...args));
@@ -233,6 +233,8 @@
         setAvailability(true, UNAVAIL_MSG);
         const e = new Error(UNAVAIL_MSG);
         e.unavailable = true;
+        e.received = false;
+        e.status = 0;
         e.cause = err;
         throw e;
       }
@@ -241,6 +243,7 @@
         const e = new Error(UNAVAIL_MSG);
         e.status = resp.status;
         e.unavailable = true;
+        e.received = false;
         throw e;
       }
       setAvailability(false);
@@ -248,6 +251,7 @@
       if (!resp.ok || data.ok === false) {
         const e = new Error(data.error || `HTTP ${resp.status}`);
         e.status = resp.status;
+        e.received = true;
         e.data = data;
         throw e;
       }
@@ -313,6 +317,8 @@
       if (unavailable) {
         const e = new Error('Manager App V2 unavailable — retry once reconnected');
         e.unavailable = true;
+        e.received = false;
+        e.status = 0;
         throw e;
       }
       const data = await fetchJson('/api/v2/marks', {
@@ -546,8 +552,114 @@
     };
   }
 
+  function openInlineNoteEditor({
+    doc,
+    containerEl,
+    marksClient,
+    subject,
+    existingNote = '',
+    onError = null,
+    onNotice = null,
+    onClose = null,
+  } = {}) {
+    if (!doc || !containerEl || !marksClient || !subject) return null;
+    const existing = containerEl.querySelector?.('.v2-round-note-editor');
+    if (existing) {
+      existing.remove();
+      onClose?.();
+      return null;
+    }
+    const base = String(existingNote ?? '');
+    const mkOpId = () => (globalThis.crypto?.randomUUID?.() || (`v2note-${Date.now()}-${Math.random().toString(36).slice(2)}`));
+    let opId = mkOpId();
+    let attempted = false;
+
+    const ed = doc.createElement('div');
+    ed.className = 'v2-round-note-editor';
+    const ta = doc.createElement('textarea');
+    ta.value = base;
+    ta.placeholder = 'Add a Markdown note on this turn…';
+    const acts = doc.createElement('div');
+    acts.className = 'v2-round-note-editor-actions';
+
+    const closeEditor = () => {
+      ed.remove();
+      onClose?.();
+    };
+
+    const submitNote = async (value, btn, label) => {
+      btn.disabled = true;
+      try {
+        // Always route through action:'set' with base and zero expected_version so MarkStore.put_note
+        // runs C8 3-way merge, 'displaced' keep-both, and retry=true idempotency (including empty clears!).
+        const res = await marksClient.postMark({
+          subject,
+          kind: 'note',
+          action: 'set',
+          value: String(value ?? ''),
+          base,
+          operation_id: opId,
+          ...(attempted ? { retry: true } : {}),
+        });
+        if (res?.outcome === 'merged') {
+          onNotice?.('Note merged with a concurrent edit (prior version kept in Room).');
+        } else if (res?.outcome === 'displaced' || res?.kept_version_id) {
+          onNotice?.('Note saved; concurrent edit kept as a version in Room.');
+        }
+        closeEditor();
+      } catch (err) {
+        btn.disabled = false;
+        if (err && err.received === false) {
+          attempted = true;
+        } else {
+          opId = mkOpId();
+          attempted = false;
+        }
+        onError?.(err, label);
+      }
+    };
+
+    const saveBtn = doc.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'v2-mini v2-mark-all-btn';
+    saveBtn.textContent = 'Save note';
+    saveBtn.onclick = e => {
+      e.stopPropagation();
+      void submitNote(ta.value, saveBtn, 'save');
+    };
+
+    const cancelBtn = doc.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'v2-mini';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.onclick = e => {
+      e.stopPropagation();
+      closeEditor();
+    };
+
+    acts.append(saveBtn);
+    if (base.trim()) {
+      const delBtn = doc.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'v2-mini';
+      delBtn.textContent = 'Delete note';
+      delBtn.onclick = e => {
+        e.stopPropagation();
+        void submitNote('', delBtn, 'delete');
+      };
+      acts.append(delBtn);
+    }
+    acts.append(cancelBtn);
+    ed.append(ta, acts);
+    ed.onclick = e => e.stopPropagation();
+    containerEl.append(ed);
+    ta.focus?.();
+    return ed;
+  }
+
   globalThis.opcV2Marks = Object.freeze({
     createMarksClient,
+    openInlineNoteEditor,
     extractId,
     stripNoteHeader,
     noteFirstLine,

@@ -415,7 +415,7 @@ def _merge_tools(existing: list[dict[str, Any]], incoming: list[dict[str, Any]])
 #   id=opc-v2@prune_old_sessions,
 #   slice_labels=opc-v2,opc-v2-store,
 #   kind=ast,
-#   comment=Daily pruning pass owned by the sole writer: exports closed sessions older than max_age_days (preserving full thinking) to monthly v2-YYYY-MM.jsonl.gz with read-back SHA-256 verification before batched deletes and incremental_vacuum.,
+#   comment=Daily pruning pass owned by the sole writer: exports closed sessions older than max_age_days (preserving full thinking) to monthly v2-YYYY-MM.jsonl.gz with read-back SHA-256 verification before atomic batched deletes of sessions (cascading turns) and their matching cursors rows plus incremental_vacuum.,
 # ]
 def prune_old_sessions(
     conn: sqlite3.Connection,
@@ -426,7 +426,7 @@ def prune_old_sessions(
     batch_size: int = 50,
     protected_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Export closed sessions older than max_age_days to verified monthly jsonl.gz, then delete in batches."""
+    """Export closed sessions older than max_age_days to verified monthly jsonl.gz, then atomically delete sessions and cursors."""
     now = current_ms if current_ms is not None else now_ms()
     cutoff = now - int(max_age_days * 86_400_000)
     protected = protected_ids or set()
@@ -437,7 +437,7 @@ def prune_old_sessions(
     ).fetchall()
     candidates = [dict(r) for r in rows if r["id"] not in protected]
     if not candidates:
-        return {"pruned": 0, "archived_files": [], "cutoff_ms": cutoff}
+        return {"pruned": 0, "pruned_ids": [], "pruned_sessions": [], "archived_files": [], "cutoff_ms": cutoff}
 
     dest_dir = Path(archive_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -446,7 +446,7 @@ def prune_old_sessions(
         month = time.strftime("%Y-%m", time.gmtime(max(0, sess["updated_at"]) / 1000.0))
         by_month.setdefault(month, []).append(sess)
 
-    verified_ids: list[str] = []
+    verified_sessions: list[dict[str, Any]] = []
     archived_files: list[str] = []
     for month, group in sorted(by_month.items()):
         target = dest_dir / f"v2-{month}.jsonl.gz"
@@ -516,7 +516,7 @@ def prune_old_sessions(
                 raise IOError(f"archive read-back verification failed for {target}")
             os.replace(tmp_path, target)
             archived_files.append(str(target))
-            verified_ids.extend(group_ids)
+            verified_sessions.extend(group)
         except Exception:
             try:
                 tmp_path.unlink(missing_ok=True)
@@ -524,14 +524,47 @@ def prune_old_sessions(
                 pass
             raise
 
-    # Batched deletes (ON DELETE CASCADE removes turns) + incremental_vacuum.
+    # Atomic batched deletes of sessions (ON DELETE CASCADE removes turns) + matching cursors + incremental_vacuum.
     deleted = 0
-    for i in range(0, len(verified_ids), batch_size):
-        chunk = verified_ids[i : i + batch_size]
-        placeholders = ",".join("?" for _ in chunk)
-        conn.execute(f"DELETE FROM sessions WHERE id IN ({placeholders})", chunk)
+    pruned_meta: list[dict[str, Any]] = []
+    for i in range(0, len(verified_sessions), batch_size):
+        chunk = verified_sessions[i : i + batch_size]
+        chunk_ids = [s["id"] for s in chunk]
+        placeholders = ",".join("?" for _ in chunk_ids)
+        conn.execute(f"DELETE FROM sessions WHERE id IN ({placeholders})", chunk_ids)
+        cursor_keys: list[str] = []
+        for s in chunk:
+            rt = str(s.get("runtime") or "")
+            sp = s.get("source_path")
+            nat = s.get("native_id")
+            if rt == "claude" and isinstance(sp, str) and sp:
+                cursor_keys.append(f"claude:{sp}")
+                try:
+                    rp = os.path.realpath(sp)
+                    if rp != sp:
+                        cursor_keys.append(f"claude:{rp}")
+                except OSError:
+                    pass
+            elif rt == "antigravity" and isinstance(nat, str) and nat:
+                cursor_keys.append(f"agy:{nat}")
+            pruned_meta.append({
+                "id": s["id"],
+                "runtime": rt,
+                "native_id": nat,
+                "source_path": sp,
+            })
+        if cursor_keys:
+            uniq_keys = list(dict.fromkeys(cursor_keys))
+            cph = ",".join("?" for _ in uniq_keys)
+            conn.execute(f"DELETE FROM cursors WHERE source IN ({cph})", uniq_keys)
         conn.commit()
-        deleted += len(chunk)
+        deleted += len(chunk_ids)
     conn.execute("PRAGMA incremental_vacuum(200)")
     conn.commit()
-    return {"pruned": deleted, "archived_files": archived_files, "cutoff_ms": cutoff}
+    return {
+        "pruned": deleted,
+        "pruned_ids": [s["id"] for s in pruned_meta],
+        "pruned_sessions": pruned_meta,
+        "archived_files": archived_files,
+        "cutoff_ms": cutoff,
+    }

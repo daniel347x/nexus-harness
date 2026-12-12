@@ -435,7 +435,7 @@
   //   id=opc-v2@mountV2Conversation,
   //   slice_labels=opc-v2,opc-v2-conversation,
   //   kind=ast,
-  //   comment=Direct-mount shared V2 conversation controller: mounts scoped .v2-conv-mount into any host element, incrementally polls /api/v2/sessions/<id>/turns with keyed in-place DOM patching (patchTurnNode + beforePatch/afterPatch hooks), Room-backed Recent Managers dropdown, inline turn notes, shell callbacks (onInspectTool, onReply, onEditNote, onReadAloud, onOpenView, onItemMenu, onSelectSession), opc-glare scroll re-pinning, and calm HTTP 503 resilience.,
+  //   comment=Direct-mount shared V2 conversation controller: mounts scoped .v2-conv-mount into any host element, incrementally polls /api/v2/sessions/<id>/turns with keyed in-place DOM patching (patchTurnNode, reset_epoch convergence, programmaticScroll-guarded follow, beforePatch/afterPatch hooks, idempotent setSession + pollSeq), D1 Manager-only read dots and Mark all read with 10 s Undo, Room-backed Recent Managers dropdown, inline turn notes, shell callbacks, opc-glare scroll re-pinning, and calm HTTP 503 resilience.,
   // ]
   function mountV2Conversation(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Conversation requires a host element');
@@ -452,24 +452,32 @@
     const showRoundsToggle = !!options.showRoundsToggle;
     const showUnreadControls = options.showUnreadControls !== false;
     const pollIntervalMs = Number(options.pollIntervalMs) > 0 ? Number(options.pollIntervalMs) : 3000;
+    const UNDO_MS = 10000;
+    const NON_MANAGER_ROLES = new Set(['worker', 'subagent', 'conductor', 'helper', 'quick', 'tower', 'seat', 'planner', 'auditor', 'scout', 'desk', 'optimizer']);
 
     const state = {
       selectedId: null,
       selectedSession: null,
       rev: 0,
+      resetEpoch: null,
       lastSeq: -1,
       turnsBySeq: new Map(),
       turnDataBySeq: new Map(),
       nodesBySeq: new Map(),
       follow: true,
+      programmaticScroll: false,
+      progScrollTimer: null,
       thinkingAllOpen: false,
       visible: options.visible !== false,
       marksTick: 0,
       convBusy: false,
+      activePollSid: null,
+      pollSeq: 0,
       pendingJump: null,
       destroyed: false,
       roundsOpen: false,
       sessionMarksLoadedFor: null,
+      undoTimer: null,
     };
 
     // Build scoped mount DOM (no global IDs so multiple mounts never collide).
@@ -638,8 +646,12 @@
     markAllBtn.textContent = '✓ Mark all read';
     markAllBtn.title = 'Mark all unread assistant rounds read';
 
+    const convUndoHost = doc.createElement('span');
+    convUndoHost.className = 'v2-undo-inline';
+    convUndoHost.hidden = true;
+
     if (showUnreadControls) {
-      controls.append(unreadPill, markAllBtn);
+      controls.append(unreadPill, convUndoHost, markAllBtn);
     }
 
     const countsEl = doc.createElement('span');
@@ -699,18 +711,68 @@
       else delete statusBar.dataset.level;
     }
 
+    function clearUndoOffer() {
+      if (state.undoTimer) {
+        win.clearTimeout(state.undoTimer);
+        state.undoTimer = null;
+      }
+      convUndoHost.hidden = true;
+      convUndoHost.replaceChildren();
+    }
+
+    function showUndoOffer(label, onUndo) {
+      clearUndoOffer();
+      const txt = doc.createElement('span');
+      txt.textContent = label;
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'v2-mini';
+      btn.textContent = 'Undo';
+      btn.onclick = async e => {
+        e.stopPropagation();
+        clearUndoOffer();
+        try { await onUndo(); } catch (err) { setStatus('Undo failed: ' + err.message); }
+      };
+      convUndoHost.append(txt, btn);
+      convUndoHost.hidden = false;
+      state.undoTimer = win.setTimeout(() => clearUndoOffer(), UNDO_MS);
+    }
+
+    function setScrollTopProgrammatic(value) {
+      state.programmaticScroll = true;
+      viewport.scrollTop = value;
+      if (state.progScrollTimer) win.clearTimeout(state.progScrollTimer);
+      state.progScrollTimer = win.setTimeout(() => {
+        state.programmaticScroll = false;
+        state.progScrollTimer = null;
+      }, 80);
+    }
+
     function setFollow(on) {
       state.follow = !!on;
       followBtn.setAttribute('aria-pressed', String(state.follow));
       followBtn.classList.toggle('v2-follow-on', state.follow);
       followBtn.textContent = state.follow ? 'Following' : 'Paused';
       if (state.follow) {
-        viewport.scrollTop = viewport.scrollHeight;
+        setScrollTopProgrammatic(viewport.scrollHeight);
       }
     }
 
+    // D1 strict rule: read dots, unread counts, and Mark all read apply ONLY to canonical Manager sessions.
+    function isManagerSession() {
+      const sess = state.selectedSession;
+      if (sess && typeof sess.is_manager === 'boolean') return sess.is_manager;
+      const roleL = String(sess?.role || '').trim().toLowerCase();
+      const kindL = String(sess?.kind || '').trim().toLowerCase();
+      if (NON_MANAGER_ROLES.has(roleL) || NON_MANAGER_ROLES.has(kindL)) return false;
+      if (kindL === 'manager' || roleL === 'manager') return true;
+      const sm = state.selectedId ? marksClient.getSessionMarks(state.selectedId) : null;
+      const ms = sess?.manager_session || sess?.marks?.manager_session || sm?.manager_session;
+      return typeof ms === 'string' && ms.trim().length > 0;
+    }
+
     function isProseRound(turn) {
-      return !!(turn && turn.role === 'assistant' && typeof turn.text === 'string' && turn.text.trim() && turn.subject);
+      return !!(isManagerSession() && turn && turn.role === 'assistant' && typeof turn.text === 'string' && turn.text.trim() && turn.subject);
     }
 
     function isMarkableTurn(turn) {
@@ -842,83 +904,15 @@
     function paintAllTurnMarks() {
       for (const [seq, el] of state.nodesBySeq.entries()) {
         const turn = state.turnDataBySeq.get(seq);
-        if (turn) paintTurnMarkControls(el, turn);
+        if (!turn) continue;
+        const wantKey = isMarkableTurn(turn) ? `${turn.subject}|${isProseRound(turn) ? 'r' : 'n'}` : '';
+        if (el._v2Slots && el._v2Slots.marksBuiltFor !== wantKey) {
+          patchTurnNode(el, state.selectedId, turn, patchCtx);
+        } else {
+          paintTurnMarkControls(el, turn);
+        }
       }
       updateUnreadSummary();
-    }
-
-    function openInlineStandaloneNoteEditor(turnEl, turn, existingNote, existingVersion) {
-      const existing = turnEl.querySelector('.v2-round-note-editor');
-      if (existing) { existing.remove(); return; }
-      const ed = doc.createElement('div');
-      ed.className = 'v2-round-note-editor';
-      const ta = doc.createElement('textarea');
-      ta.value = existingNote || '';
-      ta.placeholder = 'Add a Markdown note on this turn…';
-      const acts = doc.createElement('div');
-      acts.className = 'v2-round-note-editor-actions';
-      const opId = (globalThis.crypto?.randomUUID?.() || (`v2note-${Date.now()}-${Math.random().toString(36).slice(2)}`));
-
-      const saveBtn = doc.createElement('button');
-      saveBtn.type = 'button';
-      saveBtn.className = 'v2-mini v2-mark-all-btn';
-      saveBtn.textContent = 'Save note';
-      saveBtn.onclick = async e => {
-        e.stopPropagation();
-        saveBtn.disabled = true;
-        try {
-          await marksClient.postMark({
-            subject: turn.subject,
-            kind: 'note',
-            action: ta.value.trim() ? 'set' : 'clear',
-            value: ta.value,
-            base: existingNote || null,
-            operation_id: opId,
-            ...(typeof existingVersion === 'number' ? { expected_version: existingVersion } : {}),
-          });
-          ed.remove();
-        } catch (err) {
-          saveBtn.disabled = false;
-          setStatus('Note save failed: ' + err.message);
-        }
-      };
-
-      const cancelBtn = doc.createElement('button');
-      cancelBtn.type = 'button';
-      cancelBtn.className = 'v2-mini';
-      cancelBtn.textContent = 'Cancel';
-      cancelBtn.onclick = e => { e.stopPropagation(); ed.remove(); };
-
-      acts.append(saveBtn);
-      if (existingNote && existingNote.trim()) {
-        const delBtn = doc.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'v2-mini';
-        delBtn.textContent = 'Delete note';
-        delBtn.onclick = async e => {
-          e.stopPropagation();
-          delBtn.disabled = true;
-          try {
-            await marksClient.postMark({
-              subject: turn.subject,
-              kind: 'note',
-              action: 'clear',
-              operation_id: opId,
-              ...(typeof existingVersion === 'number' ? { expected_version: existingVersion } : {}),
-            });
-            ed.remove();
-          } catch (err) {
-            delBtn.disabled = false;
-            setStatus('Note delete failed: ' + err.message);
-          }
-        };
-        acts.append(delBtn);
-      }
-      acts.append(cancelBtn);
-      ed.append(ta, acts);
-      ed.onclick = e => e.stopPropagation();
-      turnEl.append(ed);
-      ta.focus();
     }
 
     function openNoteForTurn(turnEl, turn) {
@@ -942,7 +936,15 @@
         });
         return;
       }
-      openInlineStandaloneNoteEditor(turnEl, turn, existingNote, existingVersion);
+      M.openInlineNoteEditor({
+        doc,
+        containerEl: turnEl,
+        marksClient,
+        subject: turn.subject,
+        existingNote,
+        onError: (err, label) => setStatus(`Note ${label === 'delete' ? 'delete' : 'save'} failed: ${err.message}`),
+        onNotice: msg => setStatus(msg),
+      });
     }
 
     async function toggleInlineToolDetail(card, sid, tool) {
@@ -1085,12 +1087,17 @@
       } catch (_) {}
     }
 
-    function performJump({ sessionId, subject, seq }) {
+    function performJump({ sessionId, subject, seq } = {}) {
       const canonical = M.extractId(sessionId || state.selectedId);
       if (!canonical) return;
-      if (canonical !== state.selectedId || state.nodesBySeq.size === 0) {
+      if (canonical !== state.selectedId) {
         state.pendingJump = { sessionId: canonical, subject: subject || null, seq: typeof seq === 'number' ? seq : null };
-        selectSession(canonical, canonical !== state.selectedId);
+        selectSession(canonical, true);
+        return;
+      }
+      if (state.nodesBySeq.size === 0) {
+        state.pendingJump = { sessionId: canonical, subject: subject || null, seq: typeof seq === 'number' ? seq : null };
+        if (!state.convBusy) void poll(true);
         return;
       }
       let targetNode = null;
@@ -1145,38 +1152,59 @@
     async function poll(force = false) {
       if (state.destroyed || !state.selectedId) return;
       if (!force && (doc.hidden || !state.visible || state.convBusy)) return;
+      if (force && state.convBusy && state.activePollSid === state.selectedId) return;
       const sid = state.selectedId;
+      const mySeq = ++state.pollSeq;
       state.convBusy = true;
+      state.activePollSid = sid;
       try {
         const qs = new URLSearchParams({
           after_seq: String(state.lastSeq),
           rev: String(state.rev),
           limit: '500',
         });
+        if (state.resetEpoch !== null) {
+          qs.set('reset_epoch', String(state.resetEpoch));
+        }
         const shouldRefreshMarks = force || (state.marksTick % 2 === 0);
         state.marksTick += 1;
         const marksPromise = shouldRefreshMarks ? marksClient.fetchSessionMarks(sid).catch(() => null) : Promise.resolve(null);
         const data = await marksClient.fetchJson(`/api/v2/sessions/${encodeURIComponent(sid)}/turns?${qs}`);
-        if (state.destroyed || sid !== state.selectedId) return;
+        if (state.destroyed || sid !== state.selectedId || mySeq !== state.pollSeq) return;
         setStatus('');
         if (Object.prototype.hasOwnProperty.call(data, 'context')) {
           paintContext(data.context);
         }
-        if (data.changed) {
+        const respEpoch = typeof data.reset_epoch === 'number' ? data.reset_epoch : 0;
+        const didReset = Boolean(data.reset) || (state.resetEpoch !== null && respEpoch !== state.resetEpoch);
+        state.resetEpoch = respEpoch;
+        if (data.changed || didReset) {
           state.rev = Number(data.rev || 0);
           paintHeader(data.session, Number(data.turn_count || 0), Object.prototype.hasOwnProperty.call(data, 'context') ? data.context : data.session?.context);
-          const incoming = data.turns || [];
           let mutated = false;
           let beforeCalled = false;
+          const callBefore = () => {
+            if (!beforeCalled) {
+              beforeCalled = true;
+              try { callbacks.beforePatch?.({ viewport, turnsList, sessionId: sid }); } catch (_) {}
+            }
+          };
+          if (didReset) {
+            callBefore();
+            mutated = true;
+            state.turnsBySeq.clear();
+            state.turnDataBySeq.clear();
+            state.nodesBySeq.clear();
+            state.lastSeq = -1;
+            turnsList.replaceChildren();
+          }
+          const incoming = data.turns || [];
           for (const turn of incoming) {
             state.turnDataBySeq.set(turn.seq, turn);
             const prevSig = state.turnsBySeq.get(turn.seq);
             const sig = JSON.stringify(turn);
             if (prevSig === sig) continue;
-            if (!beforeCalled) {
-              beforeCalled = true;
-              try { callbacks.beforePatch?.({ viewport, turnsList, sessionId: sid }); } catch (_) {}
-            }
+            callBefore();
             mutated = true;
             state.turnsBySeq.set(turn.seq, sig);
             const existing = state.nodesBySeq.get(turn.seq) || null;
@@ -1187,24 +1215,35 @@
             }
             if (turn.seq > state.lastSeq) state.lastSeq = turn.seq;
           }
-          if (mutated) {
-            updateUnreadSummary();
-            try { callbacks.afterPatch?.({ viewport, turnsList, sessionId: sid, follow: state.follow }); } catch (_) {}
-          }
           if (state.pendingJump && state.pendingJump.sessionId === sid) {
             performJump(state.pendingJump);
           } else if (state.follow) {
-            viewport.scrollTop = viewport.scrollHeight;
+            setScrollTopProgrammatic(viewport.scrollHeight);
+          }
+          if (mutated) {
+            paintAllTurnMarks();
+            try {
+              callbacks.afterPatch?.({
+                viewport,
+                turnsList,
+                sessionId: sid,
+                follow: state.follow,
+                followed: state.follow,
+              });
+            } catch (_) {}
           }
           if (data.has_more) {
-            state.convBusy = false;
+            if (mySeq === state.pollSeq) {
+              state.convBusy = false;
+              state.activePollSid = null;
+            }
             void poll(true);
             return;
           }
         }
         await marksPromise;
       } catch (err) {
-        if (state.destroyed || sid !== state.selectedId) return;
+        if (state.destroyed || sid !== state.selectedId || mySeq !== state.pollSeq) return;
         if (err && err.unavailable) {
           // Runtime 503 resilience: preserve rendered turns, show calm banner, auto-retry on next 3 s tick.
           setStatus(M.UNAVAIL_MSG, { unavailable: true });
@@ -1214,7 +1253,10 @@
           setStatus('V2 read error: ' + (err?.message || String(err)));
         }
       } finally {
-        state.convBusy = false;
+        if (mySeq === state.pollSeq) {
+          state.convBusy = false;
+          state.activePollSid = null;
+        }
       }
     }
 
@@ -1229,15 +1271,23 @@
         setStatus('Could not find a session ID (cc-…, ses_…, agy-…, or UUID).');
         return;
       }
-      if (!force && canonical === state.selectedId && state.turnsBySeq.size > 0) {
+      if (!force && canonical === state.selectedId) {
         paintManagersDropdown();
-        void poll(true);
+        if (!state.convBusy) void poll(true);
         return;
       }
+      if (state.pendingJump && state.pendingJump.sessionId !== canonical) {
+        state.pendingJump = null;
+      }
+      clearUndoOffer();
       state.selectedId = canonical;
       state.selectedSession = null;
       state.rev = 0;
+      state.resetEpoch = null;
       state.lastSeq = -1;
+      state.pollSeq += 1;
+      state.convBusy = false;
+      state.activePollSid = null;
       state.turnsBySeq.clear();
       state.turnDataBySeq.clear();
       state.nodesBySeq.clear();
@@ -1283,14 +1333,14 @@
     // Re-pin scroll-bottom when outdoor glare mode toggles while Following.
     const onGlare = () => {
       if (!state.destroyed && state.follow) {
-        viewport.scrollTop = viewport.scrollHeight;
+        setScrollTopProgrammatic(viewport.scrollHeight);
       }
     };
     win?.addEventListener?.('opc-glare', onGlare);
 
     // Wire controls.
     followBtn.onclick = () => setFollow(!state.follow);
-    firstBtn.onclick = () => { setFollow(false); viewport.scrollTop = 0; };
+    firstBtn.onclick = () => { setFollow(false); setScrollTopProgrammatic(0); };
     latestBtn.onclick = () => setFollow(true);
     thinkBtn.onclick = () => {
       state.thinkingAllOpen = !state.thinkingAllOpen;
@@ -1363,17 +1413,45 @@
     };
 
     markAllBtn.onclick = async () => {
-      if (!state.selectedId) return;
+      if (!state.selectedId || !isManagerSession()) return;
       const items = {};
+      const restore = {};
+      const tm = marksClient.getTurnMarks(state.selectedId);
       for (const t of state.turnDataBySeq.values()) {
-        if (isProseRound(t) && !isTurnRead(t.subject, t.ts)) items[t.subject] = true;
+        if (isProseRound(t) && !isTurnRead(t.subject, t.ts)) {
+          items[t.subject] = true;
+          const prevExplicit = tm[t.subject]?.read;
+          restore[t.subject] = typeof prevExplicit === 'boolean' ? prevExplicit : null;
+        }
       }
-      if (!Object.keys(items).length) return;
-      try { await marksClient.postMark({ action: 'batch_read', session: state.selectedId, items }); }
-      catch (err) { setStatus('Mark all read failed: ' + err.message); }
+      const count = Object.keys(items).length;
+      if (!count) return;
+      const sidSnap = state.selectedId;
+      try {
+        await marksClient.postMark({ action: 'batch_read', session: sidSnap, items });
+        showUndoOffer(`Marked ${count} read`, async () => {
+          await marksClient.postMark({ action: 'batch_read', session: sidSnap, items: restore });
+        });
+      } catch (err) {
+        setStatus('Mark all read failed: ' + err.message);
+      }
     };
 
+    const clearProgScrollOnUser = () => {
+      if (state.programmaticScroll) {
+        state.programmaticScroll = false;
+        if (state.progScrollTimer) {
+          win.clearTimeout(state.progScrollTimer);
+          state.progScrollTimer = null;
+        }
+      }
+    };
+    viewport.addEventListener('wheel', clearProgScrollOnUser, { passive: true });
+    viewport.addEventListener('touchstart', clearProgScrollOnUser, { passive: true });
+    viewport.addEventListener('pointerdown', clearProgScrollOnUser, { passive: true });
+
     viewport.addEventListener('scroll', () => {
+      if (state.programmaticScroll) return;
       const atBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 24;
       if (state.follow && !atBottom) setFollow(false);
       else if (!state.follow && atBottom) setFollow(true);
@@ -1441,6 +1519,11 @@
       getState: () => ({ selectedId: state.selectedId, follow: state.follow, turnCount: state.turnDataBySeq.size, rev: state.rev }),
       destroy() {
         state.destroyed = true;
+        clearUndoOffer();
+        if (state.progScrollTimer) {
+          win.clearTimeout(state.progScrollTimer);
+          state.progScrollTimer = null;
+        }
         win.clearInterval(timer);
         unsubMarks();
         doc.removeEventListener('selectionchange', onSelectionChange);

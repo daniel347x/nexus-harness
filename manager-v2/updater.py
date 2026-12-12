@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import queue
-import re
 import sqlite3
 import sys
 import threading
@@ -14,6 +13,7 @@ from typing import Any, Callable
 
 import db as v2db
 import marks_bridge
+from marks_bridge import compact_room_session, epoch_ms as _epoch_ms, is_program_archived_or_sealed
 import parsers
 
 DEFAULT_CLAUDE_ROOTS = (
@@ -28,33 +28,6 @@ DEFAULT_AGY_RUNS_ROOT = Path.home() / ".local/state/opencode-companion/claude-he
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
-
-_ARCHIVE_BANNER_RE = re.compile(r"⚠️⚠️⚠️ ARCHIVED NODE(?::.*| · .*)?")
-
-
-def is_program_archived_or_sealed(prog: dict[str, Any]) -> bool:
-    """Return True iff Room's own program record marks it sealed or archived (no second rubric)."""
-    if not isinstance(prog, dict):
-        return False
-    if str(prog.get("status") or "").lower() == "sealed":
-        return True
-    if prog.get("archived") is True:
-        return True
-    lc = prog.get("lifecycle")
-    if isinstance(lc, dict) and (lc.get("sealed") or lc.get("sealed_at")):
-        return True
-    name = prog.get("name")
-    if isinstance(name, str) and name:
-        try:
-            import workflowy_read  # type: ignore[import-not-found]
-            is_arch, _, _ = workflowy_read.split_node_read(name)
-            if is_arch:
-                return True
-        except Exception:  # noqa: BLE001
-            first_line = name.partition("\n")[0]
-            if _ARCHIVE_BANNER_RE.fullmatch(first_line):
-                return True
-    return False
 
 
 def _dedupe_roots(roots: tuple[Path, ...]) -> list[Path]:
@@ -75,23 +48,11 @@ def _dedupe_roots(roots: tuple[Path, ...]) -> list[Path]:
     return out
 
 
-def _epoch_ms(val: Any) -> int | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        num = float(val)
-    except (TypeError, ValueError):
-        return None
-    if num <= 0:
-        return None
-    return int(num * 1000) if num < 1e11 else int(num)
-
-
 # @beacon[
 #   id=opc-v2@V2Updater,
 #   slice_labels=opc-v2,opc-v2-updater,
 #   kind=ast,
-#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts, realpath-deduplicated Claude JSONL roots, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl (zero host.sqlite3 reads), and Room (closed per tick, canonical status/turn_live/context/card_summary forwarded directly from Room.programs() with zero N+1 Room calls, archived/sealed excluded, bounded recent Managers via Room.tenures+Room.sessions, plus Room.marks/Room.notes/Room.mark_revisions program/session/turn snapshots refreshed on witness change), plus on-demand single-session ingest and daily 30-day archive pruning.,
+#   comment=Sole read-write owner of v2.sqlite3 running a 3-second delta tick with persisted bootstrap floor cutoff across restarts, realpath-deduplicated Claude JSONL roots with Room-active and LRU-pinned direct-stat watchlist, OpenCode SQLite (mode=ro, closed per tick), Antigravity transcript_full.jsonl (zero host.sqlite3 reads), and Room (closed per tick, paged Room.sessions, canonical status/turn_live/context/card_summary forwarded directly from Room.programs() with zero N+1 Room calls, archived/sealed excluded, bounded recent Managers via Room.tenures+Room.sessions, plus Room.marks/Room.notes/Room.mark_revisions snapshots refreshed strictly on witness change or reset, Room errors surfaced to health), plus on-demand single-session ingest and atomic daily 30-day archive pruning (cleaning cursors, caches, and reader LRU).,
 # ]
 class V2Updater:
     def __init__(
@@ -134,6 +95,8 @@ class V2Updater:
         self._claude_dir_mtimes: dict[str, int] = {}
         self._claude_file_stats: dict[str, tuple[int, int, int]] = {}
         self._claude_open_paths: set[str] = set()
+        self._claude_sid_to_path: dict[str, str] = {}
+        self._claude_poked_sids: set[str] = set()
         self._agy_dir_mtimes: dict[str, int] = {}
         self._agy_native_to_host: dict[str, str] = {}
         self._agy_file_stats: dict[str, tuple[int, int, int]] = {}
@@ -150,6 +113,7 @@ class V2Updater:
         self._room_cursor: int = 0
         self._room_initialized: bool = False
         self._room_last_full_refresh: float = 0.0
+        self._room_error: str | None = None
 
         # Health telemetry.
         self._metrics_lock = threading.Lock()
@@ -198,10 +162,12 @@ class V2Updater:
         if self._thread is None or not self._thread.is_alive():
             # Synchronous fallback when updater thread is not running (e.g., direct unit test calls).
             changed: dict[str, int] = {}
-            found = self._ingest_single(canonical, changed)
-            if changed:
+            reset_sids: set[str] = set()
+            meta_sids: set[str] = set()
+            found = self._ingest_single(canonical, changed, reset_sids=reset_sids, meta_sids=meta_sids)
+            if changed or reset_sids or meta_sids:
                 self._conn.commit()
-                self._notify_reader(changed, programs_changed=False)
+                self._notify_reader(changed, programs_changed=False, reset_sids=reset_sids, meta_changed_sids=meta_sids)
             return found
         done = threading.Event()
         box: dict[str, Any] = {"found": False}
@@ -237,11 +203,13 @@ class V2Updater:
             except queue.Empty:
                 return
             changed: dict[str, int] = {}
+            reset_sids: set[str] = set()
+            meta_sids: set[str] = set()
             try:
-                found = self._ingest_single(sid, changed)
-                if changed:
+                found = self._ingest_single(sid, changed, reset_sids=reset_sids, meta_sids=meta_sids)
+                if changed or reset_sids or meta_sids:
                     self._conn.commit()
-                    self._notify_reader(changed, programs_changed=False)
+                    self._notify_reader(changed, programs_changed=False, reset_sids=reset_sids, meta_changed_sids=meta_sids)
                 box["found"] = found
             except Exception as exc:  # noqa: BLE001
                 box["found"] = False
@@ -255,6 +223,9 @@ class V2Updater:
         """Run one delta-only update pass across all three runtimes, Room, and daily prune."""
         t0 = time.perf_counter()
         changed_seqs: dict[str, int] = {}
+        reset_sids: set[str] = set()
+        meta_sids: set[str] = set()
+        evicted_sids: list[str] = []
         programs_changed = False
         err: str | None = None
 
@@ -274,17 +245,17 @@ class V2Updater:
                 need_persist_boot = True
 
             # Always enforce the persisted bootstrap floor cutoff across restarts so restarting V2 never backfills history.
-            self._sync_claude(changed_seqs, cutoff_ms=floor_cutoff_ms)
-            self._sync_opencode(changed_seqs, cutoff_ms=floor_cutoff_ms if is_fresh else None, floor_cutoff_ms=floor_cutoff_ms)
-            self._sync_antigravity(changed_seqs, cutoff_ms=floor_cutoff_ms)
-            programs_changed = self._sync_room(changed_seqs)
+            self._sync_claude(changed_seqs, cutoff_ms=floor_cutoff_ms, reset_sids=reset_sids, meta_sids=meta_sids)
+            self._sync_opencode(changed_seqs, cutoff_ms=floor_cutoff_ms if is_fresh else None, floor_cutoff_ms=floor_cutoff_ms, meta_sids=meta_sids)
+            self._sync_antigravity(changed_seqs, cutoff_ms=floor_cutoff_ms, reset_sids=reset_sids, meta_sids=meta_sids)
+            programs_changed = self._sync_room(changed_seqs, meta_sids=meta_sids)
 
             if need_persist_boot:
                 boot_at = int((boot_cur or {}).get("bootstrapped_at") or now_val)
                 v2db.set_cursor(self._conn, "bootstrap:v1", {"bootstrapped_at": boot_at, "cutoff_ms": floor_cutoff_ms})
 
-            self._maybe_prune()
             self._conn.commit()
+            evicted_sids = self._maybe_prune()
         except Exception as exc:  # noqa: BLE001
             err = f"{type(exc).__name__}: {exc}"
             try:
@@ -299,17 +270,31 @@ class V2Updater:
                 self._last_tick_ms = elapsed_ms
                 self._avg_tick_ms = elapsed_ms if self._tick_count == 1 else (self._avg_tick_ms * 0.8 + elapsed_ms * 0.2)
                 self._last_tick_at = v2db.now_ms()
-                self._last_error = err
+                self._last_error = err if err is not None else self._room_error
 
-        if changed_seqs or programs_changed:
-            self._notify_reader(changed_seqs, programs_changed=programs_changed)
+        if changed_seqs or programs_changed or reset_sids or meta_sids or evicted_sids:
+            self._notify_reader(
+                changed_seqs,
+                programs_changed=programs_changed,
+                reset_sids=reset_sids,
+                evicted_sids=evicted_sids,
+                meta_changed_sids=meta_sids,
+            )
         return {"elapsed_ms": elapsed_ms, "changed_sessions": len(changed_seqs), "programs_changed": programs_changed}
 
     def _record_change(self, changed_seqs: dict[str, int], sid: str, seq: int) -> None:
         prev = changed_seqs.get(sid)
         changed_seqs[sid] = seq if prev is None else min(prev, seq)
 
-    def _notify_reader(self, changed_seqs: dict[str, int], *, programs_changed: bool) -> None:
+    def _notify_reader(
+        self,
+        changed_seqs: dict[str, int],
+        *,
+        programs_changed: bool,
+        reset_sids: set[str] | None = None,
+        evicted_sids: list[str] | set[str] | None = None,
+        meta_changed_sids: set[str] | None = None,
+    ) -> None:
         if self.reader is None:
             return
         self.reader.notify(
@@ -319,11 +304,59 @@ class V2Updater:
             marks_snapshot=self._room_marks if programs_changed else None,
             recent_managers=list(self._room_managers) if (programs_changed and self._room_managers is not None) else None,
             turn_items_snapshot=self._room_turn_items if programs_changed else None,
+            reset_sids=reset_sids,
+            evicted_sids=evicted_sids,
+            meta_changed_sids=meta_changed_sids,
         )
 
     # ------------------------------------------------------------------ Claude Code
 
-    def _sync_claude(self, changed_seqs: dict[str, int], *, cutoff_ms: int | None) -> None:
+    def _find_claude_path(self, sid: str) -> str | None:
+        if not sid.startswith("cc-"):
+            return None
+        cached = self._claude_sid_to_path.get(sid)
+        if cached:
+            if Path(cached).is_file():
+                return cached
+            self._claude_sid_to_path.pop(sid, None)
+        row = self._conn.execute("SELECT source_path FROM sessions WHERE id = ?", (sid,)).fetchone()
+        if row is not None and isinstance(row["source_path"], str) and row["source_path"]:
+            sp = row["source_path"]
+            if Path(sp).is_file():
+                self._claude_sid_to_path[sid] = sp
+                return sp
+        return None
+
+    def _is_claude_pinned(self, sid: str) -> bool:
+        if sid in self._claude_poked_sids:
+            return True
+        if self.reader is not None and hasattr(self.reader, "cached_session_ids"):
+            if sid in self.reader.cached_session_ids():
+                return True
+        rm = self._room_sessions.get(sid)
+        if isinstance(rm, dict) and str(rm.get("state") or "").lower() != "ended":
+            return True
+        return False
+
+    def _track_claude_from_room(self, sid: str, compact: dict[str, Any], *, touched: bool = False) -> None:
+        if not sid.startswith("cc-"):
+            return
+        st = str(compact.get("state") or "").lower()
+        if touched or st != "ended":
+            fpath = self._find_claude_path(sid)
+            if fpath:
+                self._claude_open_paths.add(fpath)
+        else:
+            self._claude_poked_sids.discard(sid)
+
+    def _sync_claude(
+        self,
+        changed_seqs: dict[str, int],
+        *,
+        cutoff_ms: int | None,
+        reset_sids: set[str] | None = None,
+        meta_sids: set[str] | None = None,
+    ) -> None:
         candidates: list[Path] = []
         seen_paths: set[str] = set()
 
@@ -353,46 +386,80 @@ class V2Updater:
                     if not parsers._UUID_ONLY_RE.match(stem):
                         continue
                     real_entry = os.path.realpath(entry.path)
+                    self._claude_sid_to_path["cc-" + stem.lower()] = real_entry
                     if real_entry in seen_paths:
                         continue
                     seen_paths.add(real_entry)
                     candidates.append(Path(real_entry))
 
-        # Also directly stat known open/recently-active Claude files even if dir mtime did not change (appends update file mtime, not dir mtime!).
+        # Keep every Claude session currently in V2Reader._lru on the direct-stat watchlist too.
+        if self.reader is not None and hasattr(self.reader, "cached_session_ids"):
+            for lru_sid in self.reader.cached_session_ids():
+                if lru_sid.startswith("cc-"):
+                    fpath = self._find_claude_path(lru_sid)
+                    if fpath:
+                        self._claude_open_paths.add(fpath)
+
+        # Directly stat known open/Room-active/LRU/poked Claude files even when parent dir mtime did not change.
         for fpath in list(self._claude_open_paths):
             if fpath not in seen_paths:
                 p = Path(fpath)
                 if p.is_file():
                     candidates.append(p)
                     seen_paths.add(fpath)
+                else:
+                    self._claude_open_paths.discard(fpath)
+                    self._claude_file_stats.pop(fpath, None)
 
         now = v2db.now_ms()
         for path in candidates:
+            key = str(path)
+            sid = "cc-" + path.stem.lower()
             try:
                 st = path.stat()
             except OSError:
-                self._claude_open_paths.discard(str(path))
+                self._claude_open_paths.discard(key)
+                self._claude_file_stats.pop(key, None)
+                self._claude_sid_to_path.pop(sid, None)
                 continue
-            key = str(path)
             sig = (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
-            if self._claude_file_stats.get(key) == sig:
-                continue
             mtime_ms = int(st.st_mtime * 1000)
-            if cutoff_ms is not None and mtime_ms < cutoff_ms:
-                # Fresh bootstrap: skip historical files older than cutoff (ingested on-demand if pasted/opened).
-                self._claude_file_stats[key] = sig
+            prev_sig = self._claude_file_stats.get(key)
+            pinned = self._is_claude_pinned(sid)
+            if prev_sig == sig:
+                if not pinned and (now - mtime_ms > 1_800_000):
+                    self._claude_open_paths.discard(key)
                 continue
-            self._ingest_claude_file(path, changed_seqs)
+            if (
+                cutoff_ms is not None
+                and mtime_ms < cutoff_ms
+                and prev_sig is None
+                and v2db.get_cursor(self._conn, f"claude:{key}") is None
+            ):
+                # Fresh bootstrap: skip untouched pre-cutoff files, but keep pinned Room/LRU paths on the watchlist.
+                self._claude_file_stats[key] = sig
+                if pinned:
+                    self._claude_open_paths.add(key)
+                continue
+            self._ingest_claude_file(path, changed_seqs, reset_sids=reset_sids, meta_sids=meta_sids)
             self._claude_file_stats[key] = sig
-            # Keep files active in the last 30 min on the direct-stat watchlist so appends are caught even without dir mtime changes.
-            if now - mtime_ms <= 1_800_000:
+            # Keep files active in the last 30 min OR pinned by Room (non-ended/touched) / LRU / poke on the watchlist.
+            if (now - mtime_ms <= 1_800_000) or pinned:
                 self._claude_open_paths.add(key)
             else:
                 self._claude_open_paths.discard(key)
 
-    def _ingest_claude_file(self, path: Path, changed_seqs: dict[str, int]) -> bool:
+    def _ingest_claude_file(
+        self,
+        path: Path,
+        changed_seqs: dict[str, int],
+        *,
+        reset_sids: set[str] | None = None,
+        meta_sids: set[str] | None = None,
+    ) -> bool:
         native_id = path.stem.lower()
         sid = "cc-" + native_id
+        self._claude_sid_to_path[sid] = str(path)
         cursor_key = f"claude:{path}"
         cur = v2db.get_cursor(self._conn, cursor_key) or {}
         byte_offset = int(cur.get("byte_offset") or 0)
@@ -407,6 +474,8 @@ class V2Updater:
             self._conn.execute("DELETE FROM turns WHERE session_id = ?", (sid,))
             self._conn.execute("UPDATE sessions SET turn_count = 0, rev = rev + 1 WHERE id = ?", (sid,))
             self._record_change(changed_seqs, sid, 0)
+            if reset_sids is not None:
+                reset_sids.add(sid)
 
         st = path.stat()
         mtime_ms = int(st.st_mtime * 1000)
@@ -428,8 +497,8 @@ class V2Updater:
                 created_at=_epoch_ms(rm.get("created")) or mtime_ms,
                 updated_at=max(mtime_ms, _epoch_ms(rm.get("recency")) or 0),
             )
-            if session_changed:
-                self._record_change(changed_seqs, sid, 0)
+            if session_changed and meta_sids is not None:
+                meta_sids.add(sid)
 
         for ev in events:
             if ev["kind"] == "tool_result":
@@ -474,6 +543,7 @@ class V2Updater:
         *,
         cutoff_ms: int | None,
         floor_cutoff_ms: int | None = None,
+        meta_sids: set[str] | None = None,
     ) -> None:
         if not self.opencode_db_path.is_file():
             return
@@ -608,7 +678,8 @@ class V2Updater:
                     created_at=int(sr.get("time_created") or now),
                     updated_at=max(int(sr.get("time_updated") or 0), _epoch_ms(rm.get("recency")) or 0),
                 ):
-                    self._record_change(changed_seqs, sid, 0)
+                    if meta_sids is not None:
+                        meta_sids.add(sid)
 
             # Fetch missing message rows and ordered parts using the existing (session_id, message_id, ordinal) index.
             ordered_keys = sorted(
@@ -741,7 +812,14 @@ class V2Updater:
 
     # ------------------------------------------------------------------ Antigravity / Neon
 
-    def _sync_antigravity(self, changed_seqs: dict[str, int], *, cutoff_ms: int | None) -> None:
+    def _sync_antigravity(
+        self,
+        changed_seqs: dict[str, int],
+        *,
+        cutoff_ms: int | None,
+        reset_sids: set[str] | None = None,
+        meta_sids: set[str] | None = None,
+    ) -> None:
         # 100% zero host.sqlite3 mapping: native-acp.log + line 0.
         parsers.scan_agy_acp_logs(self.agy_runs_root, self._agy_dir_mtimes, self._agy_native_to_host)
         if not self.agy_brain_root.is_dir():
@@ -766,7 +844,7 @@ class V2Updater:
             if cutoff_ms is not None and mtime_ms < cutoff_ms:
                 self._agy_file_stats[brain_id] = sig
                 continue
-            self._ingest_agy_file(brain_id, tpath, changed_seqs)
+            self._ingest_agy_file(brain_id, tpath, changed_seqs, reset_sids=reset_sids, meta_sids=meta_sids)
             self._agy_file_stats[brain_id] = sig
 
     def _resolve_agy_sid(self, brain_id: str, path: Path) -> str:
@@ -779,7 +857,15 @@ class V2Updater:
             return from_line0
         return f"agy-native:{brain_id}"
 
-    def _ingest_agy_file(self, brain_id: str, path: Path, changed_seqs: dict[str, int]) -> bool:
+    def _ingest_agy_file(
+        self,
+        brain_id: str,
+        path: Path,
+        changed_seqs: dict[str, int],
+        *,
+        reset_sids: set[str] | None = None,
+        meta_sids: set[str] | None = None,
+    ) -> bool:
         sid = self._resolve_agy_sid(brain_id, path)
         cursor_key = f"agy:{brain_id}"
         cur = v2db.get_cursor(self._conn, cursor_key) or {}
@@ -796,6 +882,8 @@ class V2Updater:
             self._conn.execute("UPDATE sessions SET turn_count = 0, rev = rev + 1 WHERE id = ?", (sid,))
             self._agy_pending.pop(sid, None)
             self._record_change(changed_seqs, sid, 0)
+            if reset_sids is not None:
+                reset_sids.add(sid)
 
         st = path.stat()
         mtime_ms = int(st.st_mtime * 1000)
@@ -817,7 +905,8 @@ class V2Updater:
                 created_at=_epoch_ms(rm.get("created")) or mtime_ms,
                 updated_at=max(mtime_ms, _epoch_ms(rm.get("recency")) or 0),
             ):
-                self._record_change(changed_seqs, sid, 0)
+                if meta_sids is not None:
+                    meta_sids.add(sid)
 
         pending = self._agy_pending.setdefault(
             sid,
@@ -942,7 +1031,14 @@ class V2Updater:
 
     # ------------------------------------------------------------------ On-demand single-session ingest
 
-    def _ingest_single(self, sid: str, changed_seqs: dict[str, int]) -> bool:
+    def _ingest_single(
+        self,
+        sid: str,
+        changed_seqs: dict[str, int],
+        *,
+        reset_sids: set[str] | None = None,
+        meta_sids: set[str] | None = None,
+    ) -> bool:
         if sid.startswith("ses_"):
             return self._ingest_opencode_single(sid, changed_seqs)
         if sid.startswith("cc-"):
@@ -955,11 +1051,13 @@ class V2Updater:
                             continue
                         candidate = Path(os.path.realpath(str(Path(pdir.path) / target_name)))
                         if candidate.is_file():
-                            ok = self._ingest_claude_file(candidate, changed_seqs)
+                            ok = self._ingest_claude_file(candidate, changed_seqs, reset_sids=reset_sids, meta_sids=meta_sids)
                             if ok:
                                 st = candidate.stat()
                                 self._claude_file_stats[str(candidate)] = (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
                                 self._claude_open_paths.add(str(candidate))
+                                self._claude_sid_to_path[sid] = str(candidate)
+                                self._claude_poked_sids.add(sid)
                             return ok
                 except OSError:
                     continue
@@ -986,7 +1084,7 @@ class V2Updater:
             if brain_id:
                 tp = self.agy_brain_root / brain_id / ".system_generated/logs/transcript_full.jsonl"
                 if tp.is_file():
-                    ok = self._ingest_agy_file(brain_id, tp, changed_seqs)
+                    ok = self._ingest_agy_file(brain_id, tp, changed_seqs, reset_sids=reset_sids, meta_sids=meta_sids)
                     if ok:
                         st = tp.stat()
                         self._agy_file_stats[brain_id] = (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
@@ -996,14 +1094,18 @@ class V2Updater:
 
     # ------------------------------------------------------------------ Room metadata (0 idle engine store FDs)
 
-    def _sync_room(self, changed_seqs: dict[str, int]) -> bool:
+    def _sync_room(self, changed_seqs: dict[str, int], *, meta_sids: set[str] | None = None) -> bool:
         engine_path = marks_bridge.resolve_engine_db_path(self._engine_db_arg)
         self.engine_db_path = engine_path
         if engine_path is None or not engine_path.is_file():
+            self._room_error = None
             return False
         try:
             from engine.room import Room
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            self._room_error = f"room_sync: {type(exc).__name__}: {exc}"
+            if self._log_error is not None:
+                self._log_error(f"room_sync import failed: {type(exc).__name__}: {exc}", exc_info=True)
             return False
 
         room = None
@@ -1014,10 +1116,10 @@ class V2Updater:
                 head_ans = room.changes(since=0, limit=1)
                 self._room_cursor = int((head_ans.get("data") or {}).get("head") or 0)
                 self._load_room_marks(room)
-                self._load_room_full(room, changed_seqs)
+                self._load_room_full(room, meta_sids=meta_sids)
                 self._room_initialized = True
                 self._room_last_full_refresh = now_mono
-                v2db.set_cursor(self._conn, "room:events", {"event_id": self._room_cursor})
+                self._room_error = None
                 return True
 
             ch = room.changes(since=self._room_cursor, limit=200)
@@ -1025,21 +1127,24 @@ class V2Updater:
             items = ch.get("items") or []
             head = int(data.get("head") or self._room_cursor)
             reset = bool(data.get("reset"))
-            periodic = (now_mono - self._room_last_full_refresh) >= 60.0
+            periodic = (now_mono - self._room_last_full_refresh) >= 300.0
             marks_witness = marks_bridge.read_marks_witness(room)
             marks_changed = marks_witness != self._room_marks_witness
 
             if not items and not reset and not periodic and not marks_changed:
+                self._room_error = None
                 return False
 
             if items or reset:
                 self._room_cursor = int(ch.get("next_cursor") or head)
-                v2db.set_cursor(self._conn, "room:events", {"event_id": self._room_cursor})
 
-            if reset or periodic or any(ev.get("program") for ev in items):
-                self._load_room_marks(room)
-                self._load_room_full(room, changed_seqs)
+            if reset or periodic:
+                # Refresh marks STRICTLY when reset or witness changed (never on periodic!).
+                if reset or marks_changed:
+                    self._load_room_marks(room)
+                self._load_room_full(room, meta_sids=meta_sids)
                 self._room_last_full_refresh = now_mono
+                self._room_error = None
                 return True
 
             changed_any = False
@@ -1047,15 +1152,30 @@ class V2Updater:
                 self._load_room_marks(room)
                 changed_any = True
 
-            affected_sids = list({ev["session"] for ev in items if ev.get("session")})
+            missing_prog_sids: set[str] = set()
+            if any(ev.get("program") for ev in items):
+                # Program events refresh ONLY room.programs (~30 ms) + any newly referenced session IDs,
+                # NEVER re-draining all Room sessions or marks on every swarm tick.
+                self._load_room_programs(room)
+                for p in self._room_programs:
+                    cid = p.get("conductor_id")
+                    if cid and cid not in self._room_sessions:
+                        missing_prog_sids.add(cid)
+                    for asid in p.get("active_sessions") or ():
+                        if asid and asid not in self._room_sessions:
+                            missing_prog_sids.add(asid)
+                changed_any = True
+
+            affected_sids = list({ev["session"] for ev in items if ev.get("session")} | missing_prog_sids)
             if affected_sids:
                 refreshed = room.sessions_by_id(affected_sids)
                 mgr_touched = False
                 for sid, sdata in refreshed.items():
-                    compact = self._compact_room_session(sdata)
+                    compact = compact_room_session(sdata)
                     self._room_sessions[sid] = compact
-                    self._apply_room_meta_to_db(sid, compact, changed_seqs)
-                    if compact.get("kind") == "manager" or compact.get("role") == "manager":
+                    self._track_claude_from_room(sid, compact, touched=True)
+                    self._apply_room_meta_to_db(sid, compact, meta_sids=meta_sids)
+                    if compact.get("kind") == "manager" or str(compact.get("role") or "").lower() == "manager":
                         mgr_touched = True
                 if mgr_touched or any("tenure" in str(ev.get("kind") or "") for ev in items):
                     self._load_room_managers(room)
@@ -1063,8 +1183,12 @@ class V2Updater:
             elif any("tenure" in str(ev.get("kind") or "") for ev in items):
                 self._load_room_managers(room)
                 changed_any = True
+            self._room_error = None
             return changed_any
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            self._room_error = f"room_sync: {type(exc).__name__}: {exc}"
+            if self._log_error is not None:
+                self._log_error(f"room_sync failed: {type(exc).__name__}: {exc}", exc_info=True)
             return False
         finally:
             if room is not None:
@@ -1073,7 +1197,7 @@ class V2Updater:
                 except Exception:  # noqa: BLE001
                     pass
 
-    def _load_room_full(self, room: Any, changed_seqs: dict[str, int]) -> None:
+    def _load_room_programs(self, room: Any) -> None:
         prog_items: list[dict[str, Any]] = []
         cursor: str | None = None
         for _ in range(10):
@@ -1114,14 +1238,73 @@ class V2Updater:
             })
         self._room_programs = programs
 
-        sess_ans = room.sessions(limit=500)
-        for sdata in sess_ans.get("items") or []:
+    def _load_room_full(self, room: Any, *, meta_sids: set[str] | None = None) -> None:
+        self._load_room_programs(room)
+
+        # Rebuild _room_sessions cleanly on full load without scanning tens of thousands of historical ended rows:
+        # 1) Drain all running sessions across backends (paged via next_cursor so >500 active sessions never truncate).
+        # 2) Drain all non-ended Claude sessions (starting/open/closed) so _claude_open_paths tracks quiet resumed chats.
+        # 3) Batch-resolve any remaining active program sessions and existing v2.sqlite3 sessions via sessions_by_id.
+        fresh_sessions: dict[str, dict[str, Any]] = {}
+
+        def _ingest_session(sdata: dict[str, Any]) -> None:
             sid = sdata.get("id")
             if not sid:
-                continue
-            compact = self._compact_room_session(sdata)
-            self._room_sessions[sid] = compact
-            self._apply_room_meta_to_db(sid, compact, changed_seqs)
+                return
+            compact = compact_room_session(sdata)
+            fresh_sessions[sid] = compact
+            self._track_claude_from_room(sid, compact)
+            self._apply_room_meta_to_db(sid, compact, meta_sids=meta_sids)
+
+        def _drain_sessions(**query_kwargs: Any) -> bool:
+            sess_cursor: str | None = None
+            for _ in range(20):
+                call_kw = dict(query_kwargs)
+                call_kw["limit"] = 500
+                if sess_cursor:
+                    call_kw["cursor"] = sess_cursor
+                try:
+                    sess_ans = room.sessions(**call_kw)
+                except TypeError:
+                    return False
+                for sdata in sess_ans.get("items") or []:
+                    _ingest_session(sdata)
+                if not sess_ans.get("has_more") or not sess_ans.get("next_cursor"):
+                    break
+                sess_cursor = sess_ans.get("next_cursor")
+            return True
+
+        used_filtered = _drain_sessions(running=True)
+        if used_filtered:
+            for claude_state in ("starting", "open", "closed"):
+                _drain_sessions(backend="claude", state=claude_state)
+        else:
+            # Minimal fallback for callers/mocks whose sessions() only accepts limit/cursor.
+            _drain_sessions()
+
+        # Ensure every session referenced by active programs or already cached in v2.sqlite3 is present in _room_sessions.
+        extra_sids: set[str] = set()
+        for p in self._room_programs:
+            cid = p.get("conductor_id")
+            if cid and cid not in fresh_sessions:
+                extra_sids.add(cid)
+            for asid in p.get("active_sessions") or ():
+                if asid and asid not in fresh_sessions:
+                    extra_sids.add(asid)
+        try:
+            for (v2_sid,) in self._conn.execute("SELECT id FROM sessions").fetchall():
+                if v2_sid and v2_sid not in fresh_sessions:
+                    extra_sids.add(v2_sid)
+        except Exception:  # noqa: BLE001
+            pass
+        if extra_sids and hasattr(room, "sessions_by_id"):
+            extra_list = sorted(extra_sids)
+            for i in range(0, len(extra_list), 500):
+                batch = room.sessions_by_id(extra_list[i : i + 500]) or {}
+                for _sid, sdata in batch.items():
+                    _ingest_session(sdata)
+
+        self._room_sessions = fresh_sessions
         self._load_room_managers(room)
 
     def _load_room_managers(self, room: Any) -> None:
@@ -1136,29 +1319,7 @@ class V2Updater:
         self._room_marks_witness = tuple(snap.get("witness") or ())
         self._room_turn_items = marks_bridge.read_turn_items(self.engine_db_path, room=room, session_names=snap.get("sessions"))
 
-    @staticmethod
-    def _compact_room_session(sdata: dict[str, Any]) -> dict[str, Any]:
-        ctx = sdata.get("context")
-        return {
-            "id": sdata.get("id"),
-            "runtime": sdata.get("backend") or _runtime_from_sid(str(sdata.get("id") or "")),
-            "program": sdata.get("program"),
-            "socket": sdata.get("socket"),
-            "parent": sdata.get("parent"),
-            "kind": sdata.get("kind"),
-            "role": sdata.get("role"),
-            "state": sdata.get("state") or "unknown",
-            "phase": sdata.get("phase"),
-            "title": sdata.get("title"),
-            "manager_session": sdata.get("manager_session"),
-            "created": sdata.get("created"),
-            "recency": sdata.get("recency"),
-            "updated_at": _epoch_ms(sdata.get("recency") or sdata.get("state_at") or sdata.get("created")) or 0,
-            "turn_live": bool(sdata.get("turn_live")),
-            "context": dict(ctx) if isinstance(ctx, dict) else None,
-        }
-
-    def _apply_room_meta_to_db(self, sid: str, meta: dict[str, Any], changed_seqs: dict[str, int]) -> None:
+    def _apply_room_meta_to_db(self, sid: str, meta: dict[str, Any], *, meta_sids: set[str] | None = None) -> None:
         # Only update sessions already present in v2.sqlite3; don't inflate DB with ancient unopened Room rows.
         exists = self._conn.execute("SELECT 1 FROM sessions WHERE id = ?", (sid,)).fetchone()
         if exists is None:
@@ -1178,16 +1339,17 @@ class V2Updater:
             created_at=_epoch_ms(meta.get("created")),
             updated_at=meta.get("updated_at") or None,
         ):
-            self._record_change(changed_seqs, sid, 0)
+            if meta_sids is not None:
+                meta_sids.add(sid)
 
     # ------------------------------------------------------------------ Daily 30-day archive prune
 
-    def _maybe_prune(self) -> None:
+    def _maybe_prune(self) -> list[str]:
         now = v2db.now_ms()
         cur = v2db.get_cursor(self._conn, "prune:last") or {}
         last_at = int(cur.get("at") or 0)
         if last_at and (now - last_at) < 86_400_000:
-            return
+            return []
         # Protect any currently open/Manager sessions known by Room.
         protected = {
             sid
@@ -1201,14 +1363,27 @@ class V2Updater:
             current_ms=now,
             protected_ids=protected,
         )
+        for pmeta in res.get("pruned_sessions") or []:
+            psid = pmeta.get("id") or ""
+            rt = pmeta.get("runtime") or ""
+            sp = pmeta.get("source_path")
+            nat = pmeta.get("native_id")
+            if rt == "claude" and isinstance(sp, str) and sp:
+                self._claude_file_stats.pop(sp, None)
+                self._claude_open_paths.discard(sp)
+                try:
+                    rp = os.path.realpath(sp)
+                    self._claude_file_stats.pop(rp, None)
+                    self._claude_open_paths.discard(rp)
+                except OSError:
+                    pass
+                self._claude_sid_to_path.pop(psid, None)
+                self._claude_poked_sids.discard(psid)
+            elif rt == "antigravity" and isinstance(nat, str) and nat:
+                self._agy_file_stats.pop(nat, None)
+                self._agy_pending.pop(psid, None)
         v2db.set_cursor(self._conn, "prune:last", {"at": now, "pruned": res["pruned"]}, ts_ms=now)
+        self._conn.commit()
         with self._metrics_lock:
-            self._last_prune = res
-
-
-def _runtime_from_sid(sid: str) -> str:
-    if sid.startswith("ses_"):
-        return "opencode"
-    if sid.startswith("agy-"):
-        return "antigravity"
-    return "claude"
+            self._last_prune = {k: v for k, v in res.items() if k != "pruned_sessions"}
+        return list(res.get("pruned_ids") or [])

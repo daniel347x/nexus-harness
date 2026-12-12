@@ -2,39 +2,18 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 import threading
-import zlib
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable
 
 import db as v2db
 import marks_bridge
+from marks_bridge import compact_room_session, is_manager_session, is_program_archived_or_sealed
 
-DEFAULT_HISTORY_DB = Path.home() / ".local/state/opencode-companion/history/archive.sqlite3"
 DEFAULT_CACHE_MAX = 20
-_ARCHIVE_BANNER_RE = re.compile(r"⚠️⚠️⚠️ ARCHIVED NODE(?::.*| · .*)?")
 _STATUS_SORT_ORDER = {"running": 0, "waiting": 1, "paused": 2, "halted": 3, "done": 4, "UNKNOWN": 5}
-
-
-def _is_program_archived_or_sealed(prog: dict[str, Any]) -> bool:
-    if not isinstance(prog, dict):
-        return False
-    if str(prog.get("status") or "").lower() == "sealed":
-        return True
-    if prog.get("archived") is True:
-        return True
-    lc = prog.get("lifecycle")
-    if isinstance(lc, dict) and (lc.get("sealed") or lc.get("sealed_at")):
-        return True
-    name = prog.get("name")
-    if isinstance(name, str) and name:
-        first_line = name.partition("\n")[0]
-        if _ARCHIVE_BANNER_RE.fullmatch(first_line):
-            return True
-    return False
 
 
 def _row_to_turn(
@@ -82,41 +61,11 @@ def _public_turn(turn: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in turn.items() if k != "_raw_tools"}
 
 
-def _compact_room_session(sdata: dict[str, Any]) -> dict[str, Any]:
-    """Project Room.session() data into V2Reader's compact RAM shape (preserving Room context verbatim)."""
-    sid = str(sdata.get("id") or "")
-    ctx = sdata.get("context")
-    rec = sdata.get("recency") or sdata.get("state_at") or sdata.get("created")
-    updated_ms = 0
-    if isinstance(rec, (int, float)) and not isinstance(rec, bool) and rec > 0:
-        updated_ms = int(rec * 1000) if rec < 1e11 else int(rec)
-    rt = sdata.get("backend")
-    if not rt:
-        rt = "opencode" if sid.startswith("ses_") else ("antigravity" if sid.startswith("agy-") else "claude")
-    return {
-        "id": sid,
-        "runtime": rt,
-        "program": sdata.get("program"),
-        "socket": sdata.get("socket"),
-        "parent": sdata.get("parent"),
-        "kind": sdata.get("kind"),
-        "role": sdata.get("role"),
-        "state": sdata.get("state") or "unknown",
-        "phase": sdata.get("phase"),
-        "title": sdata.get("title"),
-        "created": sdata.get("created"),
-        "recency": sdata.get("recency"),
-        "updated_at": updated_ms,
-        "turn_live": bool(sdata.get("turn_live")),
-        "context": dict(ctx) if isinstance(ctx, dict) else None,
-    }
-
-
 # @beacon[
 #   id=opc-v2@V2Reader,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU, and in-memory Room programs/managers/context/marks/turn-items snapshot (archived/sealed excluded; canonical Room status, turn_live, Room.session context, bounded recent Managers from Room.tenures+Room.sessions, and Room.marks/Room.notes snapshots passed through without V2 derivation, with on-demand Room.session + Room.marks(kind="name") enrichment for direct or older session opens; turns stamped with canonical V1 subjects including deterministic Neon UUIDv5) refreshed via updater notify() or immediate mark writeback with zero reader polling threads.,
+#   comment=Sole serialized reader over v2.sqlite3 (one mode=ro connection guarded by one lock), bounded 20-conversation RAM LRU with generation-safe invalidation, exact per-session min_dirty_seq delta tracking and reset_epoch convergence, Room.turns fallback (zero raw archive.sqlite3 SQL), and in-memory Room programs/managers/context/marks/turn-items snapshot refreshed via updater notify() or immediate mark writeback with zero reader polling threads.,
 # ]
 class V2Reader:
     def __init__(
@@ -124,11 +73,11 @@ class V2Reader:
         db_path: Path | str = v2db.DEFAULT_DB_PATH,
         *,
         cache_max: int = DEFAULT_CACHE_MAX,
-        history_db_path: Path | str | None = DEFAULT_HISTORY_DB,
+        engine_db_path: Path | str | None | Any = marks_bridge.USE_DEFAULT_ENGINE_DB,
     ) -> None:
         self.db_path = Path(db_path)
         self.cache_max = max(1, int(cache_max))
-        self.history_db_path = Path(history_db_path) if history_db_path is not None else None
+        self._engine_db_arg = engine_db_path
 
         self._db_lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
@@ -136,6 +85,12 @@ class V2Reader:
         self._cache_lock = threading.Lock()
         self._cond = threading.Condition(self._cache_lock)
         self._lru: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._notify_gen: dict[str, int] = {}
+        self._evict_gen: dict[str, int] = {}
+        self._dirty_history: dict[str, list[tuple[int, int]]] = {}
+        self._rev_changes: dict[str, list[tuple[int, int]]] = {}
+        self._rev_changes_floor: dict[str, int] = {}
+        self._reset_epoch: dict[str, int] = {}
 
         # In-memory Room programs, recent Managers & global marks/turn-items snapshots (Room owns all; never stored in v2.sqlite3).
         self._programs_list: list[dict[str, Any]] = []
@@ -174,6 +129,11 @@ class V2Reader:
             self._conn = v2db.open_ro(self.db_path)
         return self._conn
 
+    def cached_session_ids(self) -> set[str]:
+        """Return session IDs currently held in V2Reader's RAM LRU (used by updater's Claude watchlist)."""
+        with self._cache_lock:
+            return set(self._lru.keys())
+
     def notify(
         self,
         changed_seqs: dict[str, int] | set[str],
@@ -183,21 +143,54 @@ class V2Reader:
         marks_snapshot: dict[str, Any] | None = None,
         recent_managers: list[dict[str, Any]] | None = None,
         turn_items_snapshot: dict[str, Any] | None = None,
+        reset_sids: set[str] | list[str] | None = None,
+        evicted_sids: set[str] | list[str] | None = None,
+        meta_changed_sids: set[str] | list[str] | None = None,
     ) -> None:
-        """Called by V2Updater after a commit to mark cached conversations dirty and refresh RAM programs/marks."""
+        """Called by V2Updater after a commit to mark cached conversations dirty, handle resets/evictions, and refresh RAM snapshots."""
         seq_map = changed_seqs if isinstance(changed_seqs, dict) else {sid: 0 for sid in changed_seqs}
+        reset_set = set(reset_sids or ())
+        evict_set = set(evicted_sids or ())
+        meta_set = set(meta_changed_sids or ())
         with self._cond:
+            for sid in evict_set:
+                self._lru.pop(sid, None)
+                self._room_probed.discard(sid)
+                self._dirty_history.pop(sid, None)
+                self._rev_changes.pop(sid, None)
+                self._rev_changes_floor.pop(sid, None)
+                self._notify_gen[sid] = self._notify_gen.get(sid, 0) + 1
+                self._evict_gen[sid] = self._evict_gen.get(sid, 0) + 1
+            for sid in reset_set:
+                self._reset_epoch[sid] = self._reset_epoch.get(sid, 0) + 1
+                self._rev_changes.pop(sid, None)
+                self._rev_changes_floor.pop(sid, None)
             for sid, min_seq in seq_map.items():
+                eff_min = 0 if sid in reset_set else int(min_seq)
+                gen = self._notify_gen.get(sid, 0) + 1
+                self._notify_gen[sid] = gen
+                hist = self._dirty_history.setdefault(sid, [])
+                hist.append((gen, eff_min))
+                if len(hist) > 64:
+                    collapsed = min(sq for _, sq in hist[:-32])
+                    self._dirty_history[sid] = [(hist[-33][0], collapsed), *hist[-32:]]
                 entry = self._lru.get(sid)
                 if entry is not None:
                     prev_dirty = entry.get("dirty_from_seq")
                     entry["dirty"] = True
-                    entry["dirty_from_seq"] = min_seq if prev_dirty is None else min(prev_dirty, min_seq)
+                    entry["dirty_from_seq"] = 0 if sid in reset_set else (eff_min if prev_dirty is None else min(prev_dirty, eff_min))
+            for sid in meta_set:
+                if sid in seq_map or sid in evict_set:
+                    continue
+                self._notify_gen[sid] = self._notify_gen.get(sid, 0) + 1
+                entry = self._lru.get(sid)
+                if entry is not None:
+                    entry["meta_dirty"] = True
             if programs_snapshot is not None:
                 self._programs_list = programs_snapshot
             if room_sessions is not None:
-                # Preserve on-demand enriched Room metadata for currently cached older LRU sessions not in top-500.
-                kept = {k: v for k, v in self._room_sessions.items() if k in self._lru and k not in room_sessions}
+                # Preserve on-demand enriched Room metadata for currently cached older LRU sessions not in snapshot.
+                kept = {k: v for k, v in self._room_sessions.items() if k in self._lru and k not in room_sessions and k not in evict_set}
                 self._room_sessions = {**kept, **room_sessions}
                 self._room_probed.clear()
             if recent_managers is not None:
@@ -214,10 +207,13 @@ class V2Reader:
                 or marks_snapshot is not None
                 or recent_managers is not None
                 or seq_map
+                or meta_set
+                or reset_set
+                or evict_set
             ):
                 self._programs_rev += 1
                 self._programs_payload_cache = None
-                if seq_map or marks_snapshot is not None:
+                if seq_map or marks_snapshot is not None or reset_set or evict_set:
                     self._rounds_rev += 1
             self._cond.notify_all()
 
@@ -367,7 +363,7 @@ class V2Reader:
         prog_map: dict[str, dict[str, Any]] = {}
         for p in programs_copy:
             h = p.get("handle")
-            if not h or _is_program_archived_or_sealed(p):
+            if not h or is_program_archived_or_sealed(p):
                 continue
             slist = by_program.get(h, [])
             max_upd = max([int(p.get("updated_at") or 0)] + [int(s.get("updated_at") or 0) for s in slist])
@@ -425,24 +421,30 @@ class V2Reader:
     ) -> dict[str, Any] | None:
         with self._cache_lock:
             cached = self._lru.get(sid)
+            start_gen = self._notify_gen.get(sid, 0)
+            start_evict = self._evict_gen.get(sid, 0)
             if cached is not None:
                 self._lru.move_to_end(sid)
-                if not cached.get("dirty"):
+                if not cached.get("dirty") and not cached.get("meta_dirty"):
                     return cached
-                dirty_from = int(cached.get("dirty_from_seq") or 0)
+                meta_only = (not cached.get("dirty")) and bool(cached.get("meta_dirty"))
+                dirty_from = int(cached.get("dirty_from_seq") or 0) if not meta_only else -1
                 existing_turns = list(cached["turns"])
+                prev_rev: int | None = int(cached["rev"])
             else:
+                meta_only = False
                 dirty_from = 0
                 existing_turns = []
+                prev_rev = None
 
-        # Single serialized DB read.
+        # Single serialized DB read (outside _cache_lock; guarded by start_gen/start_evict on writeback).
         meta_row = None
         new_turn_rows: list[sqlite3.Row] = []
         if self.db_path.is_file():
             with self._db_lock:
                 con = self._ro_conn()
                 meta_row = con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
-                if meta_row is not None:
+                if meta_row is not None and not meta_only:
                     new_turn_rows = con.execute(
                         "SELECT seq, native_turn_id, role, ts, text, thinking, thinking_z, tools_json, "
                         "model, input_tokens, output_tokens, cache_read_tokens "
@@ -456,6 +458,7 @@ class V2Reader:
                     con = self._ro_conn()
                     meta_row = con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
                     if meta_row is not None:
+                        meta_only = False
                         dirty_from = 0
                         existing_turns = []
                         new_turn_rows = con.execute(
@@ -466,15 +469,15 @@ class V2Reader:
                         ).fetchall()
 
         if meta_row is None:
-            # Optional read-only fallback to History archive if live native store is gone.
-            return self._read_history_fallback(sid)
+            # Centralized Room.turns fallback when session is not in live v2.sqlite3 (zero raw archive.sqlite3 SQL).
+            return self._read_room_turns_fallback(sid)
 
         meta = dict(meta_row)
         # Overlay freshest Room metadata from RAM if available.
         with self._cache_lock:
             rm = self._room_sessions.get(sid)
             if rm:
-                for key in ("program", "role", "kind", "socket", "state", "title"):
+                for key in ("program", "role", "kind", "socket", "state", "title", "manager_session"):
                     if rm.get(key) and not meta.get(key):
                         meta[key] = rm[key]
                 if rm.get("state"):
@@ -483,106 +486,56 @@ class V2Reader:
         # Merge incrementally fetched turns onto existing RAM turn list.
         rt = str(meta.get("runtime") or "")
         nat_id = meta.get("native_id")
-        if dirty_from == 0 or not existing_turns:
+        if meta_only:
+            merged_turns = existing_turns
+        elif dirty_from == 0 or not existing_turns:
             merged_turns = [_row_to_turn(r, session_id=sid, runtime=rt, native_id=nat_id) for r in new_turn_rows]
         else:
             prefix = [t for t in existing_turns if t["seq"] < dirty_from]
             merged_turns = prefix + [_row_to_turn(r, session_id=sid, runtime=rt, native_id=nat_id) for r in new_turn_rows]
 
-        entry = {
+        new_rev = int(meta["rev"])
+        entry: dict[str, Any] = {
             "meta": meta,
-            "rev": int(meta["rev"]),
+            "rev": new_rev,
             "turns": merged_turns,
             "dirty": False,
             "dirty_from_seq": None,
+            "meta_dirty": False,
             "source": "v2",
         }
         with self._cache_lock:
+            if self._evict_gen.get(sid, 0) != start_evict:
+                return None
+            if not meta_only and prev_rev is not None and new_rev > prev_rev:
+                if sid not in self._rev_changes_floor:
+                    self._rev_changes_floor[sid] = prev_rev
+                changes = self._rev_changes.setdefault(sid, [])
+                changes.append((new_rev, max(0, dirty_from)))
+                if len(changes) > 64:
+                    drop = changes[:-48]
+                    self._rev_changes_floor[sid] = drop[-1][0]
+                    self._rev_changes[sid] = changes[-48:]
+            elif prev_rev is None:
+                self._rev_changes_floor.setdefault(sid, new_rev)
+
+            cur_gen = self._notify_gen.get(sid, 0)
+            if cur_gen != start_gen:
+                pending_seqs = [sq for g, sq in self._dirty_history.get(sid, ()) if g > start_gen]
+                if pending_seqs:
+                    entry["dirty"] = True
+                    entry["dirty_from_seq"] = min(pending_seqs)
+                else:
+                    entry["meta_dirty"] = True
             self._lru[sid] = entry
             self._lru.move_to_end(sid)
             while len(self._lru) > self.cache_max:
-                self._lru.popitem(last=False)
+                evicted_k, _ = self._lru.popitem(last=False)
+                self._dirty_history.pop(evicted_k, None)
         return entry
 
-    def _read_history_fallback(self, sid: str) -> dict[str, Any] | None:
-        if self.history_db_path is None or not self.history_db_path.is_file():
-            return None
-        con: sqlite3.Connection | None = None
-        try:
-            con = sqlite3.connect(f"file:{self.history_db_path}?mode=ro", uri=True)
-            con.row_factory = sqlite3.Row
-            con.execute("PRAGMA busy_timeout=2000")
-            srow = con.execute(
-                "SELECT key, id, backend, title, program_core, role, socket, created_at, last_at, turns "
-                "FROM sessions WHERE id = ? ORDER BY last_at DESC LIMIT 1",
-                (sid,),
-            ).fetchone()
-            if srow is None:
-                return None
-            brow = con.execute("SELECT body FROM bodies WHERE key = ?", (srow["key"],)).fetchone()
-            turns_out: list[dict[str, Any]] = []
-            if brow is not None and brow["body"]:
-                payload = json.loads(zlib.decompress(brow["body"]).decode("utf-8", errors="replace"))
-                raw_turns = payload.get("turns") if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
-                for idx, rt in enumerate(raw_turns or []):
-                    if not isinstance(rt, dict):
-                        continue
-                    role = rt.get("role") if rt.get("role") in ("user", "assistant", "system") else "assistant"
-                    tools_raw = rt.get("tools") or []
-                    pub_tools = [
-                        {
-                            "id": str(t.get("id") or f"hist-{idx}-{ti}"),
-                            "name": str(t.get("name") or "tool"),
-                            "status": str(t.get("status") or "ok"),
-                            "in_preview": str(t.get("preview") or ""),
-                            "in_bytes": len(str(t.get("preview") or "")),
-                            "out_preview": "",
-                            "out_bytes": 0,
-                            "has_ref": False,
-                        }
-                        for ti, t in enumerate(tools_raw)
-                        if isinstance(t, dict)
-                    ]
-                    turns_out.append({
-                        "seq": idx,
-                        "native_turn_id": f"hist-{idx}",
-                        "subject": None,
-                        "role": role,
-                        "ts": int(rt.get("ts") or rt.get("time") or srow["last_at"] or 0),
-                        "text": str(rt.get("text") or ""),
-                        "thinking": None,
-                        "tools": pub_tools,
-                        "_raw_tools": [],
-                        "model": rt.get("model"),
-                        "input_tokens": None,
-                        "output_tokens": None,
-                        "cache_read_tokens": None,
-                    })
-            meta = {
-                "id": sid,
-                "runtime": srow["backend"],
-                "native_id": sid,
-                "source_path": None,
-                "program": f"[ap:{srow['program_core']}]" if srow["program_core"] else None,
-                "role": srow["role"],
-                "kind": "history",
-                "socket": srow["socket"],
-                "parent_id": None,
-                "title": srow["title"] or sid,
-                "state": "archived",
-                "model": None,
-                "created_at": int(srow["created_at"] or 0),
-                "updated_at": int(srow["last_at"] or 0),
-                "turn_count": len(turns_out),
-                "rev": 1,
-                "from_history_fallback": True,
-            }
-            return {"meta": meta, "rev": 1, "turns": turns_out, "dirty": False, "dirty_from_seq": None, "source": "history"}
-        except (sqlite3.Error, zlib.error, ValueError, OSError):
-            return None
-        finally:
-            if con is not None:
-                con.close()
+    def _read_room_turns_fallback(self, sid: str) -> dict[str, Any] | None:
+        return marks_bridge.read_room_turns(self._engine_db_arg, sid)
 
     def _session_context(self, sid: str) -> dict[str, Any] | None:
         with self._cache_lock:
@@ -641,7 +594,7 @@ class V2Reader:
             self._room_probed.add(sid)
             sdata = info.get("session")
             if isinstance(sdata, dict) and sdata.get("id") == sid:
-                self._room_sessions[sid] = _compact_room_session(sdata)
+                self._room_sessions[sid] = compact_room_session(sdata)
             smarks = info.get("marks")
             if isinstance(smarks, dict):
                 sessions_map = dict(self._marks_snapshot.get("sessions") or {})
@@ -654,7 +607,7 @@ class V2Reader:
         with self._cache_lock:
             rm = self._room_sessions.get(sid)
             if isinstance(rm, dict):
-                for key in ("program", "role", "kind", "socket", "title"):
+                for key in ("program", "role", "kind", "socket", "title", "manager_session"):
                     if rm.get(key) and not meta.get(key):
                         meta[key] = rm[key]
                 if rm.get("state"):
@@ -675,6 +628,9 @@ class V2Reader:
                 if isinstance(sm, dict)
                 else {"starred": False, "pinned": False, "name": None, "manager_session": None, "tags": []}
             )
+            if not meta.get("manager_session") and meta["marks"].get("manager_session"):
+                meta["manager_session"] = meta["marks"]["manager_session"]
+            meta["is_manager"] = is_manager_session(meta, session_marks=meta["marks"])
             meta["display_name"] = meta["marks"]["name"] or meta.get("title") or sid
         return meta
 
@@ -692,7 +648,7 @@ class V2Reader:
         entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
         if entry is None:
             if isinstance(info, dict) and isinstance(info.get("session"), dict):
-                compact = _compact_room_session(info["session"])
+                compact = compact_room_session(info["session"])
                 base_meta = {
                     "id": sid,
                     "runtime": compact["runtime"],
@@ -725,6 +681,7 @@ class V2Reader:
         rev: int = 0,
         limit: int = 500,
         wait_s: float = 0.0,
+        reset_epoch: int | None = None,
         on_demand_ingest: Callable[[str], bool] | None = None,
         on_demand_room: Callable[..., dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
@@ -736,20 +693,33 @@ class V2Reader:
         if entry is None:
             return None
 
-        # Fast-path: client already holds current revision and tail seq; optionally wait briefly for notify().
+        with self._cache_lock:
+            cur_epoch = self._reset_epoch.get(sid, 0)
         last_seq = entry["turns"][-1]["seq"] if entry["turns"] else -1
-        if rev > 0 and entry["rev"] == rev and after_seq >= last_seq:
+        did_reset = (reset_epoch is not None and reset_epoch != cur_epoch) or (after_seq >= 0 and last_seq < after_seq)
+
+        # Fast-path: client already holds current revision, epoch, and tail seq; optionally wait briefly for notify().
+        if not did_reset and rev > 0 and entry["rev"] == rev and after_seq >= last_seq:
             if wait_s > 0 and entry["source"] == "v2":
                 capped = min(float(wait_s), 15.0)
                 with self._cond:
                     cached = self._lru.get(sid)
-                    if cached is not None and not cached.get("dirty") and cached["rev"] == rev:
+                    if (
+                        cached is not None
+                        and not cached.get("dirty")
+                        and not cached.get("meta_dirty")
+                        and cached["rev"] == rev
+                        and self._reset_epoch.get(sid, 0) == cur_epoch
+                    ):
                         self._cond.wait(timeout=capped)
                 entry = self._load_or_refresh_entry(sid)
                 if entry is None:
                     return None
+                with self._cache_lock:
+                    cur_epoch = self._reset_epoch.get(sid, 0)
                 last_seq = entry["turns"][-1]["seq"] if entry["turns"] else -1
-            if entry["rev"] == rev and after_seq >= last_seq:
+                did_reset = (reset_epoch is not None and reset_epoch != cur_epoch) or (after_seq >= 0 and last_seq < after_seq)
+            if not did_reset and entry["rev"] == rev and after_seq >= last_seq:
                 return {
                     "ok": True,
                     "changed": False,
@@ -757,16 +727,29 @@ class V2Reader:
                     "context": self._session_context(sid),
                     "session_marks": self._session_marks(sid),
                     "rev": entry["rev"],
+                    "reset_epoch": cur_epoch,
                     "turn_count": len(entry["turns"]),
                     "turns": [],
                     "has_more": False,
                 }
 
-        # When rev advanced while after_seq is already near tail, include the last few turns so in-place settlements
-        # (streaming assistant text or newly attached tool_result previews) update cleanly on the client!
+        # Use exact recorded min_dirty_seq when rev advanced (catching patch_tool_result >6 turns back),
+        # or resend from seq 0 on inode/truncation reset_epoch change.
         effective_after = after_seq
-        if rev > 0 and entry["rev"] != rev and after_seq >= 0:
-            effective_after = max(-1, after_seq - 6)
+        if did_reset:
+            effective_after = -1
+        elif rev > 0 and entry["rev"] != rev and after_seq >= 0:
+            with self._cache_lock:
+                floor = self._rev_changes_floor.get(sid)
+                changes = list(self._rev_changes.get(sid, ()))
+            if floor is not None and rev >= floor:
+                changed_after = [mseq for r, mseq in changes if r > rev]
+                if changed_after:
+                    effective_after = min(after_seq, min(changed_after) - 1)
+                else:
+                    effective_after = after_seq
+            else:
+                effective_after = max(-1, after_seq - 6)
 
         limit = max(1, min(int(limit), 2000))
         sliced = [t for t in entry["turns"] if t["seq"] > effective_after]
@@ -776,6 +759,8 @@ class V2Reader:
         return {
             "ok": True,
             "changed": True,
+            "reset": did_reset,
+            "reset_epoch": cur_epoch,
             "session_id": sid,
             "session": meta,
             "context": meta.get("context"),
@@ -911,6 +896,12 @@ class V2Reader:
             entry["note_version"] = ti.get("note_version")
         return session_marks
 
+    # @beacon[
+    #   id=opc-v2@V2Reader.get_rounds,
+    #   slice_labels=opc-v2,opc-v2-reader,opc-v2-rounds,
+    #   kind=ast,
+    #   comment=Unified V2 Rounds and Starred projection: scope='all' lists Room starred, noted, and tagged turns with cleared-star metadata retention and Desk source stamps; scope='conversation' joins LRU turns with fresh Room session marks (no stale RAM resurrection), enforces D1 Manager-only read/unread eligibility, and annotates Desk-stamped turns.,
+    # ]
     def get_rounds(
         self,
         *,
@@ -1050,13 +1041,14 @@ class V2Reader:
         self._ensure_room_enrichment(sid, on_demand_room, always_refresh=False)
         entry = self._load_or_refresh_entry(sid, on_demand_ingest=on_demand_ingest)
         smarks = on_demand_session_marks(sid) if on_demand_session_marks is not None else None
-        if isinstance(smarks, dict) and smarks.get("ok"):
+        smarks_ok = isinstance(smarks, dict) and bool(smarks.get("ok")) and bool(smarks.get("available"))
+        if smarks_ok:
             if smarks.get("tag_defs"):
                 tag_defs = list(smarks["tag_defs"])
             if "round_reads_since" in smarks and smarks["round_reads_since"] is not None:
                 since = smarks["round_reads_since"]
-        turn_marks = (smarks.get("turns") or {}) if isinstance(smarks, dict) else {}
-        sess_mark_obj = (smarks.get("session") or {}) if isinstance(smarks, dict) else {}
+        turn_marks = (smarks.get("turns") or {}) if smarks_ok else {}
+        sess_mark_obj = (smarks.get("session") or {}) if smarks_ok else {}
 
         if entry is None:
             return {
@@ -1066,6 +1058,7 @@ class V2Reader:
                 "session_id": sid,
                 "session_name": sess_mark_obj.get("name") or sid,
                 "program": (room_sess_map.get(sid) or {}).get("program"),
+                "is_manager": is_manager_session(room_sess_map.get(sid), session_marks=sess_mark_obj),
                 "rev": rounds_rev,
                 "round_reads_since": since,
                 "tag_defs": tag_defs,
@@ -1074,6 +1067,7 @@ class V2Reader:
             }
 
         meta = self._overlay_live_meta(sid, entry["meta"])
+        is_mgr = is_manager_session(meta, session_marks=sess_mark_obj or meta.get("marks"))
         sess_name = sess_mark_obj.get("name") or meta.get("display_name") or meta.get("title") or sid
         prog = meta.get("program")
         rt = meta.get("runtime") or "claude"
@@ -1085,15 +1079,21 @@ class V2Reader:
             role = str(turn.get("role") or "assistant")
             text = str(turn.get("text") or "")
             has_prose = bool(text.strip()) and role in ("user", "assistant")
-            tm = turn_marks.get(subj) if subj else None
+            tm = turn_marks.get(subj) if (smarks_ok and subj) else None
             ti = ti_items.get(subj) if subj else None
-            starred = bool((tm and tm.get("starred")) or (ti and ti.get("starred")))
+            if smarks_ok:
+                # Fresh Room.marks for this session is authoritative: never let stale RAM ti resurrect cleared stars/tags.
+                starred = bool(tm.get("starred")) if isinstance(tm, dict) else False
+                tags = list(tm.get("tags") or []) if isinstance(tm, dict) else []
+            else:
+                starred = bool(ti and ti.get("starred"))
+                tags = list(ti.get("tags") or []) if ti else []
             note_text = str(ti.get("note") or "") if ti else ""
-            tags = list(tm.get("tags") or []) if (tm and tm.get("tags")) else (list(ti.get("tags") or []) if ti else [])
             if not has_prose and not starred and not note_text.strip() and not tags:
                 continue
             ts_ms = int(turn.get("ts") or 0)
-            is_prose_round = bool(role == "assistant" and text.strip() and subj)
+            # D1 strict rule: read dots and unread counts ONLY on canonical Manager sessions' assistant prose turns.
+            is_prose_round = bool(is_mgr and role == "assistant" and text.strip() and subj)
             read_val: bool | None = None
             if is_prose_round:
                 explicit_read = tm.get("read") if isinstance(tm, dict) else None
@@ -1135,6 +1135,7 @@ class V2Reader:
             "session_id": sid,
             "session_name": sess_name,
             "program": prog,
+            "is_manager": is_mgr,
             "rev": f"{entry['rev']}:{rounds_rev}",
             "round_reads_since": since,
             "tag_defs": tag_defs,

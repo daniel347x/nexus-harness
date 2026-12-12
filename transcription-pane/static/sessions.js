@@ -1,8 +1,51 @@
 /* Read-only live/history viewer. One editor/target receiver and one server mailbox remain authoritative. */
 (() => {
   'use strict';
-  const {createConversation,DEFAULT_LIMITS}=globalThis.opcConversation;
-  const {projectEvent}=globalThis.opcConversationRow;
+  const DEFAULT_LIMITS=globalThis.opcConversation?.DEFAULT_LIMITS || Object.freeze({pageBytes:65536,maxWindowBytes:2097152,maxResidentRows:null,checkpoints:32});
+  const SELECTION_ROLE_FIELDS=['role','displayRole','ocRole','kind'];
+  const SELECTION_PROG_RE=/^[A-Z0-9]{6}$/;
+  function selectionLib() {
+    if(globalThis.opcConversationSelection)return globalThis.opcConversationSelection;
+    const plain=v=>!!v && typeof v==='object' && !Array.isArray(v);
+    const txt=v=>typeof v==='string' && v!==''?v:null;
+    const viewIdOf=id=>{const s=plain(id)?id:{};return txt(s.projection) && txt(s.sessionKey)?s.projection+':'+s.sessionKey+':'+(s.scope || '')+':'+(s.leaf || ''):null;};
+    const roleFactsOf=facts=>{
+      if(!plain(facts))return {role:'unknown',provenance:null,isManager:false,isMain:false};
+      const rec=plain(facts.roleFacts)?facts.roleFacts:null;
+      let r=null,prov=null;
+      if(rec && txt(rec.role) && rec.role!=='unknown'){r=rec.role;prov=typeof rec.provenance==='string'?rec.provenance:null;}
+      else{for(const f of SELECTION_ROLE_FIELDS){if(txt(facts[f]) && facts[f]!=='unknown'){r=facts[f];prov=typeof facts.roleSource==='string'?facts.roleSource:f;break;}}}
+      if(r===null)r='unknown';
+      if(txt(facts.agentId) || r.toLowerCase()==='subagent')r='subagent';
+      const sl=facts.scopeLabel;
+      return {role:r,provenance:prov,isManager:r.toLowerCase()==='manager',isMain:rec && typeof rec.isMain==='boolean'?rec.isMain:!txt(facts.agentId) && (sl===undefined || sl===null || sl==='main')};
+    };
+    const describe=(facts,identity={})=>{
+      const s=plain(facts)?facts:{},g=plain(s.descriptor)?s.descriptor:null;
+      if(g && txt(g.sessionKey))return {viewId:g.viewId ?? null,sessionKey:g.sessionKey,roleFacts:roleFactsOf({roleFacts:g.roleFacts}),program:g.program ?? null,title:g.title ?? null,label:g.label ?? null};
+      const w=plain(identity)?identity:{};
+      return {viewId:viewIdOf(w),sessionKey:w.sessionKey!==undefined?w.sessionKey:null,roleFacts:roleFactsOf(s),program:typeof s.program==='string' && SELECTION_PROG_RE.test(s.program)?s.program:null,title:txt(s.title),label:txt(s.label)};
+    };
+    const createConversationSelection=({present,targetOwner}={})=>{
+      let seq=0,rev=0,lastPressAt=0;
+      const attached=new Map();
+      const begin=(kind='view')=>{seq++;if(kind==='manager')rev++;lastPressAt=Date.now();return {id:seq,kind,selectionRevision:rev,at:lastPressAt};};
+      const current=intent=>!intent || intent.id===seq;
+      const openTarget=async (target,{readOnly=false,intent=null,manager=false}={})=>{
+        const useIntent=intent || begin(manager?'manager':'view');
+        if(!current(useIntent))return {outcome:'superseded',intent:useIntent};
+        if(manager && targetOwner?.choose)targetOwner.choose({target,intent:useIntent,selectionRevision:useIntent.selectionRevision});
+        const out=await present?.({phase:'open',target,readOnly,intent:useIntent});
+        if(manager && current(useIntent) && targetOwner?.settle)targetOwner.settle({target,intent:useIntent});
+        return out ?? {outcome:'presented',intent:useIntent};
+      };
+      return {begin,current,snapshot:()=>({intent:{id:seq,selectionRevision:rev},selectionRevision:rev,lastPressAt,attached:[...attached.keys()]}),
+        attached:id=>attached.has(id),attach:(id,m)=>attached.set(id,m),detach:id=>attached.delete(id),
+        chooseManager:(t,o={})=>openTarget(t,{...o,readOnly:false,manager:true}),
+        chooseView:(t,o={})=>openTarget(t,{...o,manager:false})};
+    };
+    return {viewIdOf,roleFactsOf,describe,createConversationSelection};
+  }
   // Sidebar: host summaries are paged independently of on-demand native history. Each group lists
   // GROUP_PAGE sessions at a time behind its own "show more"; optional row details are viewport-only.
   const GROUP_PAGE = 30;
@@ -77,14 +120,14 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Viewer and Programs adapter: injects desktop transport, selection-owned exact binding renewal and geometry into the shared model and paints its patches. One conversation-selection owner routes opens, starred Shows, reconnects and the synchronous Manager target handoff under the latest press, attaching an already shown view without resetting it. Programs, Rounds and owned scroll writes stay in the shell; the model owns renewal, reads and the exact destination of deliberate jumps.,
+  //   comment=Desktop Programs sidebar and direct-mounted V2 Conversation/Rounds shell adapter (plus phone m-programs.html sidebarOnly mode): owns sidebar inventory, program trees, Send/Refine target handoff, View, Dictation/Reply/Read-Aloud/Note-Editor/Tool-Inspector callbacks, and direct V2 mounts with zero conversation*.js dependencies on desktop.,
   // ]
   function createClaudeHistory(doc = document, {reader,clock:timers,limits={}} = doc.currentScript?.conversationDependencies || {}) {
     // C13 dependencies only: default IO/scheduling keep the original late browser lookup.
     // Explicit fixture dependencies stay owned by their reader/clock, not later window substitutions.
     const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
-    // The one selection owner's pure half (conversation-selection.js): every page and sandbox loads it before this shell.
-    const {roleFactsOf,describe}=globalThis.opcConversationSelection;
+    const selLib=selectionLib();
+    const {roleFactsOf,describe,viewIdOf}=selLib;
     const fetch=reader ? reader.fetch.bind(reader) : (...args)=>globalThis.fetch(...args);
     const setTimeout=timers ? timers.setTimeout?.bind(timers) : (...args)=>globalThis.setTimeout(...args),
       clearTimeout=timers ? timers.clearTimeout?.bind(timers) : (...args)=>globalThis.clearTimeout(...args),
@@ -137,67 +180,10 @@
       programsPaneShown:!doc.documentElement?.classList?.contains('hide-sidebar') && !view?.frameElement?.closest?.('[hidden]'),
       sections:storedSections(), activeOnly:new Map(), unfolded:new Set(), pinnedOpen:sidebarOnly && storedOpen(PINNED_OPEN), pinnedFold:null,
       listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listPress:false, listPressAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
-    const views=new Map(), rowIdsByNode=new WeakMap(), readingGeometry=new WeakMap();
-    let pendingReadingWrite=null;
-    let anchorResidual=0; // restoreAnchor's current sub-pixel margin-top on #history-events, in CSS px (|value| < 1)
-    const pageReader=conversationReader().createConversationReader({fetch:pageTransport,includeEnvelope:true});
-    const model=createConversation({reader:{read:(...a)=>pageReader.read(...a),
-      resolveBinding:(identity,scope)=>selection.renewCurrentBinding(identity,scope,{intent:selection.snapshot().intent})},limits,clock:{now:()=>Date.now()},
-      schedule:ms=>new Promise(resolve=>setTimeout(resolve,ms)),anchorHost:{capture:anchor,
-        selected:key=>views.has(key) && selected(views.get(key).node),
-        protected:key=>views.has(key) && protectedRow(views.get(key)),
-        defer:(key,event)=>views.has(key) && (selected(views.get(key).node)||removesFocusedTool(views.get(key),event)),
-        warn,callStatus}});
-    const selection=globalThis.opcConversationSelection.createConversationSelection({
-      resolveBinding:(identity,scope)=>pageReader.resolveBinding(identity,scope),
+    const selection=selLib.createConversationSelection({
       present:presentSelection,targetOwner:{choose:chooseTarget,settle:settleTarget},
       itemReader:globalThis.opcItemStars || null});
-    // The one Rounds owner of this viewer (conversation-rounds.js, C6): membership from the model's rows, the outline,
-    // read state and totals; this shell supplies only its transport, geometry and repaint.
-    const roundsOwner=globalThis.opcConversationRounds?.createConversationRounds({model,descriptor:roundsDescriptor,
-      marks:()=>globalThis.opcMarks?.kind?.('round-reads') || null,host:roundsHostFacts()}) || null;
-    Object.defineProperty(state,'roundItems',{enumerable:true,configurable:true,get:()=>roundsOwner?.items() ?? null});
-    state.outlines=roundsOwner?.outlines || new Map();
-    const snapshot=model.snapshot, rowView=key=>views.get(model.lookupRow(key)?.key);
-    // Compatibility queries, not a separately synchronized run. The view map stores painter state.
-    // Direct state kept on the desktop (MasterSpec §4.15), each family by name:
-    // Read through the model (C3): the loop's keys order, identities, pages, pageAt, delta, next,
-    // rowsAhead, indexingContinuation, epoch, loading, loadingMode, dropped and tailEvicted, and the
-    // read-only getters defined beside it: used (accounting.residentBytes), readError (lastError),
-    // reading (readingGeometry by snapshot().reading), follow (follow.on), followPaused
-    // (follow.paused) and selectionPause (follow.selection). They are queries, not state of their own.
-    // Cadence adapter: nextPoll, failures, pollBusy, generation (the shell's own fence for its side
-    // reads), blocked and blockedReason (a refused read pauses this source's cadence until a renewal
-    // or Reconnect). Their only writers: the state initializer, reset, presentView, pageStatus,
-    // pageFailure, adoptRenewal, the model.subscribe callback and poll (with the callbacks inside it,
-    // such as its onStalled).
-    // Status-line presentation of model observations: catchingUp, renewalSince, resyncWarn,
-    // rowsUnreadable and observationError, written only by the state initializer, reset, pageStatus,
-    // pageFailure, pageDisclosures, adoptRenewal and the model.subscribe callback. reconnect writes
-    // none of these fields, nor a cadence field: a renewal's commit clears them through adoptRenewal.
-    // Adapter bodies under C3's Replaces names: latest awaits only model.resync (when a renewal is
-    // pending) and model.latest, then writes reading and presentation state only (pendingReadingWrite,
-    // newCount, rememberReading, ribbon, the status text); toFirst awaits only model.first, then
-    // writes reading geometry only (the viewport's scrollTop, lastJump, rememberReading, ribbon);
-    // reset is the new-view presentation adapter, called only by presentView, with model.close() its
-    // one owner call, then adapter and presentation fields and the DOM clear, clearing a timer and
-    // starting none. The mechanical rule each one meets: no loop that reads; no fetch, json or reader
-    // call; no setTimeout or setInterval; every await is of a model.* call; no assignment to a
-    // read-through key, a mark or a draft.
-    // Reading adapter: readingPoint and readingResized (middle, innermost block on a width change),
-    // rememberReading/restoreReading and restoreAnchor.
-    // Rounds host adapter: roundsHost and roundsPanel, with the U44 adapters kept: pane_rounds_pane_v1
-    // (app.js), rounds-on (app.js, sessions.css), the second #history-rounds host (sessions.html),
-    // roundsHost and opcDesktopView.changed → roundsHost.
-    // Thin delegates to their one owner, each defined exactly once in this file: page, reconcile,
-    // loadOlder, loadNewer, resync and historyRounds. Absent, with no second implementation:
-    // placeNew, trim, olderBySeq, fromStart, adopt, rekey and first-cursor.
-    for(const key of ['order','identities','pages','pageAt','delta','next','rowsAhead','indexingContinuation','epoch','loading','loadingMode','dropped','tailEvicted'])
-      Object.defineProperty(state,key,{get:()=>snapshot()[key]});
-    Object.defineProperties(state,{rows:{get:()=>views},used:{get:()=>snapshot().accounting.residentBytes},
-      readError:{get:()=>snapshot().lastError},reading:{get:()=>readingGeometry.get(snapshot().reading) ?? null},follow:{get:()=>snapshot().follow.on},
-      followPaused:{get:()=>snapshot().follow.paused},selectionPause:{get:()=>snapshot().follow.selection}});
-    function message(name, text, error=false) { const n=$(name); if(!n)return; n.textContent = text; n.dataset.error = String(error); }
+        function message(name, text, error=false) { const n=$(name); if(!n)return; n.textContent = text; n.dataset.error = String(error); }
     // @beacon[
     //   id=opc-pane@paintHostLoad,
     //   slice_labels=opc-pane,
@@ -303,7 +289,7 @@
         return timeOnly?time:`${parts.weekday}, ${parts.month} ${day}${suffix}, ${parts.year} ${time}`;
       } catch(_) {return clock(seconds);}
     }
-    async function pageTransport(url, options = {}, responseLimit = snapshot().limits.pageBytes) {
+    async function pageTransport(url, options = {}, responseLimit = DEFAULT_LIMITS.pageBytes) {
       let timedOut=false;
       const ctrl = new AbortController(), abort = () => ctrl.abort(), {budgetMs=12000,...fetchOptions}=options;
       if(url.startsWith('/api/claude/sessions'))fetchOptions.headers={...fetchOptions.headers,'X-Pane-Tab':PANE_TAB_ID};
@@ -327,9 +313,23 @@
         throw e;
       } finally {clearTimeout(timer);options.signal?.removeEventListener('abort',abort);}
     }
+    function classifyTransport(httpStatus, body) {
+      if(globalThis.opcConversationReader?.classifyTransport)return globalThis.opcConversationReader.classifyTransport(httpStatus,body);
+      const http=Number.isInteger(httpStatus)?httpStatus:0;
+      const plain=!!body && typeof body==='object' && !Array.isArray(body);
+      if(body!=null && !plain)return {outcome:'unavailable',httpStatus:http,serverStatus:null,error:'invalid protocol data'};
+      const serverStatus=plain && typeof body.status==='string'?body.status:null;
+      const error=plain && typeof (body.error || body.message)==='string'?(body.error || body.message):null;
+      const changed=new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index','generation','target-mismatch','view-only','exit']);
+      let outcome='unavailable';
+      if(serverStatus==='missing' || http===404)outcome='missing';
+      else if(changed.has(serverStatus))outcome='changedBinding';
+      else if(http>=200 && http<300)outcome='ok';
+      return {outcome,httpStatus:http,serverStatus,error};
+    }
     async function json(url,options,responseLimit) {
       const response=await pageTransport(url,options,responseLimit),data=JSON.parse(await response.text());
-      if(!response.ok) { const classified=conversationReader().classifyTransport(response.status, data && typeof data==='object' ? data : null); const e=new Error(data.error || ('HTTP '+response.status)); e.code=classified.httpStatus; e.status=classified.serverStatus; e.httpStatus=classified.httpStatus; e.serverStatus=classified.serverStatus; e.outcome=classified.outcome; throw e; }
+      if(!response.ok) { const classified=classifyTransport(response.status, data && typeof data==='object' ? data : null); const e=new Error(data.error || ('HTTP '+response.status)); e.code=classified.httpStatus; e.status=classified.serverStatus; e.httpStatus=classified.httpStatus; e.serverStatus=classified.serverStatus; e.outcome=classified.outcome; throw e; }
       return data;
     }
     // An OpenCode conversation object (openCodeSession): its server-validated Manager facts are the only
@@ -371,9 +371,15 @@
       return 'context '+tokenCount(tokens)+(window?' / '+tokenCount(window)+' ('+Math.round(100*tokens/window)+'%)':' · window unknown')+at+basis;
     }
     // Inventory, subagent and Claude history pages expect Claude; only an OpenCode conversation page expects OpenCode.
-    function conversationReader() { const api=globalThis.opcConversationReader; if(!api)throw new Error('conversation-reader.js is not loaded'); return api; }
-    // Schema and backend only. Page identity, end and gap class live in conversation-reader.js.
-    function envelope(data,backend='claude') { try { conversationReader().normalizePage(data,{backend}); } catch(e) { throw Object.assign(new Error('wrong history schema/backend'),{outcome:e.outcome==='changedBinding'?'unavailable':e.outcome}); } }
+    // Schema and backend check (delegates to conversation-reader.js when loaded on m-programs.html; inline on V2 desktop).
+    function envelope(data,backend='claude') {
+      if(globalThis.opcConversationReader?.normalizePage) {
+        try { globalThis.opcConversationReader.normalizePage(data,{backend}); return; }
+        catch(e) { throw Object.assign(new Error('wrong history schema/backend'),{outcome:e.outcome==='changedBinding'?'unavailable':e.outcome}); }
+      }
+      if(!data || typeof data!=='object' || data.schemaVersion!==1 || (backend && data.backend && data.backend!==backend))
+        throw Object.assign(new Error('wrong history schema/backend'),{outcome:'unavailable'});
+    }
     // The registry role: the only role that carries authority (Send, controls, targeting).
     function role(row) { return row.parentUuid && row.role==='subagent' ? 'subagent' : row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
     const ROLE_BADGE=Object.freeze({manager:'Manager',conductor:'Conductor','conductor-fork':'🍴 Conductor fork','lead-seat':'Lead seat','quick-worker':'Quick worker',helper:'Helper',worker:'Worker',base:'Base',subagent:'Subagent',history:'History',unknown:'Unknown host role'});
@@ -517,79 +523,8 @@
       node.title=words;node.setAttribute?.('role','img');node.setAttribute?.('aria-label',words);
       return node;
     }
-    function sourceText() {
-      const progress=state.sourceProgress;
-      if(!progress || typeof progress!=='object' || !Number.isSafeInteger(progress.indexedBytes) || progress.indexedBytes<0)return '';
-      const label=progress.kind==='host-raw'?'raw stream':progress.kind==='native-transcript'?'transcript':'source';
-      return megabytes(progress.indexedBytes)+(Number.isSafeInteger(progress.sourceBytes)&&progress.sourceBytes>=0?' / '+megabytes(progress.sourceBytes):'')+' indexed ('+label+')';
-    }
-    // @beacon[
-    //   id=opc-pane@renderClaudeActivity,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Desktop conversation ribbon names the viewed session beside its context pie; a Manager's name opens its Programs family through openManagerRow with no pane change. The single activity line omits routine activity words and background count; hover adds its whole text without losing the existing evidence. With nothing selected it offers newestManagerRow through the same deliberate open path; press/focus targets stay mounted through repaints. Phone Chat stays separate.,
-    // ]
-    function activity(now=Date.now()) {
-      haltBanner(now);
-      const banner=$('history-activity');if(!banner)return;
-      const row=state.session,live=state.liveState ?? row?.liveState,observed=live?.activity;
-      const name=$('history-session-name');if(name){const label=row?sessionName(row):'';text(name,label);name.title=label;name.hidden=!label;paintManagerFamily(name,row);}
-      const offered=!row && !sidebarOnly?newestManagerRow():null;
-      banner.dataset.offer=String(!!offered);
-      if(offered) {
-        // Keep the actual press/focus target mounted: the clock and list both repaint this bar.
-        let button=$('history-manager-offer');
-        if(!button){button=element('button');button.id='history-manager-offer';button.type='button';banner.replaceChildren(button);}
-        text(button,'Click here to select '+(isOpenCode(offered)?offered.title:displayName(offered)));
-        button.onclick=()=>openManagerRow(offered);
-        banner.dataset.state='unknown';banner.dataset.context='none';
-        banner.title='No conversation selected. Open this Manager and select it as the validated Send / Refine target, just like its row in Programs.';
-        contextGauge();return;
-      }
-      if(archived(row)) {
-        const label='📦 Archived conversation · read-only';
-        text(banner,label);banner.dataset.state='archived';banner.dataset.context='none';
-        banner.title=label+'\nRead from 📦 History: prompts, answers and a one-line preview of each tool call as they were archived. Nothing live is observed for it.';
-        contextGauge();return;
-      }
-      if(isOpenCode(row)) {
-        const fact=ocEvidence(row),at=fact.at ?? state.ocObservedAt,busy=fact.busy,manager=row?.manager;
-        const age=Number.isFinite(at)?Math.max(0,Math.floor((now-at)/1000))+' s ago':'not read yet';
-        const label=(fact.error?'last read failed: '+String(fact.error).slice(0,160)+' · last good read '+age:'read '+age)+
-          (manager?' · '+openCodeContextText(manager.context)+' · target validated':' · view only');
-        text(banner,label);banner.dataset.state=busy===true?'busy':busy===false?'idle':'unknown';
-        contextGauge();
-        banner.dataset.context=manager?(Number.isSafeInteger(manager.context?.usedTokens)?'measured':'unknown'):'none';
-        banner.title=label+'\n'+(manager?'OpenCode Manager readback (server validated by its creation and folder witness): busy/idle is observed separately, and context is the newest measured assistant call of this Manager only — never a Claude figure or a global quota.':
-          'OpenCode reports only busy or idle; following reads it every '+(busy===true?'second':'3 seconds')+'.');
-        return;
-      }
-      let label='Choose a session';
-      if(row && role(row)==='subagent')label='Native subagent transcript';
-      else if(row && row.source!=='host')label='Stored history';
-      else if(row) {
-        const offline=!!state.observationError || ['offline','disconnected','exited','stopped','failed'].includes(live?.state);
-        if(goneRow(row))label='gone';
-        else if(closedResumableRow(row))label=reconnectable(row)?'closed · resumable (reconnects on Send)':'closed · resumable';
-        else if(ended(row))label=sleeping(row)?'sleeping (reconnects on Send)':endedText(row);
-        else label=offline?'Offline / observation unavailable':'';
-        const at=observed?.lastEventAt;
-        // WSL host and Windows browser wall clocks can differ by milliseconds.
-        // Small forward skew displays zero; a genuinely future timestamp is unknown.
-        label+=(label?' · ':'')+(typeof at==='number'&&Number.isFinite(at)&&at>0&&at*1000<=now+5000?'last event '+Math.max(0,Math.floor((now-at*1000)/1000))+' s ago':'last event time unknown');
-        // The host could not confirm this session's model and thinking level; its Sends still go through.
-        if(live?.settings_unverified===true && !live.settings_mismatch)label+=' · ⚠ settings unverified';
-      }
-      const fullLabel=label+contextText();
-      text(banner,fullLabel);banner.dataset.state=state.observationError?'unknown':observed?.state || 'unknown';
-      contextGauge();
-      banner.dataset.context=state.contextReadout?.state || 'none';
-      const evidence=typeof state.contextReadout?.label==='string'?state.contextReadout.label:'';
-      // A Neon figure's hover adds what its share is of (the planning reference, the reported window, the landing target).
-      const note=contextNote(state.contextReadout);
-      banner.title=evidence?fullLabel+'\n'+evidence:fullLabel;if(note)banner.title+='\n'+note;
-    }
-    // A host session halted for a usage-limit lockout (quota-halt.js words it): {halt,line} from liveOf's newest
+    function activity(now=Date.now()) { haltBanner(now); }
+        // A host session halted for a usage-limit lockout (quota-halt.js words it): {halt,line} from liveOf's newest
     // record of this generation, else null. A Manager's line says Send reconnects it; any other role's, its Conductor.
     function haltOf(row,now=Date.now()) {
       const words=globalThis.opcQuotaHalt;
@@ -1002,6 +937,12 @@
         }
       }
       return seen.size?box:null;
+    }
+    function runningAgents(parentRow) {
+      if(hostActivityFailure(parentRow))return new Set();
+      const ids=new Set(),tasks=liveOf(parentRow).background_tasks;
+      if(tasks && typeof tasks==='object' && !tasks.status)for(const [id,t] of Object.entries(tasks))if(!t || t.task_type==='local_agent' || t.task_type===undefined)ids.add(id);
+      return ids;
     }
     const OC_WAITING_NOTE='Its own turn is idle; this waiting state is a best guess from busy or waiting work in its launch descendants, not proof of an explicit join.';
     // @beacon[
@@ -3124,19 +3065,8 @@
     }
     // The conversation turn a handle was tapped in (the desktop's turnAt; the phone's is m.js's): this session, the row's
     // position (seq) and UUID, user / assistant / thinking / tool and, on a tool bar, its call. View keeps it on its root.
-    function turnAt(node) {
-      const article=node?.closest?.('#history-events article.history-event'),s=state.session;if(!article || !s)return null;
-      const row=rowView(rowIdsByNode.get(article));if(!row || !Number.isSafeInteger(row.seq))return null;
-      const call=row.calls.find(c=>c.node?.contains?.(node) || c.child?.contains?.(node)),thinking=row.thinking.some(b=>b.node?.contains?.(node));
-      const oc=isOpenCode(s),kind=row.facts?.kind || 'assistant';
-      const descriptor={backend:oc?'opencode':'claude',identity:identityOf(s),id:oc?s.id:null,sessionRef:s.sessionRef || null,scopeLabel:state.scope?.label || null,fileEpoch:state.epoch,
-        source:s.source || null,uuid:s.uuid || null,executionId:s.executionId || null,parentUuid:s.parentUuid || null,agentId:s.agentId || null};
-      return {session:{kind:!oc && realRole(s)==='manager'?'manager':'viewer',executionId:s.executionId || null,title:displayName(s),label:roleLabel(s),descriptor},
-        seq:row.seq,uuid:rowUuid(row),role:kind,kind:call?'tool':thinking?'thinking':kind,call:call?.id || null,tool:call?.name || null,part:null,
-        time:Number.isFinite(row.time)?row.time:null};
-    }
-    function rowUuid(row) { const uuid=model.lookupRow(row?.key)?.event.uuid;return typeof uuid==='string' && uuid?uuid:null; }
-    // The one binding identity a conversation on screen declares: its viewer projection, C1 session key and scope label,
+    function turnAt() { return null; }
+        // The one binding identity a conversation on screen declares: its viewer projection, C1 session key and scope label,
     // for the owner's viewId and the server's binding grammar (P4/P6/P8 build their targets from it).
     // @beacon[
     //   id=opc-pane@bindingIdentity,
@@ -3156,22 +3086,9 @@
     //   kind=ast,
     //   comment=The conversation turn of one tool call, by its callRef (the inspector's held call): its bar on screen now gives the turn (turnAt, and it is remembered, bounded CALL_TURNS), else the turn remembered when that call was on screen (Inspect remembers it at the click), else null. The editor's inspector uses it so a handle there roots View at the held call's turn, as one in the conversation does.,
     // ]
-    function callTurn(callRef) {
-      if(!ref(callRef))return null;
-      const call=[...state.rows.values()].flatMap(r=>r.calls).find(c=>c.callRef===callRef),turn=call?turnAt(call.node):null;
-      if(!turn)return state.callTurns.get(callRef) || null;
-      state.callTurns.delete(callRef);state.callTurns.set(callRef,turn);
-      while(state.callTurns.size>CALL_TURNS)state.callTurns.delete(state.callTurns.keys().next().value);
-      return state.callTurns.get(callRef);
-    }
-    // The current server-stamped star {key, ref} of the call with this callRef (the inspector's held call), from the row's projected facts, also while its paint is held, or null:
-    // the editor's tool column paints its head-row ☆ from it through this page's own item-stars client.
-    function callStar(callRef) {
-      if(!ref(callRef))return null;
-      for(const row of state.rows.values()){const c=row.facts?.callItems?.find(c=>c.callRef===callRef);if(c)return c.star || null;}
-      return null;
-    }
-    // ☆ display hints a star made on this page carries (item-stars.js setContext; this page's one provider): the conversation's
+    function callTurn(callRef) { return ref(callRef)?(state.callTurns.get(callRef) || null):null; }
+    function callStar() { return null; }
+        // ☆ display hints a star made on this page carries (item-stars.js setContext; this page's one provider): the conversation's
     // name and role (Manager for a Manager), its program core (sessionProgram, as the ★ list's This program compares it) and
     // Manager-Session (a Manager's own number from its name, else the Manager-Session the row was launched for), for the
     // ★ list's labels and its This program view. Never part of a key.
@@ -3273,7 +3190,7 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One read-only Show adapter for View, Find the writer, Rounds and stars. Reject older press stamps before beginning either intent, leaving a newer pending jump current, and fence every continuation with the selection and navigation intents. Resident rows open without discovery; a cold Claude or History target uses its exact binding, never an inventory gate. Only a current landing scrolls and flashes; failed acquisition keeps the current view and reports why. Send and drafts stay untouched.,
+    //   comment=One read-only Show adapter for View and Find the writer: resolves the session id and delegates directly to v2ConvCtrl.jumpToTurn({ sessionId, subject, seq }) (or queues v2PendingJump until V2 mounts) without changing Send targets or drafts.,
     // ]
     async function showTurn(turn, intent=null, viewIntent=null) {
       if(v2Direct) {
@@ -3284,110 +3201,13 @@
         void selectFromV2(sid);
         const subj=typeof turn.key==='string' && turn.key.startsWith('turn:')?turn.key:null;
         const seq=Number.isSafeInteger(turn.seq)?turn.seq:null;
-        if(v2ConvCtrl)v2ConvCtrl.jumpToTurn(sid,subj,seq);
+        if(v2ConvCtrl)v2ConvCtrl.jumpToTurn({sessionId:sid,subject:subj,seq});
         else state.v2PendingJump={sessionId:sid,subject:subj,seq};
         return true;
       }
-      const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
-      if(Number.isFinite(turn.pressedAt) && turn.pressedAt<selection.snapshot().lastPressAt)return false;
-      intent ??= beginReadingNavigation();
-      viewIntent ||= selection.begin('show');
-      if(!selection.current(viewIntent))return false;
-      const key=typeof turn.key==='string'?turn.key:null,readOnly=true;
-      const current=()=>selection.current(viewIntent) && model.isCurrentNavigation(intent);
-      const sameView=()=>identityOf(state.session)===d.identity && (!d.scopeLabel || state.scope?.label===d.scopeLabel);
-      if(!current())return false;
-      const positional=!key && !turn.uuid, wantedEpoch=turn.epoch ?? (positional?d.fileEpoch:null);
-      const exactRow=({epoch,coverage:{lo},rowsById,order})=>{
-        if(wantedEpoch!=null && epoch!==wantedEpoch)return;
-        if(key)return model.lookupItem(key);
-        const at=lo==null?null:rowsById.get(order[turn.seq-lo]);
-        const hinted=at?.seq===turn.seq?at:null;
-        if(positional)return hinted;
-        const named=model.lookupRow(turn.uuid),matches=row=>row &&
-          (row.key===turn.uuid || row.ownNames.includes(turn.uuid) || row.event.uuid===turn.uuid);
-        return matches(named)?named:matches(hinted)?hinted:undefined;
-      };
-      // Freeze residency in the addressed view at entry, not after this Show's
-      // own open. A caller that already opened that view has handed it to us.
-      const resident=sameView() && !!exactRow(snapshot());
-      if(doc.documentElement?.classList?.contains('hide-conversation'))revealPane('conversation');
-      if(!sameView()) {
-        let opening,exact=false;
-        const history=d.identity.startsWith('history:') || d.backend==='history';
-        if(!history && d.backend==='opencode'){if(typeof d.id!=='string' || !d.id.startsWith('ses_')){notice('That conversation cannot be opened from here.',true);return false;}opening=openOpenCode(d.id,{readOnly,intent:viewIntent});}
-        else {
-          const supports=r=>identityOf(r)===d.identity && Array.isArray(r?.scopes) && (!d.scopeLabel || r.scopes.some(s=>s.label===d.scopeLabel));
-          const row=supports(state.session)?state.session:state.inventory.find(supports);
-          if(row) {
-            const scope=d.scopeLabel?row.scopes.find(s=>s.label===d.scopeLabel):null;
-            opening=browse(row,scope,null,{readOnly,intent:viewIntent});
-          } else {
-            const projection=history?'history':d.source==='host'?'host':'native';
-            const isAgy=d.backend==='antigravity' || (typeof d.executionId==='string' && d.executionId.startsWith('agy-')) || (typeof d.identity==='string' && d.identity.startsWith('host:agy-'));
-            const sessionKey=history?(typeof d.key==='string'?d.key:d.identity.slice(8)):
-              isAgy?'antigravity:agy-'+d.uuid:
-              'claude:cc-'+(d.agentId?d.parentUuid:d.uuid)+(d.agentId?'/agent-'+d.agentId:'');
-            const identity={projection,sessionKey,scope:d.scopeLabel || 'main',leaf:null};
-            exact=true;
-            opening=selection.chooseView({...identity,viewId:globalThis.opcConversationSelection.viewIdOf(identity),facts:d},{readOnly,intent:viewIntent});
-          }
-        }
-        // Resident opens install synchronously; an exact open acquires its binding
-        // first, so its navigation intent must follow the completed open.
-        if(!exact)intent=beginReadingNavigation();
-        const out=await opening;
-        if(!selection.current(viewIntent))return false;
-        if(exact) {
-          if(out.outcome==='missing'){notice('That conversation is not available any more.',true);return false;}
-          if(out.outcome==='unavailable'){notice('That conversation could not be opened: '+out.error,true);return false;}
-          if(out.outcome==='superseded')return false;
-          intent=beginReadingNavigation();
-        }
-        if(!current() || !sameView())return false;
-      }
-      const {epoch,bindingRevision}=snapshot(), viewport=$('history-viewport');
-      const paintedTarget=record=>{
-        if(!record)return null;
-        const row=rowView(record.key);
-        const starCall=key?(record.event.calls || []).find(c=>(c.item?.key || c.star?.key)===key):null;
-        const call=starCall?row?.calls.find(c=>c.id===starCall.id && c.block===starCall.block):turn.call?row?.calls.find(c=>c.id===turn.call):null;
-        if(!row || ((starCall || turn.call) && !call))return null;
-        if(turn.kind==='thinking')for(const block of row.thinking)if(!block.node.classList.contains('thinking-empty'))block.node.open=true;
-        return call?.node || row.node;
-      };
-      const placement=target=>{
-        const r=target.getBoundingClientRect(),v=viewport.getBoundingClientRect(),height=viewport.clientHeight;
-        const top=viewport.scrollTop+(r.top-v.top-Math.max(8,(height-Math.min(r.height,height))/2));
-        return {top,measurable:height>0 && r.height>0 && Number.isFinite(top)};
-      };
-      const options={active:sameView,canRead:()=>!state.blocked};
-      if(!resident)options.needsEarlier=record=>{
-        const target=paintedTarget(record); // the model's synchronous subscriber has already painted this page
-        if(!target?.isConnected)return false;
-        const {top,measurable}=placement(target);
-        return measurable && top < -2;
-      };
-      const result=await model.ensureRow({itemKey:key,rowId:key?null:turn.uuid || {seq:turn.seq},seqHint:turn.seq,
-        epoch:wantedEpoch ?? epoch},intent,options);
-      if(!current() || !sameView() || result.outcome==='superseded')return false;
-      ribbon();
-      const published=snapshot();
-      if(published.bindingRevision!==bindingRevision || (epoch!=null && published.epoch!==epoch))return false;
-      const target=result.outcome==='landed'?paintedTarget(exactRow(published)):null;
-      if(!target){
-        if(result.outcome==='unavailable')notice('That turn could not be loaded. The last visible rows are still here.',true);
-        else notice('That turn is not in this conversation any more.',true);
-        return false;
-      }
-      const requested=placement(target).top;
-      viewport.scrollTop=requested;
-      rememberReading({landed:true,requested,intent});
-      target.classList.remove('reveal-flash');void target.offsetWidth;target.classList.add('reveal-flash');
-      setTimeout(()=>target.classList.remove('reveal-flash'),2600);
-      return true;
+      return false;
     }
-    // ---- ★ Starred (item-stars.js): the conversation's canonical session key (starKey's grammar without 'session:', an
+        // ---- ★ Starred (item-stars.js): the conversation's canonical session key (starKey's grammar without 'session:', an
     // archived one its key) and its program core, for the list's This conversation / This program and a star's label.
     function conversationKey(session=state.session) {
       if(!session)return null;
@@ -4071,12 +3891,12 @@
     async function openInCodeNomad(id,{directory,title=null,parentId=null}) {
       if(!directory)return;
       const nonce=globalThis.crypto?.randomUUID?.() || ('focus-'+Date.now()+'-'+Math.random().toString(36).slice(2));
-      state.focus={sessionId:id,nonce,directory,state:'posting'};inventory();header();
+      state.focus={sessionId:id,nonce,directory,state:'posting'};inventory();
       try {
         const data=await json('/api/focus-request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId:id,directory,title:title?String(title).slice(0,400):null,parentId,nonce})});
         focusAccept(data,nonce);
       } catch(e) {if(state.focus?.nonce===nonce)state.focus={...state.focus,state:'failed',error:'the pane server refused: '+e.message};}
-      state.focusNextPoll=Date.now()+FOCUS_POLL_MS;inventory();header();
+      state.focusNextPoll=Date.now()+FOCUS_POLL_MS;inventory();
     }
     function focusAccept(data,nonce) {
       const r=data?.request;
@@ -4092,7 +3912,7 @@
       try {changed=focusAccept(await json('/api/focus-request'),f.nonce);}
       catch(e) {if(state.focus?.nonce===f.nonce){state.focus={...state.focus,state:'failed',error:e.message};changed=true;}}
       finally {state.focusBusy=false;state.focusNextPoll=Date.now()+FOCUS_POLL_MS;}
-      if(changed){inventory();header();}
+      if(changed){inventory();}
     }
     // An OpenCode row's turn times are read when the row is first drawn (one small server read, at most
     // in the viewport-only optional lane, cached per session) and kept while the row's own stamps (updated, idle, busy)
@@ -5223,7 +5043,7 @@
           } catch(e) {notice('Rename failed: '+e.message+' · the name is unchanged',true);}
         }
         state.renaming=null;inventory();
-        if(state.session?.uuid===row.uuid){if($('history-title'))$('history-title').textContent=sessionName(state.session)+(state.session.uuid?' · '+state.session.uuid:'');ribbon();}
+        if(state.session?.uuid===row.uuid){if($('history-title'))$('history-title').textContent=sessionName(state.session)+(state.session.uuid?' · '+state.session.uuid:'');}
       };
       input.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault?.();void finish(true);}else if(event.key==='Escape'){event.preventDefault?.();void finish(false);}event.stopPropagation?.();};
       input.onblur=()=>void finish(true);
@@ -5249,32 +5069,8 @@
       if(!value || typeof value!=='object' || !Number.isSafeInteger(value.indexedBytes) || value.indexedBytes<0)return null;
       return value;
     }
-    // The OpenCode conversation header (hidden for Claude): OpenCode, its role and recorded title (else the
-    // bare id), the ses_ id with Copy, and Open in CodeNomad through the glance's focus request and status.
-    // Rebuilt only when what it shows changes, so a focused button or copy survives the polls.
-    function header() {
-      const box=$('oc-header');if(!box)return;
-      const s=state.session;
-      if(!isOpenCode(s)){if(!box.hidden){box.hidden=true;box.replaceChildren();delete box.dataset.signature;}return;}
-      const f=state.focus?.sessionId===s.id?state.focus:null,manager=s.manager||null,model=openCodeManagerModel(manager?.model) || s.model;
-      const signature=JSON.stringify([s.id,s.title,s.ocRole,s.agent,model,s.directory,s.parentId,f?focusText(f):null,
-        manager?[manager.target?.witness,manager.busy,manager.context?.status,manager.context?.usedTokens,manager.context?.window,manager.context?.measuredAt,s.managerIdentityChanged,s.managerError,s.managerReadError]:null]);
-      box.hidden=false;if(box.dataset.signature===signature)return;box.dataset.signature=signature;
-      const top=element('div',undefined,'oc-header-line'),facts=element('div',undefined,'oc-header-facts');
-      const chip=element('span','OpenCode','backend-chip');chip.dataset.backend='opencode';
-      chip.title=manager?'A server-validated OpenCode Manager: selecting it targets Send/Refine in the editor':'An OpenCode conversation: view only here';
-      const name=element('span',displayName(s),'oc-header-title');name.title=s.title || s.id;
-      const copy=element('span','⧉','oc-header-copy');copy.title='Copy '+s.id;copy.setAttribute('aria-label','Copy the OpenCode session id');pressable(copy,()=>copyText(copy,s.id));
-      top.append(chip,element('span',roleLabel(s)+':','oc-header-role'),name,element('span',s.id,'oc-header-id'),copy,focusLine(s.id,{directory:s.directory,title:s.title,parentId:s.parentId}));
-      if(!s.directory)top.append(element('span','folder not recorded · Open in CodeNomad unavailable','oc-header-missing'));
-      text(facts,[manager?'Manager · select to Send/Refine':'view only',s.agent?'agent '+s.agent:'agent unknown',model?'model '+(manager?model:shortModel(model)):'model unknown',s.directory || 'folder unknown',s.parentId?'started by '+s.parentId:null].filter(Boolean).join(' · '));
-      facts.title=model || '';
-      box.replaceChildren(top,facts);
-    }
-    // An OpenCode page's display facts only: its busy fact and the same-id sessionInfo (which gives an
-    // unlisted child its title and folder); there is no host, incident, target or context state to keep.
     function ocDisclosure(data) {
-      const s=state.session,manager=s.manager||null;
+      const s=state.session;
       if(Object.hasOwn(data,'busy')){state.ocBusyFact=data.busy===true?true:data.busy===false?false:null;state.ocObservedAt=Number.isFinite(data.observedAt)?data.observedAt*1000:Date.now();s.busy=state.ocBusyFact;}
       if(Object.hasOwn(data,'runningCalls'))state.ocRunningCalls=Array.isArray(data.runningCalls)?data.runningCalls:null;
       const current=ocEvidence(s);runningStrip?.update(current.calls,current.busy,current.at,current.error);
@@ -5284,49 +5080,17 @@
         if(fact(info.title) && (info.title!==s.id || !s.title))s.title=info.title;
         for(const key of ['agent','model','directory','parentId'])if(fact(info[key]))s[key]=info[key];
       }
-      const model=openCodeManagerModel(manager?.model) || s.model || 'unknown';
-      if(v2Direct){activity();return;}
-      $('history-title').textContent=(manager?'OpenCode Manager · ':'OpenCode · ')+sessionName(s)+(sessionName(s)!==s.id?' · '+s.id:'');
-      $('history-source').textContent=`${manager?'OpenCode Manager':'OpenCode'} · ${roleLabel(s)} · ${s.id} · ${s.directory || 'folder unknown'} · agent ${s.agent || 'unknown'} · model ${model}${s.parentId?' · started by '+s.parentId:''}`;
-      if(manager) {
-        $('history-capabilities').textContent='OpenCode Manager · this row is a root Manager the server validated by its full session id (creation and folder witness); selecting it targets Send/Refine in the editor and your draft stays. Send goes directly to this Manager — its model and context readback are per-Manager, not the global OpenCode quota. Text and thinking appear as each block is stored; tool states follow live. Browsing never sends, launches or resumes anything.'+
-          (s.managerIdentityChanged?' The Manager identity changed; select it again before sending.':'')+(s.managerError?' Manager validation failed: '+s.managerError:'');
-      } else {
-        $('history-capabilities').textContent='View only · an OpenCode conversation is never a Send, Refine or control target here (OpenCode Send mode in the editor is unchanged). Text and thinking appear as each block is stored; tool states follow live. Browsing never sends, launches or resumes anything.'+
-          (!manager && s.managerClaim==='row' && s.managerError?' This listed Manager did not validate: '+s.managerError:'');
-      }
-      const link=$('history-successor');if(link){link.hidden=true;link.textContent='';link.onclick=null;}
-      const live=manager?'OpenCode Manager evidence: the server validated this root Manager (creation + folder witness) and reads its busy/idle separately; no Claude host evidence or incidents exist for this backend.':
-        'OpenCode reports only busy or idle: no host evidence, ownership or incidents exist for this backend.';
-      if($('history-live').textContent!==live)$('history-live').textContent=live;
-      $('history-observation').textContent=(manager?'OpenCode Manager · ':'OpenCode · ')+(state.ocBusyFact===true?'busy':state.ocBusyFact===false?'idle':'activity unknown')+
-        (manager?' · '+openCodeContextText(manager.context)+' · target '+(openCodeManagerTarget(s)?'validated':'withheld')+(s.managerReadError?' · last read failed: '+s.managerReadError:''):
-          ' · read-only')+'; Inspect selects one call in the shared inspector and never changes the target.';
-      header();ribbon();controls();activity();
+      activity();
     }
-    // A 📦 History conversation's display facts only (its page's same-id sessionInfo fills an OpenCode one's title and
-    // folder): read-only by nature, so there is no live, host, incident, target or context state to keep.
     function historyDisclosure(data) {
-      const s=state.session,oc=s.archivedBackend==='opencode',info=data.sessionInfo,name=sessionName(s);
+      const s=state.session,oc=s.archivedBackend==='opencode',info=data.sessionInfo;
       if(oc && info && typeof info==='object' && info.id===s.id)for(const key of ['title','agent','model','directory','parentId'])
         if(typeof info[key]==='string' && info[key] && !(key==='title' && info.title===s.id && s.title))s[key]=info[key];
-      header();
-      const id=oc?s.id:s.uuid,label=oc?ROLE_BADGE[s.ocRole] || 'OpenCode session':roleLabel(s);
-      if(v2Direct){activity();return;}
-      $('history-title').textContent='📦 '+sessionName(s)+(id && sessionName(s)!==id?' · '+id:'');
-      $('history-source').textContent=`📦 History · ${oc?'OpenCode':'Claude'} · ${label} · ${id || name} · ${(oc?s.directory:s.cwd) || 'folder not recorded'}`+
-        (s.archived?.archivedAt?' · archived '+clock(s.archived.archivedAt):'');
-      $('history-capabilities').textContent='Archived conversation · read-only: its prompts, answers and a one-line preview of each tool call, as archived (no thinking). It is never a Send, Refine or Inspect target and has no context figure.';
-      const link=$('history-successor');if(link){link.hidden=true;link.textContent='';link.onclick=null;}
-      const live='Read from the 📦 History archive: no live, host or OpenCode evidence applies to it.';
-      if($('history-live').textContent!==live)$('history-live').textContent=live;
-      $('history-observation').textContent='📦 History · read-only · nothing live is read for this conversation.';
       activity();
     }
     function disclosure(data={}) {
       if(archived(state.session))return historyDisclosure(data);
       if(isOpenCode(state.session))return ocDisclosure(data);
-      header();
       const previousState=state.liveState?.state || state.session?.state;
       if(data.hostLaunch || (['launching','initializing'].includes(previousState) && data.liveState?.state==='ready') ||
           Array.isArray(data.incidents) && data.incidents.some(i=>['session_launched','launch','launch_ready'].includes(i?.category)))state.inventoryNextPoll=0;
@@ -5347,44 +5111,15 @@
         for(const i of incidents)seen.set(incidentKey(i),i);
         state.incidentOverflow ||= seen.size>100;state.incidents=[...seen.values()].slice(-100);state.incidentsKnown=true;
       }
-      const row=state.session || {},info=state.targetInfo || row,host=row.source==='host';
-      if(v2Direct){activity();return;}
-      $('history-source').textContent=`${isAntigravity(row)?'Neon (Antigravity)':'Claude'} · ${roleLabel(row)} · ${row.uuid || 'unknown'} · ${row.source || 'unknown'} · ${row.cwd || 'unknown'}${host?` · ${info.executionId || row.executionId || 'execution unknown'} · generation ${info.generation ?? row.generation ?? 'unknown'}`:''}`;
-      $('history-capabilities').textContent=(ended(row)?endedText(row)+' Archived, fully witnessed prose can still be used for Refine.'+(reconnectable(row)?' Send reconnects the conversation.':''):writable(info)?
-        (parentEditor?'Live Manager · selecting this row targets Send/Refine in the editor. ':'Live Manager · open the integrated pane to select it for Send. '):host && role(row)==='manager'?
-        'Connecting · readiness is checked automatically; your draft stays in the editor. ':'History / context only · no live input authority. ')+
-        'Browsing never launches or resumes a process. Inspector, subagent and context-readout notices do not revoke a live Manager’s Send authority.';
-      const liveManager=ended(row)?successor(row):null,link=$('history-successor');
-      if(link){link.hidden=!liveManager;link.textContent=liveManager?'Select live Manager: '+(liveManager.title || liveManager.executionId):'';
-        link.onclick=()=>{const intent=selection.begin('manager'),full=state.inventory.find(r=>r.executionId===liveManager?.executionId) || liveManager;
-          if(full.scopes)void browse(full,null,null,{intent});else void list().then(()=>{if(!selection.current(intent))return;const row=state.inventory.find(r=>r.executionId===liveManager?.executionId);if(row)void browse(row,null,null,{intent});});};}
-      const text=host?`Host evidence (not inferred busy/idle): ${evidence(state.liveState ?? row.state)}\nIncidents (last 100 observed; earlier evidence remains paged${state.incidentOverflow?'; older observed entries evicted':''}): ${evidence(state.incidents)}`:'Stored history · no host live-state evidence.';
-      if($('history-live').textContent!==text)$('history-live').textContent=text;
-      const live=state.liveState ?? row.liveState ?? {};
-      $('history-observation').textContent=host ? `Host transport: ${evidence(live.state ?? row.state)} · owner: ${evidence(live.owner)} · native retry: ${evidence(live.native_retry_active)} · background unsettled: ${evidence(live.background_unsettled)} · silence: ${evidence(live.silence_observation ?? live.silence)} · incidents shown: ${state.incidentsKnown ? state.incidents.length : 'unknown'}${state.incidentsKnown && state.incidents.length ? ' · '+state.incidents.slice(-3).map(i=>i.category || 'unknown').join(', ') : ''} · task acceptance: unjudged` : 'Stored transcript · live activity and ownership unknown; browsing grants no input authority.';
       activity();
     }
-    // The target the selected conversation offers right now: its server witness for a validated OpenCode
+        // The target the selected conversation offers right now: its server witness for a validated OpenCode
     // Manager, else the Claude page's targetRef. Browsing an ordinary OpenCode row never inherits one.
     function selectionTarget() {
       if(isOpenCode(state.session))return openCodeManagerTarget(state.session);
       return state.target;
     }
-    function controls() {
-      if(sidebarOnly || v2Direct)return;
-      $('history-target').disabled=!selectionTarget() || state.blocked;
-      $('history-reload').disabled=!state.session;
-      const run=snapshot();
-      $('history-more').disabled=!run.next || run.loading || state.blocked || !!snapshot().renewal;
-      $('history-older').disabled=!state.session || atStart() || state.blocked || !!snapshot().renewal;
-      $('history-latest').disabled=!state.session || state.loading || state.blocked || !!snapshot().renewal;
-      ribbon();edge();
-      // `state.used` is the viewer's resident-row memory (twice the UTF-8 bytes of each
-      // mounted row's signature, bounded at 16 MiB) — not the session's context.
-      const source=sourceText();
-      $('history-window').textContent=`${run.accounting.residentRows} resident events · viewer memory ${run.accounting.residentBytes} bytes (resident rows, not context)${source?' · viewer source '+source:''} · bounded by 16 MiB, no row limit. ${atStart()?'The conversation’s first message is loaded. ':'Scroll up (or ↑ / Load earlier messages) for earlier messages; ⤒ First opens the very start. '}Eviction never changes the held call.`;
-    }
-    // @beacon[
+        // @beacon[
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,opc-programs,
     //   kind=ast,
@@ -5479,7 +5214,13 @@
         const reason=gap?'Claude host not answering since '+clock(state.listHostGapSince/1000)+' (a restart takes about 10 s)':'List read: '+e.message;
         message('sessions-status',reason+(state.inventoryAt?' · showing the list as of '+clock(state.inventoryAt/1000):' · no earlier complete list read')+' · ⟳ starts a new scan.',true);}}
       if(generation===state.listGeneration){
-        state.inventoryBusy=false;state.inventoryNextPoll=Date.now()+3000;controls();}
+        state.inventoryBusy=false;state.inventoryNextPoll=Date.now()+3000;}
+    }
+    function slowRead(e) {
+      const text=e?.message || '';
+      if(/(?:Claude host(?: reader)? not answering|host unavailable|connection refused)/i.test(text))return 'host';
+      if(e?.name==='AbortError' || /(?:the App did not answer|pane host read deadline|timed out)/i.test(text))return 'app';
+      return ((Number.isInteger(e?.code) && e.code>=500) || e?.name==='TypeError')?'transport':false;
     }
     // @beacon[
     //   id=opc-pane@loadNativeHistory,
@@ -5624,25 +5365,19 @@
     }
     function reset() {
       clearTimeout(state.targetAction?.timer);state.targetAction=null;
-      state.generation++;model.close();state.blocked=false;
+      state.generation++;state.blocked=false;
       state.leaf=null;state.target=null;
-      state.warnings.clear();roundsOwner?.reset();state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
+      state.warnings.clear();state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.observationError=null;
       state.sessionCard=null;state.cardEventsDue=false;
       state.contextReadout=null;state.sourceProgress=null;state.indexLimit=null;state.blockedReason=null;
       state.ocBusyFact=null;state.ocObservedAt=null;state.ocRunningCalls=null;state.ocManagerBusy=false;state.ocManagerNextPoll=0;runningStrip?.update(null,false,null,null);
       state.renewalSince=null;state.resyncWarn=null;state.catchingUp=null;state.rowsUnreadable=false;
-      state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;roundsPanel(false);
-      state.readingWidth=0;state.readingOwnTop=null;pendingReadingWrite=null; // model.close already discarded the old reading point
-      if(anchorResidual){anchorResidual=0;if($('history-events'))$('history-events').style.marginTop='';}
-      state.scrollIntent=0;
-      if($('history-events'))$('history-events').replaceChildren();
-      if($('history-viewport'))$('history-viewport').scrollTop=0;
-      controls();
+      state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;
     }
-    function viewIdOfSession(session,scope,leaf) {
-      return globalThis.opcConversationSelection.viewIdOf(bindingIdentity(session,scope,leaf));
+        function viewIdOfSession(session,scope,leaf) {
+      return viewIdOf(bindingIdentity(session,scope,leaf));
     }
     function autoTargets(session,scope) {
       scope=scope || session.scopes?.find(x=>x.label==='main') || session.scopes?.[0];
@@ -5697,7 +5432,7 @@
     function presentSelection(p) {
       if(p.phase==='descriptor') {
         if(state.session && viewIdOfSession(state.session,state.scope,state.leaf)===p.target.viewId) {
-          state.session.descriptor=p.descriptor;ribbon();
+          state.session.descriptor=p.descriptor;
         }
       } else if(p.phase==='open') {
         const session=p.target.session || sessionFromBinding(p.target,p.binding,p.descriptor);
@@ -5739,7 +5474,7 @@
     //   id=opc-pane@presentView,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Presents either backend in the one viewer, newest Following on a switch; preserve the Manager family and clear a different conversation's held tool. The selection owner alone drives Claude automatic targeting; existing OpenCode validation retains its own target path under this open's intent. Detach before reset and attach after the current open, with latest-intent checks before settlement and the Following kick. History stays read-only and no browsing wakes a process.,
+    //   comment=Presents a selected Claude, Neon, OpenCode, or History session in the direct-mounted V2 conversation and rounds modules, preserving Manager-family loading, held tool clearing, OpenCode Manager Send validation, and latest-intent fencing with zero V1 conversation model reads.,
     // ]
     async function presentView(session,scope,leaf,{readOnly,intent}) {
       const childGeneration=state.childGeneration;
@@ -5761,44 +5496,23 @@
       }
       // Opening a different conversation lands on its newest turn, following, whatever the
       // last one was doing; a reload of the same conversation keeps Dan's choice.
-      const switched=state.session?.sessionRef!==session.sessionRef || isOpenCode(state.session)!==isOpenCode(session);
       for(const id of selection.snapshot().attached)selection.detach(id);
       reset();state.session=session;state.scope=scope || session.scopes.find(x=>x.label==='main') || session.scopes[0];
       const openedCardId=cardIdOf(session);
       state.sessionCard=openedCardId?(state.cardsById.get(openedCardId) || null):null;
       syncCards();
-      if(switched)model.setFollow(true);
       leaveHeld(); // the tool pane's call belongs to the conversation it was clicked in
-      if($('history-title'))$('history-title').textContent=sessionName(session)+(session.uuid && sessionName(session)!==session.uuid?' · '+session.uuid:'');
-      if(!v2Direct)ribbon();
       if(isManagerRow(session))state.topManager=session;
       if(childGeneration!==state.childGeneration){state.childError=null;state.childLoaded=false;message('subagents-status','');}
       reveal(session);disclosure();inventory();renderChildren();
       if(isManagerRow(session) && globalThis.opcManagerOrder?.parse(...managerNames(session)))void loadManagerFamily();
       syncV2Selection();
-      if(v2Direct) {
-        state.leaf=leaf;
-        const managerCheck=isOpenCode(session) && !!session.managerClaim ? validateOpenCodeManager(session,state.generation,{autoTarget:!viewOnly,intent}) : null;
-        if(managerCheck)await managerCheck;
-        if(!selection.current(intent))return {outcome:'superseded'};
-        return;
-      }
-      const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
-      $('history-scope').replaceChildren(scopes);$('history-scope').value=state.scope?.scopeRef || '';
-      if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return {outcome:'unavailable'};}
       state.leaf=leaf;
-      // A claimed OpenCode Manager is validated by its full sid in its own GET, beside the history read:
-      // an empty or still-loading conversation is still usable as a target.
       const managerCheck=isOpenCode(session) && !!session.managerClaim ? validateOpenCodeManager(session,state.generation,{autoTarget:!viewOnly,intent}) : null;
-      await model.open({binding:viewBinding(),viewId:identityOf(session)});
-      if(!selection.current(intent))return {outcome:'superseded'};
-      selection.attach(viewIdOfSession(session,scope,leaf),model);
       if(managerCheck)await managerCheck;
       if(!selection.current(intent))return {outcome:'superseded'};
-      // Following: the next poll tick pages on to the newest turn instead of resting on page one.
-      if(state.follow && state.session===session && state.next && !state.indexingContinuation)state.nextPoll=0;
     }
-    // @beacon[
+        // @beacon[
     //   id=opc-pane@openCodeSession,
     //   slice_labels=opc-pane,
     //   kind=ast,
@@ -5878,7 +5592,7 @@
       if(Number.isFinite(data.createdAt))session.createdAt=data.createdAt;
       if(typeof data.busy==='boolean' || data.busy===null)session.busy=data.busy ?? null;
       if(Number.isFinite(data.observedAt)){state.ocObservedAt=data.observedAt*1000;state.ocBusyFact=typeof data.busy==='boolean'?data.busy:null;}
-      disclosure();controls();contextGauge();
+      disclosure();contextGauge();
       if(autoTarget && parentEditor && !state.targetAction && openCodeManagerTarget(session))useTarget(session.target,true);
       return true;
     }
@@ -5904,7 +5618,7 @@
           const authority=e.code===409 && (e.status==='not-manager' || e.status==='identity');
           if(authority && session.manager)revokeOpenCodeManager(session,e.message);
           // A row that claimed a Manager but did not validate says so; an ordinary bare sid stays plain view-only.
-          if(session.managerClaim==='row' || session.manager){disclosure();controls();}
+          if(session.managerClaim==='row' || session.manager){disclosure();}
           // The press's choice found no Manager: withdraw it through the bridge, never leave it pending without end.
           if(autoTarget && intent && selection.current(intent))targetIntent(selection.snapshot().selectionRevision,null);
         }
@@ -5929,7 +5643,7 @@
       } catch(e) {
         if(generation===state.generation && state.session===session){
           session.managerReadError=String(e.message || e).slice(0,200);
-          if(e.code===409 && (e.status==='not-manager' || e.status==='identity')){revokeOpenCodeManager(session,e.message);disclosure();controls();}
+          if(e.code===409 && (e.status==='not-manager' || e.status==='identity')){revokeOpenCodeManager(session,e.message);disclosure();}
           activity();
         }
       } finally {state.ocManagerBusy=false;state.ocManagerNextPoll=Date.now()+OC_MANAGER_MS;}
@@ -5947,212 +5661,7 @@
       try{session=openCodeSession(rowOrId);}catch(e){notice('Cannot open that OpenCode conversation: '+e.message,true);return;}
       return browse(session,null,null,{readOnly,intent});
     }
-    // How much longer catching up stays silent (≤ 0: its line shows); since is when the first slow read began.
-    function catchingUpWait() {
-      const episode=state.catchingUp;if(!episode)return 0;
-      if(!Number.isFinite(episode.since))episode.since=Date.now();
-      return episode.since+CATCHING_UP_SHOW_MS-Date.now();
-    }
-    // A read can hang with nothing else repainting the edge, so the edge looks again when the silence ends.
-    let catchingUpTimer=null;
-    function showCatchingUpLater(wait) {
-      clearTimeout(catchingUpTimer);
-      catchingUpTimer=setTimeout(()=>{catchingUpTimer=null;if(state.catchingUp){edge();ribbon();}},wait+50);
-    }
-    // @beacon[
-    //   id=opc-pane@loadState,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=The sole loading-word predicate for the edge and Follow toggle: stale then model renewal then first-page/indexing wait then catching up (a slow or failed read not caught up after CATCHING_UP_SHOW_MS; before that it claims nothing, so the edge stays as it was and the rows never jump) then older read then real newer rows or behind then native index limit; metadata-only paging stays quiet.,
-    // ]
-    function loadState() {
-      if(!state.session)return null;
-      if(state.blocked || state.resyncWarn)return 'stale';
-      if(snapshot().renewal)return 'reconnecting';
-      if(!state.epoch || state.indexingContinuation)return 'still-loading';
-      if(state.catchingUp && catchingUpWait()<=0)return 'catching-up';
-      if(state.loadingMode==='older')return 'older';
-      if(state.next && state.rowsAhead!==false)return state.follow?'newer':'behind';
-      if(state.indexLimit)return 'limit';
-      return null;
-    }
-    // @beacon[
-    //   id=opc-pane@historyEdge,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=The edge line reads loadState only: stopped updating with Reconnect, reconnecting in place, calm first-page/indexing progress, a quiet catching-up note only once a slow or failed read has not caught up for 30 s (shorter ones change nothing on screen; rows stay, clears by itself), older above, real newer loading or behind with its actions, or native history not indexed; metadata-only paging stays hidden. Beside it, a damaged-rows read adds its own quiet line (stored rows unreadable: showing what the raw log allows) without replacing that line or the rows, and with no warning kind or action.,
-    // ]
-    function edge() {
-      const node=$('history-edge');if(!node)return;
-      if(state.catchingUp){const wait=catchingUpWait();if(wait>0)showCatchingUpLater(wait);}
-      const last=model.lookupRow(snapshot().order.at(-1)),since=last?.time?fullTime(last.time):'';
-      const damaged=state.rowsUnreadable?DAMAGED_ROWS:'';
-      let kind='',line='',actions=[];
-      switch(loadState()) {
-      case 'stale':kind='stale';line='⚠ Not updating'+(since?' since '+since:'')+': '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+
-        (state.resyncWarn?' · still retrying by itself':'')+'. Newer messages may exist below this point.';
-        actions=[['⟳ Reconnect',()=>void reconnect()]];break;
-      case 'reconnecting':kind='loading';line='Reconnecting … the rows on screen stay.';break;
-      case 'still-loading': {
-        kind='loading';line=writable(state.session)?'Still loading. Feel free to send messages while the load completes.':'Still loading …';
-        const source=sourceText();if(source)line+=' · '+source;
-        break;
-      }
-      case 'catching-up':kind='loading';line='Catching up … the rows on screen stay; newer messages follow by themselves.'+
-        (writable(state.session)?' Feel free to send messages meanwhile.':'');break;
-      case 'older':kind='loading';line='Loading older messages above …';break;
-      case 'newer':kind='loading';line='Loading newer messages …';break;
-      case 'behind':kind='behind';line='Newer messages are not loaded below this point.';actions=[['↓ Load them',()=>void navigate(loadNewer)],['Jump to latest',()=>setFollow(true)]];break;
-      case 'limit':kind='limit';
-        const limit=state.indexLimit;
-        line=typeof limit.message==='string'&&limit.message?'⚠ '+limit.message:'Later history is not indexed here (the viewer’s index bound was reached): newer messages are not shown.';
-        // Native transcripts still report their own contained-reader limit.
-        break;
-      }
-      const signature=kind+'|'+line+'|'+damaged;
-      if(node.dataset.signature===signature)return;
-      node.dataset.signature=signature;node.dataset.kind=kind || (damaged?'notice':'');node.hidden=!(kind || damaged);
-      const parts=kind?[element('span',line,'edge-text')]:[];
-      for(const [name,act] of actions){const b=element('button',name,'link edge-action');b.type='button';b.onclick=act;parts.push(b);}
-      // A separate quiet line of its own: the load state above keeps its wording, and the rows keep their place.
-      if(damaged)parts.push(element('span',damaged,'edge-text edge-damaged'));
-      node.replaceChildren(...parts);
-    }
-    // @beacon[
-    //   id=opc-pane@reconnectHistory,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Deliberate Reconnect takes its intent before any await. A shown view with rows loaded renews through model.resync in place, keeping its rows, nodes, coverage, accounting and held Inspect call; success follows newest through the ordinary poll, failure keeps the place and Following choice. An auto-targeting Manager refreshes its Send handoff only by attaching the same view, with one executionId read for targetRef. A shown view with nothing loaded opens fresh under the same intent; with no session shown it opens the newest listed Manager. Every continuation stops under a newer view choice; a navigation press made while the renewal is pending (⤒ First, a ribbon move, Load older or newer, Following off) is not fenced yet, so success still turns Following on (Ledger CV-316). Only ⟳ Reload reopens a loaded view fresh.,
-    // ]
-    async function reconnect() {
-      if(state.reconnecting)return;
-      const intent=selection.begin('reconnect');
-      state.reconnecting=true;ribbon();
-      const was=state.session,scopeLabel=state.scope?.label;
-      const shownScope=was?.scopes?.find(s=>s.label===scopeLabel) || null;
-      try {
-        if(!was) {
-          const before=state.inventoryAt;await list();
-          if(!selection.current(intent))return;
-          if(state.inventoryAt===before){await list();if(!selection.current(intent))return;} // one retry: another tab may hold the scan
-          const row=newestManager();
-          if(!selection.current(intent))return;
-          if(!row){notice('Reconnect: no Manager is listed yet',true);return;}
-          state.failed=null;state.pending=null;mark();
-          message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
-          model.setFollow(true);state.newCount=0;
-          await browse(row,row.scopes.find(s=>s.label===scopeLabel) || null,null,{intent});
-          if(!selection.current(intent))return;
-          notice('Opened the newest Manager: '+sessionName(row)+' · its newest turn');
-          return;
-        }
-        if(!snapshot().binding || !snapshot().order.length){
-          if(isOpenCode(was) || archived(was)) {
-            const row=archived(was)?was:openCodeSession(was); // an archived one reopens by its key: no list, Manager or subagents read
-            state.failed=null;state.pending=null;mark();
-            message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
-            model.setFollow(true);state.newCount=0;
-            await browse(row,null,null,{intent,reload:true});
-            if(!selection.current(intent))return;
-            notice('Reconnected: '+sessionName(row)+' · its newest turn');
-            return;
-          }
-          const r=await selection.renewCurrentBinding({projection:bindingIdentity(was).projection,sessionKey:conversationKey(was)},
-            {scope:scopeLabel || 'main'},{intent});
-          if(!selection.current(intent))return;
-          if(r.superseded)return;
-          if(r.outcome==='missing'){notice('Reconnect: '+sessionName(was)+' is not available any more; choose a session',true);return;}
-          if(r.outcome!=='ok'){notice('Reconnect failed: '+(r.error || r.outcome),true);return;}
-          // One exact row supplies only the editor's target handle, never conversation identity or scopes.
-          let listed=state.inventory.find(s=>identityOf(s)===identityOf(was));
-          if(autoTargets(was,shownScope)) {
-            try{listed=await hostListRow({executionId:was.executionId}) || listed;}catch(_){/* retain the resident or previous target handle */}
-            if(!selection.current(intent))return;
-          }
-          const fresh=selection.snapshot().descriptor,d=fresh?.sessionKey===conversationKey(was)?fresh:was.descriptor ?? null;
-          const row={...was,sessionRef:r.binding.sessionRef,executionId:r.binding.executionId ?? was.executionId,
-            generation:r.binding.generation ?? was.generation,
-            scopes:(was.scopes || []).map(s=>s.label===(scopeLabel || 'main')?{...s,scopeRef:r.binding.scopeRef}:s),
-            targetRef:listed?listed.targetRef:was.targetRef,program:d?.program ?? was.program,descriptor:d};
-          // The fold's lines from the old handles start again from neutral; the orange subagent line
-          // refreshes by itself once its discovery succeeds.
-          state.failed=null;state.pending=null;mark();
-          message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
-          model.setFollow(true);state.newCount=0;
-          await browse(row,row.scopes.find(s=>s.label===scopeLabel) || null,null,{intent,reload:true});
-          if(!selection.current(intent))return;
-          notice('Reconnected: '+sessionName(row)+' · its newest turn');
-          return;
-        }
-        let r=null;
-        if(!isOpenCode(was) && !archived(was)) {
-          r=await selection.renewCurrentBinding({projection:bindingIdentity(was).projection,sessionKey:conversationKey(was)},
-            {scope:scopeLabel || 'main'},{intent});
-          if(!selection.current(intent))return;
-          if(r.superseded)return;
-          if(r.outcome==='missing'){notice('Reconnect: '+sessionName(was)+' is not available any more; choose a session',true);return;}
-          if(r.outcome!=='ok'){notice('Reconnect failed: '+(r.error || r.outcome),true);return;}
-        }
-        if(!selection.current(intent))return;
-        await model.resync('reconnect');
-        if(!selection.current(intent))return;
-        if(snapshot().renewal)return;
-        let row=was;
-        if(autoTargets(was,shownScope)) {
-          let scope=null;
-          if(isOpenCode(was))row=openCodeSession(was);
-          else {
-            let listed=state.inventory.find(s=>identityOf(s)===identityOf(was));
-            try{listed=await hostListRow({executionId:was.executionId}) || listed;}catch(_){/* retain the resident or previous target handle */}
-            if(!selection.current(intent))return;
-            const fresh=selection.snapshot().descriptor,d=fresh?.sessionKey===conversationKey(was)?fresh:was.descriptor ?? null;
-            row={...was,sessionRef:r.binding.sessionRef,executionId:r.binding.executionId ?? was.executionId,
-              generation:r.binding.generation ?? was.generation,
-              scopes:(was.scopes || []).map(s=>s.label===(scopeLabel || 'main')?{...s,scopeRef:r.binding.scopeRef}:s),
-              targetRef:listed?listed.targetRef:was.targetRef,program:d?.program ?? was.program,descriptor:d};
-            scope=row.scopes.find(s=>s.label===scopeLabel) || null;
-          }
-          if(selection.attached(viewIdOfSession(row,scope,null))) {
-            await browse(row,scope,null,{intent});
-            if(!selection.current(intent))return;
-          }
-        }
-        if(!state.accepted && !state.pending)message('inspect-status','Inspect selects one held call in the existing editor.');
-        if(!selection.current(intent))return;
-        model.setFollow(true);
-        notice('Reconnected: '+sessionName(row)+' · its newest turn');
-        return;
-      } catch(e) {if(selection.current(intent))notice('Reconnect failed: '+e.message,true);}
-      finally {state.reconnecting=false;ribbon();}
-    }
-    // With nothing selected: the newest Manager (a live one first).
-    function newestManager() {
-      const created=r=>typeof r.createdAt==='number' && Number.isFinite(r.createdAt)?r.createdAt:0;
-      return state.inventory.filter(r=>role(r)!=='subagent' && realRole(r)==='manager' && !r.hostTwin && Array.isArray(r.scopes))
-        .sort((a,b)=>Number(writable(b))-Number(writable(a)) || created(b)-created(a))[0] || null;
-    }
-    // ------------------------------------------------------------- resync in place
-    // A read the server refused (identity, schema, a limit), as opposed to one that was slow or went unanswered.
-    function refusedRead(e) { return [400,403,404,409,413].includes(e?.code) || /schema|identity|limit/.test(e?.message || ''); }
-    // Distinguish an explicit host gap from the App's unanswered request; both remain transient
-    // for conversation catching-up. A network failure alone proves nothing about the host.
-    function slowRead(e) {
-      const text=e?.message || '';
-      if(/(?:Claude host(?: reader)? not answering|host unavailable|connection refused)/i.test(text))return 'host';
-      if(e?.name==='AbortError' || /(?:the App did not answer|pane host read deadline|timed out)/i.test(text))return 'app';
-      return ((Number.isInteger(e?.code) && e.code>=500) || e?.name==='TypeError')?'transport':false;
-    }
-    // @beacon[
-    //   id=opc-pane@resyncHistory,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Thin delegate: a pending model renewal retries at the existing poll through the selection owner's exact binding read and captured press intent, with no list fallback. The model keeps ownership of repair, whole-source proof and the single commit.,
-    // ]
-    async function resync() {
-      if(!snapshot().renewal || state.reconnecting)return;
-      return model.resync('poll');
-    }
-    // @beacon[
+        // @beacon[
     //   id=opc-pane@browseUuid,
     //   slice_labels=opc-pane,
     //   kind=ast,
@@ -6177,1289 +5686,21 @@
       return data.sessions.find(row=>row.source==='host' && role(row)!=='subagent' &&
         (selector.executionId?row.executionId===selector.executionId:row.uuid===selector.uuid)) || null;
     }
-    // The page URL by backend, decided first: an archived conversation reads /api/history/events with its key, an
-    // OpenCode one /api/opencode/events with its ses_ id; each with the current epoch and exactly one of a server
-    // cursor or a position (never scope/leaf/target).
-    function viewBinding() {
-      const hist=archived(state.session),oc=isOpenCode(state.session),identity=bindingIdentity(state.session,state.scope,state.leaf);
-      return {backend:hist?'history':oc?'opencode':hostBackend(state.session),source:hist?'history':oc?'opencode':undefined,
-        projection:identity.projection,
-        sessionKey:identity.sessionKey,scope:identity.scope,
-        key:state.session.key,sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,leafRef:state.leaf};
-    }
-    function address(cursor) {
-      return conversationReader().pageUrl({...viewBinding(),fileEpoch:snapshot().epoch},
-        typeof cursor==='object'?{range:cursor}:{cursor});
-    }
-    const READING_BLOCKS='p,li,pre,table,blockquote,h1,h2,h3,h4,h5,h6,summary,.event-label,.tool-bar';
-    function viewMiddle(v) { return v.getBoundingClientRect().top+v.clientTop+v.clientHeight/2; }
-    function anchor() {
-      const viewport=$('history-viewport'), top=viewport.getBoundingClientRect().top;
-      for(const key of snapshot().order){const row=rowView(key);if(row && !row.node.hidden && row.node.getBoundingClientRect().bottom>top)return {key,y:row.node.getBoundingClientRect().top};}
-      return null;
-    }
-    function beginReadingNavigation() {
-      pendingReadingWrite=null;
-      return model.beginNavigation();
-    }
-    function recordReadingWrite(viewport,requested,intent) {
-      const {viewId,modelId,bindingRevision,epoch}=snapshot();
-      const top=viewport.scrollTop, maximum=Math.max(0,viewport.scrollHeight-viewport.clientHeight);
-      state.readingOwnTop=top;
-      pendingReadingWrite={viewId,modelId,bindingRevision,epoch,intent,requested,top,maximum};
-    }
-    // @beacon[
-    //   id=opc-conversation@restoreAnchor,
-    //   slice_labels=opc-conversation,opc-pane,
-    //   kind=ast,
-    //   comment=Keeps the saved anchor row on its exact client pixel when a paused page arrives: requests the scroll with the current sub-pixel residual folded out, reads the realized scroll, then moves the run by the remaining residual through an inline margin-top on #history-events (under 1 CSS px). No added read in the common case and at most one style write per call; rows, marks and Following untouched.,
-    // ]
-    function restoreAnchor(saved,intent) {
-      const row=saved&&rowView(saved.key);
-      if(!row)return;
-      const viewport=$('history-viewport'), before=viewport.scrollTop;
-      // Requested as if no residual were applied, so each call replaces the residual and never accumulates it.
-      const requested=before+(row.node.getBoundingClientRect().top-anchorResidual-saved.y);
-      viewport.scrollTop=requested;
-      const placed=viewport.scrollTop;
-      // Keeping a row in place is our scroll, not a request to resume Following.
-      if(placed!==before)recordReadingWrite(viewport,requested,intent);
-      // A browser realizes a scroll only on its own grid (whole CSS px in Chrome at scale 1), leaving the row off by
-      // placed-requested; shift the run by exactly that. A clamped request keeps the residual it has, and so does a
-      // shrink within 1 px of the end, where the shorter run would clamp the scroll again.
-      const residual=placed-requested;
-      if(Math.abs(residual)>=1 || residual===anchorResidual)return;
-      if(residual<anchorResidual && placed>viewport.scrollHeight-viewport.clientHeight-1)return;
-      anchorResidual=residual;
-      $('history-events').style.marginTop=residual?residual+'px':'';
-    }
-    // @beacon[
-    //   id=opc-pane@readingPoint,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Captures the model's semantic reading point and the desktop's geometry for a width change. The middle's innermost block and row fallback each hold a fraction, plus the pixel gap when the middle falls above that block, so a width change puts the same line back. An explicit landing replaces the point, model close clears it, and Following stays pinned.,
-    // ]
-    function readingPoint() {
-      const v=$('history-viewport');
-      if(!(v.scrollTop>0))return null;
-      if(v.scrollHeight-v.scrollTop-v.clientHeight<1)return {point:{rowId:null,part:'end',offset:0,edgeAffinity:'end'},geometry:{end:true}};
-      const y=viewMiddle(v),row=[...$('history-events').children].find(n=>{const r=n.getBoundingClientRect();return r.height>0 && r.bottom>y;});
-      if(!row)return null;
-      let block=row;  // the innermost block on that line (a deeper block comes later in document order), else the next one down
-      for(const n of row.querySelectorAll(READING_BLOCKS)){
-        const r=n.getBoundingClientRect();if(!r.height || r.bottom<=y)continue;
-        if(r.top>y){if(block===row)block=n;break;}
-        block=n;
-      }
-      const at=node=>{const r=node.getBoundingClientRect();return {node,fraction:Math.max(0,(y-r.top)/r.height),gap:Math.min(0,y-r.top)};};
-      const holds=[at(block),at(row)], rowId=rowIdsByNode.get(row) ?? null;
-      return {point:{rowId,part:block===row?'row':block.tagName?.toLowerCase() || 'block',offset:holds[0].fraction,edgeAffinity:'middle'},
-        geometry:{holds}};
-    }
-    // Remembered while the conversation is on screen (a hidden one keeps the last for when it shows again).
-    // A deliberate landing owns the current layout now, before a queued scroll event or resize callback can restore
-    // the previous place. As with restoreReading, its scroll is ours, not an invitation to follow or load an edge page.
-    function rememberReading({landed=false,requested,intent}={}) {
-      const v=$('history-viewport');
-      if(landed){model.rememberReading(null);state.readingWidth=v.clientHeight?v.clientWidth:0;recordReadingWrite(v,requested,intent);}
-      if(v.clientHeight) {
-        const sample=readingPoint();
-        if(sample)readingGeometry.set(sample.point,sample.geometry);
-        model.rememberReading(sample?.point ?? null);
-      }
-    }
-    // The first hold still drawn goes back to the middle, in whole pixels (WebKit drops a scroll position's fraction).
-    // The memory itself stays until Dan next scrolls, so a drag's many steps start from what he read, never from a rounding.
-    function restoreReading() {
-      const v=$('history-viewport'),point=snapshot().reading,saved=readingGeometry.get(point);
-      if(!saved)return false;
-      let requested;
-      if(saved.end)v.scrollTop=requested=v.scrollHeight;
-      else {
-        const hold=saved.holds.find(h=>h.node.isConnected && h.node.getBoundingClientRect().height);
-        if(!hold)return false;
-        const r=hold.node.getBoundingClientRect(),move=Math.round(r.top+hold.fraction*r.height+(hold.gap||0)-viewMiddle(v));
-        requested=v.scrollTop+move;
-        if(move)v.scrollTop=requested;
-      }
-      recordReadingWrite(v,requested); // also unmoved: the browser's clamp may have got there first
-      return true;
-    }
-    // The ResizeObserver's half: a new width puts the place back, anything else (rows growing, a new height) only remembers it.
-    // A hidden conversation counts as width 0, so it comes back through the restore: its scroller was gone with its box.
-    function readingResized() {
-      const v=$('history-viewport'),width=v.clientHeight?v.clientWidth:0,moved=width!==state.readingWidth;
-      state.readingWidth=width;
-      if(width && !(moved && !state.follow && restoreReading()))rememberReading();
-    }
-    // The pop-up Rounds panel ends above the stuck pill strip: a horizontal scrollbar (the fixed rail in a very narrow column) raises it.
-    function roundsPillRoom() {
-      const v=$('history-viewport'),panel=$('history-rounds'),dock=$('history-latest-dock'),pane=$('history');
-      if(!v || !panel || !dock || !pane)return;
-      const room=Math.ceil(pane.getBoundingClientRect().bottom-(v.getBoundingClientRect().top+v.clientTop+v.clientHeight)+dock.offsetHeight)+'px';
-      if(panel.style.getPropertyValue('--rounds-pill-room')!==room)panel.style.setProperty('--rounds-pill-room',room);
-    }
-    // Keep the numeric marker's tolerance. A mismatch needs a current write whose resulting top
-    // was clipped by a lower maximum, not merely a recent input or a position near the end.
-    function readingScrolled() {
-      const v=$('history-viewport'),top=v.scrollTop,markerMatch=state.readingOwnTop!==null && Math.abs(top-state.readingOwnTop)<1;
-      const pending=pendingReadingWrite;
-      state.readingOwnTop=null;pendingReadingWrite=null;
-      if(markerMatch || v.clientWidth!==state.readingWidth)return false;
-      if(pending){
-        const {viewId,modelId,bindingRevision,epoch}=snapshot(), maximum=Math.max(0,v.scrollHeight-v.clientHeight);
-        if(pending.viewId===viewId && pending.modelId===modelId && pending.bindingRevision===bindingRevision &&
-          pending.epoch===epoch && (!pending.intent || model.isCurrentNavigation(pending.intent)) &&
-          top===maximum && maximum<pending.maximum && maximum<pending.top && maximum<pending.requested)return false;
-      }
-      rememberReading();return true;
-    }
-    // @beacon[
-    //   id=opc-pane@desktopJumpToProse,
-    //   slice_labels=opc-pane,opc-conversation,
-    //   kind=ast,
-    //   comment=Aligns the resident message prose on a double tap or the assistant card on a third tap to the visible top. Uses the ordinary Following check and records the resulting own scroll and width anchor without reading a page or toggling the message.,
-    // ]
-    function jumpToProse(target) {
-      const v=$('history-viewport'),from=v.scrollTop;
-      const requested=Math.round(from+target.getBoundingClientRect().top-v.getBoundingClientRect().top-v.clientTop);
-      v.scrollTop=requested;
-      const placed=v.scrollTop;
-      if(placed!==from){followReadingScroll();rememberReading({landed:true,requested:v.scrollTop===placed?requested:v.scrollHeight});}
-    }
-    // The Following policy of an ordinary reading scroll, shared with the message-start landing.
-    function followReadingScroll() {
-      const at=atLatest();
-      if(state.follow && !at)setFollow(false,{byScroll:true});
-      else if(!state.follow && state.selectionPause && !at){model.setFollow(false,true);ribbon();} // now a reading pause
-      else if(!state.follow && state.followPaused && at && snapshot().coverage.atEnd)setFollow(true,{byScroll:true});
-    }
-    function atLatest() {const v=$('history-viewport');return v.scrollHeight-v.scrollTop-v.clientHeight<24;}
-    function stickToLatest() {const v=$('history-viewport'),requested=v.scrollHeight;v.scrollTop=requested;return requested;}
-    // The one follow invariant: "Following" lit means pinned to the last pixel. Every path that
-    // grows the view pins directly; this check also runs on a clock and after every poll, so
-    // a growth path nobody thought of can lag by at most a second, never stay unpinned.
-    // A hand scroll in progress (last 1.5 s) is left alone: its own handler decides.
-    function enforceFollow() {
-      if(!state.follow || !state.session || Date.now()-state.scrollIntent<1500)return;
-      const v=$('history-viewport');if(v && v.scrollHeight-v.scrollTop-v.clientHeight>1)stickToLatest();
-    }
-    // A text selection in the conversation used to hold the view silently while the toggle
-    // still read "Following" (and a selection left behind in this frame, when Dan went back
-    // to the editor, held it forever). Now selecting text pauses following visibly; the
-    // pause ends by itself when the selection is cleared or Dan leaves the conversation.
-    function selectionInHistory() {
-      const selection=doc.getSelection?.();if(!selection || selection.isCollapsed || !selection.rangeCount)return false;
-      return selected($('history-events'));
-    }
-    function selectionChanged() {
-      if(state.follow && state.session && selectionInHistory() && (doc.hasFocus?.() ?? true)) {
-        model.setFollow(false,true,true);ribbon();
-      } else if(state.selectionPause && !selectionInHistory())setFollow(true,{byScroll:true});
-    }
-    function leftConversation() {
-      if(!state.selectionPause)return;
-      // The copy is done; an inactive selection in this frame has no further use and would
-      // otherwise keep deferring that row's repaints.
-      try{if(selectionInHistory())doc.getSelection().removeAllRanges();}catch(_){/* display only */}
-      setFollow(true,{byScroll:true});
-    }
-    // @beacon[
-    //   id=opc-pane@setClaudeFollow,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Follow on delegates to Latest; only reaching that end switches it on. Deliberate Off retires the previous navigation and scroll witness but keeps the reading place. Scroll and selection retain their pause and resume behavior; Following never writes round reads.,
-    // ]
-    function setFollow(on,{byScroll=false}={}) {
-      if(on && !byScroll && state.session)return latest();
-      if(!byScroll)beginReadingNavigation();
-      model.setFollow(on,!on && byScroll);
-      if(on){state.newCount=0;stickToLatest();}
-      ribbon();
-    }
-    const NO_ROUNDS=Object.freeze({above:0,below:0,total:0,streaming:false,working:false,first:null,rounds:[],live:null});
-    // The rows' and rounds' seen-ness (seen-latest.js): one tracker for the conversation viewport; nothing becomes seen
-    // while the conversation is not on the screen (💬 hidden, the frame hidden, a hidden page). A final reply is turn-final.
-    function seen() {
-      return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('history-viewport'),{onChange:()=>{state.cueRev=(state.cueRev||0)+1;ribbon()},isFinal:node=>node.classList.contains('turn-final')}) ||
-        {enabled:false,track:()=>false,quiet(){},below:()=>0,rounds:()=>NO_ROUNDS});
-    }
-    // The Rounds owner's view of the conversation on screen: its coverage key (permanent conversation key, live or
-    // History projection, scope), the row projection, the archived backend and D1 Manager main-path eligibility.
-    function roundsDescriptor() {
-      const s=state.session;if(!s)return null;
-      return {key:[conversationKey(s),archived(s)?'history':'live',state.scope?.label || ''],projection:descriptorOf(s),
-        archive:archived(s)?(s.key.startsWith('opencode:')?'opencode':'claude'):null,
-        manager:managerConversation(s) && (!state.scope || state.scope.label==='main')};
-    }
-    // What the owner asks of this shell: ledger and outline facts, repaint, Undo, exact Show, and the existing whole reader.
-    function roundsHostFacts() {
-      return {nodeOf:key=>views.get(key)?.node || null,tracker:seen,
-        tasks:()=>{const tasks=!isOpenCode(state.session)?state.liveState?.background_tasks:null;return tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[];},
-        epoch:()=>state.session && state.scope?state.epoch || null:null,
-        outlineEnd:()=>archived(state.session) || state.next?Infinity:(roundsOwner?.bounds()?.lowest ?? Infinity),
-        readPage:async({fromSeq,lean})=>{const s=state.session,data=await json(address({fromSeq})+(lean?'&lean=1':''));envelope(data,archived(s)?'history':isOpenCode(s)?'opencode':hostBackend(s));return data;},
-        validPage:(data,epoch)=>!!state.session && data.sessionRef===state.session.sessionRef && data.scopeRef===state.scope?.scopeRef && data.fileEpoch===epoch && Array.isArray(data.events),
-        keepReading:()=>!!state.roundsShown,
-        changed:grew=>{latestBadge();if(grew)aimRounds();else if(state.roundsShown)paintRoundsPanel();},
-        show:t=>{const own=[...state.rows.values()].find(r=>t.uuid?rowUuid(r)===t.uuid:r.seq===t.seq)?.node,any=own?.isConnected?own:snapshot().order.map(key=>rowView(key)?.node).find(n=>n?.isConnected),turn=any && turnAt(any);return turn?showTurn({...turn,seq:t.seq,uuid:t.uuid || null,call:null,...(t.uuid?{}:{epoch:t.epoch})}).then(r=>r===true):Promise.resolve(false);},
-        closePopup:()=>{if(!state.roundsDocked)roundsPanel(false);},
-        popup:()=>!state.roundsDocked,
-        focusRow:li=>li.querySelector('.round-jump')?.focus?.({preventScroll:true}),
-        rememberOpened:id=>{if(id!=='live')state.roundsOpened={key:roundsKey(),id};},
-        wholeText:(item,p)=>roundSource(item),
-        readWhole:o=>globalThis.opcItemStars?.readWhole?.({host:$('item-stars'),text:o.text,star:o.item.star,entry:{role:o.item.role,time:o.item.time,seq:o.item.seq,uuid:o.item.uuid},back:'Back to the rounds list (Escape)',onClose:o.onClose}),
-        specOf:(t,text)=>readAloudSpec(t,t.part || 'text',text),
-        open:spec=>globalThis.opcReadAloud?.open(spec),
-        offerUndo:(button,o)=>globalThis.opcSeenLatest?.offerUndo?.(doc,button,o) || null};
-    }
-    // The rounds' read state (marks.js round-reads) for this conversation: only a Manager conversation's main path
-    // (managerConversation; D1), watched by the first stamped item key on the page; null anywhere else, so nothing there
-    // is unread and no dot shows.
-    function roundReads() {
-      return roundsOwner?.reads() || null;
-    }
-    // This conversation's rounds: the Rounds owner's ledger (conversation-rounds.js, seen-latest.js rounds) over its
-    // membership, keyed by the conversation's projection and scope, with a Claude host Manager's pending background tasks
-    // so a wake-up names its task by run id, and the archived backend's stored/inferred ends; all History rounds are seen.
-    function historyRounds() {
-      return roundsOwner?.rounds() || NO_ROUNDS;
-    }
-    // @beacon[
-    //   id=opc-pane@historyOutline,
-    //   slice_labels=opc-pane,opc-rounds,
-    //   kind=ast,
-    //   comment=The rounds panel's whole-conversation outline is the Rounds owner's (conversation-rounds.js start): contiguous coverage of one projection and epoch, lean pages up to the resident window with an ordinary fallback, History through its end on list opening; retained on failure and retried at the next opening; changes no row, scroll or read state.,
-    // ]
-    async function historyOutline(background=false) {
-      return roundsOwner?.start({background});
-    }
-    // The outline's own repaint identity: both pass keys change whenever its state, end, reach or read progress moves.
-    const outlineKey=()=>{const o=roundsOwner?.outline();return o?[o.state,o.end,o.ready,o.tried,o.reading].join(':'):'';};
-    const roundsKey=()=>identityOf(state.session)+'|'+(state.scope?.label || '');
-    // live: the rows came from the live tail (Following or not); answers whether new material arrived.
-    function trackRows(rows,live) {
-      let arrived=false;
-      for(const row of rows)if(rowView(row.key)===row)arrived=seen().track(row.node,{live,version:row.signature})||arrived;
-      return arrived;
-    }
-    // Registration write phase (U25 P2): after every DOM write of a patch, put each current changed row's end
-    // sentinel last, so the page's one geometry step sees final layout and trackRows only reads. A tracker without
-    // attach (the desktop fallback in seen()) keeps trackRows' single call.
-    function attachRows(rows) {
-      const tracker=seen();if(typeof tracker.attach!=='function')return;
-      for(const row of rows)if(rowView(row.key)===row)tracker.attach(row.node);
-    }
-    // Two argument lists equal element for element: the rule the Rounds pass keys compare by.
-    function samePass(a,b) { return Array.isArray(a) && Array.isArray(b) && a.length===b.length && a.every((value,i)=>value===b[i]); }
-    // @beacon[
-    //   id=opc-pane@historyLatestBadge,
-    //   slice_labels=opc-pane,opc-rounds,
-    //   kind=ast,
-    //   comment=The floating Rounds pill counts unread replies and arrivals through the shared ledger; readReplies supplies the one message-key index for header and bottom read dots, including text beside tools. The notes badge counts noted items. The pill's total reaches its Programs row only when the owner says it is complete; the owner's outline notification recounts it at once, with new rows or none. Each stage runs only when its own inputs changed — the ledger recount on a new window, outline, read or cue revision or the viewport's scroll, content height, size and visibility, the dots on that or a ☆, the pill on that or a hidden change, the notes on their own window, epoch, outline, star revision, geometry and hidden key, the open list on its rounds' version, membership, stars, opened round, staleness, the outline's own state, the conversation or the list's own width and height — so a pass whose inputs all equal the last one's touches no conversation row and no list entry. Repaints the one rounds list only then and reconciles roundsHost, which aims only when the list itself ran.,
-    // ]
-    function latestBadge() {
-      if(v2Direct)return;
-      const keys=state.passKeys || (state.passKeys={});
-      // The geometry every stage shares: the viewport's scroll, content height and size, and whether the view is on the screen at all.
-      const v=$('history-viewport');
-      const visible=!doc.hidden && !!v?.getClientRects?.().length && !(view?.frameElement && !view.frameElement.getClientRects().length);
-      const geo=[v?.scrollTop,v?.scrollHeight,v?.clientHeight,v?.clientWidth,visible];
-      let ledgerRan=false,listRan=false;
-      // The ledger: the window, the outline's view and state, epoch, end, task ids, read/cue revisions and geometry historyRounds() itself reads.
-      const ledgerKey=()=>[state.session,state.scope,state.roundItems,state.epoch,snapshot().coverage.atEnd,roundsOwner?.outlineView(),roundsOwner?.outline()?.state,
-        state.liveState?.background_tasks,outlineKey(),state.readsRev,state.cueRev,...geo];
-      if(!samePass(ledgerKey(),keys.ledger)) {
-        const rounds=state.rounds=historyRounds(); // also quiets the round under way's rows whose end is on screen now
-        state.roundsNote=[rounds.above && '↑'+rounds.above,rounds.below && '↓'+rounds.below].filter(Boolean).join(' ');
-        // Each finished round's read state by its reply's item key, for the ● beside that reply's ☆ (paintReads).
-        state.readKeys=globalThis.opcSeenLatest?.readReplies?.(rounds) || new Map();
-        // A live Manager conversation's pill total is its Programs row's count (unreadOf): a changed number repaints the list.
-        // Only once the owner's total is complete: until then the pill counts the loaded window alone and its Programs row keeps its own count.
-        const total=roundsOwner?.total(),key=total?.reads && total.complete && !archived(state.session)?conversationKey():null,pill=key?{key,total:rounds.total}:null;
-        if(pill?.key!==state.pillUnread?.key || pill?.total!==state.pillUnread?.total){state.pillUnread=pill;inventory();}
-        // Saved as the stage leaves it: historyRounds() may have started an outline read, and the pill above was judged in that state.
-        keys.ledger=ledgerKey();
-        ledgerRan=true;
-      }
-      // A ☆ set or removed anywhere moves the rows' dots and the open list without recounting the rounds.
-      const starsMoved=state.starsRev!==keys.stars;
-      if(ledgerRan || starsMoved) { keys.stars=state.starsRev; paintReads(); }
-      const badge=$('history-latest-badge');if(typeof badge?.getClientRects!=='function')return; // no layout (a test double): nothing to place
-      const hidden=!state.session || !state.order.length;
-      if(ledgerRan || hidden!==keys.hidden) {
-        keys.hidden=hidden;
-        badge.hidden=hidden;
-        if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?null:state.rounds,'Rounds');
-      }
-      // The yellow notes badge: the conversation's noted entries by place, over the same window and outline as the rounds.
-      // Recounted only when its own inputs move: the window, the outline, the epoch, a ☆, the viewport's geometry or hidden.
-      const notesKey=[state.roundItems,roundsOwner?.outlineView(),state.epoch,state.starsRev,...geo,hidden];
-      if(!samePass(notesKey,keys.notes)) {
-        keys.notes=notesKey;
-        const notes=$('history-notes-badge');
-        if(notes && globalThis.opcSeenLatest?.paintNotes)opcSeenLatest.paintNotes(notes,badge.hidden?null:seen().noted?.(state.roundItems || [],
-          {epoch:state.epoch,outline:roundsOwner?.outlineView(),notes:globalThis.opcItemStars}));
-      }
-      // The open list is rewritten only when something it shows moved: its rounds' version, membership, stars, the round last
-      // opened, a stale or blocked banner, the outline's own state, the conversation itself, its own width or height.
-      const list=state.roundsShown?$('history-rounds-list'):null;
-      const listKey=[state.rounds?.version,state.roundsShown,state.roundsStarred,state.starsRev,state.roundsOpened?.key,state.roundsOpened?.id,
-        !!state.session && (!!state.blocked || !!state.resyncWarn),outlineKey(),state.session,list?.clientWidth,list?.clientHeight];
-      if(state.roundsShown && !samePass(listKey,keys.list)) { keys.list=listKey; paintRoundsPanel(); listRan=true; }
-      roundsHost(listRan);
-    }
-    // @beacon[
+        // @beacon[
     //   id=opc-pane@roundsHost,
-    //   slice_labels=opc-rounds,opc-pane,opc-v2,
+    //   slice_labels=opc-rounds,opc-pane,opc-v2,opc-v2-toggle,
     //   kind=ast,
-    //   comment=Updates direct-mounted V2 Rounds pane visibility on desktop pane toggles (zero iframe, zero V1 rounds outline work); retains legacy synthetic-DOM re-hosting only when #history-rounds exists in unit test fixtures.,
+    //   comment=Updates direct-mounted V2 Rounds pane visibility on desktop pane toggles (zero iframe, zero V1 rounds outline work).,
     // ]
-    function roundsHost(aim=true) {
+    function roundsHost() {
       const on=!!parentEditor && !sidebarOnly && !!doc.documentElement?.classList?.contains('rounds-on');
       if(v2Direct) {
         if(v2RoundsCtrl)v2RoundsCtrl.setVisible(on);
         if(on)syncV2Selection();
-        return;
-      }
-      const panel=$('history-rounds'),pane=$('rounds-pane');if(!panel?.setAttribute || !pane?.append)return;
-      const key=state.session?roundsKey():null,changed=on!==!!state.roundsDocked,switched=on && key!==state.roundsHostKey;
-      if(!changed && !switched) {
-        // A conversation chosen before its first rows arrive lands once they do. A same-conversation reset never arms this.
-        if(on && state.roundsOpening && state.roundItems?.length) {
-          state.roundsOpening=false;state.roundsPlace=readingPlace();
-          void historyOutline(); // the pane may have opened before any rows existed, including a History/non-Manager view
-          globalThis.opcSeenLatest?.placeOpening?.($('history-rounds-list'),state.roundsPlace);roundsHead();
-        }
-        // A newly selected conversation's read state can arrive after its outline. The existing repaint opportunity
-        // completes the opening's aim too; after a touch or jump aimRounds is inert, so neither scroll follows the other.
-        if(on && aim)aimRounds();
-        return;
-      }
-      state.roundsDocked=on;state.roundsHostKey=key;
-      if(changed){(on?pane:$('history')).append(panel);panel.setAttribute('role',on?'region':'dialog');
-        if(on)readingResized();} // the toggle changed the column width: use its settled reading place, not pre-observer geometry
-      roundsPanel(on,false,on); // only a toggle re-hosts; only a new host/conversation starts the list afresh
-    }
-    // @beacon[
-    //   id=opc-pane@historyRoundsPanel,
-    //   slice_labels=opc-pane,opc-rounds,
-    //   kind=ast,
-    //   comment=Opens the one desktop Rounds list in either host, aiming at the earliest unread else reading place else newest. The notes pill instead turns on the star filter and aims at the first listed note. Both aim until touched. The outline starts here and nothing in the head waits for it: Mark all read and Play unread act from the tap. Only the pop-up focuses the placed row or closes on Escape or an outside press; the docked pane never steals focus.,
-    // ]
-    function roundsPanel(open,back=false,reopen=false,firstNote=false) {
-      const panel=$('history-rounds');if(!panel?.setAttribute || !open && state.roundsDocked || open===!!state.roundsShown && !reopen)return;
-      if(firstNote)state.roundsStarred=true;
-      state.roundsAim=false;
-      state.roundsPlace=open?(firstNote?'note':readingPlace()):null;
-      panel.hidden=!open;state.roundsShown=open?new Set():null;
-      state.roundsOpening=open && !!state.roundsDocked && !state.roundItems?.length;
-      const list=$('history-rounds-list');if(open)list.replaceChildren();
-      // A ☆ set anywhere (here, on the message, a rollback) repaints the open list (opcItemStars, when there is one).
-      state.roundsUnsubscribe?.();state.roundsUnsubscribe=open?globalThis.opcItemStars?.subscribe?.(()=>{if(state.roundsShown)paintRoundsPanel();}) || null:null;
-      if(open)void historyOutline();  // the outline starts here; nothing waits for it
-      latestBadge();  // paints the open panel; the rounds not on the page join the list as their outline arrives
-      if(open) {
-        // Place only the list; the pop-up focuses the placed row or Latest if no target was found.
-        const placed=globalThis.opcSeenLatest?.placeOpening?.(list,state.roundsPlace);roundsHead();state.roundsAim=true;
-        if(!state.roundsDocked)(placed?.querySelector('.round-jump') || $('history-rounds-latest')).focus?.({preventScroll:true});
-      }
-      else if(back && !$('history-latest-badge').hidden)$('history-latest-badge').focus?.({preventScroll:true});
-      return true;
-    }
-    // The outline's rounds read in above the open panel: while you have not touched the list since it was placed (a press,
-    // the wheel, a key, a touch: state.roundsAim), place the first unread round or first note as on opening.
-    function aimRounds() {
-      const list=$('history-rounds-list');
-      if(!state.roundsShown || !state.roundsAim || (state.roundsPlace!=='note' &&
-        (!state.rounds?.first || !list?.querySelector?.('[data-state="first"]'))))return;
-      const placed=globalThis.opcSeenLatest?.placeOpening?.(list,state.roundsPlace);roundsHead();
-      if(placed && $('history-rounds').contains(doc.activeElement))placed.querySelector('.round-jump')?.focus?.({preventScroll:true});
-    }
-    // Your place in the conversation, where the rounds panel opens (seen-latest.js placeRounds): the row across the middle
-    // of the viewport (where showTurn centres a row it shows, so a round just clicked is the place), else the last row
-    // above that line, else the first; {seq, epoch}, or null with no row on screen (💬 hidden, no layout).
-    function readingPlace() {
-      const v=$('history-viewport');if(!state.session || typeof v?.getClientRects!=='function' || !v.getClientRects().length)return null;
-      const line=v.getBoundingClientRect().top+v.clientTop+v.clientHeight/2;
-      let above=null,below=null;
-      for(const row of state.rows.values()) {
-        if(!row.node?.isConnected || !Number.isSafeInteger(row.seq))continue;
-        const r=row.node.getBoundingClientRect();if(!r.height)continue;  // a row not displayed
-        if(r.top<=line){if(!above || row.seq>above.seq)above=row;}else if(!below || row.seq<below.seq)below=row;
-      }
-      const row=above || below;return row?{seq:row.seq,epoch:state.epoch ?? null}:null;
-    }
-    // @beacon[
-    //   id=opc-pane@desktopPaintRead,
-    //   slice_labels=opc-pane,opc-rounds,opc-conversation,
-    //   kind=ast,
-    //   comment=This name delegates to the common presenter's read-slot paint through the row's own presenter handle; it repaints only that row's read slot, never held prose.,
-    // ]
-    function paintRead(row){return row && row.presenter.paintReadSlot();}
-    // @beacon[
-    //   id=opc-pane@desktopPlaceReadEnd,
-    //   slice_labels=opc-pane,opc-rounds,opc-conversation,
-    //   kind=ast,
-    //   comment=The reply's end room now comes from the common presenter: this name delegates to its placeReadEnd, and the presenter's own read-slot and reply paint place the room.,
-    // ]
-    function placeReadEnd(row){return opcConversationPresenter.placeReadEnd(row);}
-    function readEndHost(prose){return opcConversationPresenter.readEndHost(prose);}
-    // Only the rows whose read-dot inputs moved are painted: each row keeps the tuple paintRead reads, and a row whose tuple
-    // is unchanged is skipped with no DOM call. The tuple follows the common presenter's paintReadSlot, including the
-    // fixed read slot and its star applicability; controls, the rail and the empty span keep their mounted identity.
-    function paintReads() {
-      const painted=state.readPaint || (state.readPaint=new WeakMap);
-      for(const row of state.rows.values()) {
-        const key=typeof row.starData?.key==='string'?row.starData.key:null,entry=key?state.readKeys?.get(key):null;
-        const tuple=[row.node,row.read,row.readEnd,!!row.readRoom?.isConnected,row.speakEvent,row.copySource,!!row.starData,
-          row.star,row.railNode,row.empty?.read,!!entry,
-          typeof entry?.read==='boolean'?entry.read:null,!!key && globalThis.opcItemStars?.isStarred?.(key)===true];
-        if(samePass(tuple,painted.get(row)))continue;
-        painted.set(row,tuple);paintRead(row);
       }
     }
-    function toggleRead(row) {
-      const reads=roundReads(),key=row.starData?.key,entry=key && state.readKeys?.get(key);
-      if(reads && entry)void reads.set(key,!entry.read);
-    }
-    // The panel's head counts the list itself (seen-latest.js listSummary): its unread rounds above, in and below the list's
-    // view, in the pill's look (↑N ●N ↓N), recounted at each paint, at its placing and as the list scrolls.
-    function roundsHead(s=state.rounds || NO_ROUNDS) {
-      const lib=globalThis.opcSeenLatest,head=$('history-rounds-summary');if(!head)return;
-      const said=lib?.listSummary?lib.listSummary($('history-rounds-list'),s):{text:lib?lib.summary(s):'',label:''};
-      text(head,said.text);if(typeof head.setAttribute==='function'){if(said.label)head.setAttribute('aria-label',said.label);else head.removeAttribute('aria-label');}
-    }
-    // @beacon[
-    //   id=opc-pane@paintRoundsPanel,
-    //   slice_labels=opc-pane,opc-rounds,
-    //   kind=ast,
-    //   comment=Paints the existing desktop Rounds host through the shared painter, passing independent OR'd Desk/star/note display choices and keeping the existing unread counts, commands, placement and marks owners. Header controls only change that presentation.,
-    // ]
-    function paintRoundsPanel() {
-      // A different view can temporarily lack rows; do not paint an empty window over the docked list.
-      if(state.roundsDocked && !state.roundItems && state.roundsShown?.size)return;
-      const s=state.rounds || NO_ROUNDS,lib=globalThis.opcSeenLatest,stale=!!state.session && (state.blocked || !!state.resyncWarn);
-      const store=globalThis.opcItemStars?.available?globalThis.opcItemStars:null,only=!!store && !!state.roundsStarred;
-      const reads=roundReads(),opened=state.roundsOpened?.key===roundsKey()?state.roundsOpened.id:null;
-      const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound,stars:{store,only},desk:!!state.roundsDesk,notedOnly:!!state.roundsNoted,reads,opened,you:role(state.session || {})==='subagent'?'Prompt':'You',
-        hold:globalThis.opcItemStars?.readWhole && $('item-stars')?roundWhole:null,onNoteLayout:roundsHead,rowSource:roundSource,
-        // B1 listening: each readable row's 🔊 and its ⋯'s first Read aloud open that exact message through the one rounds
-        // owner (no mark, no jump). Without the player loaded there is no icon and no menu action.
-        aloud:globalThis.opcReadAloud?item=>void roundsOwner?.readAloud({uuid:item.uuid,seq:item.seq,time:item.time,kind:item.role==='user'?'user':'assistant',star:item.star}):null}):0;
-      // Mark all read: only with a store; it acts from the tap and never waits for the outline.
-      const all=$('history-rounds-seen');if(all){all.hidden=!reads;all.disabled=!reads || !s.total;}
-      // Play unread: the earliest unread reply in the ledger, then Next unread. Only with the marks store and the player;
-      // never disabled for an outline, a count or a filter — with no unread reply it opens and writes nothing.
-      const play=$('history-rounds-play');if(play)play.hidden=!reads || !globalThis.opcReadAloud;
-      $('history-rounds-empty').hidden=shown>0;roundsHead(s);
-      // Red while any round is unread, and then a click target (Enter too) that brings the first unread round into view.
-      const sum=$('history-rounds-summary');if(sum?.dataset){if(s.total)sum.dataset.unseen='true';else delete sum.dataset.unseen;
-        if(typeof sum.removeAttribute==='function'){if(s.total){sum.tabIndex=0;sum.title='Show the first unread round';}else{sum.removeAttribute('tabindex');sum.removeAttribute('title');}}}
-      text($('history-rounds-empty'),only || state.roundsDesk || state.roundsNoted?'No row matches these choices.':archived(state.session)?'No finished round in this conversation.':'No finished round here yet.');
-      const filter=$('history-rounds-starred');if(filter?.setAttribute){filter.hidden=!store;filter.setAttribute('aria-pressed',String(only));}
-      $('history-rounds-desk')?.setAttribute('aria-pressed',String(!!state.roundsDesk));
-      $('history-rounds-noted')?.setAttribute('aria-pressed',String(!!state.roundsNoted));
-      text($('history-rounds-latest'),stale?'⟳ Reconnect':'↓ Latest');
-      if(state.roundsPlace==='note')aimRounds();
-    }
-    // The command owner freezes the row and records ↩ before awaiting Show; only its current landing closes the pop-up.
-    // Repaint ↩ in place immediately, retaining the docked list's rows, scroll and focus. No read mark changes.
-    function jumpRound(id,message=null,item=null) {
-      void roundsOwner?.jump({id,message,item});
-      if(state.roundsShown){state.roundsAim=false;paintRoundsPanel();} // ↩ in place, with no rebuild, re-placement or focus change
-    }
-    // @beacon[
-    //   id=opc-pane@historyRoundWhole,
-    //   slice_labels=opc-pane,opc-rounds,
-    //   kind=ast,
-    //   comment=Delegates the rounds row's hold or right-click to the command owner's Whole: the existing ★ reader over the unchanged list, with current words through roundSource or one ordinary position read checked by uuid. Only a reader close requesting refocus returns focus to a connected pop-up row; the docked pane never takes it.,
-    // ]
-    function roundWhole(target) {
-      roundsOwner?.readWhole({item:target?.item,li:target?.li});
-    }
-    // The rounds list's Copy text source (seen-latest.js paintRounds' rowSource): that row's whole message by roundWhole's
-    // own text rule, the resident row's current event text (never held paint) or one ordinary page read from its position.
-    async function roundSource(item) {
-      if(!state.session || !item)return null;
-      const row=[...state.rows.values()].find(r=>item.uuid?rowUuid(r)===item.uuid:r.seq===item.seq);
-      return typeof row?.event?.text==='string'?row.event.text:await wholeText(item);
-    }
-    // One message's whole text read by its position (one ordinary page from its seq), checked by its uuid (else its seq in
-    // the same file epoch): rounds above the loaded window come from the lean outline, which cuts long text.
-    async function wholeText(item) {
-      const session=state.session,scope=state.scope,epoch=state.epoch;
-      const data=await json(address({fromSeq:item.seq}));envelope(data,archived(session)?'history':isOpenCode(session)?'opencode':hostBackend(session));
-      const event=data.sessionRef===session.sessionRef && data.scopeRef===scope?.scopeRef && Array.isArray(data.events)?
-        data.events.find(e=>item.uuid?e?.uuid===item.uuid:e?.seq===item.seq && data.fileEpoch===epoch):null;
-      if(typeof event?.text!=='string')throw new Error('that message is not in this conversation any more');
-      return event.text;
-    }
-    // The CURRENT exact source of one mounted row (Q2): its current model event's text when it has one, else the existing
-    // position read (wholeText: one ordinary page from its seq, checked by uuid). Copy text, row Read Aloud and Read & next use it.
-    function rowSource(row) {
-      const event=row?.event;if(!event)return Promise.resolve(null);
-      return typeof event.text==='string'?Promise.resolve(event.text):wholeText({uuid:event.uuid,seq:row.seq,time:event.time});
-    }
-    function ribbon() {
-      const loading=loadState(),again=$('ribbon-reconnect'),stale=loading==='stale',behind=loading==='behind';
-      if(again){again.disabled=!!state.reconnecting;again.dataset.attention=String(stale);text(again,state.reconnecting?'⟳ Reconnecting …':'⟳ Reconnect');}
-      const button=$('history-follow');if(!button)return;
-      latestBadge();
-      // Following lit means pinned to the newest turn the server has: a view that stopped updating
-      // (an expired handle, a refused read) never shows it, whatever the toggle was.
-      button.setAttribute('aria-pressed',String(state.follow && !stale));
-      if(stale)button.dataset.state='stale';else delete button.dataset.state;
-      const suffix={newer:' · loading newer',older:' · loading older','still-loading':' · still loading',reconnecting:' · reconnecting'}[loading] || '';
-      text($('history-follow-label'),stale?'Not updating':state.follow?'Following'+suffix:
-        (state.selectionPause?'Paused · text selected':'Paused')+(state.roundsNote?' · '+state.roundsNote:'')+(behind?' · newer below':''));
-      button.title=stale?'This conversation stopped updating: '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+'. Newer messages may exist. ⟳ Reconnect (right end of this ribbon) renews it in place and follows its newest turn.':
-        state.follow?'Following the newest turn. Click (or scroll up) to pause; the view then never moves on its own.':
-        'Paused: new turns are added below without moving your view. Click to jump to the newest turn and follow it'+(state.followPaused?'; scrolling to the bottom also resumes.':'.');
-      const tools=$('history-tools'),chip=$('ribbon-tools');if(chip&&tools)chip.setAttribute('aria-pressed',String(!!tools.checked));
-      const agents=$('ribbon-subagents');if(agents){agents.setAttribute('aria-pressed',String(!state.activityHidden));
-        agents.title=state.activityHidden?'Subagent activity folded: each group shows one header line. Click to show every entry.':'Subagent activity shown (one colored group per subagent between your turns). Click to fold each group to one line.';}
-      const viewOnly=!!state.session && state.viewOnly===identityOf(state.session);
-      if($('ribbon-session')){text($('ribbon-session'),state.session?(state.session.manager?'OpenCode Manager · ':'')+sessionName(state.session)+(viewOnly?' · view only':''):'');
-        $('ribbon-session').title=!state.session?'':(viewOnly?'Opened from the ★ list, view only: Send and Refine stay with your Manager (▤ in the list, or Use as Send / Refine target, selects this one)\n':'')+
-          (archived(state.session)?'📦 History · '+state.session.key+' · read-only':isOpenCode(state.session)?
-          (state.session.manager?'OpenCode Manager '+state.session.id+' · direct Send/Refine target · validated by full id':'OpenCode session '+state.session.id+' · view only'):'UUID '+(state.session.uuid || 'unknown'));}
-      for(const id of ['nav-start','nav-user-prev','nav-user-next','nav-final-prev','nav-final-next'])if($(id))$(id).disabled=!state.session;
-    }
-    // Jump to the previous/next turn of one kind relative to the top of the view.
-    const LAND=6;
-    // Answers whether it moved; navigate() loads more history when it did not.
-    function jump(kind,direction) {
-      const viewport=$('history-viewport'),top=viewport.getBoundingClientRect().top;let target=null;
-      const last=state.lastJump?.kind===kind?state.lastJump:null;
-      for(const key of snapshot().order){const row=rowView(key);if(!row?.node.classList.contains(kind) || row.node.offsetParent===null)continue;
-        const y=row.node.getBoundingClientRect().top-top;
-        // A jump lands its target 6px below the top: "next" must look past that spot,
-        // or it finds the same row again (it used to stick on the first one). Near the
-        // bottom the view cannot scroll that far, so the row just jumped to is skipped too.
-        const stuck=last && last.key===key && Math.abs(last.y-y)<2;
-        if(direction<0 && y<-4 && !(stuck && last.direction<0))target=row;
-        else if(direction>0 && y>LAND+4 && !stuck){target=row;break;}}
-      if(!target)return false;
-      if(state.follow)setFollow(false,{byScroll:true});
-      const requested=viewport.scrollTop+(target.node.getBoundingClientRect().top-top-LAND);
-      viewport.scrollTop=requested;
-      state.lastJump={kind,direction,key:target.key,y:target.node.getBoundingClientRect().top-top};
-      rememberReading({landed:true,requested});
-      return true;
-    }
-    function contains(node,child) { for(let at=child;at;at=at.parentNode)if(at===node)return true;return false; }
-    function selected(node) {
-      const selection=doc.getSelection?.();if(!selection || selection.isCollapsed || !selection.rangeCount)return false;
-      if(contains(node,selection.anchorNode)||contains(node,selection.focusNode))return true;
-      for(let i=0;i<selection.rangeCount;i++)try{if(selection.getRangeAt(i).intersectsNode(node))return true;}catch(_){/* detached range */}
-      return false;
-    }
-    function protectedRow(row) {return selected(row.node)||contains(row.node,doc.activeElement);}
-    function removesFocusedTool(row,event) {return row.calls.some(call=>contains(call.node,doc.activeElement)&&!(event.calls || []).some(c=>c.id===call.id&&c.block===call.block)) ||
-      row.thinking.some(block=>contains(block.node,doc.activeElement)&&!listField(event.thinking,'thinking').some(b=>b?.blockIndex===block.blockIndex));}
-    function text(node,value) {if(node.textContent!==value)node.textContent=value;}
-    function mark() {
-      // One page's mark work: only the calls of the rows the page names (classify's roleChanges rows, plus its rebound rows, whose OpenCode call keys presentRun rebinds to the page's epoch), unless the page was a full pass or the marked keys changed.
-      const changes=state.markChanges;state.markChanges=null;
-      const keys=[state.accepted?.key ?? null,state.pending?.key ?? null,state.failed ?? null];
-      const all=!changes || changes.full || !state.markKeys || keys.some((key,i)=>key!==state.markKeys[i]);
-      state.markKeys=keys;
-      const paint=call=>{
-        const key=call.key,node=call.node;
-        node.classList.toggle('accepted',state.accepted?.key===key);node.classList.toggle('pending',state.pending?.key===key);node.classList.toggle('failed',state.failed===key);
-        node.setAttribute('aria-pressed',String(state.accepted?.key===key));
-      };
-      if(all){for(const row of state.rows.values())for(const call of row.calls)paint(call);return;}
-      const visit=new Set(changes.rows);
-      for(const key of changes.rebound){const row=state.rows.get(key);if(row)visit.add(row);}
-      for(const row of visit)for(const call of row.calls || [])paint(call);
-    }
-    // Refresh only an OpenCode button's witness, never its mounted body or disclosure.
-    function bindOpenCodeCall(call,epoch) {
-      const {sessionRef,scopeRef,recordRef,...identity}=call.openCodeIdentity;
-      const key=JSON.stringify([sessionRef,scopeRef,epoch,recordRef,call.block,call.id,identity.callRef]);
-      call.key=key;
-      call.node.onclick=()=>inspect({key,backend:'opencode',...identity,fileEpoch:epoch});
-    }
-    function updateRow(row,event,epoch){return desktopPresenter().paintRow(row,event,epoch);}
-    // A message the 🔊 can read aloud: a stored record id to key its saved reading by (and cut the context at), and the
-    // shared player loaded (read-aloud.js).
-    function speakable(event) {return typeof event?.uuid==='string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(event.uuid) && !!globalThis.opcReadAloud;}
-    // @beacon[
-    //   id=opc-pane@readAloudTurn,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=The turn or thinking block's 🔊 delegates exact non-empty words to the Rounds command owner, which captures native identity, context-before and raw time and supplies one rounds playlist for eligible text; the existing player and editor settings remain the host's.,
-    // ]
-    function readAloud(event,part='text',text=event?.text) {
-      if(!event || !speakable(event) || typeof text!=='string' || !text.trim())return;
-      if(roundsOwner)void roundsOwner.readAloud({uuid:event.uuid,seq:event.seq,time:event.time,kind:event.kind,part,text});
-    }
-    // The player's spec for one message (or thinking block); time stays the raw native event fact, not its caption.
-    function readAloudSettings() { try { return parentEditor?.opcRefineSettings?.() || null; } catch (_) { return null; } }
-    function readAloudThinking() {
-      // Don't resolve all prompt parts for each row just to read its warning level.
-      try { return parentEditor?.getThink?.() ?? readAloudSettings()?.thinking ?? opcReadAloud.ownThinking(); }
-      catch (_) { return opcReadAloud.ownThinking(); }
-    }
-    function readAloudSpec(event,part,text) {
-      const session=state.session,oc=isOpenCode(session),thinking=part!=='text';
-      const badge=!oc && session?ROLE_BADGE[realRole(session)]:null;
-      const label=(badge && !/^(History|Unknown host role)$/.test(badge)?badge:null) || (session?.label!=='Session'?session?.label:null) ||
-        (oc?(session?.manager?'OpenCode Manager':session?.agent || 'OpenCode'):'agent');
-      const contextQuery=oc?{backend:'opencode',id:session.id}:ref(state.target)?{backend:hostBackend(session),targetRef:state.target}:null;
-      return {doc,backend:oc?'opencode':hostBackend(session),conversation:(oc?session?.id:session?.uuid) || (oc?'opencode':hostBackend(session)),
-        message:event.uuid,part,text,time:event.time,
-        speaker:event.kind==='user'?'the user':thinking?'the assistant ('+label+'), thinking to itself before it answered':'the assistant ('+label+')',
-        title:[session?sessionName(session):'',event.kind==='user'?'You':thinking?label+' · thinking':label,fullTime(event.time)].filter(Boolean).join(' · '),
-        contextQuery,contextNote:contextQuery?'':'no conversation context (this view is not a main conversation path)',
-        settings:readAloudSettings};
-    }
-    // @beacon[
-    //   id=opc-pane@readAloudNext,
-    //   slice_labels=opc-pane,opc-rounds,
-    //   kind=ast,
-    //   comment=Compatibility delegate to the Rounds command owner's one live playlist: legacy state and markCurrent map to its captured identity, preparation and single-key explicit mark command. This page owns no second next-unread or late-open decision.,
-    // ]
-    function readAloudNext(event) {
-      return roundsOwner?.readAloudNext({uuid:event.uuid,seq:event.seq,time:event.time,kind:event.kind});
-    }
-    // The reply view lives in the page around this frame, beside the text box it covers; none there, no ↩.
-    function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
-    // The head's ↩ and its twin at the reply's end open the view on the same stamped turn: one path for both.
-    function openRowReply(row){const e=row.speakEvent;if(!row.starData)return;replyView()?.open({star:row.starData,archived:archived(state.session),who:e?.kind==='user'?'user':'assistant',speaker:row.role.textContent,time:e?.time,title:state.session?.title || '',text:row.copySource || ''});}
-    // @beacon[
-    //   id=opc-pane@desktopMakeRow,
-    //   slice_labels=opc-pane,opc-conversation,
-    //   kind=ast,
-    //   comment=Builds one conversation row through the common presenter: this name only delegates to its mountRow, which builds the row shell, note line and prose and paints it.,
-    // ]
-    function makeRow(event,epoch,record){return desktopPresenter().mountRow(record,epoch);}
-    // The one common presenter for this viewer, built lazily once every page script has loaded: the item facade is
-    // read then, the host is this page's own state and device seam, and the rounds adapters are today's read index
-    // and toggle. A page without the facade keeps today's no-op actions.
-    let commonPresenter=null;
-    function desktopPresenter(){
-      return commonPresenter || (commonPresenter=globalThis.opcConversationPresenter.createConversationPresenter({host:desktopHost(),
-        itemActions:globalThis.opcItemStars,
-        replyOpener:openRowReply,
-        rounds:{readOf:row=>typeof row.starData?.key==='string'?(state.readKeys?.get(row.starData.key) ?? null):null,toggle:toggleRead}}));
-    }
-    // This page's host members: a state read for the projection and the call keys, and the device handoffs the
-    // common presenter may not make itself.
-    function desktopHost() {
-      return {
-        context() {
-          const session=state.session;
-          return {descriptor:descriptorOf(session),backend:isOpenCode(session)?'opencode':'claude',archived:archived(session),
-            subagent:role(session || {})==='subagent',sessionRef:session?.sessionRef,scopeRef:state.scope?.scopeRef,
-            sessionId:isOpenCode(session)?session.id:null,title:session?.title || ''};
-        },
-        tools:{bind:bindCall,time:call=>paintCallTime(call)},
-        geometry:{touch:false},
-        focus:null,
-        clipboard:{copy:(button,text)=>copyText(button,text),direct:false},
-        disclosure:{thinkingOpen:block=>block.streaming===true},
-        reader:{speak:(row,part,text)=>readAloud(row.speakEvent,part,text),
-          speakWarn:button=>globalThis.opcReadAloud?.warnRewrite(button,readAloudThinking),
-          rowSource},
-      };
-    }
-    // Device activation of one call bar, after the common builder set its identity: today's archived preview,
-    // Claude Inspect, OpenCode part binding, not-inspectable state and child link.
-    function bindCall(call,witness) {
-      const button=call.node,hist=archived(state.session),oc=isOpenCode(state.session),sessionId=oc?state.session.id:null,status=callStatus(witness.status);
-      button.classList.toggle('archived-call',hist);
-      if(hist) {
-        // 📦 An archived call is its one-line preview: nothing to inspect, the bar stays as it reads.
-        button.onclick=null;button.setAttribute('aria-disabled','true');button.setAttribute('aria-label',witness.name+' · '+status+' · archived preview (no Inspect)');
-        button.title='Archived: a one-line preview of this call (no Inspect)';
-      } else if(!oc)button.onclick=()=>inspect({key:witness.key,callRef:witness.callRef,fileEpoch:witness.epoch});
-      else if(typeof witness.messageId==='string' && witness.messageId && Number.isSafeInteger(witness.partIndex) && witness.partIndex>=0) {
-        // The exact OpenCode part, frozen into the click before any await (backend, session, message, part, epoch).
-        call.openCodeIdentity={sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,recordRef:witness.recordRef,
-          sessionId,messageId:witness.messageId,partIndex:witness.partIndex,partId:witness.id,callRef:witness.callRef};
-        button.disabled=false;bindOpenCodeCall(call,witness.epoch);
-      } else {call.openCodeIdentity=null;button.onclick=null;button.disabled=true;button.setAttribute('aria-label',witness.name+' · '+status+' · not inspectable: no complete part identity');}
-      // A subagent call's child session opens as its own conversation, beside (never inside) the Inspect bar; an
-      // archived call's childKey opens the archived child the same way, read-only.
-      const child=oc && typeof witness.childSessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(witness.childSessionId)?witness.childSessionId:null;
-      const childKey=hist && typeof witness.childKey==='string' && HISTORY_KEY.test(witness.childKey)?witness.childKey:null,childName=child || childKey?.slice(childKey.indexOf(':')+1);
-      if(childName) {
-        if(!call.child){call.child=element('button',undefined,'oc-child-link');call.child.type='button';}
-        text(call.child,'↳ Open child conversation · '+childName);call.child.setAttribute('aria-label','Open child conversation '+childName);
-        call.child.title='Open the session this call started ('+childName+') as its own conversation here'+(childKey?', read-only from 📦 History':'')+'. It does not inspect this call.';
-        call.child.onclick=event=>{event?.stopPropagation?.();const intent=selection.begin('view');void (childKey?openArchived(childKey,{intent}):openOpenCode(child,{intent}));};
-      } else if(call.child){call.child.remove();call.child=null;}
-    }
-    const TURNS=['turn-user','turn-final','turn-mid','turn-tools','turn-thinking'];
-    // ------------------------------------------------------------- subagent activity
-    // One color per subagent, by its index among the Manager's subagents (cycling).
-    const PALETTE=['#e6a23c','#4fc3f7','#ce93d8','#81c784','#ff8a65','#f48fb1','#c5e1a5','#9fa8da','#4db6ac','#fff176'];
-    const RUNNING=['pending-or-missing','not-final-fragment','streaming'];
-    // Host activity states that evidence work actually in flight. Absent/unknown activity is not a
-    // running claim: only a recorded working state is (idle never is).
-    const WORKING_ACTIVITY=new Set(['thinking','writing','tool','retrying','permission']);
-    // An OpenCode busy fact older than this is no longer evidence of anything running (a visible page
-    // reads it every second while busy, and a failed read names itself in observationError).
-    const BUSY_FACT_MS=15000;
-    function agentInfo(agent) {return state.agents.get(agent) || null;}
-    function agentColor(agent) {const i=agentInfo(agent)?.index;const n=Number.isSafeInteger(i)?i:[...state.agents.keys()].indexOf(agent);return PALETTE[((n%PALETTE.length)+PALETTE.length)%PALETTE.length];}
-    function agentName(agent) {const info=agentInfo(agent);return info?.description || info?.subagentType || 'subagent';}
-    function turnRow(row) {return !!row && TURNS.some(name=>row.node.classList.contains(name));}
-    // @beacon[
-    //   id=opc-pane@ingestSubagentActivity,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Keeps conversation-only subagentActivity entries and per-agent labels (description, color index, running state) keyed for in-place updates; bounded and reset with selection, separate from the sidebar activity map.,
-    // ]
-    function ingestActivity(data) {
-      for(const a of listField(data.subagents,'subagents'))if(a && typeof a.agent==='string')state.agents.set(a.agent,a);
-      if(!Array.isArray(data.subagentActivity))return;
-      for(const e of data.subagentActivity)if(e && typeof e.key==='string' && typeof e.agent==='string' && Number.isSafeInteger(e.ordinal))state.subagentActivity.set(e.key,e);
-      if(state.subagentActivity.size>4000)for(const e of [...state.subagentActivity.values()].sort((a,b)=>a.ordinal-b.ordinal).slice(0,state.subagentActivity.size-4000))state.subagentActivity.delete(e.key);
-    }
-    function fillEntry(item,e,info) {
-      const [time,name,preview]=item.node.children;text(time,clock(e.time));
-      const flat=value=>String(value || '').replace(/\s+/g,' ').trim().slice(0,240);
-      let running=false;
-      if(e.type==='call') {
-        let shown='';try{shown=opcToolPreview.preview(e.previewData,e.name,{descriptor:true});}catch(_){shown='';}
-        text(name,e.name);text(preview,flat(shown));
-        running=RUNNING.includes(e.status) && info?.state==='running';
-        item.node.title=e.name+' · '+(running?'running now':callStatus(e.status))+(clock(e.time)?' · '+clock(e.time):'')+' · click to open it in the tool inspector';
-        if(ref(e.callRef))pressable(item.node,()=>inspect({key:'activity:'+e.key,callRef:e.callRef,fileEpoch:state.epoch}));
-      } else if(e.type==='text') {
-        text(name,'wrote');text(preview,flat(e.text));item.node.title='Subagent text (shortened)';
-      } else {
-        const agentTask=e.taskType==='local_agent';
-        text(name,agentTask?(e.status==='task_started'?'started':(e.taskStatus || 'finished')):'background '+(e.taskStatus==='failed'?'✗':e.taskStatus?'✓':'…'));
-        text(preview,flat(agentTask && e.status==='task_started'?e.description:(e.summary || e.description)));
-        item.node.title=agentTask?'The subagent '+(e.status==='task_started'?'started':'finished'):'A background command the subagent started (run_in_background)';
-      }
-      item.node.classList.toggle('running',running);item.node.classList.toggle('error',e.status==='error' || e.taskStatus==='failed');
-    }
-    function groupKey(after,agent) {return (state.session?.uuid || state.session?.sessionRef || '')+'|'+after+'|'+agent;}
-    // Expanded by default; a group Dan folds (or reopens) by hand keeps that choice across reloads.
-    function rememberGroup(key,closed) {
-      state.groupClosed.delete(key);if(closed)state.groupClosed.add(key);
-      const kept=[...state.groupClosed].slice(-GROUPS_CLOSED_MAX);state.groupClosed=new Set(kept);storeList(GROUPS_CLOSED,kept);
-    }
-    function renderGroup(run,after,agent,list) {
-      const key=groupKey(after,agent);let g=run.groups.get(agent);
-      if(!g) {
-        const node=element('details',undefined,'subagent-group'),summary=element('summary'),body=element('div',undefined,'sg-entries');
-        summary.append(element('span','⚑','sg-mark'),element('span',undefined,'sg-name'),element('span',undefined,'sg-count'),element('span',undefined,'sg-time'));
-        node.append(summary,body);node.open=!state.activityHidden && !state.groupClosed.has(key);
-        // Only Dan's own click on the summary records a choice; programmatic opens/folds never do.
-        summary.addEventListener?.('click',()=>{if(!state.activityHidden)setTimeout(()=>rememberGroup(key,!node.open),0);});
-        g={node,summary,body,entries:new Map()};run.groups.set(agent,g);
-      }
-      const info=agentInfo(agent),calls=list.filter(e=>e.type==='call').length,first=fullTime(list[0].time);
-      const sameDay=new Date(list[0].time*1000).toDateString()===new Date(list.at(-1).time*1000).toDateString(),last=fullTime(list.at(-1).time,{timeOnly:sameDay});
-      g.node.style.setProperty('--agent-color',agentColor(agent));
-      text(g.summary.children[1],agentName(agent));
-      text(g.summary.children[2],calls+' call'+(calls===1?'':'s')+(list.length>calls?' · '+(list.length-calls)+' other':''));
-      text(g.summary.children[3],first+(last && !first.endsWith(last)?' – '+last:''));
-      g.node.title=(info?.subagentType || 'subagent')+' · '+agentName(agent)+' · '+(info?.state==='running'?'running':info?.state || 'state unknown')+' · subagent activity, display only';
-      g.node.classList.toggle('running',info?.state==='running');
-      const nodes=[];
-      for(const e of list) {
-        let item=g.entries.get(e.key);
-        if(!item){item={node:element('div',undefined,'sg-entry')};item.node.append(element('span',undefined,'sg-etime'),element('span',undefined,'sg-ename'),element('span',undefined,'sg-epreview'));g.entries.set(e.key,item);}
-        const signature=JSON.stringify(e)+'|'+(info?.state || '');if(item.signature!==signature){item.signature=signature;fillEntry(item,e,info);}
-        nodes.push(item.node);
-      }
-      for(const [k,item] of g.entries)if(!nodes.includes(item.node))g.entries.delete(k);
-      if(g.body.children.length!==nodes.length || nodes.some((n,i)=>g.body.children[i]!==n))g.body.replaceChildren(...nodes);
-      return g.node;
-    }
-    // @beacon[
-    //   id=opc-pane@renderSubagentActivity,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Renders the conversation-only subagentActivity store between primary turns: tiny colored groups, expanded by default or header-only when hidden, after the turn and folded records; entries Inspect their call and nodes move only when misplaced. Each run finds its turn by the model position, as roleChanges does, and scans the resident order only when that position does not hold the turn; a run's placement is read from its own siblings.,
-    // ]
-    function renderActivity() {
-      const host=$('history-events');if(!host)return;
-      const runs=new Map(),{order,coverage}=snapshot();
-      for(const e of state.subagentActivity.values()){const k=e.after ?? '';if(!runs.has(k))runs.set(k,[]);runs.get(k).push(e);}
-      const keep=new Set();
-      for(const [after,entries] of runs) {
-        let refNode=null;
-        if(after) {
-          const record=model.lookupRow(after),pos=record?.seq-coverage.lo,at=Number.isSafeInteger(pos) && order[pos]===record.key?pos:order.indexOf(record?.key);if(at<0)continue;
-          let j=at+1;while(j<order.length && !turnRow(rowView(order[j])))j++;
-          refNode=j<order.length?rowView(order[j]).node:null;
-        } else {
-          if(!order.length || !coverage.atStart)continue; // the session's start is not resident
-          refNode=rowView(order[0]).node;
-        }
-        let run=state.runs.get(after);
-        if(!run){run={after,node:element('div',undefined,'subagent-run'),groups:new Map()};state.runs.set(after,run);}
-        keep.add(after);
-        const byAgent=new Map();
-        for(const e of entries.sort((a,b)=>a.ordinal-b.ordinal)){if(!byAgent.has(e.agent))byAgent.set(e.agent,[]);byAgent.get(e.agent).push(e);}
-        const nodes=[...byAgent].map(([agent,list])=>renderGroup(run,after,agent,list));
-        for(const agent of [...run.groups.keys()])if(!byAgent.has(agent))run.groups.delete(agent);
-        if(run.node.children.length!==nodes.length || nodes.some((n,i)=>run.node.children[i]!==n))run.node.replaceChildren(...nodes);
-        const placed=run.node.parentNode===host && run.node.nextElementSibling===(refNode || null);
-        if(!placed){if(refNode && host.insertBefore)host.insertBefore(run.node,refNode);else host.append(run.node);}
-      }
-      for(const [after,run] of state.runs)if(!keep.has(after)){run.node.remove();state.runs.delete(after);}
-    }
-    function setActivityHidden(hidden) {
-      // The chip folds every group for this page view only: a reload starts expanded again.
-      state.activityHidden=!!hidden;
-      const saved=anchor();
-      for(const run of state.runs.values())for(const [agent,g] of run.groups)g.node.open=!state.activityHidden && !state.groupClosed.has(groupKey(run.after,agent));
-      if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();
-    }
-    // Agent IDs running under this explicit parent, from liveOf's newest native
-    // background-task registry only (local_agent or the older untyped task shape).
-    function runningAgents(parentRow) {
-      if(hostActivityFailure(parentRow))return new Set();
-      const ids=new Set(),tasks=liveOf(parentRow).background_tasks;
-      if(tasks && typeof tasks==='object' && !tasks.status)for(const [id,t] of Object.entries(tasks))if(!t || t.task_type==='local_agent' || t.task_type===undefined)ids.add(id);
-      return ids;
-    }
-
-    function roleChanges(patch,order) {
-      const child=role(state.session || {})==='subagent',who=isOpenCode(state.session) || state.session?.archivedBackend==='opencode'?'OpenCode':'Claude';
-      let full=!patch || state.roleChild!==child || state.roleWho!==who;
-      const keys=new Set([...(patch?.head || []),...(patch?.tail || []),...(patch?.paint || [])]);
-      for(const key of patch?.rebound || [])
-        if(model.lookupRow(key)?.signature!==views.get(key)?.roleSig)keys.add(key);
-      if((patch?.remove || []).some(item=>item.side==='tail') && order.length)keys.add(order[order.length-1]);
-      const idx=new Set(),rows=[],lo=snapshot().coverage.lo;
-      for(const key of keys) {
-        const record=model.lookupRow(key),row=views.get(key),at=record?.seq-lo;
-        if(row)rows.push(row);
-        if(Number.isSafeInteger(lo) && Number.isSafeInteger(record?.seq) && order[at]===record.key)idx.add(at);
-        else full=true;
-      }
-      return {full,idx:[...idx].sort((a,b)=>b-a),rows};
-    }
-    function roleRegions(changes,order) {
-      const n=order.length;
-      if(changes.full)return n?[[0,n-1]]:[];
-      const boundary=i=>{const f=views.get(order[i])?.facts;return !!f && (f.result || (!f.empty && f.display.role==='user' && f.prose.hasProse));};
-      const regions=[];
-      for(const at of changes.idx) {
-        const next=regions[regions.length-1];
-        if(next && at>=next[0])continue;
-        let lo=at,hi=at;
-        while(lo>0 && !boundary(lo-1))lo--;
-        // A changed boundary can join the region already scanned above it; do not scan that round twice.
-        while(hi+1<n && (!next || hi+1<next[0]) && !boundary(hi+1))hi++;
-        if(next && hi+1===next[0]){next[0]=lo;continue;}
-        regions.push([lo,hi]);
-      }
-      return regions;
-    }
-    function paintRoles(order,lo,hi,child,who) {
-      let toolsAhead=false;
-      for(let i=hi;i>=lo;i--) {
-        const row=views.get(order[i]),f=row?.facts;if(!f)continue;
-        const record=model.lookupRow(order[i]),held=!!record?.deferred;
-        row.roleSig=record?.signature;
-        if(!held)row.silent=f.empty && f.display.silent;
-        let turn=null,label=String(f.kind);
-        if(f.result)toolsAhead=false;
-        else if(f.empty)label='';
-        else if(f.display.role==='user'){if(f.prose.hasProse){turn='turn-user';label=child?'Prompt':'You';toolsAhead=false;}}
-        else if(f.display.role==='meta' && f.kind==='user')label='meta message'+(f.originKind?' · '+f.originKind:'');
-        else if(f.oc?.quiet)label=f.oc.quiet;
-        else if(f.oc?.what){label=who+' · '+f.oc.what;if(f.kind==='shell')turn='turn-tools';}
-        else if(f.kind==='assistant') {
-          if(f.calls){turn='turn-tools';label=who+' · tools';toolsAhead=true;}
-          else if(f.isMeta===true)label=who+' · '+(f.originKind || 'recorded detail');
-          else if(f.prose.hasProse){const final=!toolsAhead && !f.partial;turn=final?'turn-final':'turn-mid';label=final?who+' · answer':who;}
-          else if(f.thinking){turn='turn-thinking';label=who+' · thinking';}
-          else label=who;
-        } else if(f.kind==='task')label='Task observation';
-        if(!held) {
-          for(const name of TURNS)row.node.classList.toggle(name,name===turn);
-          row.node.classList.toggle('event-quiet',!f.empty && !!f.oc?.quiet);
-          row.node.classList.toggle('event-silent',f.empty && row.silent);row.node.classList.toggle('event-flagged',f.empty && !row.silent);
-        }
-        if(row.role)text(row.role,label);
-        // Claude blocks only (answer, tools, thinking, prose): the model/level recorded on that message.
-        if(row.model)text(row.model,f.kind==='assistant' && label && row.turnModel?row.turnModel.text:'');
-      }
-    }
-    // @beacon[
-    //   id=opc-pane@classifyClaudeTurns,
-    //   slice_labels=opc-pane,opc-rounds,
-    //   kind=ast,
-    //   comment=Paints turn roles, labels, captions and flags from each row's C2 facts (display.role and prose, never legacy text), only over a page's changed rows and their round: from the nearest boundary before each change (a user message with prose or a result receipt) to the nearest after it, or to the window's edge where no boundary is resident, so the whole window only when one round fills it or the changes span it. A full pass otherwise happens only when no patch was recorded, a change cannot be placed, or the view's subagent or speaker inputs changed. A row whose newer version is held keeps the turn class and the hiding classes (silent, flagged, quiet) its painted version gave it until release, so a settle never moves selected words; its label and caption follow current facts at once. Rounds membership is the Rounds owner's (conversation-rounds.js), from the same facts.,
-    // ]
-    function classify() {
-      const patch=state.rolePatch;state.rolePatch=null;
-      const child=role(state.session || {})==='subagent',who=isOpenCode(state.session) || state.session?.archivedBackend==='opencode'?'OpenCode':'Claude';
-      const {order}=snapshot(),changes=roleChanges(patch,order);
-      state.markChanges={full:changes.full,rows:changes.rows,rebound:patch?.rebound || []};
-      for(const [lo,hi] of roleRegions(changes,order))paintRoles(order,lo,hi,child,who);
-      state.roleChild=child;state.roleWho=who;
-      markRunning(child,Date.now(),changes.rows);
-    }
-    // @beacon[
-    //   id=opc-pane@paintCallTime,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=One conversation call's time cell in place: the stored total (callDuration, from the call's stored time and its result's stored resultTime) once finished, else a whole-second elapsed time ("12s so far", elapsedText) while it is marked running; an unknown start, a clock reading before it or a missing stored end stays blank, never a guessed number. Text and title only, so a once-a-second tick never rebuilds a row, moves scroll or reads anything.,
-    // ]
-    function paintCallTime(call, now=Date.now()) {
-      const node=call.time;if(!node)return;
-      const start=Number.isFinite(call.startMs)?call.startMs:null,running=call.running===true;
-      const took=running?(start!==null?globalThis.opcToolReading?.elapsedText?.(start,now) || '':''):
-        start!==null&&Number.isFinite(call.endMs)?globalThis.opcToolReading?.callDuration?.(start,call.endMs) || '':'';
-      // "so far" keeps a live number from reading as a finished duration.
-      text(node,running&&took?took+' so far':took);node.hidden=!took;
-      node.title=running?(took?'Running for '+took+': from the call to now':start===null?'Running now: its start time is not recorded':'Running now: its elapsed time is unavailable'):
-        took?'Took '+took+': from the call to its stored result':'';
-      node.dataset.running=String(running);
-    }
-    // @beacon[
-    //   id=opc-pane@tickCallTimers,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Once-a-second running-tool strip and elapsed cells: recheck evidence freshness on every tick (even without a page/classify update), then repaint only classes and time text in place, never bodies, scrolling or requests.,
-    // ]
-    function tickCallTimers(now=Date.now()) {
-      const current=isOpenCode(state.session)?ocEvidence(state.session):null;
-      runningStrip?.update(current?.calls,current?.busy,current?.at,current?.error,now);
-      markRunning(role(state.session || {})==='subagent',now);
-    }
-    // @beacon[
-    //   id=opc-pane@markRunningCalls,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Yellow conversation call plus its ticking elapsed time, from evidence only: a live Manager's result-less call in its still-open turn (no end-of-turn receipt after it; the host must record a working activity state — unknown, idle or an offline read never claims one), or a subagent's result-less call while its watched parent's host task registry says it runs. An OpenCode call is yellow only while its page says busy (a fresh fact, not a failed read) and it is pending or streaming after the last end-of-turn receipt; idle, unknown and stale busy never mark one, and a background subagent's own status is not consulted. Each pass visits only the changed rows' calls, the calls already marked running, the round under way's calls (rows after the last result receipt) and, in a subagent view, the calls still pending; every other call keeps what its last paint gave it.,
-    // ]
-    function markRunning(child,now=Date.now(),changed=[]) {
-      const session=state.session || {},host=session.source==='host' && role(session)==='manager' && !ended(session);
-      let busy=false;
-      if(isOpenCode(session)) {
-        const at=state.ocObservedAt,age=Number.isFinite(at)?now-at:Infinity;
-        busy=state.ocBusyFact===true && !state.observationError && age<=BUSY_FACT_MS;
-      } else if(host) busy=!state.observationError && WORKING_ACTIVITY.has(state.liveState?.activity?.state);
-      const childRunning=child && typeof session.agentId==='string' && runningAgents(state.childParent).has(session.agentId);
-      state.runningCalls ||= new Set();state.pendingCalls ||= new Set();
-      const visit=new Set(state.runningCalls),openCalls=new Set();
-      for(const row of changed)for(const call of row?.calls || [])visit.add(call);
-      if(child)for(const call of state.pendingCalls)visit.add(call);
-      else if(busy) {
-        const {order}=snapshot();let i=order.length-1;
-        while(i>=0) {
-          const row=views.get(order[i--]);if(!row?.facts)continue;
-          if(row.facts.result)break;
-          for(const call of row.calls){openCalls.add(call);visit.add(call);}
-        }
-      }
-      for(const call of visit) {
-        if(call.node.isConnected===false){state.runningCalls.delete(call);state.pendingCalls.delete(call);continue;}
-        const pending=RUNNING.includes(call.status),open=openCalls.has(call);
-        if(pending)state.pendingCalls.add(call);else state.pendingCalls.delete(call);
-        const running=pending && (child?childRunning:busy && open);
-        call.running=running;call.node.classList.toggle('running',running);
-        const title=call.node.children?.[0];
-        if(title)text(title,call.name+' · '+(running && call.status==='pending-or-missing'?'running now':callStatus(call.status)));
-        paintCallTime(call,now);
-        if(running)state.runningCalls.add(call);else state.runningCalls.delete(call);
-      }
-    }
-    // @beacon[
-    //   id=opc-pane@flushHistoryRepaints,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Delegates release of held payloads to the conversation model; the desktop paints the released rows and restores its anchor.,
-    // ]
-    function flushRepaints() {return model.flushRepaints();}
-    // @beacon[
-    //   id=opc-pane@reconcileHistory,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Compatibility call for direct row updates. Identity, placement and trimming are delegated to the shared model; the presenter receives a patch.,
-    // ]
-    function reconcile(events,mode,epoch,checkpoint=null,from=null) {
-      return model.reconcile(events,mode,epoch,{checkpoint,cursor:from});
-    }
-    // @beacon[
-    //   id=opc-pane@pageHistory,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Forwards one desktop page request to the shared model. A busy read still returns null; the presenter responds to model patches.,
-    // ]
-    function page(cursor=null,mode='forward',bookmark=null) {
-      return state.blocked?0:model.readPage(cursor,mode,bookmark);
-    }
-    function pageDisclosures(data, activity=true) {
-        const flat=isOpenCode(state.session) || archived(state.session);
-        state.leaf=flat?null:data.leafRef;state.target=!flat && state.scope.label==='main'?data.targetRef:null;
-        // This read's own damage witness (true only when the host's rows answer said unreadable): an ordinary page
-        // or an old host clears it, a failed read never touches it, and a conversation switch drops it (reset).
-        state.rowsUnreadable=data.rowsUnreadable===true;
-        state.observationError=null;disclosure(data);
-        const branches=doc.createDocumentFragment(),choose=element('option','Choose an explicit main leaf','');choose.value='';branches.append(choose);
-        for(const b of flat?[]:listField(data.branches,'branches')) {if(!b || !ref(b.leafRef)){warn('branch label');continue;}const opt=element('option',b.uuid);opt.value=b.leafRef;branches.append(opt);}
-        $('history-leaf').replaceChildren(branches);$('history-leaf').value=flat || data.status==='ambiguous'?'':data.leafRef;
-        $('history-leaf').disabled=flat || state.scope.label!=='main';
-        if(!flat && activity)ingestActivity(data);
-        state.indexLimit=data.indexLimit && typeof data.indexLimit==='object'?data.indexLimit:null;
-    }
-    // @beacon[
-    //   id=opc-conversation@adoptFacts,
-    //   slice_labels=opc-conversation,opc-pane,
-    //   kind=ast,
-    //   comment=Patch-time fact adoption: before presentRun, adopts the current model record of each rebound row the patch did not paint (held by a selection) and, when its signature changed, repaints that row's head, rail states, note line and tool bars from current facts while its prose and thinking stay painted (the one held-row rule); attaches or samples nothing. It also records the patch (state.rolePatch) for the classify that presentRun runs next.,
-    // ]
-    function adoptFacts(patch) {
-      // Records this page's changes for the classify immediately after fact adoption.
-      state.rolePatch=patch;
-      const painted=new Set(patch.paint || []);
-      for(const key of patch.rebound || []) {
-        if(painted.has(key))continue;
-        const row=views.get(key),record=model.lookupRow(key);
-        if(row && record && desktopPresenter().upsertRow(row,record))desktopPresenter().paintRow(row,record.rendered,record.renderedEpoch);
-      }
-    }
-    function presentRun({mode,epoch,head=[],tail=[],order=[],inserted=[],paint,rebound=[],remove,anchorAction,navIntent,phase}) {
-      for(const {rowId} of remove) {views.get(rowId)?.node.remove();views.delete(rowId);}
-      if(phase==='close')return;
-      const host=$('history-events');
-      if(isOpenCode(state.session))for(const key of rebound)for(const call of views.get(key)?.calls || [])
-        if(call.openCodeIdentity)bindOpenCodeCall(call,epoch);
-      const above=[],touched=[];
-      for(const key of paint) {
-        const row=views.get(key),record=model.lookupRow(key);
-        updateRow(row,record.rendered,record.renderedEpoch);touched.push(row);
-      }
-      const mount=key=>{const record=model.lookupRow(key),row=makeRow(record.rendered,epoch,record);views.set(key,row);rowIdsByNode.set(row.node,key);return row;};
-      if (mode === 'renewal') {
-        for (const key of inserted) touched.push(mount(key));      // mounted, not yet attached
-        const want = order.map(key => views.get(key)?.node).filter(Boolean);
-        const have = [...host.children].filter(node => rowIdsByNode.has(node));
-        let i = 0; while (i < want.length && have[i] === want[i]) i++;
-        if (i < want.length) {
-          let j = 0; while (j < want.length - i && have[have.length - 1 - j] === want[want.length - 1 - j]) j++;
-          if (want.length - i <= want.length - j) for (let k = i; k < want.length; k++) host.append(want[k]);
-          else for (let k = want.length - 1 - j; k >= 0; k--) host.prepend(want[k]);
-        }
-      }
-      for(const key of [...head].reverse()){const row=mount(key);host.prepend(row.node);above.unshift(row);}
-      for(const key of tail){const row=mount(key);host.append(row.node);touched.push(row);}
-      classify();if(phase==='rows')renderActivity();
-      if(mode==='delta' && !state.follow)state.newCount+=tail.length;
-      // Read dots are row layout (U25 P2-C2): paint this patch's own rows from the current shared read index before the
-      // one geometry step, so restoreAnchor/stickToLatest and the samples see their final heads. controls() below walks
-      // no row itself; through ribbon() and U26's keyed latestBadge(), paintReads repaints only rows whose dot inputs
-      // moved, so for these rows it changes nothing unless those inputs changed.
-      for(const row of [...above,...touched])if(rowView(row.key)===row)paintRead(row);
-      attachRows(above);attachRows(touched);  // write phase done: sentinels last before the one geometry step; trackRows then only reads
-      if(state.follow)stickToLatest();else restoreAnchor(anchorAction?.anchor,navIntent);
-      trackRows(above,false);
-      const arrived=trackRows(touched,mode==='delta' || (mode==='summary' && state.loadingMode==='delta'));
-      mark();controls();
-      const badge=$('history-latest-badge');if(arrived && badge?.dataset.unseen)opcSeenLatest.pulseBadge(badge);
-    }
-    function pageStatus(data,readStartedAt) {
-        state.failures=0;state.nextPoll=state.indexingContinuation?0:readStartedAt+pollDelay();
-        if(state.catchingUp){state.catchingUp=null;edge();ribbon();} // caught up: the note clears by itself
-        const limit=data.indexLimit;
-        const source=sourceText();
-        message('history-status',(data.status==='indexing'?`Loading history … ${state.order.length} events${source?' · '+source:''}`:`${data.status} · ${data.change} · ${state.newCount} new events`)+`${data.hasMore && data.rowsAhead!==false?' · Later pages available':''}\n`+
-          (limit ? `${limit.message} Indexed ${limit.indexedRecords} records / ${limit.indexedBytes} source bytes of ${limit.sourceBytes}.\n` : '')+
-          `Traces: ${listField(data.traces,'traces').join(', ') || 'none'}\n`+listField(data.diagnostics,'diagnostics').map(d=>`${d?.offset}: ${d?.status}`).join('\n')+
-          (state.warnings.size?'\nSome display metadata is unknown; history retained.':''),data.status==='ambiguous'||!!limit);
-    }
-    function pageFailure(e,mode,readStartedAt) {
-        const why=e.outcome==='changedBinding' && e.message==='response identity does not match the open conversation'?
-          'history identity/FileEpoch changed; reload/reselect':e.message;
-        // Void handles (a pane-server restart, an evicted index, a newer generation) start a resync
-        // in place; the rows on screen stay and nothing is marked stale unless that really fails.
-        if(e.outcome==='changedBinding') {
-          void model.resync(why);
-          message('history-status','Reconnecting: the server no longer knows this view’s handles ('+why+'; a pane-server restart, or its index was rebuilt) · the rows on screen stay and are checked again; nothing is lost',false);
-          return 0;
-        }
-        state.observationError=e.message;activity();
-        if(refusedRead(e)){state.blocked=true;state.blockedReason=e.message;}
-        const indexing=(!!state.indexingContinuation || (state.session.source==='host'&&!state.epoch))&&!state.blocked;
-        const delay=Math.min(indexing?3000:15000,3000*++state.failures);
-        state.nextPoll=Date.now()+delay;
-        const stillLoading=(!state.epoch || !!state.indexingContinuation)&&!state.blocked;
-        // A slow or unanswered read never blanks the rows on screen: the edge says "Catching up", quietly, and
-        // the read is retried by itself (the detail line below keeps its T5.6 wording).
-        if(!state.blocked && slowRead(e)){state.catchingUp=state.catchingUp || {since:readStartedAt};edge();ribbon();}
-        message('history-status',stillLoading?`Loading history … ${state.order.length} events · Retry in ${delay/1000} s: ${e.message}`:'History unavailable: '+e.message+' · Last visible page retained. Reload/reselect for identity boundaries.',!stillLoading);
-    }
-    // @beacon[
-    //   id=opc-pane@adoptRenewal,
-    //   slice_labels=opc-pane,opc-conversation,
-    //   kind=ast,
-    //   comment=Adopts the model's single renewal commit into a new session object: fresh handles and host facts, and the binding's recorded descriptor (title, program, role provenance; a missing or bare-id fact keeps the old value; role value and identity never change); empties the native activity store (the old binding's keys and anchors are void) and refills it from every page of the commit (pageResults) for the rows in its committed span, the source start included, through ingestActivity with each page's agent labels; renewal UI clears, the one status line; no paint of its own.,
-    // ]
-    function adoptRenewal(patch) {
-      const was = state.session;
-      state.generation++;
-      const d = patch.descriptor && typeof patch.descriptor === 'object' ? patch.descriptor : null;
-      // A recorded fact replaces the old one; a missing fact, or a title that only repeats the bare id, keeps the old value.
-      const recorded = v => typeof v === 'string' && !!v.trim() && v !== was.uuid && v !== was.id;
-      const facts = {};
-      if (d) {
-        facts.descriptor = {...d, ...(d.roleFacts && typeof d.roleFacts === 'object' && {roleFacts: {...d.roleFacts}})};
-        if (recorded(d.title)) facts.title = d.title;
-        if (recorded(d.label) && typeof was.sessionLabel === 'string' && was.sessionLabel === was.title) facts.sessionLabel = d.label;
-        if (typeof d.program === 'string' && /^[A-Z0-9]{6}$/.test(d.program)) facts.program = d.program;
-        if (typeof d.roleFacts?.provenance === 'string' && d.roleFacts.provenance) facts.roleSource = d.roleFacts.provenance;
-      }
-      state.session = {...was, ...facts, sessionRef: patch.binding.sessionRef,
-        ...(patch.hostFacts?.executionId != null && {executionId: patch.hostFacts.executionId}),
-        ...(patch.hostFacts?.generation != null && {generation: patch.hostFacts.generation})};
-      syncCards();
-      state.scope = {...state.scope, scopeRef: patch.binding.scopeRef}; state.leaf = null; state.target = null;
-      if($('history-title'))$('history-title').textContent=sessionName(state.session)+(state.session.uuid && sessionName(state.session)!==state.session.uuid?' · '+state.session.uuid:'');
-      if(state.childParent){const fresh=identityOf(state.childParent)===identityOf(was)?state.session:state.inventory.find(r=>role(r)!=='subagent' && identityOf(r)===identityOf(state.childParent));if(fresh){state.childParent=fresh;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;}}
-      // The old binding's activity keys and anchors are void: empty the store, then take every page of this one commit
-      // for the rows in its committed span (the source start included), through the one ordinary ingest.
-      state.subagentActivity.clear();
-      if(!isOpenCode(state.session) && !archived(state.session)) {
-        const {coverage}=snapshot(),inSpan=e=>!!e && (e.after==null?coverage.atStart===true:!!model.lookupRow(e.after));
-        for(const page of patch.pageResults || (patch.result?[patch.result]:[])) {
-          const data=page?.envelope;if(!data)continue;
-          ingestActivity({subagents:data.subagents,subagentActivity:Array.isArray(data.subagentActivity)?data.subagentActivity.filter(inSpan):data.subagentActivity});
-        }
-      }
-      reveal(state.session); inventory();
-      state.resyncWarn=null;state.catchingUp=null;state.blocked=false;state.blockedReason=null;state.observationError=null;state.renewalSince=null;
-      state.nextPoll=0;state.failures=0;
-      message('history-status','Resynced after a pane-server restart: the '+state.order.length+' rows on screen were checked against the server and continue in place (nothing lost or doubled).');
-      edge();ribbon();controls();activity();
-    }
-    let slowReadTimer;
-    model.subscribe(patch=>{
-      if(patch.phase==='loading') {
-        controls();clearTimeout(slowReadTimer);
-        slowReadTimer=setTimeout(()=>{if(state.loading && !state.catchingUp){state.catchingUp={since:patch.startedAt};edge();ribbon();}},SLOW_READ_MS);
-      } else if(patch.phase==='idle' || patch.phase==='close') {
-        clearTimeout(slowReadTimer);if(patch.phase==='idle')controls();else presentRun(patch);
-      } else if(patch.phase==='renewal') {
-        state.renewalSince ??= Date.now();
-        const e=patch.renewal?.lastError;
-        if(e && (slowRead(e) || e.resyncWait))state.catchingUp ??= {since:state.renewalSince};
-        else if(e && (e.outcome==='missing' || Date.now()-state.renewalSince>=RESYNC_WARN_MS))state.resyncWarn=e.message;
-        edge();ribbon();controls();
-      } else if(patch.phase==='rows' || patch.phase==='repaint') {
-        if(patch.mode==='renewal')adoptRenewal(patch);
-        const data=patch.result?.envelope;
-        if(data)pageDisclosures(data,patch.mode!=='renewal');
-        adoptFacts(patch);
-        presentRun(patch);
-        if(data && patch.mode!=='renewal')pageStatus(data,patch.startedAt);
-      } else if(patch.phase==='error')pageFailure(patch.error,patch.mode,patch.startedAt);
-    });
-    // @beacon[
-    //   id=opc-pane@desktopLatest,
-    //   slice_labels=opc-pane,opc-conversation,
-    //   kind=ast,
-    //   comment=Latest and Following await any pending model renewal, then delegate the drain and follow decision to the model. A deliberate Latest retires the previous scroll witness. The host records its own pin only on a current successful landing and keeps the reading place when the drain fails.,
-    // ]
-    async function latest({automatic=false}={}) {
-      if(snapshot().renewal)await model.resync('latest');
-      if(!automatic)pendingReadingWrite=null;
-      const result=await model.latest(undefined,{automatic,active:()=>!state.blocked && (!automatic || state.follow),onStalled:navigationStalled});
-      if(result.outcome!=='landed' || !model.isCurrentNavigation(result.navIntent))return result;
-      state.newCount=0;
-      rememberReading({landed:true,requested:stickToLatest(),intent:result.navIntent});ribbon();
-      $('history-status').textContent=$('history-status').textContent.replace(/\b[0-9]+ new events/,'0 new events');
-      return result;
-    }
-    function navigationStalled() {
-      message('history-status','Paging did not advance; last visible rows retained.',true);
-    }
-    // ---------------------------------------------------------- earlier / later history
-    // The session's very first record is on screen (or the session has none yet).
-    function atStart() {return !!state.session && snapshot().coverage.atStart;}
-    // @beacon[
-    //   id=opc-pane@loadOlderHistory,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Scroll and button delegate earlier reads to the model. No fresh-window fallback when an earlier read does not reach the seam.,
-    // ]
-    function loadOlder() {
-      return model.pageEarlier({active:()=>!state.blocked,onStalled:navigationStalled});
-    }
-    // The same mechanism forward: Load later, scrolling to the bottom and ↓ past the newest row.
-    function loadNewer() {return model.pageLater({active:()=>!state.blocked,onStalled:navigationStalled});}
-    let ribbonIntent;
-    // @beacon[
-    //   id=opc-pane@navigateHistory,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=The ribbon keeps its ordered click queue and retires the old scroll witness when the queue starts a new intent. A view or a deliberate non-queued jump cancels the departed queue; the model owns all page traversal.,
-    // ]
-    function navigate(task) {
-      if(!state.session || state.navPending>=NAV_QUEUE)return state.navQueue;
-      if(!model.isCurrentNavigation(ribbonIntent))ribbonIntent=beginReadingNavigation();
-      const intent=ribbonIntent;state.navPending++;
-      state.navQueue=state.navQueue.then(async()=>{if(model.isCurrentNavigation(intent))await task(intent);})
-        .catch(e=>globalThis.console?.warn?.('History navigation: '+e.message)).finally(()=>{state.navPending--;});
-      return state.navQueue;
-    }
-    // @beacon[
-    //   id=opc-pane@ribbonJump,
-    //   slice_labels=opc-pane,opc-conversation,
-    //   kind=ast,
-    //   comment=Supplies the ribbon's existing visible-message geometry to the shared edge walk. One queued move stops at the next matching message and uses its own scroll under that intent, or stops when its edge cannot advance.,
-    // ]
-    async function jumpLoading(kind,direction,intent=beginReadingNavigation()) {
-      let landed=false;
-      const options={navIntent:intent,active:()=>model.isCurrentNavigation(intent) && !state.blocked,
-        onStalled:navigationStalled,until:()=>{
-          if(jump(kind,direction)){
-            pendingReadingWrite.intent=intent; // jump just recorded this landing synchronously
-            return landed=true;
-          }
-          if(direction<0 && state.follow)setFollow(false,{byScroll:true});
-          return false;
-        }};
-      await (direction<0?model.pageEarlier(options):model.pageLater(options));
-      return landed;
-    }
-    // @beacon[
-    //   id=opc-pane@toFirst,
-    //   slice_labels=opc-pane,opc-conversation,
-    //   kind=ast,
-    //   comment=First delegates the bridge to row zero to the model. Only a current landing places the viewport at the first prompt with its own scroll and replaces the resize anchor; it never reopens the loaded conversation.,
-    // ]
-    async function toFirst(intent=beginReadingNavigation()) {
-      const result=await model.first(intent,{active:()=>!state.blocked,onStalled:navigationStalled});
-      if(result.outcome!=='landed' || !model.isCurrentNavigation(intent))return result;
-      // Land on the conversation's first message (Dan's, or a subagent's prompt), else the very top.
-      const first=snapshot().order.map(rowView).find(row=>row?.node.classList.contains('turn-user'));
-      const viewport=$('history-viewport');
-      const requested=first?viewport.scrollTop+first.node.getBoundingClientRect().top-viewport.getBoundingClientRect().top-LAND:0;
-      viewport.scrollTop=requested;
-      state.lastJump=first?{kind:'turn-user',direction:-1,key:first.key,y:LAND}:null;
-      rememberReading({landed:true,requested,intent});ribbon();
-      return result;
-    }
-    // Scrolling near either end loads the next batch that way (one at a time).
-    async function edgeLoad(direction) {
-      if(state.edgeBusy || state.navPending)return;state.edgeBusy=true;
-      try{if(direction<0)await loadOlder();else await loadNewer();}finally{state.edgeBusy=false;}
-    }
-    async function mailbox() {
-      const data=await json('/api/tool-selection');
-      if(!ref(data.epoch) || !Number.isSafeInteger(data.revision))throw new Error('invalid mailbox cursor');
-      if(state.mailbox?.epoch===data.epoch && data.revision<state.mailbox.revision)return data;
-      state.mailbox={epoch:data.epoch,revision:data.revision};
-      if(state.accepted && (state.accepted.epoch!==data.epoch || state.accepted.revision!==data.revision || data.selection?.callRef!==state.accepted.callRef)) {state.accepted=null;mark();message('inspect-status','Held call closed or replaced; click deliberately to select again.');}
-      return data;
-    }
-    // @beacon[
+        function text(node,value) {if(node.textContent!==value)node.textContent=value;}
+        // @beacon[
     //   id=opc-pane@leaveHeld,
     //   slice_labels=opc-pane,opc-codenomad-tools,
     //   kind=ast,
@@ -7475,47 +5716,7 @@
       for(const {epoch,revision} of gone)
         void json('/api/tool-selection/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({epoch,revision})}).catch(()=>{/* a newer click or a restart replaced it */});
     }
-    // One deliberate click: its backend and exact call identity are frozen here, before any await.
-    function inspect(call) {
-      const action={...call,backend:call.backend==='opencode'?'opencode':'claude',generation:state.generation,sequence:++state.clickSequence,observedAt:Date.now(),conversation:identityOf(state.session)};
-      callTurn(call.callRef);  // remembered now, while its row is on screen: the inspector's handles root View at this turn
-      state.queued=action;state.pending=action;state.accepted=null;state.failed=null;mark();
-      message('inspect-status','Inspect pending · not yet accepted');void relay();
-    }
-    // An OpenCode ACK must name exactly the frozen click: backend, session, message, part, call, epoch, selector, sequence.
-    function ocAck(data,action) {
-      const s=data?.selection;
-      return data?.schemaVersion===1 && data.backend==='opencode' && data.ok===true && ref(data.epoch) && Number.isSafeInteger(data.revision) && !!s &&
-        s.backend==='opencode' && s.source==='opencode' && s.sessionId===action.sessionId && s.messageId===action.messageId && s.partId===action.partId &&
-        s.partIndex===action.partIndex && s.callRef===action.callRef && s.fileEpoch===action.fileEpoch && s.selectorId===clientId && s.sequence===action.sequence;
-    }
-    // @beacon[
-    //   id=opc-pane@relayInspect,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Posts the latest deliberate Inspect click by its frozen backend (Claude callRef/epoch to /api/claude/inspect; an OpenCode part to /api/opencode/inspect), checks the ACK names exactly that click and remembers it as held with the conversation it was clicked in (leaveHeld clears it once another conversation shows, also when the switch beat the ACK), then requires the shared mailbox's epoch, revision and selection to still agree before the accepted highlight; a later click or a browse drops a late ACK; nothing retries by itself.,
-    // ]
-    async function relay() {
-      if(state.posting)return;state.posting=true;
-      try {while(state.queued){const action=state.queued;state.queued=null;
-        try {
-          const oc=action.backend==='opencode';
-          const data=oc?await json('/api/opencode/inspect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,backend:'opencode',id:action.sessionId,messageId:action.messageId,partIndex:action.partIndex,callRef:action.callRef,fileEpoch:action.fileEpoch,selectorId:clientId,sequence:action.sequence,observedAt:action.observedAt})}):
-            await json('/api/claude/inspect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,backend:'claude',callRef:action.callRef,fileEpoch:action.fileEpoch,selectorId:clientId,sequence:action.sequence,observedAt:action.observedAt})});
-          if(oc?!ocAck(data,action):data.selection?.backend!=='claude' || data.selection.callRef!==action.callRef || data.selection.fileEpoch!==action.fileEpoch || data.selection.selectorId!==clientId || data.selection.sequence!==action.sequence)throw new Error('Inspect ACK identity changed');
-          holdIn({epoch:data.epoch,revision:data.revision,conversation:action.conversation});
-          if(action.generation!==state.generation || action.sequence!==state.clickSequence){leaveHeld();continue;}
-          const current=await mailbox();
-          if(action.generation!==state.generation || action.sequence!==state.clickSequence)continue;
-          if(current.epoch!==data.epoch || current.revision!==data.revision || current.selection?.callRef!==action.callRef ||
-            (oc && (current.selection?.backend!=='opencode' || current.selection?.sessionId!==action.sessionId || current.selection?.partId!==action.partId)))throw new Error('Inspect closed or replaced before ACK');
-          state.accepted={...action,epoch:data.epoch,revision:data.revision};state.pending=null;
-          message('inspect-status','Exact call accepted in the existing inspector; target unchanged');
-        } catch(e) {if(action.generation===state.generation&&action.sequence===state.clickSequence){state.pending=null;state.accepted=null;state.failed=action.key;message('inspect-status','Inspect not accepted: '+e.message+' · Click deliberately to retry.',true);}}
-        mark();
-      }} finally {state.posting=false;}
-    }
-    function finishTarget(text,error) {clearTimeout(state.targetAction?.timer);state.targetAction=null;message('target-status',text,error);}
+        function finishTarget(text,error) {clearTimeout(state.targetAction?.timer);state.targetAction=null;message('target-status',text,error);}
     // The click's synchronous choice through the editor's bridge (E1): the frame's own selectionRevision and the
     // backend-qualified Manager. An absent bridge changes nothing, and the choice then reaches the editor by presence.
     function targetIntent(selectionRevision, target) {
@@ -7664,7 +5865,7 @@
               phase:cardState.phase ?? state.session.phase,
               closedResumable:cardState.closedResumable===true,
               gone:cardState.gone===true};
-            ribbon();controls();activity();
+            activity();
           }
           if(!initialForIds.has(sid) || data.reset===true) {
             state.cardEventsDue=true;
@@ -7760,9 +5961,7 @@
     //   comment=Schedule visible conversation and list observations independently: held /api/cards drives host conversation and composer state so events pages read on the 600 ms clock only while card.turn is in progress, otherwise once when the card's version moves and then stop. List deltas stay every 3 s and Manager family plus local cards every 10 s; hidden documents or frames pause this clock and History reads no live sidebar data.,
     // ]
     async function poll() {
-      if(!sidebarOnly)flushRepaints();
       if(doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;
-      // Card files are local and must not wait behind a minutes-long inventory or conversation page.
       if(Date.now()>=state.sidebarNextPoll){
         state.sidebarStarted=true;state.sidebarNextPoll=Date.now()+10000;
         void loadProgramCards();void loadManagerFamily();void loadTrimmed();
@@ -7770,54 +5969,17 @@
       if(Date.now()>=state.cards.progressNextPoll)void loadProgramProgress();
       if(state.pollBusy)return;state.pollBusy=true;
       try {
-        // The live sidebar readers below run only while the list's source is live: none while 📦 History is (useSource).
         const live=!state.archive;
-        // One list/delta read beside the conversation poll, never in front of it.
         if(live && !state.inventoryBusy && !state.renaming && Date.now()>=state.inventoryNextPoll)void list();
-        // OpenCode's program rows on their own cadence: the Claude rows never wait for them.
-         if(live && !state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
-         // The selected conversation and Send authority retain their own reads while Programs is hidden.
-         // Showing Programs resumes activity on the next existing tick; explicit Refresh keeps its force path.
-         // The editor's Running strip reading this list (runningItems, within 5 s) wants it too, Programs shown or not.
-         if(live && (state.programsVisible!==false || Date.now()-(state.stripReadAt || 0)<5000) && !state.ocActivityBusy && Date.now()>=state.ocActivityNextPoll)void pollOpenCodeActivity();
-         // The selected Manager's model/context/busy readback: its own GET lane, never a Claude read.
-         if(live && state.session?.manager && !state.ocManagerBusy && Date.now()>=state.ocManagerNextPoll)void pollOpenCodeManager();
-        // Open glances on their own modest cadence, only while open: never part of the reads above.
+        if(live && !state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
+        if(live && (state.programsVisible!==false || Date.now()-(state.stripReadAt || 0)<5000) && !state.ocActivityBusy && Date.now()>=state.ocActivityNextPoll)void pollOpenCodeActivity();
+        if(live && state.session?.manager && !state.ocManagerBusy && Date.now()>=state.ocManagerNextPoll)void pollOpenCodeManager();
         if(live && state.glances.size && !state.glancePolling && Date.now()>=state.glanceNextPoll)void pollGlances();
         detailFlush();
         sidebarFreshness();
-        if(sidebarOnly || v2Direct)return;
-        if(state.focus && Date.now()>=state.focusNextPoll)void focusPoll();
-        if(!state.childPaged && state.childParent?.capabilities?.subagents===true && Date.now()>=state.childNextPoll)await children();
-        if(state.accepted)try{await mailbox();}catch(e){state.accepted=null;mark();message('inspect-status','Mailbox unavailable; accepted highlight withheld: '+e.message,true);}
-        // Void handles: the model renews them in place at this existing poll, without a second retry clock.
-        if(snapshot().renewal)await resync();
-        else if(!state.loading && !state.blocked && Date.now()>=state.nextPoll) {
-          // Only the server's tail-only scan witness may auto-continue. Ordinary
-          // unloaded conversation pages remain an explicit More/Jump action.
-          const generation=state.generation;
-          const gated=isCardGatedSession();
-          let allowEvents=true;
-          if(gated) {
-            const due=state.cardEventsDue===true;
-            if(!cardTurnInProgress() && !due)allowEvents=false;
-            else if(due)state.cardEventsDue=false;
-          }
-          // Following: ordinary later pages are traversed to the newest turn (Jump to latest).
-          // Paused, they remain an explicit Load later / Jump action.
-          if(allowEvents) {
-            if(state.follow && state.next && !state.indexingContinuation)await latest({automatic:true});
-            else if(!state.indexingContinuation && state.delta && !state.next)await page(state.delta,'delta');
-            else if(role(state.session || {})==='subagent' && !archived(state.session) && !state.delta && !state.next && !state.loading)await page(null,'initial');
-          }
-          if(state.indexingContinuation)await model.pageLater({drain:true,indexing:true,
-            active:()=>generation===state.generation && !state.loading && !state.blocked && Date.now()>=state.nextPoll &&
-              !doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'),
-            onStalled:()=>{warn('indexing cursor did not advance');state.nextPoll=Date.now()+3000;}});
-        }
-      } finally {state.pollBusy=false;if(!sidebarOnly && !v2Direct)enforceFollow();}
+      } finally {state.pollBusy=false;}
     }
-    // @beacon[
+        // @beacon[
     //   id=opc-pane@sideDivider,
     //   slice_labels=opc-pane,
     //   kind=ast,
@@ -7870,7 +6032,7 @@
     //   id=opc-pane@wireHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Connects the existing desktop Programs and Conversation controls to the viewer, including the independent Desk/star/note Rounds display toggles on the existing filter seam. Reload reopens through the selection owner. Deliberate scroll input retires the pending owned write before native delivery; shared Rounds pills, badge updates and edge policy keep their existing handlers.,
+    //   comment=Connects the desktop Programs sidebar controls, split dividers, editor message bridge, and wireV2Direct direct-mounted V2 Conversation and Rounds controllers (plus m-programs.html sidebarOnly mode) with zero dead V1 conversation/rounds DOM wiring.,
     // ]
     function wire() {
       programsShown();
@@ -7975,76 +6137,7 @@
       if(sidebarOnly)return; // This page is the existing sidebar, not a second conversation/editor.
       // 📄 View on a page on its own (inside the editor its header's pane toggles do this, and the button is not shown).
       if($('pane-view'))$('pane-view').onclick=()=>{if(!viewShown())return void showPane('view');doc.documentElement.classList.remove('view-on');viewChanged();};
-      if(!v2Direct && $('history-events')) {
-      $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
-      $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
-      // Reload reads the conversation again and lands on its newest turn, Following.
-      $('history-reload').onclick=()=>{model.setFollow(true);void browse(state.session,state.scope,null,{reload:true});};
-      $('history-target').onclick=()=>{const t=selectionTarget(),intended=isOpenCode(state.session)?(t?{backend:'opencode',sessionId:t.sessionId}:null):(ref(t)?{backend:hostBackend(state.session),targetRef:t}:null);if(intended){selection.begin('manager');targetIntent(selection.snapshot().selectionRevision,intended);}useTarget();};
-      $('history-more').onclick=()=>void navigate(loadNewer);
-      $('history-older').onclick=()=>void navigate(loadOlder);
-      $('history-latest').onclick=()=>void latest();
-      // The summary and the docked pill share this one first-unread action. With no unread, the pill uses the opening rule.
-      const firstUnseen=()=>{if(state.roundsShown && state.rounds?.total){globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),'first');roundsHead();}};
-      if($('history-latest-badge'))$('history-latest-badge').onclick=()=>{
-        if(!state.roundsDocked)return roundsPanel(!state.roundsShown);
-        state.roundsAim=false;
-        if(state.rounds?.total)firstUnseen();
-        else{state.roundsPlace=readingPlace();globalThis.opcSeenLatest?.placeOpening?.($('history-rounds-list'),state.roundsPlace);roundsHead();}
-      };
-      if($('history-notes-badge'))$('history-notes-badge').onclick=()=>roundsPanel(true,false,true,true);
-      if($('history-rounds')){
-        $('history-rounds-close').onclick=()=>roundsPanel(false,true);
-        $('history-rounds-latest').onclick=()=>{roundsPanel(false);if(state.session && (state.blocked || state.resyncWarn))void reconnect();else setFollow(true);};
-        $('history-rounds-seen').onclick=()=>{if(state.session){seen()?.quiet?.();void roundsOwner?.markAllRead({button:$('history-rounds-seen')});}};
-        $('history-rounds-play').onclick=()=>{if(state.session)void roundsOwner?.playUnread();};
-        for(const [id,key] of [['starred','roundsStarred'],['desk','roundsDesk'],['noted','roundsNoted']]) if($('history-rounds-'+id))$('history-rounds-'+id).onclick=()=>{state[key]=!state[key];
-          if(state.roundsPlace==='note')state.roundsPlace=readingPlace();
-          if(state.roundsShown){state.roundsShown=new Set();$('history-rounds-list').replaceChildren();paintRoundsPanel();
-            globalThis.opcSeenLatest?.placeOpening?.($('history-rounds-list'),state.roundsPlace);roundsHead();state.roundsAim=true;}};
-        for(const kind of ['pointerdown','wheel','keydown','touchstart'])$('history-rounds').addEventListener?.(kind,()=>{state.roundsAim=false;},{passive:true,capture:true});
-        $('history-rounds-list').addEventListener?.('scroll',()=>{if(state.roundsShown)roundsHead();},{passive:true});
-        if($('history-rounds-summary')){$('history-rounds-summary').onclick=firstUnseen;
-          $('history-rounds-summary').onkeydown=event=>{if(event.key==='Enter' || event.key===' '){event.preventDefault?.();firstUnseen();}};}
-        doc.addEventListener?.('pointerdown',event=>{if(state.roundsShown && !$('history-rounds').contains(event.target) && !$('history-latest-badge').contains(event.target) &&
-          !(globalThis.opcItemStars?.readerOpen?.() && $('item-stars')?.contains(event.target)) && !event.target?.closest?.('.opc-note-editor'))roundsPanel(false);},true);
-        doc.addEventListener?.('keydown',event=>{if(state.roundsShown && event.key==='Escape' && roundsPanel(false,true))event.preventDefault?.();});
-      }
-      $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();};
-      if($('history-follow'))$('history-follow').onclick=()=>state.session && (state.blocked || state.resyncWarn)?void reconnect():setFollow(!state.follow);
-      if($('ribbon-reconnect'))$('ribbon-reconnect').onclick=()=>void reconnect();
-      if($('ribbon-subagents'))$('ribbon-subagents').onclick=()=>setActivityHidden(!state.activityHidden);
-      if($('ribbon-tools'))$('ribbon-tools').onclick=()=>{$('history-tools').checked=!$('history-tools').checked;$('history-tools').onchange();};
-      if($('ribbon-thinking'))$('ribbon-thinking').onclick=()=>{
-        const open=$('ribbon-thinking').getAttribute('aria-pressed')!=='true';$('ribbon-thinking').setAttribute('aria-pressed',String(open));
-        const saved=anchor();for(const row of state.rows.values())for(const block of row.thinking)if(!block.node.classList.contains('thinking-empty'))block.node.open=open;
-        if(state.follow)stickToLatest();else restoreAnchor(saved);
-      };
-      for(const [id,kind,direction] of [['nav-user-prev','turn-user',-1],['nav-user-next','turn-user',1],['nav-final-prev','turn-final',-1],['nav-final-next','turn-final',1]])
-        if($(id))$(id).onclick=()=>void navigate(intent=>jumpLoading(kind,direction,intent));
-      if($('nav-start'))$('nav-start').onclick=()=>void navigate(toFirst);
-      const viewport=$('history-viewport'),intent=()=>{pendingReadingWrite=null;state.scrollIntent=Date.now();};
-      viewport.addEventListener?.('wheel',intent,{passive:true});viewport.addEventListener?.('touchmove',intent,{passive:true});
-      viewport.addEventListener?.('pointerdown',intent);viewport.addEventListener?.('keydown',e=>{if(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(e.key))intent();});
-      globalThis.opcSeenLatest?.wireMessageDoubleTap?.(viewport,'.history-event','.event-prose',jumpToProse,
-        row=>row.matches('.turn-final,.turn-mid,.turn-tools') ? row : null);
-      if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{roundsPillRoom();if(state.follow && state.session)stickToLatest();readingResized();});
-        observer.observe(viewport);observer.observe($('history-events'));}
-      viewport.addEventListener?.('scroll',()=>{
-        const note=state.roundsNote;latestBadge();if(state.roundsNote!==note)ribbon();
-        if(!readingScrolled() || Date.now()-state.scrollIntent>1500)return;
-        followReadingScroll();
-        if(viewport.scrollTop<EDGE_PX && !atStart())void edgeLoad(-1);
-        else if(!state.follow && state.next && viewport.scrollHeight-viewport.scrollTop-viewport.clientHeight<EDGE_PX)void edgeLoad(1);
-      });
-      doc.addEventListener?.('selectionchange',selectionChanged);
-      view?.addEventListener?.('blur',leftConversation);
-      $('history-density').onchange=()=>$('history-events').style.setProperty('--preview-lines',$('history-density').value==='5'?'5':'3');
-      $('history-events').classList.toggle('tools-only',$('history-tools').checked);
-      doc.addEventListener?.('selectionchange',flushRepaints);
-      doc.addEventListener?.('focusout',()=>setTimeout(flushRepaints,0));
-      }
-      try{if(typeof BroadcastChannel==='function'){state.channel=new BroadcastChannel('pane-target-v1');state.channel.onmessage=targetMessage;}}catch(_){/* visible failure on deliberate action */}
+            try{if(typeof BroadcastChannel==='function'){state.channel=new BroadcastChannel('pane-target-v1');state.channel.onmessage=targetMessage;}}catch(_){/* visible failure on deliberate action */}
       view?.addEventListener?.('message',targetMessage);
       view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 && event.data?.type==='host-launch')state.inventoryNextPoll=0;});
       // The editor launched a New Manager and selected it: show that conversation here too.
@@ -8054,9 +6147,7 @@
       // validated again here, GET only) so an empty/new Manager is readable without CodeNomad.
       view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 &&
         event.data?.type==='browse-opencode' && typeof event.data.sessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(event.data.sessionId)){showPane('conversation');void openOpenCode(event.data.sessionId);}});
-      controls();activity();wireV2Direct();
-      // Clock-only; polling remains independently throttled and pauses when hidden.
-      setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]')){if(!v2Direct){activity();enforceFollow();tickCallTimers();}}},1000);
+      activity();wireV2Direct();
       // Observe selected/watched-parent mark inputs between list reads; every rebuild derives
       // all sidebar marks from a fresh activity map, never from streamed activity or an age guess.
       setInterval(()=>{
@@ -8156,10 +6247,6 @@
       const existingNote=typeof item.note==='string'?item.note:'';
       const title='📝 Note · '+(item.role==='user'?'You':'Assistant')+(item.session_name?' · '+item.session_name:'');
       const subtitle=item.session_name || item.session_id || item.subject;
-      const versions=itemKey && globalThis.opcMarks?.kind?.('item-favorites')?.lookup
-        ? ()=>globalThis.opcMarks.kind('item-favorites').lookup({key:itemKey,versions:'1'}).then(r=>r?.ok?r.data:Promise.reject(Error(r?.error || 'versions unavailable')))
-        : undefined;
-      if(itemKey && versions)editor.registerVersions?.(itemKey,versions);
       return editor.open({
         title,
         subtitle,
@@ -8174,6 +6261,8 @@
             : {text:String(noteText ?? ''),base:existingNote};
           const bodyText=String(cap.text ?? '');
           const hasBase=typeof cap.base==='string';
+          // Omit expected_version when base is supplied (matching V1 item-stars.js) so MarkStore.put_note runs
+          // C8 3-way merge, 'displaced' keep-both, retry=true idempotency, and repeat saves without HTTP 409.
           const payload={
             subject:item.subject,
             kind:'note',
@@ -8183,18 +6272,21 @@
             ...(typeof cap.operationId==='string' && cap.operationId?{operation_id:cap.operationId}:{}),
             ...(cap.retry===true?{retry:true}:{}),
             ...(Array.isArray(cap.parts) && cap.parts.length?{parts:cap.parts}:{}),
-            ...(typeof item.note_version==='number'?{expected_version:item.note_version}:{}),
           };
           const res=await v2MarksClient.postMark(payload);
-          if(itemKey && (res?.kept_version_id || res?.outcome==='keptBoth' || res?.outcome==='merged')) {
-            globalThis.opcNoteEditor?.noteAvailability?.(itemKey);
-            void globalThis.opcNoteEditor?.loadVersions?.(itemKey);
-          }
           return res || true;
         },
-        ...(versions?{versions}:{}),
+        afterSave:res=>{
+          if(res?.outcome==='merged') {
+            notice('Note merged with a concurrent edit (prior version kept in Room).');
+          } else if(res?.outcome==='displaced' || res?.kept_version_id) {
+            notice('Note saved; a concurrent edit was kept as a version in Room.');
+          }
+        },
       });
     }
+    function readAloudSettings() { try { return parentEditor?.opcRefineSettings?.() || null; } catch (_) { return null; } }
+    function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
     function desktopV2Reply(turn) {
       const rv=replyView();
       if(!rv || !turn?.subject)return false;
@@ -8256,7 +6348,7 @@
     }
     // @beacon[
     //   id=opc-v2@wireV2Direct,
-    //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,opc-v2-rounds,
+    //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,opc-v2-conversation,opc-v2-rounds,
     //   kind=ast,
     //   comment=Direct-mounts shared V2 Conversation and unified Rounds+Starred modules into desktop #v2-conv-host and #v2-rounds-host (zero iframes) sharing one opcV2Marks client, wires desktop callbacks (onInspectTool, onEditNote -> opcNoteEditor, onReply -> reply.js, onReadAloud -> read-aloud.js, onOpenView -> View, onSelectSession -> Dictation target sync, onNewSession -> V1 dialog overlay), handles :9912-down HTTP 503 bootstrap recovery via /api/v2/health retry + dynamic asset injection, and preserves desktop's narrow #v2-programs-toggle/#v2-programs-frame bridge until Stage B.,
     // ]
@@ -8328,7 +6420,7 @@
           });
           if(state.v2PendingJump) {
             const pj=state.v2PendingJump;state.v2PendingJump=null;
-            v2ConvCtrl.jumpToTurn(pj.sessionId,pj.subject,pj.seq);
+            v2ConvCtrl.jumpToTurn({sessionId:pj.sessionId,subject:pj.subject,seq:pj.seq});
           }
         }
         if(roundsHostEl && !v2RoundsCtrl) {
@@ -8341,7 +6433,7 @@
               onJumpTurn:({sessionId,subject,seq})=>{
                 if(doc.documentElement?.classList?.contains('hide-conversation'))revealPane('conversation');
                 if(sessionId && sessionId!==state.v2SelectedId)void selectFromV2(sessionId);
-                v2ConvCtrl?.jumpToTurn(sessionId || state.v2SelectedId,subject || null,typeof seq==='number'?seq:null);
+                v2ConvCtrl?.jumpToTurn({sessionId:sessionId || state.v2SelectedId,subject:subject || null,seq:typeof seq==='number'?seq:null});
               },
               onJumpLatest:()=>v2ConvCtrl?.jumpLatest(),
               onEditNote:desktopV2EditNote,
@@ -8426,22 +6518,15 @@
       }
     }
     globalThis.opcItemStars?.setContext?.(starContext);
-    // Read/unread changes (here, on the other device, a rollback) repaint the pill, the open panel and the dots.
-    globalThis.opcMarks?.kind?.('round-reads').subscribe(()=>{state.readsRev=(state.readsRev||0)+1;latestBadge();});
-    // A note saved, changed or deleted anywhere (the ★ store's own reads and writes) recounts the notes badge.
-    globalThis.opcItemStars?.subscribe?.(()=>{state.starsRev=(state.starsRev||0)+1;latestBadge();});
-    // Note lines (item-stars.js noteLine) change rows from a store change alone: Following stays pinned to the last pixel,
-    // and otherwise the line being read stays put (the module anchors on the innermost block at the viewport's top).
-    globalThis.opcItemStars?.holdReading?.({scroller:()=>$('history-viewport'),following:()=>state.follow && !!state.session,pin:stickToLatest});
-    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,conversationSnapshot:snapshot,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
-      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
-      reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
+    wire();return {list,browse,poll,pollDelay,useTarget,targetMessage,state,activity,children,clock,fullTime,
+      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
+      identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,runningControls,runningSelection,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,conversationKey,currentManager,openCurrentManager,managerConversation,
       openReports:(core,anchor)=>programReports(state.cards.reports ? state.cards.reports.get(core) : state.cards.byCore.get(core)?.reports?.items,anchor),programShape,
       selectMode,bulkPlan,bulkRun,startCards,stopCards,syncCards,watchComposer,paintReaping};
   }
-  globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:Object.freeze({
+    globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:Object.freeze({
     PAGE_BYTES:DEFAULT_LIMITS.pageBytes,WINDOW_BYTES:DEFAULT_LIMITS.maxWindowBytes,
     WINDOW_EVENTS:DEFAULT_LIMITS.maxResidentRows ?? Infinity,BOOKMARKS:DEFAULT_LIMITS.checkpoints})});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

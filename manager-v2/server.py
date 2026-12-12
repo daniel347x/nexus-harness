@@ -325,7 +325,7 @@ def inspect_process_fds(engine_db_path: Path | str | None = None) -> dict[str, i
 #   id=opc-v2@V2Handler,
 #   slice_labels=opc-v2,opc-v2-reader,
 #   kind=ast,
-#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, dynamic engine.store.default_path() FD health checks, and loud 500/error reporting serving universal /v2/<asset> direct-mount JS/CSS modules plus /api/v2/{health,programs,managers,rounds,decisions/<ruling_id>,notes/<kind>/<id>,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, on-demand Room lookups (tenures, sessions, decision, note, marks, notes), and MarkStore writes.,
+#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, dynamic engine.store.default_path() FD health checks, and loud 500/error reporting serving universal /v2/<asset> direct-mount JS/CSS modules plus /api/v2/{health,programs,managers,rounds,decisions/<ruling_id>,notes/<kind>/<id>,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, on-demand Room lookups (tenures, sessions, turns, decision, note, marks, notes), and MarkStore writes.,
 # ]
 class V2Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -741,12 +741,14 @@ class V2Handler(BaseHTTPRequestHandler):
             rev = _qint(query, "rev", 0)
             limit = _qint(query, "limit", 500)
             wait_s = _qfloat(query, "wait", 0.0)
+            reset_epoch = _qint(query, "reset_epoch", -1) if "reset_epoch" in query else None
             res = reader.get_turns(
                 raw_id,
                 after_seq=after_seq,
                 rev=rev,
                 limit=limit,
                 wait_s=wait_s,
+                reset_epoch=reset_epoch,
                 on_demand_ingest=on_demand,
                 on_demand_room=self._on_demand_room,
             )
@@ -807,7 +809,6 @@ def build_server(
     tick_seconds: float = 3.0,
     start_updater: bool = True,
     updater_kwargs: dict[str, Any] | None = None,
-    history_db_path: Path | str | None = v2reader.DEFAULT_HISTORY_DB,
     quiet_logs: bool = False,
     log_file: Path | str | None = None,
 ) -> V2HTTPServer:
@@ -816,16 +817,16 @@ def build_server(
     init_conn.close()
 
     v2_log = _ServerLog(log_file, quiet_logs=quiet_logs)
-    rdr = v2reader.V2Reader(db_path, history_db_path=history_db_path)
     ukw = dict(updater_kwargs or {})
     ukw.setdefault("log_error", v2_log.error)
+    raw_engine_db = ukw["engine_db_path"] if "engine_db_path" in ukw else marks_bridge.USE_DEFAULT_ENGINE_DB
+    rdr = v2reader.V2Reader(db_path, engine_db_path=raw_engine_db)
     upd = v2updater.V2Updater(db_path, reader=rdr, tick_seconds=tick_seconds, **ukw) if start_updater else None
 
     httpd = V2HTTPServer((host, int(port)), V2Handler, v2_log=v2_log)
     httpd.v2_reader = rdr
     httpd.v2_updater = upd
     httpd.opencode_db_path = Path(ukw.get("opencode_db_path", tool_fetch.DEFAULT_OPENCODE_DB))
-    raw_engine_db = ukw["engine_db_path"] if "engine_db_path" in ukw else marks_bridge.USE_DEFAULT_ENGINE_DB
     httpd.engine_db_arg = raw_engine_db
     httpd.engine_db_path = marks_bridge.resolve_engine_db_path(raw_engine_db)
     httpd.source_info = detect_source_identity()
