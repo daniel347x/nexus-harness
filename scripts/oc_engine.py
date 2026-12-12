@@ -65,16 +65,17 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
-import io
+import copy
 import json
 import math
 import os
 from pathlib import Path
 import pwd
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -93,6 +94,14 @@ CHECK = "oc-engine-check"
 DAILY = "oc-engine-daily"
 SWEEP = "oc-desk-sweep"
 MAIL_UNITS = ("oc-mail-claude.service", "oc-mail-opencode.service", "oc-mail-antigravity.service")
+MAIL_READBACK_S = 10.0
+MAIL_SUDOERS = Path("/etc/sudoers.d/92-oc-mail-workers")
+MAIL_SUDOERS_BOOTSTRAP = (
+    'wsl.exe -d Ubuntu -u root -- bash -c "sed \'s/@USER@/daniel347x/\' '
+    '/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/sudoers/92-oc-mail-workers '
+    '> /etc/sudoers.d/92-oc-mail-workers.tmp && visudo -cf /etc/sudoers.d/92-oc-mail-workers.tmp '
+    '&& install -o root -g root -m 0440 /etc/sudoers.d/92-oc-mail-workers.tmp '
+    '/etc/sudoers.d/92-oc-mail-workers && rm /etc/sudoers.d/92-oc-mail-workers.tmp"')
 UNIT_FILE = HERE / "systemd" / f"{UNIT}.service"
 UNITS = (f"{UNIT}.service", f"{CHECK}.service", f"{CHECK}.timer",
          f"{DAILY}.service", f"{DAILY}.timer",
@@ -164,13 +173,11 @@ def unit_text(name: str = f"{UNIT}.service", *, user: str | None = None, home: s
 #   id=oc-engine@install_commands,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=What oc.sh engine install runs, in order, each through sudo -n: write oc-engine.service, the check's oc-engine-check.service and .timer, the daily pass's oc-engine-daily.service and .timer, the three on-demand mail worker templates oc-mail-{claude,opencode,antigravity}.service (tee, chmod 0644; never enabled or started) and the Desk's oc-desk-sweep.service and .timer, daemon-reload, enable the keeper at boot without ever starting it, enable --now the check's timer (every minute; it only reads and tells), then the daily pass's (once a day), then the Desk's sweep (every minute; it acts on what the Desk store says is due).,
+#   comment=Engine installation starts with three read-only sudo -n -l preflights for literal system mail worker starts, never sudoers writes. It then installs every Engine unit including the halt-conditioned mail workers, reloads PID 1, enables the keeper without starting it and enables the check, daily and sweep timers; on-demand workers are never enabled.,
 # ]
 def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
-    """What `install` runs, in order (each through sudo -n): write each unit (the three on-demand mail worker templates
-    included, never enabled), reload, enable the keeper at boot (never start it), enable and start the check's timer,
-    the daily pass's, then the Desk's sweep."""
-    commands = []
+    """Read-only mail launch preflight, then unit installation; sudoers is root-bootstrap authority only."""
+    commands = [["sudo", "-n", "-l", "/usr/bin/systemctl", "start", "--no-block", unit] for unit in MAIL_UNITS]
     for name in UNITS:
         target = unit_dir / name
         commands += [["sudo", "-n", "tee", str(target)], ["sudo", "-n", "chmod", "0644", str(target)]]
@@ -450,6 +457,8 @@ JOBS = (
         "every minute", MINUTE),
     Job("desk-health", "the Desk's post-cutover database health and retired Git path guard, every minute", MINUTE,
         answers="desk-health"),
+    Job("mail-health", "the durable mailbox queue, stuck attempts, and system mail worker units, every minute", MINUTE,
+        answers="mail-health"),
 )
 FAILING_AFTER = 15 * MINUTE   # failing: every run for this long has failed (two at least, for a job run hourly or more)
 CALM_AFTER = 15 * MINUTE      # well again: its newest run passed, and none has failed for this long
@@ -466,7 +475,7 @@ CLAUDE_CLIMB_LOOKS = 3       # consecutive minute looks with rising counts, alre
 CLAUDE_REFUSAL_TOP = 2       # top collection_refusal reasons named beside stranded ineligible sessions
 CLAUDE_REFUSAL_CHARS = 120   # max characters per refusal reason so alarms stay comfortably under MANAGER_CAP
 WORKSPACE_TAB = "workflowy-tab"   # Dan's workspace tab ([ap:CJAZVV]): the broker's pages through the workspace seam
-WATCHDOG_ANSWERS = ("opencode", "workflowy", "claude-host", WORKSPACE_TAB, "native-surface")
+WATCHDOG_ANSWERS = ("opencode", "workflowy", "claude-host", WORKSPACE_TAB, "native-surface", "mail-health")
 TAILSCALE = "/mnt/c/Program Files/Tailscale/tailscale.exe"
 WINDOWS_POWERSHELL = "/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe"
 WINDOWS_CURL = "/mnt/c/WINDOWS/System32/curl.exe"
@@ -702,7 +711,7 @@ def repair_tailscale(seen: dict, *, dry_run: bool = False) -> dict:
 #   id=oc-engine@answer,
 #   slice_labels=opc-engine,opc-host-callers,opc-engine-check,
 #   kind=ast,
-#   comment=Observe component answers for the external minute check: one shared Windows Tailscale/Serve HTTP snapshot, OpenCode info, daemon control, broker pages, the native surface's one reading (oc_native.reading, its own host health call), the Desk's read-only post-cutover health (desk_health_reading), and host health with one paged live Claude inventory counting live excess and overdue owners for separate latency and leak verdicts. The Claude rows share one answer, as do the Tailscale rows; no per-Neon state scan is requested. job_readings bounds each complete read. Other ports stay connection-only and task files use mtimes; this reader never closes, restarts or starts anything (the native check starts from check).,
+#   comment=Read-only component probes for the external minute check, including Room.mail_health plus failed system mail units, never paging on durable parked uncertainty. An unreadable mailbox is unknown, not healthy. Claude and Tailscale rows share their respective snapshots; other native, Desk, broker, port and file probes keep their existing readers. job_readings bounds each complete read; this function starts or repairs nothing.,
 # ]
 def answer(job: Job) -> dict:
     """Read a real cheap answer for the four watchdog parts, including full-body latency and count facts (the Claude
@@ -843,10 +852,33 @@ def answer(job: Job) -> dict:
             return oc_native.reading()      # the one reading; the row's one act runs from check, never here
         if where == "desk-health":
             return desk_health_reading()
+        if where == "mail-health":
+            from engine.room import Room
+            from engine.store import Store, patience as store_patience
+            with store_patience(REAL_ANSWER_WAIT), Store.reader() as store:
+                health = _mail_data(Room(store).mail_health())
+            failed = []
+            for unit in MAIL_UNITS:
+                done = subprocess.run(["systemctl", "is-failed", unit], capture_output=True, text=True,
+                                      timeout=max(0.001, REAL_ANSWER_WAIT - (time.monotonic() - started)))
+                state = done.stdout.strip()
+                if state == "failed":
+                    failed.append(unit)
+                elif state not in ("active", "inactive", "activating", "deactivating", "reloading"):
+                    raise OSError(f"mail worker state is unreadable: {unit}")
+            bad = any(health[key] for key in ("overdue_pending", "stuck_sending", "actionable_uncertain")) or bool(failed)
+            return {"ok": not bad, "state": "unhealthy" if bad else OK, **health, "failed_units": failed,
+                    "said": f"mail queue: {len(health['overdue_pending'])} overdue pending, "
+                            f"{len(health['stuck_sending'])} stuck sending, "
+                            f"{len(health['actionable_uncertain'])} overdue uncertain probes; "
+                            f"{len(failed)} failed mail units; "
+                            f"{health['durable_uncertain_count']} durable uncertain messages (informational)"}
         host, _, port = where.rpartition(":")
         socket.create_connection((host, int(port)), timeout=ANSWER_WAIT).close()
         return {"ok": True, "said": f"it takes a connection at {where}"}
     except Exception as error:  # noqa: BLE001 — refused, timed out, gone, unreadable: said as the fault, never raised
+        if where == "mail-health":
+            return {"ok": False, "state": "unknown", "said": f"mail health is unknown ({type(error).__name__})"}
         if where in WATCHDOG_ANSWERS:
             # Do not quote a remote body, URL or auth exception: credentials never belong on the status line.
             return {"ok": False, "elapsed_s": time.monotonic() - started,
@@ -1910,105 +1942,127 @@ def _family(kind: str) -> str:
 #   id=oc-engine@advance,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=The told-once machine for the keeper and every background job: memory after a look and what is owed the primary. One alarm per outage until handed over, then only when the verdict asks (Claude leaks risen CLAUDE_PROCESS_EXCESS above the leaks last told; a native-surface unreviewed item whose key the alarm did not hand over, or 24 hours since it did); one recovery when the outage ends (the native surface's when the last item closes). Keeper fault families stay separate; each job's faults are one outage.,
+#   comment=Pure alarm and recovery memory transition with no Store or Room I/O. Pending attempts suppress duplicate sends, fresh incidents and recoveries start at sequence 1, escalations increment the sequence and returned retries reuse their already-advanced next sequence. Fault-family changes keep independent incidents; caller reconciliation settles receipts before any verdict.,
 # ]
 def advance(now: float, verdict: dict, memory: dict) -> tuple[dict, dict | None]:
-    """The check's memory after this look, and what it owes the primary now: None, or {what: alarm | recovery,
-    outage, again (an alarm told once more)}. An alarm once per outage (owed until it is handed over), and once more
-    whenever a look's verdict asks for it (``again``: Claude leaks risen CLAUDE_PROCESS_EXCESS above the leaks it
-    last told; a refused one is not owed on, the next look decides again), one recovery when it ends. A keeper that
-    does not pass, one that cannot read its table, one whose passes cannot reach Workflowy and one with a step that
-    keeps raising are four outages, each told: one that becomes another (a silence that becomes the table as it passes
-    again on a table it cannot read, Workflowy unreachable that becomes a silence, a raising step that becomes a
-    silence) opens a new one. A background job's memory is advanced the same way, one job at a time: its faults are one
-    outage (failing that becomes hung is still one), ended when it is ok."""
-    new = {**memory, **verdict["carry"], "last_look_at": now, "state": verdict["state"], "reason": verdict["reason"]}
-    outage = memory.get("outage")
+    """Pure memory transition; committed pending Mail is not delivery and never owes a duplicate attempt."""
+    new = {**copy.deepcopy(memory), **verdict["carry"], "last_look_at": now,
+           "state": verdict["state"], "reason": verdict["reason"]}
+    outage = new.get("outage")
     if outage and verdict["kind"] and _family(outage["kind"]) != _family(verdict["kind"]):
         outage = None
     if verdict["kind"]:
-        outage = {**(outage or {"since": verdict["silent_since"], "opened_at": now, "told": None}),
+        outage = {**(outage or {"since": verdict["silent_since"], "opened_at": now, "told": None,
+                               "send_seq": 1, "pending": None}),
                   "kind": verdict["kind"], "reason": verdict["reason"], "facts": verdict["facts"]}
+        outage.setdefault("send_seq", 1)
+        outage.setdefault("pending", None)
         new.update(outage=outage, recovery=None)    # a new silence supersedes a recovery not yet told
+        if outage["pending"] is not None:
+            return new, None
+        if outage.pop("retry_owed", False):
+            return new, {"what": "alarm", "outage": outage, "again": bool(outage.get("told"))}
         if not outage.get("told"):
             return new, {"what": "alarm", "outage": outage}
-        return new, ({"what": "alarm", "outage": outage, "again": True} if verdict.get("again") else None)
+        if verdict.get("again"):
+            outage["send_seq"] = (outage.get("send_seq") or 1) + 1
+            return new, {"what": "alarm", "outage": outage, "again": True}
+        return new, None
     if outage and verdict["state"] in ("passing", OK):
-        new.update(outage=None, recovery={**outage, "resumed_at": verdict["last_pass_at"], "pass": verdict["pass"]})
+        new.update(outage=None, recovery={**outage, "resumed_at": verdict["last_pass_at"], "pass": verdict["pass"],
+                                         "send_seq": 1, "pending": None, "retry_owed": False})
+    if new.get("recovery"):
+        new["recovery"].setdefault("send_seq", 1)
+        new["recovery"].setdefault("pending", None)
+        if new["recovery"]["pending"] is not None:
+            return new, None
     return new, ({"what": "recovery", "outage": new["recovery"]} if new.get("recovery") else None)
 
 
-class _Tee(io.TextIOBase):
-    """Prints through, and keeps what was printed (the send's REFUSED or NOT SENT line, for the memory)."""
-
-    def __init__(self, stream):
-        self.stream, self.kept = stream, io.StringIO()
-
-    def write(self, text):
-        self.stream.write(text)
-        self.kept.write(text)
-        return len(text)
-
-    def flush(self):
-        self.stream.flush()
+def _mail_data(answer: dict) -> dict:
+    """Unwrap Room's read envelope without mistaking unknown coverage for a positive answer."""
+    from engine.store import StoreError
+    if answer.get("error") or (answer.get("coverage") or {}).get("store", "ok") != "ok":
+        raise StoreError(str(answer.get("error") or answer.get("coverage")))
+    if not answer.get("ok") or not isinstance(answer.get("data"), dict):
+        raise StoreError("mail read returned no data")
+    return answer["data"]
 
 
-def _last_word(printed: str) -> str | None:
-    lines = [line.strip() for line in printed.splitlines() if line.strip()]
-    said = [line for line in lines if line.startswith(("REFUSED", "NOT SENT", "NOT confirmed", "❌", "LOGGED ONLY"))]
-    pick = said or lines
-    return pick[-1][:240] if pick else None
+def _primary_runtime(room) -> tuple[str | None, dict]:
+    """Read the primary role, never the covering inbox or a native duty-directory fallback."""
+    answer = room.holder("primary", index_only=True)
+    data = answer.get("data") or {}
+    runtime = data.get("backend")
+    readable = (answer.get("ok") and not answer.get("error")
+                and (answer.get("coverage") or {}).get("store", "ok") == "ok")
+    live = data.get("status") == "live" and data.get("session") and data.get("state") in ("open", "closed")
+    return (runtime if readable and live and runtime in ("claude", "opencode", "antigravity") else None), data
 
 
-def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dict:
-    """Tell the primary Manager ``text`` at once, as the engine check, through the side channel's own path: the duty
-    directory read as every notice sender reads it (``oc_memory_cap.deliver``'s recipe: ``manager_state`` with no
-    caller environment, ``local_duty`` when Workflowy cannot be read) and ``oc_steer.run_manager``, whose delivery
-    table sends the Engine check label at once, straight to the primary: never into the inbox's queue, which the keeper
-    itself batches. The keeper is not on this path; the store is read only for side readings that may fail (the inbox's
-    and the roles' health, the primary's tenure), each within ``patience``, and the primary comes from Workflowy and
-    the conversations. → {outcome: delivered · dispatched (handed over, unconfirmed; never resent blindly) · refused
-    (nothing handed over: still owed, tried again at the next look) · dry run, to, message_id, detail, code}."""
-    import asyncio
-    from engine.store import patience as store_patience
-    seen: dict = {}
+def _mail_key(scope: str, due: dict) -> str:
+    slot = due["outage"]
+    return f"engine-{due['what']}:{scope}:{int(round(slot['opened_at'] * 1000))}:{slot.get('send_seq') or 1}"
 
-    async def deliver() -> int:
-        import oc_managers
-        import oc_steer
-        from engine.seats.policy import ENGINE_CHECK
-        from oc_archive_schedule import local_duty
-        who = {"kind": "session", "label": ENGINE_CHECK}
-        state = local_duty(await oc_managers.manager_state(who=who, env={}))
-        args = oc_steer.build_parser().parse_args(["--manager", "--asks", "--file", "-"])
-        args.dry_run = dry_run
-        args.automated_notice = True    # the check's memory is the record: nothing is captured in Workflowy
-        args.on_dispatch = lambda info: seen.setdefault("dispatched", info)
-        args.on_delivered = lambda info: seen.setdefault("delivered", info)
-        return await oc_steer.run_manager(args, text, args.manager, who=who, state=state)
 
-    shown = _Tee(sys.stdout)
+# @beacon[
+#   id=oc-engine@send,
+#   slice_labels=opc-engine,opc-engine-check,
+#   kind=ast,
+#   comment=Commit one keyed engine notice directly to Mail recipient role:primary, immediately kick that holder's system worker even with the keeper stopped, then poll Room read-only for at most ten seconds. Only a delivered row is delivery; missing holders remain committed pending and store or live-gate failures never fall back to native sends.,
+# ]
+def send(text: str, *, key: str, kind: str = "notice", dry_run: bool = False, patience: float = PATIENCE) -> dict:
+    """Commit once, kick outside the keeper and read its receipt; never call the native side channel."""
+    from engine.msg import Mail, MailNotLive
+    from engine.room import Room
+    from engine.store import Store, StoreError, default_path, patience as store_patience
+    result = {"outcome": "dry run" if dry_run else "refused", "code": 0 if dry_run else 1, "to": "role:primary",
+              "message_id": None, "mail_row_id": None, "mail_key": key, "worker_launch": None, "detail": None}
+    if dry_run:
+        print(f"Dry run: Mail notice → role:primary · {key}\n{text}")
+        return result
     try:
-        with store_patience(patience), redirect_stdout(shown):
-            code = asyncio.run(deliver())
-    except (Exception, SystemExit) as error:  # noqa: BLE001 — a send path's SystemExit ("OpenCode unavailable") too
-        code, seen["error"] = 1, f"{type(error).__name__}: {' '.join(str(error).split())[:200]}"
-    code = code if isinstance(code, int) else 1
-    info = seen.get("delivered") or seen.get("dispatched") or {}
-    outcome = ("delivered" if "delivered" in seen else "dispatched" if "dispatched" in seen
-               else "dry run" if dry_run and code == 0 else "refused")
-    target = info.get("target")
-    return {"outcome": outcome, "code": code, "message_id": info.get("message_id"),
-            "to": f"Manager-Session-{target}" if target else info.get("conversation"),
-            "detail": seen.get("error") or (None if outcome in ("delivered", "dry run")
-                                            else _last_word(shown.kept.getvalue()))}
+        path = default_path()
+        if not path.exists():
+            raise StoreError(f"no engine store at {path}")
+        with store_patience(patience), Store.open(path) as store:
+            mail = Mail(store)
+            mail.require_live()
+            row = mail.send(key=key, recipient="role:primary", body=text, sender="engine", authority="system",
+                            sender_actor="engine", sender_class="system", author_kind="system_notice",
+                            kind=kind, when="now", policy_kinds=("notice",))
+    except (StoreError, sqlite3.Error, OSError, MailNotLive) as error:
+        result["detail"] = f"{type(error).__name__}: {' '.join(str(error).split())[:200]}"
+        return result
+    result.update(outcome="pending", code=0, message_id=f"M-{row['id']}", mail_row_id=int(row["id"]))
+    try:
+        with store_patience(patience), Store.reader(path) as reader:
+            runtime, holder = _primary_runtime(Room(reader))
+        if runtime is None:
+            return {**result, "detail": "no_primary_holder_to_kick"}
+        result["to"] = holder.get("page") or holder["session"]
+        result["worker_launch"] = Mail.launch_worker(runtime)
+        deadline = time.monotonic() + min(10.0, max(0.0, MAIL_READBACK_S))
+        while True:
+            remaining = max(0.0, deadline - time.monotonic())
+            with store_patience(min(patience, remaining)), Store.reader(path) as reader:
+                current = _mail_data(Room(reader).mail_get(result["mail_row_id"]))
+            if current["state"] in ("delivered", "returned"):
+                return {**result, "outcome": current["state"], "detail": current.get("why")}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return result
+            time.sleep(min(0.1, remaining))
+    except (StoreError, sqlite3.Error, OSError) as error:
+        # Admission already committed: preserve its pending identity even if the readback cannot be obtained now.
+        return {**result, "detail": f"mail_readback_store_error: {error}"[:240]}
 
 
 # @beacon[
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Tailscale's shared snapshot is retried; a non-running Windows service or missing Serve entry is repaired and verified before its four independent rows are judged. The native-surface row's one act starts an unchecked runtime's static check as its detached transient unit (start_native_checks) and mirrors check_started to the top-level native-surface record oc_native reads. Every repair is journalled; running Windows services, the keeper, App and host are never restarted here. No store mutation. Claude verdicts, workspace replacement, other jobs and CPU retain their existing machinery. Dry-run changes and opens nothing. Its JSON envelope carries schema engine-check/1.,
+#   comment=The minute check outside the keeper reconciles pending receipts for the keeper and every known job before BOTH judges, then advances pure memory and commits independent keyed Mail notices to role:primary. Pending attempts are re-kicked without duplicate rows; only delivery settles baselines. Existing Tailscale repairs, native checks and memory mirrors remain in their owning paths, with no keeper restart here. Dry runs never write or launch; JSON retains engine-check/1.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
@@ -2025,7 +2079,11 @@ def check(now: float | None = None, *, dry_run: bool = False, world: dict | None
             return {"schema": "engine-check/1",
                     "state": "busy", "reason": "another engine check is looking now: nothing done", "told": None,
                     "sent": None, "owed": False, "memory": recall(), "jobs": None, "jobs_told": [], "jobs_sent": None}
-        memory = recall()
+        memory = copy.deepcopy(recall())
+        known = memory.get("jobs") or {}
+        _reconcile_pending(memory, now, patience=patience, dry_run=dry_run)
+        for prior in known.values():
+            _reconcile_pending(prior, now, patience=patience, dry_run=dry_run)
         unit = world["unit"] if "unit" in world else unit_state()
         halt = _halt()
         verdict = judge(now, unit, keeper_reading(patience=patience), halt, memory)
@@ -2034,11 +2092,10 @@ def check(now: float | None = None, *, dry_run: bool = False, world: dict | None
         if owed is not None:
             text = (alarm_text(owed["outage"], now) if owed["what"] == "alarm" else
                     recovery_text(owed["outage"], now, failure=memory.get("last_failure")))
-            sent = send(text, dry_run=dry_run, patience=patience)
+            sent = send(text, key=_mail_key("keeper", owed), dry_run=dry_run, patience=patience)
             _settle(new, owed, sent, now)
         # The background jobs, once the keeper's word is out: nothing they read (journalctl, the exporter's Git on E:)
         # can delay or stop it.
-        known = memory.get("jobs") or {}
         readings = world["jobs"] if "jobs" in world else job_readings(known)
         tailscale = (readings.get("tailscale") or {}).get("answer") or {}
         if not halt and "urls" in tailscale:
@@ -2056,21 +2113,68 @@ def check(now: float | None = None, *, dry_run: bool = False, world: dict | None
             new["native-surface"] = {
                 "check_started": dict((new["jobs"].get("native-surface") or {}).get("check_started") or {})}
             remember(new)
-    refused = [s for s in (sent, jobs_sent) if s and s["outcome"] == "refused"]
+    refused = [s for s in [sent, *(jobs_sent or [])] if s and s["outcome"] == "refused"]
     return {"schema": "engine-check/1",
             "state": verdict["state"], "reason": verdict["reason"], "told": owed and owed["what"], "sent": sent,
             "owed": bool(refused), "memory": new, "jobs": {u: v["state"] for u, v in jobs.items()},
             "jobs_told": told, "jobs_sent": jobs_sent}
 
 
+# @beacon[
+#   id=oc-engine@_reconcile_pending,
+#   slice_labels=opc-engine,opc-engine-check,
+#   kind=ast,
+#   comment=Before either judge, read the pending alarm or recovery receipt through Room, settle delivered facts and baselines or advance returned retries, and re-kick pending workers at sixty seconds without new Mail rows. Store failures retain the pending record untouched and record an explicit failure.,
+# ]
+def _reconcile_pending(memory: dict, now: float, *, patience: float, dry_run: bool) -> None:
+    """Reconcile the committed identity before verdicts can request an escalation from stale told facts."""
+    from engine.msg import Mail
+    from engine.room import Room
+    from engine.store import Store, StoreError, patience as store_patience
+    slot = memory.get("outage") or memory.get("recovery")
+    pending = (slot or {}).get("pending")
+    if pending is None:
+        return
+    try:
+        with store_patience(patience), Store.reader() as store:
+            room = Room(store)
+            row = _mail_data(room.mail_get(pending["mail_row_id"]))
+            if row["state"] in ("delivered", "returned"):
+                due = {"what": pending["what"], "again": pending["again"],
+                       "outage": {**slot, "facts": pending["facts"]}}
+                sent = {"outcome": row["state"], "code": 0, "message_id": pending["message_id"],
+                        "mail_row_id": pending["mail_row_id"], "mail_key": pending["key"],
+                        "to": row.get("delivered_to") or "role:primary", "detail": row.get("why")}
+                _settle(memory, due, sent, now)
+            elif row["state"] in ("pending", "delivering", "held") and not dry_run \
+                    and now - pending["last_kick_at"] >= 60.0:
+                runtime, _ = _primary_runtime(room)
+                if runtime is not None:
+                    launch = Mail.launch_worker(runtime)
+                    slot["pending"] = {**pending, "last_kick_at": now, "worker_launch": launch}
+    except (StoreError, sqlite3.Error, OSError) as error:
+        memory["last_failure"] = {"at": now, "what": pending["what"], "mail_row_id": pending["mail_row_id"],
+                                  "detail": f"pending_check_store_error: {error}"[:240]}
+
+
+# @beacon[
+#   id=oc-engine@_settle,
+#   slice_labels=opc-engine,opc-engine-check,
+#   kind=ast,
+#   comment=Settle one alarm or recovery only from delivered Mail; pending commits retain their exact row key sequence and facts without advancing told baselines. Returned attempts clear pending and owe the next sequence; refusals preserve the obligation.,
+# ]
 def _settle(memory: dict, owed: dict, sent: dict, now: float) -> None:
-    """What one send changes in a memory (the keeper's, or one job's): an alarm handed over is told, a recovery handed
-    over is done; one refused before it was handed over stays owed, and says why (last_failure). An alarm handed over
-    that states Claude leaks makes that count the one told (count_told), the baseline its next telling is measured
-    from; a refused one leaves the baseline where it was. A native-surface alarm handed over records every open key
-    and the moment (keys_told): a new key tells at once and the 24-hour retelling clock restarts from it."""
+    """Delivery alone updates told baselines; pending is symmetric for alarms and recoveries."""
     record = {"at": now, "kind": owed["outage"]["kind"], "since": owed["outage"]["since"], **sent}
-    if sent["outcome"] in ("delivered", "dispatched"):
+    slot = memory["outage" if owed["what"] == "alarm" else "recovery"]
+    if sent["outcome"] == "pending":
+        slot["pending"] = {
+            "what": owed["what"], "again": bool(owed.get("again")), "message_id": sent["message_id"],
+            "mail_row_id": sent["mail_row_id"], "key": sent["mail_key"], "seq": slot["send_seq"],
+            "committed_at": now, "last_kick_at": now, "facts": copy.deepcopy(owed["outage"].get("facts"))}
+    elif sent["outcome"] == "delivered":
+        slot["pending"] = None
+        slot.pop("retry_owed", None)
         if owed["what"] == "alarm":
             memory["outage"] = {**memory["outage"], "told": record}
             memory["last_alarm"] = record
@@ -2084,29 +2188,39 @@ def _settle(memory: dict, owed: dict, sent: dict, now: float) -> None:
         else:
             memory["recovery"] = None
             memory["last_recovery"] = {**record, "resumed_at": owed["outage"].get("resumed_at")}
-    elif sent["outcome"] == "refused":
+    elif sent["outcome"] in ("refused", "returned"):
         memory["last_failure"] = {**record, "what": owed["what"]}
+        if sent["outcome"] == "returned":
+            slot["send_seq"] = ((slot.get("pending") or {}).get("seq") or slot.get("send_seq") or 1) + 1
+            slot["pending"] = None
+            slot["retry_owed"] = True
 
 
+# @beacon[
+#   id=oc-engine@_tell_jobs,
+#   slice_labels=opc-engine,opc-engine-check,
+#   kind=ast,
+#   comment=Advance jobs in deterministic JOBS order and send one capped keyed Mail notice per owed job, settling each pending alarm or recovery independently and returning every send result for refusal checks.,
+# ]
 def _tell_jobs(now: float, verdicts: dict, memory: dict, *, dry_run: bool, patience: float):
-    """Each job's memory advanced (advance), and every alarm and recovery owed at this look in one message →
-    (the jobs' memory, [(unit, what)] told now, the send or None)."""
-    by_unit = {job.unit: job for job in JOBS}
-    new, owed = {}, []
-    for unit, verdict in verdicts.items():
-        new[unit], due = advance(now, verdict, memory.get(unit) or {})
-        if due:
-            owed.append((unit, due))
-    if not owed:
-        return new, [], None
-    text = "\n\n".join(job_alarm_text(by_unit[unit], due["outage"], now, again=due.get("again", False))
-                       if due["what"] == "alarm" else
-                       job_recovery_text(by_unit[unit], due["outage"], now,
-                                         failure=(memory.get(unit) or {}).get("last_failure")) for unit, due in owed)
-    sent = send(_within_cap(text, owed, now), dry_run=dry_run, patience=patience)
-    for unit, due in owed:
-        _settle(new[unit], due, sent, now)
-    return new, [(unit, due["what"]) for unit, due in owed], sent
+    """Independent per-job sends in JOBS order → (memory, [(unit, what)], list of sends or None)."""
+    new, told, sent = {}, [], []
+    for job in JOBS:
+        unit = job.unit
+        if unit not in verdicts:
+            continue
+        new[unit], due = advance(now, verdicts[unit], memory.get(unit) or {})
+        if due is None:
+            continue
+        text = (job_alarm_text(job, due["outage"], now, again=due.get("again", False)) if due["what"] == "alarm"
+                else job_recovery_text(job, due["outage"], now,
+                                       failure=(memory.get(unit) or {}).get("last_failure")))
+        delivery = send(_within_cap(text, [(unit, due)], now), key=_mail_key(unit, due),
+                        dry_run=dry_run, patience=patience)
+        _settle(new[unit], due, delivery, now)
+        told.append((unit, due["what"]))
+        sent.append({"unit": unit, **delivery})
+    return new, told, sent or None
 
 
 def _risen(due: dict) -> str:
@@ -2119,9 +2233,10 @@ def _risen(due: dict) -> str:
 
 
 def _within_cap(text: str, owed: list, now: float) -> str:
-    """The jobs' message as the send path takes it: whole when it fits its limit for a notice to the primary
-    (oc_steer.MANAGER_CAP; a longer one is refused, and would stay owed), else one line a job and where the rest is.
-    A combined Tailscale outage keeps the independent Cloudflare address even in the compact message."""
+    """Cap a job's notice using the existing compact formatter (``_tell_jobs`` passes one owed job).
+
+    A Tailscale notice retains the independent Cloudflare address even in its compact form.
+    """
     import oc_steer
     cap = getattr(oc_steer, "MANAGER_CAP", 1500)
     if len(text) <= cap:
@@ -2153,8 +2268,7 @@ def _within_cap(text: str, owed: list, now: float) -> str:
 
 
 def drill(kind: str, now: float | None = None, *, patience: float = PATIENCE) -> dict:
-    """--drill KIND: that outage's message as of now, from made-up facts marked as a drill, routed through the real path
-    as a dry run (the primary it resolves and the at-once route are printed); nothing is sent, the memory untouched."""
+    """--drill KIND: print that outage's synthetic message and role:primary Mail key; no admission or worker kick."""
     from engine.seats.health import STALE_AFTER
     now = time.time() if now is None else now
     since = now - {WORKFLOWY: WORKFLOWY_AFTER, STEP: MINUTE}.get(kind, STALE_AFTER) - 60
@@ -2173,7 +2287,9 @@ def drill(kind: str, now: float | None = None, *, patience: float = PATIENCE) ->
               "told": {"at": since + STALE_AFTER} if kind == "recovered" else None}
     text = (recovery_text({**outage, "resumed_at": now, "pass": 1001}, now, drill=True) if kind == "recovered"
             else alarm_text(outage, now, drill=True))
-    return {"drill": kind, "text": text, "sent": send(text, dry_run=True, patience=patience)}
+    return {"drill": kind, "text": text,
+            "sent": send(text, key=f"engine-alarm:keeper:{int(round(now * 1000))}:1",
+                         dry_run=True, patience=patience)}
 
 
 # ---------------------------------------------------------------------------------------------- capture, then restart
@@ -2588,7 +2704,7 @@ def status(as_json: bool) -> int:
 #   id=oc-engine@main,
 #   slice_labels=opc-engine,opc-runtime-code,opc-engine-check,
 #   kind=ast,
-#   comment=Engine entry executing from the bound published snapshot: keeper writes startup source into its heartbeat, restart refreshes origin/main before capture and systemctl replacement with source readback, install writes canonical stable_entry units, and daily prints canonical stable_entry wait and doctrine paths.,
+#   comment=Engine entry from the bound published snapshot: keeper startup source and restart readback stay explicit, install first verifies root-bootstrapped mail sudoers through read-only preflights before writing canonical units, and check prints every independent job Mail outcome. Daily retains canonical wait and doctrine paths.,
 # ]
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -2642,8 +2758,19 @@ def main(argv=None) -> int:
                   file=sys.stderr)
             return 2
         for command in commands:
-            done = subprocess.run(command, input=unit_text(Path(command[3]).name) if command[2] == "tee" else None,
-                                  capture_output=True, text=True, timeout=120)
+            preflight = command[2] == "-l"
+            try:
+                done = subprocess.run(command, input=unit_text(Path(command[3]).name) if command[2] == "tee" else None,
+                                      capture_output=True, text=True, timeout=120)
+            except (OSError, subprocess.SubprocessError) as error:
+                if not preflight:
+                    raise
+                done = subprocess.CompletedProcess(command, 1, "", str(error))
+            if preflight and (done.returncode or not MAIL_SUDOERS.is_file()):
+                print("oc.sh engine install: mail worker sudoers preflight failed; root bootstrap is required "
+                      "(docs/install.md step 11). Run from Windows PowerShell:\n" + MAIL_SUDOERS_BOOTSTRAP,
+                      file=sys.stderr)
+                return 1
             if done.returncode:
                 print(f"oc.sh engine install: {' '.join(command)}: {(done.stderr or done.stdout).strip()[:300]}",
                       file=sys.stderr)
@@ -2689,10 +2816,10 @@ def main(argv=None) -> int:
                 faults = [unit for unit, state in jobs.items() if state not in (OK, "off", "watching", "halted")]
                 said += (" · jobs: " + ", ".join(f"{n} {state}" for state, n in Counter(jobs.values()).most_common())
                          + (f" ({', '.join(faults)})" if faults else ""))
-            if sent:
-                said += (f" · {', '.join(f'{u} {w}' for u, w in result['jobs_told'])} to the primary: "
-                         f"{sent['outcome']}" + (f" ({sent['to']})" if sent.get("to") else "")
-                         + (f" · {sent['detail']}" if sent.get("detail") else ""))
+            for delivery in sent or []:
+                said += (f" · {delivery['unit']} to the primary: {delivery['outcome']}"
+                         + (f" ({delivery['to']})" if delivery.get("to") else "")
+                         + (f" · {delivery['detail']}" if delivery.get("detail") else ""))
             print(said)
         if args.drill:
             return 0 if result["sent"]["outcome"] == "dry run" else 1

@@ -1727,11 +1727,14 @@ said at every look for fifteen minutes that its passes cannot reach Workflowy (`
 that saw it; a shorter gap is quiet, and a silent keeper is still told at five minutes), told once, and once more when a
 pass reaches Workflowy again. So is a step of its passes that raised at one look and still raises at the next (`step`:
 a keeper step that raises is not a passing heartbeat; its other steps still run), told once with the step's error, and
-once more when that step passes again. It sends as the notice sender
-`Engine check`, which the delivery table sends at once, straight to
-the primary, never into the inbox's batch (which the keeper itself sends). It stays quiet while the tripwire's halt
-holds the keeper frozen. Its memory is `engine-check.json` beside the store, never in it. A send that could not be handed
-over is tried again at the next look. It never restarts, stops or thaws the keeper, and never writes its store.
+once more when that step passes again. It commits a keyed system notice directly through `Mail.send` to
+`role:primary`, never the covering inbox, and immediately kicks that holder's system `oc-mail-<runtime>.service`
+through `Mail.launch_worker`, even with the keeper stopped. Read-only receipt polling lasts at most ten seconds;
+pending is not delivery. Both alarm and recovery attempts are reconciled before either judge, with sixty-second
+re-kicks of the same row and fresh sequence keys for escalations or returned retries. Each job sends independently.
+An unreadable store or non-live Mail authority refuses the send without a native fallback; the incident stays owed.
+It stays quiet while the tripwire's halt holds the keeper frozen. Its memory is `engine-check.json` beside the store,
+never in it. It never restarts, stops or thaws the keeper; its only store mutation is Mail admission.
 `--dry-run` looks and prints what it would send, changing nothing; `--drill hung|stopped|restarting|frozen|unreadable|
 table|workflowy|step|recovered` composes that message as of now and routes it the same way as a dry run. The same look
 then watches the background jobs (`JOBS` in `scripts/oc_engine.py`: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E],
@@ -1744,7 +1747,11 @@ and once more when it runs well again; an installed unit switched off in place i
 systemd unit described here, the four Tailscale rows (below), `native-surface` (`docs/native-surface.md`) and, since the
 Desk cutover of 2026-12-10 (`47d6b4e0`), the Desk's two rows: `oc-desk-sweep` (a system timer running `oc.sh desk sweep`
 every minute) and `desk-health` (`desk_health_reading`, a read-only look at the Desk's tables in `engine.sqlite3`;
-`docs/architecture/opc-engine-check.md` §3): 42 rows in all. `desk-health` is quiet (`off`) until the Desk's protocol
+`docs/architecture/opc-engine-check.md` §3), plus `mail-health`: 43 rows in all. `mail-health` reads
+`Room.mail_health()` and the three mail units' failed states: overdue pending messages with a live holder, stuck
+sending attempts and overdue scheduled uncertainty probes are faults; parked uncertainty (`next_look_at IS NULL`)
+and future probes are informational only. An unreadable Room is `unknown`, never green.
+`desk-health` is quiet (`off`) until the Desk's protocol
 reads live; after that it reports a problem when the sweep has stamped no heartbeat (or its heartbeat is five minutes
 old while Desk messages are active), when a non-legacy Desk ruling or notice has been pending or delivering in Mail
 (`msg_messages`, which owns every Desk delivery since W2-C) for ten minutes, when one is uncertain or returned (before
