@@ -713,7 +713,12 @@ def compile_programs(statements: dict, cast: dict, agents_dir: str) -> dict:
             definition = raw or {}
             mapped = [role for role, ladder in roles.items() if ladder == name]
             launch = _ladder_launch_mode(name, mapped)
-            tiers = definition.get("company_facing", definition) if company else definition
+            tiers = definition
+            if company:
+                facing = definition.get("company_facing")
+                # The store keeps company_facing as one ordered list: read it as that ladder's one tier.
+                tiers = ({"preferred": [facing] if isinstance(facing, str) else facing}
+                         if isinstance(facing, (list, str)) and facing else facing or definition)
             base = _listed(tiers or {}, catalog, unresolved, f"seat_ladders.{name}", launch=launch)
             exception = _exceptions(policy, name, [], groups)
             if not roles or not mapped:

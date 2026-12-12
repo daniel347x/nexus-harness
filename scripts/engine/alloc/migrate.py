@@ -405,6 +405,14 @@ def _ladder_rows(name: str, body, scope_kind: str, scope_key: str, errors: list)
         seats = body.get(tier) or []
         if isinstance(seats, str):
             seats = [seats]
+        if tier == "company_facing" and isinstance(seats, dict):
+            # The live page nests company_facing as its own preferred/acceptable/last_resort sub-ladder; the store
+            # keeps one ordered company_facing tier, so the sub-tiers flatten in walk order (Dan, 12-12).
+            flat: list = []
+            for sub in ("preferred", "acceptable", "last_resort"):
+                part = seats.get(sub) or []
+                flat.extend([part] if isinstance(part, str) else part if isinstance(part, list) else [None])
+            seats = list(dict.fromkeys(seat.strip() if isinstance(seat, str) else seat for seat in flat))
         if not isinstance(seats, list):
             errors.append(f"ladder {name}: {tier} must be a list of seats")
             return {}
