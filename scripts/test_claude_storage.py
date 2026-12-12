@@ -403,7 +403,8 @@ def test_every_startup_event_read_uses_one_sid_index_range_or_the_event_primary_
         host.store.db.set_trace_callback(None)
         try:
             reads = [sql for sql in trace if sql.lstrip().upper().startswith('SELECT') and 'FROM events' in sql]
-            assert reads
+            # No re-derivation or stream watermark scan remains on the settled second start.
+            assert bool(reads) == (start == 1)
             for sql in reads:
                 plan = ' '.join(row[3] for row in host.store.db.execute('EXPLAIN QUERY PLAN ' + sql))
                 assert 'SCAN events' not in plan and 'GROUP BY' not in sql, (sql, plan)

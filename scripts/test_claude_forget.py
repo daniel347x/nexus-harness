@@ -392,10 +392,16 @@ def test_forget_restart_mid_deletion_resumes_after_bind(tmp_path):
             host = Host(tmp_path / 'state', path, builder, auth)
             record = ended(host)
             seed(host.store, record['native_uuid'], 15000)
-            # Keep the deleter mid-flight for the interruption: small committed slices until the restart resumes.
+            # Interrupt after a committed slice, rather than race the IPC reply against a fast deleter.
             real_forget_batch = host.store.forget_batch
-            host.store.forget_batch = lambda table, owner, limit=2000: real_forget_batch(
-                table, owner, min(limit, 32))
+
+            def interrupt_after_slice(table, owner, limit=2000):
+                result = real_forget_batch(table, owner, min(limit, 32))
+                if result[0]:
+                    asyncio.current_task().cancel()
+                return result
+
+            host.store.forget_batch = interrupt_after_slice
             serving = asyncio.create_task(host.serve())
             await until(lambda: path.exists())
             client = Client(path)
