@@ -176,10 +176,10 @@ def save_settings(settings: Settings, path: Path | None = None) -> None:
 #   id=oc-export@artifact_dir,
 #   slice_labels=opc-export,opc-html-report,
 #   kind=ast,
-#   comment=The one place that finds an artifact folder by its name on disk, with no Workflowy and the standard library only (the phone-links server imports it): a report's identifier, six of A-Z0-9 or eight hex (anything else refused). A committed artifact is one root manifest lookup with zero directory walks; an unlanded oc.sh html open folder is tried next under each unit's artifacts/ and reports/; a bare pre-manifest repository falls back to oc_export_layout.artifact_globs. None when there is none.,
+#   comment=Find a report folder by identifier with the standard library only: root manifest artifact lookup first then advertised unit folders then the complete artifact_globs layout set. The final lookup also finds git--none and not-yet-exported program or Dock folders when a root manifest exists. A committed artifact takes no directory walk; no Workflowy call or folder creation.,
 # ]
 def artifact_dir(repository: Path, ident: str) -> Path | None:
-    """The existing folder named `ident`: root manifest O(1) first, unlanded unit/reports next, globs pre-manifest.
+    """The existing folder named `ident`: root manifest O(1) first, unit hints next, all layout globs last.
     A malformed identifier is refused (ValueError), so no pattern ever carries a path."""
     if not isinstance(ident, str) or not ARTIFACT_IDENT.fullmatch(ident):
         raise ValueError(f"not a report identifier (six of A-Z0-9, or eight hex): {ident!r}")
@@ -195,8 +195,6 @@ def artifact_dir(repository: Path, ident: str) -> Path | None:
             candidate = repository / str(unit.get("folder") or "") / "artifacts" / ident
             if candidate.is_dir():
                 return candidate
-        found = sorted(path for path in repository.glob(f"reports/*/*/{ident}") if path.is_dir())
-        return found[0] if found else None
     found = sorted({path for pattern in L.artifact_globs(ident) for path in repository.glob(pattern) if path.is_dir()})
     return found[0] if found else None
 
@@ -821,8 +819,15 @@ class Exporter:
                                 key=lambda row: str(row.get("ident") or "")),
         }
 
+    # @beacon[
+    #   id=oc-export@publish_manifests,
+    #   slice_labels=opc-export,opc-html-report,
+    #   kind=ast,
+    #   comment=Publish the unit and root manifests under writer.lock. Carry identifier-named HTML report inventories from committed HEAD only even when their working files are being revised or removed; other artifacts come from this unit apply. This also adopts a report landed before its first unit export without staging report bytes.,
+    # ]
     def publish_manifests(self, prepared: PreparedUnit, folder: str, removed, artifacts) -> list[str]:
         """Write this unit's manifest and the root index inside the caller's writer.lock; return both paths to stage.
+        Report inventories come from HEAD, never from an unfinished or mid-revision working folder.
         A manifest equal to the committed one ignoring updated_at keeps its stamp, so an unchanged unit writes nothing."""
         unit, root = prepared.unit, prepared.root
         if prepared.folder_at_prepare is None:
@@ -855,7 +860,10 @@ class Exporter:
                               if str(dock.get("path") or "") not in live_dock_paths]
         prefix = f"{folder}/artifacts/"
         by_ident: dict[str, list[str]] = {}
-        for path in artifacts or ():
+        committed_reports = [path for path in self.repo.ls_files(prefix)
+                             if ARTIFACT_IDENT.fullmatch(path[len(prefix):].partition("/")[0])
+                             and not path.endswith(".nexus-tmp")]
+        for path in sorted(set(artifacts or ()) | set(committed_reports)):
             if str(path).startswith(prefix):
                 rest = str(path)[len(prefix):].split("/")
                 if len(rest) >= 2:
@@ -1088,21 +1096,41 @@ class Exporter:
         self._dirs = None
         return new
 
-    def artifact_index(self, folder: str) -> list[str]:
+    # @beacon[
+    #   id=oc-export@artifact_index,
+    #   slice_labels=opc-export,opc-html-report,
+    #   kind=ast,
+    #   comment=List ordinary working artifacts and optionally committed HTML report paths for unit indexes. Prune every identifier-named report directory before walking files; report paths come only from HEAD and survive missing or dirty working files.,
+    # ]
+    def artifact_index(self, folder: str, *, include_reports: bool = True) -> list[str]:
+        """Unit-relative artifact paths: ordinary files on disk, HTML reports only from committed HEAD."""
         base = self.repo.path / folder / "artifacts"
+        prefix = f"{folder}/artifacts/"
+        found = set()
+        if include_reports:
+            found.update(path[len(folder) + 1:] for path in self.repo.ls_files(prefix)
+                         if ARTIFACT_IDENT.fullmatch(path[len(prefix):].partition("/")[0])
+                         and not path.endswith(".nexus-tmp"))
         if not base.is_dir():
-            return []
-        found = []
-        for dirpath, _, filenames in os.walk(base):
+            return sorted(found)
+        for dirpath, dirs, filenames in os.walk(base):
+            if Path(dirpath) == base:
+                dirs[:] = [name for name in dirs if not ARTIFACT_IDENT.fullmatch(name)]
             for name in filenames:
                 if not name.endswith(".nexus-tmp"):
-                    found.append(str(Path(dirpath, name).relative_to(self.repo.path / folder)).replace(os.sep, "/"))
+                    found.add(str(Path(dirpath, name).relative_to(self.repo.path / folder)).replace(os.sep, "/"))
         return sorted(found)
 
+    # @beacon[
+    #   id=oc-export@artifacts,
+    #   slice_labels=opc-export,opc-html-report,
+    #   kind=ast,
+    #   comment=Select ordinary artifact files for bulk unit staging with the existing 5 MB limit. Identifier-named HTML report directories are never selected whether unlanded or already landed; commit_artifact owns their content commits.,
+    # ]
     def artifacts(self, folder: str) -> tuple[list[str], list[str]]:
-        """Artifacts are committed with their program: every file under its artifacts/ up to 5 MB."""
+        """Bulk-stage ordinary artifacts up to 5 MB; report folders are committed only by commit_artifact."""
         keep, skipped = [], []
-        for rel in self.artifact_index(folder):
+        for rel in self.artifact_index(folder, include_reports=False):
             full = self.repo.path / folder / rel
             (skipped if full.stat().st_size > L.ARTIFACT_LIMIT else keep).append(f"{folder}/{rel}")
         return keep, skipped
@@ -1473,14 +1501,14 @@ class Exporter:
     #   id=oc-export@folder_for,
     #   slice_labels=opc-export,opc-html-report,
     #   kind=ast,
-    #   comment=oc.sh export dir, and the door's folder for a report: named by token when given (a report's own AP-ID), else by the handle's own AP-ID or uuid8. An existing folder of that name is found first (artifact_dir), wherever a promotion moved it and for a page outside its program or archived, with no daemon call when the token is given; otherwise ‹unit folder›/artifacts/‹ident›/ for a page in a program or tagged Dock, else reports/‹yyyy›/‹mm›/‹ident›/. The folder is created; nothing is committed here.,
+    #   comment=oc.sh export dir and the HTML door find an existing identifier folder first without a daemon call when token is given; otherwise create it under its program or tagged Dock or standalone reports/yyyy/mm. Nothing is committed here; identifier-named report folders are committed only by commit_artifact through html land.,
     # ]
     async def folder_for(self, handle: str, *, token: str | None = None) -> Path:
         """oc.sh export dir: the folder for a page's artifacts, named by `token` (a report's own AP-ID) when given,
         else by the page's own AP-ID or uuid8. A folder of that name that already exists is the answer, wherever its
         program's folder has moved; otherwise ‹unit folder›/artifacts/‹ident›/ for a page in a program or tagged Dock
         (the unit's own AP for the root), else reports/‹yyyy›/‹mm›/‹ident›/. The folder is created; nothing is
-        committed until the program's next export (or commit_artifact)."""
+        committed until commit_artifact through oc.sh html land."""
         if token is not None and (found := artifact_dir(self.repo.path, token)) is not None:
             return found
         rows = [r for r in await self.source.ancestors(handle) if r.get("id")]

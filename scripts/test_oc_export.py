@@ -568,15 +568,15 @@ def test_sweep_forgets_an_archived_unit_without_holding_the_cursor(world, monkey
 
 # ----------------------------------------------------------------------------- artifacts and dir
 
-def test_artifacts_are_committed_with_their_program(world):
+def test_non_report_artifacts_are_committed_with_their_program(world):
     src, repo = world["src"], world["repo"]
     program(src)
     out = export(world)
-    path = run(world["ex"].folder_for(uid(3)))
-    assert str(path).endswith(f"{out.folder}/artifacts/QC9R2T")
+    path = repo.path / out.folder / "artifacts" / "diagrams"
+    path.mkdir(parents=True)
     (path / "diagram.svg").write_text("<svg/>", encoding="utf-8")
     again = export(world)
-    assert again.commits == 1 and f"{out.folder}/artifacts/QC9R2T/diagram.svg" in repo.ls_files(out.folder)
+    assert again.commits == 1 and f"{out.folder}/artifacts/diagrams/diagram.svg" in repo.ls_files(out.folder)
 
 
 def test_dir_outside_any_program_is_a_reports_folder_of_its_own(world):
@@ -589,7 +589,8 @@ def test_dir_outside_any_program_is_a_reports_folder_of_its_own(world):
 
 # ----------------------------------------------------------------------------- a report's folder, by its name
 
-def test_artifact_dir_finds_a_folder_by_its_name_under_each_kind_of_unit(tmp_path):
+@pytest.mark.parametrize("with_manifest", [False, True], ids=["pre-manifest", "unexported-units"])
+def test_artifact_dir_finds_a_folder_by_its_name_under_each_kind_of_unit(tmp_path, with_manifest):
     repo = tmp_path / "nexus-data"
     made = {"FULL01": "programs/2026/11/28--RT86BM--claude-host/artifacts/FULL01",
             "QUICK1": "programs/2026/11/quick/28--EU5RD2--program-data/artifacts/QUICK1",
@@ -598,6 +599,9 @@ def test_artifact_dir_finds_a_folder_by_its_name_under_each_kind_of_unit(tmp_pat
             "3e03f393": "programs/2026/11/28--RT86BM--claude-host/artifacts/3e03f393"}
     for rel in made.values():
         (repo / rel).mkdir(parents=True)
+    if with_manifest:
+        import oc_export_manifest as M
+        (repo / "manifest.json").write_bytes(M.dump_manifest(M.empty_index_manifest("2026-12-12T00:00:00Z")))
     (repo / "programs/2026/11/28--RT86BM--claude-host/working-notes--GUBBSL/artifacts/NESTED").mkdir(parents=True)
     for ident, rel in made.items():
         assert E.artifact_dir(repo, ident) == repo / rel
@@ -635,6 +639,8 @@ def test_the_folder_is_found_not_recomputed_after_a_promotion(world, monkeypatch
     world["ex"].settings.cap = 10
     path = run(ex.folder_for(uid(3), token="RPT001"))
     (path / "index.html").write_text("<title>x</title> [ap:RPT001]", encoding="utf-8")
+    with repo.foreground():
+        ex.commit_artifact(path, title="A landed report", reason="Before promotion")
     export(world)
     src.nodes[uid(1)]["note"] = POLICY_FULL
     out = export(world)
