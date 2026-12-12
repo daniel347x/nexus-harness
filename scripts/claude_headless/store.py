@@ -1894,8 +1894,9 @@ class Store:
         return json.loads(text if text is not None else json.dumps(record, ensure_ascii=False))
 
     def cache_sessions(self, written):
-        """Committed record writes enter the old path's inventory, while one is held, in commit order;
-        under group sync (a ``record_filter``), a live
+        """Committed writes update the held inventory in table order: UPSERT updates keep their position,
+        and new sessions append. Session rowids do not change merely because a record was updated.
+        Under group sync (a ``record_filter``), a live
         session's write (``keep_record``) becomes its kept last write, line R2's comparison base. Inline, with no
         inventory held, a write decodes nothing here. Anything unexpected drops both rather than leave either unlike
         the table."""
@@ -1908,7 +1909,6 @@ class Store:
                 record = None
                 if inventory is not None:
                     record = json.loads(text)
-                    inventory.pop(sid, None)
                     inventory[sid] = (record, text)
                 if keep is not None:
                     if keep(sid):

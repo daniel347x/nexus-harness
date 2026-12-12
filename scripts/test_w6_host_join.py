@@ -71,6 +71,34 @@ def test_indexed_release_query_keeps_current_and_previous_obligations_with_malfo
         assert list(db.execute("SELECT sid,record FROM sessions ORDER BY rowid")) == records
 
 
+@pytest.mark.parametrize("batched", (False, True), ids=("direct", "batch"))
+def test_session_inventory_preserves_upssert_row_order_and_appends_new_sessions(tmp_path, batched):
+    store = Store(tmp_path / "state")
+    records = [{"native_uuid": str(uuid.UUID(int=index)), "execution_id": "cc-" + str(uuid.UUID(int=index)),
+                "generation": 1, "owner": "host", "state": "ready"} for index in range(1, 5)]
+    try:
+        for record in records[:3]:
+            store.put("sessions", record["native_uuid"], record)
+        initial = [record["native_uuid"] for record in records[:3]]
+        assert [sid for sid, _record, _text in store.cached_sessions()] == initial
+        rowids = dict(store.db.execute("SELECT sid,rowid FROM sessions"))
+        changed = {**records[1], "title": "Updated middle session"}
+        if batched:
+            with store.batch():
+                store.put("sessions", changed["native_uuid"], changed)
+        else:
+            store.put("sessions", changed["native_uuid"], changed)
+        assert dict(store.db.execute("SELECT sid,rowid FROM sessions")) == rowids
+        assert [sid for sid, _record, _text in store.cached_sessions()] == initial
+        assert [sid for sid, _record, _text in store.session_records()] == initial
+        store.put("sessions", records[3]["native_uuid"], records[3])
+        expected = initial + [records[3]["native_uuid"]]
+        assert [sid for sid, _record, _text in store.cached_sessions()] == expected
+        assert [sid for sid, _record, _text in store.session_records()] == expected
+    finally:
+        store.db.close()
+
+
 @pytest.mark.parametrize("status", ("scheduled", "claimed", "accepted", "blocked"))
 def test_pending_recovery_failure_does_not_mask_attention_or_disable_active_recovery(status):
     """The journal's existing blocked path stamps recovery_attempt_failed on the session owner."""
