@@ -386,6 +386,23 @@ def test_a3_explicit_empty_message_reaches_mail_and_rolls_back_every_table(world
     assert fingerprint(store) == before
 
 
+@pytest.mark.parametrize("kind,actor,program,body", [
+    ("steer", "manager", P, ""),
+    ("notice", "allocator", P, ""),
+    ("steer", "allocator", None, ""),
+    ("steer", "allocator", P, " "),
+])
+def test_empty_allocator_program_steer_refusal_does_not_create_a_global_body_restriction(
+        world, kind, actor, program, body):
+    _, store, _ = world
+    message = Mail(store).send(
+        key="empty-body-scope-control", kind=kind, sender="role:allocator" if actor == "allocator" else "manager",
+        recipient=f"program:{P}" if program else "role:inbox", program=program, body=body,
+        authority="system", sender_actor=actor, sender_class="standing_role", author_kind="agent_steer")
+    assert message["body"] == body
+    assert len(rows(store, "msg_messages")) == 1
+
+
 def test_a3_injected_mail_failure_rolls_back_policy_supersession_seats_and_events(world, monkeypatch):
     _, store, _ = world
     commit(store, "--lines-cap", "1")
