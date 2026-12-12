@@ -1486,6 +1486,42 @@
       if(!pause || typeof pause.since!=='number')return 'Paused · '+program.reason;
       return 'Paused · since '+sealDay(pause.since*1000)+' · by '+(pause.by || 'Dan')+(pause.underlying==='halted'?' · its question waits':'');
     }
+    // Typed Owed helpers: filter strictly to state==='open' of any owner (only Needs you is Dan-only) and format
+    // owner labels strictly from opcAppMetadata (zero hardcoded actor tables or prose prefix scraping).
+    function owedActorLabel(actor) {
+      const key=String(actor || '').trim().toLowerCase();
+      if(!key)return '';
+      const rawMeta=meta();
+      const noteLabel=rawMeta?.note_parts?.labels?.[key];
+      if(typeof noteLabel==='string' && noteLabel.trim())return noteLabel.trim();
+      const standing=Array.isArray(rawMeta?.standing_agents)?rawMeta.standing_agents.find(a=>a && a.id===key):null;
+      if(typeof standing?.name==='string' && standing.name.trim())return standing.name.trim();
+      const role=Array.isArray(rawMeta?.stamp_rows?.roles)?rawMeta.stamp_rows.roles.find(r=>r && r.seat_role_id===key && typeof r.display_label==='string' && r.display_label.trim()):null;
+      if(role)return role.display_label.trim();
+      return key;
+    }
+    function openOwedItems(items) {
+      if(!Array.isArray(items))return [];
+      return items.filter(item=>{
+        if(typeof item==='string')return Boolean(item.trim());
+        return Boolean(item && typeof item==='object' && item.state==='open');
+      });
+    }
+    function formatOwedItem(item) {
+      if(typeof item==='string')return item;
+      const text=typeof item?.text==='string'?item.text.trim():'';
+      const owners=Array.isArray(item?.owners)?item.owners.map(owedActorLabel).filter(Boolean):[];
+      const prefix=owners.join(' + ');
+      return prefix && text?prefix+': '+text:(text || prefix);
+    }
+    function cardUpdatedAt(program) {
+      const stamps=[
+        program?.updated_at,program?.written_at,
+        program?.owed?.at,program?.result?.at,program?.progress?.at,
+        program?.reports?.at,program?.purpose?.at,program?.from_workflowy_at,
+      ].filter(v=>typeof v==='number' && Number.isFinite(v) && v>0);
+      return stamps.length?Math.max(...stamps):null;
+    }
     function paintProgramCards(force=false) {
       const cards=state.cards,popup=cards.popup,overlay=$('program-cards-overlay');if(!popup || !overlay)return;
       const selection=view?.getSelection?.(),selecting=selection && !selection.isCollapsed && overlay.contains(selection.anchorNode);
@@ -1555,8 +1591,12 @@
             part('Result',program.result?.text || 'No result yet',stamp(program.result));
           } else content.append(element('div','No current result yet','program-card-stamp'));
           if(program.reports?.items?.length)part('Reports',programReports(program.reports.items),stamp(program.reports));
-          if(popup.core || group.key!=='running')part('Owed',program.owed ? program.owed.items.join('\n') || 'none':'Not yet recorded',stamp(program.owed));
-          content.append(element('div','from Workflowy, '+(clock(program.from_workflowy_at) || 'time not recorded'),'program-card-source'));card.append(content);
+          if(popup.core || group.key!=='running') {
+            const openOwed=program.owed?openOwedItems(program.owed.items).map(formatOwedItem).filter(Boolean):null;
+            part('Owed',openOwed ? openOwed.join('\n') || 'none':'Not yet recorded',stamp(program.owed));
+          }
+          const updatedAt=cardUpdatedAt(program);
+          content.append(element('div',updatedAt?'updated '+clock(updatedAt):'recorded in engine','program-card-source'));card.append(content);
           const actions=element('div',undefined,'program-card-actions');
           for(const [action,label] of readOnly?[]:[['keep',program.mark==='keep'?'Kept ✓':'Keep'],['clear','Clear']]) {
             const button=cardButton(label,'program-card-'+action,()=>void changeProgramCards(action,[program.core]));
@@ -1643,7 +1683,7 @@
     // A status's "as of": 14:20 today, else Oct 14 14:20 (clock without the seconds).
     const asOf=seconds=>{const at=clock(seconds);return at.length===8?at.slice(0,5):at;};
     // A card that says finished with nothing owed (the one rule's `completed` half; the script checks it again at the press).
-    const cardDone=program=>program?.result?.state==='done' && !!program.owed && !program.owed.items?.length;
+    const cardDone=program=>program?.result?.state==='done' && !!program.owed && !openOwedItems(program.owed.items).length;
     // One program's seal facts and its last successful Release receipt as Undo, not a second release-status store.
     function sealFacts(core) {
       const seals=state.seals.data;if(!seals)return null;
@@ -1708,7 +1748,7 @@
       }
       if(place==='card') {
         if(!live || facts.active || facts.sealed || pause)return []; // a paused card offers no seal buttons (U03)
-        if(program?.owed?.items?.length)return [press('Accept it','program-card-accept',seal('completed',true),'Seal it as completed and clear its star'),
+        if(openOwedItems(program?.owed?.items).length)return [press('Accept it','program-card-accept',seal('completed',true),'Seal it as completed and clear its star'),
           press('Just stop it','program-card-stop',seal('stopped',true),'Seal it as stopped and clear its star')];
         return [press('Seal & clear','program-card-seal',seal('auto',true),'Seal it (completed when its card says done with nothing owed, else stopped) and clear its star')];
       }
@@ -1728,7 +1768,7 @@
       const status=inList && state.sealStatus?.get(core);
       if(status) {
         line.append(element('span',status.status+(status.asOf?' · as of '+asOf(status.asOf):''),'program-seal-status'));
-        for(const owed of status.owed)line.append(element('span','Owed: '+owed,'program-seal-owed'));
+        for(const owed of openOwedItems(status.owed).map(formatOwedItem).filter(Boolean))line.append(element('span','Owed: '+owed,'program-seal-owed'));
       }
       if(!facts)return line; // 📦 History's own marker only
       if(live && !facts.sealed && facts.release) {
@@ -8396,7 +8436,7 @@
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitsOf,waitDescription,displayName,toggleGlance,pollGlances,openInCodeNomad,focusPoll,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,roundsHost,runningItems,openRunning,recentItems,runningEntry,runningAction,runningControls,runningSelection,
-      compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,conversationKey,currentManager,openCurrentManager,managerConversation,
+      compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openOwedItems,formatOwedItem,openStars,conversationKey,currentManager,openCurrentManager,managerConversation,
       openReports:(core,anchor)=>programReports(state.cards.reports ? state.cards.reports.get(core) : state.cards.byCore.get(core)?.reports?.items,anchor),programShape,
       selectMode,bulkPlan,bulkRun,startCards,stopCards,syncCards,watchComposer,paintReaping};
   }
