@@ -181,7 +181,7 @@ def _totals_views(db):
 
 # @beacon[
 #   id=usage-db-store@totals_source,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
 #   comment=The one totals seam: immutable daily prefixes plus detail at or after each session mark, with additive counts and honesty metrics. The narrow ledger projection preserves exact first-use times and partial-day quota costs.,
 # ]
@@ -203,9 +203,9 @@ def unmatched_tap_count(db):
 
 # @beacon[
 #   id=usage-db-store@connect,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Maintains the independent ledger's daily aggregates keyed by UTC day provider model program role and account, per-session fold marks and durable bounds, and the one totals seam with narrow exact quota witnesses. Source databases stay untouched; skip counts are receipt evidence, never progress.,
+#   comment=Opens usage.sqlite writable (timeout=60, WAL, synchronous=NORMAL, busy_timeout=60000), ensures every ledger table, column and daily aggregate schema, and refreshes the five shared views (usage_totals, usage_ledger_calls, call_details, session_rows, refusal_details); source databases stay untouched.,
 # ]
 def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     path = path.expanduser().resolve()

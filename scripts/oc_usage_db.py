@@ -59,7 +59,7 @@ def stamp(value, now):
 
 # @beacon[
 #   id=usage-db@build,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
 #   comment=The ledger's one build loads a gap-complete interval under its CLI lock, preserves folded prefixes and records skips. Committed offsets authorize seven-day tap deletion; the final daily horizon step folds sessions atomically and waits for the App's reader commit only on its first live pass.,
 # ]
@@ -153,7 +153,7 @@ BACKUP_NAME = re.compile(r"usage-(\d{4}-\d{2})-\d{2}\.sqlite\.gz")
 
 # @beacon[
 #   id=usage-db@backup,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
 #   comment=Daily backup: an online, consistent copy through SQLite's backup API (never a raw copy of the live WAL file), gzip-compressed into the Manager Library's usage-db folder; keeps the newest 14 days plus the first copy of each month. The quota readings exist nowhere else, and old calls cannot be rebuilt once their sessions are trimmed.,
 # ]
@@ -265,7 +265,7 @@ TIMERS = {  # unit: (what it does, oc.sh arguments, [Timer] lines, start timeout
 
 # @beacon[
 #   id=usage-db@timers,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
 #   comment=Installs, removes or shows the three systemd user timers that keep the usage database filling and backed up: a quota reading every 5 minutes, a call load every 15, a backup daily at 04:30 (caught up after a missed day).,
 # ]
@@ -308,9 +308,9 @@ EXIT_LOCKED = 75
 
 # @beacon[
 #   id=usage-db@main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=The usage CLI shares one per-ledger lock between builds and applied horizon passes; horizon defaults to a read-only plan, and retire_tap is an explicit activation act. Committed builds keep the nonfatal meter coverage alert and SQLite lock errors keep exit 75.,
+#   comment=The usage CLI shares one per-ledger lock between builds and applied horizon passes; horizon defaults to a read-only mode=ro plan while report/rates/speed/pace/query open via connect(), and retire_tap is an explicit activation act. Committed builds keep the nonfatal meter coverage alert and SQLite lock errors keep exit 75.,
 # ]
 def main(argv=None):
     """Dispatch ledger commands, including explicit tap retirement, and check coverage after committed builds."""

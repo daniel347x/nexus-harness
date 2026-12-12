@@ -416,7 +416,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
 
 # @beacon[
 #   id=usage-db@ensure_schema,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Create the quota_readings and quota_samples tables and their indexes when missing, without changing an existing main-store table.,
 # ]
@@ -486,7 +486,7 @@ def _row(*, provider: str, account: str, window: str, unit: str, used: float | N
 
 # @beacon[
 #   id=usage-db-quota@rows_from_reading,
-#   slice_labels=opc-basic,opc-neon-usage,
+#   slice_labels=opc-basic,opc-neon-usage,opc-usage-store,
 #   kind=ast,
 #   comment=Serialize normalized readings with original clocks and typed Neon provenance; skip signed-out Neon projections (never a reading) and exclude local-only validation_url from persisted quota_readings rows.,
 # ]
@@ -1000,7 +1000,7 @@ def _subscription_readings(payload: Any) -> list[dict]:
 
 # @beacon[
 #   id=usage-db@sample,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
 #   comment=One quota reading (every 5 minutes from the usage timer): runs oc.sh usage --json and stores each subscription window's normalized reading in the ledger, keeping the ledger's source clock apart from the sample time; it never invents a reading.,
 # ]
@@ -1068,7 +1068,7 @@ def sample(db: Any, source: str = "oc.sh usage --json", *, launcher: Any = None,
 
 # @beacon[
 #   id=usage-db@import_history,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Load the latest quota caches, the earlier meter receipts and calibration points and the explicit Workflowy manual series, keeping each row's source, clock note and account binding.,
 # ]
@@ -1125,7 +1125,7 @@ def import_history(db: Any) -> dict:
 
 # @beacon[
 #   id=usage-db@import_reading,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Persist an externally supplied usage payload in any supported envelope including explicitly estimated ledger snapshots and return the number of new quota reading rows.,
 # ]
@@ -1614,7 +1614,7 @@ def peak_for_reading(reading: dict, now: float | None = None) -> dict | None:
 
 # @beacon[
 #   id=usage-db@attach_pace,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Attaches pacing from the full 40-day reading series retained inside the 45-day horizon, skipping live pace attachment for signed-out Neon accounts. Series come through the process-local memo only on a caller-supplied, never-written connection; stale token estimates use exact narrow retired witnesses through the totals seam; ledger and pooled Neon estimates remain marked.,
 # ]
@@ -1682,7 +1682,7 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
 
 # @beacon[
 #   id=usage-db@pace_report,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Reads the 40-day windows and balances series through the process-local connection memo (a caller-supplied, never-written connection only) — exact remembered rows re-filtered for sliding now and a historical until — with exact stale token estimates through the totals seam and typed Neon provenance. A replay keeps its moment cut and never promotes an estimate to an independent meter.,
 # ]

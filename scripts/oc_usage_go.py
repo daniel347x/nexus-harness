@@ -87,7 +87,7 @@ def render_go(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-go@go_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read Go's actual account counters from inference/go/v1/usage with the active or explicitly referenced saved opencode-go Bearer key through the shared identity-bound cache and backoff; no model call credential write or estimated allowance.,
 # ]
@@ -96,13 +96,8 @@ def go_usage(**kwargs: Any) -> dict:
 
 
 api.register_provider({
-    "id": "opencode-go", "integration_id": "opencode-go", "url": GO_USAGE_URL,
+    "id": "opencode-go", "url": GO_USAGE_URL,
     "headers": lambda key: {"Authorization": f"Bearer {key}", "Accept": "application/json",
                             "User-Agent": "NEXUS-Harness-Usage/1.0 (opencode-companion; read-only quota)"},
     "parse": parse_go, "render": render_go, "source": SOURCE, "cache": "go-usage",
-    "capabilities": {
-        "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None,
-        "at_limit": "unknown", "concurrency_limit": None, "model_families": ["opencode-go/"],
-    },
 })

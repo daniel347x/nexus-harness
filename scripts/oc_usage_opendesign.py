@@ -280,7 +280,7 @@ def render_opendesign(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-opendesign@opendesign_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read the saved Vela prod control login in memory; discover the current workspace and fetch DeepSeek Flash funding windows plus separate subscription and recharge wallet balances. Reuse the shared last-good cache and backoff; returned windows alone are meters and rejected logins name the full Vela sign-in command. Never writes credentials or calls a model.,
 # ]
@@ -290,7 +290,7 @@ def opendesign_usage(**kwargs: Any) -> dict:
 
 
 api.register_provider({
-    "id": "opendesign", "integration_id": "opendesign", "url": CURRENT_URL, "read": _read_control,
+    "id": "opendesign", "url": CURRENT_URL, "read": _read_control,
     "registry_only": True,  # This local login has no implicit OpenCode active-credential reading.
     "headers": lambda key: {"Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": USER_AGENT},
     "parse": parse_opendesign, "render": render_opendesign,
@@ -298,9 +298,4 @@ api.register_provider({
     "cache": "opendesign-usage",
     "wake": {"what": "reread the saved Vela control login and retry read-only billing",
              "due": wake_due, "run": wake_run, "ttl": 60, "cooldown": 300},
-    "capabilities": {
-        "quota_kind": "both", "read_usage": True, "renew": "background", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "unknown",
-        "concurrency_limit": 50, "model_families": ["opendesign/"],
-    },
 })

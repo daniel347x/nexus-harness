@@ -1133,6 +1133,12 @@ def _unused() -> None:  # keep static checkers quiet about the re-exported names
 CONTEXT_PROFILE_FILE = Path(__file__).resolve().parent.parent / "plugins" / "context-status.ts"
 
 
+# @beacon[
+#   id=oc-common@context_profiles,
+#   slice_labels=opc-basic,opc-proxy-plugins,
+#   kind=ast,
+#   comment=Regex-scrapes the JSON CONTEXT_PROFILE_DATA block between context-profiles markers in plugins/context-status.ts for Python callers.,
+# ]
 def context_profiles() -> list[dict]:
     """The per-model context profiles, read from the ONE table: the JSON block between the
     `// <context-profiles>` markers in plugins/context-status.ts (the context_status tool's own source)."""
@@ -1189,7 +1195,7 @@ def catalog_window(provider_id: str | None, model_id: str | None) -> int:
 
 # @beacon[
 #   id=opc@context_role,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Classify context roles from native identity and registered work or seat traits; workers and legacy non-Conductor forks win over an inherited Conductor agent while the context-profile mapping stays unchanged.,
 # ]
@@ -1210,7 +1216,7 @@ def context_role(session: dict) -> str:
 
 # @beacon[
 #   id=opc@profile_target,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Reads the selected role target from the shared profile; Conductors default to max of seventy percent and handoff while primary and worker targets retain their own fields.,
 # ]

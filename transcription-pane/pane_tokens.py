@@ -1358,7 +1358,7 @@ def _burn_now(conn, lib, cache, tables, pills, sources, hi, asof):
 
 # @beacon[
 #   id=opc-pane@_burn,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-usage-store,opc-provider-billing,
 #   kind=ast,
 #   comment=The subscription-burn layer of one Tokens view (the answer's burn, asked with burn true): one pill per thing that can be burned through, each account its own and a model-scoped window (Fable's weekly) a pill of its own, with the meter's own movement placed in time by the ledger's calls. Reads the meter readings stored in quota_readings from a day before the view's grid up to min(the window's end, asOf) and one pass over the calls (value per start step by provider, billing account and model), then spreads each window's movement between two differing readings over that subscription's calls by value (_burn_spread; periods by usage_db_quota._segments; a gap with no call of ours is outside the ledger; calls since the newest movement are provisional, capped at one meter step, or pending without a rate). Cells are 15 min up to 8 days, 1 h up to 45, 6 h beyond, on New York's grid, listed per reset period with what was used at its start and its recorded reset time, so the page judges any granularity without asking again (tokens-core.js burnJudge). A cash balance is cells of dollars, a family with calls and no reading a pill with noMeter and list-price dollars only; a provider with one subscription gives it all its calls, a login (an enrolled account) only those carrying its label, and calls no login's label holds are listed unmatched, never given to a pill. Every pill also carries now, its subscription's meter at the ledger's edge (burn.edge) whatever window the view shows, for the line under the pill (_burn_now: its windows or cash balance as read in the day before the edge, else since, when a meter of it was last read; a view that ends at the edge has it in its own newest readings, an earlier view takes it from the pills of a view ending at the edge, or looks its own windows' newest readings up to the edge). Never a reading after asOf or the edge, never a write. Kept in Cache.burns while the build stands.,
 # ]
@@ -1520,7 +1520,7 @@ def _outside(entry):
 
 # @beacon[
 #   id=opc-pane@_gauges,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-usage-store,
 #   kind=ast,
 #   comment=The Running list's gauges (the answer asked with gauges true: a window and a bucket, nothing else): one single-pass grouped SQL read over totals_source by bucket, session and model computes both the program-by-role fold and the per-model split together, so every figure matches the Tokens view for the same window while halving query work. Gives roles, recent programs (within GAUGE_PROGRAM_DAYS), outside sessions (within GAUGE_SESSION_DAYS), models, the registered held roles' standing lanes (usage_db_sources.standing_roles), known recent keys without window traffic, total and frontier without reading titles, rates or lifetime totals. Reads only; kept by build like any answer.,
 # ]
@@ -1680,7 +1680,7 @@ def _rates_for(conn, lib, cache, t, families):
 
 # @beacon[
 #   id=opc-pane@tokens_compute,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-usage-store,
 #   kind=ast,
 #   comment=One read-only Tokens answer through the shared daily-plus-detail totals seam. Reuses supplied frontier/retention, fuses unfiltered window base+fold into one pass, caches point_rates per window end across family subsets, targets Directory.life to window programs, and resolves titles without meta.overview. Lifetime totals stay exact without adding any store or writer.,
 # ]
@@ -2024,7 +2024,7 @@ class _Job:
 
 # @beacon[
 #   id=opc-pane@PaneTokens,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-usage-store,
 #   kind=ast,
 #   comment=One worker owns read-only Tokens answers, coalesces identical in-flight requests, and checks SQLite PRAGMA data_version on an unlocked mode=ro connection so cache hits skip full ledger scans. A kept answer is served on the request thread while that connection's data_version says no other writer committed since it was read (the check never blocks behind the worker); a POST never waits past its deadline behind a queued fold. Cache identity includes the completed build and per-session fold marks; frontier and retention are computed once per miss and passed into compute. Burn and gauges stay in the request key; no poller, store, writer or provider read is added.,
 # ]

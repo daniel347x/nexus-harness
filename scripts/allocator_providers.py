@@ -1,10 +1,17 @@
-"""Provider policy as data: one versioned file, ``config/allocator-providers.json`` (``allocator-providers/1``).
+"""Provider policy as data: one versioned file, ``config/allocator-providers.json`` (``allocator-providers/2``).
 
 The payload proxy, seat allocator, usage readers and usage database read every provider-policy value from this one
 file — maker families, display names, model variants and twins, Claude subscription plan tokens, company-facing rules,
 standing seat caps, peak-billing clocks, allocator defaults, usage conversions and the unified provider refusal table
 (codes first, headers first, provider words only where a provider gives no code). None of those values is a constant in
 a script: change policy by changing the file, and every reader follows on its next run.
+
+Version 2 adds the provider and billing catalog beside that policy: ``subscription_families`` (one row per billing
+family: display names, its primary window, peak bump, DeepSeek pool and rate meter), ``providers`` (one row per built-in
+meter: the OpenCode call provider it reads, its subscription family, account mode, billing identity, default account,
+transport route, source label, allowed provider data, switch reason, credential kind, settings keys and static
+capabilities) and ``account_display_order``. A route's own facts moved to ``config/transport_routes.json``, so
+``refusals.route_providers`` is retired and this module delegates it to :mod:`transport_routes`.
 
 This module uses only the Python standard library so both ``proxy/oc_payload_proxy.py`` and ``scripts/`` import it
 directly without extra dependencies.
@@ -13,22 +20,27 @@ from __future__ import annotations
 
 from datetime import datetime
 from functools import lru_cache
+import copy
 import hashlib
 import json
 from pathlib import Path
 import re
 import time
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DATA_PATH = Path(__file__).resolve().parent.parent / "config" / "allocator-providers.json"
 AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents" / "agent"
-SCHEMA = "allocator-providers/1"
+SCHEMA = "allocator-providers/2"
 _METADATA = ("basis", "source")   # a conversion row's keys that are not conversions
 _REQUIRED = (
     "schema", "seat_caps", "rules", "families", "family_display", "model_variants",
     "model_twins", "claude_subscription", "peak_clocks", "go_peak_models",
     "defaults", "conversions", "refusals",
 )
+_REQUIRED_V2 = ("subscription_families", "providers", "account_display_order")
+_ACCOUNT_MODES = ("multi_login", "single_account", "single_or_cred", "credential_key", "ledger_estimate")
+_PRIMARY_WINDOWS = (None, "weekly", "monthly", "5h")
 
 _CODE_QUOTED_RE = re.compile(r'"code"\s*:\s*"([^"]+)"')
 _CODE_NUMBER_RE = re.compile(r'"code"\s*:\s*"?(\d+)')
@@ -77,6 +89,9 @@ def _validate(data, source: Path) -> None:
     if not isinstance(data, dict):
         fail("data", "must be an object")
     for key in _REQUIRED:
+        if key not in data:
+            fail(key, "missing")
+    for key in _REQUIRED_V2:
         if key not in data:
             fail(key, "missing")
     if data["schema"] != SCHEMA:
@@ -132,6 +147,8 @@ def _validate(data, source: Path) -> None:
     rules = data["rules"]
     if not isinstance(rules, dict) or not rules:
         fail("rules", "must be an object of rule name to the families it refuses")
+    if "cash_routes" in rules:
+        fail("rules.cash_routes", "is not part of this file: cash routes live in oc_allocator_compile")
     for name, members in rules.items():
         if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
             fail(f"rules.{name}", "must be a list of family names")
@@ -199,7 +216,9 @@ def _validate(data, source: Path) -> None:
     refusals = data["refusals"]
     if not isinstance(refusals, dict):
         fail("refusals", "must be an object")
-    for key in ("route_providers", "coarse_kinds", "providers"):
+    if "route_providers" in refusals:
+        fail("refusals.route_providers", "is retired: route names and provider ids live in config/transport_routes.json")
+    for key in ("coarse_kinds", "providers"):
         if not isinstance(refusals.get(key), dict) or not refusals[key]:
             fail(f"refusals.{key}", "must be a non-empty object")
     if (not isinstance(refusals.get("refusal_statuses"), list)
@@ -234,12 +253,114 @@ def _validate(data, source: Path) -> None:
             except re.error as exc:
                 fail(f"{where}.retry_hints[{idx}].pattern", f"invalid regex ({exc})")
 
+    _validate_subscription_families(data["subscription_families"], fail)
+    _validate_account_display_order(data["account_display_order"], fail)
+    _validate_providers(data["providers"], data["subscription_families"], fail)
+
+
+def _validate_subscription_families(families, fail) -> None:
+    """One billing family per subscription plan, with the window and pool facts every reader asks it for."""
+    if not isinstance(families, dict) or not families:
+        fail("subscription_families", "must be a non-empty object of family to its row")
+    orders: set[int] = set()
+    for name, row in families.items():
+        where = f"subscription_families.{name}"
+        if not isinstance(name, str) or not name:
+            fail(where, "must be a non-empty family name")
+        if not isinstance(row, dict):
+            fail(where, "must be an object")
+        for key in ("display_name", "short_name"):
+            if not isinstance(row.get(key), str) or not row[key]:
+                fail(f"{where}.{key}", "must be a non-empty display string")
+        order = row.get("display_order")
+        if type(order) is not int:
+            fail(f"{where}.display_order", "must be a whole number")
+        if order in orders:
+            fail(f"{where}.display_order", f"{order} appears twice")
+        orders.add(order)
+        if row.get("primary_window") not in _PRIMARY_WINDOWS:
+            fail(f"{where}.primary_window", "must be null, 'weekly', 'monthly' or '5h'")
+        for key in ("peak_band_bump", "deepseek_pool"):
+            if not isinstance(row.get(key), bool):
+                fail(f"{where}.{key}", "must be true or false")
+        aliases = row.get("aliases")
+        if not isinstance(aliases, list) or not all(isinstance(a, str) and a for a in aliases):
+            fail(f"{where}.aliases", "must be a list of alternative names")
+        meter = row.get("rate_meter")
+        if meter is not None:
+            if not isinstance(meter, dict):
+                fail(f"{where}.rate_meter", "must be null or a {meter_provider, window} object")
+            for key in ("meter_provider", "window"):
+                if not isinstance(meter.get(key), str) or not meter[key]:
+                    fail(f"{where}.rate_meter.{key}", "must be a non-empty string")
+
+
+def _validate_account_display_order(order, fail) -> None:
+    """The order account labels are shown in, oldest evidence first."""
+    if not isinstance(order, list) or not order or not all(isinstance(name, str) and name for name in order):
+        fail("account_display_order", "must be a non-empty list of account label names")
+
+
+def _validate_providers(providers, families, fail) -> None:
+    """One row per built-in meter: the provider it reads, its family, account mode and static capabilities."""
+    if not isinstance(providers, dict) or not providers:
+        fail("providers", "must be a non-empty object of meter id to its row")
+    capabilities_keys = ("quota_kind", "read_usage", "renew", "switch_modes", "running_account_semantics",
+                         "switch_spends_quota", "at_limit", "concurrency_limit", "model_families",
+                         "billing_identity")
+    for meter_id, row in providers.items():
+        where = f"providers.{meter_id}"
+        if not isinstance(row, dict):
+            fail(where, "must be an object")
+        call_provider = row.get("call_provider")
+        if call_provider is not None and (not isinstance(call_provider, str) or not call_provider):
+            fail(f"{where}.call_provider", "must be the OpenCode provider id it reads, or null")
+        family = row.get("subscription_family")
+        if family is not None and (not isinstance(family, str) or family not in families):
+            fail(f"{where}.subscription_family", "must be null or a family in subscription_families")
+        if row.get("account_mode") not in _ACCOUNT_MODES:
+            fail(f"{where}.account_mode", f"must be one of {', '.join(_ACCOUNT_MODES)}")
+        if not isinstance(row.get("billing_identity"), bool):
+            fail(f"{where}.billing_identity", "must be true or false")
+        for key in ("default_account", "transport_route", "switch_unsupported_reason", "refusal_default_account"):
+            if row.get(key) is not None and not isinstance(row[key], str):
+                fail(f"{where}.{key}", "must be a string or null")
+        if not isinstance(row.get("source_label"), str) or not row["source_label"]:
+            fail(f"{where}.source_label", "must name where the meter reads from")
+        allowed = row.get("allowed_provider_data")
+        if not isinstance(allowed, list) or not all(isinstance(a, str) and a for a in allowed):
+            fail(f"{where}.allowed_provider_data", "must be a list of provider-data keys")
+        if not isinstance(row.get("credential_kind"), str) or not row["credential_kind"]:
+            fail(f"{where}.credential_kind", "must name the credential kind")
+        keys = row.get("settings_keys")
+        if not isinstance(keys, list) or not all(isinstance(k, str) and k for k in keys):
+            fail(f"{where}.settings_keys", "must be a list of account settings keys")
+        caps = row.get("capabilities")
+        if not isinstance(caps, dict):
+            fail(f"{where}.capabilities", "must be an object")
+        for key in capabilities_keys:
+            if key not in caps:
+                fail(f"{where}.capabilities.{key}", "missing")
+        if not isinstance(caps["read_usage"], bool):
+            fail(f"{where}.capabilities.read_usage", "must be true or false")
+        if not isinstance(caps["billing_identity"], bool):
+            fail(f"{where}.capabilities.billing_identity", "must be true or false")
+        modes = caps["switch_modes"]
+        if not isinstance(modes, list) or not all(isinstance(m, str) and m for m in modes):
+            fail(f"{where}.capabilities.switch_modes", "must be a list of switch mode names")
+        fams = caps["model_families"]
+        if not isinstance(fams, list) or not all(isinstance(m, str) and m for m in fams):
+            fail(f"{where}.capabilities.model_families", "must be a list of model-family prefixes")
+        limit = caps["concurrency_limit"]
+        if limit is not None and (type(limit) is not int or limit < 1):
+            fail(f"{where}.capabilities.concurrency_limit", "must be a positive whole number or null")
+
 
 # @beacon[
 #   id=allocator-providers@load_provider_data,
-#   slice_labels=opc-allocator,opc-runtime-code,
+#   slice_labels=opc-allocator,opc-runtime-code,opc-provider-billing,
 #   kind=ast,
-#   comment=Reads and shape-checks the one provider-policy data file (currently startup-pinned config/allocator-providers.json, cached per process via lru_cache) with maker families display names model variants twins Claude subscription tokens rules seat caps peak clocks defaults conversions and the unified provider refusal table.,
+#   comment=Reads and shape-checks the one provider-policy data file (config/allocator-providers.json, cached per process via lru_cache): maker families, display names, model variants and twins, Claude subscription tokens, rules, seat caps, peak clocks, defaults, conversions, the unified provider refusal table, and the v2 subscription_families, providers and account_display_order catalog behind every billing, account and route reader.,
 # ]
 @lru_cache(maxsize=8)
 def load_provider_data(path: str | Path | None = None) -> dict:
@@ -268,25 +389,239 @@ def conversion(maker: str, name: str) -> dict | None:
     return {"value": row[name], "basis": row["basis"], "source": row["source"]}
 
 
+# ---------------------------------------------------------------------------- subscription & billing catalog
+
+def _provider_row(meter_or_call_id, data: dict) -> tuple[str | None, dict | None]:
+    """(meter id, provider row) for a built-in meter id or the OpenCode call provider it reads."""
+    providers = data["providers"]
+    row = providers.get(meter_or_call_id)
+    if isinstance(row, dict):
+        return meter_or_call_id, row
+    for meter_id, candidate in providers.items():
+        if isinstance(candidate, dict) and candidate.get("call_provider") == meter_or_call_id:
+            return meter_id, candidate
+    return None, None
+
+
+def subscription_providers(*, path: str | Path | None = None) -> tuple[str, ...]:
+    """The built-in meter ids, in catalog order."""
+    return tuple(load_provider_data(path)["providers"])
+
+
+def provider_spec(meter_or_call_id: str, *, path: str | Path | None = None) -> dict[str, Any]:
+    """One provider row, looked up by meter id or by the OpenCode call provider it reads; KeyError when unknown."""
+    _, row = _provider_row(meter_or_call_id, load_provider_data(path))
+    if row is None:
+        raise KeyError(meter_or_call_id)
+    return copy.deepcopy(row)
+
+
+def billed_providers(*, path: str | Path | None = None) -> tuple[str, ...]:
+    """The OpenCode call providers whose credential is a billing identity, in catalog order."""
+    return tuple(row["call_provider"] for row in load_provider_data(path)["providers"].values()
+                 if row["billing_identity"] and row.get("call_provider"))
+
+
+def single_account_map(*, include_refusal_defaults: bool = False,
+                       path: str | Path | None = None) -> dict[str, str]:
+    """{call provider: the account label it always bills to}, plus the refusal defaults when asked."""
+    result: dict[str, str] = {}
+    for row in load_provider_data(path)["providers"].values():
+        call_provider = row.get("call_provider")
+        if not call_provider:
+            continue
+        if row["account_mode"] == "single_account" and row.get("default_account"):
+            result[call_provider] = row["default_account"]
+        if include_refusal_defaults and row.get("refusal_default_account"):
+            result[call_provider] = row["refusal_default_account"]
+    return result
+
+
+def meter_families(*, path: str | Path | None = None) -> dict[str, str]:
+    """{meter id: its subscription family} for every meter that bills against a plan."""
+    return {meter_id: row["subscription_family"]
+            for meter_id, row in load_provider_data(path)["providers"].items() if row["subscription_family"]}
+
+
+def call_families(*, include_native: bool = True, path: str | Path | None = None) -> dict[str, str]:
+    """{OpenCode call provider: its subscription family}; optionally the native quick-worker backends too."""
+    result = {row["call_provider"]: row["subscription_family"]
+              for row in load_provider_data(path)["providers"].values()
+              if row.get("call_provider") and row["subscription_family"]}
+    if include_native:
+        try:
+            import oc_backend
+            native = oc_backend.native_quick_workers()
+        except Exception:  # noqa: BLE001 - the native aliases are additive evidence, never a hard dependency
+            native = {}
+        for row in (native or {}).values():
+            if isinstance(row, dict) and row.get("backend") and row.get("family"):
+                result[row["backend"]] = row["family"]
+    return result
+
+
+def primary_windows(*, path: str | Path | None = None) -> dict[str, str]:
+    """{subscription family: its primary quota window} for the families that have one."""
+    return {family: row["primary_window"]
+            for family, row in load_provider_data(path)["subscription_families"].items()
+            if row["primary_window"] is not None}
+
+
+def peak_families(*, path: str | Path | None = None) -> frozenset[str]:
+    """The families whose peak clocks raise the multiplier."""
+    return frozenset(family for family, row in load_provider_data(path)["subscription_families"].items()
+                     if row["peak_band_bump"])
+
+
+def deepseek_pools(*, path: str | Path | None = None) -> frozenset[str]:
+    """The families that draw on the shared DeepSeek capacity pools."""
+    return frozenset(family for family, row in load_provider_data(path)["subscription_families"].items()
+                     if row["deepseek_pool"])
+
+
+def family_aliases(*, path: str | Path | None = None) -> dict[str, str]:
+    """{written alternative name: its subscription family}."""
+    return {alias: family for family, row in load_provider_data(path)["subscription_families"].items()
+            for alias in row["aliases"]}
+
+
+def subscription_family_display(*, path: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    """The subscription-family rows in the order they are shown."""
+    families = load_provider_data(path)["subscription_families"]
+    return {family: copy.deepcopy(families[family])
+            for family in sorted(families, key=lambda name: families[name]["display_order"])}
+
+
+def account_display_order(*, path: str | Path | None = None) -> tuple[str, ...]:
+    """The order account labels are shown in."""
+    return tuple(load_provider_data(path)["account_display_order"])
+
+
+def rate_meters(*, path: str | Path | None = None) -> dict[str, tuple[str, str]]:
+    """{call provider: (the provider its rate meter reads, that meter's window)}."""
+    data = load_provider_data(path)
+    families = data["subscription_families"]
+    result: dict[str, tuple[str, str]] = {}
+    for row in data["providers"].values():
+        call_provider = row.get("call_provider")
+        if not call_provider or not row["subscription_family"]:
+            continue
+        meter = (families[row["subscription_family"]] or {}).get("rate_meter")
+        if isinstance(meter, dict):
+            result[call_provider] = (meter["meter_provider"], meter["window"])
+    return result
+
+
+# @beacon[
+#   id=allocator-providers@normalize_billing_account,
+#   slice_labels=opc-allocator,opc-provider-billing,opc-usage-store,
+#   kind=ast,
+#   comment=The one billing-account normaliser: resolves the provider by meter id or OpenCode call provider, strips a redundant own-prefix from the label, defaults a single-account plan to the account it always bills to, and classifies the result (env_key, credential_key, multi_login, single_account, unattributed, legacy_raw) from config/allocator-providers.json rather than a caller's guess.,
+# ]
+def normalize_billing_account(provider: str | None, raw_account: str | None, *,
+                              path: str | Path | None = None) -> tuple[str | None, str | None, str]:
+    """(billing provider, account label, how the label was decided) for one call's provider and raw account."""
+    data = load_provider_data(path)
+    meter_id, spec = _provider_row(provider, data) if isinstance(provider, str) and provider else (None, None)
+    billing_provider = spec["call_provider"] if spec is not None else provider
+    raw = raw_account.strip() if isinstance(raw_account, str) and raw_account.strip() else None
+
+    label = raw
+    if label is not None and spec is not None:
+        for prefix in (meter_id, spec.get("call_provider")):
+            if isinstance(prefix, str) and prefix and label.startswith(prefix + ":"):
+                label = label[len(prefix) + 1:]
+                break
+
+    if label is None:
+        if spec is not None and spec["account_mode"] == "single_account" and spec.get("default_account"):
+            return billing_provider, spec["default_account"], "single_account"
+        return billing_provider, None, "unattributed"
+    return billing_provider, label, _billing_account_kind(label, spec)
+
+
+def _billing_account_kind(label: str, spec: dict | None) -> str:
+    if label.startswith("env:") or label == "env":
+        return "env_key"
+    if label.startswith("cred_"):
+        return "credential_key"
+    if spec is not None:
+        mode = spec["account_mode"]
+        if mode == "multi_login":
+            return "multi_login"
+        if mode == "single_account":
+            return "single_account"
+        if mode == "credential_key":
+            return "credential_key"
+        if mode == "single_or_cred":
+            return "credential_key" if spec["billing_identity"] else "single_account"
+    return "legacy_raw"
+
+
+# @beacon[
+#   id=allocator-providers@parse_account_filter,
+#   slice_labels=opc-allocator,opc-provider-billing,opc-usage-store,
+#   kind=ast,
+#   comment=Turns a user's account filter into billing-provider/billing-account-label pairs from config/allocator-providers.json: "provider:label" resolves the provider by meter id or call provider and keeps the label, an unknown prefix is passed through rather than dropped, and a bare label filters on the label alone.,
+# ]
+def parse_account_filter(spec: str | None, *, path: str | Path | None = None) -> list[tuple[str, str]]:
+    """One account filter ("go:main", "xai:work", "main") as (field, value) pairs for a usage query."""
+    if not isinstance(spec, str) or not spec.strip():
+        return []
+    text = spec.strip()
+    if ":" not in text:
+        return [("billing_account_label", text)]
+    prefix, label = text.split(":", 1)
+    _, row = _provider_row(prefix, load_provider_data(path))
+    if row is not None and row.get("call_provider"):
+        return [("billing_provider", row["call_provider"]), ("billing_account_label", label)]
+    return [("billing_provider", prefix), ("billing_account_label", label)]
+
+
+# @beacon[
+#   id=allocator-providers@descriptor_dict,
+#   slice_labels=opc-allocator,opc-provider-billing,opc-pane,
+#   kind=ast,
+#   comment=Exports the v2 provider catalog as plain JSON (schema, subscription_families, providers, account_display_order) so one reader can publish it whole without reaching into the file.,
+# ]
+def descriptor_dict(*, path: str | Path | None = None) -> dict[str, Any]:
+    """The provider and billing catalog as a JSON-serialisable description."""
+    data = load_provider_data(path)
+    return {
+        "schema": data["schema"],
+        "subscription_families": copy.deepcopy(data["subscription_families"]),
+        "providers": copy.deepcopy(data["providers"]),
+        "account_display_order": list(data["account_display_order"]),
+    }
+
+
 # ---------------------------------------------------------------------------- unified provider refusal table
 
+# @beacon[
+#   id=allocator-providers@route_providers,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,
+#   kind=ast,
+#   comment=Reads the proxy route table from config/transport_routes.json (never a copy in this file) mapping route names to stored provider ids.,
+# ]
 def route_providers() -> dict[str, str]:
     """Proxy route name → stored provider id."""
-    return dict(load_provider_data()["refusals"]["route_providers"])
+    from transport_routes import route_providers as _routes
+
+    return _routes()
 
 
 def route_provider(name: str | None) -> str | None:
     """Map a proxy route name to its canonical stored provider id (pass-through when already canonical)."""
     if name is None:
         return None
-    return load_provider_data()["refusals"]["route_providers"].get(name, name)
+    return route_providers().get(name, name)
 
 
 def provider_route(provider: str | None) -> str | None:
     """Map a canonical stored provider id to its proxy route name, or None."""
     if provider is None:
         return None
-    for route_name, stored in load_provider_data()["refusals"]["route_providers"].items():
+    for route_name, stored in route_providers().items():
         if stored == provider:
             return route_name
     return None
@@ -296,7 +631,7 @@ def _refusal_spec(provider: str | None) -> tuple[str | None, dict | None]:
     if not provider:
         return None, None
     refusals = load_provider_data()["refusals"]
-    canonical = refusals["route_providers"].get(provider, provider)
+    canonical = route_providers().get(provider, provider)
     providers = refusals["providers"]
     if canonical in providers:
         return canonical, providers[canonical]
@@ -396,7 +731,7 @@ def _raw_body_code(text: str) -> str | None:
 
 # @beacon[
 #   id=allocator-providers@extract_provider_code,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,
 #   kind=ast,
 #   comment=Single provider refusal code extractor shared by the payload proxy and usage ledger: reads parsed JSON error.code/error.type first, then provider bracket labels and truncated-peek regex fallbacks, falling back to table markers only where the provider supplies no code.,
 # ]
@@ -477,7 +812,7 @@ def extract_provider_code(
 
 # @beacon[
 #   id=allocator-providers@proxy_refusal_kind,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Single proxy refusal classifier backed by config/allocator-providers.json: decides retry-briefly versus pass-through using the provider's typed code first and table words only where a provider gives no decisive code; never decides success.,
 # ]
@@ -594,7 +929,7 @@ def body_retry_after_seconds(text: str, *, route: str | None = None, now: float 
 
 # @beacon[
 #   id=allocator-providers@classify_refusal,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,opc-usage-store,
 #   kind=ast,
 #   comment=Single refusal-log classifier backed by config/allocator-providers.json: provider code first, then table text where no decisive code exists, then proxy coarse kind, then HTTP status; unknown values stay other.,
 # ]
@@ -686,7 +1021,7 @@ def refusal_rules_fingerprint() -> str:
 
 # @beacon[
 #   id=allocator-providers@is_refusal_error,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,
 #   kind=ast,
 #   comment=Single refusal-event filter backed by config/allocator-providers.json: excludes aborts/transport/invalid-output, admits refusal HTTP statuses and known typed provider refusal codes (including statusless WebSocket codes such as xAI spending-limit), and checks table text markers only when a status exists.,
 # ]
@@ -717,7 +1052,7 @@ def is_refusal_error(error_type, status, body, *, provider: str | None = None) -
 
 # @beacon[
 #   id=allocator-providers@error_code_of,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,
 #   kind=ast,
 #   comment=Reads a call's stored error_code from typed OpenCode error fields and the shared provider code extractor instead of regex-searching serialized error JSON.,
 # ]
@@ -810,7 +1145,7 @@ def model_family_known(model: str | None) -> str | None:
 
 # @beacon[
 #   id=allocator-providers@model_family,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,
 #   kind=ast,
 #   comment=Single model-family reader backed by config/allocator-providers.json: maps any model ref or id to its maker family (or None via model_family_known when not in the table).,
 # ]
@@ -955,7 +1290,7 @@ def _window_slug(text: str) -> str:
 
 # @beacon[
 #   id=allocator-providers@normalize_window_identity,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,opc-usage-store,
 #   kind=ast,
 #   comment=Single quota-window normaliser shared by oc_subscriptions, usage_db_quota, allocator_windows and oc_posture: derives canonical window id, kind, seconds, scope and model from structured fields (kind, seconds, scope, model, id) first, falling back to legacy labels only for old cached snapshots.,
 # ]
@@ -1145,7 +1480,7 @@ def window_conversion_spec(provider: str, raw: dict, data: dict | None = None) -
 
 # @beacon[
 #   id=allocator-providers@claude_subscription_tier,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-provider-billing,
 #   kind=ast,
 #   comment=Single Claude CLI subscriptionType and API-key-auth reader backed by config/allocator-providers.json: reads the CLI's own short plan token (max/ultra, stripping optional 'claude ' prefix or '_<tier>' suffix) and typed apiKey/apiKeySource/authMethod fields without substring matching.,
 # ]
