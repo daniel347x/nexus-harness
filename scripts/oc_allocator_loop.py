@@ -3029,7 +3029,7 @@ def _directive_memory(seats):
 #   id=oc-allocator-loop@load_loop_state,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Rebuild the loop's control fields and each program's working memory from one Room read of engine.sqlite3 alone: the global look row (mode, freeze, acting-on, last look, login stands, the ChatGPT edge anchor and the spend cursor) plus every queue row's state, serving lines, hold pin, stand clock, ledger, exposure and its effective directive's seat rungs; a missing store is a first look, never a sidecar.,
+#   comment=Rebuild the loop's control fields and each program's working memory from one Room read of engine.sqlite3 alone: the global look row (mode, freeze, acting-on, last look, login stands, the ChatGPT edge anchor and the spend cursor) plus every queue row's state, serving lines, hold pin, stand clock, last steer and line change, whether line credit was initialized, ledger, exposure and its effective directive's seat rungs; a missing store is a first look, never a sidecar.,
 # ]
 def _load_loop_state(store=None):
     """The loop's own state, read from engine.sqlite3 through Room; absent storage is a first look."""
@@ -3076,6 +3076,7 @@ def _load_loop_state(store=None):
             "seats": seats, "role_seats": role_seats, "audit_level": row.get("audit_level"),
             "since": row.get("stand_since") or 0, "last_steer_at": row.get("last_steer_at") or 0,
             "line_change_at": row.get("line_change_at") or 0,
+            "line_credit_initialized": bool(row.get("line_credit_initialized")),
             "start_attempted": bool(row.get("start_attempted")),
             "started_root": row.get("started_root"),
             "pinned_until": row.get("pinned_until"),
@@ -5321,10 +5322,13 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     seat on the account; historical balances and every rule input stay unchanged.
     This look's closures reach alloc_look_state through the Allocator before any
     action, and each delivered allocation change commits its directive, policy
-    and Mail row in one transaction; a refused write refuses the look, so a
-    mirror is never ahead of the store. ``allocator`` is a test seam only.
+    and Mail row in one transaction with its own ActuationRecord (line and seat
+    change, credit at change, why and loop mode); the checkpoint carries EVERY
+    program's dwell and credit ledger, not only the demand-resolved ones; a
+    refused write refuses the look, so a mirror is never ahead of the store.
+    ``allocator`` is a test seam only.
     """
-    from engine.alloc import UNSET as _UNSET
+    from engine.alloc import ActuationRecord, UNSET as _UNSET
     state, programs, prices = {**initial_state(), **copy.deepcopy(state)}, copy.deepcopy(programs), copy.deepcopy(prices)
     timings = {"basis": "Wall seconds; nested and concurrent intervals overlap, with no per-thread CPU claim.",
                "readers": copy.deepcopy(getattr(prices, "timings", {})), "build_problem": {},
@@ -5532,10 +5536,19 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                       "attempted": can_act(state, p)}
             if action["attempted"]:
                 directive, seats = _directive_from_change(change, look_id)
+                steer_slot = next_slot()
+                actuation = ActuationRecord(
+                    actuation_id=ident, look_id=look_id, slot=steer_slot, kind="steer",
+                    subject=change["program"], mode="live",
+                    line_changed=1 if saved.get("lines") != row["lines"] else 0,
+                    seat_changed=1 if _action_seat_change(after, saved) else 0,
+                    credit_at_change=copy.deepcopy(action["credit_at_change"]),
+                    line_credit_at_change=copy.deepcopy(action["line_credit_at_change"]),
+                    detail={"why": row["why"], "loop_mode": state["mode"]}, at=now)
                 policy, _directive, _actuation, msg = write.commit_directive_and_notify(
                     program=change["program"], directive=directive, seats=seats,
-                    directive_id=ident, actuation_id=ident,
-                    look_id=look_id, slot=next_slot(), message_body=row["steer"],
+                    directive_id=ident, actuation_id=ident, actuation=actuation,
+                    look_id=look_id, slot=steer_slot, message_body=row["steer"],
                     message_key=f"alloc:look:{ident}", source="allocator_loop",
                     updated_by="allocator_loop", now=now, **_policy_fields(write, change["program"], change),
                     expected_policy_version=_witness(snapshot, p, "policy_version"),
@@ -5633,18 +5646,21 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
     final_rows = {row["key"]: row for row in allocation["programs"]}
     ledgers = {}
     for p in problem["programs"]:
-        if "demand" not in p:
-            continue
         saved = state["programs"][p["key"]]
-        row = final_rows[p["key"]]
-        live = program_has_live_session(p["key"], compiled_roots.get(p["key"]), saved, running)
-        lines = row["lines"] if row["state"] in {"running", "starting"} and live else 0
-        timeline = saved.setdefault("demand_exposure", [])
-        timeline.append([now, lines])
-        saved["demand_exposure"] = [entry for entry in timeline if entry[0] >= now - 14 * 86400]
-        ledgers[p["key"]] = {"demand_exposure": copy.deepcopy(saved["demand_exposure"])}
+        entry = {"stand_since": saved.get("since"), "last_steer_at": saved.get("last_steer_at"),
+                 "line_change_at": saved.get("line_change_at"),
+                 "line_credit_initialized": 1 if saved.get("line_credit_initialized") else 0}
+        if "demand" in p:
+            row = final_rows[p["key"]]
+            live = program_has_live_session(p["key"], compiled_roots.get(p["key"]), saved, running)
+            lines = row["lines"] if row["state"] in {"running", "starting"} and live else 0
+            timeline = saved.setdefault("demand_exposure", [])
+            timeline.append([now, lines])
+            saved["demand_exposure"] = [entry for entry in timeline if entry[0] >= now - 14 * 86400]
+            entry["demand_exposure"] = copy.deepcopy(saved["demand_exposure"])
         if saved.get("window_ledger"):
-            ledgers[p["key"]]["window_ledger"] = copy.deepcopy(saved["window_ledger"])
+            entry["window_ledger"] = copy.deepcopy(saved["window_ledger"])
+        ledgers[p["key"]] = entry
     # Step G: typed notices the cockpit reads without reparsing prose.
     notices = _notice_records(allocation, record.get("manager_recommendations") or {},
                               record.get("manager_notice_margins") or {}, look_id, now)

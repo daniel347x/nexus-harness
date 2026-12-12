@@ -838,7 +838,7 @@ class Room:
     #   id=engine-room@allocator_ladders,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read ladders from one read-only WAL snapshot: raw scoped ladders with their ordered rungs, or the resolved caller-scoped view per §6.2 #4 — overlay_scope None composes program over global only and never applies boom, a crunch overlay replaces only preferred/acceptable/last_resort while preserving company_facing, roles, no_chinese and cash routes, and effective cash excludes cash_route_ok rungs only while the global dollar budget is closed.,
+    #   comment=Read ladders from one read-only WAL snapshot: raw scoped ladders with their ordered rungs, or the resolved caller-scoped view per §6.2 #4 — overlay_scope None composes program over global only and never applies boom, a non-resolved read filters to exactly the named program and/or crunch overlay, banned rungs are never returned, a crunch overlay replaces only preferred/acceptable/last_resort while preserving company_facing, roles, no_chinese and cash routes, a program override with no roles keeps the inherited global roles, and effective cash excludes cash_route_ok rungs only while the global dollar budget is closed.,
     # ]
     def allocator_ladders(self, *, program: str | None = None, overlay_scope: str | None = None,
                          resolved: bool = False) -> dict:
@@ -853,8 +853,10 @@ class Room:
                 "SELECT * FROM alloc_ladder_rungs ORDER BY ladder_id, tier, ordinal")]
             budget_rows = self.store.read("SELECT openrouter_dollars_a_day FROM alloc_look_state WHERE scope='*'")
         if not resolved:
-            selected = [row for row in ladders if prog is None or (
-                row["scope_kind"] == "program" and row["scope_key"] == prog)]
+            selected = [row for row in ladders
+                        if (prog is None or (row["scope_kind"] == "program" and row["scope_key"] == prog))
+                        and (overlay_scope is None or (row["scope_kind"] == "crunch_overlay"
+                                                       and row["scope_key"] == overlay_scope))]
             ids = {row["ladder_id"] for row in selected}
             items = [{**row, "rungs": [rung for rung in rungs if rung["ladder_id"] == row["ladder_id"]]}
                      for row in selected]
@@ -880,6 +882,8 @@ class Room:
                 for rung in rungs:
                     if rung["ladder_id"] != row["ladder_id"]:
                         continue
+                    if rung.get("banned"):
+                        continue
                     if rung["cash_route_ok"] and not cash_open:
                         continue
                     if rung["cash_route_ok"]:
@@ -889,8 +893,10 @@ class Room:
                     for tier in ("preferred", "acceptable", "last_resort"):
                         entry[tier] = found[tier]
                 else:
-                    entry.update({"roles": list(row.get("roles") or []),
-                                  "no_chinese": int(row["no_chinese"]), **found})
+                    row_roles = list(row.get("roles") or [])
+                    entry.update({"no_chinese": int(row["no_chinese"]), **found})
+                    if kind == "global" or row_roles:
+                        entry["roles"] = row_roles
         roles: dict[str, str] = {}
         for name, entry in views.items():
             for role in entry["roles"]:
@@ -960,6 +966,9 @@ class Room:
             "pinned_directive_id": row["pinned_directive_id"], "start_attempted": row["start_attempted"],
             "started_root": row["started_root"], "window_ledger": row.get("window_ledger", {}),
             "demand_exposure": row.get("demand_exposure", []),
+            "stand_since": row.get("stand_since"), "last_steer_at": row.get("last_steer_at"),
+            "line_change_at": row.get("line_change_at"),
+            "line_credit_initialized": row.get("line_credit_initialized"),
         } for row in queue}
         return self._answer(data={"look": look, "programs": programs}, coverage={"allocator": "ok"})
 
@@ -1022,7 +1031,7 @@ class Room:
     #   id=engine-room@allocator_report,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Build the typed allocator_report/1 cockpit envelope from exactly one read-only WAL snapshot: look state, every queue row, holds with blockers, program policies, spikes with programs and families, ladders with rungs, notices and artifacts, plus the generation map (look_version, ladders_revision, budget_revision, queue_versions, hold_versions, policy_versions). The snapshot is bound by its first read, so an interleaved commit yields one whole generation, never a mix.,
+    #   comment=Build the typed allocator_report/1 cockpit envelope from exactly one read-only WAL snapshot: look state, every queue row with only its active hold and that hold's blockers, program policies, spikes with programs and families, ladders with rungs, notices and artifacts, plus the generation map (look_version, ladders_revision, budget_revision, queue_versions, hold_versions, policy_versions). The snapshot is bound by its first read, so an interleaved commit yields one whole generation, never a mix.,
     # ]
     def allocator_report(self, *, look_id: str | None = None) -> dict:
         """One generation, one snapshot, one typed envelope."""
@@ -1030,6 +1039,12 @@ class Room:
         with self.store.read_snapshot():
             self._allocator_extended()
             look_rows = self.store.read("SELECT * FROM alloc_look_state WHERE scope='*'")
+            spike_programs: dict[str, list[str]] = {}
+            for row in self.store.read("SELECT spike_id, program FROM alloc_spike_programs"):
+                spike_programs.setdefault(row["spike_id"], []).append(row["program"])
+            spike_families: dict[str, list[str]] = {}
+            for row in self.store.read("SELECT spike_id, family FROM alloc_spike_families"):
+                spike_families.setdefault(row["spike_id"], []).append(row["family"])
             snapshot = {
                 "as_of": float(self.clock()),
                 "look": self._alloc_json(look_rows[0]) if look_rows else None,
@@ -1043,10 +1058,8 @@ class Room:
                     "SELECT * FROM alloc_program_policy ORDER BY program")],
                 "spikes": [self._alloc_json(r) for r in self.store.read(
                     "SELECT * FROM alloc_spikes ORDER BY starts_at, spike_id")],
-                "spike_programs": [dict(r) for r in self.store.read(
-                    "SELECT spike_id, program FROM alloc_spike_programs")],
-                "spike_families": [dict(r) for r in self.store.read(
-                    "SELECT spike_id, family FROM alloc_spike_families")],
+                "spike_programs": spike_programs,
+                "spike_families": spike_families,
                 "ladders": [self._alloc_json(r) for r in self.store.read(
                     "SELECT * FROM alloc_ladders ORDER BY ladder_id")],
                 "rungs": [dict(r) for r in self.store.read(
