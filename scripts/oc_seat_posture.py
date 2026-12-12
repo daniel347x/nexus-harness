@@ -468,7 +468,7 @@ def neon_gate_closed() -> str | None:
 
 # @beacon[
 #   id=oc-seat-posture@closed_families,
-#   slice_labels=opc-allocator,opc-session-lifecycle,
+#   slice_labels=opc-allocator,opc-session-lifecycle,opc-provider-billing,
 #   kind=ast,
 #   comment=Read the sole Room.allocator closure authority, retaining exact source labels, role seats and line policy. Unread coverage raises before admission; no Workflowy, state-file or last-known closure fallback remains.,
 # ]
@@ -518,7 +518,7 @@ def helper_rungs(ladders: dict, *, company_facing: bool = False, ladder_name: st
 
 # @beacon[
 #   id=oc-seat-posture@step_down,
-#   slice_labels=opc-allocator,
+#   slice_labels=opc-allocator,opc-provider-billing,
 #   kind=ast,
 #   comment=Choose on a named ladder (helpers by default): with bands a DeepSeek subscription request takes the coldest open subscription pool with ladder order breaking ties; wall and program-closed families are skipped. Otherwise walk the named ladder in refusal order, enforcing company-facing RULES['no_chinese'] exclusions (even without a company_facing sub-block), skipping OpenRouter cash unless named in cash_routes, and skipping Neon on standing/background ladders (background_seat_policy) or when forbid_neon is set (e.g. a background parent's helper) even from a cached ladder. Unknown bands never become walls; no usable rung returns None.,
 # ]

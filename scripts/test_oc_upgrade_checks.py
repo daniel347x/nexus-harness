@@ -52,7 +52,8 @@ UPGRADE = REPO / "scripts" / "oc_upgrade.sh"
 SHELL_FILES = ("core/src/shell.ts", "core/src/pty.ts", "core/src/tool/plugin/shell.ts")
 REAL_UPSTREAMS = [Path(f"/home/daniel347x/diagnostics/opencode-src/opencode-v{v}/packages")
                   for v in ("2.2.6", "2.2.7", "2.3.0", "2.3.2", "2.4.2", "2.4.5")]
-LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json", "plugins/mcp-fetch-timeout.ts")
+LOCAL_FILES = ("proxy/oc_payload_proxy.py", "config/opencode.json", "plugins/mcp-fetch-timeout.ts",
+               "config/transport_routes.json")
 
 sys.path.insert(0, str(REPO / "scripts"))
 import oc_upgrade_checks  # noqa: E402 — the direct shell_names()/digest unit checks beside the subprocess ones
@@ -692,6 +693,12 @@ def test_up11_local_route_mutation_fails(tmp_path):
         shutil.copy(REPO / rel, dest)
     proxy = repo / "proxy/oc_payload_proxy.py"
     proxy.write_text(proxy.read_text().replace('"openai": "https://api.openai.com"', '"openai": "https://api.openai.example"'))
+    routes_path = repo / "config/transport_routes.json"
+    routes = json.loads(routes_path.read_text(encoding="utf-8"))
+    for row in routes["routes"]:
+        if row.get("route_id") == "openai":
+            row["upstream_base"] = "https://api.openai.example"
+    routes_path.write_text(json.dumps(routes, indent=2) + "\n", encoding="utf-8")
     output = run_checker(FIXTURE, repo=repo).stdout
     assert row_marks(output)["UP-11"] == "❌", output
     assert "ROUTES openai" in output

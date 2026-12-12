@@ -127,7 +127,7 @@ def render_zai(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-zai@zai_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read the Z.AI Coding Plan quota/limit monitor with an active or credential_id-selected OpenCode raw key (no Bearer) and English locale; emit locked 5h/weekly credit windows, exact percentages and honest reset absence with identity-matched stale/rate-limited state.,
 # ]
@@ -137,7 +137,6 @@ def zai_usage(**kwargs: Any) -> dict:
 
 api.register_provider({
     "id": "zai",
-    "integration_id": "zai-coding-plan",
     "url": ZAI_USAGE_URL,
     "headers": lambda key: {"Authorization": key, "Accept": "application/json",
                             "Accept-Language": "en-US,en", "User-Agent": USER_AGENT},
@@ -145,9 +144,4 @@ api.register_provider({
     "render": render_zai,
     "source": "api/monitor/usage/quota/limit · OpenCode saved credential",
     "cache": "zai-usage",
-    "capabilities": {
-        "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
-        "concurrency_limit": None, "model_families": ["zai-coding-plan/"],
-    },
 })

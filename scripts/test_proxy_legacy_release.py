@@ -120,7 +120,11 @@ while not stop.is_set():
 
 REAL_WRAPPER = '''import os
 import implementation as p
-p.ROUTES["openai"] = os.environ["OC_PROXY_UPSTREAM"]
+_route = p.route
+def _routed(path):
+    _name, _origin, _up_path = _route(path)
+    return (_name, os.environ["OC_PROXY_UPSTREAM"], _up_path) if _name == "openai" else (_name, _origin, _up_path)
+p.route = _routed
 if os.environ.get("LEGACY_NO_FD_BROKER"):
     class LegacyBroker:
         def __init__(self, server):
@@ -353,8 +357,12 @@ class RealProxyRig(BaseRig):
         for name in ("stream_observation.py", "raw_argument_recorder.py"):
             (self.code / name).write_bytes(source_bytes(f"proxy/{name}"))
         (self.root / "scripts" / "allocator_providers.py").write_bytes(source_bytes("scripts/allocator_providers.py"))
+        (self.root / "scripts" / "transport_routes.py").write_bytes(source_bytes("scripts/transport_routes.py"))
         (self.root / "config").mkdir(exist_ok=True)
-        (self.root / "config" / "allocator-providers.json").write_bytes(source_bytes("config/allocator-providers.json"))
+        # The proxy reads its routes, its wire contract and the lifetime-class vocabulary from committed config.
+        for name in ("allocator-providers.json", "transport_routes.json", "proxy_wire_contract.json",
+                     "session_metadata.schema.json"):
+            (self.root / "config" / name).write_bytes(source_bytes(f"config/{name}"))
         (self.code / "implementation.py").write_bytes(source_bytes("proxy/oc_payload_proxy.py"))
         (self.code / "oc_payload_proxy.py").write_text(REAL_WRAPPER, encoding="utf-8")
 

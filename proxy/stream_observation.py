@@ -41,16 +41,56 @@ def _readable(sock: socket.socket, timeout_s: float) -> bool:
     return bool(poller.poll(timeout_s * 1000))
 
 
+CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "proxy_wire_contract.json"
+
+
+def _load_wire_contract(path: Path) -> dict:
+    """Read the commit-pinned wire contract; a missing or wrong file stops import loudly, never silently."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise SystemExit(f"[stream-observation] {path}: no proxy wire contract") from None
+    except ValueError as exc:
+        raise SystemExit(f"[stream-observation] {path}: not JSON ({exc})") from None
+    if not isinstance(data, dict) or data.get("schema") != "proxy-wire-contract/1":
+        got = data.get("schema") if isinstance(data, dict) else type(data).__name__
+        raise SystemExit(f"[stream-observation] {path}: schema must be 'proxy-wire-contract/1', not {got!r}")
+    return data
+
+
+def _compile_keep_headers(obs: dict) -> re.Pattern:
+    """The upstream response headers worth keeping, compiled from the wire contract's keep/drop lists.
+
+    A dropped header wins over a kept prefix: `x-codex-turn-state` is dropped while every other `x-codex-` survives,
+    so its prefix carries a negative lookahead for the remainder. Exact names are anchored whole."""
+    dropped = [str(name).lower() for name in obs.get("drop_response_headers") or ()]
+    alternatives = []
+    for prefix in (str(p).lower() for p in obs.get("keep_response_header_prefixes") or ()):
+        blocked = [name[len(prefix):] for name in dropped if name.startswith(prefix) and len(name) > len(prefix)]
+        alternatives.append(re.escape(prefix) + (f"(?!{'|'.join(re.escape(b) for b in blocked)})" if blocked else ""))
+    for exact in (str(name).lower() for name in obs.get("keep_response_headers_exact") or ()):
+        alternatives.append(re.escape(exact) + "$")
+    return re.compile(r"^(" + "|".join(alternatives) + ")", re.I)
+
+
+WIRE = _load_wire_contract(CONFIG_PATH)
+_OBS = WIRE["observe"]
+OBSERVE_SCHEMA_VERSION = str(_OBS["schema_version"])
+RESPONSES_ROUTE_ID = str(_OBS["route_id"])
+RESPONSES_PATH_PREFIX = str(_OBS["path_prefix"])
+NATIVE_STATE_FALLBACK = str(_OBS["native_state_fallback"])
+_OBSERVE_PREFIXES = tuple(str(p).lower() for p in WIRE["private_header_prefixes"])
+
 SCHEMA = 2
 # A bound abstract client address declares request framing before either side
 # sends. Unnamed legacy readers need an immediate send-first response instead.
 # This is a protocol hint only; SO_PEERCRED and the original incarnation still
 # establish identity. Abstract names disappear with the socket, not on disk.
 LIVE_REQUEST_PREFIX = b"\0oc-stream-request/"
-OBSERVE_HEADERS = {"x-oc-observe-" + name for name in (
-    "schema", "call-id", "native-epoch", "plugin-generation", "plugin-hash", "kind", "agent", "model", "native-state")}
+OBSERVE_HEADERS = frozenset(_OBS["headers"])
 TERMINALS = {"response.completed", "response.incomplete", "response.failed", "error"}
-KINDS = {"primary", "title", "generate", "compaction"}
+KINDS = frozenset(_OBS["kinds"])
+NATIVE_STATES = frozenset(_OBS["native_states"])
 EXECUTION_ENDS = {"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"}
 NATIVE_TYPES = {"session.step." + t for t in ("started", "streamed", "ended", "failed")} | {
     "session.tool.input.started", "session.tool.called", "session.tool.success", "session.tool.failed",
@@ -64,7 +104,7 @@ FINGERPRINT = "sha256-python-json-sort-keys-utf8-v1"
 NATIVE_RETENTION_DAYS = 7
 EVIDENCE_START_MS = 1_793_836_800_000  # 2026-11-05T00:00:00Z
 EVIDENCE_END_MS = 1_794_009_600_000    # 2026-11-07T00:00:00Z (exclusive)
-KEEP_HEADERS = re.compile(r"^(x-ratelimit-|x-codex-(?!turn-state)|openai-processing-ms$|x-request-id$|openai-model$)", re.I)
+KEEP_HEADERS = _compile_keep_headers(_OBS)
 WIRE_TYPES = TERMINALS | {"response." + t for t in (
     "created", "in_progress", "queued", "output_item.added", "output_item.done", "content_part.added",
     "content_part.done", "output_text.delta", "output_text.done", "reasoning_summary_part.added",
@@ -89,25 +129,31 @@ def uuid_id(value):
 
 def observation_header(name: str) -> bool:
     """The private request family only; never add it to response HOP_BY_HOP."""
-    return name.lower() in OBSERVE_HEADERS or name.lower().startswith("x-oc-observe-")
+    low = name.lower()
+    return low in OBSERVE_HEADERS or any(low.startswith(prefix) for prefix in _OBSERVE_PREFIXES)
 
 
 def responses_route(route, path) -> bool:
     """One coverage predicate for immediate projection, parsing, accounting and reload."""
-    return route == "openai" and path.startswith("/openai/v1/responses")
+    return route == RESPONSES_ROUTE_ID and path.startswith(RESPONSES_PATH_PREFIX)
 
 
+# @beacon[
+#   id=opc-stream@request_metadata,
+#   slice_labels=opc-basic,opc-proxy-plugins,
+#   kind=ast,
+#   comment=Validates private x-oc-observe-* schema-2 request headers against the wire contract's OBSERVE_HEADERS, KINDS, schema version and native_state allowlists.,
+# ]
 def request_metadata(headers) -> dict:
     h = {k.lower(): v for k, v in headers.items() if observation_header(k)}
-    valid = h.get("x-oc-observe-schema") == "2" and all(uuid_id(h.get("x-oc-observe-" + k)) for k in (
+    valid = h.get("x-oc-observe-schema") == OBSERVE_SCHEMA_VERSION and all(uuid_id(h.get("x-oc-observe-" + k)) for k in (
         "call-id", "native-epoch", "plugin-generation")) and h.get("x-oc-observe-kind") in KINDS
     out = {"request_metadata": "complete" if valid else "invalid" if h else "missing"}
     for key in ("call_id", "native_epoch", "plugin_generation", "plugin_hash", "agent", "model"):
         value = h.get("x-oc-observe-" + key.replace("_", "-")) if valid else None
         out[key] = scalar_id(value)
     out["kind"] = h.get("x-oc-observe-kind") if valid else "primary"
-    out["native_state"] = h.get("x-oc-observe-native-state") if h.get("x-oc-observe-native-state") in (
-        "observing", "writer_error", "subscriber_error", "retired") else "unavailable"
+    out["native_state"] = h.get("x-oc-observe-native-state") if h.get("x-oc-observe-native-state") in NATIVE_STATES else NATIVE_STATE_FALLBACK
     return out
 
 
@@ -350,7 +396,7 @@ class ResponseObserver:
 
 # @beacon[
 #   id=opc-stream@RelayWitness,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Relay-owned immutable transport cells publish actual ending or error edges independently of parsing; memory-only changed-key and terminal-input hand-offs preserve concurrent admission and queued enrichment lifetime.,
 # ]
@@ -472,7 +518,7 @@ class ObservationQueue:
 
 # @beacon[
 #   id=opc-stream@ObservationStore,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
     #   comment=Original relay publication stays independent of cooperative metadata parsing; byte witnesses and durable open-step displays use need-scoped closure masks without changing unresolved authority or controlling model work.,
 # ]
@@ -884,7 +930,7 @@ class ObservationStore:
 
     # @beacon[
     #   id=opc-stream@write_usage,
-    #   slice_labels=opc-basic,opc-stores,
+    #   slice_labels=opc-basic,opc-stores,opc-proxy-plugins,opc-usage-store,
     #   kind=ast,
     #   comment=The sole response tap writer appends scalar accounting to the UTC date of the write, preserving the request's original time inside the row; it never controls a model connection.,
     # ]
@@ -1280,7 +1326,7 @@ class ObservationStore:
 
     # @beacon[
     #   id=opc-stream@reduce,
-    #   slice_labels=opc-basic,
+    #   slice_labels=opc-basic,opc-proxy-plugins,
     #   kind=ast,
     #   comment=Rejoins changed local and retained rows through exact typed identities after positive source revalidation; provider-return authority remains separate from passive step visibility and scoped recovery proofs.,
     # ]
@@ -2063,7 +2109,7 @@ class ObservationStore:
                 if key:
                     candidates.setdefault(key, []).append(proof)
             for original in data.get("streams", []):
-                route_path = original.get("path", "" if original.get("semantic", {}).get("coverage") == "outside_route_coverage" else "/openai/v1/responses")
+                route_path = original.get("path", "" if original.get("semantic", {}).get("coverage") == "outside_route_coverage" else RESPONSES_PATH_PREFIX)
                 key = need_key(original)
                 if not key or not original.get("unresolved") or not responses_route(original.get("route"), route_path):
                     continue
@@ -2901,7 +2947,7 @@ def current_native_needs(snapshots, alive):
     needs = {}
     for data in snapshots:
         for row in data.get("streams", []):
-            path = row.get("path", "" if row.get("semantic", {}).get("coverage") == "outside_route_coverage" else "/openai/v1/responses")
+            path = row.get("path", "" if row.get("semantic", {}).get("coverage") == "outside_route_coverage" else RESPONSES_PATH_PREFIX)
             if not responses_route(row.get("route"), path):
                 continue
             key = need_key(row)

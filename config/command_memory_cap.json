@@ -1,0 +1,12 @@
+{
+  "schema": "command-memory-cap/1",
+  "install_path": "/usr/local/lib/oc-memory-cap",
+  "native_names": [
+    "bash",
+    "zsh",
+    "sh",
+    "pwsh",
+    "powershell",
+    "cmd"
+  ]
+}

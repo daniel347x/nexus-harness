@@ -175,7 +175,7 @@ def _decorate(reading: dict, expires: float | None) -> dict:
 
 # @beacon[
 #   id=oc-usage-grok@grok_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read the active or explicitly named xAI subscription OAuth in memory and reuse the shared identity-keyed quota cache and 429 backoff for one billing GET; expired or rejected tokens yield auth-needed or stale with the renewal note and the token expiry, which the readers hand to the meter wake (wake_due); this reader itself never refreshes, activates or calls a model.,
 # ]
@@ -366,7 +366,7 @@ def render_grok(reading: dict) -> list[str]:
 
 
 api.register_provider({
-    "id": "grok", "integration_id": "xai", "url": GROK_USAGE_URL,
+    "id": "grok", "url": GROK_USAGE_URL,
     "read": grok_usage,
     "headers": lambda token: {"Authorization": f"Bearer {token}", "X-XAI-Token-Auth": "xai-grok-cli",
                               "Accept": "application/json", "User-Agent": USER_AGENT},
@@ -375,9 +375,4 @@ api.register_provider({
     "cache": "grok-usage",
     "wake": {"what": "one tiny Grok call through OpenCode, which renews its own OAuth",
              "due": wake_due, "run": wake_run, "ttl": WAKE_TIMEOUT + 90, "cooldown": 900},
-    "capabilities": {
-        "quota_kind": "windows", "read_usage": True, "renew": "background", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
-        "concurrency_limit": None, "model_families": ["xai/"],
-    },
 })

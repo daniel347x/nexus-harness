@@ -14,13 +14,16 @@ the one place that sees the FINAL bytes. It is also the instrument: every reques
 breakpoints, sizes, key order) is logged, so no more guessing at what OpenCode sends.
 
 Wire-up: each provider's V2 `settings.baseURL` in config/opencode.json (installed by the restart script) points here.
-Anthropic is unprefixed (http://127.0.0.1:4097/v1, the original wiring); every other provider carries its ROUTES
-prefix, which the proxy strips before forwarding (openrouter → http://127.0.0.1:4097/openrouter/api/v1, openai →
+Anthropic is unprefixed (http://127.0.0.1:4097/v1, the original wiring); every other provider carries its route prefix,
+which the proxy strips before forwarding (openrouter → http://127.0.0.1:4097/openrouter/api/v1, openai →
 …/openai/v1, google → …/google/v1beta, xai → …/xai/v1, moonshotai → …/moonshotai/v1, kimi-code-plan-global →
 …/kimi/coding/v1, zai-coding-plan → …/zai/api/coding/paas/v4, opencode-go → …/go/zen/go/v1,
 ollama-cloud → …/ollama/v1, commandcode → …/cmdcode/provider/v1, opendesign → …/opendesign/v1).
-xAI currently goes direct; its proxy route remains available. Headers (API keys, OpenCode's own User-Agent etc.) pass through untouched; responses, including SSE
-streams, are relayed byte-for-byte.
+The route table itself is data, not code: config/transport_routes.json (`transport-routes/1`), read through
+scripts/transport_routes.py, carries each prefix's upstream, retry cap, time budget and refusal mode, and the default
+upstream for an unprefixed path. Add or change a route there and this proxy follows on its next start with zero Python
+edits. xAI currently goes direct; its proxy route remains available. Headers (API keys, OpenCode's own User-Agent etc.)
+pass through untouched; responses, including SSE streams, are relayed byte-for-byte.
 
 REAL 429 HANDLING (Manager-Session-110, Dan's ruling in [ap:F29OSR]): native core/src/session/runner/retry.ts allows
 10 retries, 2 s exponential with jitter and a 10 s per-gap cap, Retry-After up to 15 min, at most 3 timeout retries.
@@ -30,15 +33,17 @@ relayed, is retried with exponential backoff (5 s, doubling, each wait capped at
 retry-after / retry-after-ms honoured). Only after the last retry does the error reach OpenCode. Safe because no byte
 has been sent to the client yet; the request body is buffered. OpenCode's headerTimeout must exceed the total backoff
 (config/opencode.json sets one hour for every provider). If OpenCode hangs up mid-wait, the retries stop.
-KIMI CODE and Z.AI'S GLM CODING PLAN (routes `kimi` and `zai`, Dan's subscriptions) are the exceptions: their 429
-body is read first (ROUTE_429_KIND: kimi_429_kind, zai_429_kind). Only the provider's transient 429s (Moonshot's "We're
+KIMI CODE and Z.AI'S GLM CODING PLAN (routes `kimi` and `zai`, Dan's subscriptions) are the exceptions: their
+`proxy_refusal_mode` is `429_only`, so the 429 body is read first (kimi_429_kind, zai_429_kind). Only the provider's
+transient 429s (Moonshot's "We're
 receiving too many requests" and "The engine is currently overloaded"; Z.AI's codes 1302, the plan's rate/concurrency
 limit, and 1305, overloaded) and 5xx are retried, on a short budget (`route_max_retries`, 5 retries ≈ 2.5 min); a
 refused connection keeps the full one. Every other such 429 — Moonshot's risk-control "concurrent request limit" and
 Z.AI's Fair Usage Policy restriction (1313), each Dan's stop sign; a used-up window, quota, balance or plan; anything
 unrecognized — is passed to OpenCode at once, unchanged but for an added `x-should-retry: false`, so OpenCode does not
 retry it either and the seat's fallback takes over; nobody hammers an account under review.
-OPENCODE GO (route `go`, Dan's Go Plus) reads the body of every error reply (ROUTE_ERROR_KIND: go_refusal_kind), because
+OPENCODE GO (route `go`, Dan's Go Plus) has `proxy_refusal_mode` `all_errors`, so it reads the body of every error reply
+(go_refusal_kind), because
 its DeepSeek cell refuses "at capacity" with an HTTP 400 that OpenCode never retries. Such a refusal, and any other
 retryable status, is retried like a 429 (its "retry shortly (after N s)" honoured) but only within
 `route_retry_budget_s` (150 s from the request's arrival); then it passes to OpenCode with `x-should-retry: false`, so
@@ -64,28 +69,26 @@ successor even if enrichment blocks or dies; status never joins that reader.
 Queue/progress/lag and fixed-location job errors qualify enrichment, independently
 of physical ending publication. No model timeout changes.
 
-FEATURES (each independently switchable; defaults in FEATURES below, overridden by proxy/features.json):
-  cache_ttl           "5m" (default since Manager-Session-064) | "1h" | "off": every cache_control block in
-                      /v1/messages bodies gets that explicit "ttl" (uniform, so Anthropic's mixed-TTL ordering rule never
-                      applies; OUR setting, not OpenCode's). 5m writes cost 1.25× base input, 1h writes 2×; reads are the
-                      same. "1h" served the talk-to-a-warm-seat idea (Manager-Session-054); Dan returned it to 5 minutes
-                      once runs became sequenced seats (Manager-Session-064). "off" forwards OpenCode's blocks untouched.
-                      Legacy key `cache_ttl_1h: true|false` is still honoured (= "1h" | "5m"). The package scripts read
-                      the same file (oc_pack.proxy_cache_ttl) to price cache writes.
-  manager_cache_ttl   "1h" (default) | "5m" | "off": the exception to cache_ttl for MANAGER SESSIONS. A request whose
-                      private `x-oc-agent` header (stamped by plugins/anthropic-cache-role.ts and stripped before
-                      forwarding) names an agent in `manager_agents` (default ["manager"]) gets this TTL instead. Dan
-                      steps away from a Manager Session for minutes or an hour; five minutes would make every break a
-                      full cache miss. Programs call constantly, so they keep cache_ttl. "off" = no exception.
-  conductor_cache_ttl "1h" (default) | "5m" | "off": the same exception for CONDUCTORS on Anthropic models. A request
-                      whose `x-oc-agent` header names an agent in `conductor_agents` (default ["conductor"]) gets this
-                      TTL. A conductor waits 10-60 minutes for each worker, so at 5 minutes every worker return would
-                      rewrite its whole cache; workers and seats keep cache_ttl. Manager takes manager_cache_ttl first.
+FEATURES (each independently switchable; defaults from config/proxy_wire_contract.json + config/transport_routes.json,
+overridden by proxy/features.json, which is optional and can never stop startup):
+  cache_ttl           "5m" (the contract's default) | "1h" | "off": every cache_control block in /v1/messages bodies
+                      gets that explicit "ttl" (uniform, so Anthropic's mixed-TTL ordering rule never applies; OUR
+                      setting, not OpenCode's). 5m writes cost 1.25× base input, 1h writes 2×; reads are the same.
+                      "off" forwards OpenCode's blocks untouched. The package scripts read the same file
+                      (oc_pack.proxy_cache_ttl) to price cache writes.
+  ttl_by_lifetime_class
+                      the exception table, {"manager": "1h", "conductor": "1h"} from the wire contract: a request whose
+                      typed `x-oc-lifetime-class` header (stamped by plugins/anthropic-cache-role.ts and stripped
+                      before forwarding) names one of these classes gets that TTL instead of cache_ttl. Managers step
+                      away for minutes or an hour and conductors wait 10-60 minutes for each worker, so at 5 minutes
+                      every break and every worker return would rewrite the whole cache. Legacy `x-oc-agent` grants
+                      nothing: the header is logged and stripped, never TTL authority.
   log_summary         one JSON line per request in $XDG_STATE/opencode-payload-proxy/requests.jsonl:
                       time, path, model, stream, system/tools/messages counts, every breakpoint (where, ttl),
                       per-block char sizes of the LAST user message, status, latency, the forwarded User-Agent,
-                       and on the body-read routes (kimi, zai, go, ollama, cmdcode, opendesign) the refusal's own code or typed marker
-                      (`refusal_code`, e.g. a Z.AI numeric code or GoUsageLimitError). Rotates at 20 MB.
+                       lifetime class and agent, and on the body-read routes (kimi, zai, go, ollama, cmdcode,
+                      opendesign) the refusal's own code or typed marker (`refusal_code`, e.g. a Z.AI numeric code or
+                      GoUsageLimitError). Rotates at 20 MB.
   dump_bodies         (off) also write each full request body to dumps/<ts>.json — for deep debugging only.
   raw_arguments       (off) opt-in session-selected raw function-argument event ring, off-path only;
                       docs/raw-argument-capture.md documents configuration, exact bytes and the disk bound.
@@ -93,16 +96,17 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
                       thinking-level change, which the ChatGPT plan rejects with a 400 that breaks the session for good)
                       and set the top-level reasoning.effort to the last one's level (transform_responses_body).
   retry               {enabled, max_retries, initial_s, factor, max_wait_s, max_retry_after_s, statuses,
-                      route_max_retries, route_retry_budget_s}: the 429 backoff above; route_max_retries caps the
-                       retries of an upstream status per route (kimi/zai: 5; go/ollama/cmdcode/opendesign: 6), and
-                      route_retry_budget_s caps their total time in seconds from the request's arrival (default
-                       go/ollama/cmdcode/opendesign: 150). features.json may override any key (e.g. {"retry": {"max_retries": 12}}).
+                      route_max_retries, route_retry_budget_s}: the 429 backoff above, taken from
+                      config/transport_routes.json; route_max_retries caps the retries of an upstream status per route
+                      (kimi/zai: 5; go/ollama/cmdcode/opendesign: 6) and route_retry_budget_s caps their total time in
+                      seconds from the request's arrival (150 for those four). features.json may override any key
+                      (e.g. {"retry": {"max_retries": 12}}).
 
 Never modifies a body it cannot parse; on any transform error the ORIGINAL bytes are forwarded. If the proxy
 is down, Anthropic calls fail loudly in OpenCode (connection refused) — nothing silent.
 
-Run:   python3 proxy/oc_payload_proxy.py [--port 4097] [--upstream https://api.anthropic.com]   (--upstream = the
-       unprefixed route; tests also override ROUTES)
+Run:   python3 proxy/oc_payload_proxy.py [--port 4097] [--upstream https://api.anthropic.com]   (--upstream overrides
+       the unprefixed default route's origin; tests point a route at a fake upstream by patching route())
        (normally via proxy/oc_payload_proxy.sh start|stop|status|log — detached, pid file, log file)
 """
 from __future__ import annotations
@@ -120,7 +124,43 @@ for _path in (str(HERE), str(SCRIPTS_DIR)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 import allocator_providers as provider_table
+import transport_routes
 from stream_observation import ObservationStore, observation_header, process_start_ticks
+
+CONFIG_DIR = HERE.parent / "config"
+
+# The unprefixed route's origin, set by main() from --upstream / OC_PROXY_UPSTREAM; None keeps the contract's own
+# default_upstream (https://api.anthropic.com). Never a hardcoded route table: config/transport_routes.json is the one
+# place a route's upstream, retry cap and refusal mode live.
+DEFAULT_UPSTREAM: str | None = None
+
+
+def _load_wire_contract(path: Path) -> dict:
+    """Read the commit-pinned wire contract; a missing or wrong file stops startup loudly, never silently."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise SystemExit(f"[proxy] {path}: no proxy wire contract") from None
+    except ValueError as exc:
+        raise SystemExit(f"[proxy] {path}: not JSON ({exc})") from None
+    if not isinstance(data, dict) or data.get("schema") != "proxy-wire-contract/1":
+        got = data.get("schema") if isinstance(data, dict) else type(data).__name__
+        raise SystemExit(f"[proxy] {path}: schema must be 'proxy-wire-contract/1', not {got!r}")
+    return data
+
+
+def _load_lifetime_classes(path: Path) -> frozenset[str]:
+    """The one lifetime-class vocabulary, config/session_metadata.schema.json (== session_card.LIFETIME_CLASSES)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise SystemExit(f"[proxy] {path}: no session metadata schema") from None
+    except ValueError as exc:
+        raise SystemExit(f"[proxy] {path}: not JSON ({exc})") from None
+    classes = data.get("lifetime_classes") if isinstance(data, dict) else None
+    if not isinstance(classes, list) or not classes or not all(isinstance(c, str) and c for c in classes):
+        raise SystemExit(f"[proxy] {path}: lifetime_classes must be a non-empty list of class names")
+    return frozenset(classes)
 
 
 def _readable(sock: socket.socket, timeout_s: float) -> bool:
@@ -135,57 +175,108 @@ LOG_PATH = STATE_DIR / "requests.jsonl"
 DUMP_DIR = STATE_DIR / "dumps"
 LOG_ROTATE_BYTES = 20 * 1024 * 1024
 
-RETRY_DEFAULTS = {"enabled": True, "max_retries": 10, "initial_s": 5.0, "factor": 2.0, "max_wait_s": 300.0,
-                  "max_retry_after_s": 900.0, "statuses": [408, 429, 502, 503, 504, 529],
-                  "route_max_retries": {"kimi": 5, "zai": 5, "go": 6, "ollama": 6, "cmdcode": 6, "opendesign": 6},
-                  "route_retry_budget_s": {"go": 150.0, "ollama": 150.0, "cmdcode": 150.0, "opendesign": 150.0}}
-FEATURES = {"cache_ttl": "5m", "manager_cache_ttl": "1h", "manager_agents": ["manager"],
-            "conductor_cache_ttl": "1h", "conductor_agents": ["conductor"],
-            "log_summary": True, "dump_bodies": False, "raw_arguments": False,
-            "fold_effort_updates": True, "retry": dict(RETRY_DEFAULTS)}
-try:
-    _loaded = json.loads((HERE / "features.json").read_text(encoding="utf-8"))
-    if "cache_ttl_1h" in _loaded and "cache_ttl" not in _loaded:      # legacy switch
-        _loaded["cache_ttl"] = "1h" if _loaded.pop("cache_ttl_1h") else "5m"
-    _retry = _loaded.pop("retry", None)
-    FEATURES.update(_loaded)
-    if isinstance(_retry, dict):
-        FEATURES["retry"].update(_retry)
-except FileNotFoundError:
-    pass
-except Exception as e:  # noqa: BLE001
-    print(f"[proxy] features.json unreadable ({e}); using defaults", file=sys.stderr)
-if FEATURES.get("cache_ttl") not in ("5m", "1h", "off"):
-    print(f"[proxy] cache_ttl {FEATURES.get('cache_ttl')!r} not one of 5m|1h|off; using 5m", file=sys.stderr)
-    FEATURES["cache_ttl"] = "5m"
-if FEATURES.get("manager_cache_ttl") not in ("5m", "1h", "off"):
-    print(f"[proxy] manager_cache_ttl {FEATURES.get('manager_cache_ttl')!r} not one of 5m|1h|off; using 1h", file=sys.stderr)
-    FEATURES["manager_cache_ttl"] = "1h"
-if FEATURES.get("conductor_cache_ttl") not in ("5m", "1h", "off"):
-    print(f"[proxy] conductor_cache_ttl {FEATURES.get('conductor_cache_ttl')!r} not one of 5m|1h|off; using 1h", file=sys.stderr)
-    FEATURES["conductor_cache_ttl"] = "1h"
+WIRE = _load_wire_contract(CONFIG_DIR / "proxy_wire_contract.json")
+VALID_LIFETIME_CLASSES = _load_lifetime_classes(CONFIG_DIR / "session_metadata.schema.json")
+VALID_TTLS = tuple(str(t) for t in WIRE["anthropic_cache_ttl"]["valid_ttls"])
+if str(WIRE["anthropic_cache_ttl"]["default"]) not in VALID_TTLS:
+    raise SystemExit(f"[proxy] {CONFIG_DIR / 'proxy_wire_contract.json'}: anthropic_cache_ttl.default must be one of "
+                     + "|".join(VALID_TTLS))
+if not set(WIRE["anthropic_cache_ttl"]["overrides"]) <= VALID_LIFETIME_CLASSES:
+    raise SystemExit(f"[proxy] {CONFIG_DIR / 'proxy_wire_contract.json'}: anthropic_cache_ttl.overrides names a class "
+                     f"config/session_metadata.schema.json does not carry: "
+                     f"{sorted(set(WIRE['anthropic_cache_ttl']['overrides']) - VALID_LIFETIME_CLASSES)}")
+LIFETIME_CLASS_HEADER = str(WIRE["lifetime_class_header"]).lower()
+LEGACY_STRIP_HEADERS = frozenset(str(h).lower() for h in WIRE["legacy_strip_headers"])
+PRIVATE_HEADER_PREFIXES = tuple(str(p).lower() for p in WIRE["private_header_prefixes"])
+
+# features.json may carry these and nothing else; the retired names below are the five keys this proxy used to read
+# before the lifetime-class cutover, and are warned about and ignored rather than honoured silently.
+FEATURE_KEYS = ("cache_ttl", "ttl_by_lifetime_class", "log_summary", "dump_bodies", "raw_arguments",
+                "fold_effort_updates", "retry")
+RETIRED_FEATURE_KEYS = ("manager_cache_ttl", "conductor_cache_ttl", "manager_agents", "conductor_agents", "cache_ttl_1h")
+
+
+def _feature_defaults(wire: dict) -> dict:
+    """The contract's own feature values, the floor every optional features.json value is checked against."""
+    ttl_cfg = wire["anthropic_cache_ttl"]
+    return {"cache_ttl": str(ttl_cfg["default"]), "ttl_by_lifetime_class": dict(ttl_cfg["overrides"]),
+            "log_summary": True, "dump_bodies": False, "raw_arguments": False, "fold_effort_updates": True,
+            "retry": transport_routes.retry_defaults_dict()}
+
+
+def _features_warning(detail: str) -> None:
+    print(f"[proxy] features.json warning: {detail}", file=sys.stderr)
+
+
+def _load_features(wire: dict, valid_classes, features_path: Path) -> dict:
+    """The optional local features.json, read so no value in it can ever stop :4097 from starting (C19).
+
+    Defaults come from the commit-pinned wire contract and the transport-route retry table. A malformed file, a
+    non-object, a retired legacy key, an unknown key, an invalid TTL or an invalid lifetime class each print one clear
+    stderr warning and leave the defaults standing; nothing here raises."""
+    defaults = _feature_defaults(wire)
+    valid_ttls = tuple(str(t) for t in wire["anthropic_cache_ttl"]["valid_ttls"])
+    try:
+        raw = features_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return defaults
+    except OSError as exc:
+        _features_warning(f"unreadable ({exc}); using the wire-contract defaults")
+        return defaults
+    try:
+        loaded = json.loads(raw)
+    except ValueError as exc:
+        _features_warning(f"not JSON ({exc}); using the wire-contract defaults")
+        return defaults
+    if not isinstance(loaded, dict):
+        _features_warning("must be a JSON object; using the wire-contract defaults")
+        return defaults
+    out = defaults
+    for key in sorted(loaded):
+        if key in RETIRED_FEATURE_KEYS:
+            _features_warning(f"retired key {key!r} ignored; TTL comes from {LIFETIME_CLASS_HEADER} and the wire contract")
+        elif key not in FEATURE_KEYS:
+            _features_warning(f"unknown key {key!r} ignored")
+    if "cache_ttl" in loaded:
+        value = loaded["cache_ttl"]
+        if value in valid_ttls:
+            out["cache_ttl"] = value
+        else:
+            _features_warning(f"cache_ttl {value!r} is not one of {'|'.join(valid_ttls)}; keeping {out['cache_ttl']!r}")
+    if "ttl_by_lifetime_class" in loaded:
+        overrides = loaded["ttl_by_lifetime_class"]
+        if not isinstance(overrides, dict):
+            _features_warning("ttl_by_lifetime_class must be an object; using the wire contract's overrides")
+        else:
+            merged = dict(out["ttl_by_lifetime_class"])
+            for name, value in overrides.items():
+                if name not in valid_classes:
+                    _features_warning(f"ttl_by_lifetime_class class {name!r} is not a lifetime class; ignored")
+                elif value not in valid_ttls:
+                    _features_warning(f"ttl_by_lifetime_class[{name!r}] {value!r} is not one of "
+                                      f"{'|'.join(valid_ttls)}; ignored")
+                else:
+                    merged[name] = value
+            out["ttl_by_lifetime_class"] = merged
+    for key in ("log_summary", "dump_bodies", "raw_arguments", "fold_effort_updates"):
+        if key in loaded:
+            if isinstance(loaded[key], bool):
+                out[key] = loaded[key]
+            else:
+                _features_warning(f"{key} must be true or false; ignored")
+    if "retry" in loaded:
+        retry = loaded["retry"]
+        if isinstance(retry, dict):
+            out["retry"] = {**out["retry"], **retry}
+        else:
+            _features_warning("retry must be an object; using the transport-route defaults")
+    return out
+
+
+FEATURES = _load_features(WIRE, VALID_LIFETIME_CLASSES, HERE / "features.json")
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
               "transfer-encoding", "upgrade", "host", "content-length"}
-PRIVATE_REQUEST_HEADERS = {"x-oc-agent"}
-
-# Path prefix → upstream origin. A request to /<prefix>/rest is forwarded to <origin>/rest; any other path goes to
-# DEFAULT_UPSTREAM (Anthropic, the original unprefixed wiring). Keep in step with the baseURLs in config/opencode.json.
-ROUTES = {
-    "anthropic": "https://api.anthropic.com",
-    "openrouter": "https://openrouter.ai",
-    "openai": "https://api.openai.com",
-    "google": "https://generativelanguage.googleapis.com",
-    "xai": "https://api.x.ai",
-    "moonshotai": "https://api.moonshot.ai",
-    "kimi": "https://api.kimi.ai",           # Kimi Code (provider kimi-code-plan-global), Dan's subscription
-    "zai": "https://api.z.ai",               # Z.AI's GLM Coding Plan (provider zai-coding-plan), Dan's subscription
-    "go": "https://opencode.ai",             # OpenCode Go (provider opencode-go), Dan's Go Plus
-    "ollama": "https://ollama.com",          # Ollama Cloud (provider ollama-cloud), Dan's Max
-    "cmdcode": "https://api.commandcode.ai",  # Command Code (provider commandcode), Dan's GOAT
-    "opendesign": "https://amr-link.open-design.ai",  # Open Design Cloud API (provider opendesign), Dan's Go Max
-}
-DEFAULT_UPSTREAM = "https://api.anthropic.com"
 UPSTREAM_TIMEOUT_S = 3600      # socket read timeout; hidden-thinking models can be silent for many minutes
 # TCP keepalive on every upstream socket (idle s, probe interval s, probes): a far end that dies while its model is
 # silent and nothing of ours is unacknowledged fails the read in about two minutes (60 + 6 x 10 s), not an hour. A live
@@ -195,15 +286,34 @@ UPSTREAM_KEEPALIVE = (60, 10, 6)
 KIMI_429_PEEK = 65536          # an error body is small; the rest, if any, is still relayed
 
 
+# @beacon[
+#   id=opc-proxy@route,
+#   slice_labels=opc-basic,opc-proxy-plugins,
+#   kind=ast,
+#   comment=Maps an incoming proxy path to (route id, upstream origin, upstream path) by delegating to config/transport_routes.json through transport_routes.route_for_path: the first path segment names the route and is stripped, any unmatched prefix goes to the declared default upstream, and --upstream overrides that default route's origin only.,
+# ]
 def route(path: str) -> tuple[str, str, str]:
-    """(route name, upstream origin, upstream path) for an incoming request path."""
-    seg = path.lstrip("/").split("/", 1)
-    if seg and seg[0] in ROUTES:
-        rest = "/" + (seg[1] if len(seg) > 1 else "")
-        return seg[0], ROUTES[seg[0]], rest
-    return "anthropic", DEFAULT_UPSTREAM, path
+    """(route name, upstream origin, upstream path) for an incoming request path, from config/transport_routes.json."""
+    name, origin, up_path = transport_routes.route_for_path(path)
+    if DEFAULT_UPSTREAM and name == transport_routes.load_routes()["default_upstream"]["route_id"]:
+        return name, DEFAULT_UPSTREAM, up_path
+    return name, origin, up_path
 
 
+def _route_refusal_mode(name: str) -> str | None:
+    """How config/transport_routes.json classifies this route's error replies: '429_only', 'all_errors' or None."""
+    for row in transport_routes.load_routes()["routes"]:
+        if row["route_id"] == name:
+            return row.get("proxy_refusal_mode")
+    return None
+
+
+# @beacon[
+#   id=opc-proxy@backoff_s,
+#   slice_labels=opc-basic,opc-proxy-plugins,
+#   kind=ast,
+#   comment=Computes exponential pre-byte retry backoff from the retry config (transport_routes.retry_defaults_dict plus any features.json override) capped by max_wait_s and server Retry-After up to max_retry_after_s.,
+# ]
 def backoff_s(retry_no: int, cfg: dict, retry_after) -> float:
     """Wait before retry number `retry_no` (1-based): initial × factor^(n-1), capped; a server retry-after wins when
     longer (itself capped at max_retry_after_s)."""
@@ -250,7 +360,7 @@ def upstream_socket(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_addr
 
 # @beacon[
 #   id=opc@kimi_429_kind,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Kimi Code's 429 rule read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: provider code first, table words only when no decisive code exists; only transient 429s retry on the short budget while risk-control and account/unrecognized 429s pass at once with x-should-retry false.,
 # ]
@@ -261,7 +371,7 @@ def kimi_429_kind(body: bytes, encoding: str | None) -> str:
 
 # @beacon[
 #   id=opc@zai_429_kind,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Z.AI GLM Coding Plan's 429 rule read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: numeric error code first (1302/1305 retry, 1313 fair_use, others account_limit), table words only when no code can be read.,
 # ]
@@ -272,7 +382,7 @@ def zai_429_kind(body: bytes, encoding: str | None) -> str:
 
 # @beacon[
 #   id=opc@go_refusal_kind,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=OpenCode Go's refusal rule read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: typed error/bracket code first, table words only when absent; account limits pass at once and capacity retries on the 150-second budget.,
 # ]
@@ -283,7 +393,7 @@ def go_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
 
 # @beacon[
 #   id=opc@ollama_refusal_kind,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Ollama Cloud errors read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: payment or monthly allowance limits pass at once; queued-slot and capacity refusals retry within 150 seconds; other errors retain status-based handling.,
 # ]
@@ -294,7 +404,7 @@ def ollama_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
 
 # @beacon[
 #   id=opc@cmdcode_refusal_kind,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Command Code errors read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: provider code first, table words when ambiguous or absent; spent account windows win over upstream throttles.,
 # ]
@@ -305,7 +415,7 @@ def cmdcode_refusal_kind(status: int, body: bytes, encoding: str | None) -> str:
 
 # @beacon[
 #   id=opc@opendesign_refusal_kind,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Open Design errors read from config/allocator-providers.json through allocator_providers.proxy_refusal_kind: provider code first, table words when absent; spent model windows pass at once and tier capacity retries within 150 seconds.,
 # ]
@@ -336,12 +446,9 @@ def _error_text(body: bytes, encoding: str | None) -> str:
         return ""
 
 
-# Routes whose 429 body decides retry or stop; every other route retries a 429 on the general budget.
-ROUTE_429_KIND = {"kimi": kimi_429_kind, "zai": zai_429_kind}
-# Routes whose every error body is read (status, body, encoding); a retryable reply spent on the route's short budget
-# then passes with x-should-retry: false, so OpenCode does not start the same budget over.
-ROUTE_ERROR_KIND = {"go": go_refusal_kind, "ollama": ollama_refusal_kind,
-                    "cmdcode": cmdcode_refusal_kind, "opendesign": opendesign_refusal_kind}
+# A route's refusal handling is a row in config/transport_routes.json (`proxy_refusal_mode`: "429_only" reads the 429
+# body, "all_errors" reads every error body); _route_refusal_mode() is the one reader, so no route table lives here.
+# The per-provider kind functions below stay named because callers and tests use them directly.
 
 
 def zai_code_of(body: bytes, encoding: str | None) -> str | None:
@@ -372,7 +479,7 @@ def opendesign_code_of(status: int, body: bytes, encoding: str | None) -> str | 
 def classify_code(name: str, kind: str | None, status: int | None, body: bytes, encoding: str | None) -> str | None:
     """The provider's own refusal code or typed marker, on the routes whose body is read, for the request log's
     `refusal_code` field (the usage database's refusals table stores it per event)."""
-    if name in ROUTE_429_KIND or name in ROUTE_ERROR_KIND:
+    if _route_refusal_mode(name) is not None:
         return provider_table.extract_provider_code(_error_text(body, encoding), provider=name, status=status, proxy_markers=True)
     return None
 
@@ -408,17 +515,24 @@ def set_state(witness, **fields) -> None:
 
 # @beacon[
 #   id=opc-proxy@status_payload,
-#   slice_labels=opc-opencode-sessions,
+#   slice_labels=opc-opencode-sessions,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Project published retry relay and observer-coverage facts with this process and listener identity; status neither reads native files nor waits for enrichment, and an empty stream list is not session-deletion evidence.,
+#   comment=Project published retry relay and observer-coverage facts with this process, listener identity and the three commit-pinned contract versions; status neither reads native files nor waits for enrichment, and an empty stream list is not session-deletion evidence.,
 # ]
 def status_payload(session: str | None, store=None) -> dict:
-    """Cheap process/listener identity and published facts, never a disk read or observer join."""
+    """Cheap process/listener identity, contract versions and published facts, never a disk read or observer join."""
     store = store or OBSERVATION
     state = store.snapshot(session) if store else {"schema": 2, "streams": [], "sessions": {},
                                                   "observation": {"worker_state": "unavailable", "coverage": ["observation_unavailable"]}}
     return {"now": time.time(), "pid": os.getpid(), "listener_inode": LISTENER_INODE, "retry": FEATURES["retry"],
-            **state, "source": SOURCE}
+            "schema_versions": schema_versions(), **state, "source": SOURCE}
+
+
+def schema_versions() -> dict:
+    """The three commit-pinned config contracts this process reads every route, TTL and wire fact from."""
+    return {"allocator_providers": provider_table.load_provider_data()["schema"],
+            "transport_routes": transport_routes.load_routes()["schema"],
+            "proxy_wire_contract": WIRE["schema"]}
 
 # ------------------------------------------------------------------------------------ transforms
 
@@ -445,7 +559,7 @@ def _walk_cache_control(obj, path: str, found: list[dict], rewrite) -> None:
             _walk_cache_control(v, f"{path}[{i}]", found, rewrite)
 
 def _request_agent(headers) -> str | None:
-    """Read the typed OpenCode agent name sent to the local proxy (stripped before forwarding)."""
+    """The typed OpenCode agent name sent to the local proxy (logged; stripped before forwarding). Never TTL authority."""
     if not headers:
         return None
     items = headers.items() if hasattr(headers, "items") else headers
@@ -456,12 +570,23 @@ def _request_agent(headers) -> str | None:
     return None
 
 
+def _request_lifetime_class(headers) -> str | None:
+    """The typed lifetime class sent on config/proxy_wire_contract.json's lifetime_class_header; the one TTL authority."""
+    if not headers:
+        return None
+    items = headers.items() if hasattr(headers, "items") else headers
+    for key, value in items:
+        if value is not None and str(key).strip().lower() == LIFETIME_CLASS_HEADER:
+            return str(value).strip()
+    return None
+
+
 # @beacon[
 #   id=auto-beacon@transform_messages_body-zd5o,
 #   role=transform_messages_body,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Rewrites Anthropic /v1/messages cache_control TTLs using the typed x-oc-agent request header (manager_agents/conductor_agents) rather than scanning prompt text; records request summary metadata.,
+#   comment=Rewrites Anthropic /v1/messages cache_control TTLs from the typed x-oc-lifetime-class header alone: config/proxy_wire_contract.json anthropic_cache_ttl.overrides for a named lifetime class and its default otherwise, "off" leaving the blocks untouched; legacy x-oc-agent is logged but never grants a TTL.,
 # ]
 def transform_messages_body(body: bytes, headers=None) -> tuple[bytes, dict]:
     """Returns (new_body, summary). Only for /v1/messages JSON. Never raises to the caller."""
@@ -472,18 +597,12 @@ def transform_messages_body(body: bytes, headers=None) -> tuple[bytes, dict]:
         return body, {"parse": "not-json"}
     if not isinstance(j, dict):
         return body, {"parse": "not-object"}
-    rewrite = FEATURES.get("cache_ttl") if FEATURES.get("cache_ttl") in ("5m", "1h") else None
+    raw_class = _request_lifetime_class(headers)
+    lclass = raw_class if raw_class in VALID_LIFETIME_CLASSES else None
+    overrides = FEATURES.get("ttl_by_lifetime_class") or {}
+    effective = overrides[lclass] if (lclass is not None and lclass in overrides) else FEATURES.get("cache_ttl", "5m")
+    rewrite = effective if effective in ("5m", "1h") else None   # "off": cache_control untouched, no ttl key added
     sysv = j.get("system")
-    agent = _request_agent(headers)
-    agent_key = agent.lower() if agent else ""
-    manager_agents = {str(a).strip().lower() for a in (FEATURES.get("manager_agents") or ()) if str(a).strip()}
-    conductor_agents = {str(a).strip().lower() for a in (FEATURES.get("conductor_agents") or ()) if str(a).strip()}
-    is_manager = bool(agent_key) and agent_key in manager_agents
-    if is_manager and FEATURES.get("manager_cache_ttl") in ("5m", "1h"):
-        rewrite = FEATURES["manager_cache_ttl"]
-    is_conductor = not is_manager and bool(agent_key) and agent_key in conductor_agents
-    if is_conductor and FEATURES.get("conductor_cache_ttl") in ("5m", "1h"):
-        rewrite = FEATURES["conductor_cache_ttl"]
     breakpoints: list[dict] = []
     _walk_cache_control(j.get("system"), "system", breakpoints, rewrite)
     _walk_cache_control(j.get("tools"), "tools", breakpoints, rewrite)
@@ -506,7 +625,8 @@ def transform_messages_body(body: bytes, headers=None) -> tuple[bytes, dict]:
         "system_chars": (sum(len(b.get("text", "")) for b in sysv if isinstance(b, dict)) if isinstance(sysv, list) else len(sysv or "")),
         "tools": len(j.get("tools") or []), "messages": len(msgs),
         "breakpoints": breakpoints, "ttl_rewritten": rewrite or False,
-        "agent": agent, "manager": is_manager, "conductor": is_conductor,
+        "agent": _request_agent(headers), "lifetime_class": lclass,
+        "manager": lclass == "manager", "conductor": lclass == "conductor",
         "last_user_blocks": block_sizes(last_user) if last_user else [],
         "top_level_keys": list(j.keys()),
     }
@@ -517,7 +637,7 @@ def transform_messages_body(body: bytes, headers=None) -> tuple[bytes, dict]:
 # @beacon[
 #   id=auto-beacon@transform_responses_body-k3e7,
 #   role=transform_responses_body,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=ChatGPT plan: fold OpenCode V2's configuration_update input items into top-level reasoning.effort,
 # ]
@@ -625,9 +745,9 @@ class Relay(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-proxy@Relay._forward,
-    #   slice_labels=opc-opencode-sessions,
+    #   slice_labels=opc-opencode-sessions,opc-proxy-plugins,
     #   kind=ast,
-    #   comment=Attribute each exchange by x-opencode-session-id while forwarding cache-affinity session-id unchanged; retry eligible failures only before response bytes and relay streams before off-path observation. Physical EOF and flush facts do not close a native step or session.,
+    #   comment=Attribute each exchange by x-opencode-session-id while forwarding cache-affinity session-id unchanged; retry eligible failures only before response bytes and relay streams before off-path observation. Refusal handling and retry caps come from each route's row in config/transport_routes.json; the pre-forward strip removes hop-by-hop headers, the lifetime-class header, every legacy strip header and every private prefix. Physical EOF and flush facts do not close a native step or session.,
     # ]
     def _forward(self):
         """Existing pre-byte retry loop and transparent relay, with exact memory-only transport witnesses."""
@@ -639,6 +759,7 @@ class Relay(BaseHTTPRequestHandler):
         original_body = body  # immutable reference, before any transform; no new parse/hash/clone on the relay path
         name, origin, up_path = route(self.path)
         upstream = urlsplit(origin)
+        refusal_mode = _route_refusal_mode(name)
         summary: dict = {"route": name}
         if name == "anthropic" and self.command == "POST" and up_path.startswith("/v1/messages") and body:
             dump_body(ts, body)
@@ -652,7 +773,7 @@ class Relay(BaseHTTPRequestHandler):
             try:
                 j = json.loads(body.decode("utf-8"))
                 summary["model"] = j.get("model")
-                if name in ROUTE_429_KIND or name in ROUTE_ERROR_KIND:   # the thinking level and the cache key as sent (read, never changed)
+                if refusal_mode is not None:   # the thinking level and the cache key as sent (read, never changed)
                     summary["reasoning_effort"] = j.get("reasoning_effort")
                     summary["prompt_cache_key"] = bool(j.get("prompt_cache_key"))
                     if name == "zai":
@@ -660,7 +781,9 @@ class Relay(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 pass
         headers = {k: v for k, v in self.headers.items()
-                   if k.lower() not in HOP_BY_HOP and k.lower() not in PRIVATE_REQUEST_HEADERS and not observation_header(k)}
+                   if k.lower() not in HOP_BY_HOP and k.lower() != LIFETIME_CLASS_HEADER
+                   and k.lower() not in LEGACY_STRIP_HEADERS
+                   and not k.lower().startswith(PRIVATE_HEADER_PREFIXES) and not observation_header(k)}
         headers["Host"] = upstream.netloc
         if body:
             headers["Content-Length"] = str(len(body))
@@ -696,18 +819,18 @@ class Relay(BaseHTTPRequestHandler):
                 if resp is not None:
                     witness.response(code, resp.getheaders())
                     encoding = dict((k.lower(), v) for k, v in resp.getheaders()).get("content-encoding")
-                if name in ROUTE_429_KIND and code == 429:
+                if refusal_mode == "429_only" and code == 429:
                     head = resp.read(KIMI_429_PEEK)
-                    kind = ROUTE_429_KIND[name](head, encoding)
+                    kind = provider_table.proxy_refusal_kind(name, 429, _error_text(head, encoding))
                     summary[f"{name}_429"] = kind
                     refusal_code = classify_code(name, kind, code, head, encoding)
                     if refusal_code:
                         summary["refusal_code"] = refusal_code
                     if kind != "transient":
                         stop = kind
-                elif name in ROUTE_ERROR_KIND and code is not None and code >= 400:
+                elif refusal_mode == "all_errors" and code is not None and code >= 400:
                     head = resp.read(KIMI_429_PEEK)
-                    kind = ROUTE_ERROR_KIND[name](code, head, encoding)
+                    kind = provider_table.proxy_refusal_kind(name, code, _error_text(head, encoding))
                     summary[f"{name}_refusal"] = kind
                     refusal_code = classify_code(name, kind, code, head, encoding)
                     if refusal_code:
@@ -718,7 +841,7 @@ class Relay(BaseHTTPRequestHandler):
                 retry_after = None
                 if failed and resp is not None:
                     retry_after = parse_retry_after(resp.getheaders())
-                    if retry_after is None and head and name in ROUTE_ERROR_KIND:
+                    if retry_after is None and head and refusal_mode == "all_errors":
                         retry_after = body_retry_after(head, encoding)
                 wait = backoff_s(attempt, cfg, retry_after) if failed else 0.0
                 limit = max_retries if err is not None else status_retries
@@ -744,7 +867,7 @@ class Relay(BaseHTTPRequestHandler):
                     continue
                 if err is not None:
                     raise err
-                if failed and name in ROUTE_ERROR_KIND:
+                if failed and refusal_mode == "all_errors":
                     stop = "gave_up"     # the route's short budget is spent: OpenCode must not start it over
                 break
             status = resp.status
@@ -752,7 +875,7 @@ class Relay(BaseHTTPRequestHandler):
                 set_state(witness, phase=("gave_up" if status in retryable or stop else "recovered"), route=name,
                           model=summary.get("model"), attempt=attempt, max_retries=status_retries,
                           last_status=status, next_try_at=None)
-            if name in ROUTE_429_KIND:   # keep what replies say about the plan's quota, beside oc.sh usage's own reading
+            if refusal_mode == "429_only":   # keep what replies say about the plan's quota, beside oc.sh usage's own reading
                 summary[f"{name}_headers"] = {k.lower(): v for k, v in resp.getheaders()
                                               if any(w in k.lower() for w in ("limit", "quota", "usage", "remaining", "reset"))}
                 summary[f"{name}_header_names"] = sorted({k.lower() for k, _ in resp.getheaders()})
@@ -826,7 +949,7 @@ class Relay(BaseHTTPRequestHandler):
 
 # @beacon[
 #   id=opc-proxy@HandoffServer,
-#   slice_labels=opc-basic,opc-opencode-sessions,
+#   slice_labels=opc-basic,opc-opencode-sessions,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Count admitted proxy connections before handler dispatch and drain them without a deadline while a successor retains the same listener and accept queue. Streams and backoffs can keep retired generations alive independently of persistent OpenCode sessions.,
 # ]
@@ -988,7 +1111,7 @@ def receive_listener(pid, bind, port):
 # @beacon[
 #   id=auto-beacon@main-8x8g,
 #   role=main,
-#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,
+#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Start one source-bound proxy generation and its shared or cold listener plus observer; on retirement stop intake then drain admitted relays and the finite observer FIFO without a cutoff. Status reports startup source and code hash; replacement does not reap native conversations.,
 # ]
@@ -1048,7 +1171,7 @@ def main() -> int:
     OBSERVATION = ObservationStore(STATE_DIR, proxy_hash=code_hash, raw_arguments=FEATURES.get("raw_arguments")).start()
     srv.observation_store = OBSERVATION
     print(f"[proxy] oc_payload_proxy pid={os.getpid()} listening on http://{a.bind}:{a.port} → default {DEFAULT_UPSTREAM} + routes "
-          f"{sorted(ROUTES)}  features={FEATURES}  log={LOG_PATH}", flush=True)
+          f"{[row['route_id'] for row in transport_routes.load_routes()['routes']]}  features={FEATURES}  log={LOG_PATH}", flush=True)
     if ready := os.environ.get("OC_PROXY_READY_FILE"):
         Path(ready).write_text(str(os.getpid()), encoding="ascii")
     srv.serve_forever(poll_interval=.05)  # main thread must remain responsive to process-directed TERM

@@ -257,7 +257,7 @@ def _live_catalog(url: str, timeout: float) -> tuple[dict, str]:
 
 # @beacon[
 #   id=usage-db-prices@load_catalog,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,opc-provider-billing,
 #   kind=ast,
 #   comment=The one reader of OpenCode's model catalog, shared by seed_prices and provider_check: a v2 snapshot, the live v2 URL, a stale snapshot, then the legacy v1 file with degraded set so callers warn.,
 # ]
@@ -319,7 +319,7 @@ def is_go_peak(stamp):
 
 # @beacon[
 #   id=usage-db-prices@peak_clock,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,opc-provider-billing,
 #   kind=ast,
 #   comment=Projects the provider data's peak days hours timezone and multiplier into the current or next peak window with its next edges; the same data drives per-call pricing.,
 # ]
@@ -389,7 +389,7 @@ def gpt62_cost(provider, model, tokens, *, priority=False):
 
 # @beacon[
 #   id=usage-db-prices@seed_prices,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Stores sourced GLM and public API prices with explicit overrides winning including GPT-6.2 cached input and long-context tiers; catalog fallbacks retain provenance and subscription routes never become zero-dollar list prices.,
 # ]
@@ -433,7 +433,7 @@ def seed_prices(db, catalog=None):
 
 # @beacon[
 #   id=usage-db-prices@price_calls,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Prices GLM and Go by their native clocks and GPT-6.2 at published API rates including long-context cache reads and Fast at two times; older GPT calls retain their existing no-long-context subscription yardstick and priority proxy.,
 # ]

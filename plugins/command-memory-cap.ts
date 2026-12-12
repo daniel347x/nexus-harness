@@ -7,7 +7,7 @@ const NATIVE_NAMES = new Set(["bash", "zsh", "sh", "pwsh", "powershell", "cmd"])
 
 // @beacon[
 //   id=oc-memory-cap@setupCommandMemoryCap,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
 //   comment=Selects the installed same-dialect shim before the local shell spawn. The shell tool stamps the exact session ID after the hook. The original command and permission parser dialect are unchanged.,
 // ]

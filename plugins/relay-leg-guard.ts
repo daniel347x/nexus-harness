@@ -389,7 +389,7 @@ export async function relayScope(ctx: any, sessionID: unknown): Promise<RelaySco
 
 // @beacon[
 //   id=relay-leg-guard@setupRelayLegGuard,
-//   slice_labels=opc-relay-series,
+//   slice_labels=opc-relay-series,opc-proxy-plugins,
 //   kind=ast,
 //   comment=Refuses the named C2 commands only in metadata-identified relay legs and helpers using read-only root facts and positive native shell ownership; auditors missing data and read-only commands are untouched.,
 // ]

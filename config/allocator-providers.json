@@ -1,5 +1,5 @@
 {
-  "schema": "allocator-providers/1",
+  "schema": "allocator-providers/2",
   "seat_caps": {
     "kimi": 4
   },
@@ -94,20 +94,6 @@
     }
   },
   "refusals": {
-    "route_providers": {
-      "anthropic": "anthropic",
-      "openrouter": "openrouter",
-      "google": "google",
-      "moonshotai": "moonshotai",
-      "kimi": "kimi-code-plan-global",
-      "zai": "zai-coding-plan",
-      "go": "opencode-go",
-      "openai": "openai",
-      "xai": "xai",
-      "ollama": "ollama-cloud",
-      "cmdcode": "commandcode",
-      "opendesign": "opendesign"
-    },
     "coarse_kinds": {
       "fair_use": "risk_control",
       "risk_control": "risk_control",
@@ -291,6 +277,607 @@
         "text": [
           {"match": "overloaded", "log": "capacity"}
         ]
+      }
+    }
+  },
+  "account_display_order": [
+    "personal",
+    "work",
+    "third",
+    "main",
+    "default"
+  ],
+  "subscription_families": {
+    "claude": {
+      "display_name": "Claude",
+      "short_name": "Claude",
+      "display_order": 1,
+      "primary_window": "weekly",
+      "peak_band_bump": false,
+      "deepseek_pool": false,
+      "aliases": [],
+      "rate_meter": {
+        "meter_provider": "claude",
+        "window": "weekly"
+      }
+    },
+    "chatgpt": {
+      "display_name": "ChatGPT",
+      "short_name": "ChatGPT",
+      "display_order": 2,
+      "primary_window": "weekly",
+      "peak_band_bump": false,
+      "deepseek_pool": false,
+      "aliases": [
+        "gpt"
+      ],
+      "rate_meter": {
+        "meter_provider": "chatgpt",
+        "window": "weekly"
+      }
+    },
+    "kimi": {
+      "display_name": "Kimi",
+      "short_name": "Kimi",
+      "display_order": 3,
+      "primary_window": "monthly",
+      "peak_band_bump": false,
+      "deepseek_pool": false,
+      "aliases": [],
+      "rate_meter": {
+        "meter_provider": "kimi",
+        "window": "monthly"
+      }
+    },
+    "glm": {
+      "display_name": "GLM",
+      "short_name": "GLM",
+      "display_order": 4,
+      "primary_window": "weekly",
+      "peak_band_bump": true,
+      "deepseek_pool": false,
+      "aliases": [
+        "z.ai"
+      ],
+      "rate_meter": null
+    },
+    "grok": {
+      "display_name": "Grok",
+      "short_name": "Grok",
+      "display_order": 5,
+      "primary_window": "weekly",
+      "peak_band_bump": false,
+      "deepseek_pool": false,
+      "aliases": [],
+      "rate_meter": {
+        "meter_provider": "grok",
+        "window": "weekly"
+      }
+    },
+    "openrouter": {
+      "display_name": "OpenRouter",
+      "short_name": "OpenRouter",
+      "display_order": 6,
+      "primary_window": null,
+      "peak_band_bump": false,
+      "deepseek_pool": false,
+      "aliases": [],
+      "rate_meter": null
+    },
+    "ollama": {
+      "display_name": "Ollama",
+      "short_name": "Ollama",
+      "display_order": 7,
+      "primary_window": "monthly",
+      "peak_band_bump": false,
+      "deepseek_pool": true,
+      "aliases": [],
+      "rate_meter": null
+    },
+    "go": {
+      "display_name": "Go / DeepSeek",
+      "short_name": "Go",
+      "display_order": 8,
+      "primary_window": "monthly",
+      "peak_band_bump": true,
+      "deepseek_pool": true,
+      "aliases": [
+        "opencode go"
+      ],
+      "rate_meter": null
+    },
+    "cmdcode": {
+      "display_name": "Command Code",
+      "short_name": "Command Code",
+      "display_order": 9,
+      "primary_window": "monthly",
+      "peak_band_bump": false,
+      "deepseek_pool": true,
+      "aliases": [
+        "command code"
+      ],
+      "rate_meter": null
+    },
+    "opendesign": {
+      "display_name": "Open Design",
+      "short_name": "Open Design",
+      "display_order": 10,
+      "primary_window": "weekly",
+      "peak_band_bump": false,
+      "deepseek_pool": true,
+      "aliases": [
+        "open design"
+      ],
+      "rate_meter": null
+    },
+    "neon": {
+      "display_name": "Neon",
+      "short_name": "Neon",
+      "display_order": 11,
+      "primary_window": "5h",
+      "peak_band_bump": false,
+      "deepseek_pool": false,
+      "aliases": [],
+      "rate_meter": null
+    }
+  },
+  "providers": {
+    "claude": {
+      "call_provider": "anthropic",
+      "subscription_family": "claude",
+      "account_mode": "multi_login",
+      "billing_identity": false,
+      "default_account": null,
+      "transport_route": "anthropic",
+      "refusal_default_account": null,
+      "source_label": "api/oauth/usage · Claude Code login",
+      "allowed_provider_data": [
+        "account_stamp",
+        "credential_binding",
+        "extra_usage",
+        "frame_line",
+        "login",
+        "monthly",
+        "native_overage",
+        "native_quota",
+        "needs_login",
+        "opus_separate",
+        "reset_credits_age_seconds",
+        "reset_credits_observed_at",
+        "reset_credits_stale"
+      ],
+      "switch_unsupported_reason": null,
+      "credential_kind": "enrolled",
+      "settings_keys": [],
+      "capabilities": {
+        "quota_kind": "both",
+        "read_usage": true,
+        "renew": "background",
+        "switch_modes": [
+          "new_work",
+          "migrate"
+        ],
+        "running_account_semantics": "keep_login",
+        "switch_spends_quota": false,
+        "at_limit": "stop",
+        "concurrency_limit": null,
+        "model_families": [
+          "anthropic/"
+        ],
+        "billing_identity": false
+      }
+    },
+    "chatgpt": {
+      "call_provider": "openai",
+      "subscription_family": "chatgpt",
+      "account_mode": "multi_login",
+      "billing_identity": true,
+      "default_account": null,
+      "transport_route": "openai",
+      "refusal_default_account": null,
+      "source_label": "wham/usage · Codex login (auto-refresh)",
+      "allowed_provider_data": [
+        "account_stamp",
+        "limit_reached",
+        "plan_type",
+        "quota_state",
+        "token_expires_at"
+      ],
+      "switch_unsupported_reason": null,
+      "credential_kind": "enrolled",
+      "settings_keys": [],
+      "capabilities": {
+        "quota_kind": "windows",
+        "read_usage": true,
+        "renew": "automatic",
+        "switch_modes": [
+          "activate"
+        ],
+        "running_account_semantics": "follow_active",
+        "switch_spends_quota": true,
+        "at_limit": "stop",
+        "concurrency_limit": null,
+        "model_families": [
+          "openai/"
+        ],
+        "billing_identity": true
+      }
+    },
+    "kimi": {
+      "call_provider": "kimi-code-plan-global",
+      "subscription_family": "kimi",
+      "account_mode": "single_account",
+      "billing_identity": false,
+      "default_account": "main",
+      "transport_route": "kimi",
+      "refusal_default_account": "main",
+      "source_label": "coding/v1/usages · OpenCode credential",
+      "allowed_provider_data": [
+        "legacy_window",
+        "parallel_limit",
+        "user_level_name",
+        "windows_ratio"
+      ],
+      "switch_unsupported_reason": "no second Kimi subscription is enrolled to prove activation and rollback, and no concurrency or refusal probe is permitted",
+      "credential_kind": "opencode",
+      "settings_keys": [
+        "region"
+      ],
+      "capabilities": {
+        "quota_kind": "both",
+        "read_usage": true,
+        "renew": "none",
+        "switch_modes": [],
+        "running_account_semantics": "unknown",
+        "switch_spends_quota": null,
+        "at_limit": "stop",
+        "concurrency_limit": 4,
+        "model_families": [
+          "kimi-code-plan-global/"
+        ],
+        "billing_identity": false
+      }
+    },
+    "zai": {
+      "call_provider": "zai-coding-plan",
+      "subscription_family": "glm",
+      "account_mode": "single_account",
+      "billing_identity": false,
+      "default_account": "main",
+      "transport_route": "zai",
+      "refusal_default_account": "main",
+      "source_label": "api/monitor/usage/quota/limit · OpenCode credential",
+      "allowed_provider_data": [
+        "level",
+        "limit_rows",
+        "mcp_monthly"
+      ],
+      "switch_unsupported_reason": "no second subscription is enrolled to prove activation and rollback",
+      "credential_kind": "opencode",
+      "settings_keys": [],
+      "capabilities": {
+        "quota_kind": "windows",
+        "read_usage": true,
+        "renew": "none",
+        "switch_modes": [],
+        "running_account_semantics": "unknown",
+        "switch_spends_quota": null,
+        "at_limit": "stop",
+        "concurrency_limit": null,
+        "model_families": [
+          "zai-coding-plan/"
+        ],
+        "billing_identity": false
+      }
+    },
+    "grok": {
+      "call_provider": "xai",
+      "subscription_family": "grok",
+      "account_mode": "single_or_cred",
+      "billing_identity": true,
+      "default_account": null,
+      "transport_route": "xai",
+      "refusal_default_account": null,
+      "source_label": "v1/billing · OpenCode credential",
+      "allowed_provider_data": [
+        "period_end",
+        "period_start",
+        "prepaid_balance_usd",
+        "product_usage",
+        "token_expires_at",
+        "top_up_method",
+        "unified_billing"
+      ],
+      "switch_unsupported_reason": "no second Grok subscription is enrolled to prove activation and rollback; the other xAI credential is metered API billing, not a subscription switch",
+      "credential_kind": "opencode",
+      "settings_keys": [],
+      "capabilities": {
+        "quota_kind": "windows",
+        "read_usage": true,
+        "renew": "background",
+        "switch_modes": [],
+        "running_account_semantics": "unknown",
+        "switch_spends_quota": null,
+        "at_limit": "stop",
+        "concurrency_limit": null,
+        "model_families": [
+          "xai/"
+        ],
+        "billing_identity": true
+      }
+    },
+    "openrouter": {
+      "call_provider": "openrouter",
+      "subscription_family": "openrouter",
+      "account_mode": "credential_key",
+      "billing_identity": true,
+      "default_account": null,
+      "transport_route": "openrouter",
+      "refusal_default_account": null,
+      "source_label": "api/v1/credits + api/v1/key · OpenCode credential",
+      "allowed_provider_data": [
+        "credits_endpoint",
+        "keys"
+      ],
+      "switch_unsupported_reason": "no second key on the prepaid account is enrolled to prove a switch, and creating a key is outside this build",
+      "credential_kind": "opencode",
+      "settings_keys": [
+        "warn_below_usd"
+      ],
+      "capabilities": {
+        "quota_kind": "balance",
+        "read_usage": true,
+        "renew": "none",
+        "switch_modes": [],
+        "running_account_semantics": "unknown",
+        "switch_spends_quota": null,
+        "at_limit": "stop",
+        "concurrency_limit": null,
+        "model_families": [
+          "openrouter/"
+        ],
+        "billing_identity": true
+      }
+    },
+    "ollama": {
+      "call_provider": "ollama-cloud",
+      "subscription_family": "ollama",
+      "account_mode": "single_account",
+      "billing_identity": false,
+      "default_account": "main",
+      "transport_route": "ollama",
+      "refusal_default_account": "main",
+      "source_label": "api/balance · OpenCode credential",
+      "allowed_provider_data": [
+        "allowance_usd",
+        "period",
+        "purchased_usd"
+      ],
+      "switch_unsupported_reason": "no second Ollama Cloud subscription is enrolled to prove activation and rollback",
+      "credential_kind": "opencode",
+      "settings_keys": [],
+      "capabilities": {
+        "quota_kind": "both",
+        "read_usage": true,
+        "renew": "none",
+        "switch_modes": [],
+        "running_account_semantics": "unknown",
+        "switch_spends_quota": null,
+        "at_limit": "stop",
+        "concurrency_limit": 10,
+        "model_families": [
+          "ollama-cloud/"
+        ],
+        "billing_identity": false
+      }
+    },
+    "opendesign": {
+      "call_provider": "opendesign",
+      "subscription_family": "opendesign",
+      "account_mode": "single_account",
+      "billing_identity": false,
+      "default_account": "main",
+      "transport_route": "opendesign",
+      "refusal_default_account": "main",
+      "source_label": "Open Design funding-check + billing summary · saved Vela control login",
+      "allowed_provider_data": [
+        "eligible",
+        "funding",
+        "funding_check",
+        "model_covered",
+        "reset_modes",
+        "wallet_period_end",
+        "wallet_period_start",
+        "wallet_total_usd"
+      ],
+      "switch_unsupported_reason": "the meter reads the saved Vela prod control login; inference keeps its separate OpenCode key",
+      "credential_kind": "vela",
+      "settings_keys": [],
+      "capabilities": {
+        "quota_kind": "both",
+        "read_usage": true,
+        "renew": "background",
+        "switch_modes": [],
+        "running_account_semantics": "unknown",
+        "switch_spends_quota": null,
+        "at_limit": "unknown",
+        "concurrency_limit": 50,
+        "model_families": [
+          "opendesign/"
+        ],
+        "billing_identity": false
+      }
+    },
+    "opencode-go": {
+      "call_provider": "opencode-go",
+      "subscription_family": "go",
+      "account_mode": "single_or_cred",
+      "billing_identity": true,
+      "default_account": null,
+      "transport_route": "go",
+      "refusal_default_account": "main",
+      "source_label": "inference/go/v1/usage · OpenCode saved credential",
+      "allowed_provider_data": [
+        "window_statuses"
+      ],
+      "switch_unsupported_reason": "no second Go subscription is enrolled to prove activation and rollback",
+      "credential_kind": "opencode",
+      "settings_keys": [],
+      "capabilities": {
+        "quota_kind": "windows",
+        "read_usage": true,
+        "renew": "none",
+        "switch_modes": [],
+        "running_account_semantics": "unknown",
+        "switch_spends_quota": null,
+        "at_limit": "unknown",
+        "concurrency_limit": null,
+        "model_families": [
+          "opencode-go/"
+        ],
+        "billing_identity": true
+      }
+    },
+    "commandcode": {
+      "call_provider": "commandcode",
+      "subscription_family": "cmdcode",
+      "account_mode": "single_account",
+      "billing_identity": false,
+      "default_account": "main",
+      "transport_route": "cmdcode",
+      "refusal_default_account": "main",
+      "source_label": "v1/billing/credits + v1/usage/summary · OpenCode saved credential",
+      "allowed_provider_data": [
+        "error_status",
+        "free_credits",
+        "period_end",
+        "period_start",
+        "purchased_credits",
+        "window_statuses"
+      ],
+      "switch_unsupported_reason": "no second Command Code subscription is enrolled to prove activation and rollback",
+      "credential_kind": "opencode",
+      "settings_keys": [],
+      "capabilities": {
+        "quota_kind": "windows",
+        "read_usage": true,
+        "renew": "none",
+        "switch_modes": [],
+        "running_account_semantics": "unknown",
+        "switch_spends_quota": null,
+        "at_limit": "stop",
+        "concurrency_limit": null,
+        "model_families": [
+          "commandcode/"
+        ],
+        "billing_identity": false
+      }
+    },
+    "neon": {
+      "call_provider": "antigravity",
+      "subscription_family": "neon",
+      "account_mode": "multi_login",
+      "billing_identity": false,
+      "default_account": null,
+      "transport_route": null,
+      "refusal_default_account": null,
+      "source_label": "native agy quota observations and separate pooled local estimate",
+      "allowed_provider_data": [
+        "account_identity",
+        "account_state",
+        "assumed_resets",
+        "attribution",
+        "burn_per_hour",
+        "cache_hits",
+        "calibration_source",
+        "errored_calls",
+        "estimated",
+        "expired_windows",
+        "host_invocations",
+        "last_attempt_at",
+        "last_read_error",
+        "last_read_status",
+        "last_skip_reason",
+        "last_skipped_at",
+        "manual_reading",
+        "manual_reading_age_seconds",
+        "manual_reading_stale",
+        "measurement",
+        "native_invocations",
+        "next_read_at",
+        "observation_state",
+        "observed_windows",
+        "pending_future_calls",
+        "pending_future_max_skew_seconds",
+        "pending_future_skew_limit_seconds",
+        "plan_tiers",
+        "projected",
+        "projected_windows",
+        "reset_sources",
+        "saved_at_drain",
+        "signed_in",
+        "totals",
+        "validation_required",
+        "validation_since",
+        "validation_url"
+      ],
+      "switch_unsupported_reason": "Dan selects the account through the official native sign-in flow; no automatic switching is implemented",
+      "credential_kind": "local",
+      "settings_keys": [
+        "selected_at"
+      ],
+      "capabilities": {
+        "quota_kind": "windows",
+        "read_usage": true,
+        "renew": "none",
+        "switch_modes": [
+          "manual",
+          "record"
+        ],
+        "running_account_semantics": "unknown",
+        "switch_spends_quota": false,
+        "at_limit": "unknown",
+        "concurrency_limit": null,
+        "model_families": [
+          "antigravity/"
+        ],
+        "billing_identity": false
+      }
+    },
+    "ledger": {
+      "call_provider": null,
+      "subscription_family": null,
+      "account_mode": "ledger_estimate",
+      "billing_identity": false,
+      "default_account": null,
+      "transport_route": null,
+      "refusal_default_account": null,
+      "source_label": "usage ledger estimate · this machine's calls at list prices",
+      "allowed_provider_data": [
+        "opencode_providers",
+        "spend_usd",
+        "unlimited_calls",
+        "unpriced_calls"
+      ],
+      "switch_unsupported_reason": "a usage-ledger estimate has no login of its own; switch the provider's own account instead",
+      "credential_kind": "ledger",
+      "settings_keys": [
+        "concurrency",
+        "limits",
+        "providers",
+        "windows"
+      ],
+      "capabilities": {
+        "quota_kind": "windows",
+        "read_usage": true,
+        "renew": "background",
+        "switch_modes": [],
+        "running_account_semantics": "unknown",
+        "switch_spends_quota": null,
+        "at_limit": "stop",
+        "concurrency_limit": null,
+        "model_families": [],
+        "billing_identity": false
       }
     }
   }

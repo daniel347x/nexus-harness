@@ -104,7 +104,7 @@ function nativeScalars(event: any): Record<string, unknown> | undefined {
 
 // @beacon[
 //   id=opc-stream@nativeAdmission,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
 //   comment=Selects only scalar identity sequence attribution and native facts before asynchronous observation; no raw event body is carried behind a pending session lookup.,
 // ]
@@ -129,7 +129,7 @@ function nativeAdmission(event: any) {
 
 // @beacon[
 //   id=opc-stream@subscribeNative,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
 //   comment=One process observer drains scalar intake independently of identity lookup and consumes an exact ephemeral bus fence before scope return; received backlog and overlap dedup retain one writer provenance through retirement.,
 // ]
@@ -383,7 +383,7 @@ function subscribeNative(generation: string, pluginHash: string) {
 // @beacon[
 //   id=auto-beacon@OpenAIUsageTapPlugin,
 //   role=OpenAIUsageTapPlugin,
-//   slice_labels=opc-basic,
+//   slice_labels=opc-basic,opc-proxy-plugins,
 //   kind=ast,
 //   comment=Each location owns a synchronous metadata hook and event-only lifecycle publisher for the shared observer; actual generation/hash/state remain truthful and no model callback emits or waits on the private drain fence.,
 // ]
