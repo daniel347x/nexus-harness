@@ -186,9 +186,9 @@ def claude_card(record, *, live):
     to its card fact by one fixed table (§3.5). ``work.advisories`` is what §3.2 says it is, the codes that hold the
     collector and not an operator: the holds today's operator close (``automatic=False``, the record's own
     ``native_state_required``) does not hold, except a due wake and protocol attention, whose facts the card states
-    itself. An advisory is mapped nowhere else, so for every record ``settled(card)`` equals
-    ``settlement_blockers(record, require_native=True) == []`` and the operator close admits what today's admits but
-    for those two. A process that is gone keeps only what outlives it: its pending inputs, a pending recovery and a
+    itself. An advisory is mapped nowhere else. Native settlement holds remain unchanged; a retained failed recovery
+    is projected as attention rather than active recovery, without clearing its pending-recovery close hold.
+    A process that is gone keeps only what outlives it: its pending inputs, an active recovery and a
     durability fault. A closed episode reads the matching ``last_outcome`` stored with receipt completion; older
     records or another input's outcome read ``unknown``. Record-only attention is a fault, never a new work hold.
     ``turn.boundary_at`` carries the record's ``last_activity_at``; its monotonic

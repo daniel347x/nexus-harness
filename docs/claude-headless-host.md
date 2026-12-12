@@ -251,7 +251,7 @@ until the release.
 Catch-up then runs, in this order. `Send` waits for it through step 2; after that today's gates decide.
 
 1. Read to the current end of stdout through the normal loop: the suffix is parsed once by the
-   normal projector, and a partial frame stays unindexed. Rows lag through their usual backfill.
+   normal parser, and a partial frame stays unindexed.
 2. Run `permission()` on the exact committed frame of each request the record held. It is idempotent: a
    decided request resends its cached bytes, an undecided one is decided now. Unknown or dialog
    controls keep their escalation. A duplicate answer is harmless to the CLI.
@@ -348,7 +348,7 @@ count as `antigravity.(other)`. Slow-step records also carry `operation`, `calle
 
 | Method | Exact params / result |
 |---|---|
-| `health` | `{}`, optional `lifecycle_memory?: bool`, `neon_quiet?: bool` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`; `send_only_if_idle`: `send` takes `only_if_idle`; `hold`, `release`, `drain` in `implemented` and `hold`, `release`, `neon_gate`, `drain`, `quota_read` in `antigravity_operations` — `hold` signals that holds, release and decider-taking closes are live), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host), `unattended_roles_enabled` (true under D2), `root_search_hook` (the root-search hook's witness by Claude Code version, flagged generations, the guard's extra roots), `warm` (`{adopted, ended, pipe, uncertain}` lists of `cc-` IDs from this start; Adoption above), the four-key `rows_backfill` (`built_through` removed by line E), `agenda: 1`, `lifecycle` (core-computed collector index with no store read: `resident` by class, `past_grace {count, by_class, without_item}`, `causes_open`, `oldest_cause_age_s`, `closes_in_flight`, `close_stuck`, `defunct_children`, `deadlines`, `judged_last_minute`, plus `lifecycle.neon` carrying the start gate record, last-read login account `{identity, label}`, upgrade check, and local-only `validation_required` state), optional worker-thread `lifecycle_memory` (RSS/PSS from `/proc/*/smaps_rollup` per class and past-grace), optional worker-thread `neon_quiet` (machine-wide `/proc` quiet reading via `census.agy_processes`), and additive `load` observations (row debt, loop lag, startup and disk facts; Durable conversation rows below). |
+| `health` | `{}`, optional `lifecycle_memory?: bool`, `neon_quiet?: bool` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`; `send_only_if_idle`: `send` takes `only_if_idle`; `hold`, `release`, `drain` in `implemented` and `hold`, `release`, `neon_gate`, `drain`, `quota_read` in `antigravity_operations` — `hold` signals that holds, release and decider-taking closes are live), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host), `unattended_roles_enabled` (true under D2), `root_search_hook` (the root-search hook's witness by Claude Code version, flagged generations, the guard's extra roots), `warm` (`{adopted, ended, pipe, uncertain}` lists of `cc-` IDs from this start; Adoption above), `agenda: 1`, `lifecycle` (core-computed collector index with no store read: `resident` by class, `past_grace {count, by_class, without_item}`, `causes_open`, `oldest_cause_age_s`, `closes_in_flight`, `close_stuck`, `defunct_children`, `deadlines`, `judged_last_minute`, plus `lifecycle.neon` carrying the start gate record, last-read login account `{identity, label}`, upgrade check, and local-only `validation_required` state), optional worker-thread `lifecycle_memory` (RSS/PSS from `/proc/*/smaps_rollup` per class and past-grace), optional worker-thread `neon_quiet` (machine-wide `/proc` quiet reading via `census.agy_processes`), and additive `load` observations (loop lag, startup, WAL and disk facts, live owners; control-only store below). |
 | `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`, `context_target` (finite fraction in (0,1], immutable on resume), `labels` (seat provenance: at most 32 lowercase identifier keys with string/number/boolean/null values, e.g. title, kind, quick, manager_session, conductor id/n, seat_base; immutable: resume keeps them and refuses different ones). Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record; records also carry `first_launched_at` (kept across resumes) and `last_input_uuid`/`last_input_at` (the newest accepted Send, a recovery `continue` included). Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. Optional `preconditions: {socket_idle?: socket, seats_below?: N}` (contract rev 1 §5; `catalog/launch.py`), judged from cards under the launch lock before any admission or spawn: `LaunchRefused: socket_busy` (a busy non-Manager session on that socket) or `seat_cap` (N or more busy seats of roles worker, helper and base, less Conductor forks by their card's `fork_source: conductor` label: `quota_guard`'s count), naming the blocking ids, nothing written; one the host cannot judge yet is a `ValueError`. Health `launch_preconditions: 1` once it can judge; without `preconditions` a launch is judged as before. |
 | `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/settings/role/MCP apart from the re-resolved Workflowy URL token, whose change is journaled; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
 | `launch` with `fork_from` | A **fork** of the base `fork_from` (`cc-` id): a new session holding the base's whole conversation (`--resume BASE --fork-session --session-id NEW`; the base is untouched), built from the base's stored snapshot (prompt, settings and role policy byte-identical, MCP with only the Workflowy URL migrated; a fork of a Manager also carries the base's stored `agents.json` and recorded `request_env` byte-identically), so its first call reads the base from the prompt cache. The base must be host-owned, have a completed turn and its own turn closed now (`fork_blockers`: not starting, no input awaiting its result, no open turn, no pending recovery, ownership known; an idle live base or an ended one is fine) — except a **Manager base**, admitted only by that Manager's own self-fork: `fork_self_binding` is the context binding of the Manager's live generation (which only its own process tree holds), the call must ask for `role: worker` (a fork is never a second Manager), and the Manager's open turn is the conversation being copied, its transcript on disk standing for a completed turn; a self-fork of any other role refuses (`a fork never forks`). The fork has the base's role and cwd (Claude Code finds the base's transcript by cwd); `system_prompt` may be omitted (the base's is used), given it must equal it; model and effort are the caller's (a level change keeps the cache, a model change writes the base again). Records carry `forked_from`, `fork_base_call` (the base's last completed call when forked) and `fork_first_call` (the fork's own first completed call, the evidence for `oc_seat info`'s HIT/MISS line). A fork has no transcript before its first message: resuming one whose process ended first forks it from its base again (`resume_strategy: re-fork`), never an empty `--session-id` history; after its first turn it resumes its own conversation. A fork's process alone carries the source-alive boundary, frozen at its creation, while the current binary passes `fork_notice.probe` (`docs/claude-headless-manager.md`, *The false "tasks stopped" notice*; health `fork_notice_proof`). Health `seat_fork: 1`; a Manager self-fork also needs `manager_fork: 1`. |
@@ -373,13 +373,8 @@ count as `antigravity.(other)`. Slow-step records also carry `operation`, `calle
 | `get_context_usage` | Operator read: exact `execution_id` + current integer `generation`; asks that owned native process for context and applies its role/profile/launch target. Python `await client.context(execution_id,generation)` is the same call. No transcript/catalog/cumulative fallback. |
 | `context_status` | Private MCP callback: exact launch `execution_id` + generation capability `binding`, injected by the host, never model-supplied. No other params. Same measurement as `get_context_usage`; invalid/foreign/old-generation capability refuses. |
 | `begin_control` | U06 Manager-only nonblocking caller-ID form: `execution_id`, current integer `generation`, canonical caller `request_id`, `operation` (`set_model`, `apply_effort`, `interrupt`) plus the operation's existing params/authority. Durably binds the exact operation/params to that native request UUID; returns pending without awaiting native reply. Same ID/same request returns its receipt, changed request refuses. Detached native reply/readback reconciliation survives observer disconnect; query `control_receipt`, never repeat a lost operation. |
-| `replay` | Optional `execution_id`, opaque `cursor` (null starts at beginning), `limit` (1–500, default 100). Bounded metadata page: `events`, next `cursor`, `has_more`, `gap:false`. Foreign/ahead cursors refuse visibly. Host IPC `subscribe` and `permission_receipt` are retired. |
 | `raw` | Event `cursor`, optional byte `start:0`, `length:1048576` (max4 MiB). Returns `base64`, `next_start`, `total`, `has_more`. Exact bytes, including malformed UTF-8/newline spelling. Read all slices to reconstruct a large frame. No caller-selected file paths. |
 | `raw_frames` | `cursors:[…]`, optional `budget:4194304` (1 byte–4 MiB, clamped). Read-only whole frames, at most 1000 cursors and `budget` raw bytes per call, one open per stream. Returns `{frames:{cursor:{base64,total}}, remaining:[…], skipped:[{cursor,reason}]}`. Continue with `remaining` until empty; it is the unprocessed suffix, never a history cutoff. Skips (`oversize`, `no-raw`, `invalid-cursor`, `foreign-cursor`, `short-read`, `raw-unavailable`) use ordinary paged `raw`, preserving its errors and large-frame support. Health advertises the verb; older hosts keep the per-frame path. |
-| `rows` | `execution_id`, optional `scope` (default main for ordinary paging), `from_seq`, `by_origin`, `agent_window`, `incident_offset:0`, `limit:100` (1–500). Read-only durable row page; selectors and continuations below. Every reply includes stored `agent_info: [{generation, call, …stored info fields}]`, never re-derived from frames. In file mode (line R1) the four row verbs' `as_of` is their set's `built_through`, and a trailing `complete` set answers `queued`. |
-| `rows_changed` | `execution_id`, optional `scope:"main"`, `since_changed:0`, `after_seq:-1`, `limit:100` (1–500) → rows strictly after `(since_changed,after_seq)`, ordered by `(changed,seq)`, `has_more`, and when more, `next:[changed,seq]` from the last returned row. Pass both coordinates back; a tie group may span pages. |
-| `row_witnesses` | `execution_id` → `witnesses`, the whole exact-mirror list of `[kind,scope,uuid,fingerprint]` keys, not bodies or an event replay. |
-| `row_diagnostics` | `execution_id`, optional `scope`, `offset:0`, `limit:100` (1–500) → `diagnostics` in projection order, `has_more`, `next_offset` (null at end). An absent scope includes every scope. |
 | `background_task_input` | Read-only `execution_id`, `generation`, optional `tool_use_id` or exact `task_id`/`run_id` fallback → `{available, input, oversize}`. The input row carries `tool_name` and exact lexical `input_raw`, limited to 65,536 UTF-8 bytes by the table. Larger inputs report unavailable with `oversize: true`; no cropped command is classification evidence. Rows exist only for the active generation and are removed on exit or forget. |
 | `close_input` | `execution_id`, `generation`, optional `decider`, `force: false`, `binding` (rejects `authority`, `item` and other unknown keys). Operator action under `command_lock` using `session_card.may_close`: `force: false` keeps operator `close_blockers` (advisory holds waived); `force: true` requires a decider kind other than `unknown`, `collector` or `keeper` (else `ValueError`), skips blockers while still checking ownership, and on an unattached `owner: "unknown"` record with an alive witnessed frontend terminates by witness (an absent frontend is refused `gone`). A verified live `binding` (`CC_CONTEXT_BINDING` / `AGY_CONTEXT_BINDING`) attests the decider to `manager` or `session`. Records `decider` on `record.close.decider` and `input_close_authorized`, queues one `end_session` on channels or EOF on pipes behind the single writer, and hands off to the host-owned `close_task.run` (30 s exit wait, SIGTERM, 10 s, SIGKILL, 10 s, `close_stuck`, census + release checklist). Returns `{status: "input_close_queued", settlement: "not_claimed", decider}` or `SendBusy` with `may_close`'s code (`own_turn`, `pending_input`, `wake_due`, `retry`, `work_unknown`, `schedule`, `schedule_unknown`, `not_ready`, `owner_uncertain`, `closing`, `gone`). Never use this as a silence policy. |
 | `hold` | `execution_id`, `class` (`tenure` \| `base` \| `stays`), `ref` (short scalar; `stays` names `item:<n>`), optional `expiry` (future wall time or null), optional `decider` → `{hold, card}` under `command_lock`. Binds the collector only (never refuses an operator or forced close), clears `settled_since`, survives resume across generations, is admitted on `closing` or closed resumable sessions, and refuses `forgotten` tombstones. Unknown class or past expiry raises `ValueError`. |
@@ -402,9 +397,9 @@ the full original and restores absent files without replacing existing ones,
 then calls `reinstate`. A pending forget must finish first. On a host predating
 `reinstate`, files return for native resume and the command names the Manager's
 guarded restart; run the same command again afterwards. The transcript and
-History retain earlier turns; pre-trim derived rows are not rebuilt. Seeded raw
+History retain earlier turns; no derived row is rebuilt. Seeded raw
 stream ends keep those restored bytes from becoming reconciliation gaps at the
-next host start. The next generation starts the host's row view again.
+next host start.
 
 The host uses one background worker and its existing SQLite connection. Each
 exact-sid deletion batch commits at most 2,000 rows, checks elapsed work in small
@@ -412,21 +407,21 @@ SQL steps (2 ms work budget, 3 ms adaptive transaction target, 20 ms slice ceili
 and gives pending socket I/O eight zero-delay loop turns before the next batch.
 The sid-equality subquery selects a bounded rowid set; the outer delete uses only
 primary-key lookups, never a scan of that sid's entire range. It deletes from
-`events`, `receipts`, `controls`, `escalations`, `workflowy_invocations`, `recoveries`,
-`results`, `background_task_inputs`, `rows`, `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents`,
-`stream_ends`, then removes `<state>/<uuid>/`, the recorded transcript and its
+`receipts`, `controls`, `escalations`, `workflowy_invocations`, `recoveries`,
+`results`, `background_task_inputs`, `stream_ends` and the session's
+`observations`, then removes `<state>/<uuid>/`, the recorded transcript and its
 sibling `<uuid>/` subagent folder in an executor. Missing paths are already gone.
 Only afterwards does one committed record write clear `forget_pending`.
 The tombstone is never deleted; no `VACUUM` runs, so the database file keeps its
 size and SQLite reuses the freed pages.
 
-`empty_sid: true` uses the same worker for exactly `rows`, `row_parts`,
-`row_keys`, `row_diagnostics` and `row_incidents` with SQL `sid = ''`. It leaves
-empty-sid `events`, `escalations`, `quota_checks`, `observations` and
-`observer_recoveries` untouched, and removes no files or session records.
-Its durable `meta.forget_empty_sid` marker is `started` before admission and
-`complete` after deletion; `started` resumes after bind. Its accepted/current ID
-is `""`. The Manager runs `bash scripts/oc.sh history junk` once after the guarded
+`empty_sid: true` passes the same worker an empty owner; the conversation
+payload tables it used to clear are gone, so it only writes the durable
+`meta.forget_empty_sid` marker (`started` before admission, `complete` after)
+and leaves `escalations`, `quota_checks`, `observations` and
+`observer_recoveries` untouched. It removes no files or session records.
+Its accepted/current ID is `""`. The Manager runs
+`bash scripts/oc.sh history junk` once after the guarded
 restart; the CLI prints admission and health progress until completion or Ctrl-C.
 Stopping that monitor never cancels deletion. An older host gets one line saying
 it needs the Manager's restart, with no `forget` call or fallback deletion.
@@ -636,8 +631,9 @@ without a host restart. OpenCode installs and hot-loads its plugin with `restart
 
 ### Live escalations and journaled recovery
 
-Only attention alerts persist in `escalations`; ordinary operational notices remain events.
-The plural `incidents` feed is retired. Singular `incident(execution_id,incident_id)`
+Only attention alerts persist in `escalations`; ordinary operational notices are
+returned to the caller (and to `service.log`), never journaled. The plural
+`incidents` feed is retired. Singular `incident(execution_id,incident_id)`
 reads the current retained alert and disposition, or null. Each retained alert includes:
 
 ```json
@@ -1032,7 +1028,7 @@ is refused; `--notify-manager` is retired (accepted with a note). `--account`, `
 `--compact-store`, `--resume`, `--launch-manager` and `--notify-manager` belong to guarded mode. Combining any of
 them with `--warm` is an argument error before queue detachment or host effects. `--compact-store` converts
 `host.sqlite3` (directly on `owner.store.db` outside any transaction, bumping `meta.working_store_compaction_generation`
-before `VACUUM`) and offline `rows.sqlite3` to `auto_vacuum=INCREMENTAL` + `VACUUM` once on the forward guarded path
+before `VACUUM`) to `auto_vacuum=INCREMENTAL` + `VACUUM` once on the forward guarded path
 after proved native and old-host absence, never during `--warm` or recovery. Ordinary
 **Use LABEL for new work** remains immediate and restarts nothing.
 
@@ -1339,21 +1335,22 @@ still read the table. Result copies are rows
 of their own (`results`: each native result's identity for duplicate detection, and a background
 result's summary), written once and never
 part of the session record. An ended session leaves memory once its exit is journaled (owner gone, no
-durability failure): `state`, `list`, `replay`, `raw`, `receipt`, `control_receipt`, `release_input`,
+durability failure): `state`, `list`, `raw`, `receipt`, `control_receipt`, `release_input`,
 `resolve_*`, `resume`/`reconnect` and follow-ups read its stored record, as after a host restart. That
 release still runs if final Supervisor bookkeeping raises, so a later forget is visible immediately.
-The `events_by_session` index serves conversation replay. `stream_ends(sid,generation,stream,end)`
+There is no conversation-event index or replay verb: the native transcript and raw files are the
+conversation source. `stream_ends(sid,generation,stream,end)`
 is a direct checkpoint table, forgotten with the other per-session tables. Raw appends and committed
 channel frame or byte advancement maintain it in their own transaction. A missing checkpoint is zero,
 never an event aggregate. The one-time Phase 2 startup transfer seeds existing checkpoints; ordinary
 starts do not revisit stream history. The old `meta.stream_ends_through` watermark remains deleted.
-An older store without the session index builds it once and moves old records' result
-copies into rows (fresh-copy timings below), journaled in `meta` and `service.log`.
+An older store moves old records' embedded result copies into the `results` table once,
+journaled in `meta` and `service.log`.
 
 `background_task_inputs` retains exact lexical primary Bash and explicit background tool inputs,
 up to 65,536 UTF-8 bytes, outside the session's lean task summaries. Task/run correlation works
 in either frame order. Oversize inputs retain only an explicit unavailable marker. Observations and
-doorbells use this control table, never `events` or a raw-file fallback. Generation exit and forget
+doorbells use this control table, never a raw-file fallback. Generation exit and forget
 wipe its rows; the old task pointer index and coverage trigger are removed.
 
 ### Call timings for the usage ledger
@@ -1369,115 +1366,30 @@ a call with any frame a channel reader found already written when it started or 
 `clear_infrastructure_error`), because that read time is not the frame's. Native Agent child frames are not
 timed. Old days' files stay; removing one loses only clocks not yet loaded.
 
-### Durable conversation rows (prepared; operator activation remains gated)
+### The control-only store
 
-The same private `host.sqlite3` also holds display-row structure and raw-frame witnesses, not prose
-bodies: `rows`, `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents`, `row_sets`, plus per-session
-`working_store` maintenance state. Streamed text/thinking/tool-input witness lists live in `row_parts`, not growing
-copies in `rows.body`; row reads hydrate only that row's still-active lists, and `SqliteRows.collect_parts` removes
-superseded entries using `SqliteRows.decode`'s exact active-list predicates while keeping active/interrupted lists and
-counts intact. In file mode, the Projector seeds readable non-tombstoned legacy sets (including complete idle sets)
-into `rows.sqlite3` and supplies bounded 61,440-byte candidate and legacy-replacement proof pages over `_Link` so
-`Host.maintain_working_store` deletes obsolete legacy tables (`row_sets` last) and retires finalized content-block
-deltas via `Store.retire_stream_batch` while keeping starts/stops, finals, coalesced `system/thinking_tokens` notices,
-and all operating events intact. Replay surfaces schema-1 `retention` coverage and local revisions; row answers expose
-`source_revision` and `source_complete`; retired individual cursors raise coded `event_not_retained` and missing raw
-files raise coded `raw_unavailable`. New permission and incident writes use compact canonical v2 storage (`request_ref`
-instead of duplicated `request_raw`), while historical v1 rows stay readable until whole-conversation `forget`.
-One shared `RowProjector`/`project_through` interprets the log for both the live writer and backfill.
-Every host append passes the synchronous rows hook, inside the existing native-read batch (or one
-append batch outside reads); rows derived there commit with its raw events. A storage failure rolls
-the whole read back. A projection-only failure rolls back to its SAVEPOINT, reloads the backend's
-in-memory state and marks that set `unreadable` in the same transaction, so raw events still commit.
-Row `seq` is dense from zero **within each scope**, permanent across process generations; `ordinal`
-is arrival order across scopes. `changed`/`body_changed` are durable global **event** seqs.
+`host.sqlite3` holds control facts only. Its Claude side is `sessions`, `cards`
+and `catalog_meta`, `receipts`, `controls`, `escalations`,
+`workflowy_invocations`, `recoveries`, `results`, `quota_checks`, `observations`,
+`observer_recoveries`, `stream_ends`, `background_task_inputs`, `agenda` and
+`meta`; its Neon side is the five typed tables and their satellites. There is
+no conversation journal, display row, working-store state or projector. A v1
+store's payload tables (`events`, `working_store`, the `row_*` tables,
+`permissions`, `incidents`, `task_inputs`, `watch_coverage`, `watch_notices`) are
+dropped at open; the Claude control facts and the Neon controls transfer in two
+separate, self-contained schema transactions, and
+`rows.sqlite3` is removed; `rows.py`, `projector.py`, `claude_rows_compare.py`
+and `docs/architecture/opc-rows.md` are removed with this join.
+`scripts/session_display.py` owns the pure session-metadata display fields
+(`host_row_fields`); it does not parse conversation bodies. `ClaudeReader` reads
+Claude bodies from the native JSONL, and the shared `agy_transcript.py` parser
+reads Neon bodies. `ClaudeFacade` uses those two sources; there is no
+`PaneReplaySource` or host events/tool_step body route.
 
-Each row-family response includes `epoch`, `status`, `built_through`, `counts` (scope → row count),
-and `as_of`. The last two watermarks are numeric global event seqs, not cursor strings: built_through
-is the consumed prefix, as_of the newest committed event of this session when the synchronous read
-answered. No await splits a reply's reads. The backend's internal built_through property converts its
-stored number to `identity:seq` for replay; this does not change event cursor semantics.
-Epochs are durable `rows-…` identities; `complete|queued|running|unreadable` records ownership/availability.
-Absent rows answer `epoch:null,status:"queued",built_through:0,counts:{}`; a consumer falls back.
-Only a complete set is current. An append projects a complete set only when an indexed range of at
-most 251 entries proves at most 250 events remain (global seq differences are not event counts).
-Otherwise it queues the set in that same batch and wakes backfill; no old-log catch-up runs inside
-the append. While queued/running the live writer appends raw events but never projects them, and
-only backfill does. An unreadable set retains a short `reason` and `at` (epoch seconds) in its own row;
-appends still commit raw events, and backfill never retries it. A new session starts complete and empty.
-
-`rows` returns `{rows,epoch,status,built_through,counts,incidents,incident_count,as_of,has_more,
-next_from_seq}`. Every row includes `scope`, `seq`, `ordinal` and the projector's structure/witnesses.
-With no selector, it returns the last `limit` rows of the named scope (main when absent).
-`from_seq` is an inclusive scope position, with forward pages; if has_more, next_from_seq is the next
-scope position, otherwise null. `by_origin` selects the exact creating event cursor (optional scope
-filters it). The three selectors `from_seq`, `by_origin`, `agent_window` are mutually exclusive.
-`incidents` is independently paged, at most 100 from incident_offset, with the full incident_count;
-advance incident_offset by the returned count until that total is reached, even if rows are empty.
-
-**Agent windows use another coordinate, never scope seq.** `agent_window:[lo,hi]` selects every
-`agent:*` scope in global ordinal order with **exclusive** bounds `lo < ordinal < hi`. `lo` may be
--1, `hi` may be null (to the tail). Absent scope includes all agents; one explicit `agent:…` scope
-filters to it; explicit `scope:"main"` is contradictory and refused. Window replies have
-next_from_seq:null; when has_more, `next_after_ordinal` is the last returned ordinal. Continue with
-`agent_window:[next_after_ordinal,hi]`. This loses or repeats no rows across interleaved scopes.
-The `(sid,ordinal)` index bounds the read to that window, rather than replaying the conversation.
-
-On first open, migration registers `row_schema:1`, seeds queued sets using the session-events index,
-and journals `migration_rows` plus one service-log line; it does not build rows on the startup path.
-Startup inventories `sessions` plus `row_sets`, excluding sid `''`, and seeks `MAX(seq)` once per known
-conversation instead of grouping every event. Tombstones and conversations without events seed nothing.
-It requeues a complete set left behind its log by an older host, without changing epoch or positions.
-Unparseable or unusable row-set metadata becomes that set's persisted `unreadable` status with a short
-reason and timestamp in the detecting batch, using the full empty metadata shape. Raw events and stored
-row witnesses are retained. Requeue never turns `unreadable` back into `queued`. There is no rebuild verb:
-removing that sid's `row_sets` row lets the next start seed a fresh queued set. A full offline re-projection
-also clears that sid's other five derived row tables (not events or raw files), so old keys/positions
-are not reused.
-
-`Host.backfill_rows` starts after the supervisor and stays alive, waking whenever an append queues a
-set. Its in-memory queue refreshes on wake, not by rescanning event history each round. It walks sets
-round-robin, live sessions first, one page per set per round: at most 250 events and a named host
-`ROW_SLICE_MS = 20` elapsed target, checked before each page/event with 10 ms reserved for the FULL-sync
-commit/checkpoint (`ROW_COMMIT_HEADROOM_MS`), not an assumption that committing is free. At least one event advances
-even if that event or the page read alone spends the work budget. The task freezes the retained startup heap
-into cyclic GC's permanent generation after bind: reference counts still free replaced acyclic records and
-new cycles collect normally, without re-walking the old record cache during every full GC. Task exit unfreezes
-it; no full collection or startup scan is added. Each page is one transaction; eight
-zero-delay loop turns **between** pages let socket accept/read/dispatch/write finish so list/state/Send
-keep running. Tombstones are rechecked before every page; a deleted set is never recreated. The page
-that reaches the tail marks complete with its rows and watermark. Interruption resumes at built_through.
-A failed page rolls its projection back to a SAVEPOINT and persists `unreadable` in that same batch;
-other sets continue. This status survives restart; there is no automatic rebuild/retry path.
-
-Health advertises the four methods, `row_schema:1`, and `rows_backfill:{status,error,remaining_sessions,
-unreadable}`. Backfill status is idle/running/complete/failed; a task-wide failure names
-its exception class and message (cropped to 200 characters) in error, otherwise null. Complete means
-no queued/running set remains, not that unreadable sessions were silently accepted or the task ended.
-remaining_sessions includes those not complete;
-unreadable lists execution IDs (a set's own watermark is its `built_through` in the row verbs). These answers
-come from in-memory counters/maps filled once after startup requeue and updated only after an outer
-`Store.batch` commits, including row-set replacements and forget/junk deletions. A rolled-back batch
-never publishes its changes; health does not decode every row-set body on every call. The pane reads
-complete rows first, cold-opening at the newest page; missing/building/unreadable rows or an older host
-use the same full forward replay from event zero. That fallback retains its two-second budget and
-continuations, 32-index LRU and aggregate summary-byte eviction, but no per-conversation refusing bound.
-Native transcripts retain their own reader limits. Operator activation/restarts remain gated;
-never start a Host on a copy containing real records (reconstruction can schedule real recoveries).
-The offline proof tool reads an already-backfilled backup copy and raw files read-only:
-`python3 scripts/claude_rows_compare.py dump --store COPY --raw-root RAW --source replay --out REPLAY`
-and the same command with `--source rows --out ROWS`, then `compare REPLAY ROWS`.
-Both dumps must use the same copy; they contain private previews and belong under `/tmp/opencode/`.
-The rows source loads stored structure, parts, diagnostics and agent attribution through the same pane
-wire/body renderers, without replaying the projector. It refuses absent/building/behind row sets.
-
-Health also adds `load:{loop_lag_ms_max_60s,rows_behind_sets,rows_behind_events,startup,wal_bytes,free_bytes,sessions_held,sessions_running}`.
+Health's `load` carries no row debt:
+`{loop_lag_ms_max_60s,startup,wal_bytes,free_bytes,sessions_held,sessions_running}`.
 `sessions_held` counts the sessions the core holds in memory and `sessions_running` those whose native process has
 not exited (no store read); the minute vitals log (`oc.sh vitals`, `docs/vitals.md`) records them.
-`rows_behind_sets` counts queued/running sets only, never unreadable sets; `rows_behind_events` is the
-exact number of their session events after each set's watermark. It counts indexed per-session suffixes
-once at open, then updates over newly appended or projected ranges and bounded forget deletions, never
-subtracting global sequence numbers or recounting history on each health call/backfill page.
 The serve-owned 1-second ticker measures how late each wake fires; the lag field is the maximum over
 the last 60 seconds (zero before a sample). It observes only, never kills, restarts or gates work.
 `startup` carries this process's exclusive `store_open_ms`, `migrate_ms`, `reconstruct_ms`,
@@ -1699,8 +1611,7 @@ written once the cards are complete) says `start_settled` did not change. During
 `start_settled` changed (the stamp is then dropped until the restage completes) or that nothing vouches for (a forced
 rebuild, another host's unfinished restage, records rewritten in place), or after an older writer, every record, as
 before (`load.startup.walk` says which), each record read by its key and kept nowhere. A folder removed under a settled record
-is marked at its next walk or write, not at start. `rows_backfill` no longer carries the per-conversation
-`built_through` map. **Memory holds what is live:** no record is held at open, and nothing in production reads the
+is marked at its next walk or write, not at start. **Memory holds what is live:** no record is held at open, and nothing in production reads the
 whole store. While the Catalog builds or repairs its cards, v1 `list`, `program_activity` and a login-expiry
 recovery's peer choice (`Host.expiry_peer`) wait for it (`Host.catalog_built`; `health`, `state` and sends answer
 meanwhile), and the card selections the core reads answer
@@ -1708,31 +1619,36 @@ from the cards that follow their records plus what the start's whole walk noted 
 `malloc_trim` once the Catalog serves). The old list path's inventory (`Store.cached_sessions`, the oracle's) is
 filled only by a stand-in host or a test's mid-batch read. Under group sync the store keeps each live session's last
 write (`session_cache`, line R2's record filter) and no other. The start's retained heap is frozen once the start is
-done, in both rows modes (`StartHeapFrozen`), so a full collection never walks it. **The open reads no history:** the
-result-copy scan runs once per store (`meta.migration_unit2_scanned`), the legacy row sets are requeued only inline at
-their first registration, after an older writer or after a file-mode run, and file mode keeps no row counters. The
-agenda's hook is `Store.journal_hook`, inside `Store.put`; its own commits, and the watch coverage's unchanged
-refresh, are deferred under group sync. What the agenda remembers of a transaction (the rowids it derived at their
+done (`StartHeapFrozen`), so a full collection never walks it. **The open reads no history:** the
+result-copy scan runs once per store (`meta.migration_unit2_scanned`) and no row set or conversation table is read. The
+agenda's hook is `Store.journal_hook`, inside `Store.put`; its own commits are deferred under group sync.
+What the agenda remembers of a transaction (the rowids it derived at their
 write point, the position it wrote) is taken on only when the store reports that transaction committed
 (`Store.journal_commit_hook`), so a rolled-back write's rowid, reused by another writer, is derived like theirs.
 
-### Line R1 · the row projection
+### Line R1 · retired conversation rows
 
-- **File mode is now the default.** Host `row_sets`, its inline writer and backfill task are retired. `rows_switch` accepts `file` or `status`, not the removed inline storage mode.
-- **Intermediate branch boundary:** `rows.py`, `projector.py`, the row payload tables and `claude_rows_compare.py` remain unchanged until Phase 3 removes them. Their legacy-schema dependencies mean standalone Phase 1 Projector execution is transitional/unavailable, not a supported activation. The unit joins Phases 1–4 before deployment; no compatibility view or recreated `row_sets` table bridges this boundary.
-- **Control maintenance stays independent:** an unavailable Projector does not stall surviving control TTL steps, Neon closure cleanup or adaptive idle-gated page reclamation.
-- `health.rows_projection` (file mode only): `{mode, next, projector: {state, pid, restarts, by, lag_ms, behind_sets, unreadable, backfill, rebuild, check, open_ms, set_aside, max_work_ms, max_commit_ms, …}}`, where `by` is `fork_parent` or `disk`. Contract [ap:8QQOSQ]; clarification [ap:BQKQDF] 72.
-- **The read-only proof on a store that must not be written:** `python3 -B scripts/claude_rows_compare.py --file --raw-root ROOT (--sessions IDS | --sample N) --out-dir /tmp/opencode/NEW` opens the store read-only and has the Projector project those conversations from empty sets into a scratch rows file (a `rows_path` is refused inside the live state root). It then compares every page and scope of the four verbs with the inline rows, byte for byte except the epoch, and the rows file's pane rendering with replay.
+The row projection is removed in this candidate. `rows.py`, `projector.py`, the
+six `row_*` tables, `row_sets`, `working_store`, `rows.sqlite3`,
+`claude_rows_compare.py` and `docs/architecture/opc-rows.md` are gone; there is
+no `rows_switch`, `rows_changed`, `rows_backfill` or `health.rows_projection`,
+and no projector process or watcher to start. A v1 store's payloads are dropped
+at open, the surviving control facts are kept, and session metadata is projected
+by `session_display.py` (conversation bodies are read by `ClaudeReader` and
+`agy_transcript`). Control maintenance is independent:
+its TTL steps, Neon closure slices and adaptive idle-gated page reclamation do
+not depend on any row machinery. Contract [ap:8QQOSQ] and clarification
+[ap:BQKQDF] 72 describe the retired design and are not live behavior.
 
 ### Line R2 · group sync
 
 - **Two modes, one switch, read at start** (`claude_headless/syncer.py`; contract [ap:GVRRGJ]): `meta.sync_mode` is `inline` (absent: today's host, unchanged) or `group`; the core verb `sync_switch` (`to: inline | group | status`, reached as `claude_host.sh call sync_switch`) stores the next start's mode. Scratch hosts only: `syncer.start_override(mode)`, or `CLAUDE_HOST_SYNC` for a host built with a test launch builder (the rig's `CLAUDE_RIG_SYNC`). `health.sync` carries the mode, state, `store_epoch`, cycles, log and raw (channel-file) syncs, the barrier's wait and the tail's wake lag (histograms), the barrier's wait split by part for a writer's, a Send's and any other barrier (`barrier_split`: rounds missed, the covering round's syncs, the wake's crossing, the slowest few), the Syncer thread's syscalls by wall time (`syscalls_ms`) and the log rounds by phase and wave width (`log_round_parts_ms`, `wave`), the channel files (`channels`: synced for barriers, owed and at a clean stop; how many are read past what is durable), a control frame's reader wake (`reader_wake`: its path, and each way's crossing to the wake and to the reader's task running again), syncs on the core's thread by site (`core_syncs`; the inline ones also as `inline_syncs`, with their time), checkpoints (the core's own as `tail`), log bytes (`largest`, `restarts`), the record filter (`records`), a launch's new files and directories handed to the log round and each launch's parts by wall time (`launch`) and `durable` (each synced file's length at its last completed sync, relative to the state root).
 - **What group mode changes:** the core's connection runs `synchronous=NORMAL` and `wal_autocheckpoint=0`. A channel file is read as inline reads it, with no sync on the read path (clarification 105): the Syncer thread (`claude-syncer`) is the tail, waking a reader that has caught up when a one-shot inotify watch (or a 50 ms sweep) finds its file grown. It wakes it when a 100 ms read-coalescing window ends, so one read and its fixed cost take the window's frames, and at once when the new bytes hold a control frame (a request, response or cancel) or a turn's result, so a callback, and a turn's end that a caller's next Send waits on, is never held behind the window (clarification 110; `channels.coalescing`). A control frame's wake goes to the front of the loop's ready queue, and on CPython's selector loop its reader's task resumes there too, so a callback request is never held behind the loop's queue either; every other wake keeps its order (clarification 132). The Syncer syncs the log: after reading the store's commit count, the host-appended files dirtied for it and the channel files a waiting barrier needs, one after another (clarification 129: an adaptive wave, a burst's round of four or more files at once, shortened those rounds but cost B2 about 20 ms at p99 over W1, so it is a scratch host's `CLAUDE_HOST_SYNC_WAVE` for the width and `CLAUDE_HOST_SYNC_WAVE_FROM` for the threshold, for measuring; `health.sync.wave.ways` counts each way's rounds by size), then the log once, at once for a waiting barrier or at least every 25 ms while commits are pending; then one wake of the loop. The read batches, the writer's evidence, `send`, `launch`, `collection.collect_session` and the control path (a control's issue and its reply's commits; `dispatch_control` and `begin_control` answer their caller only after the barrier: clarification 134) commit deferred and wait at the barrier before they write to a CLI, answer a caller or start a process (the collector's close keeps its journal inline); `launch` also makes its new directories and files, its own and the builder's (`build_launch`'s `write`), with no sync on the core's thread, and the round its barrier before the spawn waits for syncs them before the log; a barrier acting for a session (the writer's, `send`'s) also waits for that session's channel files to be synced through everything its readers had read, so whatever was decided from them is on disk first. A Send's or steer's reply is written to its caller by the barrier's release itself, the moment the sync holds, and its connection writes no second packet (clarification 125(b); `barrier.replied_in_release`). The writer's barrier for an answer decided in a read waits for that read's commit, which holds the request's event, its decision and its intent, and for the channel bytes read when it was decided, not for later commits or frames (clarifications 121 and 123). Every other commit is synced inline before it returns, named by site. Adopted channel files after a run that did not stop cleanly count as durable only once synced again (in the background), and a clean stop syncs every channel file read past its durable length.
 - **The log restarts:** a checkpoint thread copies the log back on its own connection, PASSIVE only, 1,000 frames at a time; once the log holds 4,096 frames the core, right after a commit, copies the last few itself (one PASSIVE checkpoint of at most 256 frames that never waits on a lock: two syncs), so its next write restarts the log (SQLite syncs the header then). Both are counted in `core_syncs` by site. So that a device stall never becomes a long step on the core's thread (clarification 110), the core skips that tail while a log round's syncs are in flight and for 2 s after a tail or a log round took over 25 ms (`checkpoints.tail.skipped_by`); the log then grows until the device recovers, and past about 1 GiB only a sync in flight holds the tail, so it stays bounded (`log_bytes.largest`, `restarts`).
-- **The record when it changes (R2.13):** activity timestamps and non-null subagent cursor changes retain bounded coalescing; `last_native_cursor` is no longer written. The existing flush and Catalog live-field publication remain, while adoption and rollback keep committed stamps without scanning events to re-derive activity.
+- **The record when it changes (R2.13):** activity timestamps and non-null subagent cursor changes retain bounded coalescing; `last_native_cursor` is no longer written. The existing flush and Catalog live-field publication remain, while adoption and rollback keep committed stamps without a history scan to re-derive activity.
 - **Crashes and failure:** a Send is never blindly replayed. Warm adoption restores active Workflowy response decisions from `workflowy_invocations`; other native callbacks keep only generation-local memory and are re-observed when the CLI redelivers them. Existing boot-epoch, raw short-read and unhealthy-durability handling remain in `syncer.py`; acknowledged effects still require their covering sync.
 - **Acknowledged only once synced:** `receipt`, `session`'s `last_receipt`, duplicate Send and pending `control_receipt` retain the core and Reader durability fences. Admission now allocates its compact receipt and monotonic sequence, updates the session and journals its input in one transaction in both sync modes, before stdin is queued. A rollback restores live state and never reaches the writer. Raw obligations remain owned under `raw_lock` until synced or returned, and the writer rechecks storage at the actual write. The removed public permission receipt has no fence route.
-- **Proofs:** `scripts/test_claude_syncer_group.py` (the same store either mode, the acknowledgement fence on every route and the writer's guard at the write, the rule that bites, the held Syncer, the launch's barrier, the fall back, a control frame's wake and its task at the front of the loop's queue, a Send's one reply by the release, the log's restart and the tail held on a slow device, no sync on the read path and the barrier's channel sync, the collector's deferred commits, the control path's deferred commits and its caller's answer after the barrier, a launch's files synced by its pre-spawn round, the record filter, its flush budget and the card's live fields through a held write, and its re-derivation) and `scripts/test_claude_syncer_crash.py` (`kill -9` under that delivery rule, `callback_rule`, and an imitated machine crash on ten stand-ins, every Send acknowledged by its reply or a receipt read kept, that names the events past each cut channel file and every reader's answer; the rows rebuild's `short-read`).
+- **Proofs:** `scripts/test_claude_syncer_group.py` (the same store either mode, the acknowledgement fence on every route and the writer's guard at the write, the rule that bites, the held Syncer, the launch's barrier, the fall back, a control frame's wake and its task at the front of the loop's queue, a Send's one reply by the release, the log's restart and the tail held on a slow device, no sync on the read path and the barrier's channel sync, the collector's deferred commits, the control path's deferred commits and its caller's answer after the barrier, a launch's files synced by its pre-spawn round, the record filter, its flush budget and the card's live fields through a held write, and its re-derivation) and `scripts/test_claude_syncer_crash.py` (`kill -9` under that delivery rule, `callback_rule`, and an imitated machine crash on ten stand-ins, every Send acknowledged by its reply or a receipt read kept, that names the events past each cut channel file and every reader's answer; the retired rows rebuild's `short-read` history is not exercised).
 
 ## Seats through the oc_* scripts
 
@@ -1749,29 +1665,22 @@ not `native_session_id`, `cc-UUID` or `opencode_session_id`.
 unchanged default `worker`. The Manager keeps the same private workspace, generation, native
 owner and immutable launch facts; its `result_required` label is false and its typed
 `labels.manager_session` is retained. Explicit worker requests keep their old launch hash.
-Health advertises `antigravity_manager: 1` and `antigravity_events: 1`. New Send receipts
+Health advertises `antigravity_manager: 1` and `antigravity_feed: 1`. New Send receipts
 include `durable: true` through the existing durable admission; that is not native consumption
 or a completed answer. Receipt lookup remains by exact execution and message UUID, including
 an original-generation receipt after native resume changes the current generation.
 
-Read-only native `events(execution_id, offset=0, limit=100)` returns schema version 1,
-Store identity, execution and host UUID, current generation, stable projection epoch, total,
-next offset, `has_more` and ordered `rows`. Each row has a stable UUID and sequence, source
-generation, native conversation and step, native type/source/status, timestamp, model and
-exact text with byte size. Explicit user input and model planner prose are distinct from
-metadata. Tool observations and system data remain metadata, with empty calls; they are not
-Refine prose or invented inspection evidence. The App adds its existing opaque refs, item
-keys and row semantic facts; the host does not mint App authority.
-
-Rows use the first committed native prefix representation. Reobserved history after resume
-keeps the same body, identity and position; separate identical-text steps stay separate.
-Mutable call or receipt records never enrich old rows. Append changes total and paging
-progress, not the epoch; a semantic projection change requires a new version and epoch.
-Reads never observe native files, reconcile, resume or send. `events` reads the kept
-`agy_event_order` range rather than sorting the execution's history per page. A rebuild keeps
-the current epoch readable until its replacement flips; a caller whose epoch changes restarts
-its walk. Until the first order is published, `events` and `turn_reply` answer retryable
-`order_pending`. Stored events and turn replies remain readable while the host is stopping.
+In this candidate, the host serves no native `events` or `tool_step` verb and no `export_original`;
+`health.antigravity_events` is absent. External conversation, telemetry and usage readers use
+the one shared parser, `scripts/adapters/agy_transcript.py`: it reads
+`transcript_full.jsonl` on disk, resolves native identity through `native-acp.log` plus the
+Room `native_session_id` scalar with a line-0 fallback, and keeps uuid5 turn IDs and a
+complete-prefix SHA witness. `include_tool_bodies` reads `hooks.bin`, SHA-verified
+`original.bin` results and ordered BTRD chunks under an 8 MiB cap; synthetic input
+attribution reads `agy_sends` by native ID, consumption step and hash with no host body IPC.
+`turn_reply` still reads the kept `agy_event_order` range and answers retryable
+`order_pending` until the first order is published; it and `receipt` remain readable while
+the host is stopping.
 
 Manager self-forks use the existing native binding and fork admission and still create
 workers, never another primary Manager. The native `run_command` hook adapts its command and
@@ -1845,28 +1754,24 @@ specified `health.antigravity.reads_on` field.
 | `select` | `by: role \| program \| socket \| parent \| execution_id`, text `value`; optional `after`, `limit` (default 200, at most 200) | `{store, rows: [AgyCard], has_more, next_after, version}` in host UUID order. |
 | `changes` | `since=0`, `limit=200` (at most 200), optional `ids` (at most 200), `hold_ms` (at most 30000) | `{store, version, has_more, rows: [AgyCard]}` in `(version, host_uuid)` order. |
 | `inputs` | Exact `execution_id`, optional receipt UUIDs `seen`, `newest`, page continuation `after`, and `limit` (default 200, at most 200) | `{complete, inputs, has_more, next_after, version}`; `complete` describes the requested interval, not whether this is its last page. |
-| `events` | Exact `execution_id`, `offset=0`, `limit` (at most 200) | Ordered conversation `rows`, `total`, `epoch`, `next_offset`, `has_more` and identity fields described above. |
 | `turn_reply` | Exact `execution_id`, optional `message_uuid` (otherwise the last input) | That receipt's committed reply, read over its turn's kept-order range. |
-| `receipt` | Exact `execution_id` and `message_uuid` | One stored receipt, behind the durability fence. |
-| `export_original` | Exact `execution_id`, `part: records \| events`, optional `after`, `limit` (default 200, at most 200) | `{execution_id, part, rows, has_more, next_after, cut}`, with the full execution `record` on the first records page. Stored rows only, no files or derived tables. |
+| `receipt` | Exact `execution_id` and `message_uuid` | One stored `agy_sends` receipt, behind the durability fence. |
 | Unbound `context` | Exact execution/generation, without a private generation `binding` | The published card's context report; bound context is still a native boundary. |
 
-`changes`, `select`, `list`, `events` and `export_original` apply the 1 MiB page
+`changes`, `select` and `list` apply the 1 MiB page
 rule with at least one row: an indivisible large row travels whole.
-Follow `after=next_after` while `has_more`; for `events`, use `next_offset`; for `changes`, use
+Follow `after=next_after` while `has_more`; for `changes`, use
 the returned `version` as `since`. A single-record read or mutation reply is never byte-capped.
 The complete-through `changes.version` is the last row's version while `has_more`, otherwise the
 store head in that read transaction. A changed `store` identity requires a full resync.
 Held `changes` use the Reader's existing `data_version` watcher, occupy no worker or read
 transaction, query immediately on registration, and query once more at the hold deadline.
 
-`export_original` records are ordered by `(kind, record_key)`, events by `seq`;
-`next_after` is respectively `[kind, record_key]` or the last sequence. Each row's
-`body` is the stored JSON decoded as a value. Read records, then events, accepting
-the pages as one original only if every `cut: {records_version, events_through}`
-is equal; otherwise restart from the first page. An unknown execution answers
-`None`, and an execution with no events has `events_through: 0` and one empty
-events page. Native conversation files remain the consumer's responsibility.
+`export_original` is removed in this candidate, along with `Host.reinstate_neon`: a Neon original is the
+format-2 file set (run folder, native files, committed native-index snapshot and
+`agy-meta.json`), and a restore returns files only. `events` and `tool_step` are likewise
+gone; conversation and tool bodies come from the shared transcript parser, never from host
+rows.
 
 The stored `delivery(execution_id, after?, limit ≤ 100)` read is implemented by
 `agy_reads.delivery_page` through `agy_reads.answer`, listed in `agy_reads.OPERATIONS`
@@ -1879,7 +1784,7 @@ observes or computes a report. C1 uses it when advertised.
 | --- | --- |
 | `unfiltered_list` | Neither `execution_ids` nor `socket`; the host refuses before reading rows. |
 | `limit_too_large` | A row limit above 200 or more than 200 execution IDs. |
-| `order_pending` | `events` or `turn_reply` has no published order yet; retryable, `retry_after_ms: 1000`. |
+| `order_pending` | `turn_reply` has no published order yet; retryable, `retry_after_ms: 1000`. |
 | `prefix_ambiguous` | Two UUIDs match `resolve`. |
 | `prefix_not_found` | No UUID matches `resolve`. |
 
@@ -2494,80 +2399,34 @@ fresh launch of each seat role, never to an adopted process.
 
 ## Verification and activation
 
-### Durable conversation history — HALT for the Manager
+### Liveness and activation — HALT for the Manager
 
-These are operator instructions, **not actions performed by this program**. No host, pane or
-OpenCode restart, live-store write or live comparison was performed. Keep dictation saved and
-choose a settled moment. Commands below run in WSL from
-`/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion`; `<Manager UUID>` is the exact Manager
-conversation to resume. Use the state root reported by health (normally
-`$HOME/.local/state/opencode-companion/claude-headless`).
+These are operator instructions, **not actions performed by this program**. No host, engine,
+V2, pane or OpenCode restart, live-store write, migration or compaction was performed for this
+as-built private candidate, and no activation is claimed; activation remains Manager-owned.
+Keep dictation saved and choose a settled moment. Commands run in WSL from
+`/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion`; `<Manager UUID>` is the exact
+Manager conversation to resume.
 
-1. **Guarded host restart.** Run
-   `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_restart.sh --close-idle --resume <Manager UUID>`
-   (or queue `oc.sh claude_restart`). Respect a refusal: never force a host replacement or kill a
-    session. First activation seeds missing stream ends before serving; later starts use primary-key
-    stream lookups and indexed per-conversation event heads, with one reconstruction transaction per
-    record. On an isolated **1,070-record / 18,788,580-event** backup (14.70 GB, private empty run
-    folders, empty-sid junk retained), process start to socket bound was **16.57 s first / 2.30 s
-    second**, versus **18.72 s / 21.10 s** before U4.1. Standalone requeue took **90 ms** (five
-    samples, maximum 90.2 ms). This measures host startup, not the entire guarded account-switch,
-    native resume or history loading; the first fill and a later older-writer invalidation can still
-    pay the old per-stream scan cost. No earlier bind, second writer/connection, TTL or startup
-    event-index build is introduced.
-2. **Wait for backfill; allow its disk growth.** Read health with
-   `printf '{}' | bash scripts/claude_host.sh call health`. Poll `rows_backfill.status` until `complete`, or until
-   every set still not complete is named in `rows_backfill.unreadable`; report those execution IDs.
-   The U4 in-process copy walk took **244.546 s (about 4 min 5 s)**; the largest session
-   (56,855 events, 5,083 rows across scopes) took **11.621 s**, including interrupt/reopen/resume.
-   All 106 sets completed: **24,243 rows / 980,159 row_parts, zero unreadable**.
-   Checkpointed DB bytes were **550,690,816 before migration → 622,796,800 after migration →
-   1,048,047,616 after backfill**: **+425,250,816 bytes (425.3 MB)** for backfill alone,
-   **+497,356,800 bytes** including migration. Allow free room for that growth plus SQLite WAL and
-   continued event writes; no pruning or compaction is implied. Compared with U2's smaller copy
-   (98 sessions / 1,398,046 events), its first open was 1.606 s, rows seed 0.098 s, backfill
-   195.850 s, largest 10.843 s, backfill growth 378,707,968 bytes to 934,719,488, second open 0.114 s.
-   The pane continues its full replay fallback for any session still building: no flag day.
-3. **Read-only live check — before restarting the pane.** Run
-   `python3 -B scripts/claude_rows_compare.py --live-read-only --raw-root "$HOME/.local/state/opencode-companion/claude-headless" --sessions all --out-dir /tmp/opencode/dch-activation-$(date +%Y%m%d-%H%M%S)`
-   (substitute health's state root if different). This opens exactly one `mode=ro` connection,
-   never constructs/migrates `Store`, and holds one `BEGIN … ROLLBACK` around both dumps and their
-   comparison. It reports session/scope/row counts, mismatch paths (not values), hashes and a
-   private `snapshot-report.json`. Dumps contain private previews: keep them under `/tmp/opencode/`.
-   The final U4 **copy-only** check took **274 s**, compared **106 sessions / 285 scopes / 24,243
-   rows**, and reported **zero mismatches and zero exclusions**; its DB sha256 was unchanged.
-   Exclusions are named with reasons from the same snapshot's row-set status/watermark, read-only
-   indexed stdout extents, or an unreadable row/body render; both dumps omit the same named session.
-   Reconcile every exclusion with health's unreadable list and report it. Exit 3 fails exclusions
-   health cannot name: replay/rows render failures, unreadable row state, rows behind or absent
-   (an already-failed comparison keeps its nonzero exit). An unexpectedly building
-   set means wait, not an equality claim. Require exit 0 and zero mismatches; a check with no
-   comparable sessions fails. On any mismatch or failed check, **do not restart the pane**: use step 6
-   and report to the conductor. This live command is for the Manager at activation, not the implementer.
-4. **Only after a clean check, restart the pane and reload.** Run
-   `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh restart`,
-   then reload the browser tab to pick up U3/U4's `sessions.js`. The quiet gate waits; do not bypass it.
-   Existing tabs resync by position, but reload is needed for the new static files.
-5. **Cold-open check.** Open the largest Manager (`50a5f467-19b1-4971-9b0a-afa8ac8819e4` on this
-   copy) cold. Its first `/api/claude/events` response must say `rowSource: 'host'` and arrive within
-   seconds; scrolling up and ⤒ First must still reach the beginning. Live latency and this final
-   acceptance remain **unverified until the Manager performs them**.
-6. **Failure branch: guarded rollback to the pre-rows host.** Do not restart the pane on a mismatch.
-   Use the known pre-rows host commit **`ad938be`**, not U4's `c41cee2` base (which already has rows).
-   Without changing the working checkout, prepare its code with
-   `mkdir -p /tmp/opencode/dch-pre-rows-ad938be && git archive ad938be | tar -x -C /tmp/opencode/dch-pre-rows-ad938be`,
-   then run
-   `bash /tmp/opencode/dch-pre-rows-ad938be/scripts/claude_restart.sh --close-idle --resume <Manager UUID>`
-   at a settled moment; honor its guard and keep that exported tree while its host runs. The older
-   host ignores the additive row tables and health lacks `rows`, so every pane build automatically
-   uses replay. Report the mismatch/check failure and rollback outcome; the conductor decides next.
-   A later guarded re-upgrade from the current repository re-queues complete sets left behind their
-   event logs, without changing their epoch/positions. Never delete the row tables or hand-edit the
-   live store. Unit 2's existing rollback safeguards still apply.
+The later Manager-owned gated sequence, in order:
 
-**The program now HALTs for activation.** The measured copy proves equality, not that these live
-operator steps have happened. The native reader and its warning remain unchanged; the host fallback
-has no per-conversation event or memory refusal and requires no manual indexing action.
+1. **Accepted integrated publication.** The join is accepted on `main` first; this step is the
+   Manager's, not a worker's.
+2. **Guarded clean-idle host restart at drops.** Run
+   `bash scripts/claude_restart.sh --close-idle --resume <Manager UUID>` (or queue
+   `oc.sh claude_restart`), respecting every refusal. Do not use `--warm` for this activation.
+3. **Engine restart**, then **V2 restart**, then the pane:
+   `bash transcription-pane/start.sh restart --max 1800`, and read `/api/pane-quiet`
+   ancestry back. All of this **before** Dan reloads the desktop and `/m`.
+4. **One approved offline compact-store** for physical reclaim, after the restarts, on the
+   guarded path (never `--warm`, never on recovery).
+5. **The Conductor owns one map refresh and the `opc-rows` catalog retirement**; neither is
+   run here.
+
+The native reader and its warning remain unchanged. The retired row design leaves no
+`rows_backfill` to poll, no `rows` evidence to compare and no row table to delete by hand.
+The old HALT's measured copy comparisons, rollback commit and pane `rowSource: 'host'` check
+belong to the retired design; do not run them.
 
 Offline (no inference):
 

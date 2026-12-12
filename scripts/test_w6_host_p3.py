@@ -100,7 +100,9 @@ def test_control_schema_and_forget_registry_survive(store):
     assert set(FORGET_TABLES) == {'receipts', 'controls', 'recoveries', 'results', 'stream_ends',
                                'workflowy_invocations', 'background_task_inputs', 'escalations'}
     names = {r[0] for r in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert set(FORGET_TABLES) | {'sessions', 'observations', 'quota_checks', 'agy_records', 'agy_events'} <= names
+    assert set(FORGET_TABLES) | {'sessions', 'observations', 'quota_checks', 'agy_sessions', 'agy_sends',
+                               'agy_sources', 'agy_delivery', 'agy_live', 'agy_events'} <= names
+    assert 'agy_records' not in names  # the joined Phase 4c control transfer has completed
     assert not set(DEAD) & names
     assert store.db.execute('PRAGMA journal_size_limit').fetchone()[0] == 64 * 1024 * 1024
     for symbol in ('event', 'event_head', 'retire_stream_batch', 'drop_inventory_duplicates',
@@ -116,7 +118,7 @@ def test_read_and_cli_routes_have_no_conversation_verbs():
     assert not retired & set(claude_live.PaneHostClient.METHODS)
     from claude_headless.catalog.waits import HOLDS
     assert HOLDS == ('session', 'changes')
-    assert 'export_original' in reader.NEON_READER_OPERATIONS
+    assert not {'export_original', 'events', 'tool_step'} & set(reader.NEON_READER_OPERATIONS)
 
 
 def test_removed_modules_and_row_beacons_are_gone():

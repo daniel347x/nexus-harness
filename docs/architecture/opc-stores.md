@@ -1,8 +1,8 @@
 # Every store the harness grows: writer, readers, retention and owner today
 
 **Beacon tag:** `opc-stores` (the writers and retention owners named here). Each store's
-own architecture stays with its topic: `opc-host-store` and `opc-rows`
-([host store](opc-host-store.md), [rows](opc-rows.md)), `opc-history`
+own architecture stays with its topic: `opc-host-store`
+([host store](opc-host-store.md)), `opc-history`
 ([History](opc-host-store.md), *Retention and permanent copies*), `opc-neon-host`
 ([Neon](opc-neon-host.md)), `opc-backup` ([backups](opc-backup.md)), `opc-archive`
 ([Workflowy archiving](opc-archive.md)), `opc-workflowy-size`
@@ -23,7 +23,7 @@ separately.
 flowchart LR
     subgraph Writers
         OCS["OpenCode service (:4096)"]
-        Host["Claude host process<br/>(claude_host.sh; Store, Projector)"]
+        Host["Claude host process<br/>(claude_host.sh; Store)"]
         AgyCLI["Antigravity CLI (Neon native)"]
         Usage["oc_usage_db.build (15 min)<br/>usage_db_quota.sample (5 min)<br/>user timers"]
         Hist["oc_history.capture<br/>oc-history-capture.timer (15 min)"]
@@ -41,12 +41,12 @@ flowchart LR
         WT["workers · Conductors<br/>(git worktree add)"]
         Seat["oc_seat quick starts<br/>(record_first_input)"]
         Bak["backup.engine · backup.decisions<br/>(wsl-backup-* timers · oc.sh backup)"]
+        V2W["V2Updater<br/>(manager-v2, one writer thread · 3 s delta tick)"]
     end
     subgraph Stores
         ODB[("opencode.db")]
         LED[("usage.sqlite v6<br/>30 days of detail + daily totals<br/>(additive typed columns · tap_observations.match_kind ·<br/>tap_state; readers on connect(..., readonly=True))")]
-        HDB[("host.sqlite3 + WAL<br/>incl. agy_* tables")]
-        ROWS[("rows.sqlite3 (derived)")]
+        HDB[("host.sqlite3 + WAL<br/>(control-only; typed agy_* control tables)")]
         RUN[("~/.claude/projects transcripts<br/>+ host run folders")]
         AGY[("Antigravity native store<br/>conversations/, brain/,<br/>the shared summaries index")]
         HIS[("history/archive.sqlite3 (v3/v4: sessions, bodies, session_turns, facts, units)<br/>+ full originals")]
@@ -66,10 +66,11 @@ flowchart LR
         WTD[("~/oc-worktrees + E: oc-worktrees<br/>(scratch:worktrees)")]
         FI[("first-inputs/<br/>(7 days by file age)")]
         BDEC[("backup/decisions/<br/>(90 days consumed + applied credits)")]
+        V2DB[("manager-v2/v2.sqlite3 (Companion Store #10)<br/>derived UI read model: sessions, turns, cursors")]
         BAK[("E:\\WSL-Backup + Library set")]
     end
     OCS --> ODB
-    Host --> HDB --> ROWS
+    Host --> HDB
     Host --> RUN
     AgyCLI --> AGY
     Host -- "agy_put" --> HDB
@@ -92,6 +93,9 @@ flowchart LR
     Seat --> FI
     Bak --> BDEC
     Bak --> BAK
+    V2W --> V2DB
+    V2W -.->|"read-only delta"| RUN & ODB & AGY & ENG
+    Hist -.->|"fail-closed active references before forget"| ENG & HDB
 ```
 
 ## Retention owners
@@ -100,10 +104,10 @@ flowchart LR
 |---|---|---|---|---|---|
 | `~/.local/share/opencode/opencode.db` | the OpenCode service (outside this repository) | read-only: `oc_search`, `opencode_parts`, `usage_db_sources.ingest_opencode`, `oc_view_now`, `oc_strands` | session `DELETE /api/session/{id}` only, through `history_trim.run` (`OpenCodeTrim`, invoked by `oc_history.sweep` / CLI) after `history_trim.plan` (sealed age starts at the later of the seal and Keep activation; Keep or a program ★ holds it, and new programs are not starred at birth; freestanding and program-idle rules stay) and a verified full original | `oc-history-sweep.timer`, daily and independent of the App; its installer also carries capture and census | B (15 min, daily; Library daily, logins emptied) |
 | `~/.local/state/opencode-companion/usage.sqlite` | `oc_usage_db.build`, `usage_db_quota.sample` | `usage_totals`; exact quota witnesses; the fixed allocator demand snapshot; Tokens, lines and relay views (read-only `usage_db_store.connect(..., readonly=True)`; reads `config/{tool_taxonomy,repo_path_kinds}.toml`) | `usage_db_horizon.fold`: detail past 30 days becomes daily totals by provider, model, program, role and account, one session transaction and mark at a time; readings past 45 days keep six-hour cell edges by source and validity; one conversion to incremental vacuum, then page reclaim. Schema v6 is strictly additive (typed `sessions`/`programs`/`calls`/`quota_readings`/`session_lines` columns, `tap_observations.match_kind`, `tap_state`), leaving every pre-cutover row immutable. The first apply waits for the App to contain reader commit `dc0212d9`, then latches | daily at the end of the existing build; atomic `usage-horizon/status.json` feeds `usage:horizon`; Library copy keeps 14 days plus monthly | E (6 h) + `oc_usage_db.backup` |
-| `claude-headless/host.sqlite3` + WAL | the Claude host's `Store` | the host's Readers and the App through host calls; the ledger's receipts | `Host.maintain_working_store` (closed-stream and legacy row retirement, 1 s slices), `Host.forget` (whole conversations History has verified), `Store.reclaim_pages`; WAL capped at 64 MiB; `VACUUM` only in a guarded restart's `--compact-store` | the host's own loop | F (6 h; Library weekly) |
-| `agy_*` tables (in `host.sqlite3`) | `Store.agy_put` / `agy_event` | host reads, History capture, the ledger's Neon import | `Host.closure_slice`, inside `Host.maintain_working_store`: a closed-with-proof generation's `hook`, `hook_sha`, delivered `batch` and responded `control` rows. Then the forget: History's Neon adapter (`history_trim.NeonTrim`, `plan`, `_write_originals`, `run`) routes a verified execution to `Host.forget` → `forget_neon` after a 3-part original read through the host's `export_original`; `Host.run_neon_forget` deletes its other `agy_records` and its `agy_events`. The tombstone record and its `agy_versions` row stay. Both verbs are advertised by the running host, so Neon rows are judged by R1–R7 like Claude's | the host's own loop; `oc-history-sweep.timer` | F (6 h; Library weekly) |
-| `claude-headless/rows.sqlite3` | the Projector, from the store | the host's row verbs, the App | per-session forget; rebuilt from the store, never backed up | the host | none (rebuilt) |
-| `~/.claude/projects/` + host run folders | Claude Code natively; the host's launch | History capture, memory, `oc_claude_view` | `Host.remove_forget_files`, after `history_trim.run` verified the original | as History's trim | C (15 min changed, daily; Library daily delta + weekly transcripts) |
+| `claude-headless/host.sqlite3` + WAL | the Claude host's `Store` | the host's Readers and the App through host calls; the ledger's receipts | `Host.maintain_working_store` (1 s idle-gated pass: receipts 30 days after closure, resolved escalations 30 days, quota checks 90 days, finished observer reports 7 days; `workflowy_invocations` and `background_task_inputs` are wiped at generation exit) and Neon closure slices, `Host.forget` (whole conversations History has verified), `history_host_prune` (15-minute closed-and-captured sweep; fail-closed on `Room.active_session_references`, `first_launched_at` and host open-escalation health), `Store.reclaim_pages`; WAL capped at 64 MiB; `VACUUM` only in a guarded restart's `--compact-store` | the host's own loop; `oc-history-capture.timer` for the prune | F (6 h; Library weekly) |
+| `agy_*` typed control tables (in `host.sqlite3`): `agy_sessions`, `agy_sends`, `agy_sources`, `agy_delivery`, `agy_live`, with `agy_events` (native-hook offsets only), `agy_event_order`, `agy_cards`, `agy_versions`, `agy_backfill`, `agy_meta` | `Store.agy_put` / `agy_put_encoded` | host reads (`agy_reads.answer`), History capture, the ledger's Neon import | `Host.closure_slice` retires a closed-with-proof generation's `agy_live` hook, hook_sha, delivered batch and answered control rows; `Host.maintain_working_store` expires `agy_sends` 30 days after closure and `agy_events` after 30 days; `Host.forget_neon` deletes the execution's `agy_sends`, `agy_sources`, `agy_delivery`, `agy_live`, `agy_events` and `agy_event_order` rows and its run folder, the tombstone record and `agy_versions` row staying. Both forget verbs are advertised by the running host, so Neon rows are judged by R1–R7 like Claude's | the host's own loop; `oc-history-sweep.timer` | F (6 h; Library weekly) |
+| `manager-v2/v2.sqlite3` (Companion Store #10) | `V2Updater` (one writer thread, 3 s delta tick) | `V2Reader` (one serialized `mode=ro` connection; in-memory Room snapshots) | `V2Updater`'s atomic 30-day prune cleans `sessions`, `cursors`, caches and its reader LRU; a verified export writes `ManagerLibrary/manager-v2/v2-YYYY-MM.jsonl.gz` | the V2 service (:9912) | **V** (15 min + daily; 30-day rolling Library export) |
+| `~/.claude/projects/` + host run folders | Claude Code natively; the host's launch | History capture, memory, `oc_claude_view` | `Host.retire_generation_stdout` truncates an ended generation's `stdout.bin` only after its exact auth witness is durable in `sessions.prior_generations_json` (`launch.json`, `stdin.bin` and `stderr.bin` stay); `Host.remove_forget_files` deletes the rest after `history_trim.run` verified the original | the host on its own loop; as History's trim for the forget | C (15 min changed, daily; Library daily delta + weekly transcripts) |
 | Neon run folders (`claude-headless/antigravity/‹host_uuid›/`, incl. `generation-‹N›/hooks.bin`) | the host's channel files (`antigravity.py` appends `hooks.bin`); `agy` writes its `native-acp.log` there | the host's `Runtime`, `agy_context.Transcript`, `oc_telemetry.agy_steps` (`hooks.bin`) | `Host.remove_neon_files`, in the Neon forget's background deleter, after History's verified original | as History's trim | C (15 min changed, daily; Library daily delta + weekly transcripts) |
 | Antigravity's native store, `~/.gemini/antigravity-cli/`: `conversations/‹id›.db`, `brain/‹id›/`, `annotations/`, and the shared `conversation_summaries.db`, `cache/conversation_metadata.json`, `jetbox_summaries_proto.pb` | the `agy` binary only | `agy` itself (a startup reconciliation of the summaries index, seen in its log); History's original copies one conversation's `.db` and `brain/`; the census reads the index's header and counts `.db` names | **none active today.** `Host.remove_neon_files` deletes nothing here; `history_trim.NeonTrim.unnamed` stays gated until the host advertises `forget_native` (not yet implemented); `agy`'s own `conversations clean` is never called; History's restore is the only writer of ours and replaces nothing. See [the trim](opc-trim.md) | — | **C** (15 min changed, daily; Library daily delta + weekly transcripts) captures optional `conversations/`, `brain/`, `annotations/`; shared index/cache files (`conversation_summaries.db`, `cache/`, `jetbox_summaries_proto.pb`) are not in any group |
 | `history/archive.sqlite3` + full originals | `oc_history.capture` → `write_session` (schema v3 / archive v4); `oc.sh history migrate` (metadata-only v2→v3, no `bodies` decompression); `oc.sh history backfill-turns`; `history_trim._write_originals` before a trim | the App's History, `oc_search`, the engine feeds, `history_trim`, `oc_view_find`, and memory L1 (`l1_history` reads `s.role='manager'` and persisted `session_turns` on V4); an unmigrated v2 fails closed with `ArchiveMigrationRequired` | none: permanent (rows are marked pruned, not removed); originals permanent; the sweep removes day-old hidden publication temps only | `oc-history-capture.timer` (15 min); `oc-history-sweep.timer` (daily export and trim; atomic `trim-status.json` for `history:trim`) | D (15 min, daily); Library monthly v3/v4 images carrying `session_turns`, `rebuild` restores v1–v4 parity |
@@ -141,8 +145,10 @@ flowchart LR
   trim), the Workflowy archive files, OpenCode's `snapshot/`, and `view-summaries/v2/questions/`
   (the Boom's permanent question history).
 - Bounded by History's rule (R1–R7, daily, on its own timer): OpenCode's sessions, the
-  Claude transcripts and run folders, the host's Claude rows, and since the Neon forget the
+  Claude transcripts and run folders, the host's Claude control rows, and since the Neon forget the
   `agy_*` rows and Neon run folders. A forgotten Neon execution's tombstone stays.
+  Independent control TTLs and generation-exit wipes bound the hot host tables;
+  V2 rolls sessions older than 30 days into its verified Library export.
 - Bounded by per-level windows: `memory index.sqlite3` and `vectors/`
   (`L1 none · L2 2y · L3 180d · L4 none · L5 2y · L6 none`; census lines 42 GB and 10 GB).
 - Bounded by age, outside this repository: OpenCode 2.4.5 deletes shell `.out` and

@@ -7112,14 +7112,20 @@ def test_scripts_no_claude_live_import(tmp_path):
         assert w6_scripts_claude_live_imports(tmp_path)
 
 
-def test_w6_host_non_dan_manager_inputs_remain_synthetic():
+def test_w6_host_non_dan_manager_inputs_remain_synthetic(tmp_path):
     """The shared native parser must not turn automated Manager inputs into Dan's words."""
     from adapters import agy_transcript
+    from test_w6_host_p4 import HOST, NATIVE, receipt_db
 
     assert "dan" not in agy_transcript.AUTOMATED_SENDERS
-    for sender in agy_transcript.AUTOMATED_SENDERS:
-        assert sender != "dan"
-        row = {"native_type": "USER_INPUT", "native_session_id": "native", "step_index": 7, "text": sender}
-        attribution = {"steps": {("native", 7)}, "step_index": set(), "hashes": set()}
-        assert agy_transcript.synthetic(row, attribution)
-        assert not agy_transcript.synthetic(row, {"steps": set(), "step_index": set(), "hashes": set()})
+    senders = sorted(agy_transcript.AUTOMATED_SENDERS) + ["dan"]
+    path = tmp_path / "host" / "host.sqlite3"
+    receipt_db(path, [{"generation": 1, "native_session_id": NATIVE, "consumed": True,
+                       "consumption_step": step, "stamp_sender_kind": sender, "original": f"Input {step}"}
+                      for step, sender in enumerate(senders)])
+    before = path.read_bytes()
+    attribution = agy_transcript.read_synthetic_steps(path, HOST)
+    assert path.read_bytes() == before
+    for step, sender in enumerate(senders):
+        row = {"native_type": "USER_INPUT", "native_session_id": NATIVE, "step_index": step, "text": f"Input {step}"}
+        assert agy_transcript.synthetic(row, attribution) is (sender != "dan")
