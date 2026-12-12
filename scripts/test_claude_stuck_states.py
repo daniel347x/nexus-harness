@@ -412,8 +412,12 @@ def overnight(host, lh, tmp_path, socket, out):
     assert record['pending_message_uuids'] and record['pending_recovery'] == rec['recovery_id']
     observed.clear()
     code = oc_claude.wait(eid, max_s=1, host=host, out=report, poll=0.05)
-    card = host.call('session', id=eid, fields='card')['row']
+    page = host.call('session', id=eid, fields='card')
+    card = page['row']
+    from session_card import from_claude_row, phase
+    current_phase = phase(from_claude_row(card, store_identity=page['store']))
     assert code == oc_backend.EXIT_ATTENTION, {
+        'blocked_recovery_status': rec['status'], 'canonical_card_phase': current_phase,
         'output': observed, 'currency': {key: card.get(key) for key in
                                        ('version', 'record_rowid', 'session_rowid', 'resident', 'writer')}}
     return eid, rec['recovery_id']
