@@ -35,11 +35,11 @@ def _sid(value):
 #   id=opc@catalog.hold_terms,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=Split section 7's hold out of a request: (params, since, wait) with wait 0..60 s; changes keeps its own since and holds only with wait; session holds only with since; since is None when nothing is held. Raises QuestionRefused.,
+#   comment=Split the existing hold from a request; ordinary changes delegates validation to its question owner, held changes validates since, and session holds only with since. Return params, since and wait with the existing 0..60 s bound; raise QuestionRefused for invalid holds.,
 # ]
 def hold_terms(method, params):
     """``(params, since, wait)``: the request's parameters without the hold, V, and the seconds the caller may be held.
-    ``since`` is None when the request holds nothing."""
+    ``since`` is None when the request holds nothing; ordinary changes keeps its own canonical validation."""
     if method not in HOLDS or not isinstance(params, dict) or not {'since', 'wait'} & set(params):
         return params, None, 0
     params = dict(params)
@@ -48,8 +48,6 @@ def hold_terms(method, params):
         _refuse(f'wait is seconds, 0 to {WAIT_MAX}')
     if method == 'changes':
         since = params.get('since')
-        if since is not None:
-            since = _since(since)
         if not wait:
             return params, None, 0  # the ordinary question, answered at once (clarification 17)
         return params, _since(since), wait
