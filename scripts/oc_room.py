@@ -503,6 +503,7 @@ def parser():
     cards.add_argument("--verify", action="store_true")
     cards.add_argument("--cards-dir")
     cards.add_argument("--map-file")
+    cards.add_argument("--reports-json")
 
     owed = verbs.add_parser("owed", parents=[common])
     owed_sub = owed.add_subparsers(dest="owed_verb", required=True, parser_class=_Parser)
@@ -531,6 +532,10 @@ def parser():
     reports_list = reports_sub.add_parser("list", parents=[common])
     for name in ("program", "home-program", "state"):
         reports_list.add_argument("--" + name)
+    reports_list.add_argument("--include-also", action="store_true")
+    reports_list.add_argument("--include-briefs", action="store_true")
+    reports_get = reports_sub.add_parser("get", parents=[common])
+    reports_get.add_argument("report_ap")
     for name in ("bookkeeping-rows", "ledger"):
         rows = verbs.add_parser(name, parents=[common])
         rows.add_argument("program")
@@ -1113,7 +1118,10 @@ def dispatch(room, args):
     if verb == "owed":
         return _owed_cli(room, a)
     if verb == "reports":
+        if a["reports_verb"] == "get":
+            return room.report(a["report_ap"])
         return room.reports(home_program=a.get("home_program"), program=a.get("program"),
+                            include_also=a.get("include_also", False), include_briefs=a.get("include_briefs", False),
                             state=a.get("state"), limit=page["limit"])
     if verb == "bookkeeping-rows":
         return room.bookkeeping_rows(a["program"], row_kind=a.get("row_kind"),
@@ -1974,12 +1982,13 @@ def _card_cli(room, args):
 
 
 def _cards_migrate_cli(room, args):
-    """Apply only on --apply; default, dry-run and verify retain the strict reader."""
+    """Forward the offline report fixture; only --apply leaves the strict reader."""
     from engine.prog import cards_migrate
     if args.get("dry_run") and args.get("apply"):
         raise ValueError("--dry-run and --apply are mutually exclusive")
     summary = cards_migrate.migrate(
-        room.store, cards_dir=args.get("cards_dir"), map_file=args.get("map_file"),
+        room.store, cards_dir=args.get("cards_dir"), reports_source=args.get("reports_json"),
+        map_file=args.get("map_file"),
         apply=bool(args.get("apply")), verify=bool(args.get("verify")), now=room.clock())
     return room._answer(data=summary)
 
@@ -2020,10 +2029,14 @@ def _t3_lines(answer, verb, at):
         return lines
     if not data:
         return []
+    if verb == "reports":
+        return [f"{data.get('report_ap')} · {data.get('title')} · {data.get('state')}"
+                f" · briefs {len(data.get('briefs') or [])} · as of {at}"]
     if verb == "cards":
         mode = ("verified" if data.get("verified") else "verification failed" if data.get("verified") is False
                 else "applied" if data.get("applied") else "dry run")
-        return [f"cards migrate · {mode} · cards {data.get('cards', 0)} · owed {data.get('owed', 0)} · as of {at}"]
+        return [f"cards migrate · {mode} · cards {data.get('cards', 0)} · owed {data.get('owed', 0)}"
+                f" · reports {data.get('reports', 0)} · as of {at}"]
     if verb == "fork" and "applied" in data:
         return [f"fork import · {'applied' if data['applied'] else 'dry run'}"
                 f" · imported {len(data.get('imported') or [])} · pending {len(data.get('would_import') or [])}"

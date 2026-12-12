@@ -104,7 +104,7 @@ def _seed_scaled_db(db_path: Path, n: int) -> None:
             )
             rps.open_report(
                 rep_ap, title=f"Report {i}", home_program=prog_ap,
-                trigger_kind="program", brief_text=f"Brief {i}", opened_by="conductor", now=T0 + i,
+                trigger_kind="stop", brief_text=f"Brief {i}", opened_by="conductor", now=T0 + i,
             )
             rws.put_row(
                 p0, f"[ap:ROW{i:03d}]", row_kind="result", status="landed",

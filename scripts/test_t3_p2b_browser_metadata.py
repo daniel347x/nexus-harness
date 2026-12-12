@@ -162,7 +162,7 @@ assert.ok(!/\btaskLine\b/.test(presenterSrc), 'conversation-presenter.js must re
 // 6. seen-latest.js keeps 6-line noteSummary horizontal-rule fold preview intact
 const sl = ctx.opcSeenLatest;
 assert.ok(sl && typeof sl.noteSummary === 'function', 'seen-latest.js must preserve noteSummary');
-const folded = sl.noteSummary('Line 1\nLine 2\n---\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8');
+const folded = sl.noteSummary('Line 1\nLine 2\n\n---\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8');
 assert.ok(folded, 'noteSummary must return fold preview');
 const previewLines = Array.isArray(folded) ? folded : (Array.isArray(folded.lines) ? folded.lines : String(folded).split('\n'));
 assert.ok(previewLines.length <= 7, `noteSummary should cap fold preview lines, got ${previewLines.length}`);
@@ -256,7 +256,7 @@ assert.ok(!/\/\^\(\?:Manager-Session-\)\?\(\\d\+\(\?:-\[a-z\]\+\)\?\)\$\/i/.test
 assert.ok(/opcAppMetadata/.test(itemStarsSrc), 'item-stars.js must read opcAppMetadata.identities');
 
 const stripSrc = fs.readFileSync(path.join(staticDir, 'running-strip.js'), 'utf8');
-assert.ok(!/\/\^\\\[ap:\(\[A-Z0-9\]\{6\}\\)\\\]\$\//.test(stripSrc),
+assert.ok(!/\/\^\\\[ap:\(\[A-Z0-9\]\{6\}\)\\\]\$\//.test(stripSrc),
   'running-strip.js must retire hardcoded [ap:XXXXXX] regex');
 assert.ok(/opcAppMetadata/.test(stripSrc), 'running-strip.js must read opcAppMetadata.identities');
 console.log('PART3_OK');

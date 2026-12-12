@@ -41,6 +41,7 @@ def _seed_migrated_relay_and_prog(db_path: Path) -> Store:
 
     store = Store.open(db_path)
     w4d_bookkeeping.Bookkeeping(store)
+    w4d_bookkeeping.Bookkeeping.ensure(store)
     cards_mod.CardsStore(store)
     reports_mod.ReportsStore(store)
     rows_mod.RowsStore(store)
@@ -72,7 +73,7 @@ def test_at_t3_11_oc_html_retired_scrapers_and_sqlite_first_one_way_render(tmp_p
             R1,
             title="Cutover Report",
             home_program=P1,
-            trigger_kind="program",
+            trigger_kind="stop",
             brief_text="Cover parts A-D",
             opened_by="conductor",
             now=T0,
